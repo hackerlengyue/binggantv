@@ -6,6 +6,10 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"kankan/internal/model"
+	"kankan/internal/source"
+	"kankan/internal/store"
 )
 
 func TestInitialWindowSizeMatrix(t *testing.T) {
@@ -199,5 +203,94 @@ func TestCrossPlatformTitleBarGeometry(t *testing.T) {
 	}
 	if searchRect.X+searchRect.W > 1080-138 {
 		t.Fatalf("Windows search field overlaps caption buttons: right edge %.1f > %d", searchRect.X+searchRect.W, 1080-138)
+	}
+}
+
+func TestStoreBackedConfigsModalsAndMergeUI(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	a := newAppWithStore(st)
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	// Fresh empty DB shows onboarding empty state.
+	if !tt.HasText("还没有直播源配置") {
+		t.Fatalf("expected empty-state onboarding, texts=%q", tt.Texts())
+	}
+
+	// Add two local configs into the store and verify merge modal flow.
+	c1, err := source.ImportLocalBytes("源 A", []byte("央视,#genre#\nCCTV-1,http://a.example/1.m3u8\n"))
+	if err != nil {
+		t.Fatalf("import c1: %v", err)
+	}
+	c2, err := source.ImportLocalBytes("源 B", []byte("央视,#genre#\nCCTV-1,http://b.example/1.m3u8\nCCTV-2,http://b.example/2.m3u8\n"))
+	if err != nil {
+		t.Fatalf("import c2: %v", err)
+	}
+	if err := a.saveAndActivateConfig(c1, true); err != nil {
+		t.Fatalf("save c1: %v", err)
+	}
+	if err := a.saveAndActivateConfig(c2, false); err != nil {
+		t.Fatalf("save c2: %v", err)
+	}
+	tt.Frame()
+
+	if !tt.HasText("CCTV-1") {
+		t.Fatalf("expected CCTV-1 from real store config, texts=%q", tt.Texts())
+	}
+
+	// Open configs page and test merge creation.
+	if err := tt.Click("配置"); err != nil {
+		t.Fatalf("switch to configs tab: %v", err)
+	}
+	if !tt.HasText("配置管理") || !tt.HasText("源 A") || !tt.HasText("源 B") {
+		t.Fatalf("expected configs listed on configs page, texts=%q", tt.Texts())
+	}
+
+	merged, err := source.NewMergeConfig("聚合测试", []string{c1.ID, c2.ID}, a.configs)
+	if err != nil {
+		t.Fatalf("NewMergeConfig: %v", err)
+	}
+	if err := a.saveAndActivateConfig(merged, true); err != nil {
+		t.Fatalf("save merged: %v", err)
+	}
+	if err := tt.Click("频道"); err != nil {
+		t.Fatalf("switch back to home tab: %v", err)
+	}
+	if !tt.HasText("2 线路") || !tt.HasText("CCTV-2") {
+		t.Fatalf("expected merged alternate route badge and CCTV-2, texts=%q", tt.Texts())
+	}
+
+	// Verify blank config + single channel persistence round-trip.
+	blank := source.NewBlankConfig("手工源", nil)
+	if err := source.AddSingleChannel(blank, model.Channel{
+		model.KeyName:       "测试台",
+		model.KeyURL:        "rtsp://192.168.1.5/live/1",
+		model.KeyGroupTitle: "局域网",
+	}); err != nil {
+		t.Fatalf("AddSingleChannel: %v", err)
+	}
+	if err := a.saveAndActivateConfig(blank, true); err != nil {
+		t.Fatalf("save blank: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("测试台") || !tt.HasText("局域网") {
+		t.Fatalf("expected single channel rendered, texts=%q", tt.Texts())
+	}
+
+	// Open and close LAN upload modal cleanly.
+	a.openLANUploadModal()
+	tt.Frame()
+	if a.lanServer == nil || a.lanURL == "" {
+		t.Fatalf("expected LAN upload server started, url=%q err=%q", a.lanURL, a.lanError)
+	}
+	if err := tt.Click("停止并关闭"); err != nil {
+		t.Fatalf("close LAN modal: %v", err)
+	}
+	if a.lanServer != nil || a.lanModalOpen {
+		t.Fatal("expected LAN server stopped and modal closed")
 	}
 }

@@ -214,6 +214,18 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 	m.mu.Lock()
 	m.mainWin = win
 	m.mu.Unlock()
+	m.app.setDispatcher(func(fn func()) {
+		m.mu.Lock()
+		w := m.mainWin
+		m.mu.Unlock()
+		if w != nil {
+			w.Update(fn)
+		}
+	}, func() *mygo.Window {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.mainWin
+	})
 	if m.sidebarItem != nil {
 		m.sidebarItem.SetEnabled(true)
 		m.sidebarItem.SetChecked(!m.app.collapsed)
@@ -226,8 +238,12 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 			m.mainWin = nil
 		}
 		m.mu.Unlock()
-		if closedMain && m.sidebarItem != nil {
-			m.sidebarItem.SetEnabled(false)
+		if closedMain {
+			m.app.setDispatcher(nil, nil)
+			m.app.stopLANUploadServer()
+			if m.sidebarItem != nil {
+				m.sidebarItem.SetEnabled(false)
+			}
 		}
 	})
 	return win

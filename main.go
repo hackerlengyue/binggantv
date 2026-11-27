@@ -1,92 +1,486 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"net/http"
+	"os"
 	"runtime"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"kankan/internal/model"
+	"kankan/internal/parser/m3u"
+	"kankan/internal/source"
+	"kankan/internal/store"
 )
 
-type sampleConfig struct {
-	id    string
-	name  string
-	count int
-}
-
-type sampleCard struct {
-	id        string
-	title     string
-	category  string
-	tag       string
-	latencyMs int
-	favorite  bool
-}
-
 type app struct {
+	store      *store.Store
+	httpClient *http.Client
+
 	activeTab           string
 	activeConfigID      string
 	selectedFilter      string
 	searchQuery         string
-	configs             []sampleConfig
-	cards               []sampleCard
+	configs             []*model.Config
+	favorites           []model.Favorite
+	favoriteKeys        map[string]bool
 	sidebarWidth        float32
 	defaultSidebarWidth float32
 	sidebarSized        bool
 	collapsed           bool
 	onCollapsedChange   func(bool)
+
+	dispatchMu sync.RWMutex
+	dispatchFn func(func())
+	mainWinFn  func() *mygo.Window
+
+	// Async task feedback.
+	busyMessage string
+	noticeText  string
+	noticeError bool
+
+	// Add-config modal state (1-5).
+	addModalOpen     bool
+	addTabIndex      int // 0=remote, 1=local/blank, 2=merge, 3=xtream, 4=stalker
+	formTitle        string
+	formURL          string
+	formHeaders      string
+	formPasteText    string
+	formUsername     string
+	formPassword     string
+	formMAC          string
+	mergeSelectedIDs []string
+	formError        string
+
+	// Add-channel modal state (single / batch).
+	channelModalOpen    bool
+	channelModalCfgID   string
+	channelModalTab     int // 0=single, 1=batch
+	chFormURL           string
+	chFormName          string
+	chFormGroup         string
+	chFormTvgID         string
+	chFormLogo          string
+	chFormBatchText     string
+	channelFormError    string
+
+	// LAN upload modal state.
+	lanModalOpen bool
+	lanServer    *source.LANUploadServer
+	lanURL       string
+	lanStatus    string
+	lanError     string
 }
 
-func defaultSampleConfigs() []sampleConfig {
-	return []sampleConfig{
-		{id: "cfg-1", name: "示例配置 A", count: 120},
-		{id: "cfg-2", name: "示例配置 B", count: 48},
-		{id: "cfg-3", name: "默认配置", count: 48},
-	}
-}
-
-func defaultSampleCards() []sampleCard {
+func defaultDemoConfigs() ([]*model.Config, []model.Favorite) {
 	categories := []string{"分类一", "分类二", "分类三"}
-	latencies := []int{118, 132, 380, 126, 145, 520, 138, 121, 164, 460, 129, 142}
 	const total = 48
-	cards := make([]sampleCard, total)
+	cards := make([]model.Channel, total)
+	favs := make([]model.Favorite, 0, 16)
 	for i := range cards {
-		cards[i] = sampleCard{
-			id:        fmt.Sprintf("item-%d", i+1),
-			title:     fmt.Sprintf("示例项目 %d", i+1),
-			category:  categories[i%len(categories)],
-			tag:       "IPV6",
-			latencyMs: latencies[i%len(latencies)],
-			favorite:  i < 16,
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("示例项目 %d", i+1),
+			model.KeyURL:        fmt.Sprintf("http://[2409:8087::%d]/live/%d.m3u8", i+1, i+1),
+			model.KeyGroupTitle: categories[i%len(categories)],
+			model.KeyTvgID:      fmt.Sprintf("item-%d", i+1),
+			model.KeyChannelKey: fmt.Sprintf("item-%d", i+1),
+		}
+		cards[i] = ch
+		if i < 16 {
+			favs = append(favs, model.Favorite{
+				Key:     ch.Key(),
+				Channel: ch.Clone(),
+				Seq:     i,
+			})
 		}
 	}
-	return cards
+
+	cfg1 := &model.Config{
+		ID:           "cfg-1",
+		Title:        "示例配置 A",
+		Type:         model.ConfigTypeRemote,
+		RemoteURL:    "https://example.com/a.m3u",
+		Channels:     cards,
+		CategoryList: categories,
+		ChannelCount: 120,
+	}
+	cfg2 := &model.Config{
+		ID:           "cfg-2",
+		Title:        "示例配置 B",
+		Type:         model.ConfigTypeLocal,
+		Channels:     cards,
+		CategoryList: categories,
+		ChannelCount: 48,
+	}
+	cfg3 := &model.Config{
+		ID:           "cfg-3",
+		Title:        "默认配置",
+		Type:         model.ConfigTypeRemote,
+		RemoteURL:    "https://example.com/default.m3u",
+		Channels:     cards,
+		CategoryList: categories,
+		ChannelCount: 48,
+		Selected:     true,
+	}
+	return []*model.Config{cfg1, cfg2, cfg3}, favs
 }
 
+// newApp builds an in-memory demo app (used by UI layout/interaction unit tests).
 func newApp() *app {
 	defaultSide := initialSidebarWidth(fallbackWindowWidth)
-	return &app{
+	configs, favs := defaultDemoConfigs()
+	a := &app{
+		httpClient:          source.DefaultHTTPClient(0),
 		activeTab:           "home",
 		activeConfigID:      "cfg-3",
-		selectedFilter:      "全部频道",
-		configs:             defaultSampleConfigs(),
-		cards:               defaultSampleCards(),
+		selectedFilter:      model.FilterAllChannels,
+		configs:             configs,
+		favorites:           favs,
+		favoriteKeys:        make(map[string]bool, len(favs)),
 		sidebarWidth:        defaultSide,
 		defaultSidebarWidth: defaultSide,
 	}
+	a.rebuildFavoriteIndex()
+	return a
 }
 
-func (a *app) activeConfig() sampleConfig {
+// newAppWithStore initializes the production app backed by SQLite persistence.
+func newAppWithStore(st *store.Store) *app {
+	defaultSide := initialSidebarWidth(fallbackWindowWidth)
+	a := &app{
+		store:               st,
+		httpClient:          source.DefaultHTTPClient(0),
+		activeTab:           "home",
+		selectedFilter:      model.FilterAllChannels,
+		favoriteKeys:        make(map[string]bool),
+		sidebarWidth:        defaultSide,
+		defaultSidebarWidth: defaultSide,
+	}
+	a.reloadFromStore()
+	return a
+}
+
+func (a *app) setDispatcher(fn func(func()), winFn func() *mygo.Window) {
+	a.dispatchMu.Lock()
+	a.dispatchFn = fn
+	a.mainWinFn = winFn
+	a.dispatchMu.Unlock()
+}
+
+func (a *app) dispatch(fn func()) {
+	a.dispatchMu.RLock()
+	d := a.dispatchFn
+	a.dispatchMu.RUnlock()
+	if d != nil {
+		d(fn)
+		return
+	}
+	fn()
+}
+
+func (a *app) mainWindow() *mygo.Window {
+	a.dispatchMu.RLock()
+	fn := a.mainWinFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
+}
+
+func (a *app) reloadFromStore() {
+	if a.store == nil {
+		return
+	}
+	if cfgs, err := a.store.ListConfigs(); err == nil {
+		a.configs = cfgs
+	}
+	if favs, err := a.store.ListFavorites(); err == nil {
+		a.favorites = favs
+	}
+	a.rebuildFavoriteIndex()
+
+	// Ensure activeConfigID points to an existing non-archived config if available.
+	if a.findConfigByID(a.activeConfigID) == nil {
+		a.activeConfigID = ""
+		for _, c := range a.configs {
+			if c.Selected && !c.Archive {
+				a.activeConfigID = c.ID
+				break
+			}
+		}
+		if a.activeConfigID == "" {
+			for _, c := range a.configs {
+				if !c.Archive {
+					a.activeConfigID = c.ID
+					break
+				}
+			}
+		}
+	}
+}
+
+func (a *app) rebuildFavoriteIndex() {
+	idx := make(map[string]bool, len(a.favorites))
+	for _, f := range a.favorites {
+		idx[f.Key] = true
+	}
+	a.favoriteKeys = idx
+}
+
+func (a *app) findConfigByID(id string) *model.Config {
 	for _, cfg := range a.configs {
-		if cfg.id == a.activeConfigID {
+		if cfg.ID == id {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func (a *app) activeConfig() *model.Config {
+	if cfg := a.findConfigByID(a.activeConfigID); cfg != nil {
+		return cfg
+	}
+	for _, cfg := range a.configs {
+		if !cfg.Archive {
 			return cfg
 		}
 	}
 	if len(a.configs) > 0 {
 		return a.configs[0]
 	}
-	return sampleConfig{name: "默认配置"}
+	return nil
+}
+
+func (a *app) selectConfig(id string) {
+	a.activeConfigID = id
+	a.selectedFilter = model.FilterAllChannels
+	for _, cfg := range a.configs {
+		cfg.Selected = cfg.ID == id
+	}
+	if a.store != nil {
+		_ = a.store.SelectConfig(id)
+	}
+}
+
+func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
+	if cfg.ID == "" {
+		cfg.ID = store.NewID("cfg")
+	}
+	cfg.Seq = len(a.configs)
+	cfg.NormalizeDefaults()
+	if activate {
+		cfg.Selected = true
+	}
+	if a.store != nil {
+		if err := a.store.SaveConfig(cfg); err != nil {
+			return err
+		}
+		if activate {
+			_ = a.store.SelectConfig(cfg.ID)
+		}
+		a.reloadFromStore()
+		if activate {
+			a.activeConfigID = cfg.ID
+			a.selectedFilter = model.FilterAllChannels
+		}
+		return nil
+	}
+
+	if existing := a.findConfigByID(cfg.ID); existing != nil {
+		*existing = *cfg
+	} else {
+		a.configs = append(a.configs, cfg)
+	}
+	if activate {
+		a.selectConfig(cfg.ID)
+	}
+	return nil
+}
+
+func (a *app) deleteConfig(id string) {
+	if a.store != nil {
+		_ = a.store.DeleteConfig(id)
+		a.reloadFromStore()
+	} else {
+		a.configs = slices.DeleteFunc(a.configs, func(c *model.Config) bool { return c.ID == id })
+		if a.activeConfigID == id {
+			a.activeConfigID = ""
+			if len(a.configs) > 0 {
+				a.activeConfigID = a.configs[0].ID
+			}
+		}
+	}
+	a.selectedFilter = model.FilterAllChannels
+	a.setNotice("已删除配置", false)
+}
+
+func (a *app) toggleArchiveConfig(cfg *model.Config) {
+	cfg.Archive = !cfg.Archive
+	if a.store != nil {
+		_ = a.store.SaveConfig(cfg)
+		a.reloadFromStore()
+	}
+	if cfg.Archive {
+		a.setNotice("已归档「"+cfg.DisplayTitle()+"」", false)
+	} else {
+		a.setNotice("已移出归档「"+cfg.DisplayTitle()+"」", false)
+	}
+}
+
+func (a *app) toggleFavorite(ch model.Channel) {
+	cp := ch.Clone()
+	cp.EnsureKey()
+	key := cp.Key()
+	if a.store != nil {
+		if _, err := a.store.ToggleFavorite(cp); err == nil {
+			a.reloadFromStore()
+		}
+		return
+	}
+	if a.favoriteKeys[key] {
+		a.favorites = slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })
+	} else {
+		a.favorites = append(a.favorites, model.Favorite{Key: key, Channel: cp})
+	}
+	a.rebuildFavoriteIndex()
+}
+
+func (a *app) filterOptionsForActive() []string {
+	opts := []string{model.FilterAllChannels}
+	cfg := a.activeConfig()
+	if cfg == nil {
+		return opts
+	}
+	banned := make(map[string]bool, len(cfg.BanCategoryList))
+	for _, b := range cfg.BanCategoryList {
+		banned[b] = true
+	}
+	for _, cat := range cfg.CategoryList {
+		if !banned[cat] {
+			opts = append(opts, cat)
+		}
+	}
+	return opts
+}
+
+func (a *app) setNotice(msg string, isErr bool) {
+	a.noticeText = msg
+	a.noticeError = isErr
+}
+
+func (a *app) refreshConfigAsync(cfg *model.Config) {
+	if cfg == nil {
+		return
+	}
+	if a.busyMessage != "" {
+		return
+	}
+	targetID := cfg.ID
+	targetTitle := cfg.DisplayTitle()
+	// Snapshot configs for merge refresh off UI thread.
+	cfgCopy := *cfg
+	allCopy := make([]*model.Config, len(a.configs))
+	for i, c := range a.configs {
+		cp := *c
+		allCopy[i] = &cp
+	}
+
+	a.busyMessage = "正在刷新「" + targetTitle + "」..."
+	a.noticeText = ""
+
+	go func() {
+		err := source.RefreshConfig(context.Background(), a.httpClient, &cfgCopy, allCopy)
+		a.dispatch(func() {
+			a.busyMessage = ""
+			if err != nil {
+				if cur := a.findConfigByID(targetID); cur != nil {
+					cur.Invalid = true
+					if a.store != nil {
+						_ = a.store.SaveConfig(cur)
+					}
+				}
+				a.setNotice("刷新失败："+err.Error(), true)
+				return
+			}
+			_ = a.saveAndActivateConfig(&cfgCopy, false)
+			a.setNotice(fmt.Sprintf("已刷新「%s」，共 %d 个频道", cfgCopy.DisplayTitle(), cfgCopy.ChannelCount), false)
+		})
+	}()
+}
+
+func (a *app) importLocalFileDialogAsync() {
+	win := a.mainWindow()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: win,
+			Title:  "选择直播源文件",
+			Filters: []mygo.FileFilter{
+				{Name: "直播源列表", Extensions: []string{"m3u", "m3u8", "txt"}},
+			},
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		cfg, importErr := source.ImportLocalFile(paths[0], "")
+		a.dispatch(func() {
+			if importErr != nil {
+				a.setNotice("导入本地文件失败："+importErr.Error(), true)
+				return
+			}
+			if err := a.saveAndActivateConfig(cfg, true); err != nil {
+				a.setNotice("保存失败："+err.Error(), true)
+				return
+			}
+			a.addModalOpen = false
+			a.setNotice(fmt.Sprintf("已导入本地配置「%s」（%d 个频道）", cfg.DisplayTitle(), cfg.ChannelCount), false)
+		})
+	}()
+}
+
+func (a *app) exportConfigM3UAsync(cfg *model.Config) {
+	if cfg == nil {
+		return
+	}
+	res := &model.PlaylistResult{
+		Channels:      cfg.Channels,
+		Categories:    cfg.CategoryList,
+		URLTvgs:       cfg.URLTvgs,
+		Catchup:       cfg.Catchup,
+		CatchupSource: cfg.CatchupSource,
+	}
+	content := m3u.ExportM3U(res)
+	defaultName := cfg.DisplayTitle() + ".m3u"
+	win := a.mainWindow()
+
+	go func() {
+		outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Parent:      win,
+			Title:       "导出 M3U 播放列表",
+			DefaultPath: defaultName,
+			Filters: []mygo.FileFilter{
+				{Name: "M3U 播放列表", Extensions: []string{"m3u"}},
+			},
+		})
+		if err != nil || strings.TrimSpace(outPath) == "" {
+			return
+		}
+		writeErr := os.WriteFile(outPath, []byte(content), 0o644)
+		a.dispatch(func() {
+			if writeErr != nil {
+				a.setNotice("导出失败："+writeErr.Error(), true)
+				return
+			}
+			a.setNotice("已导出到 "+outPath, false)
+		})
+	}()
 }
 
 func clampSidebarWidth(w float32) float32 {
@@ -149,6 +543,8 @@ func (a *app) view(c *ui.Context) {
 			a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
 		}
 	}
+
+	a.renderModals(c)
 }
 
 func (a *app) renderSidebarToggle(c *ui.Context) {
@@ -196,11 +592,33 @@ func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH flo
 				}
 			})
 
-			ui.Text(c, "我的配置").FontSize(11).Bold().TextColor(t.TextMuted).
-				Margin(18, 0, 6, 8)
+			ui.Row(c).AlignItems(ui.Center).Margin(18, 4, 6, 8).Children(func() {
+				ui.Text(c, "我的配置").FontSize(11).Bold().TextColor(t.TextMuted).Grow(1)
+				addBtn := ui.ButtonBase(c.Key("sidebar-add-cfg")).
+					Size(20, 20).Radius(5).Center().
+					TextColor(t.TextMuted).Label("添加配置").Tooltip("添加配置")
+				if addBtn.Hovered() {
+					addBtn.Background(t.SurfaceHover)
+				}
+				addBtn.Children(func() {
+					ui.Text(c, "+").FontSize(14).Bold()
+				})
+				if addBtn.Clicked() {
+					a.openAddConfigModal(0)
+				}
+			})
+
 			ui.Column(c).Gap(2).Children(func() {
+				hasVisible := false
 				for _, cfg := range a.configs {
+					if cfg.Archive {
+						continue
+					}
+					hasVisible = true
 					a.renderConfigRow(c, cfg)
+				}
+				if !hasVisible {
+					ui.Text(c, "暂无配置，点右上角 + 添加").FontSize(11).TextColor(t.TextMuted).Margin(4, 8)
 				}
 			})
 		})
@@ -249,25 +667,27 @@ func (a *app) renderMainTabRow(c *ui.Context, tab navTab) {
 	}
 }
 
-func (a *app) renderConfigRow(c *ui.Context, cfg sampleConfig) {
+func (a *app) renderConfigRow(c *ui.Context, cfg *model.Config) {
 	t := c.Theme()
-	active := a.activeConfigID == cfg.id
+	active := a.activeConfigID == cfg.ID
 
-	row := ui.ButtonBase(c.Key("cfg-" + cfg.id)).
+	row := ui.ButtonBase(c.Key("cfg-" + cfg.ID)).
 		FillWidth().Padding(6, 8).Radius(8).
-		Justify(ui.Start).AlignItems(ui.Center).Gap(9).Label(cfg.name)
+		Justify(ui.Start).AlignItems(ui.Center).Gap(9).Label(cfg.DisplayTitle())
 	if row.Hovered() {
 		row.Background(t.SurfaceHover)
 	}
 	row.Children(func() {
 		dotColor := t.TextMuted.Alpha(0.5)
-		if active {
+		if cfg.Invalid {
+			dotColor = ui.Hex("#f59e0b")
+		} else if active {
 			dotColor = ui.Hex("#ef4444")
 		}
 		ui.Box(c).Size(8, 8).Radius(999).Shrink(0).Background(dotColor)
 		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-			ui.Text(c, cfg.name).FontSize(12).Bold().SingleLine()
-			ui.Text(c, fmt.Sprintf("共 %d 个频道", cfg.count)).
+			ui.Text(c, cfg.DisplayTitle()).FontSize(12).Bold().SingleLine()
+			ui.Text(c, fmt.Sprintf("共 %d 个频道", cfg.ChannelCount)).
 				FontSize(10).TextColor(t.TextMuted).SingleLine()
 		})
 		if active {
@@ -275,7 +695,7 @@ func (a *app) renderConfigRow(c *ui.Context, cfg sampleConfig) {
 		}
 	})
 	if row.Clicked() {
-		a.activeConfigID = cfg.id
+		a.selectConfig(cfg.ID)
 		if a.activeTab != "home" {
 			a.activeTab = "home"
 		}
@@ -305,11 +725,15 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 			}
 
 			if a.activeTab == "home" {
-				ui.Column(c).Gap(2).Shrink(0).Children(func() {
-					ui.Text(c, cfg.name).FontSize(12).Bold().SingleLine()
-					ui.Text(c, fmt.Sprintf("共%d个频道", cfg.count)).
-						FontSize(12).TextColor(t.TextMuted).SingleLine()
-				})
+				if cfg != nil {
+					ui.Column(c).Gap(2).Shrink(0).Children(func() {
+						ui.Text(c, cfg.DisplayTitle()).FontSize(12).Bold().SingleLine()
+						ui.Text(c, fmt.Sprintf("共%d个频道", cfg.ChannelCount)).
+							FontSize(12).TextColor(t.TextMuted).SingleLine()
+					})
+				} else {
+					ui.Text(c, "未选择配置").FontSize(13).Bold().SingleLine()
+				}
 				ui.Spacer(c)
 				a.renderToolbarControls(c)
 			} else {
@@ -319,14 +743,48 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 		})
 		ui.Divider(c)
 
+		if a.busyMessage != "" || a.noticeText != "" {
+			a.renderStatusBanner(c)
+		}
+
 		ui.Scroll(c.Key("content-scroll-" + a.activeTab)).Grow(1).Children(func() {
 			a.renderTabBody(c)
 		})
 	})
 }
 
+func (a *app) renderStatusBanner(c *ui.Context) {
+	t := c.Theme()
+	msg := a.busyMessage
+	bg := t.Surface
+	fg := t.Text
+	if msg == "" {
+		msg = a.noticeText
+		if a.noticeError {
+			bg = ui.Hex("#ef4444").Alpha(0.14)
+			fg = ui.Hex("#dc2626")
+		} else {
+			bg = ui.Hex("#22c55e").Alpha(0.14)
+			fg = ui.Hex("#15803d")
+		}
+	}
+	ui.Row(c.Key("status-banner")).Padding(7, 18).AlignItems(ui.Center).Gap(10).Background(bg).Children(func() {
+		ui.Text(c, msg).FontSize(12).TextColor(fg).Grow(1)
+		if a.busyMessage == "" {
+			if ui.Button(c.Key("dismiss-banner"), "关闭").Clicked() {
+				a.noticeText = ""
+			}
+		}
+	})
+	ui.Divider(c)
+}
+
 func (a *app) renderToolbarControls(c *ui.Context) {
 	t := c.Theme()
+	opts := a.filterOptionsForActive()
+	if !slices.Contains(opts, a.selectedFilter) {
+		a.selectedFilter = model.FilterAllChannels
+	}
 
 	sel := ui.SelectBase(c.Key("filter-select"), &a.selectedFilter)
 	sel.Trigger.Height(30).Padding(0, 10).Radius(7).Gap(7).AlignItems(ui.Center).
@@ -336,10 +794,10 @@ func (a *app) renderToolbarControls(c *ui.Context) {
 		ui.Icon(c, iconChevronDown).Size(12, 12).TextColor(t.TextMuted)
 	})
 	sel.Popup(func(panel ui.Element) {
-		panel.Margin(4, 0, 0, 0).Padding(4).Radius(9).MinWidth(120).
+		panel.Margin(4, 0, 0, 0).Padding(4).Radius(9).MinWidth(130).
 			Background(t.Background).Border(1, t.Border).
 			Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.14))
-		for _, opt := range filterOptions {
+		for _, opt := range opts {
 			item := sel.Item(opt).Padding(6, 10).Radius(6).AlignItems(ui.Center)
 			if item.Highlighted() {
 				item.Background(t.Accent).TextColor(t.AccentText)
@@ -352,13 +810,17 @@ func (a *app) renderToolbarControls(c *ui.Context) {
 
 	refresh := ui.ButtonBase(c.Key("toolbar-refresh")).
 		Size(30, 30).Radius(7).Center().
-		TextColor(t.TextMuted).Label("刷新").Tooltip("刷新")
+		TextColor(t.TextMuted).Label("刷新").Tooltip("刷新当前配置").
+		Disabled(a.busyMessage != "" || a.activeConfig() == nil)
 	if refresh.Hovered() {
 		refresh.Background(t.SurfaceHover)
 	}
 	refresh.Children(func() {
 		ui.Icon(c, iconRefresh).Size(16, 16)
 	})
+	if refresh.Clicked() {
+		a.refreshConfigAsync(a.activeConfig())
+	}
 
 	ui.SearchField(c.Key("toolbar-search"), &a.searchQuery).Placeholder("搜索").Label("搜索").Width(190)
 }
@@ -368,7 +830,17 @@ func main() {
 		return
 	}
 
-	a := newApp()
+	dbPath, err := store.DefaultDBPath()
+	if err != nil {
+		log.Fatalf("resolve db path: %v", err)
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	a := newAppWithStore(st)
 	wm := &windowManager{app: a}
 	a.onCollapsedChange = wm.syncSidebarMenu
 	wm.setupMenu()
@@ -392,4 +864,5 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+	a.stopLANUploadServer()
 }
