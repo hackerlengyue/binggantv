@@ -1,0 +1,651 @@
+package dlna
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestBuildMSearchPacket(t *testing.T) {
+	want := "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\n" +
+		"MX: 3\r\nST: urn:schemas-upnp-org:service:AVTransport:1\r\nUSER-AGENT: test/1\r\n\r\n"
+	if got := string(BuildMSearchPacket(avTransportType, 3, "test/1")); got != want {
+		t.Fatalf("packet = %q, want %q", got, want)
+	}
+}
+
+func TestParseDeviceDescription(t *testing.T) {
+	location := "http://192.0.2.10:8080/upnp/description.xml"
+	body := `<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+		<friendlyName> TV &amp; Box </friendlyName><UDN>uuid:box</UDN><manufacturer>Maker</manufacturer><modelName>Model</modelName>
+		<serviceList><service><serviceType>` + avTransportType + `</serviceType><controlURL>./transport?i=0&amp;j=1</controlURL></service>
+		<service><serviceType>` + renderingControlType + `</serviceType><controlURL>https://192.0.2.11/render</controlURL></service></serviceList>
+		</device></root>`
+	dev, err := ParseDeviceDescription(location, []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dev.ID != "uuid:box" || dev.FriendlyName != "TV & Box" || dev.Manufacturer != "Maker" ||
+		dev.ModelName != "Model" || dev.Location != location || dev.LastSeen.IsZero() ||
+		dev.AVTransportURL != "http://192.0.2.10:8080/upnp/transport?i=0&j=1" ||
+		dev.RenderingControlURL != "https://192.0.2.11/render" {
+		t.Fatalf("unexpected description: %+v", dev)
+	}
+
+	embedded := strings.Replace(body, "<device>", "<URLBase>http://192.0.2.12/base/</URLBase><device><deviceList><device>", 1)
+	embedded = strings.Replace(embedded, "</device></root>", "</device></deviceList></device></root>", 1)
+	dev, err = ParseDeviceDescription(location, []byte(embedded))
+	if err != nil || dev.AVTransportURL != "http://192.0.2.12/base/transport?i=0&j=1" {
+		t.Fatalf("embedded device = %+v, %v", dev, err)
+	}
+
+	for _, bad := range []string{"<root>", "<root><device/></root>", strings.Replace(body, "./transport", "file:///transport", 1)} {
+		if _, err := ParseDeviceDescription(location, []byte(bad)); err == nil {
+			t.Fatalf("accepted invalid description %q", bad)
+		}
+	}
+}
+
+func TestBuildDIDLLite(t *testing.T) {
+	title := `News & <Sports> "live" '频道'`
+	const wantHTTP = "http-get:*:video/*:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+	const wantRTSP = "rtsp-rtp-udp:*:video/*:*"
+	for _, tc := range []struct {
+		url      string
+		protocol string
+	}{
+		{"https://example.test/live?a=1&b=2", wantHTTP},
+		{"http://example.test/live", wantHTTP},
+		{"rtsp://example.test/live?a=1&b=2", wantRTSP},
+		{"RTP://239.10.0.1:1234", wantRTSP},
+		{"udp://239.10.0.1:1234", wantRTSP},
+	} {
+		t.Run(tc.url, func(t *testing.T) {
+			body := BuildDIDLLite(title, tc.url)
+			var didl struct {
+				XMLName xml.Name `xml:"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/ DIDL-Lite"`
+				Item    struct {
+					ID         string `xml:"id,attr"`
+					ParentID   string `xml:"parentID,attr"`
+					Restricted string `xml:"restricted,attr"`
+					Title      string `xml:"http://purl.org/dc/elements/1.1/ title"`
+					Creator    string `xml:"http://purl.org/dc/elements/1.1/ creator"`
+					Class      string `xml:"urn:schemas-upnp-org:metadata-1-0/upnp/ class"`
+					Resource   struct {
+						Protocol string `xml:"protocolInfo,attr"`
+						URL      string `xml:",chardata"`
+					} `xml:"res"`
+				} `xml:"item"`
+			}
+			if err := xml.Unmarshal([]byte(body), &didl); err != nil {
+				t.Fatal(err)
+			}
+			item := didl.Item
+			if item.Title != title || item.Creator != "APTV" || item.Class != "object.item.videoItem" ||
+				item.ID != "f-0" || item.ParentID != "0" || item.Restricted != "0" ||
+				item.Resource.Protocol != tc.protocol || item.Resource.URL != tc.url {
+				t.Fatalf("unexpected DIDL-Lite: %s", body)
+			}
+		})
+	}
+}
+
+func TestControllerReceiverRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	events := make(chan ReceivedMedia, 16)
+	dev, receiver := startTestReceiver(t, func(event ReceivedMedia) { events <- event })
+	client := NewClient(nil)
+	controller := NewController(client)
+	if status := controller.Status(); status.State != CastIdle {
+		t.Fatalf("initial status = %+v", status)
+	}
+
+	devices, err := discoverAt(ctx, nil, time.Second, receiver.SSDPAddress(), nil)
+	if err != nil || len(devices) != 1 || devices[0].ID != dev.ID {
+		t.Fatalf("SSDP discovery: %+v, %v", devices, err)
+	}
+	dev = devices[0]
+	title := "体育 & 新闻 <HD>"
+	stream := "https://example.test/live?a=1&b=2"
+	if err := controller.Cast(ctx, dev, title, stream, nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if status := controller.Status(); status != (CastStatus{
+		State: CastCasting, DeviceID: dev.ID, DeviceName: dev.FriendlyName, StreamURL: stream,
+	}) {
+		t.Fatalf("casting status = %+v", status)
+	}
+
+	assertTransport := func(want string) {
+		t.Helper()
+		response, err := client.call(ctx, dev.AVTransportURL, avTransportType, "GetTransportInfo", instanceZero)
+		if err != nil || !strings.Contains(response, soapArgument("CurrentTransportState", want)) {
+			t.Fatalf("transport = %s, %v; want %s", response, err, want)
+		}
+	}
+	assertTransport("PLAYING")
+	if err := controller.Pause(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertTransport("PAUSED_PLAYBACK")
+	target := time.Hour + 2*time.Minute + 3*time.Second
+	if err := controller.Seek(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if position, err := client.GetPositionInfo(ctx, dev.AVTransportURL); err != nil ||
+		position != (PositionInfo{RelTime: target, TrackURI: stream}) {
+		t.Fatalf("position = %+v, %v", position, err)
+	}
+	if err := controller.SetVolume(ctx, 42); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.SetMute(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertTransport("STOPPED")
+	if status := controller.Status(); status.State != CastIdle || status.DeviceID != "" {
+		t.Fatalf("stop status = %+v", status)
+	}
+
+	want := []string{"SetAVTransportURI", "Play", "Pause", "Seek", "SetVolume", "SetMute", "Play", "Stop"}
+	if len(events) != len(want) {
+		t.Fatalf("received %d events, want %d", len(events), len(want))
+	}
+	for _, action := range want {
+		event := <-events
+		if event.Action != action || event.Title != title || event.URL != stream {
+			t.Fatalf("event = %+v, want action %s and original media", event, action)
+		}
+		if action == "Seek" && event.Position != target {
+			t.Fatalf("seek position = %s, want %s", event.Position, target)
+		}
+		if action == "SetVolume" && event.Volume != 42 {
+			t.Fatalf("volume = %d, want 42", event.Volume)
+		}
+		if action == "SetMute" && !event.Muted {
+			t.Fatal("mute event did not set muted")
+		}
+	}
+}
+
+func TestSOAPClient(t *testing.T) {
+	type received struct {
+		action string
+		body   string
+	}
+	requests := make(chan received, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := readXMLBody(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requests <- received{r.Header.Get("SOAPAction"), string(body)}
+		switch r.Header.Get("SOAPAction") {
+		case `"` + avTransportType + `#GetPositionInfo"`:
+			writeXML(w, http.StatusOK, BuildSOAPEnvelope(avTransportType, "GetPositionInfoResponse",
+				"<TrackDuration>25:00:00</TrackDuration><RelTime>02:03:04.125</RelTime><TrackURI>rtsp://example.test/stream</TrackURI>"))
+		case `"` + avTransportType + `#Pause"`:
+			writeSOAPFault(w, 701, "Transition not available")
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(server.Client())
+	if err := client.SetNextAVTransportURI(t.Context(), server.URL, "rtsp://example.test/stream?a=1&b=2", "Next & Live"); err != nil {
+		t.Fatal(err)
+	}
+	next := <-requests
+	if next.action != `"`+avTransportType+`#SetNextAVTransportURI"` || !strings.Contains(next.body, "http://schemas.xmlsoap.org/soap/encoding/") {
+		t.Fatalf("unexpected SOAP action: %+v", next)
+	}
+	message, err := decodeSOAP([]byte(next.body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := decodeArguments(message.Inner)
+	if err != nil || args["InstanceID"] != "0" || args["NextURI"] != "rtsp://example.test/stream?a=1&b=2" ||
+		metadataTitle(args["NextURIMetaData"]) != "Next & Live" {
+		t.Fatalf("invalid SetNextAVTransportURI arguments: %+v, %v", args, err)
+	}
+	position, err := client.GetPositionInfo(t.Context(), server.URL)
+	if err != nil || position != (PositionInfo{25 * time.Hour, 2*time.Hour + 3*time.Minute + 4125*time.Millisecond, "rtsp://example.test/stream"}) {
+		t.Fatalf("position = %+v, %v", position, err)
+	}
+
+	err = client.Pause(t.Context(), server.URL)
+	var fault *SOAPFault
+	if !errors.As(err, &fault) || fault.Code != 701 || fault.Description != "Transition not available" {
+		t.Fatalf("expected UPnP fault, got %v", err)
+	}
+}
+
+func TestEnhancedCastLifetimeAndFallback(t *testing.T) {
+	dev, _ := startTestReceiver(t, nil)
+	controller := NewController(nil)
+	t.Cleanup(func() { _ = controller.Stop(context.Background()) })
+	raw := "rtsp://example.test/live"
+	lan := "http://192.0.2.20:9000/local.m3u8"
+	headers := map[string]string{"User-Agent": "Cast UA"}
+	caller, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var relayContext context.Context
+	var stopped atomic.Int32
+	relay := func(ctx context.Context, url string, relayHeaders map[string]string) (string, func(), error) {
+		relayContext = ctx
+		if status := controller.Status(); status.State != CastPreparing {
+			t.Errorf("relay startup status = %+v", status)
+		}
+		if url != raw || relayHeaders["User-Agent"] != "Cast UA" {
+			t.Errorf("relay got %q, %v", url, relayHeaders)
+		}
+		delete(relayHeaders, "User-Agent")
+		return lan, func() { stopped.Add(1) }, nil
+	}
+	if err := controller.Cast(caller, dev, "Enhanced", raw, headers, true, relay); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if relayContext.Err() != nil || stopped.Load() != 0 || headers["User-Agent"] != "Cast UA" {
+		t.Fatal("active relay was canceled early or input headers were modified")
+	}
+	if status := controller.Status(); !status.Enhanced || status.StreamURL != lan || status.Warning != "" {
+		t.Fatalf("enhanced status = %+v", status)
+	}
+	if err := controller.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if stopped.Load() != 1 || !errors.Is(relayContext.Err(), context.Canceled) {
+		t.Fatalf("cleanup count = %d, relay context = %v", stopped.Load(), relayContext.Err())
+	}
+
+	failingRelay := func(context.Context, string, map[string]string) (string, func(), error) {
+		return "", func() { stopped.Add(1) }, errors.New("relay failed to start")
+	}
+	if err := controller.Cast(t.Context(), dev, "Fallback", raw, nil, true, failingRelay); err != nil {
+		t.Fatal(err)
+	}
+	if status := controller.Status(); status.Enhanced || status.StreamURL != raw ||
+		!strings.Contains(status.Warning, "增强投屏启动失败") || !strings.Contains(status.Warning, nonHTTPWarning) || stopped.Load() != 2 {
+		t.Fatalf("fallback status = %+v, cleanup count = %d", status, stopped.Load())
+	}
+	if err := controller.Cast(t.Context(), dev, "Plain", raw, nil, false, relay); err != nil {
+		t.Fatal(err)
+	}
+	if status := controller.Status(); status.Enhanced || status.Warning != nonHTTPWarning {
+		t.Fatalf("direct cast status = %+v", status)
+	}
+}
+
+func TestSupersededCastRequest(t *testing.T) {
+	dev, _ := startTestReceiver(t, nil)
+	controller := NewController(nil)
+	t.Cleanup(func() { _ = controller.Stop(context.Background()) })
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	first := make(chan error, 1)
+	var stopped atomic.Int32
+	go func() {
+		first <- controller.Cast(t.Context(), dev, "First", "rtsp://example.test/first", nil, true,
+			func(ctx context.Context, _ string, _ map[string]string) (string, func(), error) {
+				started <- ctx
+				<-release
+				return "http://example.test/old-relay", func() { stopped.Add(1) }, nil
+			})
+	}()
+	relayCtx := receive(t, started)
+	if err := controller.Cast(t.Context(), dev, "Second", "http://example.test/second", nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, relayCtx.Done())
+	close(release)
+	if err := receive(t, first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first cast returned %v", err)
+	}
+	if status := controller.Status(); status.State != CastCasting || status.StreamURL != "http://example.test/second" ||
+		status.Error != "" || stopped.Load() != 1 {
+		t.Fatalf("new cast status = %+v, stale cleanup count = %d", status, stopped.Load())
+	}
+}
+
+func TestSupersededCastStopsOldDeviceBeforeSendingNewURI(t *testing.T) {
+	controller := NewController(nil)
+	ctx := t.Context()
+	actions := make(chan string, 8)
+	started := make(chan struct{})
+	var plays atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPAction"), `"`), "#")
+		actions <- action
+		if action == "Play" && plays.Add(1) == 1 {
+			close(started)
+			// Read the request body so net/http can observe the client closing
+			// its connection while this command is in progress.
+			_, _ = readXMLBody(r.Body)
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	defer controller.Stop(context.Background())
+	dev := Device{ID: "uuid:superseded-soap", AVTransportURL: server.URL}
+	first := make(chan error, 1)
+	go func() {
+		first <- controller.Cast(ctx, dev, "First", "http://example.test/one", nil, false, nil)
+	}()
+	receive(t, started)
+	if status := controller.Status(); status.State != CastConnecting {
+		t.Fatalf("first cast status = %+v", status)
+	}
+	if err := controller.Cast(ctx, dev, "Second", "http://example.test/two", nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(t, first); !errors.Is(err, context.Canceled) {
+		t.Fatalf("first cast returned %v", err)
+	}
+	for _, want := range []string{"SetAVTransportURI", "Play", "Stop", "SetAVTransportURI", "Play"} {
+		if got := receive(t, actions); got != want {
+			t.Fatalf("action = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestControllerClaimAndFailedCastRollback(t *testing.T) {
+	dev, _ := startTestReceiver(t, nil)
+	controller, other := NewController(nil), NewController(nil)
+	t.Cleanup(func() { _ = controller.Stop(context.Background()); _ = other.Stop(context.Background()) })
+	if err := controller.Cast(t.Context(), dev, "One", "http://example.test/one", nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	err := other.Cast(t.Context(), dev, "Two", "http://example.test/two", nil, false, nil)
+	if status := other.Status(); !errors.Is(err, ErrDeviceClaimed) || status.State != CastIdle || status.Error == "" {
+		t.Fatalf("second controller: %+v, %v", status, err)
+	}
+	if err := controller.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	actions := make(chan string, 4)
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := r.Header.Get("SOAPAction")
+		actions <- header
+		if strings.HasSuffix(header, `#Play"`) {
+			writeSOAPFault(w, 701, "Transition not available")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer failing.Close()
+	backend := dev
+	backend.AVTransportURL = failing.URL
+	var cleaned atomic.Int32
+	err = controller.Cast(t.Context(), backend, "Failure", "http://example.test/live", nil, true,
+		func(context.Context, string, map[string]string) (string, func(), error) {
+			return "http://example.test/relay", func() { cleaned.Add(1) }, nil
+		})
+	var fault *SOAPFault
+	status := controller.Status()
+	if !errors.As(err, &fault) || status.State != CastIdle || status.Error != castFailure || cleaned.Load() != 1 {
+		t.Fatalf("rollback: err=%v status=%+v cleanup=%d", err, status, cleaned.Load())
+	}
+	for _, action := range []string{"SetAVTransportURI", "Play", "Stop"} {
+		if got := receive(t, actions); got != `"`+avTransportType+"#"+action+`"` {
+			t.Fatalf("action = %q, want %s", got, action)
+		}
+	}
+	if err := other.Cast(t.Context(), dev, "Two", "http://example.test/two", nil, false, nil); err != nil {
+		t.Fatalf("claim was not released after rollback: %v", err)
+	}
+}
+
+func TestReceiverRejectsLocalFileURI(t *testing.T) {
+	var callbacks atomic.Int32
+	dev, _ := startTestReceiver(t, func(ReceivedMedia) { callbacks.Add(1) })
+	err := NewClient(nil).SetAVTransportURI(t.Context(), dev.AVTransportURL, "file:///local/media", "Local file")
+	var fault *SOAPFault
+	if !errors.As(err, &fault) || fault.Code != 714 || callbacks.Load() != 0 {
+		t.Fatalf("local URI: got %v and %d callbacks", err, callbacks.Load())
+	}
+}
+
+func TestReceiverSSDPBindErrorKeepsHTTP(t *testing.T) {
+	addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:1900")
+	if err != nil {
+		t.Fatal(err)
+	}
+	occupied, err := net.ListenUDP("udp4", addr)
+	if err != nil {
+		if !isAddressInUse(err) {
+			t.Skipf("port 1900 unavailable for test: %v", err)
+		}
+	} else {
+		defer occupied.Close()
+	}
+	receiver := &Receiver{ListenAddr: "127.0.0.1:0", SSDPAddr: addr.String()}
+	defer receiver.Stop()
+	httpAddr, err := receiver.Start(t.Context())
+	if !errors.Is(err, ErrSSDPPortInUse) || httpAddr == "" || receiver.SSDPAddress() != "" {
+		t.Fatalf("Start = %q, %v", httpAddr, err)
+	}
+	if _, err := fetchDescription(t.Context(), http.DefaultClient, "http://"+httpAddr+descriptionPath); err != nil {
+		t.Fatalf("HTTP fallback: %v", err)
+	}
+}
+
+func TestDiscoverDeduplicatesAndSorts(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		fmt.Fprintf(w, "<root><device><UDN>uuid:%s</UDN><friendlyName>%s</friendlyName><serviceList>"+
+			"<service><serviceType>%s</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>", name, name, avTransportType)
+	}))
+	defer server.Close()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var targetsMu sync.Mutex
+	var targets []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		buffer := make([]byte, 2048)
+		for range 2 {
+			n, sender, err := conn.ReadFromUDP(buffer)
+			if err != nil {
+				return
+			}
+			_, header, err := readSSDPPacket(buffer[:n])
+			if err != nil {
+				return
+			}
+			targetsMu.Lock()
+			targets = append(targets, header.Get("ST"))
+			targetsMu.Unlock()
+			for _, suffix := range []string{"/Zebra", "/alpha", "/Zebra"} {
+				response := "HTTP/1.1 200 OK\r\nlocation: " + server.URL + suffix + "\r\n\r\n"
+				_, _ = conn.WriteToUDP([]byte(response), sender)
+			}
+		}
+	}()
+
+	devices, err := discoverAt(ctx, server.Client(), time.Second, conn.LocalAddr().String(), nil)
+	receive(t, done)
+	targetsMu.Lock()
+	defer targetsMu.Unlock()
+	if err != nil || calls.Load() != 2 || len(devices) != 2 ||
+		devices[0].FriendlyName != "alpha" || devices[1].FriendlyName != "Zebra" ||
+		!slices.Equal(targets, []string{avTransportType, mediaRendererType}) {
+		t.Fatalf("devices = %+v, %v; requests = %d; targets = %v", devices, err, calls.Load(), targets)
+	}
+}
+
+func TestDiscoverOnSelectedMulticastInterface(t *testing.T) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Skipf("cannot list interfaces: %v", err)
+	}
+	var interfaces []ssdpInterface
+	for _, iface := range ifaces {
+		const flags = net.FlagUp | net.FlagLoopback | net.FlagMulticast
+		if iface.Flags&flags == flags {
+			interfaces = append(interfaces, ssdpInterface{device: iface, ip: [4]byte{127, 0, 0, 1}})
+			break
+		}
+	}
+	if len(interfaces) == 0 {
+		t.Skip("no multicast-capable loopback")
+	}
+	sockets, err := listenSSDP("239.255.255.250:0", interfaces)
+	if err != nil {
+		t.Skipf("cannot join multicast on loopback: %v", err)
+	}
+	socket := sockets[0]
+	defer socket.conn.Close()
+	target := socket.conn.LocalAddr().(*net.UDPAddr)
+	destination := (&net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: target.Port}).String()
+
+	dev, receiver := startTestReceiver(t, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		receiver.run.serveSSDP(socket)
+	}()
+	defer func() {
+		_ = socket.conn.Close()
+		receive(t, done)
+	}()
+	devices, err := discoverAt(t.Context(), nil, time.Second, destination, interfaces)
+	if err != nil || len(devices) != 1 || devices[0].ID != dev.ID {
+		t.Fatalf("multicast discovery on %s: %+v, %v", interfaces[0].device.Name, devices, err)
+	}
+}
+
+func TestConcurrentControlsAndLifecycle(t *testing.T) {
+	ctx := t.Context()
+	var events atomic.Int32
+	dev, receiver := startTestReceiver(t, func(ReceivedMedia) { events.Add(1) })
+	controller := NewController(nil)
+	const stream = "http://example.test/live"
+	t.Cleanup(func() { _ = controller.Stop(context.Background()) })
+	if err := controller.Cast(ctx, dev, "Concurrent", stream, nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			for range 5 {
+				err := controller.Cast(ctx, dev, "Concurrent", stream, nil, false, nil)
+				if err != nil && !errors.Is(err, context.Canceled) {
+					t.Error(err)
+				}
+				for _, action := range []func(context.Context) error{controller.Play, controller.Pause, controller.Stop} {
+					err := action(ctx)
+					if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrNoActiveCast) {
+						t.Error(err)
+					}
+				}
+				_ = controller.Status()
+			}
+		})
+	}
+	workers.Wait()
+	if err := controller.Stop(ctx); err != nil || controller.Status().State != CastIdle || events.Load() < 2 {
+		t.Fatalf("stop = %v, status = %+v, events = %d", err, controller.Status(), events.Load())
+	}
+
+	if err := receiver.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	addr, err := receiver.Start(runCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := fetchDescription(ctx, http.DefaultClient, "http://"+addr+descriptionPath)
+	if err != nil || restarted.ID != dev.ID {
+		t.Fatalf("restarted device = %+v, %v", restarted, err)
+	}
+	cancel()
+	wait := time.NewTimer(3 * time.Second)
+	defer wait.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for receiver.SSDPAddress() != "" {
+		select {
+		case <-wait.C:
+			t.Fatal("receiver did not stop after context cancellation")
+		case <-tick.C:
+		}
+	}
+}
+
+func startTestReceiver(t *testing.T, onReceive func(ReceivedMedia)) (Device, *Receiver) {
+	t.Helper()
+	receiver := &Receiver{
+		FriendlyName: "Receiver & TV",
+		ListenAddr:   "127.0.0.1:0",
+		SSDPAddr:     "127.0.0.1:0",
+		OnReceive:    onReceive,
+	}
+	t.Cleanup(func() {
+		if err := receiver.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	addr, err := receiver.Start(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, err := fetchDescription(t.Context(), http.DefaultClient, "http://"+addr+descriptionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return *dev, receiver
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for result")
+		var zero T
+		return zero
+	}
+}

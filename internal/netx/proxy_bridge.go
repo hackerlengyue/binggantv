@@ -1,0 +1,639 @@
+package netx
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+// DynamicProxyBridge routes each local HTTP proxy request through the resolver.
+// Redirects and CONNECT tunnels are resolved independently of the initial URL.
+type DynamicProxyBridge struct {
+	loopbackProxy
+	// SuppressInterimResponses lets clients that cannot parse 1xx receive only
+	// the final response. Set it before Start.
+	SuppressInterimResponses bool
+	routeFunc                func(*http.Request) (*url.URL, error)
+	dialer                   net.Dialer
+	proxyTLSConfig           tls.Config
+}
+
+// Bridge timeouts are variables so tests can exercise expiry without real delays.
+var (
+	// proxyBridgeRequestHeaderTimeout bounds reading the local client's request headers.
+	proxyBridgeRequestHeaderTimeout = 15 * time.Second
+	// proxyBridgeDialTimeout bounds the TCP connect to a target or an upstream proxy.
+	proxyBridgeDialTimeout = 10 * time.Second
+	// proxyBridgeRouteTimeout bounds routing, dialing, an upstream CONNECT handshake and
+	// reading the upstream response headers. Established tunnels and bodies outlive it.
+	proxyBridgeRouteTimeout = 15 * time.Second
+	// proxyBridgeUpstreamTimeout bounds how long one blocked upstream Write may wait for
+	// the upstream to accept the request, and how long the response headers may take.
+	proxyBridgeUpstreamTimeout = 15 * time.Second
+	// proxyBridgeRequestBodyIdleTimeout bounds how long the local client may stall while
+	// sending its request body. A body that keeps making progress is never cut off.
+	proxyBridgeRequestBodyIdleTimeout = 15 * time.Second
+	// proxyBridgeResponseBodyIdleTimeout bounds how long an upstream HTTP response body
+	// may remain completely silent before the bridge closes it.
+	proxyBridgeResponseBodyIdleTimeout = 60 * time.Second
+	// proxyBridgeTunnelDrainTimeout bounds how long the surviving direction of a CONNECT
+	// tunnel may keep running after the other direction ended with EOF.
+	proxyBridgeTunnelDrainTimeout = 60 * time.Second
+	// proxyBridgeMaxHeaderBytes caps the request-line/status-line + header section read
+	// from local clients or upstream servers before body/tunnel streaming begins.
+	proxyBridgeMaxHeaderBytes int64 = 1 << 20
+	// proxyBridgeDefaultTLSRootCAs is nil in production (using system root CAs) and may
+	// be overridden in tests to trust an ephemeral local TLS proxy certificate.
+	proxyBridgeDefaultTLSRootCAs *x509.CertPool
+)
+
+var errProxyBridgeHeaderTooLarge = errors.New("proxy header exceeds limit")
+
+// proxyBridgeHeaderLimiter caps bytes read while parsing an HTTP head, then switches
+// to pass-through mode so bodies and CONNECT tunnels can stream without bound.
+type proxyBridgeHeaderLimiter struct {
+	r         io.Reader
+	remaining int64
+	unlimited bool
+	exceeded  bool
+}
+
+func newProxyBridgeHeaderLimiter(r io.Reader, limit int64) *proxyBridgeHeaderLimiter {
+	return &proxyBridgeHeaderLimiter{r: r, remaining: limit}
+}
+
+func (l *proxyBridgeHeaderLimiter) Read(p []byte) (int, error) {
+	if l.unlimited || l.remaining < 0 {
+		return l.r.Read(p)
+	}
+	if l.remaining == 0 {
+		l.exceeded = true
+		return 0, errProxyBridgeHeaderTooLarge
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+func NewDynamicProxyBridge(routeFunc func(*http.Request) (*url.URL, error)) *DynamicProxyBridge {
+	return &DynamicProxyBridge{
+		routeFunc:      routeFunc,
+		dialer:         net.Dialer{Timeout: proxyBridgeDialTimeout},
+		proxyTLSConfig: tls.Config{MinVersion: tls.VersionTLS12, RootCAs: proxyBridgeDefaultTLSRootCAs},
+	}
+}
+
+// Start opens the local listener and returns its HTTP proxy URL.
+func (b *DynamicProxyBridge) Start() (string, error) {
+	return b.start(b.handleClient)
+}
+
+func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.Conn) {
+	_ = client.SetReadDeadline(time.Now().Add(proxyBridgeRequestHeaderTimeout))
+	clientLimiter := newProxyBridgeHeaderLimiter(client, proxyBridgeMaxHeaderBytes)
+	clientReader := bufio.NewReader(clientLimiter)
+	req, err := http.ReadRequest(clientReader)
+	if err != nil {
+		// A client that waited gets a definitive answer; a client that left silently gets nothing.
+		switch {
+		case errors.Is(err, io.EOF):
+		case clientLimiter.exceeded || errors.Is(err, errProxyBridgeHeaderTooLarge):
+			proxyBridgeWriteStatus(client, "431 Request Header Fields Too Large")
+		case proxyBridgeIsTimeout(err):
+			proxyBridgeWriteStatus(client, "408 Request Timeout")
+		default:
+			proxyBridgeWriteStatus(client, "400 Bad Request")
+		}
+		return
+	}
+	clientLimiter.unlimited = true
+	_ = client.SetReadDeadline(time.Time{})
+
+	if req.ProtoMajor != 1 || (req.ProtoMinor != 0 && req.ProtoMinor != 1) {
+		proxyBridgeWriteStatus(client, "400 Bad Request")
+		return
+	}
+
+	connect := req.Method == http.MethodConnect
+	targetURL := *req.URL
+	if connect {
+		targetURL.Scheme = "https"
+		if targetURL.Path != "" || targetURL.RawQuery != "" || targetURL.User != nil {
+			proxyBridgeWriteStatus(client, "400 Bad Request")
+			return
+		}
+	}
+	if targetURL.Hostname() == "" || (!connect && targetURL.Scheme != "http") {
+		proxyBridgeWriteStatus(client, "400 Bad Request")
+		return
+	}
+	if _, present, valid := proxyPort(targetURL.Host); present && !valid {
+		proxyBridgeWriteStatus(client, "400 Bad Request")
+		return
+	}
+	target := proxyTCPAddr(&targetURL)
+	if strings.IndexFunc(target, unicode.IsControl) >= 0 {
+		proxyBridgeWriteStatus(client, "400 Bad Request")
+		return
+	}
+	targetURL.Host = target
+	ctx, cancel := context.WithTimeout(lifetime, proxyBridgeRouteTimeout)
+	defer cancel()
+	probeReq := &http.Request{Method: req.Method, URL: &targetURL, Host: target}
+	var proxy *url.URL
+	if b.routeFunc != nil {
+		proxy, err = b.routeFunc(probeReq.WithContext(ctx))
+		if err != nil {
+			writeProxyBadGateway(client)
+			return
+		}
+	}
+
+	// Track the raw socket before any TLS, SOCKS or HTTP CONNECT handshake.
+	var raw net.Conn
+	defer func() {
+		if raw != nil {
+			_ = raw.Close()
+			b.untrackConn(raw)
+		}
+	}()
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := b.dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// Bound every handshake performed on this socket (TLS to the proxy, SOCKS5,
+		// upstream CONNECT) even when the helper doing it ignores ctx.
+		_ = conn.SetDeadline(time.Now().Add(proxyBridgeRouteTimeout))
+		if err := b.trackConn(ctx, conn); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		raw = conn
+		return conn, nil
+	}
+	upstream, viaHTTPProxy, err := b.dialRoute(ctx, dial, target, proxy)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || proxyBridgeIsTimeout(err) {
+			proxyBridgeWriteStatus(client, "504 Gateway Timeout")
+		} else {
+			writeProxyBadGateway(client)
+		}
+		return
+	}
+	upstreamLimiter := newProxyBridgeHeaderLimiter(upstream, proxyBridgeMaxHeaderBytes)
+	upstreamReader := bufio.NewReader(upstreamLimiter)
+	if connect && viaHTTPProxy {
+		stopWatch := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+		err = connectThroughProxy(upstream, upstreamReader, target, proxy)
+		stopWatch()
+		if err != nil {
+			if ctx.Err() != nil || proxyBridgeIsTimeout(err) {
+				proxyBridgeWriteStatus(client, "504 Gateway Timeout")
+			} else {
+				writeProxyBadGateway(client)
+			}
+			return
+		}
+	}
+	// From here the tunnel or the body may live arbitrarily long.
+	_ = raw.SetDeadline(time.Time{})
+	if ctx.Err() != nil {
+		// Closing the socket without a status line leaves a CONNECT client waiting for one.
+		proxyBridgeWriteStatus(client, "504 Gateway Timeout")
+		return
+	}
+	if connect {
+		upstreamLimiter.unlimited = true
+		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
+			proxyBridgeRelayTunnel(client, clientReader, upstream, upstreamReader)
+		}
+		return
+	}
+
+	stripProxyHeaders(req.Header)
+	proxyBridgeRemoveHopByHop(req.Header)
+	// Request.Write would otherwise add "Go-http-client/1.1" for a client that sent none,
+	// which upstream servers must not see from a transparent bridge. A blank value keeps the
+	// header absent.
+	if len(req.Header["User-Agent"]) == 0 {
+		req.Header["User-Agent"] = nil
+	}
+	req.RequestURI = ""
+	req.Close = true
+	if viaHTTPProxy {
+		setProxyAuthorization(req.Header, proxy)
+	}
+	if proxyBridgeHasToken(req.Header, "Expect", "100-continue") {
+		// The upstream's own 100 Continue cannot be forwarded while the bridge is still
+		// writing the body, so the bridge answers the expectation itself and withholds
+		// the header from the upstream.
+		req.Header.Del("Expect")
+		if req.Body != nil && req.Body != http.NoBody {
+			if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+				return
+			}
+		}
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: proxyBridgeRequestBodyIdleTimeout}
+		_ = client.SetReadDeadline(time.Now().Add(proxyBridgeRequestBodyIdleTimeout))
+	}
+	requestWriter := &proxyBridgeDeadlineWriter{Conn: upstream, timeout: proxyBridgeUpstreamTimeout}
+	if viaHTTPProxy {
+		err = req.WriteProxy(requestWriter)
+	} else {
+		err = req.Write(requestWriter)
+	}
+	_ = client.SetReadDeadline(time.Time{})
+	_ = upstream.SetWriteDeadline(time.Time{})
+	if err != nil {
+		writeProxyBadGateway(client)
+		return
+	}
+
+	// The request is fully read, so from now on the client's read side only reports disconnects.
+	stopWatching := proxyBridgeWatchClient(client, upstream)
+	defer stopWatching()
+
+	var interimWriter io.Writer
+	if !b.SuppressInterimResponses {
+		interimWriter = client
+	}
+	_ = upstream.SetReadDeadline(time.Now().Add(proxyBridgeUpstreamTimeout))
+	resp, err := readProxyResponse(upstreamReader, req, interimWriter)
+	_ = upstream.SetReadDeadline(time.Time{})
+	if err != nil {
+		stopWatching()
+		if proxyBridgeIsTimeout(err) {
+			proxyBridgeWriteStatus(client, "504 Gateway Timeout")
+		} else {
+			writeProxyBadGateway(client)
+		}
+		return
+	}
+	upstreamLimiter.unlimited = true
+	if viaHTTPProxy && resp.StatusCode == http.StatusProxyAuthRequired {
+		// The client did not pick the upstream proxy and holds no credentials for it, so a
+		// relayed 407 would only make it prompt or retry for a proxy it never configured.
+		// Close upstream BEFORE closing resp.Body so a stalled chunked 407 body cannot hang.
+		_ = upstream.Close()
+		_ = resp.Body.Close()
+		stopWatching()
+		writeProxyBadGateway(client)
+		return
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Close = true
+		proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
+	} else {
+		resp.Header.Del("Proxy-Authenticate")
+	}
+	if resp.Body != nil && resp.Body != http.NoBody {
+		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: upstream, timeout: proxyBridgeResponseBodyIdleTimeout}
+		_ = upstream.SetReadDeadline(time.Now().Add(proxyBridgeResponseBodyIdleTimeout))
+	}
+	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: proxyBridgeUpstreamTimeout}
+	_ = resp.Write(respWriter)
+	_ = upstream.SetReadDeadline(time.Time{})
+	_ = client.SetWriteDeadline(time.Time{})
+	_ = upstream.Close()
+	_ = resp.Body.Close()
+}
+
+func (b *DynamicProxyBridge) dialRoute(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), target string, proxy *url.URL) (net.Conn, bool, error) {
+	if proxy == nil {
+		conn, err := dial(ctx, "tcp", target)
+		return conn, false, err
+	}
+	switch strings.ToLower(proxy.Scheme) {
+	case "socks5", "socks5h":
+		var user, pass string
+		if proxy.User != nil {
+			user = proxy.User.Username()
+			pass, _ = proxy.User.Password()
+		}
+		conn, err := DialSOCKS5(ctx, dial, proxyTCPAddr(proxy), user, pass, target)
+		return conn, false, err
+	case "http", "https":
+		conn, err := dial(ctx, "tcp", proxyTCPAddr(proxy))
+		if err != nil {
+			return nil, false, err
+		}
+		if strings.EqualFold(proxy.Scheme, "https") {
+			config := b.proxyTLSConfig.Clone()
+			config.ServerName = proxy.Hostname()
+			secure := tls.Client(conn, config)
+			if err := secure.HandshakeContext(ctx); err != nil {
+				_ = conn.Close()
+				return nil, false, err
+			}
+			conn = secure
+		}
+		return conn, true, nil
+	default:
+		return nil, false, fmt.Errorf("unsupported proxy scheme %q", proxy.Scheme)
+	}
+}
+
+func proxyTCPAddr(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	host := u.Hostname()
+	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx >= 0 {
+		host = strings.ToLower(host[:zoneIdx]) + host[zoneIdx:]
+	} else {
+		host = strings.ToLower(host)
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func connectThroughProxy(upstream net.Conn, reader *bufio.Reader, target string, proxy *url.URL) error {
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: http.Header{"User-Agent": nil}}
+	setProxyAuthorization(req.Header, proxy)
+	if err := req.Write(upstream); err != nil {
+		return err
+	}
+	resp, err := readProxyResponse(reader, req, nil)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = upstream.Close()
+		_ = resp.Body.Close()
+		return fmt.Errorf("upstream proxy rejected CONNECT: %s", resp.Status)
+	}
+	return nil
+}
+
+// readProxyResponse reads the final response, forwarding interim responses when there is a downstream writer.
+func readProxyResponse(reader *bufio.Reader, req *http.Request, interimWriter io.Writer) (*http.Response, error) {
+	const maxInterimResponses = 16
+	for interim := 0; ; interim++ {
+		resp, err := http.ReadResponse(reader, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 100 || resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		if interim == maxInterimResponses {
+			return nil, fmt.Errorf("upstream sent too many interim responses")
+		}
+		if interimWriter != nil {
+			proxyBridgeRemoveHopByHop(resp.Header)
+			if _, err := fmt.Fprintf(interimWriter, "%s %s\r\n", resp.Proto, resp.Status); err != nil {
+				return nil, err
+			}
+			if err := resp.Header.Write(interimWriter); err != nil {
+				return nil, err
+			}
+			if _, err := io.WriteString(interimWriter, "\r\n"); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+// proxyBridgeHopByHopHeaders exist for a single connection and must never cross a proxy.
+var proxyBridgeHopByHopHeaders = []string{
+	"Connection", "Proxy-Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+// proxyBridgeRemoveHopByHop deletes the fixed hop-by-hop headers, every header the Connection
+// header nominates, and any extra names the caller supplies. It matches keys case-insensitively
+// so non-canonical header maps are cleaned completely as well.
+func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
+	if headers == nil {
+		return
+	}
+	drop := make(map[string]struct{}, len(proxyBridgeHopByHopHeaders)+len(extra)+4)
+	for _, name := range proxyBridgeHopByHopHeaders {
+		drop[strings.ToLower(name)] = struct{}{}
+	}
+	for _, name := range extra {
+		if n := strings.ToLower(strings.TrimSpace(name)); n != "" {
+			drop[n] = struct{}{}
+		}
+	}
+	for k, vals := range headers {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, value := range vals {
+			for _, token := range strings.Split(value, ",") {
+				if name := strings.ToLower(strings.TrimSpace(token)); name != "" {
+					drop[name] = struct{}{}
+				}
+			}
+		}
+	}
+	for k := range headers {
+		if _, ok := drop[strings.ToLower(k)]; ok {
+			delete(headers, k)
+		}
+	}
+}
+
+// proxyBridgeHasToken reports whether a comma-separated header field carries the token.
+func proxyBridgeHasToken(headers http.Header, name, token string) bool {
+	for k, vals := range headers {
+		if !strings.EqualFold(k, name) {
+			continue
+		}
+		for _, value := range vals {
+			for _, part := range strings.Split(value, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), token) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// proxyBridgeIdleBody keeps the client's read deadline moving while its request body is
+// uploaded, so a client that stops midway cannot pin the handler for good.
+type proxyBridgeIdleBody struct {
+	io.ReadCloser
+	conn    net.Conn
+	timeout time.Duration
+}
+
+func (b *proxyBridgeIdleBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		_ = b.conn.SetReadDeadline(time.Now().Add(b.timeout))
+	}
+	return n, err
+}
+
+// Close does nothing: the body is backed by the client socket, which the handler owns, and
+// draining a body the upstream did not take would only keep that client waiting.
+func (b *proxyBridgeIdleBody) Close() error { return nil }
+
+// proxyBridgeDeadlineWriter bounds one blocked upstream Write without capping how long a
+// large or slow request body may take as a whole.
+type proxyBridgeDeadlineWriter struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (w *proxyBridgeDeadlineWriter) Write(p []byte) (int, error) {
+	_ = w.Conn.SetWriteDeadline(time.Now().Add(w.timeout))
+	return w.Conn.Write(p)
+}
+
+// proxyBridgeWatchClient closes upstream as soon as the local client goes away while the
+// bridge waits on it. The returned function stops the watcher and waits for it to exit.
+func proxyBridgeWatchClient(client, upstream net.Conn) func() {
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		buf := make([]byte, 4096)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			// Anything the client sends after its request belongs to a later request
+			// that this one-request connection will not serve.
+			_, err := client.Read(buf)
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				// The client half-closed its write side after sending a complete request;
+				// keep upstream open so a delayed or streaming response can still finish.
+				return
+			}
+			if proxyBridgeIsTimeout(err) {
+				// Not a disconnect: somebody else's deadline. Wait again.
+				_ = client.SetReadDeadline(time.Time{})
+				continue
+			}
+			_ = upstream.Close()
+			return
+		}
+	}()
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			close(done)
+			// Interrupt a Read that is still blocked.
+			_ = client.SetReadDeadline(time.Unix(1, 0))
+			<-exited
+			_ = client.SetReadDeadline(time.Time{})
+		})
+	}
+}
+
+// proxyBridgeHalfCloser is a connection that can signal EOF to its peer and keep reading.
+type proxyBridgeHalfCloser interface {
+	CloseWrite() error
+}
+
+// proxyBridgeRelayTunnel copies an established CONNECT tunnel in both directions. A copy
+// that ends because its source reached EOF half-closes the far end, so the peer can still
+// finish and reply. Any other end, and a surviving direction that outlives
+// proxyBridgeTunnelDrainTimeout, closes both sockets so that no goroutine or file
+// descriptor outlives the tunnel.
+func proxyBridgeRelayTunnel(client net.Conn, clientReader io.Reader, upstream net.Conn, upstreamReader io.Reader) {
+	done := make(chan struct{}, 2)
+	relay := func(dst net.Conn, src io.Reader) {
+		_, err := io.Copy(dst, src)
+		if half, ok := dst.(proxyBridgeHalfCloser); ok {
+			_ = half.CloseWrite()
+		}
+		if err != nil {
+			_ = client.Close()
+			_ = upstream.Close()
+		}
+		done <- struct{}{}
+	}
+	go relay(upstream, clientReader)
+	go relay(client, upstreamReader)
+	<-done
+	timer := time.NewTimer(proxyBridgeTunnelDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		_ = client.Close()
+		_ = upstream.Close()
+		<-done
+	}
+}
+
+func proxyBridgeIsTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func proxyBridgeWriteStatus(client net.Conn, status string) {
+	if _, err := io.WriteString(client, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
+		return
+	}
+	if half, ok := client.(proxyBridgeHalfCloser); ok {
+		_ = half.CloseWrite()
+		// Drain a small bounded amount of unread client bytes with a brief deadline so the
+		// subsequent Close() sends a clean TCP FIN instead of a TCP RST that could discard
+		// the error response before the client finishes reading it (RFC 7230 §6.6).
+		const maxDrainBytes = 16 << 10
+		_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, _ = io.CopyN(io.Discard, client, maxDrainBytes)
+		_ = client.SetReadDeadline(time.Time{})
+	}
+}
+
+func stripProxyHeaders(headers http.Header) {
+	for name := range headers {
+		if strings.HasPrefix(strings.ToLower(name), "proxy-") {
+			delete(headers, name)
+		}
+	}
+}
+
+func setProxyAuthorization(headers http.Header, proxy *url.URL) {
+	if proxy.User != nil {
+		password, _ := proxy.User.Password()
+		credentials := base64.StdEncoding.EncodeToString([]byte(proxy.User.Username() + ":" + password))
+		headers.Set("Proxy-Authorization", "Basic "+credentials)
+	}
+}
+
+func writeProxyBadGateway(client net.Conn) {
+	proxyBridgeWriteStatus(client, "502 Bad Gateway")
+}

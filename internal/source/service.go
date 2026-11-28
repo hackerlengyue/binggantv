@@ -13,6 +13,9 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 	if cfg == nil {
 		return &model.SourceError{Kind: model.ErrKindValidation, Detail: "配置为空"}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	var (
 		res *model.PlaylistResult
@@ -35,7 +38,9 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 		}
 		sources := make([]*model.Config, 0, len(cfg.MergeSourceIDs))
 		for _, id := range cfg.MergeSourceIDs {
-			if src, ok := byID[id]; ok {
+			// NewMergeConfig and the edit flow reject nested merge members (which also covers a
+			// stale self-reference, since cfg itself is a merge config); refresh honors the same invariant.
+			if src, ok := byID[id]; ok && src.Type != model.ConfigTypeMerge {
 				sources = append(sources, src)
 			}
 		}
@@ -66,26 +71,16 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 		return err
 	}
 
+	// Replace the full set of provider-owned fields on success (including cleared/empty values),
+	// while preserving user-owned overrides like Title, EPGURL, Headers, Selected, Archive, Seq.
 	cfg.Channels = res.Channels
 	cfg.CategoryList = res.Categories
-	if len(res.URLTvgs) > 0 {
-		cfg.URLTvgs = res.URLTvgs
-	}
-	if res.Catchup != "" {
-		cfg.Catchup = res.Catchup
-	}
-	if res.CatchupSource != "" {
-		cfg.CatchupSource = res.CatchupSource
-	}
-	if res.ExpDate != "" {
-		cfg.ExpDate = res.ExpDate
-	}
-	if res.ExtraInfo != "" {
-		cfg.ExtraInfo = res.ExtraInfo
-	}
-	if len(res.MetaData) > 0 {
-		cfg.MetaData = res.MetaData
-	}
+	cfg.URLTvgs = res.URLTvgs
+	cfg.Catchup = res.Catchup
+	cfg.CatchupSource = res.CatchupSource
+	cfg.ExpDate = res.ExpDate
+	cfg.ExtraInfo = res.ExtraInfo
+	cfg.MetaData = model.PreserveUserMetaData(res.MetaData, cfg.MetaData)
 	cfg.Invalid = false
 	cfg.UpdatedAt = time.Now()
 	cfg.NormalizeDefaults()

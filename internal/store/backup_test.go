@@ -1,0 +1,1191 @@
+package store
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+
+	"kankan/internal/model"
+)
+
+func seedRichStore(t *testing.T, st *Store) {
+	t.Helper()
+
+	proxy1, err := st.SaveUserProxy(model.UserProxy{
+		ID:        "proxy-1",
+		Name:      "本地代理",
+		Type:      "SOCKS5",
+		Host:      "127.0.0.1",
+		Port:      "7890",
+		Username:  "alice",
+		Password:  "secret",
+		Seq:       0,
+		CreatedAt: time.Unix(1700000100, 0),
+	})
+	if err != nil {
+		t.Fatalf("SaveUserProxy proxy-1: %v", err)
+	}
+	if _, err := st.SaveUserProxy(model.UserProxy{
+		ID:        "proxy-2",
+		Name:      "HTTP 出口",
+		Type:      "HTTP",
+		Host:      "proxy.example.com",
+		Port:      "8080",
+		Seq:       1,
+		CreatedAt: time.Unix(1700000200, 0),
+	}); err != nil {
+		t.Fatalf("SaveUserProxy proxy-2: %v", err)
+	}
+
+	ch1 := model.Channel{
+		model.KeyName:          "CCTV-1 综合",
+		model.KeyURL:           "https://live.example.com/cctv1.m3u8",
+		model.KeyGroupTitle:    "央视",
+		model.KeyTvgID:         "cctv1",
+		model.KeyHTTPUserAgent: "KankanPlayer/1.0",
+		model.KeyHTTPReferrer:  "https://ref.example.com/",
+		model.KeyHTTPHeader:    "X-Token: abc123",
+	}
+	ch2 := model.Channel{
+		model.KeyName:        "4K 音画融合",
+		model.KeyURL:         "https://live.example.com/video.m3u8",
+		model.KeyGroupTitle:  "超清",
+		model.KeyIsFusion:    "1",
+		model.KeyFusionVideo: "https://live.example.com/video.m3u8",
+		model.KeyFusionAudio: "https://live.example.com/audio.aac",
+	}
+	cfg1 := &model.Config{
+		ID:                 "cfg-remote-1",
+		Title:              "主订阅源",
+		Type:               model.ConfigTypeRemote,
+		RemoteURL:          "https://sub.example.com/iptv.m3u",
+		EPGURL:             "https://epg.example.com/guide.xml",
+		URLTvgs:            []string{"https://epg.example.com/guide.xml", "https://epg.example.com/backup.xml"},
+		Catchup:            "append",
+		CatchupSource:      "?playseek=${(b)yyyyMMddHHmmss}-${(e)yyyyMMddHHmmss}",
+		Headers:            map[string]string{"User-Agent": "CustomUA/2.0", "X-Env": "prod"},
+		MetaData:           map[string]string{"hide_group": "1", "fetch_with_headers": "0"},
+		ExtraInfo:          "到期 2099-12-31",
+		Channels:           []model.Channel{ch1, ch2},
+		CategoryList:       []string{"央视", "超清"},
+		BanCategoryList:    []string{"购物"},
+		SelectedCategory:   "央视",
+		Seq:                0,
+		RefreshInterval:    360,
+		AutoRefresh:        true,
+		AutoRefreshPreview: true,
+		HideDelay:          true,
+		ProxyID:            proxy1.ID,
+		ExpDate:            "2099-12-31",
+		CreatedAt:          time.Unix(1700001000, 0),
+	}
+	if err := st.SaveAndSelectConfig(cfg1); err != nil {
+		t.Fatalf("SaveAndSelectConfig cfg1: %v", err)
+	}
+
+	cfg2 := &model.Config{
+		ID:        "cfg-xtream-2",
+		Title:     "Xtream 源",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://panel.example.com:8080",
+		Username:  "bob",
+		Password:  "pw123",
+		Channels: []model.Channel{
+			{
+				model.KeyName:       "Sports HD",
+				model.KeyURL:        "http://panel.example.com:8080/live/bob/pw123/42.ts",
+				model.KeyStreamID:   "42",
+				model.KeyGroupTitle: "体育",
+			},
+		},
+		Seq:       1,
+		Archive:   true,
+		CreatedAt: time.Unix(1700002000, 0),
+	}
+	if err := st.SaveConfig(cfg2); err != nil {
+		t.Fatalf("SaveConfig cfg2: %v", err)
+	}
+
+	fav1 := model.Favorite{
+		Channel:   ch1.Clone(),
+		Seq:       0,
+		CreatedAt: time.Unix(1700003000, 0),
+	}
+	fav2 := model.Favorite{
+		Channel:   ch2.Clone(),
+		Seq:       1,
+		CreatedAt: time.Unix(1700003100, 0),
+	}
+	if err := st.UpsertFavorite(fav1); err != nil {
+		t.Fatalf("UpsertFavorite fav1: %v", err)
+	}
+	if err := st.UpsertFavorite(fav2); err != nil {
+		t.Fatalf("UpsertFavorite fav2: %v", err)
+	}
+
+	for k, v := range map[string]string{
+		"theme":          "dark",
+		"player.engine":  "mpv",
+		"epg.autoUpdate": "true",
+	} {
+		if err := st.SetSetting(k, v); err != nil {
+			t.Fatalf("SetSetting %s: %v", k, err)
+		}
+	}
+
+	if err := st.SaveFusionCalibration(model.FusionCalibration{
+		ChannelKey:   ch2.Clone().RecomputeKey(),
+		VideoDelayMs: 45,
+		AudioDelayMs: -120,
+		UpdatedAt:    time.Unix(1700004000, 0),
+	}); err != nil {
+		t.Fatalf("SaveFusionCalibration: %v", err)
+	}
+
+	if err := st.RecordRecentlyPlayed(cfg1.ID, ch1.Clone(), 20); err != nil {
+		t.Fatalf("RecordRecentlyPlayed: %v", err)
+	}
+
+	if err := st.SavePlaybackProgress(model.PlaybackProgress{
+		ID:          "catchup:cfg-remote-1:cctv1:ep1",
+		Kind:        "catchup",
+		PositionSec: 45,
+		DurationSec: 1800,
+		UpdatedAt:   time.Unix(1700004500, 0),
+	}); err != nil {
+		t.Fatalf("SavePlaybackProgress: %v", err)
+	}
+}
+
+func TestBackupExportAndReplaceRoundTrip(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	defer src.Close()
+	seedRichStore(t, src)
+
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup: %v", err)
+	}
+	if !strings.Contains(string(raw), "\n  \"version\": 1") {
+		t.Fatalf("expected indented JSON with version 1, got:\n%s", string(raw))
+	}
+
+	// Destination store starts with stale data that Replace must completely clear.
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open dst: %v", err)
+	}
+	defer dst.Close()
+
+	if err := dst.SaveAndSelectConfig(&model.Config{
+		ID:    "stale-cfg",
+		Title: "旧配置",
+		Type:  model.ConfigTypeLocal,
+	}); err != nil {
+		t.Fatalf("seed stale config: %v", err)
+	}
+	if _, err := dst.ToggleFavorite(model.Channel{
+		model.KeyName: "旧收藏",
+		model.KeyURL:  "http://old.example/ch.m3u8",
+	}); err != nil {
+		t.Fatalf("seed stale favorite: %v", err)
+	}
+	if _, err := dst.SaveUserProxy(model.UserProxy{
+		ID: "stale-proxy", Name: "旧代理", Type: "HTTP", Host: "10.0.0.1", Port: "3128",
+	}); err != nil {
+		t.Fatalf("seed stale proxy: %v", err)
+	}
+	if err := dst.SetSetting("stale.key", "old"); err != nil {
+		t.Fatalf("seed stale setting: %v", err)
+	}
+	if err := dst.SaveFusionCalibration(model.FusionCalibration{
+		ChannelKey: "stale-cal", VideoDelayMs: 999, AudioDelayMs: 111,
+	}); err != nil {
+		t.Fatalf("seed stale calibration: %v", err)
+	}
+	if err := dst.RecordRecentlyPlayed("stale-cfg", model.Channel{
+		model.KeyName: "旧历史",
+		model.KeyURL:  "http://old.example/hist.m3u8",
+	}, 10); err != nil {
+		t.Fatalf("seed stale history: %v", err)
+	}
+	if err := dst.SavePlaybackProgress(model.PlaybackProgress{
+		ID:          "stale-prog",
+		Kind:        "network",
+		PositionSec: 999,
+		DurationSec: 1200,
+		UpdatedAt:   time.Unix(1700000001, 0),
+	}); err != nil {
+		t.Fatalf("seed stale progress: %v", err)
+	}
+
+	summary, err := dst.ImportBackup(raw, BackupRestoreReplace)
+	if err != nil {
+		t.Fatalf("ImportBackup(replace): %v", err)
+	}
+	wantSummary := BackupRestoreSummary{
+		Configs:          2,
+		Favorites:        2,
+		UserProxies:      2,
+		Settings:         3,
+		RecentlyPlayed:   1,
+		PlaybackProgress: 1,
+	}
+	if summary != wantSummary {
+		t.Fatalf("summary mismatch: got %+v, want %+v", summary, wantSummary)
+	}
+
+	// Verify exact round-trip across all 7 tables.
+	srcConfigs, _ := src.ListConfigs()
+	dstConfigs, _ := dst.ListConfigs()
+	if len(dstConfigs) != len(srcConfigs) {
+		t.Fatalf("configs len mismatch: got %d, want %d", len(dstConfigs), len(srcConfigs))
+	}
+	for i := range srcConfigs {
+		sCfg, dCfg := srcConfigs[i], dstConfigs[i]
+		// Rev is internal (`json:"-"`) and resets to 1 on fresh insert.
+		sCmp := *sCfg
+		dCmp := *dCfg
+		sCmp.Rev = 0
+		dCmp.Rev = 0
+		if !reflect.DeepEqual(dCmp, sCmp) {
+			t.Fatalf("config[%d] mismatch:\ngot:  %+v\nwant: %+v", i, dCmp, sCmp)
+		}
+		for j, ch := range dCfg.Channels {
+			if strings.TrimSpace(ch[model.KeyChannelKey]) == "" {
+				t.Fatalf("config[%d].Channels[%d] missing key", i, j)
+			}
+			if strings.TrimSpace(ch[model.KeyEntryID]) == "" {
+				t.Fatalf("config[%d].Channels[%d] missing entry-id", i, j)
+			}
+		}
+	}
+
+	srcFavs, _ := src.ListFavorites()
+	dstFavs, _ := dst.ListFavorites()
+	if !reflect.DeepEqual(dstFavs, srcFavs) {
+		t.Fatalf("favorites mismatch:\ngot:  %+v\nwant: %+v", dstFavs, srcFavs)
+	}
+
+	srcProxies, _ := src.ListUserProxies()
+	dstProxies, _ := dst.ListUserProxies()
+	if !reflect.DeepEqual(dstProxies, srcProxies) {
+		t.Fatalf("proxies mismatch:\ngot:  %+v\nwant: %+v", dstProxies, srcProxies)
+	}
+
+	srcSettings, _ := src.ListSettings()
+	dstSettings, _ := dst.ListSettings()
+	if !reflect.DeepEqual(dstSettings, srcSettings) {
+		t.Fatalf("settings mismatch:\ngot:  %+v\nwant: %+v", dstSettings, srcSettings)
+	}
+
+	srcCals, _ := src.ListFusionCalibrations()
+	dstCals, _ := dst.ListFusionCalibrations()
+	if !reflect.DeepEqual(dstCals, srcCals) {
+		t.Fatalf("fusion calibrations mismatch:\ngot:  %+v\nwant: %+v", dstCals, srcCals)
+	}
+
+	srcRecent, _ := src.ListRecentlyPlayed(50)
+	dstRecent, _ := dst.ListRecentlyPlayed(50)
+	if !reflect.DeepEqual(dstRecent, srcRecent) {
+		t.Fatalf("recently played mismatch:\ngot:  %+v\nwant: %+v", dstRecent, srcRecent)
+	}
+
+	srcProg, _ := src.ListPlaybackProgress()
+	dstProg, _ := dst.ListPlaybackProgress()
+	if !reflect.DeepEqual(dstProg, srcProg) {
+		t.Fatalf("playback progress mismatch:\ngot:  %+v\nwant: %+v", dstProg, srcProg)
+	}
+}
+
+func TestBackupReplaceRecomputesChannelKeysAndCanonicalFavoriteKeys(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	payload := BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		Configs: []*model.Config{
+			{
+				ID:       "cfg-norm",
+				Title:    "未规范化源",
+				Type:     model.ConfigTypeRemote,
+				Selected: true,
+				Channels: []model.Channel{
+					{
+						model.KeyName:       "DupCh",
+						model.KeyURL:        "http://example.com/1.m3u8",
+						model.KeyGroupTitle: "A",
+						// Intentionally missing key & entry-id.
+					},
+					{
+						model.KeyName:       "DupCh",
+						model.KeyURL:        "http://example.com/1.m3u8",
+						model.KeyGroupTitle: "A",
+						// Intentionally identical to verify unique EntryID allocation.
+					},
+					{
+						model.KeyName:          "HeaderCh",
+						model.KeyURL:           "http://example.com/2.m3u8",
+						model.KeyChannelKey:    "stale-wrong-key",
+						model.KeyHTTPUserAgent: "SpecialUA/9.0",
+					},
+				},
+			},
+		},
+		Favorites: []model.Favorite{
+			{
+				Key: "legacy-wrong-fav-key",
+				Channel: model.Channel{
+					model.KeyName:          "FavWithHeader",
+					model.KeyURL:           "http://example.com/fav.m3u8",
+					model.KeyHTTPUserAgent: "FavUA/1.0",
+					model.KeyChannelKey:    "legacy-wrong-fav-key",
+					model.KeyEntryID:       "legacy-entry-id",
+				},
+				Seq:       3,
+				CreatedAt: time.Unix(1700005000, 0),
+			},
+		},
+		UserProxies: []model.UserProxy{},
+		Settings:    map[string]string{},
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	summary, err := st.ImportBackup(raw, BackupRestoreReplace)
+	if err != nil {
+		t.Fatalf("ImportBackup: %v", err)
+	}
+	if summary.Configs != 1 || summary.Favorites != 1 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+
+	cfg, err := st.GetConfig("cfg-norm")
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if len(cfg.Channels) != 3 {
+		t.Fatalf("expected 3 channels, got %d", len(cfg.Channels))
+	}
+	if cfg.Channels[0][model.KeyChannelKey] == "" || cfg.Channels[0][model.KeyEntryID] == "" {
+		t.Fatalf("channel[0] missing key or entry-id: %+v", cfg.Channels[0])
+	}
+	if cfg.Channels[0][model.KeyEntryID] == cfg.Channels[1][model.KeyEntryID] {
+		t.Fatalf("duplicate EntryIDs assigned: %q", cfg.Channels[0][model.KeyEntryID])
+	}
+	wantHdrKey := cfg.Channels[2].Clone().RecomputeKey()
+	if cfg.Channels[2][model.KeyChannelKey] != wantHdrKey {
+		t.Fatalf("header-scoped channel key not recomputed: got %q, want %q", cfg.Channels[2][model.KeyChannelKey], wantHdrKey)
+	}
+
+	favs, err := st.ListFavorites()
+	if err != nil || len(favs) != 1 {
+		t.Fatalf("ListFavorites: len=%d err=%v", len(favs), err)
+	}
+	wantFavKey := favs[0].Channel.Clone().RecomputeKey()
+	if favs[0].Key != wantFavKey || favs[0].Channel[model.KeyChannelKey] != wantFavKey || favs[0].Channel[model.KeyEntryID] != wantFavKey {
+		t.Fatalf("favorite canonical key/entry-id mismatch: fav=%+v wantKey=%q", favs[0], wantFavKey)
+	}
+}
+
+func TestBackupMergePreservesExistingAndDeduplicates(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Seed existing data in target store.
+	if _, err := st.SaveUserProxy(model.UserProxy{
+		ID: "proxy-keep", Name: "保留代理", Type: "HTTP", Host: "10.0.0.2", Port: "8080", Seq: 0,
+	}); err != nil {
+		t.Fatalf("SaveUserProxy keep: %v", err)
+	}
+	if _, err := st.SaveUserProxy(model.UserProxy{
+		ID: "proxy-update", Name: "旧名称", Type: "HTTP", Host: "10.0.0.3", Port: "8080", Seq: 1,
+	}); err != nil {
+		t.Fatalf("SaveUserProxy update: %v", err)
+	}
+
+	if err := st.SaveAndSelectConfig(&model.Config{
+		ID:    "cfg-keep",
+		Title: "保留配置",
+		Type:  model.ConfigTypeLocal,
+		Seq:   0,
+	}); err != nil {
+		t.Fatalf("SaveAndSelectConfig cfg-keep: %v", err)
+	}
+	if err := st.SaveConfig(&model.Config{
+		ID:        "cfg-update",
+		Title:     "更新前标题",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://old.example/m3u",
+		Seq:       1,
+	}); err != nil {
+		t.Fatalf("SaveConfig cfg-update: %v", err)
+	}
+
+	sharedFavCh := model.Channel{
+		model.KeyName:       "共享频道",
+		model.KeyURL:        "http://live.example/shared.m3u8",
+		model.KeyGroupTitle: "旧分组",
+	}
+	keepFavCh := model.Channel{
+		model.KeyName: "本地独有收藏",
+		model.KeyURL:  "http://live.example/local.m3u8",
+	}
+	if err := st.UpsertFavorite(model.Favorite{Channel: sharedFavCh.Clone(), Seq: 0}); err != nil {
+		t.Fatalf("UpsertFavorite shared: %v", err)
+	}
+	if err := st.UpsertFavorite(model.Favorite{Channel: keepFavCh.Clone(), Seq: 1}); err != nil {
+		t.Fatalf("UpsertFavorite keep: %v", err)
+	}
+
+	_ = st.SetSetting("keep.only", "yes")
+	_ = st.SetSetting("shared.key", "old")
+
+	_ = st.SaveFusionCalibration(model.FusionCalibration{
+		ChannelKey: "cal-keep", VideoDelayMs: 10, AudioDelayMs: 20,
+	})
+	_ = st.SaveFusionCalibration(model.FusionCalibration{
+		ChannelKey: "cal-update", VideoDelayMs: 5, AudioDelayMs: 5,
+	})
+
+	// Build backup payload that updates existing entries and adds new ones.
+	updatedSharedFav := sharedFavCh.Clone()
+	updatedSharedFav[model.KeyGroupTitle] = "新分组"
+	updatedSharedFav[model.KeyChannelKey] = "stale-key-should-canonicalize"
+	newFavCh := model.Channel{
+		model.KeyName: "备份新增收藏",
+		model.KeyURL:  "http://live.example/backup-new.m3u8",
+	}
+
+	payload := BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		Settings: map[string]string{
+			"shared.key": "new",
+			"added.key":  "123",
+		},
+		Configs: []*model.Config{
+			{
+				ID:        "cfg-update",
+				Title:     "更新后标题",
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://new.example/m3u",
+				Seq:       1,
+			},
+			{
+				ID:       "cfg-new",
+				Title:    "备份新增配置",
+				Type:     model.ConfigTypeBlank,
+				Selected: true, // Must NOT steal selection from existing selected cfg-keep!
+				Seq:      2,
+			},
+		},
+		Favorites: []model.Favorite{
+			{Key: "stale-key-should-canonicalize", Channel: updatedSharedFav, Seq: 5},
+			// Duplicate canonical key within the same backup payload must also collapse cleanly.
+			{Key: "another-stale-key", Channel: updatedSharedFav.Clone(), Seq: 6},
+			{Channel: newFavCh, Seq: 7},
+		},
+		UserProxies: []model.UserProxy{
+			{ID: "proxy-update", Name: "新名称", Type: "SOCKS5", Host: "10.0.0.99", Port: "1080", Seq: 1},
+			{ID: "proxy-new", Name: "新增代理", Type: "HTTP", Host: "10.0.0.100", Port: "8888", Seq: 2},
+		},
+		FusionCalibrations: []model.FusionCalibration{
+			{ChannelKey: "cal-update", VideoDelayMs: -50, AudioDelayMs: 75},
+			{ChannelKey: "cal-new", VideoDelayMs: 100, AudioDelayMs: -100},
+		},
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal merge payload: %v", err)
+	}
+
+	summary, err := st.ImportBackup(raw, BackupRestoreMerge)
+	if err != nil {
+		t.Fatalf("ImportBackup(merge): %v", err)
+	}
+	wantSummary := BackupRestoreSummary{
+		Configs:     2,
+		Favorites:   2, // 3 input favorites collapsed to 2 unique canonical keys
+		UserProxies: 2,
+		Settings:    2,
+	}
+	if summary != wantSummary {
+		t.Fatalf("merge summary mismatch: got %+v, want %+v", summary, wantSummary)
+	}
+
+	// Configs: 3 total, cfg-keep preserved & still sole selected, cfg-update updated, cfg-new added.
+	cfgs, err := st.ListConfigs()
+	if err != nil || len(cfgs) != 3 {
+		t.Fatalf("expected 3 configs after merge, got len=%d err=%v", len(cfgs), err)
+	}
+	selID, err := st.SelectedConfigID()
+	if err != nil || selID != "cfg-keep" {
+		t.Fatalf("expected existing selected cfg-keep preserved, got %q (err=%v)", selID, err)
+	}
+	selectedCount := 0
+	for _, c := range cfgs {
+		if c.Selected {
+			selectedCount++
+		}
+	}
+	if selectedCount != 1 {
+		t.Fatalf("expected exactly 1 selected config, got %d", selectedCount)
+	}
+	gotUpdated, _ := st.GetConfig("cfg-update")
+	if gotUpdated.Title != "更新后标题" || gotUpdated.RemoteURL != "https://new.example/m3u" {
+		t.Fatalf("cfg-update not updated: %+v", gotUpdated)
+	}
+	if _, err := st.GetConfig("cfg-new"); err != nil {
+		t.Fatalf("cfg-new missing: %v", err)
+	}
+
+	// Favorites: 3 total (local keep + merged shared without duplicate + backup new).
+	favs, err := st.ListFavorites()
+	if err != nil || len(favs) != 3 {
+		t.Fatalf("expected 3 deduplicated favorites, got len=%d err=%v favs=%+v", len(favs), err, favs)
+	}
+	foundUpdatedShared := false
+	for _, f := range favs {
+		if f.Key == sharedFavCh.Clone().RecomputeKey() {
+			foundUpdatedShared = true
+			if f.Channel.Group() != "新分组" || f.Seq != 6 {
+				t.Fatalf("shared favorite not updated cleanly: %+v", f)
+			}
+		}
+	}
+	if !foundUpdatedShared {
+		t.Fatalf("shared favorite missing after merge")
+	}
+
+	// Proxies: 3 total.
+	proxies, err := st.ListUserProxies()
+	if err != nil || len(proxies) != 3 {
+		t.Fatalf("expected 3 proxies after merge, got len=%d err=%v", len(proxies), err)
+	}
+	proxyMap := make(map[string]model.UserProxy, len(proxies))
+	for _, p := range proxies {
+		proxyMap[p.ID] = p
+	}
+	if proxyMap["proxy-keep"].Name != "保留代理" {
+		t.Fatalf("proxy-keep altered: %+v", proxyMap["proxy-keep"])
+	}
+	if proxyMap["proxy-update"].Name != "新名称" || proxyMap["proxy-update"].Type != "SOCKS5" || proxyMap["proxy-update"].Port != "1080" {
+		t.Fatalf("proxy-update not updated: %+v", proxyMap["proxy-update"])
+	}
+	if proxyMap["proxy-new"].Host != "10.0.0.100" {
+		t.Fatalf("proxy-new missing: %+v", proxyMap["proxy-new"])
+	}
+
+	// Settings: 3 total.
+	settings, err := st.ListSettings()
+	if err != nil {
+		t.Fatalf("ListSettings: %v", err)
+	}
+	wantSettings := map[string]string{
+		"keep.only":  "yes",
+		"shared.key": "new",
+		"added.key":  "123",
+	}
+	if !reflect.DeepEqual(settings, wantSettings) {
+		t.Fatalf("settings mismatch: got %+v, want %+v", settings, wantSettings)
+	}
+
+	// Fusion calibrations: 3 total.
+	cals, err := st.ListFusionCalibrations()
+	if err != nil || len(cals) != 3 {
+		t.Fatalf("expected 3 calibrations, got len=%d err=%v", len(cals), err)
+	}
+	calUpd, ok, _ := st.GetFusionCalibration("cal-update")
+	if !ok || calUpd.VideoDelayMs != -50 || calUpd.AudioDelayMs != 75 {
+		t.Fatalf("cal-update mismatch: %+v ok=%v", calUpd, ok)
+	}
+	if _, ok, _ := st.GetFusionCalibration("cal-keep"); !ok {
+		t.Fatalf("cal-keep was lost during merge")
+	}
+	if _, ok, _ := st.GetFusionCalibration("cal-new"); !ok {
+		t.Fatalf("cal-new was not inserted during merge")
+	}
+}
+
+func TestBackupInvalidPayloadsLeaveStoreUntouched(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedRichStore(t, st)
+
+	snapshotBefore, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup before: %v", err)
+	}
+	var beforePayload BackupPayload
+	if err := json.Unmarshal(snapshotBefore, &beforePayload); err != nil {
+		t.Fatalf("unmarshal before snapshot: %v", err)
+	}
+
+	const baseReq = `"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": []`
+	cases := []struct {
+		name string
+		mode BackupRestoreMode
+		raw  string
+	}{
+		{name: "empty", mode: BackupRestoreReplace, raw: ""},
+		{name: "whitespace", mode: BackupRestoreReplace, raw: "   \n\t  "},
+		{name: "corrupted_json", mode: BackupRestoreReplace, raw: `{"version": 1, "configs": [`},
+		{name: "null_json", mode: BackupRestoreReplace, raw: `null`},
+		{name: "array_json", mode: BackupRestoreReplace, raw: `[]`},
+		{name: "empty_object", mode: BackupRestoreReplace, raw: `{}`},
+		{name: "version_only_replace", mode: BackupRestoreReplace, raw: `{"version":1}`},
+		{name: "unrelated_json_replace", mode: BackupRestoreReplace, raw: `{"version":1,"unrelated":true}`},
+		{name: "unrelated_json_merge", mode: BackupRestoreMerge, raw: `{"version":1,"unrelated":true}`},
+		{name: "unknown_top_level_key", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "unrelated": true}`},
+		{name: "missing_version", mode: BackupRestoreReplace, raw: `{"exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "missing_exportedAt", mode: BackupRestoreReplace, raw: `{"version": 1, "settings": {}, "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "missing_settings", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "missing_configs", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "favorites": [], "userProxies": []}`},
+		{name: "missing_favorites", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "userProxies": []}`},
+		{name: "missing_userProxies", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": []}`},
+		{name: "version_zero", mode: BackupRestoreReplace, raw: `{"version": 0, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "version_negative", mode: BackupRestoreReplace, raw: `{"version": -1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "version_future", mode: BackupRestoreReplace, raw: `{"version": 99, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "invalid_mode", mode: BackupRestoreMode("overwrite"), raw: `{` + baseReq + `}`},
+		{name: "nil_config_element", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [null], "favorites": [], "userProxies": []}`},
+		{name: "config_empty_title", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [{"id": "c1", "title": "   ", "configType": "remote"}], "favorites": [], "userProxies": []}`},
+		{name: "config_invalid_type", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [{"id": "c1", "title": "Bad", "configType": "ftp"}], "favorites": [], "userProxies": []}`},
+		{name: "config_duplicate_id", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [{"id": "dup", "title": "A", "configType": "remote"}, {"id": "dup", "title": "B", "configType": "local"}], "favorites": [], "userProxies": []}`},
+		{name: "proxy_invalid_type", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": [{"id": "p1", "type": "FTP", "host": "127.0.0.1", "port": "8080"}]}`},
+		{name: "proxy_empty_host", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": [{"id": "p1", "type": "HTTP", "host": "", "port": "8080"}]}`},
+		{name: "proxy_invalid_port", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": [{"id": "p1", "type": "HTTP", "host": "127.0.0.1", "port": "70000"}]}`},
+		{name: "proxy_non_numeric_port", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": [{"id": "p1", "type": "SOCKS5", "host": "127.0.0.1", "port": "abc"}]}`},
+		{name: "proxy_duplicate_id", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [], "userProxies": [{"id": "p1", "type": "HTTP", "host": "127.0.0.1", "port": "8080"}, {"id": "p1", "type": "SOCKS5", "host": "127.0.0.1", "port": "1080"}]}`},
+		{name: "favorite_empty_channel", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [{"key": "k1", "channel": {}}], "userProxies": []}`},
+		{name: "favorite_missing_identity", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [], "favorites": [{"key": "k1", "channel": {"name": "NoURL"}}], "userProxies": []}`},
+		{name: "setting_empty_key", mode: BackupRestoreReplace, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {"   ": "val"}, "configs": [], "favorites": [], "userProxies": []}`},
+		{name: "calibration_empty_key", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "fusionCalibrations": [{"channelKey": "  ", "videoDelayMs": 10}]}`},
+		{name: "recently_played_empty_channel", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "recentlyPlayed": [{"key": "r1", "channel": {}}]}`},
+		{name: "recently_played_missing_identity", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "recentlyPlayed": [{"key": "r1", "channel": {"name": "NoURL"}}]}`},
+		{name: "playback_progress_empty_id", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "playbackProgress": [{"id": "   ", "kind": "network", "positionSec": 10}]}`},
+		{name: "playback_progress_negative_position", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "playbackProgress": [{"id": "p1", "kind": "network", "positionSec": -1}]}`},
+		{name: "playback_progress_negative_duration", mode: BackupRestoreReplace, raw: `{` + baseReq + `, "playbackProgress": [{"id": "p1", "kind": "network", "positionSec": 5, "durationSec": -10}]}`},
+		{name: "merge_invalid_payload", mode: BackupRestoreMerge, raw: `{"version": 1, "exportedAt": "2026-01-01T00:00:00Z", "settings": {}, "configs": [{"id": "c1", "title": "OK", "configType": "remote"}], "favorites": [], "userProxies": [{"type": "HTTP", "host": "127.0.0.1", "port": "0"}]}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := st.ImportBackup([]byte(tc.raw), tc.mode); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// Verify 100% of original data is untouched across every table.
+	snapshotAfter, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup after: %v", err)
+	}
+	var afterPayload BackupPayload
+	if err := json.Unmarshal(snapshotAfter, &afterPayload); err != nil {
+		t.Fatalf("unmarshal after snapshot: %v", err)
+	}
+	beforePayload.ExportedAt = time.Time{}
+	afterPayload.ExportedAt = time.Time{}
+	if !reflect.DeepEqual(afterPayload, beforePayload) {
+		t.Fatalf("store mutated after rejected imports!\nbefore: %+v\nafter:  %+v", beforePayload, afterPayload)
+	}
+}
+
+func TestBackupImportMidTransactionRollback(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	seedRichStore(t, st)
+
+	beforeRaw, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup before: %v", err)
+	}
+	var beforePayload BackupPayload
+	if err := json.Unmarshal(beforeRaw, &beforePayload); err != nil {
+		t.Fatalf("unmarshal before: %v", err)
+	}
+
+	// Inject a mid-transaction failure right when inserting into kv_settings (after DELETE FROM configs/favorites/user_proxies/kv_settings/fusion_calibration and inserts into proxies/configs/favorites have already run inside the tx!).
+	if _, err := st.db.Exec(`
+		CREATE TRIGGER fail_settings_insert BEFORE INSERT ON kv_settings
+		BEGIN
+			SELECT RAISE(ABORT, 'injected mid-tx failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	replacement := BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		Configs: []*model.Config{
+			{ID: "cfg-new", Title: "新配置", Type: model.ConfigTypeRemote},
+		},
+		UserProxies: []model.UserProxy{
+			{ID: "proxy-new", Name: "新代理", Type: "HTTP", Host: "127.0.0.1", Port: "8080"},
+		},
+		Favorites: []model.Favorite{
+			{Channel: model.Channel{model.KeyName: "新收藏", model.KeyURL: "http://new.example/live.m3u8"}},
+		},
+		Settings: map[string]string{"boom": "1"},
+	}
+	raw, err := json.Marshal(replacement)
+	if err != nil {
+		t.Fatalf("marshal replacement: %v", err)
+	}
+
+	if _, err := st.ImportBackup(raw, BackupRestoreReplace); err == nil {
+		t.Fatalf("expected error from injected mid-tx failure, got nil")
+	}
+
+	// Remove trigger and verify entire previous database state was atomically rolled back!
+	if _, err := st.db.Exec(`DROP TRIGGER fail_settings_insert`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	afterRaw, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup after rollback: %v", err)
+	}
+	var afterPayload BackupPayload
+	if err := json.Unmarshal(afterRaw, &afterPayload); err != nil {
+		t.Fatalf("unmarshal after: %v", err)
+	}
+	beforePayload.ExportedAt = time.Time{}
+	afterPayload.ExportedAt = time.Time{}
+	if !reflect.DeepEqual(afterPayload, beforePayload) {
+		t.Fatalf("mid-transaction rollback did not restore exact prior state!\nbefore: %+v\nafter:  %+v", beforePayload, afterPayload)
+	}
+}
+
+func TestRound54BackupRestoreReplaceClearsRecentlyPlayAndPlaybackProgress(t *testing.T) {
+	payload := BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		Configs: []*model.Config{
+			{
+				ID:       "cfg-restored",
+				Title:    "恢复配置",
+				Type:     model.ConfigTypeRemote,
+				Selected: true,
+			},
+		},
+		Settings: map[string]string{"theme": "light"},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	seedHistoryAndProgress := func(t *testing.T, st *Store) {
+		t.Helper()
+		if err := st.SaveAndSelectConfig(&model.Config{
+			ID:    "cfg-stale",
+			Title: "旧配置",
+			Type:  model.ConfigTypeLocal,
+		}); err != nil {
+			t.Fatalf("SaveAndSelectConfig: %v", err)
+		}
+		if err := st.RecordRecentlyPlayed("cfg-stale", model.Channel{
+			model.KeyName: "旧历史频道",
+			model.KeyURL:  "http://old.example/live.m3u8",
+		}, 10); err != nil {
+			t.Fatalf("RecordRecentlyPlayed: %v", err)
+		}
+		if err := st.SavePlaybackProgress(model.PlaybackProgress{
+			ID:          "catchup:cfg-stale:prog-1",
+			Kind:        "catchup",
+			PositionSec: 123.5,
+			DurationSec: 3600,
+			UpdatedAt:   time.Unix(1700006000, 0),
+		}); err != nil {
+			t.Fatalf("SavePlaybackProgress: %v", err)
+		}
+	}
+
+	t.Run("replace_clears_history_and_progress", func(t *testing.T) {
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer st.Close()
+		seedHistoryAndProgress(t, st)
+
+		if _, err := st.ImportBackup(raw, BackupRestoreReplace); err != nil {
+			t.Fatalf("ImportBackup(replace): %v", err)
+		}
+
+		recent, err := st.ListRecentlyPlayed(20)
+		if err != nil {
+			t.Fatalf("ListRecentlyPlayed: %v", err)
+		}
+		if len(recent) != 0 {
+			t.Fatalf("expected recently_play cleared on replace, got %d rows: %+v", len(recent), recent)
+		}
+
+		if prog, ok, err := st.GetPlaybackProgress("catchup:cfg-stale:prog-1"); err != nil || ok {
+			t.Fatalf("expected playback_progress cleared on replace, got ok=%v prog=%+v err=%v", ok, prog, err)
+		}
+	})
+
+	t.Run("merge_preserves_history_and_progress", func(t *testing.T) {
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer st.Close()
+		seedHistoryAndProgress(t, st)
+
+		if _, err := st.ImportBackup(raw, BackupRestoreMerge); err != nil {
+			t.Fatalf("ImportBackup(merge): %v", err)
+		}
+
+		recent, err := st.ListRecentlyPlayed(20)
+		if err != nil {
+			t.Fatalf("ListRecentlyPlayed: %v", err)
+		}
+		if len(recent) != 1 || recent[0].ConfigID != "cfg-stale" {
+			t.Fatalf("expected recently_play preserved on merge, got %+v", recent)
+		}
+
+		prog, ok, err := st.GetPlaybackProgress("catchup:cfg-stale:prog-1")
+		if err != nil || !ok || prog.PositionSec != 123.5 {
+			t.Fatalf("expected playback_progress preserved on merge, got ok=%v prog=%+v err=%v", ok, prog, err)
+		}
+	})
+
+	t.Run("replace_with_legacy_v1_omitting_optional_sections_clears_history_and_progress", func(t *testing.T) {
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer st.Close()
+		seedHistoryAndProgress(t, st)
+
+		// Older v1 backup omitting optional fusionCalibrations, recentlyPlayed, and playbackProgress keys.
+		legacyRaw := []byte(`{
+			"version": 1,
+			"exportedAt": "2026-01-01T00:00:00Z",
+			"settings": {"theme": "light"},
+			"configs": [{"id": "cfg-legacy", "title": "旧版备份配置", "configType": "remote", "selected": true}],
+			"favorites": [],
+			"userProxies": []
+		}`)
+
+		if _, err := st.ImportBackup(legacyRaw, BackupRestoreReplace); err != nil {
+			t.Fatalf("ImportBackup(legacy replace): %v", err)
+		}
+
+		recent, err := st.ListRecentlyPlayed(20)
+		if err != nil || len(recent) != 0 {
+			t.Fatalf("expected recently_play cleared on legacy replace, got len=%d err=%v", len(recent), err)
+		}
+		if prog, ok, err := st.GetPlaybackProgress("catchup:cfg-stale:prog-1"); err != nil || ok {
+			t.Fatalf("expected playback_progress cleared on legacy replace, got ok=%v prog=%+v err=%v", ok, prog, err)
+		}
+		if _, err := st.GetConfig("cfg-legacy"); err != nil {
+			t.Fatalf("expected cfg-legacy restored: %v", err)
+		}
+	})
+}
+
+func TestRound54BackupRestoreBlocksPreRestoreInFlightCAS(t *testing.T) {
+	modes := []struct {
+		name string
+		mode BackupRestoreMode
+	}{
+		{name: "replace", mode: BackupRestoreReplace},
+		{name: "merge", mode: BackupRestoreMerge},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := Open(":memory:")
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer st.Close()
+
+			// Seed target config at rev = 1.
+			orig := &model.Config{
+				ID:        "cfg-race",
+				Title:     "原始源",
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://old.example.com/live.m3u",
+				Selected:  true,
+			}
+			if err := st.SaveAndSelectConfig(orig); err != nil {
+				t.Fatalf("SaveAndSelectConfig orig: %v", err)
+			}
+			expectedRev, err := st.GetConfigRev("cfg-race")
+			if err != nil {
+				t.Fatalf("GetConfigRev: %v", err)
+			}
+			if expectedRev != 1 {
+				t.Fatalf("expected initial rev 1, got %d", expectedRev)
+			}
+
+			// Also seed another config with a higher rev to verify restored rev exceeds maxExistingRev too.
+			other := &model.Config{
+				ID:        "cfg-high-rev",
+				Title:     "高版本源",
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://other.example.com/v1.m3u",
+			}
+			if err := st.SaveConfig(other); err != nil {
+				t.Fatalf("SaveConfig other: %v", err)
+			}
+			for range 4 {
+				if _, err := st.UpdateConfigMetadata(other); err != nil {
+					t.Fatalf("UpdateConfigMetadata other: %v", err)
+				}
+			}
+			otherRev, err := st.GetConfigRev("cfg-high-rev")
+			if err != nil || otherRev < 5 {
+				t.Fatalf("expected otherRev >= 5, got %d (err=%v)", otherRev, err)
+			}
+
+			// Simulate an in-flight refresh that captured expectedRev = 1 before restore.
+			staleRefreshed := &model.Config{
+				ID:        "cfg-race",
+				Title:     "过期刷新结果",
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://stale-refresh.example.com/old.m3u",
+			}
+			stalePrep, err := PrepareConfigSave(staleRefreshed)
+			if err != nil {
+				t.Fatalf("PrepareConfigSave stale: %v", err)
+			}
+
+			// Restore backup containing the same ID with a different URL.
+			backupPayload := BackupPayload{
+				Version:    currentBackupVersion,
+				ExportedAt: time.Now().UTC(),
+				Settings:   map[string]string{},
+				Configs: []*model.Config{
+					{
+						ID:        "cfg-race",
+						Title:     "备份恢复源",
+						Type:      model.ConfigTypeRemote,
+						RemoteURL: "https://restored.example.com/new.m3u",
+						Selected:  true,
+					},
+				},
+				Favorites:          []model.Favorite{},
+				UserProxies:        []model.UserProxy{},
+				FusionCalibrations: []model.FusionCalibration{},
+				RecentlyPlayed:     []model.RecentlyPlay{},
+				PlaybackProgress:   []model.PlaybackProgress{},
+			}
+			raw, err := json.Marshal(backupPayload)
+			if err != nil {
+				t.Fatalf("marshal backup: %v", err)
+			}
+			if _, err := st.ImportBackup(raw, tc.mode); err != nil {
+				t.Fatalf("ImportBackup(%s): %v", tc.name, err)
+			}
+
+			// Stale in-flight CAS write with pre-restore expectedRev = 1 MUST fail with ErrConfigConflict.
+			if _, err := st.SavePreparedConfigCAS(stalePrep, expectedRev); !errors.Is(err, ErrConfigConflict) {
+				t.Fatalf("SavePreparedConfigCAS(stale, rev=%d) err = %v, want ErrConfigConflict", expectedRev, err)
+			}
+
+			// Restored config URL and strictly bumped rev (> otherRev) must remain intact.
+			got, err := st.GetConfig("cfg-race")
+			if err != nil {
+				t.Fatalf("GetConfig after stale CAS: %v", err)
+			}
+			if got.RemoteURL != "https://restored.example.com/new.m3u" {
+				t.Fatalf("restored RemoteURL overwritten: got %q, want %q", got.RemoteURL, "https://restored.example.com/new.m3u")
+			}
+			if got.Rev <= otherRev {
+				t.Fatalf("restored rev = %d, want strictly > maxExistingRev (%d)", got.Rev, otherRev)
+			}
+
+			// A fresh CAS using the post-restore rev must succeed cleanly.
+			freshCfg := *got
+			freshCfg.Title = "恢复后新刷新"
+			freshPrep, err := PrepareConfigSave(&freshCfg)
+			if err != nil {
+				t.Fatalf("PrepareConfigSave fresh: %v", err)
+			}
+			nextRev, err := st.SavePreparedConfigCAS(freshPrep, got.Rev)
+			if err != nil {
+				t.Fatalf("SavePreparedConfigCAS(fresh, rev=%d) failed: %v", got.Rev, err)
+			}
+			if nextRev != got.Rev+1 {
+				t.Fatalf("nextRev = %d, want %d", nextRev, got.Rev+1)
+			}
+		})
+	}
+}
+
+func TestRound54BackupExportAndRestoreRecentlyPlayedAndPlaybackProgress(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	defer src.Close()
+
+	histCh := model.Channel{
+		model.KeyName:          "CCTV-5 体育",
+		model.KeyURL:           "https://live.example.com/cctv5.m3u8",
+		model.KeyGroupTitle:    "体育",
+		model.KeyHTTPUserAgent: "KankanSports/2.0",
+	}
+	if err := src.RecordRecentlyPlayed("cfg-sports", histCh.Clone(), 20); err != nil {
+		t.Fatalf("RecordRecentlyPlayed: %v", err)
+	}
+	wantProg := model.PlaybackProgress{
+		ID:          "net:https://live.example.com/vod/match.mp4",
+		Kind:        "network",
+		PositionSec: 45,
+		DurationSec: 3600,
+		UpdatedAt:   time.Unix(1700010000, 0),
+	}
+	if err := src.SavePlaybackProgress(wantProg); err != nil {
+		t.Fatalf("SavePlaybackProgress: %v", err)
+	}
+
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup: %v", err)
+	}
+	if !strings.Contains(string(raw), `"recentlyPlayed"`) || !strings.Contains(string(raw), `"playbackProgress"`) {
+		t.Fatalf("exported backup missing recentlyPlayed or playbackProgress keys:\n%s", string(raw))
+	}
+
+	for _, tc := range []struct {
+		name string
+		mode BackupRestoreMode
+	}{
+		{name: "replace_into_empty", mode: BackupRestoreReplace},
+		{name: "merge_into_empty", mode: BackupRestoreMerge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, err := Open(":memory:")
+			if err != nil {
+				t.Fatalf("Open dst: %v", err)
+			}
+			defer dst.Close()
+
+			summary, err := dst.ImportBackup(raw, tc.mode)
+			if err != nil {
+				t.Fatalf("ImportBackup(%s): %v", tc.name, err)
+			}
+			if summary.RecentlyPlayed != 1 || summary.PlaybackProgress != 1 {
+				t.Fatalf("summary mismatch: got %+v, want RecentlyPlayed=1 PlaybackProgress=1", summary)
+			}
+
+			recent, err := dst.ListRecentlyPlayed(20)
+			if err != nil {
+				t.Fatalf("ListRecentlyPlayed: %v", err)
+			}
+			wantKey := histCh.Clone().RecomputeKey()
+			if len(recent) != 1 || recent[0].Key != wantKey || recent[0].ConfigID != "cfg-sports" || recent[0].Channel.Name() != "CCTV-5 体育" {
+				t.Fatalf("restored recently_play mismatch: got %+v, want key=%q", recent, wantKey)
+			}
+
+			gotProg, ok, err := dst.GetPlaybackProgress(wantProg.ID)
+			if err != nil || !ok {
+				t.Fatalf("GetPlaybackProgress: ok=%v err=%v", ok, err)
+			}
+			if gotProg.PositionSec != 45 || gotProg.DurationSec != 3600 || gotProg.Kind != "network" || gotProg.UpdatedAt.Unix() != wantProg.UpdatedAt.Unix() {
+				t.Fatalf("restored playback_progress mismatch: got %+v, want %+v", gotProg, wantProg)
+			}
+		})
+	}
+
+	t.Run("merge_preserves_existing_and_canonicalizes_header_distinct_history", func(t *testing.T) {
+		dst, err := Open(":memory:")
+		if err != nil {
+			t.Fatalf("Open dst: %v", err)
+		}
+		defer dst.Close()
+
+		// Seed local history with the SAME URL & name as histCh, but DIFFERENT User-Agent header.
+		localCh := model.Channel{
+			model.KeyName:          "CCTV-5 体育",
+			model.KeyURL:           "https://live.example.com/cctv5.m3u8",
+			model.KeyGroupTitle:    "体育",
+			model.KeyHTTPUserAgent: "LocalUA/1.0",
+		}
+		if err := dst.RecordRecentlyPlayed("cfg-local", localCh.Clone(), 20); err != nil {
+			t.Fatalf("RecordRecentlyPlayed local: %v", err)
+		}
+		if err := dst.SavePlaybackProgress(model.PlaybackProgress{
+			ID:          "local:keep-me",
+			Kind:        "local",
+			PositionSec: 90,
+			DurationSec: 600,
+			UpdatedAt:   time.Unix(1700009000, 0),
+		}); err != nil {
+			t.Fatalf("SavePlaybackProgress local: %v", err)
+		}
+
+		// Tamper exported backup history key to a stale non-canonical key to verify Merge recomputes canonical key.
+		var payload BackupPayload
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("unmarshal backup: %v", err)
+		}
+		payload.RecentlyPlayed[0].Key = "stale-wrong-history-key"
+		payload.RecentlyPlayed[0].Channel[model.KeyChannelKey] = "stale-wrong-history-key"
+		tamperedRaw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal tampered backup: %v", err)
+		}
+
+		if _, err := dst.ImportBackup(tamperedRaw, BackupRestoreMerge); err != nil {
+			t.Fatalf("ImportBackup(merge): %v", err)
+		}
+
+		// Both header-distinct channels must coexist without colliding!
+		recent, err := dst.ListRecentlyPlayed(20)
+		if err != nil {
+			t.Fatalf("ListRecentlyPlayed: %v", err)
+		}
+		if len(recent) != 2 {
+			t.Fatalf("expected 2 header-distinct history rows after merge, got %d: %+v", len(recent), recent)
+		}
+		keys := map[string]bool{}
+		for _, r := range recent {
+			keys[r.Key] = true
+		}
+		if !keys[localCh.Clone().RecomputeKey()] || !keys[histCh.Clone().RecomputeKey()] {
+			t.Fatalf("missing expected canonical keys after merge: got=%v", keys)
+		}
+
+		// Both local and backed-up playback progress rows must exist.
+		if p, ok, err := dst.GetPlaybackProgress("local:keep-me"); err != nil || !ok || p.PositionSec != 90 {
+			t.Fatalf("local playback progress lost on merge: ok=%v p=%+v err=%v", ok, p, err)
+		}
+		if p, ok, err := dst.GetPlaybackProgress(wantProg.ID); err != nil || !ok || p.PositionSec != 45 {
+			t.Fatalf("backed-up playback progress missing on merge: ok=%v p=%+v err=%v", ok, p, err)
+		}
+	})
+}

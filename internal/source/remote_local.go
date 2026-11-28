@@ -6,19 +6,41 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"kankan/internal/model"
+	"kankan/internal/netx"
 	"kankan/internal/parser/m3u"
 )
 
-const maxPlaylistBytes = 64 << 20 // 64 MiB safety cap
+const maxPlaylistBytes = 64 << 20 // 64 MiB hard cap
+
+// errPlaylistTooLarge indicates an input exceeded maxPlaylistBytes instead of silently truncating.
+var errPlaylistTooLarge = errors.New("播放列表体积超过上限")
+
+func readLimitedStrict(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		limit = maxPlaylistBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%w（最大 %d MiB）", errPlaylistTooLarge, limit>>20)
+	}
+	return raw, nil
+}
 
 // FetchRemote downloads and parses a remote M3U/TXT subscription URL.
 func FetchRemote(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (*model.PlaylistResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "请先输入直播源地址"}
@@ -26,6 +48,7 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 	if client == nil {
 		client = DefaultHTTPClient(15 * time.Second)
 	}
+	client = SameOriginClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -37,25 +60,92 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 	if err != nil {
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Err: err}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: resp.StatusCode}
 	}
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes))
-	if err != nil {
+	if err := netx.DecodeGzipResponse(resp); err != nil {
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Err: err}
 	}
 
-	return m3u.ParseBytes(raw)
+	raw, err := readLimitedStrict(resp.Body, maxPlaylistBytes)
+	if err != nil {
+		if errors.Is(err, errPlaylistTooLarge) {
+			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: err.Error(), Err: err}
+		}
+		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Err: err}
+	}
+
+	res, err := m3u.ParseBytes(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(res.URLTvgs) > 0 {
+		base := req.URL
+		if resp.Request != nil && resp.Request.URL != nil {
+			base = resp.Request.URL
+		}
+		res.URLTvgs = resolvePlaylistURLTvgs(base, res.URLTvgs)
+	}
+	return res, nil
+}
+
+func resolvePlaylistURLTvgs(base *url.URL, rawURLs []string) []string {
+	canResolve := base != nil && CanonicalOrigin(base.String()) != ""
+	resolved := make([]string, 0, len(rawURLs))
+	seen := make(map[string]struct{}, len(rawURLs))
+	for _, entry := range rawURLs {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		endpoint, err := url.Parse(trimmed)
+		if err != nil {
+			continue
+		}
+		out := trimmed
+		if !endpoint.IsAbs() {
+			if !canResolve {
+				continue
+			}
+			resolvedURL := base.ResolveReference(endpoint)
+			if resolvedURL.Hostname() == "" {
+				continue
+			}
+			out = resolvedURL.String()
+		} else if endpoint.Hostname() == "" {
+			continue
+		}
+		if _, dup := seen[out]; dup {
+			continue
+		}
+		seen[out] = struct{}{}
+		resolved = append(resolved, out)
+	}
+	return resolved
 }
 
 // ImportLocalFile reads and parses a local .m3u / .m3u8 / .txt file into a Config.
 func ImportLocalFile(filePath, title string) (*model.Config, error) {
-	raw, err := os.ReadFile(filePath)
+	info, err := os.Stat(filePath)
 	if err != nil {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: fmt.Sprintf("无法读取本地文件：%v", err), Err: err}
+	}
+	if info.IsDir() {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "无法读取本地文件：所选路径是一个文件夹，请选择播放列表文件"}
+	}
+	if info.Size() > maxPlaylistBytes {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: fmt.Sprintf("本地文件体积超过上限（最大 %d MiB）", maxPlaylistBytes>>20)}
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: fmt.Sprintf("无法读取本地文件：%v", err), Err: err}
+	}
+	defer f.Close()
+	raw, err := readLimitedStrict(f, maxPlaylistBytes)
+	if err != nil {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: err.Error(), Err: err}
 	}
 	if strings.TrimSpace(title) == "" {
 		base := filepath.Base(filePath)
@@ -114,7 +204,7 @@ func NewBlankConfig(title string, initialChannel *model.Channel) *model.Config {
 // AddSingleChannel validates and appends a single channel to an existing Config.
 func AddSingleChannel(cfg *model.Config, ch model.Channel) error {
 	if cfg == nil {
-		return errors.New("nil config")
+		return &model.SourceError{Kind: model.ErrKindValidation, Detail: "配置为空"}
 	}
 	if !m3u.IsSupportedStreamURL(ch.URL()) {
 		return &model.SourceError{
@@ -131,7 +221,7 @@ func AddSingleChannel(cfg *model.Config, ch model.Channel) error {
 	}
 	cp.EnsureKey()
 	cfg.Channels = append(cfg.Channels, cp)
-	cfg.CategoryList = model.ExtractCategories(cfg.Channels)
+	cfg.CategoryList = model.MergeCategoriesPreservingExisting(cfg.CategoryList, cfg.Channels)
 	cfg.NormalizeDefaults()
 	return nil
 }
@@ -139,14 +229,14 @@ func AddSingleChannel(cfg *model.Config, ch model.Channel) error {
 // AddBatchChannels parses an M3U/TXT snippet and appends all channels into cfg.
 func AddBatchChannels(cfg *model.Config, snippet string) (int, error) {
 	if cfg == nil {
-		return 0, errors.New("nil config")
+		return 0, &model.SourceError{Kind: model.ErrKindValidation, Detail: "配置为空"}
 	}
 	res, err := m3u.ParseString(snippet)
 	if err != nil {
 		return 0, err
 	}
 	cfg.Channels = append(cfg.Channels, res.Channels...)
-	cfg.CategoryList = model.ExtractCategories(cfg.Channels)
+	cfg.CategoryList = model.MergeCategoriesPreservingExisting(cfg.CategoryList, cfg.Channels)
 	cfg.NormalizeDefaults()
 	return len(res.Channels), nil
 }

@@ -1,0 +1,501 @@
+package player
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"kankan/internal/netx"
+	"kankan/internal/source"
+)
+
+// PreferredDPI matches APTV's PreferredDpi enum (Ch. 5.7 & 13.12).
+type PreferredDPI string
+
+const (
+	DPIMain PreferredDPI = "main"
+	DPIHigh PreferredDPI = "high"
+	DPILow  PreferredDPI = "low"
+)
+
+// ParsePreferredDPI converts UI labels ("默认"/"高清优先"/"流畅优先") to PreferredDPI.
+func ParsePreferredDPI(label string) PreferredDPI {
+	switch strings.TrimSpace(label) {
+	case "高清优先", "high":
+		return DPIHigh
+	case "流畅优先", "low":
+		return DPILow
+	default:
+		return DPIMain
+	}
+}
+
+// Variant represents one #EXT-X-STREAM-INF entry inside an HLS master playlist.
+type Variant struct {
+	StreamInfLine string
+	Attributes    map[string]string
+	URI           string
+	Bandwidth     int64
+	Width         int
+	Height        int
+	FrameRate     float64
+}
+
+// Rendition represents one #EXT-X-MEDIA entry.
+type Rendition struct {
+	Line       string
+	Attributes map[string]string
+}
+
+// MasterPlaylist holds parsed HLS master playlist metadata.
+type MasterPlaylist struct {
+	Variants            []Variant
+	Renditions          []Rendition
+	VersionLine         string
+	IndependentSegments bool
+	sessionKeys         []string
+	variables           source.HLSVariables
+}
+
+// HLSResolution is the output of HLS master variant preselection (APTV Ch. 5.7).
+type HLSResolution struct {
+	URL            string
+	CookieOrigin   string
+	MiniMasterBody string
+	IsMiniMaster   bool
+	Chosen         Variant
+	VariantCount   int
+	Cookies        []*http.Cookie
+	SkippedReason  string
+	variables      source.HLSVariables
+}
+
+// ParseMasterPlaylist parses an HLS master playlist. Returns nil, nil if raw is not a master playlist.
+func ParseMasterPlaylist(raw string, baseURLs ...*url.URL) (*MasterPlaylist, error) {
+	if !strings.Contains(raw, "#EXT-X-STREAM-INF") {
+		return nil, nil
+	}
+	mp := &MasterPlaylist{}
+	var baseURL *url.URL
+	if len(baseURLs) > 0 {
+		baseURL = baseURLs[0]
+	}
+	expanded, variables, err := source.ExpandHLSPlaylistWithVariablesBounded(raw, baseURL, source.HLSVariables{}, source.MaxExpandedHLSPlaylistBytes)
+	if err != nil {
+		return nil, err
+	}
+	mp.variables = variables
+	lines := strings.Split(expanded, "\n")
+	var pendingInf string
+	var pendingAttrs map[string]string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(trimmed, "#EXT-X-VERSION:"):
+			mp.VersionLine = trimmed
+		case trimmed == "#EXT-X-INDEPENDENT-SEGMENTS":
+			mp.IndependentSegments = true
+		case strings.HasPrefix(trimmed, "#EXT-X-SESSION-KEY:"):
+			mp.sessionKeys = append(mp.sessionKeys, trimmed)
+		case strings.HasPrefix(trimmed, "#EXT-X-MEDIA:"):
+			attrs := source.ParseHLSAttrList(trimmed[len("#EXT-X-MEDIA:"):])
+			mp.Renditions = append(mp.Renditions, Rendition{
+				Line:       trimmed,
+				Attributes: attrs,
+			})
+		case strings.HasPrefix(trimmed, "#EXT-X-I-FRAME-STREAM-INF:"):
+			// Ignored for playback preselection per APTV Ch. 5.7.
+		case strings.HasPrefix(trimmed, streamInfTag):
+			pendingInf = trimmed
+			pendingAttrs = source.ParseHLSAttrList(trimmed[len(streamInfTag):])
+		case strings.HasPrefix(trimmed, "#"):
+			// Other tag/comment.
+		default:
+			if pendingInf != "" {
+				v := Variant{
+					StreamInfLine: pendingInf,
+					Attributes:    pendingAttrs,
+					URI:           trimmed,
+				}
+				if bw, err := strconv.ParseInt(pendingAttrs["BANDWIDTH"], 10, 64); err == nil {
+					v.Bandwidth = bw
+				} else if abw, err := strconv.ParseInt(pendingAttrs["AVERAGE-BANDWIDTH"], 10, 64); err == nil {
+					v.Bandwidth = abw
+				}
+				if res := pendingAttrs["RESOLUTION"]; res != "" {
+					if ws, hs, ok := strings.Cut(strings.ToLower(res), "x"); ok {
+						v.Width, _ = strconv.Atoi(ws)
+						v.Height, _ = strconv.Atoi(hs)
+					}
+				}
+				if fr := pendingAttrs["FRAME-RATE"]; fr != "" {
+					v.FrameRate, _ = strconv.ParseFloat(fr, 64)
+				}
+				mp.Variants = append(mp.Variants, v)
+				pendingInf = ""
+				pendingAttrs = nil
+			}
+		}
+	}
+	if len(mp.Variants) == 0 {
+		return nil, nil
+	}
+	return mp, nil
+}
+
+// SelectVariant picks one variant according to PreferredDPI (APTV Ch. 13.12).
+func SelectVariant(mp *MasterPlaylist, pref PreferredDPI) (Variant, bool) {
+	if mp == nil || len(mp.Variants) == 0 {
+		return Variant{}, false
+	}
+	best := mp.Variants[0]
+	bestAudioOnly := best.audioOnly()
+	for _, v := range mp.Variants[1:] {
+		audioOnly := v.audioOnly()
+		if audioOnly != bestAudioOnly {
+			if !audioOnly {
+				best, bestAudioOnly = v, false
+			}
+			continue
+		}
+		quality := compareVariantQuality(v, best)
+		if (pref == DPIHigh && quality > 0) || (pref == DPILow && quality < 0) {
+			best, bestAudioOnly = v, audioOnly
+		}
+	}
+	return best, true
+}
+
+func (v Variant) audioOnly() bool {
+	if v.Width > 0 || v.Height > 0 || v.Attributes["RESOLUTION"] != "" || v.Attributes["VIDEO"] != "" {
+		return false
+	}
+	for codec := range strings.SplitSeq(v.Attributes["CODECS"], ",") {
+		family, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(codec)), ".")
+		switch family {
+		case "mp4a", "aac", "ac-3", "ac3", "ec-3", "eac3", "ac-4", "opus", "vorbis", "flac", "alac", "mp2", "mp3",
+			"dtsc", "dtse", "dtsh", "dtsl", "dtsx", "mha1", "mha2", "mhm1", "mhm2",
+			"samr", "sawb", "lpcm", "ipcm", "fpcm":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func compareVariantQuality(a, b Variant) int {
+	areaA := a.Width * a.Height
+	areaB := b.Width * b.Height
+	if areaA > 0 && areaB > 0 && areaA != areaB {
+		if areaA > areaB {
+			return 1
+		}
+		return -1
+	}
+	if a.Bandwidth != b.Bandwidth {
+		if a.Bandwidth > b.Bandwidth {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+// ReferencedRenditions returns the renditions referenced by the chosen variant's group IDs.
+func ReferencedRenditions(mp *MasterPlaylist, chosen Variant) []Rendition {
+	if mp == nil {
+		return nil
+	}
+	noClosedCaptions := false
+	if chosen.Attributes["CLOSED-CAPTIONS"] == "NONE" {
+		for _, attr := range streamInfAttributes(chosen.StreamInfLine) {
+			key, value := streamInfAttribute(attr)
+			if key == "CLOSED-CAPTIONS" && value == "NONE" {
+				noClosedCaptions = true
+				break
+			}
+		}
+	}
+	var out []Rendition
+	for _, r := range mp.Renditions {
+		typ := strings.ToUpper(r.Attributes["TYPE"])
+		gid := r.Attributes["GROUP-ID"]
+		if isHLSRenditionType(typ) && gid != "" && gid == chosen.Attributes[typ] &&
+			!(typ == "CLOSED-CAPTIONS" && noClosedCaptions) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func isHLSRenditionType(typ string) bool {
+	switch typ {
+	case "VIDEO", "AUDIO", "SUBTITLES", "CLOSED-CAPTIONS":
+		return true
+	default:
+		return false
+	}
+}
+
+const streamInfTag = "#EXT-X-STREAM-INF:"
+
+// streamInfAttributes splits the list while preserving the spelling, order and quoting of each attribute.
+func streamInfAttributes(line string) []string {
+	attrs := strings.TrimPrefix(line, streamInfTag)
+	var parts []string
+	start, quoted := 0, false
+	for i, c := range attrs {
+		switch {
+		case c == '"':
+			quoted = !quoted
+		case c == ',' && !quoted:
+			parts = append(parts, attrs[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, attrs[start:])
+}
+
+func streamInfAttribute(attr string) (key, value string) {
+	key, value, _ = strings.Cut(attr, "=")
+	return strings.ToUpper(strings.TrimSpace(key)), strings.TrimSpace(value)
+}
+
+func miniMasterStreamInf(line string, renditions []Rendition) string {
+	included := make(map[string]string, len(renditions))
+	for _, rendition := range renditions {
+		included[strings.ToUpper(rendition.Attributes["TYPE"])] = rendition.Attributes["GROUP-ID"]
+	}
+	attrs := streamInfAttributes(line)
+	kept := attrs[:0]
+	for _, attr := range attrs {
+		key, value := streamInfAttribute(attr)
+		group := included[key]
+		if !isHLSRenditionType(key) || (group != "" && group == strings.Trim(value, `"`)) ||
+			(key == "CLOSED-CAPTIONS" && value == "NONE") {
+			kept = append(kept, attr)
+		}
+	}
+	return streamInfTag + strings.Join(kept, ",")
+}
+
+// BuildMiniMaster retains the chosen variant, its renditions, and master session keys.
+func BuildMiniMaster(mp *MasterPlaylist, chosen Variant, baseURL *url.URL) string {
+	out, err := BuildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes)
+	if err != nil {
+		return ""
+	}
+	return out
+}
+
+// BuildMiniMasterBounded builds a mini-master playlist while bounding resolved URI lengths
+// and total output size so long base URL paths cannot amplify memory usage.
+func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = source.MaxExpandedHLSPlaylistBytes
+	}
+	var b strings.Builder
+	writeLine := func(s string) error {
+		if b.Len()+len(s)+1 > maxBytes {
+			return source.ErrHLSPlaylistTooLarge
+		}
+		b.WriteString(s)
+		b.WriteByte('\n')
+		return nil
+	}
+	if err := writeLine("#EXTM3U"); err != nil {
+		return "", err
+	}
+	if mp.VersionLine != "" {
+		if err := writeLine(mp.VersionLine); err != nil {
+			return "", err
+		}
+	}
+	if mp.IndependentSegments {
+		if err := writeLine("#EXT-X-INDEPENDENT-SEGMENTS"); err != nil {
+			return "", err
+		}
+	}
+	if defs := mp.variables.Definitions(); defs != "" {
+		if b.Len()+len(defs) > maxBytes {
+			return "", source.ErrHLSPlaylistTooLarge
+		}
+		b.WriteString(defs)
+	}
+	for _, line := range mp.sessionKeys {
+		resolved, err := source.ResolveHLSURIAttributesBounded(line, baseURL, maxBytes-b.Len()-1)
+		if err != nil {
+			return "", err
+		}
+		if err := writeLine(resolved); err != nil {
+			return "", err
+		}
+	}
+	renditions := ReferencedRenditions(mp, chosen)
+	for _, r := range renditions {
+		resolved, err := source.ResolveHLSURIAttributesBounded(r.Line, baseURL, maxBytes-b.Len()-1)
+		if err != nil {
+			return "", err
+		}
+		if err := writeLine(resolved); err != nil {
+			return "", err
+		}
+	}
+	if err := writeLine(miniMasterStreamInf(chosen.StreamInfLine, renditions)); err != nil {
+		return "", err
+	}
+	uri := chosen.URI
+	if baseURL != nil {
+		uri = resolveRelativeURL(baseURL, uri)
+	}
+	if len(uri) > source.MaxHLSResolvedURILen {
+		return "", source.ErrHLSPlaylistTooLarge
+	}
+	if err := writeLine(uri); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// ResolveHLSPreselect fetches masterURL and applies APTV's 3-path preselection:
+// direct variant, mini-master (when separated renditions exist), or fallback on Set-Cookie conflict.
+func ResolveHLSPreselect(
+	ctx context.Context,
+	client *http.Client,
+	masterURL string,
+	pref PreferredDPI,
+	headers map[string]string,
+	fallbackUA string,
+) (*HLSResolution, error) {
+	if client == nil {
+		client = source.DefaultHTTPClient(10 * time.Second)
+	}
+	client = wrapSameOriginClient(client)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, masterURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	source.ForwardHLSDeliveryDirectives(req.URL, nil)
+	source.ApplyHeaders(req, headers, fallbackUA)
+	// Variant selection needs the complete master playlist.
+	req.Header.Del("Range")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if err := netx.DecodeGzipResponse(resp); err != nil {
+		return nil, err
+	}
+	// Sniff the initial bytes first so an extensionless continuous binary stream
+	// (e.g. MPEG-TS over HTTP) is rejected immediately without reading 4 MiB.
+	head := make([]byte, 512)
+	headN, headErr := readPrefix(resp.Body, head, 16)
+	if headErr != nil && headErr != io.EOF {
+		return nil, headErr
+	}
+	trimmedHead := bytes.TrimSpace(bytes.TrimPrefix(head[:headN], []byte("\xef\xbb\xbf")))
+	if !bytes.HasPrefix(trimmedHead, []byte("#EXTM3U")) {
+		return nil, nil
+	}
+	var bodyBytes []byte
+	if headErr == io.EOF {
+		bodyBytes = head[:headN]
+	} else {
+		rest, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)-int64(headN)))
+		if err != nil {
+			return nil, err
+		}
+		bodyBytes = append(head[:headN], rest...)
+	}
+	baseURL := resp.Request.URL
+	cookieOrigin := canonicalOrigin(baseURL.String())
+	rawSetCookies := resp.Header.Values("Set-Cookie")
+	parsedCookies := resp.Cookies()
+	if len(rawSetCookies) > 0 && len(parsedCookies) == 0 {
+		// Unparseable Set-Cookie: skip preselection per APTV Ch. 5.7 so auth is never lost.
+		return &HLSResolution{
+			URL:           baseURL.String(),
+			CookieOrigin:  cookieOrigin,
+			SkippedReason: "master 响应的 Set-Cookie 无法解析，跳过预选",
+		}, nil
+	}
+
+	mp, err := ParseMasterPlaylist(string(bodyBytes), baseURL)
+	if err != nil || mp == nil {
+		return &HLSResolution{
+			URL:          baseURL.String(),
+			CookieOrigin: cookieOrigin,
+			Cookies:      parsedCookies,
+		}, nil
+	}
+	chosen, ok := SelectVariant(mp, pref)
+	if !ok {
+		return &HLSResolution{
+			URL:          baseURL.String(),
+			CookieOrigin: cookieOrigin,
+			Cookies:      parsedCookies,
+		}, nil
+	}
+	if len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
+		if len(rawSetCookies) > 0 {
+			// Master sets cookies AND requires mini-master -> skip preselection per APTV Ch. 5.7.
+			return &HLSResolution{
+				URL:           baseURL.String(),
+				CookieOrigin:  cookieOrigin,
+				VariantCount:  len(mp.Variants),
+				Cookies:       parsedCookies,
+				SkippedReason: "master 响应含 Set-Cookie 且需要迷你 master，跳过预选",
+			}, nil
+		}
+		miniBody, miniErr := BuildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes)
+		if miniErr != nil {
+			return nil, miniErr
+		}
+		return &HLSResolution{
+			URL:            baseURL.String(),
+			CookieOrigin:   cookieOrigin,
+			MiniMasterBody: miniBody,
+			IsMiniMaster:   true,
+			Chosen:         chosen,
+			VariantCount:   len(mp.Variants),
+			Cookies:        parsedCookies,
+		}, nil
+	}
+	resolvedVariant := resolveRelativeURL(baseURL, chosen.URI)
+	if len(resolvedVariant) > source.MaxHLSResolvedURILen {
+		return nil, source.ErrHLSPlaylistTooLarge
+	}
+	return &HLSResolution{
+		URL:          resolvedVariant,
+		variables:    mp.variables,
+		CookieOrigin: cookieOrigin,
+		Chosen:       chosen,
+		VariantCount: len(mp.Variants),
+		Cookies:      parsedCookies,
+	}, nil
+}
+
+func resolveRelativeURL(base *url.URL, ref string) string {
+	if base == nil {
+		return ref
+	}
+	u, err := url.Parse(strings.TrimSpace(ref))
+	if err != nil {
+		return ref
+	}
+	return base.ResolveReference(u).String()
+}

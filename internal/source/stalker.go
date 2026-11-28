@@ -2,17 +2,20 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 
 	"kankan/internal/model"
+	"kankan/internal/netx"
+	"kankan/internal/parser/m3u"
 )
 
 const stalkerMAG250UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
@@ -24,26 +27,29 @@ type StalkerClient struct {
 	Headers   map[string]string
 	Client    *http.Client
 
+	mu               sync.Mutex
 	resolvedEndpoint string
 	token            string
+	seededSession    bool
 }
 
 // FetchLive executes MAG250 get_profile + handshake, then loads genres and live channels.
 func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, error) {
-	mac := normalizeMAC(s.MAC)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	portalURL := strings.TrimSpace(s.PortalURL)
+	mac := strings.TrimSpace(s.MAC)
 	if mac == "" {
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "请填写 MAC 地址（例如 00:1A:79:XX:XX:XX）"}
 	}
-	s.MAC = mac
-
-	endpoint, err := s.ensureSession(ctx)
-	if err != nil {
+	if _, err := s.ensureSession(ctx); err != nil {
 		return nil, err
 	}
 
 	// Optional: fetch account info for expiration date.
 	var expDate string
-	if infoRaw, err := s.doRequest(ctx, endpoint+"?action=get_main_info&JsHttpRequest=1-xml&type=account_info&token="+url.QueryEscape(s.token)); err == nil {
+	if infoRaw, err := s.fetchSessionData(ctx, "?action=get_main_info&JsHttpRequest=1-xml&type=account_info"); err == nil {
 		infoDoc := ojson.ParseBytes(infoRaw)
 		expDate = strings.TrimSpace(infoDoc.Get("js.phone").String())
 	}
@@ -51,21 +57,29 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 	// Fetch genres (categories).
 	genreMap := make(map[string]string)
 	genreOrder := make([]string, 0, 32)
-	if genreRaw, err := s.doRequest(ctx, endpoint+"?action=get_genres&type=itv&JsHttpRequest=1-xml&token="+url.QueryEscape(s.token)); err == nil {
+	genreSeen := make(map[string]struct{})
+	if genreRaw, err := s.fetchSessionData(ctx, "?action=get_genres&type=itv&JsHttpRequest=1-xml"); err == nil {
 		genreDoc := ojson.ParseBytes(genreRaw)
 		for _, g := range genreDoc.Get("js").Array() {
 			gid := strings.TrimSpace(g.Get("id").String())
 			title := strings.TrimSpace(g.Get("title").String())
 			if gid != "" && title != "" {
 				genreMap[gid] = title
-				genreOrder = append(genreOrder, title)
+				if _, dup := genreSeen[title]; !dup {
+					genreSeen[title] = struct{}{}
+					genreOrder = append(genreOrder, title)
+				}
 			}
 		}
 	}
 
 	// Fetch all live channels.
-	chRaw, err := s.doRequest(ctx, endpoint+"?type=itv&action=get_all_channels&JsHttpRequest=1-xml&token="+url.QueryEscape(s.token))
+	chRaw, err := s.fetchSessionData(ctx, "?type=itv&action=get_all_channels&JsHttpRequest=1-xml")
 	if err != nil {
+		var sourceErr *model.SourceError
+		if errors.As(err, &sourceErr) {
+			return nil, sourceErr
+		}
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "连接 Stalker 服务失败", Err: err}
 	}
 	chDoc := ojson.ParseBytes(chRaw)
@@ -96,11 +110,17 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 		}
 		usedCats[group] = struct{}{}
 
+		listedURL := stripStalkerCmdPrefix(cmd)
+		if !m3u.IsSupportedStreamURL(listedURL) {
+			listedURL = ""
+		}
 		ch := model.Channel{
-			model.KeyName:       name,
-			model.KeyURL:        stripStalkerCmdPrefix(cmd),
-			model.KeyStalkerCmd: cmd,
-			model.KeyGroupTitle: group,
+			model.KeyName:          name,
+			model.KeyURL:           listedURL,
+			model.KeyStalkerCmd:    cmd,
+			model.KeyStalkerPortal: portalURL,
+			model.KeyStalkerMAC:    mac,
+			model.KeyGroupTitle:    group,
 		}
 		if xmltvID := strings.TrimSpace(item.Get("xmltv_id").String()); xmltvID != "" {
 			ch[model.KeyTvgID] = xmltvID
@@ -122,6 +142,9 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 	finalCats := make([]string, 0, len(usedCats))
 	added := make(map[string]struct{}, len(usedCats))
 	for _, g := range genreOrder {
+		if _, dup := added[g]; dup {
+			continue
+		}
 		if _, ok := usedCats[g]; ok {
 			finalCats = append(finalCats, g)
 			added[g] = struct{}{}
@@ -140,30 +163,105 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 		Categories: finalCats,
 		ExpDate:    expDate,
 		MetaData: map[string]string{
-			"endpoint": endpoint,
+			"endpoint": s.resolvedEndpoint,
 			"token":    s.token,
 		},
 	}, nil
 }
 
+// SeedSession initializes a previously obtained Stalker endpoint and token to skip redundant handshakes.
+func (s *StalkerClient) SeedSession(endpoint, token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.resolvedEndpoint = strings.TrimSpace(endpoint)
+	s.token = strings.TrimSpace(token)
+	s.seededSession = s.resolvedEndpoint != "" && s.token != ""
+}
+
 // CreateLink resolves a Stalker channel's internal cmd string into a playable stream URL.
 func (s *StalkerClient) CreateLink(ctx context.Context, cmd string) (string, error) {
-	endpoint, err := s.ensureSession(ctx)
-	if err != nil {
-		return "", err
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return "", &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "Stalker 频道缺少 cmd 参数"}
 	}
-	reqURL := fmt.Sprintf("%s?action=create_link&type=itv&cmd=%s&JsHttpRequest=1-xml&token=%s",
-		endpoint, url.QueryEscape(cmd), url.QueryEscape(s.token))
-	raw, err := s.doRequest(ctx, reqURL)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var resolved string
+	err := s.withSession(ctx, true, func(endpoint string) error {
+		raw, err := s.requestSessionData(ctx, endpoint, fmt.Sprintf("?action=create_link&type=itv&cmd=%s&JsHttpRequest=1-xml", url.QueryEscape(cmd)))
+		if err != nil {
+			return err
+		}
+		doc := ojson.ParseBytes(raw)
+		link := stripStalkerCmdPrefix(doc.Get("js.cmd").String())
+		if link == "" || !m3u.IsSupportedStreamURL(link) {
+			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 未返回有效的网络播放地址"}
+		}
+		resolved = link
+		return nil
+	})
 	if err != nil {
-		return "", &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 播放地址失败", Err: err}
+		var sourceErr *model.SourceError
+		if !errors.As(err, &sourceErr) {
+			err = &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 播放地址失败", Err: err}
+		}
+	}
+	return resolved, err
+}
+
+func (s *StalkerClient) withSession(ctx context.Context, retrySeeded bool, request func(endpoint string) error) error {
+	for attempt := 0; ; attempt++ {
+		endpoint, err := s.ensureSession(ctx)
+		if err != nil {
+			return err
+		}
+		err = request(endpoint)
+		if err == nil {
+			return nil
+		}
+		var sourceErr *model.SourceError
+		authFailed := errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth
+		if !authFailed && !(retrySeeded && s.seededSession) {
+			return err
+		}
+		s.token = ""
+		s.seededSession = false
+		if attempt > 0 || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+func (s *StalkerClient) fetchSessionData(ctx context.Context, query string) ([]byte, error) {
+	var raw []byte
+	err := s.withSession(ctx, false, func(endpoint string) error {
+		var err error
+		raw, err = s.requestSessionData(ctx, endpoint, query)
+		return err
+	})
+	return raw, err
+}
+
+func (s *StalkerClient) requestSessionData(ctx context.Context, endpoint, query string) ([]byte, error) {
+	raw, err := s.doRequest(ctx, endpoint+query+"&token="+url.QueryEscape(s.token))
+	if err != nil {
+		return nil, err
 	}
 	doc := ojson.ParseBytes(raw)
-	resolved := stripStalkerCmdPrefix(doc.Get("js.cmd").String())
-	if resolved == "" {
-		return "", &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 未返回有效播放地址"}
+	for _, field := range []string{"error", "message", "js.error", "js.message", "js"} {
+		value := doc.Get(field)
+		if value.Type != ojson.String {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(value.Str)) {
+		case "authorization failed", "authentication failed", "unauthorized", "not authorized",
+			"invalid token", "not valid token", "expired token", "token expired":
+			return nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+		}
 	}
-	return resolved, nil
+	return raw, nil
 }
 
 func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
@@ -176,18 +274,23 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 	}
 
 	metricsBytes, _ := json.Marshal(map[string]string{
-		"mac":   s.MAC,
+		"mac":   normalizeMAC(s.MAC),
 		"model": "MAG250",
 		"type":  "STB",
 	})
 	metricsEncoded := url.QueryEscape(string(metricsBytes))
 
 	var lastErr error
+	var authErr *model.SourceError
 	for _, ep := range candidates {
 		// Step 1: handshake to obtain token (and support get_profile -> handshake flow).
 		hsURL := ep + "?action=handshake&type=stb&token=&JsHttpRequest=1-xml"
 		raw, err := s.doRequest(ctx, hsURL)
 		if err != nil {
+			var sourceErr *model.SourceError
+			if authErr == nil && errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth {
+				authErr = sourceErr
+			}
 			lastErr = err
 			continue
 		}
@@ -217,10 +320,21 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 			s.token = tok
 			return ep, nil
 		}
-		lastErr = &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker", Detail: "连接 Stalker 服务失败，请核对 MAC 地址"}
+		errAuth := &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker", Detail: "连接 Stalker 服务失败，请核对 MAC 地址"}
+		if authErr == nil {
+			authErr = errAuth
+		}
+		lastErr = errAuth
 	}
 
+	if authErr != nil {
+		return "", authErr
+	}
 	if lastErr != nil {
+		var sourceErr *model.SourceError
+		if errors.As(lastErr, &sourceErr) {
+			return "", sourceErr
+		}
 		return "", &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "连接 Stalker 服务失败", Err: lastErr}
 	}
 	return "", &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker", Detail: "连接 Stalker 服务失败，请核对 MAC 地址"}
@@ -231,13 +345,16 @@ func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte
 	if client == nil {
 		client = DefaultHTTPClient(15 * time.Second)
 	}
+	client = SameOriginClient(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	ApplyHeaders(req, s.Headers, stalkerMAG250UA)
-	req.Header.Set("Cookie", fmt.Sprintf("mac=%s; stb_lang=en; timezone=UTC", url.QueryEscape(s.MAC)))
-	req.Header.Set("X-User-Agent", "Model: MAG250; Link: WiFi")
+	req.Header.Set("Cookie", mergeStalkerCookies(req.Header.Get("Cookie"), normalizeMAC(s.MAC)))
+	if strings.TrimSpace(req.Header.Get("X-User-Agent")) == "" {
+		req.Header.Set("X-User-Agent", "Model: MAG250; Link: WiFi")
+	}
 	if s.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.token)
 	}
@@ -246,12 +363,18 @@ func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker", StatusCode: resp.StatusCode}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes))
+	if err := netx.DecodeGzipResponse(resp); err != nil {
+		return nil, err
+	}
+	return readLimitedStrict(resp.Body, maxPlaylistBytes)
 }
 
 func stalkerEndpointCandidates(rawPortal string) ([]string, error) {
@@ -288,4 +411,40 @@ func normalizeMAC(mac string) string {
 		return ""
 	}
 	return strings.ReplaceAll(s, "-", ":")
+}
+
+// mergeStalkerCookies combines Stalker's required protocol cookies with any user-configured Cookie
+// header so custom portal cookies (e.g. session/clearance tokens) are preserved alongside MAC auth.
+func mergeStalkerCookies(existing, mac string) string {
+	parts := []string{"mac=" + url.QueryEscape(mac)}
+	hasLang := false
+	hasTZ := false
+	var extra []string
+	for _, seg := range strings.Split(existing, ";") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		name, _, ok := strings.Cut(seg, "=")
+		lowerName := strings.ToLower(strings.TrimSpace(name))
+		if ok && lowerName == "mac" {
+			// Protocol MAC cookie always uses the target STB MAC.
+			continue
+		}
+		if ok && lowerName == "stb_lang" {
+			hasLang = true
+		}
+		if ok && lowerName == "timezone" {
+			hasTZ = true
+		}
+		extra = append(extra, seg)
+	}
+	if !hasLang {
+		parts = append(parts, "stb_lang=en")
+	}
+	if !hasTZ {
+		parts = append(parts, "timezone=UTC")
+	}
+	parts = append(parts, extra...)
+	return strings.Join(parts, "; ")
 }

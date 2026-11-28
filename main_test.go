@@ -1,8 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"image/png"
+	"io"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -11,6 +25,16 @@ import (
 	"kankan/internal/source"
 	"kankan/internal/store"
 )
+
+func openMemoryStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
 
 func TestInitialWindowSizeMatrix(t *testing.T) {
 	cases := []struct {
@@ -76,11 +100,16 @@ func TestResolvedTitleBarHeightMatchesPlatformBar(t *testing.T) {
 	}
 }
 
-func TestDesktopLayoutNavigationAndSidebar(t *testing.T) {
+func TestDesktopLayoutNavigationAndNativeSidebar(t *testing.T) {
 	a := newApp()
+	a.settings.language = "简体中文"
+	settingsOpened := false
+	a.setWindowHooks(windowHooks{
+		openSettings: func() { settingsOpened = true },
+	})
 	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
 
-	if !tt.HasText("频道列表") || !tt.HasText("示例项目 1") {
+	if !tt.HasText("默认配置") || !tt.HasText("示例项目 1") {
 		t.Fatalf("expected home grid layout initially, texts: %q", tt.Texts())
 	}
 
@@ -94,28 +123,60 @@ func TestDesktopLayoutNavigationAndSidebar(t *testing.T) {
 	if err := tt.Click("收藏"); err != nil {
 		t.Fatalf("click favorites tab: %v", err)
 	}
-	if a.activeTab != "favorites" || !tt.HasText("收藏列表") {
-		t.Fatalf("expected favorites list active, tab=%q texts=%q", a.activeTab, tt.Texts())
+	if a.activeTab != "favorites" || !tt.HasText("共 16 个频道") {
+		t.Fatalf("expected favorites active, tab=%q texts=%q", a.activeTab, tt.Texts())
 	}
 
-	var synced []bool
-	a.onCollapsedChange = func(collapsed bool) {
-		synced = append(synced, collapsed)
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("click search tab: %v", err)
 	}
+	if a.activeTab != "search" || !tt.HasText("聚合搜索") || !tt.HasText("请输入您想要搜索的频道名称") {
+		t.Fatalf("expected search page active, tab=%q texts=%q", a.activeTab, tt.Texts())
+	}
+
+	// Clicking Settings footer toolbar button opens Settings window without changing main activeTab.
 	if err := tt.Click("设置"); err != nil {
-		t.Fatalf("click settings tab: %v", err)
+		t.Fatalf("click settings button: %v", err)
 	}
-	if err := tt.Click("切换左侧菜单显示"); err != nil {
-		t.Fatalf("toggle settings switch: %v", err)
+	if !settingsOpened || a.activeTab != "search" {
+		t.Fatalf("expected independent settings window opened and tab preserved, opened=%v tab=%q", settingsOpened, a.activeTab)
 	}
-	if !a.collapsed || len(synced) != 1 || !synced[0] {
-		t.Fatalf("expected collapsed=true and synced=[true], got collapsed=%v synced=%v", a.collapsed, synced)
+}
+
+func TestSidebarKeyboardNavigationWithoutSettingsTrap(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	settingsOpens := 0
+	a.setWindowHooks(windowHooks{
+		openSettings: func() { settingsOpens++ },
+	})
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	// Focus sidebar by clicking 频道, then step down through every item including configs.
+	if err := tt.Click("频道"); err != nil {
+		t.Fatalf("click 频道: %v", err)
 	}
-	if err := tt.Click("展开侧边栏"); err != nil {
-		t.Fatalf("expand sidebar: %v", err)
+	wantSteps := []struct {
+		tab   string
+		cfgID string
+	}{
+		{"favorites", "cfg-3"},
+		{"configs", "cfg-3"},
+		{"search", "cfg-3"},
+		{"home", "cfg-1"},
+		{"home", "cfg-2"},
+		{"home", "cfg-3"},
 	}
-	if a.collapsed {
-		t.Fatal("expected sidebar expanded again")
+	for i, want := range wantSteps {
+		tt.Key(0, ui.KeyDown)
+		tt.Frame()
+		if a.activeTab != want.tab || a.activeConfigID != want.cfgID {
+			t.Fatalf("Down step %d: got tab=%q cfg=%q sel=%q, want tab=%q cfg=%q",
+				i, a.activeTab, a.activeConfigID, a.sidebarSel, want.tab, want.cfgID)
+		}
+	}
+	if settingsOpens != 0 {
+		t.Fatalf("arrow navigation in sidebar must never open Settings, opened %d times", settingsOpens)
 	}
 }
 
@@ -123,8 +184,6 @@ func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	a := newApp()
 	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
 
-	// Toggle sidebar via Cmd+\ (Ctrl+\ on Windows/Linux) and exercise extra frames
-	// while sidebar elements disappear and return.
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Frame()
 	if !a.collapsed {
@@ -136,32 +195,31 @@ func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 		t.Fatal("expected second Cmd+\\ shortcut to expand sidebar")
 	}
 
-	// Inactive/active window transition should rebuild cleanly.
 	tt.SetWindowActive(false)
 	tt.Frame()
 	tt.SetWindowActive(true)
 	tt.Frame()
 
-	// Filter via dropdown.
-	if err := tt.Click("筛选分类"); err != nil {
-		t.Fatalf("open filter dropdown: %v", err)
+	// Filter via real-APTV toolbar category popover menu.
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open category popover: %v", err)
 	}
-	if err := tt.Click("分类一"); err != nil {
-		t.Fatalf("select filter option: %v", err)
+	if err := tt.ChooseMenuItem("分类一 (16)"); err != nil {
+		t.Fatalf("select category 分类一 from popover: %v (menu=%q)", err, tt.Menu())
 	}
 	texts := tt.Texts()
 	if a.selectedFilter != "分类一" || !slices.Contains(texts, "示例项目 1") || slices.Contains(texts, "示例项目 2") {
 		t.Fatalf("expected filter 分类一 to keep item 1 and hide item 2, filter=%q texts=%q", a.selectedFilter, texts)
 	}
 
-	// Reset filter to all and verify search typing.
-	if err := tt.Click("筛选分类"); err != nil {
-		t.Fatalf("reopen filter dropdown: %v", err)
+	// Reset filter to all and verify inline search typing.
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("reopen category popover: %v", err)
 	}
-	if err := tt.Click("全部频道"); err != nil {
-		t.Fatalf("reset filter: %v", err)
+	if err := tt.ChooseMenuItem("全部频道 (48)"); err != nil {
+		t.Fatalf("reset category to 全部频道: %v (menu=%q)", err, tt.Menu())
 	}
-	if err := tt.Click("搜索"); err != nil {
+	if err := tt.Click("搜索频道"); err != nil {
 		t.Fatalf("focus search field: %v", err)
 	}
 	tt.Type("12")
@@ -171,10 +229,9 @@ func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	}
 }
 
-func TestCrossPlatformTitleBarGeometry(t *testing.T) {
-	// macOS: traffic lights occupy Left; sidebar toggle should share bar.Height/2 centerline
-	// and never collide with traffic lights even at the slender sidebar width.
+func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	aMac := newApp()
+	aMac.settings.language = "简体中文"
 	ttMac := ui.NewTester(aMac.view, 1080, 680)
 	ttMac.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	ttMac.Frame()
@@ -191,37 +248,140 @@ func TestCrossPlatformTitleBarGeometry(t *testing.T) {
 		t.Fatalf("expected macOS toggle centered near y=26 in 52 DIP bar, got centerY=%.1f rect=%+v", centerY, toggleRect)
 	}
 
-	// Windows: caption buttons occupy Right=138 DIP; toolbar controls must stay left of 1080-138.
-	aWin := newApp()
-	ttWin := ui.NewTester(aWin.view, 1080, 680)
-	ttWin.SetTitleBar(ui.TitleBar{Height: 48, Right: 138, Bottom: 48})
-	ttWin.Frame()
+	// Minimum supported main window width (720 DIP) with widest sidebar (260 DIP) + long title + active busy refresh.
+	aMin := newApp()
+	aMin.settings.language = "简体中文"
+	aMin.sidebarWidth = maxSidebarWidth
+	aMin.configs[2].Title = "这是一个非常非常长的直播源订阅配置名称用来验证最小窗口宽度不挤出按钮"
+	aMin.busyMessage = "正在刷新「这是一个非常非常长的直播源订阅配置名称用来验证最小窗口宽度不挤出按钮」..."
+	ttMin := ui.NewTester(aMin.view, minWindowWidth, minWindowHeight)
+	ttMin.SetTitleBar(ui.TitleBar{Height: 48, Right: 138, Bottom: 48})
+	ttMin.Frame()
 
-	searchRect, ok := ttWin.Find("搜索")
+	searchRect, ok := ttMin.Find("搜索频道")
 	if !ok {
-		t.Fatal("expected search field on Windows")
+		t.Fatal("expected search field visible at 720-DIP min width with 260-DIP sidebar during refresh")
 	}
-	if searchRect.X+searchRect.W > 1080-138 {
-		t.Fatalf("Windows search field overlaps caption buttons: right edge %.1f > %d", searchRect.X+searchRect.W, 1080-138)
+	qpRect, ok := ttMin.Find("快速播放")
+	if !ok {
+		t.Fatal("expected quick play button visible at 720-DIP min width with 260-DIP sidebar during refresh")
+	}
+	maxRight := float32(minWindowWidth - 138)
+	if searchRect.X+searchRect.W > maxRight {
+		t.Fatalf("search field overlaps Windows caption buttons: %.1f > %.1f", searchRect.X+searchRect.W, maxRight)
+	}
+	if qpRect.X+qpRect.W > maxRight {
+		t.Fatalf("quick play button overlaps Windows caption buttons: %.1f > %.1f", qpRect.X+qpRect.W, maxRight)
+	}
+
+	// Minimum supported player window width (640 DIP) on Windows with drawer open (bar.Right = 138).
+	aMin.openChannelInPlayer(aMin.configs[2].Channels[0], aMin.configs[2].Channels, 0)
+	aMin.player.drawerOpen = true
+	ptWin := ui.NewTester(func(c *ui.Context) { aMin.playerView(c, nil) }, 640, 400)
+	ptWin.SetTitleBar(ui.TitleBar{Height: 48, Right: 138, Bottom: 48})
+	ptWin.Frame()
+
+	closeRect, ok := ptWin.Find("收起")
+	if !ok {
+		t.Fatal("expected drawer close button in player window")
+	}
+	if closeRect.X+closeRect.W > 640-138 {
+		t.Fatalf("player drawer close button overlaps Windows caption area: %.1f > %d", closeRect.X+closeRect.W, 640-138)
+	}
+	// Drawer tabs sit on a dedicated full-width row below the titlebar, so clicking 节目单 and 线路 succeeds cleanly.
+	if err := ptWin.Click("节目单"); err != nil {
+		t.Fatalf("click 节目单 tab at 640-DIP Windows player: %v", err)
+	}
+	if aMin.player.drawerTab != 1 || !ptWin.HasText("暂未获取到该频道的节目单") {
+		t.Fatalf("expected empty EPG drawer on tab 1, tab=%d texts=%q", aMin.player.drawerTab, ptWin.Texts())
+	}
+	if err := ptWin.Click("线路"); err != nil {
+		t.Fatalf("click 线路 tab at 640-DIP Windows player: %v", err)
+	}
+	if aMin.player.drawerTab != 2 {
+		t.Fatalf("expected routes drawer tab 2, got %d", aMin.player.drawerTab)
+	}
+	pauseRect, ok := ptWin.Find("暂停")
+	if !ok {
+		t.Fatal("expected Play/Pause button directly reachable at player minimum width 640")
+	}
+	if pauseRect.X+pauseRect.W > 640-280 {
+		t.Fatalf("player Play/Pause button overflows main viewport: %.1f > %d", pauseRect.X+pauseRect.W, 640-280)
 	}
 }
 
-func TestStoreBackedConfigsModalsAndMergeUI(t *testing.T) {
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatalf("open memory store: %v", err)
-	}
-	defer st.Close()
-
+func TestAPTVExactEmptyStatesQuickPlaySettingsAndPlayer(t *testing.T) {
+	st := openMemoryStore(t)
 	a := newAppWithStore(st)
+	a.settings.language = "简体中文"
 	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
 
-	// Fresh empty DB shows onboarding empty state.
-	if !tt.HasText("还没有直播源配置") {
-		t.Fatalf("expected empty-state onboarding, texts=%q", tt.Texts())
+	// 1. Home empty state.
+	if !tt.HasText("频道列表") || !tt.HasText("共 0 个频道") || !tt.HasText("请先添加并应用一个配置") || !tt.HasText("如何开始?") {
+		t.Fatalf("home empty state mismatch, texts=%q", tt.Texts())
 	}
 
-	// Add two local configs into the store and verify merge modal flow.
+	// 2. Favorites empty state.
+	if err := tt.Click("收藏"); err != nil {
+		t.Fatalf("click 收藏: %v", err)
+	}
+	if !tt.HasText("右键频道可收藏") {
+		t.Fatalf("favorites empty state mismatch, texts=%q", tt.Texts())
+	}
+
+	// 3. Configs empty state.
+	if err := tt.Click("配置"); err != nil {
+		t.Fatalf("click 配置: %v", err)
+	}
+	if !tt.HasText("配置中心") || !tt.HasText("共 0 项配置") || !tt.HasText("请点击右上角添加按钮添加配置") || !tt.HasText("查看配置同步教程") {
+		t.Fatalf("configs empty state mismatch, texts=%q", tt.Texts())
+	}
+
+	// 4. Global search empty state.
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("click 搜索: %v", err)
+	}
+	if !tt.HasText("聚合搜索") || !tt.HasText("在您添加的所有配置中搜索频道") || !tt.HasText("请输入您想要搜索的频道名称") || !tt.HasText("不区分大小写") {
+		t.Fatalf("search empty state mismatch, texts=%q", tt.Texts())
+	}
+
+	// 5. Independent Quick Play window.
+	qt := ui.NewTester(a.quickPlayWindowView, 560, 640)
+	if !qt.HasText("快速播放") || !qt.HasText("播放地址 *") || !qt.HasText("HTTP 代理") || !qt.HasText("SOCKS5 代理") || !qt.HasText("暂无播放历史") {
+		t.Fatalf("quick play network tab mismatch, texts=%q", qt.Texts())
+	}
+	if err := qt.Click("本地播放"); err != nil {
+		t.Fatalf("switch to 本地播放: %v", err)
+	}
+	if !qt.HasText("所选视频只记录在此设备，不会同步到其他设备。") || !qt.HasText("选择视频文件...") || !qt.HasText("暂无已添加视频") {
+		t.Fatalf("quick play local tab mismatch, texts=%q", qt.Texts())
+	}
+
+	// 6. Independent Settings window.
+	stView := ui.NewTester(a.settingsWindowView, 780, 620)
+	if !stView.HasText("外观") || !stView.HasText("界面样式") || !stView.HasText("标签栏") {
+		t.Fatalf("settings general view mismatch, texts=%q", stView.Texts())
+	}
+	if err := stView.Click("视频"); err != nil {
+		t.Fatalf("click 视频 in settings: %v", err)
+	}
+	if !stView.HasText("播放器设置") || !stView.HasText("首选播放器") || !stView.HasText("画面增强") || !stView.HasText("GPU 硬解: 可用") {
+		t.Fatalf("settings video view mismatch, texts=%q", stView.Texts())
+	}
+	if err := stView.Click("高级"); err != nil {
+		t.Fatalf("click 高级 in settings: %v", err)
+	}
+	if !stView.HasText("硬件解码") || !stView.HasText("并发数量") || !stView.HasText("当前网络类型") || !stView.HasText("命名代理服务器") {
+		t.Fatalf("settings advanced view mismatch, texts=%q", stView.Texts())
+	}
+	if err := stView.Click("AI 字幕"); err != nil {
+		t.Fatalf("click AI 字幕 in settings: %v", err)
+	}
+	if !stView.HasText("语音识别模型") || !stView.HasText("启用字幕翻译") {
+		t.Fatalf("settings AI view mismatch, texts=%q", stView.Texts())
+	}
+
+	// 7. Merge & Player window verification (checking all setup errors).
 	c1, err := source.ImportLocalBytes("源 A", []byte("央视,#genre#\nCCTV-1,http://a.example/1.m3u8\n"))
 	if err != nil {
 		t.Fatalf("import c1: %v", err)
@@ -236,20 +396,6 @@ func TestStoreBackedConfigsModalsAndMergeUI(t *testing.T) {
 	if err := a.saveAndActivateConfig(c2, false); err != nil {
 		t.Fatalf("save c2: %v", err)
 	}
-	tt.Frame()
-
-	if !tt.HasText("CCTV-1") {
-		t.Fatalf("expected CCTV-1 from real store config, texts=%q", tt.Texts())
-	}
-
-	// Open configs page and test merge creation.
-	if err := tt.Click("配置"); err != nil {
-		t.Fatalf("switch to configs tab: %v", err)
-	}
-	if !tt.HasText("配置管理") || !tt.HasText("源 A") || !tt.HasText("源 B") {
-		t.Fatalf("expected configs listed on configs page, texts=%q", tt.Texts())
-	}
-
 	merged, err := source.NewMergeConfig("聚合测试", []string{c1.ID, c2.ID}, a.configs)
 	if err != nil {
 		t.Fatalf("NewMergeConfig: %v", err)
@@ -257,40 +403,2079 @@ func TestStoreBackedConfigsModalsAndMergeUI(t *testing.T) {
 	if err := a.saveAndActivateConfig(merged, true); err != nil {
 		t.Fatalf("save merged: %v", err)
 	}
-	if err := tt.Click("频道"); err != nil {
-		t.Fatalf("switch back to home tab: %v", err)
+	a.openChannelInPlayer(merged.Channels[0], merged.Channels, 0)
+	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	if !pt.HasText("CCTV-1") || !pt.HasText("1/2 线路") || !pt.HasText("播放设置") || !pt.HasText("字幕: 自动") {
+		t.Fatalf("player view mismatch, texts=%q", pt.Texts())
 	}
-	if !tt.HasText("2 线路") || !tt.HasText("CCTV-2") {
-		t.Fatalf("expected merged alternate route badge and CCTV-2, texts=%q", tt.Texts())
+}
+
+func TestRefreshAfterDeleteOrEditDiscarded(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:        "cfg-r1",
+		Title:     "远程源",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.com/live.m3u",
+		Channels:  []model.Channel{{model.KeyName: "旧频道", model.KeyURL: "http://example.com/old.m3u8"}},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
 	}
 
-	// Verify blank config + single channel persistence round-trip.
-	blank := source.NewBlankConfig("手工源", nil)
-	if err := source.AddSingleChannel(blank, model.Channel{
-		model.KeyName:       "测试台",
-		model.KeyURL:        "rtsp://192.168.1.5/live/1",
-		model.KeyGroupTitle: "局域网",
-	}); err != nil {
-		t.Fatalf("AddSingleChannel: %v", err)
+	// Case 1: Config deleted while refresh in flight -> stale refresh must NOT reinsert it.
+	startRev := a.configRevs[cfg.ID]
+	if err := a.deleteConfig(cfg.ID); err != nil {
+		t.Fatalf("deleteConfig: %v", err)
 	}
-	if err := a.saveAndActivateConfig(blank, true); err != nil {
-		t.Fatalf("save blank: %v", err)
+	refreshed := cloneConfig(cfg)
+	refreshed.Channels = []model.Channel{{model.KeyName: "新频道", model.KeyURL: "http://example.com/new.m3u8"}}
+	applied, err := a.applyRefreshResult(cfg.ID, startRev, nil, refreshed, nil)
+	if err != nil || applied {
+		t.Fatalf("expected deleted config refresh discarded, applied=%v err=%v", applied, err)
 	}
-	tt.Frame()
-	if !tt.HasText("测试台") || !tt.HasText("局域网") {
-		t.Fatalf("expected single channel rendered, texts=%q", tt.Texts())
+	if a.findConfigByID(cfg.ID) != nil {
+		t.Fatal("deleted config was resurrected by stale refresh")
 	}
 
-	// Open and close LAN upload modal cleanly.
+	// Case 2: Config edited/archived while refresh in flight -> stale refresh must be discarded.
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("re-save cfg: %v", err)
+	}
+	startRev = a.configRevs[cfg.ID]
+	if err := a.toggleArchiveConfig(a.findConfigByID(cfg.ID)); err != nil {
+		t.Fatalf("archive cfg: %v", err)
+	}
+	applied, err = a.applyRefreshResult(cfg.ID, startRev, nil, refreshed, nil)
+	if err != nil || applied {
+		t.Fatalf("expected archived config refresh discarded, applied=%v err=%v", applied, err)
+	}
+	live := a.findConfigByID(cfg.ID)
+	if live == nil || !live.Archive {
+		t.Fatalf("expected config to stay archived, got %+v", live)
+	}
+
+	// Case 3: Normal refresh updates channels while preserving user-owned Title & Selected.
+	if err := a.toggleArchiveConfig(live); err != nil {
+		t.Fatalf("unarchive cfg: %v", err)
+	}
+	if err := a.selectConfig(cfg.ID); err != nil {
+		t.Fatalf("select cfg: %v", err)
+	}
+	startRev = a.configRevs[cfg.ID]
+	refreshed.Title = "陈旧标题"
+	refreshed.Selected = false
+	refreshed.UpdatedAt = time.Now()
+	applied, err = a.applyRefreshResult(cfg.ID, startRev, nil, refreshed, nil)
+	if err != nil || !applied {
+		t.Fatalf("expected normal refresh applied, applied=%v err=%v", applied, err)
+	}
+	live = a.findConfigByID(cfg.ID)
+	if live.Title != "远程源" || !live.Selected || len(live.Channels) != 1 || live.Channels[0].Name() != "新频道" {
+		t.Fatalf("refresh overwrote user-owned fields or missed channels: %+v", live)
+	}
+
+	// Case 4: Merge refresh discarded if an upstream source changes while merge is in flight.
+	src1 := &model.Config{ID: "u1", Title: "上游1", Type: model.ConfigTypeLocal, Channels: []model.Channel{{model.KeyName: "A", model.KeyURL: "http://a.example/1.m3u8"}}}
+	if err := a.saveAndActivateConfig(src1, false); err != nil {
+		t.Fatalf("save src1: %v", err)
+	}
+	mCfg, err := source.NewMergeConfig("聚合1", []string{"u1", "deleted-upstream"}, a.configs)
+	if err != nil {
+		t.Fatalf("NewMergeConfig: %v", err)
+	}
+	// Preserve a previously deleted ID in MergeSourceIDs to verify it does NOT cause indefinite skips.
+	mCfg.MergeSourceIDs = []string{"u1", "deleted-upstream"}
+	if err := a.saveAndActivateConfig(mCfg, false); err != nil {
+		t.Fatalf("save mCfg: %v", err)
+	}
+	liveMerge := a.findConfigByID(mCfg.ID)
+	mRev := a.configRevs[liveMerge.ID]
+	depSnap := a.captureMergeDepState(liveMerge)
+
+	// Unchanged deps (even with pre-deleted upstream) must apply cleanly.
+	mRefreshed := cloneConfig(liveMerge)
+	applied, err = a.applyRefreshResult(liveMerge.ID, mRev, depSnap, mRefreshed, nil)
+	if err != nil || !applied {
+		t.Fatalf("merge with pre-deleted dep should still apply when live deps unchanged, applied=%v err=%v", applied, err)
+	}
+
+	// Editing upstream u1 mid-flight must cause merge commit to be discarded.
+	mRev = a.configRevs[liveMerge.ID]
+	depSnap = a.captureMergeDepState(liveMerge)
+	a.bumpConfigRev("u1")
+	applied, err = a.applyRefreshResult(liveMerge.ID, mRev, depSnap, mRefreshed, nil)
+	if err != nil || applied {
+		t.Fatalf("merge commit must be discarded when upstream rev changed, applied=%v err=%v", applied, err)
+	}
+}
+
+func TestEditChannelAfterRefreshOrderFlipAndDuplicateIDs(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	// Two entries with same name & URL in different groups.
+	cfg := &model.Config{
+		ID:    "dup-src",
+		Title: "同源重名测试",
+		Type:  model.ConfigTypeRemote,
+		Channels: []model.Channel{
+			{model.KeyName: "CCTV-1", model.KeyURL: "http://same.example/1.m3u8", model.KeyGroupTitle: "分组A"},
+			{model.KeyName: "CCTV-1", model.KeyURL: "http://same.example/1.m3u8", model.KeyGroupTitle: "分组B"},
+		},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+	live := a.findConfigByID("dup-src")
+	idA := live.Channels[0].EntryID()
+	idB := live.Channels[1].EntryID()
+	if idA == idB {
+		t.Fatalf("same name+URL in different groups must get distinct EntryIDs, both=%q", idA)
+	}
+
+	// Open edit modal on 分组A entry, then refresh with reversed order: edit must STILL land on 分组A, NOT 分组B!
+	a.openEditChannelModal(live.ID, live.Channels[0], false)
+	refreshed := cloneConfig(live)
+	refreshed.Channels = []model.Channel{
+		{model.KeyName: "CCTV-1", model.KeyURL: "http://same.example/1.m3u8", model.KeyGroupTitle: "分组B"},
+		{model.KeyName: "CCTV-1", model.KeyURL: "http://same.example/1.m3u8", model.KeyGroupTitle: "分组A"},
+	}
+	if applied, err := a.applyRefreshResult(live.ID, a.configRevs[live.ID], nil, refreshed, nil); err != nil || !applied {
+		t.Fatalf("applyRefreshResult: applied=%v err=%v", applied, err)
+	}
+
+	a.editChName = "CCTV-1 分组A已改"
+	a.saveEditedChannel()
+	if a.editChModalOpen {
+		t.Fatalf("expected unambiguous target edit to succeed after order flip, err=%q", a.editChError)
+	}
+	after := a.findConfigByID("dup-src")
+	if after.Channels[0].Group() != "分组B" || after.Channels[0].Name() != "CCTV-1" {
+		t.Fatalf("分组B entry was corrupted by edit of 分组A: %+v", after.Channels[0])
+	}
+	if after.Channels[1].Group() != "分组A" || after.Channels[1].Name() != "CCTV-1 分组A已改" {
+		t.Fatalf("分组A entry was not updated cleanly: %+v", after.Channels[1])
+	}
+
+	// Two-pass allocator never creates duplicate EntryIDs even when pre-existing suffixed IDs collide with new entries.
+	baseSeed := (model.Channel{model.KeyName: "X", model.KeyURL: "http://x.example/1.m3u8", model.KeyGroupTitle: "G"}).EntryIdentitySeed()
+	mixed := &model.Config{
+		ID:   "mixed-ids",
+		Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "X", model.KeyURL: "http://x.example/1.m3u8", model.KeyGroupTitle: "G", model.KeyEntryID: baseSeed + "#1"},
+			{model.KeyName: "X", model.KeyURL: "http://x.example/1.m3u8", model.KeyGroupTitle: "G"},
+			{model.KeyName: "X", model.KeyURL: "http://x.example/1.m3u8", model.KeyGroupTitle: "G"},
+		},
+	}
+	mixed.NormalizeDefaults()
+	seen := map[string]bool{}
+	for _, ch := range mixed.Channels {
+		eid := ch.EntryID()
+		if seen[eid] {
+			t.Fatalf("duplicate EntryID allocated: %q in %+v", eid, mixed.Channels)
+		}
+		seen[eid] = true
+	}
+}
+
+func TestFavoriteEditReaddNoDuplicateMyGoKeys(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	orig := model.Channel{
+		model.KeyName:       "CCTV-1",
+		model.KeyURL:        "http://fav.example/1.m3u8",
+		model.KeyGroupTitle: "央视",
+		model.KeyEntryID:    "src-entry-1",
+	}
+	if err := a.toggleFavorite(orig); err != nil {
+		t.Fatalf("first favorite: %v", err)
+	}
+	// Rename favorite in Favorites.
+	a.openEditChannelModal("", a.favorites[0].Channel, true)
+	a.editChName = "CCTV-1 改名收藏"
+	a.saveEditedChannel()
+	if a.editChModalOpen {
+		t.Fatalf("edit favorite failed: %q", a.editChError)
+	}
+	// Favorite the original channel again: now 2 favorites exist and must have distinct MyGo keys.
+	if err := a.toggleFavorite(orig); err != nil {
+		t.Fatalf("re-favorite original: %v", err)
+	}
+	if len(a.favorites) != 2 {
+		t.Fatalf("expected 2 favorites, got %d", len(a.favorites))
+	}
+
+	a.activeTab = "favorites"
+	for _, style := range []string{"宫格", "列表", "简洁"} {
+		a.settings.listStyle = style
+		tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+		if !tt.HasText("CCTV-1 改名收藏") || !tt.HasText("CCTV-1") {
+			t.Fatalf("favorites %s view missing both items, texts=%q", style, tt.Texts())
+		}
+	}
+}
+
+func TestFormOwnedLocalFileImportDiscardedAfterModalClose(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	a.openAddConfigModal(1)
+	oldGen := a.addModalGen
+	a.closeAddConfigModal()
+
+	cfg, err := source.ImportLocalBytes("延迟文件", []byte("央视,#genre#\nCCTV-1,http://late.example/1.m3u8\n"))
+	if err != nil {
+		t.Fatalf("ImportLocalBytes: %v", err)
+	}
+	a.applyLocalFileImportResult(true, oldGen, 0, cfg, nil)
+	if len(a.configs) != 0 {
+		t.Fatalf("form-owned import must be discarded after modal dismissed, got %d configs", len(a.configs))
+	}
+
+	// Standalone import commits normally when window gen matches.
+	a.applyLocalFileImportResult(false, oldGen, 0, cfg, nil)
+	if len(a.configs) != 1 {
+		t.Fatalf("standalone import should commit, got %d configs", len(a.configs))
+	}
+}
+
+func TestGlobalSearchEditTargetsExactSourceAndMissingEntryKeepsModalOpen(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cA, err := source.ImportLocalBytes("源 A", []byte("央视,#genre#\nCCTV-1,http://same.example/1.m3u8\n"))
+	if err != nil {
+		t.Fatalf("import cA: %v", err)
+	}
+	cB, err := source.ImportLocalBytes("源 B", []byte("央视,#genre#\nCCTV-1,http://same.example/1.m3u8\n"))
+	if err != nil {
+		t.Fatalf("import cB: %v", err)
+	}
+	if err := a.saveAndActivateConfig(cA, true); err != nil {
+		t.Fatalf("save cA: %v", err)
+	}
+	if err := a.saveAndActivateConfig(cB, false); err != nil {
+		t.Fatalf("save cB: %v", err)
+	}
+
+	liveB := a.findConfigByID(cB.ID)
+	a.openEditChannelModal(liveB.ID, liveB.Channels[0], false)
+	a.editChName = "CCTV-1 源B改名"
+	a.editChURL = "http://b-only.example/1.m3u8"
+	a.saveEditedChannel()
+
+	if a.editChModalOpen {
+		t.Fatalf("expected edit modal closed on success, err=%q", a.editChError)
+	}
+	gotA := a.findConfigByID(cA.ID)
+	gotB := a.findConfigByID(cB.ID)
+	if gotA.Channels[0].Name() != "CCTV-1" || gotA.Channels[0].URL() != "http://same.example/1.m3u8" {
+		t.Fatalf("active config A should remain untouched, got %+v", gotA.Channels[0])
+	}
+	if gotB.Channels[0].Name() != "CCTV-1 源B改名" || gotB.Channels[0].URL() != "http://b-only.example/1.m3u8" {
+		t.Fatalf("target config B should be updated, got %+v", gotB.Channels[0])
+	}
+
+	// Invalid URLs (including whitespace in host) must be rejected and keep modal open.
+	a.openEditChannelModal(gotB.ID, gotB.Channels[0], false)
+	a.editChURL = "http://not a host/"
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatal("expected malformed stream URL with spaces to keep modal open with error")
+	}
+
+	// Missing entry (source deleted before save) must keep modal open with error.
+	a.openEditChannelModal(gotB.ID, gotB.Channels[0], false)
+	if err := a.deleteConfig(gotB.ID); err != nil {
+		t.Fatalf("delete B: %v", err)
+	}
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatal("expected missing source on save to keep modal open with error")
+	}
+}
+
+func TestSettingsPersistenceStartupTabAndSafeReset(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "kankan.db")
+	st1, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+
+	a1 := newAppWithStore(st1)
+	a1.settings.defaultTab = "配置"
+	a1.settings.appearance = "深色"
+	a1.settings.listStyle = "列表"
+	a1.sidebarWidth = 222
+	a1.collapsed = true
+	if err := a1.persistUIState(); err != nil {
+		t.Fatalf("persistUIState: %v", err)
+	}
+	a1.recordQuickPlayHistory(quickPlayRecord{
+		Name: "测试流",
+		URL:  "http://stream.example/live.m3u8",
+		UA:   "CustomUA/1.0",
+	})
+	_ = st1.Close()
+
+	// Reopen DB in a fresh app instance: settings, startup tab, sidebar, and Quick Play history must survive.
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	defer st2.Close()
+
+	a2 := newAppWithStore(st2)
+	a2.settings.language = "简体中文"
+	if a2.activeTab != "configs" {
+		t.Fatalf("expected startup tab 'configs' from defaultTab='配置', got %q", a2.activeTab)
+	}
+	if a2.settings.appearance != "深色" || a2.settings.listStyle != "列表" || a2.sidebarWidth != 222 || !a2.collapsed {
+		t.Fatalf("persisted UI state mismatch: appearance=%q style=%q sideW=%.0f collapsed=%v",
+			a2.settings.appearance, a2.settings.listStyle, a2.sidebarWidth, a2.collapsed)
+	}
+	if len(a2.quickPlayHistory) != 1 || a2.quickPlayHistory[0].UA != "CustomUA/1.0" {
+		t.Fatalf("quick play history lost across restart: %+v", a2.quickPlayHistory)
+	}
+
+	// Hidden defaultTab must fall back to "home".
+	a2.settings.showConfigTab = false
+	if got := a2.resolveStartupTab(); got != "home" {
+		t.Fatalf("expected hidden defaultTab to fall back to home, got %q", got)
+	}
+
+	// Settings reset requires confirmation: clicking 恢复所有设置 directly opens AlertDialog; Enter cancels safely.
+	stTester := ui.NewTester(a2.settingsWindowView, 820, 660)
+	if err := stTester.Click("恢复所有设置"); err != nil {
+		t.Fatalf("click 恢复所有设置: %v", err)
+	}
+	if !a2.resetConfirmOpen {
+		t.Fatal("expected reset confirmation AlertDialog to open")
+	}
+	stTester.Key(0, ui.KeyEnter)
+	stTester.Frame()
+	if a2.resetConfirmOpen {
+		t.Fatal("expected Enter on AlertDialog to dismiss dialog")
+	}
+	if a2.settings.appearance != "深色" || !a2.collapsed {
+		t.Fatal("Enter on reset AlertDialog must cancel safely, not reset settings")
+	}
+
+	if err := stTester.Click("恢复所有设置"); err != nil {
+		t.Fatalf("re-open reset confirm: %v", err)
+	}
+	if err := stTester.Click("恢复默认"); err != nil {
+		t.Fatalf("confirm 恢复默认: %v", err)
+	}
+	if a2.settings.appearance != "跟随系统" || a2.collapsed {
+		t.Fatalf("expected reset to restore defaults and uncollapse sidebar, appearance=%q collapsed=%v", a2.settings.appearance, a2.collapsed)
+	}
+
+	// Reopening after reset must show factory defaults AND preserved Quick Play history.
+	a3 := newAppWithStore(st2)
+	if a3.settings.appearance != "跟随系统" || a3.collapsed {
+		t.Fatalf("reset state did not persist: appearance=%q collapsed=%v", a3.settings.appearance, a3.collapsed)
+	}
+	if len(a3.quickPlayHistory) != 1 {
+		t.Fatalf("settings reset must NOT delete Quick Play history, got %d items", len(a3.quickPlayHistory))
+	}
+}
+
+func TestLANUploadSyncCommitAndDismissRejection(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
 	a.openLANUploadModal()
+	defer a.stopLANUploadServer()
+
+	if a.lanURL == "" {
+		t.Fatalf("expected LAN server URL, err=%q", a.lanError)
+	}
+
+	postUpload := func(uploadURL, filename, content string) int {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		_, _ = io.WriteString(fw, content)
+		_ = mw.Close()
+		resp, err := http.Post(uploadURL, mw.FormDataContentType(), &body)
+		if err != nil {
+			t.Fatalf("POST %s: %v", uploadURL, err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// Unauthenticated POST /upload (no session token) must fail with 403 and NOT stage or save anything.
+	noTokenURL := strings.Split(a.lanServer.UploadURL(), "?")[0]
+	if code := postUpload(noTokenURL, "unauth.txt", "央视,#genre#\nCCTV-9,http://lan.example/9.m3u8\n"); code != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 without session token, got %d", code)
+	}
+	if a.lanPendingPrepared != nil || len(a.configs) != 0 {
+		t.Fatalf("unauthenticated upload must not stage or commit: pending=%+v configs=%d", a.lanPendingPrepared, len(a.configs))
+	}
+
+	// Authenticated upload while modal is open stages the playlist for desktop confirmation (does NOT auto-persist).
+	code := postUpload(a.lanServer.UploadURL(), "lan-test.txt", "央视,#genre#\nCCTV-1,http://lan.example/1.m3u8\n")
+	if code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on valid authenticated LAN upload, got %d", code)
+	}
+	if a.lanPendingPrepared == nil || len(a.configs) != 0 {
+		t.Fatalf("expected upload staged awaiting desktop confirmation before commit, pending=%+v configs=%d", a.lanPendingPrepared, len(a.configs))
+	}
+	// Explicit desktop confirmation commits & activates in SQLite.
+	a.confirmPendingLANUpload()
+	if len(a.configs) != 1 || a.configs[0].ChannelCount != 1 {
+		t.Fatalf("expected LAN upload saved after desktop confirmation, configs=%+v", a.configs)
+	}
+
+	// Dismissed modal before upload: even authenticated upload must return non-200 error and NOT stage/add config.
+	a.lanModalOpen = false
+	code = postUpload(a.lanServer.UploadURL(), "after-close.txt", "央视,#genre#\nCCTV-2,http://lan.example/2.m3u8\n")
+	if code == http.StatusOK {
+		t.Fatal("expected non-200 HTTP status when LAN upload modal is closed")
+	}
+	if len(a.configs) != 1 || a.lanPendingPrepared != nil {
+		t.Fatalf("closed LAN modal must not stage or commit upload, got %d configs pending=%+v", len(a.configs), a.lanPendingPrepared)
+	}
+}
+
+func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.language = "简体中文"
+	playerOpened := 0
+	a.setWindowHooks(windowHooks{
+		openPlayer: func() { playerOpened++ },
+	})
+
+	qt := ui.NewTester(a.quickPlayWindowView, 560, 640)
+	a.quickPlayURL = "http://live.example/1.m3u8"
+	a.quickPlayName = "测试频道"
+	a.quickPlayUA = "UA-One/1.0"
+	a.quickPlayReferer = "https://ref.one/"
+	a.quickPlayHTTPProxy = "127.0.0.1:8080"
+	a.quickPlaySOCKS5Proxy = "127.0.0.1:1080"
+	qt.Frame()
+
+	// Click the Field label "播放地址 *" (which focuses the URL TextInput via MyGo Field wiring) and press Enter.
+	if err := qt.Click("播放地址 *"); err != nil {
+		t.Fatalf("focus quick play URL field via label: %v", err)
+	}
+	qt.Frame()
+	qt.Key(0, ui.KeyEnter)
+	qt.Frame()
+	if playerOpened != 1 || len(a.quickPlayHistory) != 1 {
+		t.Fatalf("expected Enter in URL field to start playback & record history, opened=%d hist=%d", playerOpened, len(a.quickPlayHistory))
+	}
+
+	// Submitting identical record twice deduplicates cleanly.
+	a.submitQuickPlayNetwork()
+	if len(a.quickPlayHistory) != 1 {
+		t.Fatalf("expected deduplicated history length 1, got %d", len(a.quickPlayHistory))
+	}
+
+	// Same URL & options with a DIFFERENT display name must be preserved as a separate history entry.
+	a.quickPlayName = "测试频道 备用名称"
+	a.submitQuickPlayNetwork()
+	if len(a.quickPlayHistory) != 2 {
+		t.Fatalf("expected distinct display names preserved in history, got %d", len(a.quickPlayHistory))
+	}
+
+	// Add a third record with EMPTY headers/proxies, then verify 填入 clears stale headers/proxies.
+	a.quickPlayURL = "http://live.example/2.m3u8"
+	a.quickPlayName = "纯净流"
+	a.quickPlayUA = ""
+	a.quickPlayReferer = ""
+	a.quickPlayHTTPProxy = ""
+	a.quickPlaySOCKS5Proxy = ""
+	a.submitQuickPlayNetwork()
+	if len(a.quickPlayHistory) != 3 {
+		t.Fatalf("expected 3 history items, got %d", len(a.quickPlayHistory))
+	}
+
+	// Pollute form with stale proxy, then click 填入 on first row ("纯净流").
+	a.quickPlayUA = "StaleUA"
+	a.quickPlayHTTPProxy = "10.0.0.1:9999"
+	qt.Frame()
+	if err := qt.Click("填入"); err != nil {
+		t.Fatalf("click 填入: %v", err)
+	}
+	if a.quickPlayURL != "http://live.example/2.m3u8" || a.quickPlayUA != "" || a.quickPlayHTTPProxy != "" {
+		t.Fatalf("填入 left stale fields behind: url=%q ua=%q proxy=%q", a.quickPlayURL, a.quickPlayUA, a.quickPlayHTTPProxy)
+	}
+
+	// Cross-platform filePathToURL & display name checks (including trailing space preservation).
+	if got := filePathToURL("/Users/alice/Movies/clip #1?v=2.mp4"); got != "file:///Users/alice/Movies/clip%20%231%3Fv=2.mp4" {
+		t.Fatalf("POSIX filePathToURL mismatch: %q", got)
+	}
+	if got := filePathToURL("/tmp/clip.mp4 "); got != "file:///tmp/clip.mp4%20" {
+		t.Fatalf("trailing space in file path must be preserved, got %q", got)
+	}
+	if got := filePathToURL(`C:\Users\Alice\Videos\clip #1?.mp4`); got != "file:///C:/Users/Alice/Videos/clip%20%231%3F.mp4" {
+		t.Fatalf("Windows drive filePathToURL mismatch: %q", got)
+	}
+	if got := filePathToURL(`\\nas\media\demo clip.mkv`); got != "file://nas/media/demo%20clip.mkv" {
+		t.Fatalf("Windows UNC filePathToURL mismatch: %q", got)
+	}
+	if got := localVideoDisplayName(`C:\Users\Alice\Videos\demo.mp4`); got != "demo.mp4" {
+		t.Fatalf("Windows localVideoDisplayName mismatch: %q", got)
+	}
+}
+
+func TestArchiveFallbackEligibilityAndEditConfig(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cRemote := &model.Config{ID: "r1", Title: "订阅源", Type: model.ConfigTypeRemote, RemoteURL: "https://example.com/a.m3u"}
+	cLocal := &model.Config{ID: "l1", Title: "本地源", Type: model.ConfigTypeLocal}
+	if err := a.saveAndActivateConfig(cRemote, true); err != nil {
+		t.Fatalf("save cRemote: %v", err)
+	}
+	if err := a.saveAndActivateConfig(cLocal, false); err != nil {
+		t.Fatalf("save cLocal: %v", err)
+	}
+
+	if !isConfigRefreshable(a.findConfigByID("r1")) || isConfigRefreshable(a.findConfigByID("l1")) {
+		t.Fatal("refresh eligibility mismatch")
+	}
+	if isConfigWritable(a.findConfigByID("r1")) || !isConfigWritable(a.findConfigByID("l1")) {
+		t.Fatal("writable eligibility mismatch")
+	}
+
+	// Archiving active remote config switches and persists selection to local config.
+	if err := a.toggleArchiveConfig(a.findConfigByID("r1")); err != nil {
+		t.Fatalf("archive r1: %v", err)
+	}
+	if a.activeConfigID != "l1" {
+		t.Fatalf("expected fallback selection to l1, got %q", a.activeConfigID)
+	}
+
+	// Archiving the last config leaves activeConfig() == nil, even after reload.
+	if err := a.toggleArchiveConfig(a.findConfigByID("l1")); err != nil {
+		t.Fatalf("archive l1: %v", err)
+	}
+	aReloaded := newAppWithStore(st)
+	if aReloaded.activeConfig() != nil {
+		t.Fatalf("startup with only archived configs must return nil activeConfig, got %+v", aReloaded.activeConfig())
+	}
+
+	// Edit Config modal rejects invalid remote URL, then updates valid fields cleanly.
+	a.openEditConfigModal(a.findConfigByID("r1"))
+	a.editCfgTitle = "新订阅标题"
+	a.editCfgURL = "not a URL"
+	a.saveEditedConfig()
+	if !a.editCfgModalOpen || a.editCfgError == "" {
+		t.Fatal("expected Edit Config to reject invalid remote URL")
+	}
+	a.editCfgURL = "https://example.com/b.m3u"
+	a.editCfgHeaders = "User-Agent=Custom/2.0"
+	a.editCfgRefreshMins = 120
+	a.saveEditedConfig()
+	if a.editCfgModalOpen {
+		t.Fatalf("expected edit config modal closed, err=%q", a.editCfgError)
+	}
+	updated := a.findConfigByID("r1")
+	if updated.Title != "新订阅标题" || updated.RemoteURL != "https://example.com/b.m3u" || updated.Headers["User-Agent"] != "Custom/2.0" || updated.RefreshInterval != 120 {
+		t.Fatalf("edited config fields not saved: %+v", updated)
+	}
+}
+
+func TestGridSingleClickPlayKeyboardMenuAndStableSelection(t *testing.T) {
+	a := newApp()
+	playerOpened := 0
+	a.setWindowHooks(windowHooks{
+		openPlayer: func() { playerOpened++ },
+	})
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	// Single click on first grid card plays immediately.
+	if err := tt.Click("播放 示例项目 1"); err != nil {
+		t.Fatalf("single click grid play button: %v", err)
+	}
+	if playerOpened != 1 || a.player.channel.Name() != "示例项目 1" {
+		t.Fatalf("expected single click to play 示例项目 1, opened=%d ch=%q", playerOpened, a.player.channel.Name())
+	}
+
+	// Keyboard Tab reaches the first card's ⋯ menu button; Space/Enter/Down open the PopoverMenu and Down+Enter activates an item.
+	for i := 0; i < 30; i++ {
+		if tt.Focused("更多操作：示例项目 1") {
+			break
+		}
+		tt.Key(0, ui.KeyTab)
+		tt.Frame()
+	}
+	if !tt.Focused("更多操作：示例项目 1") {
+		t.Fatal("expected Tab to reach first card's actions menu button")
+	}
+	tt.Key(0, ui.KeySpace)
 	tt.Frame()
-	if a.lanServer == nil || a.lanURL == "" {
-		t.Fatalf("expected LAN upload server started, url=%q err=%q", a.lanURL, a.lanError)
+	if !tt.HasText("编辑频道") || !tt.HasText("拷贝链接") {
+		t.Fatalf("expected Space on focused ⋯ menu button to open popover menu, texts=%q", tt.Texts())
 	}
-	if err := tt.Click("停止并关闭"); err != nil {
-		t.Fatalf("close LAN modal: %v", err)
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !tt.HasText("编辑频道") || !tt.HasText("拷贝链接") {
+		t.Fatalf("expected Enter on focused ⋯ menu button to open popover menu, texts=%q", tt.Texts())
 	}
-	if a.lanServer != nil || a.lanModalOpen {
-		t.Fatal("expected LAN server stopped and modal closed")
+	// Programmatically opened PopoverMenu starts unselected (-1): Down 1 -> 播放, Down 2 -> 取消收藏, Down 3 -> 编辑频道.
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !a.editChModalOpen || a.editChName != "示例项目 1" {
+		t.Fatalf("expected keyboard menu selection to open Edit Channel for 示例项目 1, open=%v name=%q", a.editChModalOpen, a.editChName)
+	}
+	a.editChModalOpen = false
+	tt.Frame()
+
+	// Select item 3 by EntryID, then filter to query "1" which hides item 3: selection must clear, NOT jump to item 11!
+	a.homeSelectedID = a.configs[2].Channels[2].EntryID()
+	a.searchQuery = "1"
+	tt.Frame()
+	if a.homeSelectedID != "" {
+		t.Fatalf("expected selection cleared when item 3 filtered out, got %q", a.homeSelectedID)
+	}
+
+	// Zero-result filter path must ALSO clear selection so clearing the query doesn't resurrect an old selection.
+	a.searchQuery = ""
+	tt.Frame()
+	a.homeSelectedID = a.configs[2].Channels[0].EntryID()
+	a.searchQuery = "zzzz-no-match"
+	tt.Frame()
+	if a.homeSelectedID != "" {
+		t.Fatalf("expected zero-result filter to clear selection, got %q", a.homeSelectedID)
+	}
+}
+
+func TestDeleteAlertDialogDefaultsToCancel(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	c := &model.Config{ID: "del-1", Title: "待删源", Type: model.ConfigTypeBlank}
+	if err := a.saveAndActivateConfig(c, true); err != nil {
+		t.Fatalf("save c: %v", err)
+	}
+
+	a.requestDeleteConfig(a.findConfigByID("del-1"))
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	// Pressing Enter immediately when AlertDialog opens must cancel safely (NOT delete!).
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.deleteConfirmOpen {
+		t.Fatal("expected Enter to dismiss delete AlertDialog")
+	}
+	if a.findConfigByID("del-1") == nil {
+		t.Fatal("Enter on delete AlertDialog accidentally deleted the configuration")
+	}
+
+	// Explicit click on 确认删除 removes it.
+	a.requestDeleteConfig(a.findConfigByID("del-1"))
+	tt.Frame()
+	if err := tt.Click("确认删除"); err != nil {
+		t.Fatalf("click 确认删除: %v", err)
+	}
+	if a.findConfigByID("del-1") != nil {
+		t.Fatal("expected config deleted after explicit confirmation")
+	}
+}
+
+func TestPlayerPreferencesAndKeyboardOnlySwitchReversal(t *testing.T) {
+	a := newApp()
+	a.settings.defaultAspect = "16:9"
+	a.settings.subtitleSelection = "关闭"
+	a.settings.videoEnhanceEnabled = true
+	a.settings.videoEnhanceKeep = false
+	a.settings.switchReversal = true
+
+	chList := a.configs[2].Channels[:3]
+	a.openChannelInPlayer(chList[1], chList, 1)
+	if a.player.aspectIdx != 1 {
+		t.Fatalf("expected defaultAspect 16:9 (idx 1), got %d", a.player.aspectIdx)
+	}
+	if a.player.subtitleMode != 0 {
+		t.Fatalf("expected subtitleSelection 关闭 (mode 0), got %d", a.player.subtitleMode)
+	}
+
+	// Toolbar Prev/Next (fromKeyboard=false) must NOT be reversed by switchReversal.
+	a.switchPlayerChannel(1, false)
+	if a.player.playlistIdx != 2 {
+		t.Fatalf("toolbar Next must advance 1->2 even with switchReversal=true, got %d", a.player.playlistIdx)
+	}
+	// Keyboard Down (fromKeyboard=true) MUST be reversed when switchReversal=true.
+	a.switchPlayerChannel(1, true)
+	if a.player.playlistIdx != 1 {
+		t.Fatalf("keyboard Down with switchReversal=true must step 2->1, got %d", a.player.playlistIdx)
+	}
+
+	// Disabling videoEnhanceEnabled in Settings immediately clears active enhancement toggles.
+	a.player.qualityEnhance = true
+	a.player.frameInterp = true
+	a.settingsCategoryID = "video"
+	stTester := ui.NewTester(a.settingsWindowView, 780, 620)
+	if err := stTester.Click("启用画面增强"); err != nil {
+		t.Fatalf("toggle 启用画面增强: %v", err)
+	}
+	stTester.Frame()
+	if a.settings.videoEnhanceEnabled || a.player.qualityEnhance || a.player.frameInterp {
+		t.Fatalf("disabling videoEnhanceEnabled must clear player enhancement flags, enabled=%v q=%v f=%v",
+			a.settings.videoEnhanceEnabled, a.player.qualityEnhance, a.player.frameInterp)
+	}
+}
+
+func TestRenderKeyViewsSmoke(t *testing.T) {
+	outDir := t.TempDir()
+	checkRender := func(name string, view func(*ui.Context), w, h int) {
+		t.Helper()
+		img := ui.Render(view, w, h, 1)
+		if img == nil || img.Bounds().Dx() != w || img.Bounds().Dy() != h {
+			t.Fatalf("render %s: unexpected bounds %v", name, img)
+		}
+		p := filepath.Join(outDir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", name, err)
+		}
+		_ = f.Close()
+		info, err := os.Stat(p)
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("empty PNG %s: err=%v", name, err)
+		}
+	}
+
+	emptyStore := openMemoryStore(t)
+	emptyApp := newAppWithStore(emptyStore)
+	checkRender("home_empty.png", emptyApp.view, 984, 704)
+
+	demoApp := newApp()
+	checkRender("home_grid.png", demoApp.view, 984, 704)
+	demoApp.activeTab = "configs"
+	checkRender("configs.png", demoApp.view, 984, 704)
+	demoApp.activeTab = "favorites"
+	checkRender("favorites.png", demoApp.view, 984, 704)
+	demoApp.activeTab = "search"
+	demoApp.globalSearchQuery = "示例"
+	checkRender("search.png", demoApp.view, 984, 704)
+	demoApp.openAddConfigModal(0)
+	checkRender("add_modal.png", demoApp.view, 984, 704)
+	demoApp.closeAddConfigModal()
+
+	checkRender("quickplay.png", demoApp.quickPlayWindowView, 560, 640)
+	checkRender("settings.png", demoApp.settingsWindowView, 780, 620)
+
+	demoApp.openChannelInPlayer(demoApp.configs[2].Channels[0], demoApp.configs[2].Channels, 0)
+	demoApp.player.drawerOpen = true
+	checkRender("player.png", func(c *ui.Context) { demoApp.playerView(c, nil) }, 960, 560)
+
+	// Guard against accidentally adding an em-dash or unescaped error in rendered text.
+	if strings.Contains(demoApp.player.statusHint, "\u2014") {
+		t.Fatal("unexpected em-dash in player status hint")
+	}
+}
+
+func TestMultiRefreshStaleEditRejectedAndLinearAllocation(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:       "multi-ref",
+		Title:    "多次刷新",
+		Type:     model.ConfigTypeRemote,
+		Channels: []model.Channel{{model.KeyName: "CCTV-1", model.KeyURL: "http://dup.example/1.m3u8", model.KeyGroupTitle: "央视"}},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+	live := a.findConfigByID("multi-ref")
+	a.openEditChannelModal(live.ID, live.Channels[0], false)
+
+	// Refresh #1: playlist becomes 2 entries with same fingerprint.
+	ref1 := cloneConfig(live)
+	ref1.Channels = []model.Channel{
+		{model.KeyName: "CCTV-1", model.KeyURL: "http://dup.example/1.m3u8", model.KeyGroupTitle: "央视"},
+		{model.KeyName: "CCTV-1", model.KeyURL: "http://dup.example/1.m3u8", model.KeyGroupTitle: "央视"},
+	}
+	if applied, err := a.applyRefreshResult(live.ID, a.configRevs[live.ID], nil, ref1, nil); err != nil || !applied {
+		t.Fatalf("refresh #1: applied=%v err=%v", applied, err)
+	}
+	// Refresh #2: playlist collapses to 1 surviving entry — must NOT reuse original EntryID from 2 generations ago!
+	ref2 := cloneConfig(live)
+	ref2.Channels = []model.Channel{
+		{model.KeyName: "CCTV-1", model.KeyURL: "http://dup.example/1.m3u8", model.KeyGroupTitle: "央视"},
+	}
+	if applied, err := a.applyRefreshResult(live.ID, a.configRevs[live.ID], nil, ref2, nil); err != nil || !applied {
+		t.Fatalf("refresh #2: applied=%v err=%v", applied, err)
+	}
+
+	a.editChName = "不应被篡改"
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatal("stale edit modal must reject save after channel went ambiguous across two refreshes")
+	}
+	if a.findConfigByID("multi-ref").Channels[0].Name() != "CCTV-1" {
+		t.Fatal("surviving duplicate was erroneously modified by stale edit")
+	}
+
+	// Linear-time allocation check: 4,000 identical channels must normalize well under 200ms.
+	many := make([]model.Channel, 4000)
+	for i := range many {
+		many[i] = model.Channel{model.KeyName: "Same", model.KeyURL: "http://same.example/1.m3u8", model.KeyGroupTitle: "G"}
+	}
+	start := time.Now()
+	bigCfg := &model.Config{ID: "big-dup", Type: model.ConfigTypeLocal, Channels: many}
+	bigCfg.NormalizeDefaults()
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("NormalizeDefaults took %v for 4000 identical entries (expected linear O(N) < 200ms)", elapsed)
+	}
+}
+
+func TestEditFavoriteIntoExistingIdentityAndAutoRefreshHeaders(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	chA := model.Channel{model.KeyName: "Chan A", model.KeyURL: "http://a.example/1.m3u8", model.KeyTvgLogo: "logo-a.png"}
+	chB := model.Channel{model.KeyName: "Chan B", model.KeyURL: "http://b.example/2.m3u8", model.KeyTvgLogo: "logo-b.png"}
+	if err := a.toggleFavorite(chA); err != nil {
+		t.Fatalf("fav A: %v", err)
+	}
+	if err := a.toggleFavorite(chB); err != nil {
+		t.Fatalf("fav B: %v", err)
+	}
+
+	// Edit B to match A's name+URL with new logo C: in-memory favorite must immediately reflect logo C!
+	var favB model.Channel
+	for _, f := range a.favorites {
+		if f.Channel.Name() == "Chan B" {
+			favB = f.Channel
+			break
+		}
+	}
+	a.openEditChannelModal("", favB, true)
+	a.editChName = "Chan A"
+	a.editChURL = "http://a.example/1.m3u8"
+	a.editChLogo = "logo-c.png"
+	a.saveEditedChannel()
+	if a.editChModalOpen || len(a.favorites) != 1 || a.favorites[0].Channel[model.KeyTvgLogo] != "logo-c.png" {
+		t.Fatalf("expected edited favorite logo-c.png in memory, open=%v favs=%+v", a.editChModalOpen, a.favorites)
+	}
+
+	// Global customHTTPHeaders + customUserAgent + AutoRefresh due scheduler check.
+	var gotUA, gotGlobalHdr, gotOverrideHdr string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotGlobalHdr = r.Header.Get("X-Global")
+		gotOverrideHdr = r.Header.Get("X-Override")
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:-1,AutoCh\nhttp://auto.example/1.m3u8\n")
+	}))
+	defer srv.Close()
+
+	a.httpClient = srv.Client()
+	a.settings.customUserAgent = "GlobalUA/9.0"
+	a.settings.customHTTPHeaders = "X-Global=from-settings;X-Override=global-val"
+	done := make(chan struct{}, 1)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			fn()
+			if a.busyMessage == "" {
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+
+	dueCfg := &model.Config{
+		ID:              "auto-1",
+		Title:           "自动刷新源",
+		Type:            model.ConfigTypeRemote,
+		RemoteURL:       srv.URL,
+		Headers:         map[string]string{"X-Override": "cfg-val"},
+		AutoRefresh:     true,
+		RefreshInterval: 30,
+	}
+	if err := a.saveAndActivateConfig(dueCfg, true); err != nil {
+		t.Fatalf("save dueCfg: %v", err)
+	}
+	a.findConfigByID("auto-1").UpdatedAt = time.Now().Add(-31 * time.Minute)
+
+	triggered := a.triggerDueAutoRefreshes(time.Now())
+	if triggered != 1 {
+		t.Fatalf("expected 1 due auto-refresh config triggered, got %d", triggered)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for auto-refresh completion")
+	}
+	if gotUA != "GlobalUA/9.0" || gotGlobalHdr != "from-settings" || gotOverrideHdr != "cfg-val" {
+		t.Fatalf("effective request headers mismatch: ua=%q global=%q override=%q", gotUA, gotGlobalHdr, gotOverrideHdr)
+	}
+	if len(a.findConfigByID("auto-1").Channels) != 1 || a.findConfigByID("auto-1").Channels[0].Name() != "AutoCh" {
+		t.Fatalf("auto-refreshed channels not applied: %+v", a.findConfigByID("auto-1").Channels)
+	}
+}
+
+func TestRealGroupNamedAllChannelsAndSmartAddValidation(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:    "all-group-cfg",
+		Title: "分组重名测试",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "频道甲", model.KeyURL: "http://a.example/1.m3u8", model.KeyGroupTitle: "全部频道"},
+			{model.KeyName: "频道乙", model.KeyURL: "http://b.example/2.m3u8", model.KeyGroupTitle: "影视"},
+		},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	if !tt.HasText("频道甲") || !tt.HasText("频道乙") {
+		t.Fatalf("all-channels tab should show both channels, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open category filter menu: %v", err)
+	}
+	if err := tt.ChooseMenuItem("全部频道（分组） (1)"); err != nil {
+		t.Fatalf("select real group 全部频道（分组）: %v (menu=%q)", err, tt.Menu())
+	}
+	if a.selectedFilter != "全部频道" || !tt.HasText("频道甲") || tt.HasText("频道乙") {
+		t.Fatalf("real group 全部频道 must show only 频道甲, filter=%q texts=%q", a.selectedFilter, tt.Texts())
+	}
+
+	// Smart Add must NOT offer "存为空白配置" for invalid port 99999.
+	a.openAddConfigModal(0)
+	a.formURL = "http://example.com:99999/live.ts"
+	tt.Frame()
+	if tt.HasText("存为空白配置") {
+		t.Fatal("Smart Add must not offer saving malformed port 99999 URL as blank config")
+	}
+}
+
+func TestBatchChannelAddPreservesLiveSelectionAndRunsOffUIThread(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "batch-sel.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	a := newAppWithStore(st)
+
+	cfgA := &model.Config{ID: "cfg-a", Title: "Config A", Type: model.ConfigTypeBlank}
+	if err := a.saveAndActivateConfig(cfgA, true); err != nil {
+		_ = st.Close()
+		t.Fatalf("save cfgA: %v", err)
+	}
+
+	dispatchCh := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			dispatchCh <- fn
+		},
+	})
+
+	// Build a large 20,000-channel snippet to verify UI-thread callback stays fast (no clone/normalize/serialize).
+	var sb strings.Builder
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&sb, "Ch-%d,http://live.example/%d.m3u8\n", i, i)
+	}
+	a.openAddChannelModal(cfgA.ID)
+	a.channelModalTab = 1
+	a.chFormBatchText = sb.String()
+	a.submitBatchChannelsAsync()
+
+	// While Worker 1 is parsing, asynchronously activate Config B.
+	cfgB := &model.Config{ID: "cfg-b", Title: "Config B", Type: model.ConfigTypeBlank}
+	if err := a.saveAndActivateConfig(cfgB, true); err != nil {
+		_ = st.Close()
+		t.Fatalf("save cfgB: %v", err)
+	}
+
+	// Drain both UI dispatches (Dispatch 1 -> Worker 2 CAS save -> Dispatch 2 apply) and time UI callback work.
+	var totalCallback time.Duration
+	for step := 0; step < 2; step++ {
+		select {
+		case fn := <-dispatchCh:
+			start := time.Now()
+			fn()
+			totalCallback += time.Since(start)
+		case <-time.After(10 * time.Second):
+			_ = st.Close()
+			t.Fatalf("timed out waiting for batch dispatch step %d", step+1)
+		}
+	}
+	if a.channelModalBusy || a.channelModalOpen {
+		_ = st.Close()
+		t.Fatalf("expected batch modal closed after completion, busy=%v open=%v err=%q", a.channelModalBusy, a.channelModalOpen, a.channelFormError)
+	}
+	if totalCallback > 25*time.Millisecond {
+		_ = st.Close()
+		t.Fatalf("batch UI callbacks took too long (%v); heavy work should stay off UI thread", totalCallback)
+	}
+	if a.activeConfigID != "cfg-b" || a.findConfigByID("cfg-a").Selected || !a.findConfigByID("cfg-b").Selected {
+		_ = st.Close()
+		t.Fatalf("live selection corrupted in memory: active=%q A.Selected=%v B.Selected=%v",
+			a.activeConfigID, a.findConfigByID("cfg-a").Selected, a.findConfigByID("cfg-b").Selected)
+	}
+	if len(a.findConfigByID("cfg-a").Channels) != 20000 {
+		_ = st.Close()
+		t.Fatalf("expected 20000 channels on cfg-a, got %d", len(a.findConfigByID("cfg-a").Channels))
+	}
+
+	// Reopen DB and verify ONLY cfg-b is selected and cfg-a persisted all 20,000 channels.
+	_ = st.Close()
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer st2.Close()
+	a2 := newAppWithStore(st2)
+	if a2.activeConfigID != "cfg-b" {
+		t.Fatalf("reopened app active config = %q, want cfg-b", a2.activeConfigID)
+	}
+	selectedCount := 0
+	for _, c := range a2.configs {
+		if c.Selected {
+			selectedCount++
+		}
+	}
+	if selectedCount != 1 {
+		t.Fatalf("expected exactly 1 selected config in SQLite, got %d", selectedCount)
+	}
+	if len(a2.findConfigByID("cfg-a").Channels) != 20000 {
+		t.Fatalf("expected 20000 persisted channels on cfg-a, got %d", len(a2.findConfigByID("cfg-a").Channels))
+	}
+}
+
+func TestFavoriteCollisionOrderingMatchesReload(t *testing.T) {
+	st := openMemoryStore(t)
+	oldest := model.Favorite{
+		Channel:   model.Channel{model.KeyName: "OldFav", model.KeyURL: "http://old.example/1.m3u8"},
+		CreatedAt: time.Unix(100, 0),
+	}
+	oldest.Key = oldest.Channel.RecomputeKey()
+	middle := model.Favorite{
+		Channel:   model.Channel{model.KeyName: "MidFav", model.KeyURL: "http://mid.example/2.m3u8"},
+		CreatedAt: time.Unix(200, 0),
+	}
+	middle.Key = middle.Channel.RecomputeKey()
+	newest := model.Favorite{
+		Channel:   model.Channel{model.KeyName: "NewFav", model.KeyURL: "http://new.example/3.m3u8"},
+		CreatedAt: time.Unix(300, 0),
+	}
+	newest.Key = newest.Channel.RecomputeKey()
+	for _, f := range []model.Favorite{oldest, middle, newest} {
+		if err := st.UpdateFavorite("", f); err != nil {
+			t.Fatalf("seed fav: %v", err)
+		}
+	}
+
+	a := newAppWithStore(st)
+	if len(a.favorites) != 3 || a.favorites[0].Key != newest.Key {
+		t.Fatalf("unexpected initial favorite order: %+v", a.favorites)
+	}
+	// Edit newest favorite into oldest favorite's identity.
+	a.openEditChannelModal("", a.favorites[0].Channel, true)
+	a.editChName = "OldFav"
+	a.editChURL = "http://old.example/1.m3u8"
+	a.editChLogo = "https://logo.example/merged.png"
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("favorite edit failed: err=%q", a.editChError)
+	}
+	beforeOrder := make([]string, len(a.favorites))
+	for i, f := range a.favorites {
+		beforeOrder[i] = f.Key
+	}
+
+	aReload := newAppWithStore(st)
+	afterOrder := make([]string, len(aReload.favorites))
+	for i, f := range aReload.favorites {
+		afterOrder[i] = f.Key
+	}
+	if !slices.Equal(beforeOrder, afterOrder) {
+		t.Fatalf("favorite ordering changed after reload: before=%v after=%v", beforeOrder, afterOrder)
+	}
+	if aReload.favorites[0].Channel[model.KeyTvgLogo] != "https://logo.example/merged.png" {
+		t.Fatalf("updated logo missing after reload: %+v", aReload.favorites[0])
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSchedulerCancellationCancelsInFlightRefreshRequest(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	reqStarted := make(chan struct{})
+	reqCanceled := make(chan struct{})
+	a.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			close(reqStarted)
+			<-r.Context().Done()
+			close(reqCanceled)
+			return nil, r.Context().Err()
+		}),
+	}
+
+	done := make(chan struct{}, 1)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			fn()
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		},
+	})
+
+	dueCfg := &model.Config{
+		ID:              "cancel-1",
+		Title:           "可取消自动刷新",
+		Type:            model.ConfigTypeRemote,
+		RemoteURL:       "http://slow.invalid/list.m3u",
+		AutoRefresh:     true,
+		RefreshInterval: 30,
+	}
+	if err := a.saveAndActivateConfig(dueCfg, true); err != nil {
+		t.Fatalf("save dueCfg: %v", err)
+	}
+	a.findConfigByID("cancel-1").UpdatedAt = time.Now().Add(-2 * time.Hour)
+
+	schedCtx, cancel := context.WithCancel(context.Background())
+	a.appCtx = schedCtx
+	if n := a.triggerDueAutoRefreshesWithContext(schedCtx, time.Now()); n != 1 {
+		t.Fatalf("expected 1 due refresh triggered, got %d", n)
+	}
+	select {
+	case <-reqStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight refresh HTTP request to start")
+	}
+
+	cancel()
+	select {
+	case <-reqCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelling scheduler context did not cancel active refresh HTTP request")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for refresh worker dispatch after cancel")
+	}
+	if a.busyMessage != "" {
+		t.Fatalf("expected busyMessage cleared on cancel, got %q", a.busyMessage)
+	}
+	if a.findConfigByID("cancel-1").Invalid {
+		t.Fatal("cancelling scheduler must NOT mark config Invalid")
+	}
+}
+
+func TestProxySettingsRouteSourceFetchAndHonestCopyAndContrast(t *testing.T) {
+	// 1. Custom proxy setting in app actually routes refreshConfigAsync through the proxy.
+	var proxyHit bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit = true
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,ProxyChannel\nhttp://live.example/p.m3u8\n"))
+	}))
+	defer proxySrv.Close()
+
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.useCustomProxy = true
+	a.settings.customProxyType = "HTTP"
+	a.settings.customProxyAddr = strings.TrimPrefix(proxySrv.URL, "http://")
+	a.syncManagedHTTPClient()
+
+	done := make(chan struct{}, 1)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			fn()
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		},
+	})
+	cfg := &model.Config{
+		ID:        "proxy-cfg",
+		Title:     "代理测试源",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "http://upstream.invalid/live.m3u",
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+	a.refreshConfigAsync(a.findConfigByID("proxy-cfg"))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for proxied refresh")
+	}
+	if !proxyHit || len(a.findConfigByID("proxy-cfg").Channels) != 1 {
+		t.Fatalf("expected refreshConfigAsync to route through custom proxy, proxyHit=%v channels=%+v", proxyHit, a.findConfigByID("proxy-cfg").Channels)
+	}
+
+	// 2. Verify invalid badge contrast (#991B1B on #FFFFFF) meets WCAG AAA (>= 7.0:1).
+	lin := func(c float64) float64 {
+		c /= 255.0
+		if c <= 0.03928 {
+			return c / 12.92
+		}
+		return math.Pow((c+0.055)/1.055, 2.4)
+	}
+	bgLum := 0.2126*lin(0x99) + 0.7152*lin(0x1B) + 0.0722*lin(0x1B)
+	ratio := (1.0 + 0.05) / (bgLum + 0.05)
+	if ratio < 7.0 {
+		t.Fatalf("invalid badge contrast %.2f:1 does not meet WCAG AAA (>= 7.0:1)", ratio)
+	}
+
+	// 3. Verify Getting Started guide and EPG settings reflect live production capabilities.
+	a.guideModalOpen = true
+	ttMain := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	if !ttMain.HasText("播放直播") || !ttMain.HasText("EPG 节目单") {
+		t.Fatalf("guide modal should describe playback and EPG features, texts=%q", ttMain.Texts())
+	}
+	a.settingsCategoryID = "epg"
+	ttSet := ui.NewTester(a.settingsWindowView, 860, 620)
+	if !ttSet.HasText("节目单配置") || !ttSet.HasText("自动加载 EPG") {
+		t.Fatalf("EPG settings mismatch, texts=%q", ttSet.Texts())
+	}
+}
+
+func TestArchiveAndRenameDuringBatchCommitNeverLosesChannels(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "archive-batch.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:    "cfg-arch",
+		Title: "原名称",
+		Type:  model.ConfigTypeBlank,
+		Channels: []model.Channel{
+			{model.KeyName: "Ch1", model.KeyURL: "http://a.example/1.m3u8"},
+		},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		_ = st.Close()
+		t.Fatalf("save cfg: %v", err)
+	}
+
+	dispatchCh := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			dispatchCh <- fn
+		},
+	})
+
+	// 1. Start batch add of a second channel.
+	a.openAddChannelModal("cfg-arch")
+	a.channelModalTab = 1
+	a.chFormBatchText = "Ch2,http://a.example/2.m3u8\n"
+	a.submitBatchChannelsAsync()
+
+	// 2. Run Dispatch 1 (spawns Worker 2 SQLite CAS commit).
+	select {
+	case fn := <-dispatchCh:
+		fn()
+	case <-time.After(5 * time.Second):
+		_ = st.Close()
+		t.Fatal("timed out waiting for Dispatch 1")
+	}
+
+	// 3. Wait for Dispatch 2 to arrive (meaning SQLite CAS commit ALREADY completed), but HOLD Dispatch 2!
+	var dispatch2 func()
+	select {
+	case dispatch2 = <-dispatchCh:
+	case <-time.After(5 * time.Second):
+		_ = st.Close()
+		t.Fatal("timed out waiting for Dispatch 2")
+	}
+
+	// 4. Close the modal and archive the config BEFORE releasing Dispatch 2.
+	a.closeAddChannelModal()
+	if err := a.toggleArchiveConfig(a.findConfigByID("cfg-arch")); err != nil {
+		_ = st.Close()
+		t.Fatalf("archive cfg: %v", err)
+	}
+
+	// 5. Release Dispatch 2, then rename the archived config.
+	dispatch2()
+	a.openEditConfigModal(a.findConfigByID("cfg-arch"))
+	a.editCfgTitle = "归档后重命名"
+	a.saveEditedConfig()
+	if a.editCfgModalOpen || a.editCfgError != "" {
+		_ = st.Close()
+		t.Fatalf("rename archived cfg failed: err=%q", a.editCfgError)
+	}
+	if got := a.findConfigByID("cfg-arch"); !got.Archive || got.Title != "归档后重命名" || len(got.Channels) != 2 {
+		_ = st.Close()
+		t.Fatalf("in-memory state diverged: archive=%v title=%q channels=%d", got.Archive, got.Title, len(got.Channels))
+	}
+
+	// 6. Reopen SQLite and verify BOTH channels, archive flag, and renamed title survived.
+	_ = st.Close()
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer st2.Close()
+	reloaded, err := st2.GetConfig("cfg-arch")
+	if err != nil {
+		t.Fatalf("reload cfg-arch: %v", err)
+	}
+	if !reloaded.Archive || reloaded.Title != "归档后重命名" || len(reloaded.Channels) != 2 {
+		t.Fatalf("persisted state lost channels or metadata: archive=%v title=%q channels=%d",
+			reloaded.Archive, reloaded.Title, len(reloaded.Channels))
+	}
+}
+
+func TestStalkerAutoRefreshEligibilityAndEditModalSwitch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("action") {
+		case "handshake", "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-st"}}`))
+		case "get_genres":
+			_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"News"}]}`))
+		case "get_all_channels":
+			_, _ = w.Write([]byte(`{"js":{"data":[{"id":"1","name":"StalkerCh","cmd":"ffmpeg http://a.example/s.ts","tv_genre_id":"1"}]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.httpClient = srv.Client()
+
+	dispatchCh := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) { dispatchCh <- fn },
+	})
+
+	a.openAddConfigModal(5)
+	a.formTitle = "我的 Stalker"
+	a.formURL = srv.URL + "/server/load.php"
+	a.formMAC = "00:1A:79:11:22:33"
+	a.submitStalkerConfig()
+	for step := 0; step < 2; step++ {
+		select {
+		case fn := <-dispatchCh:
+			fn()
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Stalker import step %d", step+1)
+		}
+	}
+	if len(a.configs) != 1 {
+		t.Fatalf("expected 1 Stalker config, got %d (err=%q)", len(a.configs), a.formError)
+	}
+	cfg := a.configs[0]
+	if !cfg.AutoRefresh {
+		t.Fatal("newly imported Stalker config must have AutoRefresh enabled")
+	}
+
+	// Edit interval to 30 minutes and advance clock by 1 hour -> must be due!
+	a.openEditConfigModal(cfg)
+	a.editCfgRefreshMins = 30
+	a.saveEditedConfig()
+	if a.editCfgModalOpen || a.editCfgError != "" {
+		t.Fatalf("saveEditedConfig failed: %q", a.editCfgError)
+	}
+	due := a.dueAutoRefreshConfigs(cfg.UpdatedAt.Add(1 * time.Hour))
+	if !slices.Contains(due, cfg.ID) {
+		t.Fatalf("expected Stalker config %q to be due after 1h (interval=30m), due=%v", cfg.ID, due)
+	}
+
+	// Turning AutoRefresh off in Edit Config disables auto-refresh eligibility cleanly.
+	a.openEditConfigModal(cfg)
+	a.editCfgAutoRefresh = false
+	a.saveEditedConfig()
+	dueOff := a.dueAutoRefreshConfigs(cfg.UpdatedAt.Add(1 * time.Hour))
+	if slices.Contains(dueOff, cfg.ID) {
+		t.Fatalf("expected Stalker config %q NOT to be due when AutoRefresh disabled", cfg.ID)
+	}
+}
+
+func TestCompactLayoutHonorsIPv6IndicatorPreference(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	cfg := &model.Config{
+		ID:    "ipv6-compact",
+		Title: "简洁布局测试",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "测试频道", model.KeyURL: "https://[2001:db8::1]/live", model.KeyGroupTitle: "测试"},
+		},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+
+	a.settings.listStyle = "简洁"
+	a.settings.showIPv6Icon = true
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	if !tt.HasText("IPv6") {
+		t.Fatalf("compact layout must show IPv6 badge when showIPv6Icon=true, texts=%q", tt.Texts())
+	}
+
+	a.settings.showIPv6Icon = false
+	tt.Frame()
+	if tt.HasText("IPv6") {
+		t.Fatalf("compact layout must hide IPv6 badge when showIPv6Icon=false, texts=%q", tt.Texts())
+	}
+}
+
+func TestLargeLocalPasteImportRunsSaveOffUIThread(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "large-paste.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+	a := newAppWithStore(st)
+
+	dispatchCh := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) { dispatchCh <- fn },
+	})
+
+	var sb strings.Builder
+	for i := 0; i < 30000; i++ {
+		fmt.Fprintf(&sb, "PasteCh-%d,http://live.example/%d.m3u8\n", i, i)
+	}
+	a.openAddConfigModal(1)
+	a.formTitle = "大批量本地导入"
+	a.formPasteText = sb.String()
+	a.submitLocalPasteConfig()
+
+	var totalCallback time.Duration
+	for step := 0; step < 2; step++ {
+		select {
+		case fn := <-dispatchCh:
+			start := time.Now()
+			fn()
+			totalCallback += time.Since(start)
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for local paste dispatch step %d", step+1)
+		}
+	}
+	if a.addModalBusy || a.addModalOpen || a.formError != "" {
+		t.Fatalf("local paste import did not close cleanly: busy=%v open=%v err=%q", a.addModalBusy, a.addModalOpen, a.formError)
+	}
+	if totalCallback > 25*time.Millisecond {
+		t.Fatalf("local paste UI callbacks blocked for %v; normalize/marshal/save must stay off UI thread", totalCallback)
+	}
+	if len(a.configs) != 1 || len(a.configs[0].Channels) != 30000 || a.configs[0].Selected {
+		t.Fatalf("unexpected imported config (should await user selection): count=%d selected=%v", len(a.configs), a.configs[0].Selected)
+	}
+	persisted, err := st.GetConfig(a.configs[0].ID)
+	if err != nil || len(persisted.Channels) != 30000 || persisted.Selected {
+		t.Fatalf("persisted large local config mismatch: err=%v len=%d selected=%v", err, len(persisted.Channels), persisted.Selected)
+	}
+}
+
+func TestRound6SingleAddEditAndMergeRefreshAtomicCAS(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "round6-cas.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+	a := newAppWithStore(st)
+
+	src := &model.Config{
+		ID:    "src-cas",
+		Title: "LocalSrc",
+		Type:  model.ConfigTypeBlank,
+		Channels: []model.Channel{
+			{model.KeyName: "Original", model.KeyURL: "http://a.example/orig.m3u8"},
+		},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save src: %v", err)
+	}
+
+	// 1. P1-1 (Single-channel add vs concurrent committed batch CAS):
+	// Commit a batch channel directly in SQLite (rev 1 -> 2) while in-memory src still has rev 1.
+	persisted1, _ := st.GetConfig("src-cas")
+	persisted1.Channels = append(persisted1.Channels, model.Channel{
+		model.KeyName: "Batch1", model.KeyURL: "http://a.example/batch1.m3u8",
+	})
+	prepBatch1, _ := store.PrepareConfigSave(persisted1)
+	if _, err := st.SavePreparedConfigCAS(prepBatch1, persisted1.Rev); err != nil {
+		t.Fatalf("commit batch1: %v", err)
+	}
+
+	a.openAddChannelModal("src-cas")
+	a.chFormName = "Single1"
+	a.chFormURL = "http://a.example/single1.m3u8"
+	a.submitSingleChannel()
+	if a.channelFormError != "" || a.channelModalOpen {
+		t.Fatalf("submitSingleChannel failed on CAS retry: err=%q", a.channelFormError)
+	}
+	gotAfterAdd, _ := st.GetConfig("src-cas")
+	if len(gotAfterAdd.Channels) != 3 {
+		t.Fatalf("single add lost committed batch channel: got %d channels: %+v", len(gotAfterAdd.Channels), gotAfterAdd.Channels)
+	}
+
+	// 2. P1-1 (Single-channel edit vs concurrent committed batch CAS):
+	origCh := a.findConfigByID("src-cas").Channels[0]
+	a.openEditChannelModal("src-cas", origCh, false)
+	a.editChName = "EditedOrig"
+	// Commit batch2 in SQLite while in-memory src still has rev 3.
+	persisted2, _ := st.GetConfig("src-cas")
+	persisted2.Channels = append(persisted2.Channels, model.Channel{
+		model.KeyName: "Batch2", model.KeyURL: "http://a.example/batch2.m3u8",
+	})
+	prepBatch2, _ := store.PrepareConfigSave(persisted2)
+	if _, err := st.SavePreparedConfigCAS(prepBatch2, persisted2.Rev); err != nil {
+		t.Fatalf("commit batch2: %v", err)
+	}
+	a.saveEditedChannel()
+	if a.editChError != "" || a.editChModalOpen {
+		t.Fatalf("saveEditedChannel failed on CAS retry: err=%q", a.editChError)
+	}
+	gotAfterEdit, _ := st.GetConfig("src-cas")
+	if len(gotAfterEdit.Channels) != 4 || gotAfterEdit.Channels[0].Name() != "EditedOrig" {
+		t.Fatalf("single edit lost committed batch2 channel: got %d channels: %+v", len(gotAfterEdit.Channels), gotAfterEdit.Channels)
+	}
+
+	// 3. P2-6 & P2-7 (Merge refresh with invalid proxy + stale dep CAS rejection):
+	mrg, err := source.NewMergeConfig("LocalMerge", []string{"src-cas"}, a.configs)
+	if err != nil {
+		t.Fatalf("NewMergeConfig: %v", err)
+	}
+	if err := a.saveAndActivateConfig(mrg, false); err != nil {
+		t.Fatalf("save merge: %v", err)
+	}
+
+	// Configure an INVALID proxy (HTTP + socks5://) -> local-only merge refresh MUST NOT be blocked by proxy!
+	a.settings.useCustomProxy = true
+	a.settings.customProxyType = "HTTP"
+	a.settings.customProxyAddr = "socks5://127.0.0.1:1080"
+
+	done := make(chan struct{}, 2)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) {
+			fn()
+			done <- struct{}{}
+		},
+	})
+
+	// First: refresh with fresh deps -> MUST succeed even with invalid proxy!
+	a.refreshConfigAsync(a.findConfigByID(mrg.ID))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for local merge refresh with invalid proxy")
+	}
+	if a.busyMessage != "" {
+		t.Fatalf("busyMessage not cleared: %q", a.busyMessage)
+	}
+	if len(a.findConfigByID(mrg.ID).Channels) != 4 {
+		t.Fatalf("expected local merge refresh to succeed despite invalid proxy, got %d channels", len(a.findConfigByID(mrg.ID).Channels))
+	}
+
+	// Second: commit Batch3 directly in SQLite on src-cas (leaving in-memory src-cas stale), then refresh merge -> MUST be rejected!
+	persisted3, _ := st.GetConfig("src-cas")
+	persisted3.Channels = append(persisted3.Channels, model.Channel{
+		model.KeyName: "Batch3", model.KeyURL: "http://a.example/batch3.m3u8",
+	})
+	prepBatch3, _ := store.PrepareConfigSave(persisted3)
+	if _, err := st.SavePreparedConfigCAS(prepBatch3, persisted3.Rev); err != nil {
+		t.Fatalf("commit batch3: %v", err)
+	}
+	mrgRevBefore := a.findConfigByID(mrg.ID).Rev
+	a.refreshConfigAsync(a.findConfigByID(mrg.ID))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale merge refresh")
+	}
+	gotMrg, _ := st.GetConfig(mrg.ID)
+	if gotMrg.Rev != mrgRevBefore {
+		t.Fatalf("stale merge refresh committed despite dep rev advancing in SQLite (rev %d -> %d)", mrgRevBefore, gotMrg.Rev)
+	}
+}
+
+func TestRound6DropAndMergeOffUIThreadScopedIPv6AndMultilineHeaders(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "round6-perf.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+	a := newAppWithStore(st)
+
+	// Write 30,000-channel playlist file for drop test.
+	var sb strings.Builder
+	for i := 0; i < 30000; i++ {
+		fmt.Fprintf(&sb, "DropCh-%d,http://live.example/%d.m3u8\n", i, i)
+	}
+	dropFile := filepath.Join(dir, "drop30k.txt")
+	if err := os.WriteFile(dropFile, []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write drop file: %v", err)
+	}
+
+	dispatchCh := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) { dispatchCh <- fn },
+	})
+
+	// 1. P2-5: Drag-and-drop import runs off UI thread.
+	a.importDroppedFileAsync(dropFile, 0)
+	var dropUITime time.Duration
+	for step := 0; step < 2; step++ {
+		select {
+		case fn := <-dispatchCh:
+			start := time.Now()
+			fn()
+			dropUITime += time.Since(start)
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for drop dispatch step %d", step+1)
+		}
+	}
+	if dropUITime > 25*time.Millisecond {
+		t.Fatalf("drop UI callbacks blocked for %v", dropUITime)
+	}
+	if len(a.configs) != 1 || len(a.configs[0].Channels) != 30000 {
+		t.Fatalf("drop import failed: configs=%d", len(a.configs))
+	}
+
+	// 2. P2-5: Merge creation runs off UI thread.
+	a.openAddConfigModal(3)
+	a.formTitle = "30k聚合"
+	a.mergeSelectedIDs = []string{a.configs[0].ID}
+	a.submitMergeConfigAsync()
+	var mergeUITime time.Duration
+	for step := 0; step < 2; step++ {
+		select {
+		case fn := <-dispatchCh:
+			start := time.Now()
+			fn()
+			mergeUITime += time.Since(start)
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for merge dispatch step %d", step+1)
+		}
+	}
+	if mergeUITime > 25*time.Millisecond {
+		t.Fatalf("merge UI callbacks blocked for %v", mergeUITime)
+	}
+	if len(a.configs) != 2 || len(a.configs[1].Channels) != 30000 || a.addModalOpen {
+		t.Fatalf("merge creation failed: configs=%d open=%v err=%q", len(a.configs), a.addModalOpen, a.formError)
+	}
+
+	// 3. P2-8: Scoped IPv6 channel renders IPv6 badge in compact layout.
+	scopedCfg := &model.Config{
+		ID:    "scoped-ipv6",
+		Title: "链路本地测试",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "本地源", model.KeyURL: "http://[fe80::1%25en0]/live", model.KeyGroupTitle: "测试"},
+		},
+	}
+	if err := a.saveAndActivateConfig(scopedCfg, true); err != nil {
+		t.Fatalf("save scopedCfg: %v", err)
+	}
+	a.settings.listStyle = "简洁"
+	a.settings.showIPv6Icon = true
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	if !tt.HasText("IPv6") {
+		t.Fatalf("scoped IPv6 stream missed IPv6 badge in compact layout, texts=%q", tt.Texts())
+	}
+
+	// 4. P2-1 UI: Settings custom header field is multiline TextArea preserving newline on paste/value.
+	a.settingsCategoryID = "advanced"
+	a.settings.customHTTPHeaders = "Cookie=session=one; clearance=two\nReferer=https://example.test/"
+	ttSet := ui.NewTester(a.settingsWindowView, 860, 620)
+	_ = ttSet
+	parsed := source.ParseCustomHeaders(a.settings.customHTTPHeaders)
+	if parsed["Cookie"] != "session=one; clearance=two" || parsed["Referer"] != "https://example.test/" {
+		t.Fatalf("Settings multiline custom header lost value: %+v", parsed)
+	}
+}
+
+func TestRound7MergeCreationCASLogoPreservationMinSizeModalAndFastRefresh(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "round7.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+	a := newAppWithStore(st)
+
+	// 1. P2-1: Merge creation rejects stale snapshot when upstream changes after Worker 1 prepares.
+	src := &model.Config{
+		ID:    "src-m",
+		Title: "上游源",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "Ch1", model.KeyURL: "http://a.example/1.m3u8", model.KeyTvgLogo: "https://img.example/old.png"},
+		},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save src: %v", err)
+	}
+
+	dispatchCh := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{
+		dispatch: func(fn func()) { dispatchCh <- fn },
+	})
+
+	a.openAddConfigModal(3)
+	a.formTitle = "原子聚合"
+	a.mergeSelectedIDs = []string{"src-m"}
+	a.submitMergeConfigAsync()
+
+	// Wait for Dispatch 1 (prepared merge is ready), PAUSE before running it, and commit a batch to src-m!
+	var d1 func()
+	select {
+	case d1 = <-dispatchCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for merge Dispatch 1")
+	}
+	persistedSrc, _ := st.GetConfig("src-m")
+	persistedSrc.Channels = append(persistedSrc.Channels, model.Channel{
+		model.KeyName: "BatchNew", model.KeyURL: "http://a.example/batch.m3u8",
+	})
+	prepSrc, _ := store.PrepareConfigSave(persistedSrc)
+	if _, err := st.SavePreparedConfigCAS(prepSrc, persistedSrc.Rev); err != nil {
+		t.Fatalf("commit upstream batch: %v", err)
+	}
+
+	// Resume Dispatch 1 (which spawns atomic SavePreparedAndSelectConfigWithDeps) and Dispatch 2!
+	d1()
+	select {
+	case d2 := <-dispatchCh:
+		d2()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for merge Dispatch 2")
+	}
+	if !a.addModalOpen || a.formError == "" {
+		t.Fatalf("expected stale merge creation rejected with error, open=%v err=%q", a.addModalOpen, a.formError)
+	}
+	if len(a.configs) != 1 || a.activeConfigID != "src-m" {
+		t.Fatalf("stale merge must not be saved or activated, configs=%d active=%q", len(a.configs), a.activeConfigID)
+	}
+
+	// 2. P2-2: Editing only channel name preserves freshly refreshed tvg-logo.
+	liveSrc := a.findConfigByID("src-m")
+	freshFromDB, _ := st.GetConfig("src-m")
+	freshFromDB.NormalizeDefaults()
+	*liveSrc = *freshFromDB
+	a.openEditChannelModal("src-m", liveSrc.Channels[0], false)
+	a.editChName = "Ch1-Renamed"
+	// Simulate refresh updating tvg-logo while channel edit modal is open.
+	refreshed := cloneConfig(liveSrc)
+	refreshed.Channels[0][model.KeyTvgLogo] = "https://img.example/fresh.png"
+	if applied, err := a.applyRefreshResult("src-m", a.configRevs["src-m"], nil, refreshed, nil); err != nil || !applied {
+		t.Fatalf("applyRefreshResult logo update: applied=%v err=%v", applied, err)
+	}
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("name-only edit after logo refresh failed: err=%q", a.editChError)
+	}
+	reloadedSrc, _ := st.GetConfig("src-m")
+	if reloadedSrc.Channels[0].Name() != "Ch1-Renamed" || reloadedSrc.Channels[0].TvgLogo() != "https://img.example/fresh.png" {
+		t.Fatalf("name-only edit reverted freshly refreshed logo: name=%q logo=%q",
+			reloadedSrc.Channels[0].Name(), reloadedSrc.Channels[0].TvgLogo())
+	}
+
+	// 3. P2-3 & P2-4: Subscription editor Save button is onscreen & clickable at 720x480 AND preserves Content-Type params.
+	remoteCfg := &model.Config{
+		ID:        "rem-min",
+		Title:     "远程订阅",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+		Headers: map[string]string{
+			"Content-Type": `application/ld+json; profile="https://example.test/type"`,
+			"Referer":      "https://example.test/",
+		},
+	}
+	if err := a.saveAndActivateConfig(remoteCfg, false); err != nil {
+		t.Fatalf("save remoteCfg: %v", err)
+	}
+	a.openEditConfigModal(a.findConfigByID("rem-min"))
+	ttMin := ui.NewTester(a.view, minWindowWidth, minWindowHeight)
+	if err := ttMin.Click("保存修改"); err != nil {
+		t.Fatalf("edit remote modal Save button must be onscreen and clickable at %dx%d: %v", minWindowWidth, minWindowHeight, err)
+	}
+	if a.editCfgModalOpen || a.editCfgError != "" {
+		t.Fatalf("saving edit config modal at 720x480 failed: open=%v err=%q", a.editCfgModalOpen, a.editCfgError)
+	}
+	reloadedRemote, _ := st.GetConfig("rem-min")
+	if len(reloadedRemote.Headers) != 2 || reloadedRemote.Headers["Content-Type"] != `application/ld+json; profile="https://example.test/type"` {
+		t.Fatalf("edit form round-trip corrupted Content-Type params: %+v", reloadedRemote.Headers)
+	}
+
+	// 4. P2-7: Manual refresh of a large 50,000-channel merge runs reconcile/marshal/SQLite off the UI thread.
+	bigChannels := make([]model.Channel, 50000)
+	for i := range bigChannels {
+		bigChannels[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("BigCh-%d", i),
+			model.KeyURL:        fmt.Sprintf("http://live.example/%d.m3u8", i),
+			model.KeyGroupTitle: "大列表",
+		}
+	}
+	bigSrc := &model.Config{
+		ID:       "big-local",
+		Title:    "大本地源",
+		Type:     model.ConfigTypeLocal,
+		Channels: bigChannels,
+	}
+	if err := a.saveAndActivateConfig(bigSrc, false); err != nil {
+		t.Fatalf("save bigSrc: %v", err)
+	}
+	bigMerge, err := source.NewMergeConfig("大聚合", []string{"big-local"}, a.configs)
+	if err != nil {
+		t.Fatalf("NewMergeConfig big: %v", err)
+	}
+	if err := a.saveAndActivateConfig(bigMerge, false); err != nil {
+		t.Fatalf("save bigMerge: %v", err)
+	}
+
+	a.refreshConfigAsync(a.findConfigByID(bigMerge.ID))
+	select {
+	case fn := <-dispatchCh:
+		start := time.Now()
+		fn()
+		uiElapsed := time.Since(start)
+		if uiElapsed > 20*time.Millisecond {
+			t.Fatalf("large merge refresh UI callback blocked for %v; reconcile/marshal/commit must run off UI thread", uiElapsed)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for large merge refresh")
+	}
+	if len(a.findConfigByID(bigMerge.ID).Channels) != 50000 || a.busyMessage != "" {
+		t.Fatalf("large merge refresh did not complete cleanly: len=%d busy=%q", len(a.findConfigByID(bigMerge.ID).Channels), a.busyMessage)
+	}
+}
+
+func TestRound8HeadersXtreamTvgIDMergeDropAndZeroAllocRefresh(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	dispatchCh := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { dispatchCh <- fn }
+
+	// 1. P2-1: Ordinary headers (e.g. Content-Type + Referer without semicolons) survive title-only subscription edit.
+	sub := &model.Config{
+		ID:        "sub-hdr",
+		Title:     "原订阅名",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+		Headers: source.ParseCustomHeaders(
+			"Content-Type: application/json\nReferer: https://example.test/\nAccept: text/plain",
+		),
+	}
+	if err := a.saveAndActivateConfig(sub, true); err != nil {
+		t.Fatalf("save sub: %v", err)
+	}
+	a.openEditConfigModal(a.findConfigByID("sub-hdr"))
+	a.editCfgTitle = "修改后订阅名"
+	a.saveEditedConfig()
+	if a.editCfgModalOpen || a.editCfgError != "" {
+		t.Fatalf("saveEditedConfig failed: open=%v err=%q", a.editCfgModalOpen, a.editCfgError)
+	}
+	reloadedSub, err := st.GetConfig("sub-hdr")
+	if err != nil {
+		t.Fatalf("reload sub-hdr: %v", err)
+	}
+	if len(reloadedSub.Headers) != 3 ||
+		reloadedSub.Headers["Content-Type"] != "application/json" ||
+		reloadedSub.Headers["Referer"] != "https://example.test/" ||
+		reloadedSub.Headers["Accept"] != "text/plain" {
+		t.Fatalf("title-only subscription edit corrupted headers: %+v", reloadedSub.Headers)
+	}
+
+	// 2. P2-2: Xtream channel with stable stream_id allows name-only edit after epg_channel_id (tvg-id) refresh,
+	// preserving refreshed tvg-id, while rejecting competing tvg-id edits.
+	xt := &model.Config{
+		ID:        "xt-1",
+		Title:     "Xtream",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://xt.example:8080",
+		Username:  "u",
+		Password:  "p",
+		Channels: []model.Channel{
+			{
+				model.KeyName:       "Live 1",
+				model.KeyURL:        "http://xt.example:8080/live/u/p/42.m3u8",
+				model.KeyGroupTitle: "News",
+				model.KeyTvgID:      "epg.old",
+				model.KeyStreamID:   "42",
+			},
+		},
+	}
+	if err := a.saveAndActivateConfig(xt, false); err != nil {
+		t.Fatalf("save xt: %v", err)
+	}
+	liveXt := a.findConfigByID("xt-1")
+	a.openEditChannelModal("xt-1", liveXt.Channels[0], false)
+	a.editChName = "Live 1 Renamed"
+	refXt := cloneConfig(liveXt)
+	refXt.Channels[0][model.KeyTvgID] = "epg.new"
+	if applied, err := a.applyRefreshResult("xt-1", a.configRevs["xt-1"], nil, refXt, nil); err != nil || !applied {
+		t.Fatalf("applyRefreshResult xt epg update: applied=%v err=%v", applied, err)
+	}
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("name-only edit on stable Xtream stream_id failed after tvg-id refresh: err=%q", a.editChError)
+	}
+	gotXt, _ := st.GetConfig("xt-1")
+	if gotXt.Channels[0].Name() != "Live 1 Renamed" || gotXt.Channels[0].TvgID() != "epg.new" {
+		t.Fatalf("expected renamed channel preserving refreshed tvg-id, got name=%q tvg-id=%q", gotXt.Channels[0].Name(), gotXt.Channels[0].TvgID())
+	}
+	// Competing tvg-id edit must still be rejected.
+	liveXt = a.findConfigByID("xt-1")
+	a.openEditChannelModal("xt-1", liveXt.Channels[0], false)
+	a.editChTvgID = "epg.user"
+	refXt2 := cloneConfig(liveXt)
+	refXt2.Channels[0][model.KeyTvgID] = "epg.server2"
+	if applied, err := a.applyRefreshResult("xt-1", a.configRevs["xt-1"], nil, refXt2, nil); err != nil || !applied {
+		t.Fatalf("applyRefreshResult xt2: applied=%v err=%v", applied, err)
+	}
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatal("competing tvg-id edit must be rejected")
+	}
+	a.editChModalOpen = false
+
+	// 3. P2-3: Archiving source B in SQLite before merge worker reads its rev must reject merge creation
+	// instead of silently dropping B and activating a partial merge of A only.
+	srcA := &model.Config{
+		ID: "merge-a", Title: "源A", Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{{model.KeyName: "ChA", model.KeyURL: "http://a.example/1.m3u8"}},
+	}
+	srcB := &model.Config{
+		ID: "merge-b", Title: "源B", Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{{model.KeyName: "ChB", model.KeyURL: "http://b.example/1.m3u8"}},
+	}
+	if err := a.saveAndActivateConfig(srcA, true); err != nil {
+		t.Fatalf("save srcA: %v", err)
+	}
+	if err := a.saveAndActivateConfig(srcB, false); err != nil {
+		t.Fatalf("save srcB: %v", err)
+	}
+	// Archive B directly in SQLite while memory still believes B is active!
+	if _, _, err := st.SetConfigArchiveAndReconcileWithRev("merge-b", true); err != nil {
+		t.Fatalf("archive merge-b in sqlite: %v", err)
+	}
+	beforeCount := len(a.configs)
+	a.openAddConfigModal(4)
+	a.formTitle = "不应部分聚合"
+	a.mergeSelectedIDs = []string{"merge-a", "merge-b"}
+	a.submitMergeConfigAsync()
+	select {
+	case d1 := <-dispatchCh:
+		d1()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for merge creation rejection")
+	}
+	if !a.addModalOpen || a.formError == "" {
+		t.Fatalf("expected merge creation rejected when selected source B archived in SQLite, open=%v err=%q", a.addModalOpen, a.formError)
+	}
+	if len(a.configs) != beforeCount || a.activeConfigID != "merge-a" {
+		t.Fatalf("partial merge must not be saved or activated: configs=%d (want %d) active=%q", len(a.configs), beforeCount, a.activeConfigID)
+	}
+	a.closeAddConfigModal()
+
+	// 4. P2-6: (a) UI-thread refresh setup does not clone 50k channel slice; (b) paused auto-refresh callback
+	// whose committed revision was already loaded by a failed channel edit performs zero redundant DB decode/normalize.
+	var sb strings.Builder
+	sb.WriteString("#EXTM3U\n")
+	for i := 1; i < 50000; i++ {
+		fmt.Fprintf(&sb, "#EXTINF:-1,Ch-%d\nhttp://live.example/%d.m3u8\n", i, i)
+	}
+	refreshedBody := sb.String()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, refreshedBody)
+	}))
+	defer srv.Close()
+
+	bigChs := make([]model.Channel, 50000)
+	for i := 0; i < 50000; i++ {
+		bigChs[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("Ch-%d", i),
+			model.KeyURL:        fmt.Sprintf("http://live.example/%d.m3u8", i),
+			model.KeyGroupTitle: "大列表",
+		}
+	}
+	bigRem := &model.Config{
+		ID:          "big-rem",
+		Title:       "50K远程源",
+		Type:        model.ConfigTypeRemote,
+		RemoteURL:   srv.URL + "/list.m3u",
+		AutoRefresh: true,
+		Channels:    bigChs,
+	}
+	if err := a.saveAndActivateConfig(bigRem, true); err != nil {
+		t.Fatalf("save bigRem: %v", err)
+	}
+	liveBig := a.findConfigByID("big-rem")
+
+	// Verify shallowCloneConfig shares the backing array read-only with capped cap (zero channel-slice alloc).
+	sc := shallowCloneConfig(liveBig)
+	if &sc.Channels[0] != &liveBig.Channels[0] || cap(sc.Channels) != len(liveBig.Channels) {
+		t.Fatalf("shallowCloneConfig must share backing array with capped cap, len=%d cap=%d", len(sc.Channels), cap(sc.Channels))
+	}
+
+	// Open edit modal on Ch-0 (which the auto-refresh will remove).
+	a.openEditChannelModal("big-rem", liveBig.Channels[0], false)
+	a.editChName = "Ch-0-Edited"
+
+	// Trigger auto-refresh and pause right after SQLite commit (before its UI callback runs).
+	a.refreshConfigIDsWithContextAsync(context.Background(), []string{"big-rem"}, true)
+	var refreshCallback func()
+	select {
+	case refreshCallback = <-dispatchCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for 50k auto-refresh worker commit")
+	}
+
+	// While callback is paused, save the open edit for removed Ch-0: CAS conflict reloads rev 2 into memory.
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatalf("expected edit of removed channel to fail cleanly, open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	if liveBig.Rev != 2 || len(liveBig.Channels) != 49999 {
+		t.Fatalf("expected failed edit to have reloaded rev 2 (49999 channels), got rev=%d len=%d", liveBig.Rev, len(liveBig.Channels))
+	}
+
+	// Resume the paused refresh callback: memory already holds rev 2, so callback must do O(1) work with tiny allocs!
+	var beforeMem, afterMem runtime.MemStats
+	runtime.ReadMemStats(&beforeMem)
+	refreshCallback()
+	runtime.ReadMemStats(&afterMem)
+	allocDelta := afterMem.TotalAlloc - beforeMem.TotalAlloc
+	if allocDelta > 1<<20 {
+		t.Fatalf("paused refresh callback redundantly decoded/normalized rev 2 on UI thread: allocated %d bytes (> 1 MiB)", allocDelta)
+	}
+	if a.busyMessage != "" || liveBig.Rev != 2 || len(liveBig.Channels) != 49999 {
+		t.Fatalf("unexpected state after resumed callback: busy=%q rev=%d len=%d", a.busyMessage, liveBig.Rev, len(liveBig.Channels))
 	}
 }

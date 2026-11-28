@@ -2,6 +2,7 @@ package m3u
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -119,5 +120,359 @@ func TestExpandCatchupURL(t *testing.T) {
 	want := "https://example.com/playback?start=1795773600&end=1795779000&u=20261127100000&ue=20261127113000"
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestExportAndReparseMultiRoutePreservesPerRouteHeaders(t *testing.T) {
+	primary := model.Channel{
+		model.KeyName:          "CCTV-1 综合",
+		model.KeyURL:           "http://primary.example/cctv1.m3u8",
+		model.KeyGroupTitle:    "央视",
+		model.KeyTvgID:         "cctv1",
+		model.KeyHTTPUserAgent: "PrimaryUA/1.0",
+		model.KeyHTTPReferrer:  "https://primary.ref/",
+		model.KeyHTTPHeader:    "X-Route=1",
+		model.KeyHTTPProxy:     "127.0.0.1:8080",
+	}
+	alt1 := model.Channel{
+		model.KeyName:          "CCTV-1 综合",
+		model.KeyURL:           "http://backup1.example/cctv1.m3u8",
+		model.KeyHTTPUserAgent: "BackupUA/2.0",
+		model.KeyHTTPReferrer:  "https://backup1.ref/",
+		model.KeyHTTPHeader:    "X-Route=2;X-Key=abc",
+		model.KeySOCKS5Proxy:   "127.0.0.1:1080",
+	}
+	alt2 := model.Channel{
+		model.KeyName:          "CCTV-1 综合",
+		model.KeyURL:           "http://backup2.example/cctv1.m3u8",
+		model.KeyHTTPUserAgent: "BackupUA/3.0",
+	}
+	primary.SetSubChannels([]model.Channel{alt1, alt2})
+
+	exported := ExportM3U(&model.PlaylistResult{
+		Channels: []model.Channel{primary},
+		URLTvgs:  []string{"https://epg.example/guide.xml"},
+	})
+	reparsed, err := ParseString(exported)
+	if err != nil {
+		t.Fatalf("reparse exported multi-route M3U: %v\n%s", err, exported)
+	}
+	if len(reparsed.Channels) != 1 {
+		t.Fatalf("expected 1 merged channel after round-trip, got %d:\n%s", len(reparsed.Channels), exported)
+	}
+	got := reparsed.Channels[0]
+	if got.URL() != primary.URL() || got[model.KeyHTTPUserAgent] != "PrimaryUA/1.0" || got[model.KeyHTTPProxy] != "127.0.0.1:8080" {
+		t.Fatalf("primary route attributes lost: %+v", got)
+	}
+	subs := got.SubChannels()
+	if len(subs) != 2 {
+		t.Fatalf("expected 2 alternate routes after round-trip, got %d: %+v", len(subs), subs)
+	}
+	if subs[0].URL() != alt1.URL() ||
+		subs[0][model.KeyHTTPUserAgent] != "BackupUA/2.0" ||
+		subs[0][model.KeyHTTPReferrer] != "https://backup1.ref/" ||
+		subs[0][model.KeyHTTPHeader] != "X-Route=2;X-Key=abc" ||
+		subs[0][model.KeySOCKS5Proxy] != "127.0.0.1:1080" {
+		t.Fatalf("alt1 route attributes lost: %+v", subs[0])
+	}
+	if subs[1].URL() != alt2.URL() || subs[1][model.KeyHTTPUserAgent] != "BackupUA/3.0" {
+		t.Fatalf("alt2 route attributes lost: %+v", subs[1])
+	}
+}
+
+func TestRoundTripFragmentsTitleRouteMarkerQuotesAndTXTCommaURL(t *testing.T) {
+	// 1. M3U: title literally containing x-kankan-route="1", URL with fragment, and header with quotes & ampersand.
+	ch1 := model.Channel{
+		model.KeyName:       `CCTV-1 x-kankan-route="1"`,
+		model.KeyURL:        "http://example.com/live.m3u8#token=abc&sig=1",
+		model.KeyGroupTitle: "央视",
+		model.KeyHTTPHeader: `X-Meta="quoted"&v=1`,
+	}
+	ch2 := model.Channel{
+		model.KeyName:       `第二频道 x-kankan-route="1"`,
+		model.KeyURL:        "http://example.com/ch2.m3u8#part=2",
+		model.KeyGroupTitle: "央视",
+	}
+	exported := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{ch1, ch2}})
+	parsed, err := ParseString(exported)
+	if err != nil {
+		t.Fatalf("ParseString exported: %v\n%s", err, exported)
+	}
+	if len(parsed.Channels) != 2 {
+		t.Fatalf("title containing x-kankan-route=\"1\" must stay a top-level channel, got %d:\n%s", len(parsed.Channels), exported)
+	}
+	if parsed.Channels[0].URL() != ch1.URL() {
+		t.Fatalf("M3U URL fragment lost: got %q, want %q", parsed.Channels[0].URL(), ch1.URL())
+	}
+	if parsed.Channels[0][model.KeyHTTPHeader] != ch1[model.KeyHTTPHeader] {
+		t.Fatalf("quoted header corrupted on round-trip: got %q, want %q", parsed.Channels[0][model.KeyHTTPHeader], ch1[model.KeyHTTPHeader])
+	}
+	if parsed.Channels[1].Name() != ch2.Name() || parsed.Channels[1].URL() != ch2.URL() {
+		t.Fatalf("ch2 mismatch: %+v", parsed.Channels[1])
+	}
+
+	// 2. TXT: preserves URL fragments, multi-route with fragments, AND commas inside URLs.
+	txt := "测试,#genre#\n" +
+		"带锚点,http://a.example/live.m3u8#sec=1#http://b.example/live.m3u8#sec=2\n" +
+		"News,Part 1,http://example.test/live?a=1,2\n"
+	txtRes, err := ParseString(txt)
+	if err != nil {
+		t.Fatalf("ParseString TXT: %v", err)
+	}
+	if len(txtRes.Channels) != 2 {
+		t.Fatalf("expected 2 TXT channels, got %d: %+v", len(txtRes.Channels), txtRes.Channels)
+	}
+	if txtRes.Channels[0].URL() != "http://a.example/live.m3u8#sec=1" ||
+		txtRes.Channels[0].SubChannelCount() != 1 ||
+		txtRes.Channels[0].SubChannels()[0].URL() != "http://b.example/live.m3u8#sec=2" {
+		t.Fatalf("TXT URL fragment / multi-route mismatch: %+v", txtRes.Channels[0])
+	}
+	if txtRes.Channels[1].Name() != "News,Part 1" || txtRes.Channels[1].URL() != "http://example.test/live?a=1,2" {
+		t.Fatalf("TXT URL with comma mismatch: %+v", txtRes.Channels[1])
+	}
+
+	// 3. Strict URL validation rejects malformed hosts / whitespace.
+	if IsSupportedStreamURL("http://not a host/") {
+		t.Fatal("expected IsSupportedStreamURL to reject whitespace in host")
+	}
+	if IsValidHTTPURL("not a URL") || IsValidHTTPURL("rtsp://example.com/live") {
+		t.Fatal("expected IsValidHTTPURL to reject non-HTTP and malformed URLs")
+	}
+	if !IsValidHTTPURL("https://example.com:8443/live.m3u") {
+		t.Fatal("expected valid HTTPS URL accepted")
+	}
+}
+
+func TestRound3AttributeBoundaryTXTQueryURLCRLFAndEmptyPort(t *testing.T) {
+	// 1. Prefixed custom attributes must never override real attributes or fake route markers.
+	input := "#EXTM3U\n" +
+		`#EXTINF:-1 custom-tvg-id="bad" tvg-id="good" group-title="央视",CCTV-1` + "\n" +
+		"http://example.com/1.m3u8\n" +
+		`#EXTINF:-1 foo-x-kankan-route="1" group-title="卫视",独立频道` + "\n" +
+		"http://example.com/2.m3u8\n"
+	res, err := ParseString(input)
+	if err != nil {
+		t.Fatalf("ParseString: %v", err)
+	}
+	if len(res.Channels) != 2 {
+		t.Fatalf("foo-x-kankan-route must not fold channel into previous routes, got %d channels", len(res.Channels))
+	}
+	if res.Channels[0].TvgID() != "good" {
+		t.Fatalf("custom-tvg-id overrode tvg-id: got %q, want good", res.Channels[0].TvgID())
+	}
+
+	// 2. TXT URL containing a comma followed by another URL in query keeps full URL.
+	txtRes, err := ParseString("News,http://a.example/live?next=1,http://b.example/x\n")
+	if err != nil {
+		t.Fatalf("ParseString TXT query URL: %v", err)
+	}
+	if len(txtRes.Channels) != 1 || txtRes.Channels[0].Name() != "News" || txtRes.Channels[0].URL() != "http://a.example/live?next=1,http://b.example/x" {
+		t.Fatalf("TXT comma+URL query mismatch: %+v", txtRes.Channels)
+	}
+
+	// 3. Export preserves leading/trailing CR/LF in attribute values via reversible escaping.
+	chWithCRLF := model.Channel{
+		model.KeyName:       "CRLF Test",
+		model.KeyURL:        "http://example.com/crlf.m3u8",
+		model.KeyHTTPHeader: "\r\nX-Line=1\nX-Line=2\r\n",
+	}
+	exported := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{chWithCRLF}})
+	reparsed, err := ParseString(exported)
+	if err != nil {
+		t.Fatalf("reparse CRLF export: %v", err)
+	}
+	if reparsed.Channels[0][model.KeyHTTPHeader] != chWithCRLF[model.KeyHTTPHeader] {
+		t.Fatalf("leading/trailing CR/LF lost: got %q, want %q", reparsed.Channels[0][model.KeyHTTPHeader], chWithCRLF[model.KeyHTTPHeader])
+	}
+
+	// 4. Empty ports and out-of-range ports rejected.
+	for _, bad := range []string{
+		"http://example.com:/live.ts",
+		"http://[::1]:/live.ts",
+		"http://example.com:99999/live.ts",
+	} {
+		if IsSupportedStreamURL(bad) {
+			t.Fatalf("expected IsSupportedStreamURL to reject %q", bad)
+		}
+		if IsValidHTTPURL(bad) {
+			t.Fatalf("expected IsValidHTTPURL to reject %q", bad)
+		}
+	}
+}
+
+func TestRound4TXTBareCommaNamedGenreAndHeaderCRLF(t *testing.T) {
+	// 1. Bare URL with comma + second URL in query must NOT be split into name + second URL.
+	txt := "央视,#genre#\n" +
+		"http://a.example/live?next=1,http://b.example/x\n" +
+		"News,http://a.example/live?x=1,#genre#\n" +
+		"http://a.example/live?bare=1,#genre#\n"
+	res, err := ParseString(txt)
+	if err != nil {
+		t.Fatalf("ParseString TXT failed: %v", err)
+	}
+	if len(res.Channels) != 3 {
+		t.Fatalf("expected 3 channels, got %d: %+v", len(res.Channels), res.Channels)
+	}
+	if res.Channels[0].URL() != "http://a.example/live?next=1,http://b.example/x" || res.Channels[0].Group() != "央视" {
+		t.Fatalf("bare comma URL misclassified: %+v", res.Channels[0])
+	}
+	if res.Channels[1].Name() != "News" || res.Channels[1].URL() != "http://a.example/live?x=1,#genre#" || res.Channels[1].Group() != "央视" {
+		t.Fatalf("named URL ending in ,#genre# misclassified: %+v", res.Channels[1])
+	}
+	if res.Channels[2].URL() != "http://a.example/live?bare=1,#genre#" || res.Channels[2].Group() != "央视" {
+		t.Fatalf("bare URL ending in ,#genre# misclassified: %+v", res.Channels[2])
+	}
+
+	// 2. M3U url-tvg header must preserve leading/trailing CR/LF across ExportM3U -> ParseString.
+	orig := &model.PlaylistResult{
+		URLTvgs: []string{"\r\nhttps://epg.example/guide.xml\n"},
+		Channels: []model.Channel{
+			{model.KeyName: "Ch1", model.KeyURL: "http://a.example/1.m3u8"},
+		},
+	}
+	exported := ExportM3U(orig)
+	reparsed, err := ParseString(exported)
+	if err != nil {
+		t.Fatalf("reparse url-tvg CRLF: %v", err)
+	}
+	if len(reparsed.URLTvgs) != 1 || reparsed.URLTvgs[0] != orig.URLTvgs[0] {
+		t.Fatalf("url-tvg CR/LF lost: got %q, want %q", reparsed.URLTvgs, orig.URLTvgs)
+	}
+}
+
+func TestRound5MultilineTitleM3URoundTrip(t *testing.T) {
+	orig := &model.PlaylistResult{
+		Channels: []model.Channel{
+			{model.KeyName: "News\nHD", model.KeyURL: "http://a.example/1.m3u8", model.KeyGroupTitle: "新闻"},
+			{model.KeyName: "Sports\r\n4K", model.KeyURL: "http://a.example/2.m3u8", model.KeyGroupTitle: "体育"},
+			{model.KeyName: "Normal Title", model.KeyURL: "http://a.example/3.m3u8", model.KeyGroupTitle: "综合"},
+		},
+	}
+	exported := ExportM3U(orig)
+	// Ensure exported M3U has no raw newline splitting an #EXTINF line (3 channels = 1 header + 6 lines).
+	if strings.Contains(exported, "News\nHD") {
+		t.Fatalf("ExportM3U wrote raw newline into #EXTINF title:\n%s", exported)
+	}
+	reparsed, err := ParseString(exported)
+	if err != nil {
+		t.Fatalf("ParseString exported multiline title M3U: %v", err)
+	}
+	if len(reparsed.Channels) != 3 {
+		t.Fatalf("expected 3 channels, got %d", len(reparsed.Channels))
+	}
+	if reparsed.Channels[0].Name() != "News\nHD" {
+		t.Fatalf("multiline LF title truncated: got %q, want %q", reparsed.Channels[0].Name(), "News\nHD")
+	}
+	if reparsed.Channels[1].Name() != "Sports\r\n4K" {
+		t.Fatalf("multiline CRLF title truncated: got %q, want %q", reparsed.Channels[1].Name(), "Sports\r\n4K")
+	}
+	if reparsed.Channels[2].Name() != "Normal Title" {
+		t.Fatalf("normal title changed: got %q", reparsed.Channels[2].Name())
+	}
+}
+
+func TestRound6LinearAlternateRoutesImport(t *testing.T) {
+	subs := make([]model.Channel, 4000)
+	for i := range subs {
+		subs[i] = model.Channel{
+			model.KeyName:       "MultiRoute",
+			model.KeyURL:        fmt.Sprintf("http://route%d.example/live.m3u8", i+1),
+			model.KeyGroupTitle: "测试",
+		}
+	}
+	ch := model.Channel{
+		model.KeyName:       "MultiRoute",
+		model.KeyURL:        "http://route0.example/live.m3u8",
+		model.KeyGroupTitle: "测试",
+	}
+	ch.SetSubChannels(subs)
+	exported := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{ch}})
+
+	start := time.Now()
+	reparsed, err := ParseString(exported)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("reparse 4000 alternate routes: %v", err)
+	}
+	if len(reparsed.Channels) != 1 || len(reparsed.Channels[0].SubChannels()) != 4000 {
+		t.Fatalf("expected 1 channel with 4000 sub-channels, got %d / %d", len(reparsed.Channels), len(reparsed.Channels[0].SubChannels()))
+	}
+	// Race instrumentation and a busy test runner can push the linear path past 500 ms.
+	if elapsed > 5*time.Second {
+		t.Fatalf("parsing 4000 alternate routes took %v (quadratic regression)", elapsed)
+	}
+}
+
+func TestRound7MalformedM3UEntryDoesNotLeakMetadata(t *testing.T) {
+	input := "#EXTM3U\n" +
+		`#EXTINF:-1 http-user-agent="first-only" group-title="BrokenGrp",Broken entry` + "\n" +
+		"not-a-url\n" +
+		"https://example.test/valid.ts\n"
+	res, err := ParseString(input)
+	if err != nil {
+		t.Fatalf("ParseString failed: %v", err)
+	}
+	if len(res.Channels) != 1 {
+		t.Fatalf("expected 1 valid channel, got %d: %+v", len(res.Channels), res.Channels)
+	}
+	ch := res.Channels[0]
+	if ch.URL() != "https://example.test/valid.ts" {
+		t.Fatalf("unexpected url: %q", ch.URL())
+	}
+	if ch.Name() != model.DefaultUntitledChannel || ch[model.KeyHTTPUserAgent] != "" || ch.Group() != model.DefaultUncategorizedGroup {
+		t.Fatalf("malformed M3U entry leaked metadata onto next stream: %+v", ch)
+	}
+}
+
+func TestRound8MalformedPrimaryDoesNotAttachAltRouteToPrecedingChannel(t *testing.T) {
+	// Case A: valid channel 1, malformed second primary ("not-a-url"), then x-kankan-route="1".
+	input := "#EXTM3U\n" +
+		"#EXTINF:-1,FirstCh\n" +
+		"https://example.test/first.ts\n" +
+		"#EXTINF:-1,BrokenPrimary\n" +
+		"not-a-url\n" +
+		`#EXTINF:-1 x-kankan-route="1" http-user-agent="AltOnlyUA",BrokenPrimary` + "\n" +
+		"https://example.test/broken-alt.ts\n"
+	res, err := ParseString(input)
+	if err != nil {
+		t.Fatalf("ParseString failed: %v", err)
+	}
+	if len(res.Channels) != 2 {
+		t.Fatalf("expected 2 separate channels (alt route must not attach to FirstCh), got %d: %+v", len(res.Channels), res.Channels)
+	}
+	if len(res.Channels[0].SubChannels()) != 0 || res.Channels[0][model.KeyHTTPUserAgent] != "" {
+		t.Fatalf("FirstCh was contaminated by malformed primary's alt route: %+v subs=%+v", res.Channels[0], res.Channels[0].SubChannels())
+	}
+	if res.Channels[1].URL() != "https://example.test/broken-alt.ts" || res.Channels[1][model.KeyHTTPUserAgent] != "AltOnlyUA" {
+		t.Fatalf("orphaned alt route lost its own metadata: %+v", res.Channels[1])
+	}
+
+	// Case B: valid channel 1, dangling #EXTINF with NO URL line at all, then x-kankan-route="1".
+	inputDangling := "#EXTM3U\n" +
+		"#EXTINF:-1,FirstCh\n" +
+		"https://example.test/first.ts\n" +
+		"#EXTINF:-1,MissingURLPrimary\n" +
+		`#EXTINF:-1 x-kankan-route="1",MissingURLAlt` + "\n" +
+		"https://example.test/dangling-alt.ts\n"
+	resD, err := ParseString(inputDangling)
+	if err != nil {
+		t.Fatalf("ParseString dangling failed: %v", err)
+	}
+	if len(resD.Channels) != 2 || len(resD.Channels[0].SubChannels()) != 0 {
+		t.Fatalf("dangling #EXTINF attached alt route to FirstCh: channels=%d subs=%+v", len(resD.Channels), resD.Channels[0].SubChannels())
+	}
+
+	// Case C: normal valid primary + x-kankan-route="1" still attaches as a sub-channel.
+	inputValid := "#EXTM3U\n" +
+		"#EXTINF:-1,FirstCh\n" +
+		"https://example.test/first.ts\n" +
+		`#EXTINF:-1 x-kankan-route="1",FirstCh` + "\n" +
+		"https://example.test/first-backup.ts\n"
+	resV, err := ParseString(inputValid)
+	if err != nil {
+		t.Fatalf("ParseString valid alt failed: %v", err)
+	}
+	if len(resV.Channels) != 1 || len(resV.Channels[0].SubChannels()) != 1 {
+		t.Fatalf("valid alt route failed to attach: channels=%d subs=%d", len(resV.Channels), len(resV.Channels[0].SubChannels()))
 	}
 }

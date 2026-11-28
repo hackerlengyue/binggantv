@@ -8,10 +8,14 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/egoist/mygo/netproxy"
 
 	"kankan/internal/model"
 )
@@ -99,7 +103,7 @@ func TestLANUploadServer(t *testing.T) {
 	_, _ = fw.Write([]byte("#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://example.com/1.m3u8\n"))
 	_ = mw.Close()
 
-	target := "http://" + srv.listener.Addr().String() + "/upload"
+	target := "http://" + srv.listener.Addr().String() + "/upload?token=" + srv.Token()
 	resp, err := http.Post(target, mw.FormDataContentType(), &body)
 	if err != nil {
 		t.Fatalf("POST /upload failed: %v", err)
@@ -220,4 +224,581 @@ func TestStalkerHandshakeChannelsAndCreateLink(t *testing.T) {
 	if err != nil || resolved != "http://cdn.local/live/9.ts?token=xyz" {
 		t.Fatalf("CreateLink mismatch: resolved=%q err=%v", resolved, err)
 	}
+}
+
+func TestDetectURLXtreamSubpathAndMergePerRouteHeaders(t *testing.T) {
+	d1 := DetectURL("http://panel.example:8080/panel/get.php?username=alice&password=secret")
+	if d1.Kind != URLKindXtreamList || d1.ServerURL != "http://panel.example:8080/panel" {
+		t.Fatalf("expected Xtream subpath preserved, got %+v", d1)
+	}
+	d2 := DetectURL("https://panel.example/sub/app/live/bob/pw/42.ts")
+	if d2.Kind != URLKindXtreamChannel || d2.ServerURL != "https://panel.example/sub/app" {
+		t.Fatalf("expected Xtream live subpath preserved, got %+v", d2)
+	}
+
+	// Merge must preserve routes that share a URL when headers/proxies differ.
+	cfgA := &model.Config{
+		ID: "ma",
+		Channels: []model.Channel{{
+			model.KeyName:          "CCTV-1",
+			model.KeyURL:           "http://same.example/1.m3u8",
+			model.KeyHTTPUserAgent: "UA-A",
+		}},
+	}
+	cfgB := &model.Config{
+		ID: "mb",
+		Channels: []model.Channel{{
+			model.KeyName:          "CCTV-1",
+			model.KeyURL:           "http://same.example/1.m3u8",
+			model.KeyHTTPUserAgent: "UA-B",
+			model.KeyHTTPProxy:     "127.0.0.1:7890",
+		}},
+	}
+	res, err := BuildMergeResult([]*model.Config{cfgA, cfgB})
+	if err != nil {
+		t.Fatalf("BuildMergeResult: %v", err)
+	}
+	if len(res.Channels) != 1 || res.Channels[0].SubChannelCount() != 1 {
+		t.Fatalf("expected distinct header route preserved in merge, got %+v", res.Channels)
+	}
+	if res.Channels[0].SubChannels()[0][model.KeyHTTPUserAgent] != "UA-B" {
+		t.Fatalf("unexpected sub route UA: %+v", res.Channels[0].SubChannels()[0])
+	}
+}
+
+func TestRefreshClearsRemovedMetadataAndStrictLimit(t *testing.T) {
+	first := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if first {
+			first = false
+			_, _ = io.WriteString(w, "#EXTM3U url-tvg=\"https://epg.old/a.xml\" catchup=\"append\" catchup-source=\"?s=1\"\n#EXTINF:-1,CCTV-1\nhttp://a.example/1.m3u8\n")
+			return
+		}
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://a.example/1.m3u8\n")
+	}))
+	defer srv.Close()
+
+	cfg := &model.Config{
+		ID:        "meta-1",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: srv.URL,
+		EPGURL:    "https://user-override.example/epg.xml",
+	}
+	if err := RefreshConfig(context.Background(), srv.Client(), cfg, nil); err != nil {
+		t.Fatalf("first refresh: %v", err)
+	}
+	if len(cfg.URLTvgs) != 1 || cfg.Catchup != "append" {
+		t.Fatalf("expected initial provider metadata, got urlTvgs=%v catchup=%q", cfg.URLTvgs, cfg.Catchup)
+	}
+	if err := RefreshConfig(context.Background(), srv.Client(), cfg, nil); err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	if len(cfg.URLTvgs) != 0 || cfg.Catchup != "" || cfg.CatchupSource != "" {
+		t.Fatalf("expected removed provider metadata cleared, got urlTvgs=%v catchup=%q source=%q", cfg.URLTvgs, cfg.Catchup, cfg.CatchupSource)
+	}
+	if cfg.EPGURL != "https://user-override.example/epg.xml" {
+		t.Fatalf("user EPGURL override must be preserved, got %q", cfg.EPGURL)
+	}
+
+	// readLimitedStrict rejects oversize payloads instead of silently truncating.
+	if _, err := readLimitedStrict(strings.NewReader("123456"), 5); !errors.Is(err, errPlaylistTooLarge) {
+		t.Fatalf("expected errPlaylistTooLarge, got %v", err)
+	}
+}
+
+func TestXtreamPanelSubpathStreamsAndLargeLANPaste(t *testing.T) {
+	// 1. Xtream provider mounted under /panel returning host-only server_info.url must keep /panel in generated stream & catchup URLs.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/panel/player_api.php" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Query().Get("action") {
+		case "":
+			_, _ = io.WriteString(w, `{"user_info":{"username":"u","auth":1,"status":"Active","allowed_output_formats":["m3u8"]},"server_info":{"url":"panel.example.com","port":"8080","server_protocol":"http"}}`)
+		case "get_live_categories":
+			_, _ = io.WriteString(w, `[{"category_id":"1","category_name":"News"}]`)
+		case "get_live_streams":
+			_, _ = io.WriteString(w, `[{"stream_id":77,"name":"Panel TV","category_id":"1","tv_archive":1}]`)
+		}
+	}))
+	defer srv.Close()
+
+	xc := &XtreamClient{ServerURL: srv.URL + "/panel", Username: "u", Password: "p", Client: srv.Client()}
+	res, err := xc.FetchLive(context.Background())
+	if err != nil {
+		t.Fatalf("Xtream FetchLive under /panel: %v", err)
+	}
+	if len(res.Channels) != 1 || res.Channels[0].URL() != "http://panel.example.com:8080/panel/live/u/p/77.m3u8" {
+		t.Fatalf("Xtream stream URL dropped /panel prefix: %+v", res.Channels)
+	}
+	if !strings.HasPrefix(res.Channels[0][model.KeyCatchupSource], "http://panel.example.com:8080/panel/streaming/timeshift.php") {
+		t.Fatalf("Xtream catchup URL dropped /panel prefix: %q", res.Channels[0][model.KeyCatchupSource])
+	}
+
+	// 2. LAN multipart text paste > 15 MiB (above Go ParseMultipartForm's default text limit) succeeds cleanly.
+	var receivedLen int
+	lanSrv, err := StartLANUploadServer("127.0.0.1:0", func(title string, raw []byte) error {
+		receivedLen = len(raw)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StartLANUploadServer: %v", err)
+	}
+	defer lanSrv.Close()
+
+	var payload strings.Builder
+	payload.WriteString("#EXTM3U\n")
+	line := "#EXTINF:-1,CCTV-1\nhttp://example.com/live/0123456789abcdef0123456789abcdef.m3u8\n"
+	for payload.Len() < 16<<20 {
+		payload.WriteString(line)
+	}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("title", "大文本源")
+	_ = mw.WriteField("content", payload.String())
+	_ = mw.Close()
+
+	resp, err := http.Post("http://"+lanSrv.listener.Addr().String()+"/upload?token="+lanSrv.Token(), mw.FormDataContentType(), &body)
+	if err != nil {
+		t.Fatalf("POST large paste: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || receivedLen < 16<<20 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200 for 16 MiB paste, got %d len=%d body=%s", resp.StatusCode, receivedLen, string(b))
+	}
+}
+
+func TestXtreamResolveStreamBaseEdgeCases(t *testing.T) {
+	cases := []struct {
+		name       string
+		fallback   string
+		serverInfo string
+		want       string
+	}{
+		{
+			name:       "same host preserves nondefault fallback port and subpath",
+			fallback:   "http://127.0.0.1:18080/panel",
+			serverInfo: `{"url":"127.0.0.1"}`,
+			want:       "http://127.0.0.1:18080/panel",
+		},
+		{
+			name:       "full URL keeps explicit scheme and port over conflicting fields",
+			fallback:   "http://panel.example.com:8080/panel",
+			serverInfo: `{"url":"https://cdn.example.com:8443/edge","server_protocol":"http","port":"9000"}`,
+			want:       "https://cdn.example.com:8443/edge",
+		},
+		{
+			name:       "IPv6 literal preserves brackets and fallback port",
+			fallback:   "http://[2001:db8::1]:8080/panel",
+			serverInfo: `{"url":"2001:db8::1"}`,
+			want:       "http://[2001:db8::1]:8080/panel",
+		},
+		{
+			name:       "IPv6 full URL keeps brackets and port",
+			fallback:   "http://[2001:db8::1]:8080/panel",
+			serverInfo: `{"url":"http://[2001:db8::2]:9090"}`,
+			want:       "http://[2001:db8::2]:9090/panel",
+		},
+		{
+			name:       "IPv6 without port keeps brackets",
+			fallback:   "http://[2001:db8::1]/panel",
+			serverInfo: `{"url":"http://[2001:db8::2]"}`,
+			want:       "http://[2001:db8::2]/panel",
+		},
+		{
+			name:       "host with embedded port never appends a second port",
+			fallback:   "http://panel.example.com:8080/panel",
+			serverInfo: `{"url":"stream.example.com:9090/livebase","port":"8080"}`,
+			want:       "http://stream.example.com:9090/livebase",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveXtreamStreamBase(tc.fallback, ojson.Parse(tc.serverInfo))
+			if got != tc.want {
+				t.Fatalf("resolveXtreamStreamBase(%q, %s) = %q, want %q", tc.fallback, tc.serverInfo, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStalkerPreservesConfiguredCookieAndDeduplicatesGenres(t *testing.T) {
+	var seenCookies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCookies = append(seenCookies, r.Header.Get("Cookie"))
+		switch r.URL.Query().Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-999"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-999"}}`))
+		case "get_main_info":
+			_, _ = w.Write([]byte(`{"js":{"phone":"2028-01-01"}}`))
+		case "get_genres":
+			_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"News"},{"id":"2","title":"News"},{"id":"3","title":"Sports"}]}`))
+		case "get_all_channels":
+			_, _ = w.Write([]byte(`{"js":{"data":[{"id":"10","name":"Ch1","cmd":"ffmpeg http://a.example/1.ts","tv_genre_id":"1"},{"id":"11","name":"Ch2","cmd":"ffmpeg http://a.example/2.ts","tv_genre_id":"2"},{"id":"12","name":"Ch3","cmd":"ffmpeg http://a.example/3.ts","tv_genre_id":"3"}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	sc := &StalkerClient{
+		PortalURL: srv.URL + "/server/load.php",
+		MAC:       "00:1A:79:AA:BB:CC",
+		Headers: map[string]string{
+			"Cookie": "session=abc123; cf_clearance=xyz",
+		},
+		Client: srv.Client(),
+	}
+	res, err := sc.FetchLive(context.Background())
+	if err != nil {
+		t.Fatalf("Stalker FetchLive failed: %v", err)
+	}
+	if len(seenCookies) == 0 {
+		t.Fatal("expected Stalker portal requests")
+	}
+	for _, ck := range seenCookies {
+		if !strings.Contains(ck, "mac=00%3A1A%3A79%3AAA%3ABB%3ACC") ||
+			!strings.Contains(ck, "session=abc123") ||
+			!strings.Contains(ck, "cf_clearance=xyz") {
+			t.Fatalf("expected merged Stalker + configured Cookie, got %q", ck)
+		}
+	}
+	if len(res.Categories) != 2 || res.Categories[0] != "News" || res.Categories[1] != "Sports" {
+		t.Fatalf("expected deduplicated categories [News Sports], got %v", res.Categories)
+	}
+}
+
+func TestNewHTTPClientProxyConfig(t *testing.T) {
+	// 1. Custom HTTP proxy routes actual requests through the proxy server.
+	var proxiedTarget string
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedTarget = r.URL.String()
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,ProxiedCh\nhttp://stream.example/live.m3u8\n"))
+	}))
+	defer proxySrv.Close()
+
+	proxyClient, err := NewHTTPClient(0, ProxyConfig{
+		UseCustomProxy:  true,
+		CustomProxyType: "HTTP",
+		CustomProxyAddr: strings.TrimPrefix(proxySrv.URL, "http://"),
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPClient custom HTTP proxy: %v", err)
+	}
+	res, err := FetchRemote(context.Background(), proxyClient, "http://remote.invalid/list.m3u", nil)
+	if err != nil {
+		t.Fatalf("FetchRemote via HTTP proxy failed: %v", err)
+	}
+	if proxiedTarget != "http://remote.invalid/list.m3u" || len(res.Channels) != 1 || res.Channels[0].Name() != "ProxiedCh" {
+		t.Fatalf("expected request routed through HTTP proxy, target=%q channels=%+v", proxiedTarget, res.Channels)
+	}
+
+	// 2. Custom SOCKS5 proxy configures socks5:// proxy URL on transport.
+	socksClient, err := NewHTTPClient(0, ProxyConfig{
+		UseCustomProxy:  true,
+		CustomProxyType: "SOCKS5",
+		CustomProxyAddr: "127.0.0.1:1080",
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPClient custom SOCKS5 proxy: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://remote.invalid/list.m3u", nil)
+	pu, err := socksClient.Transport.(*http.Transport).Proxy(req)
+	if err != nil || pu == nil || pu.String() != "socks5://127.0.0.1:1080" {
+		t.Fatalf("expected socks5://127.0.0.1:1080, got %v err=%v", pu, err)
+	}
+
+	// 3. System proxy ON vs OFF respects/ignores HTTP_PROXY env var.
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:18888")
+	sysOn, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: true})
+	if err != nil {
+		t.Fatalf("sysOn client: %v", err)
+	}
+	puOn, err := sysOn.Transport.(*http.Transport).Proxy(req)
+	if err != nil || puOn == nil || puOn.String() != "http://127.0.0.1:18888" {
+		t.Fatalf("expected system proxy from HTTP_PROXY, got %v err=%v", puOn, err)
+	}
+	sysOff, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: false})
+	if err != nil {
+		t.Fatalf("sysOff client: %v", err)
+	}
+	if sysOff.Transport.(*http.Transport).Proxy != nil {
+		t.Fatal("expected nil Proxy func when both system and custom proxies are disabled")
+	}
+
+	// 4. Invalid/empty custom proxy address returns validation error.
+	if _, err := ParseProxyURL("HTTP", ""); err == nil {
+		t.Fatal("expected empty proxy addr to fail validation")
+	}
+	if _, err := ParseProxyURL("HTTP", "127.0.0.1:99999"); err == nil {
+		t.Fatal("expected out-of-range proxy port to fail validation")
+	}
+	if u, err := ParseProxyURL("SOCKS5", "[::1]:1080"); err != nil || u.String() != (&url.URL{Scheme: "socks5", Host: "[::1]:1080"}).String() {
+		t.Fatalf("expected IPv6 SOCKS5 proxy to parse, got %v err=%v", u, err)
+	}
+}
+
+func TestRound5XtreamExplicitURLCookieParserNoProxyAndConflictingProxy(t *testing.T) {
+	// 1. Xtream explicit :443 and percent-encoded %3F path preserved in BOTH stream & catchup URLs.
+	base := resolveXtreamStreamBase("http://panel.example:8080", ojson.Parse(`{"url":"https://edge.example:443/site%3Fgroup"}`))
+	if base != "https://edge.example:443/site%3Fgroup" {
+		t.Fatalf("Xtream altered explicit URL: got %q, want %q", base, "https://edge.example:443/site%3Fgroup")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("action") {
+		case "":
+			_, _ = w.Write([]byte(`{"user_info":{"auth":1,"status":"Active","allowed_output_formats":["m3u8"]},"server_info":{"url":"https://edge.example:443/site%3Fgroup"}}`))
+		case "get_live_categories":
+			_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"Live"}]`))
+		case "get_live_streams":
+			_, _ = w.Write([]byte(`[{"stream_id":7,"name":"Ch7","category_id":"1","tv_archive":1}]`))
+		}
+	}))
+	defer srv.Close()
+	xc := &XtreamClient{ServerURL: srv.URL, Username: "u", Password: "p", Client: srv.Client()}
+	res, err := xc.FetchLive(context.Background())
+	if err != nil || len(res.Channels) != 1 {
+		t.Fatalf("Xtream FetchLive failed: err=%v res=%+v", err, res)
+	}
+	if res.Channels[0].URL() != "https://edge.example:443/site%3Fgroup/live/u/p/7.m3u8" {
+		t.Fatalf("Xtream stream URL altered: got %q", res.Channels[0].URL())
+	}
+	if !strings.HasPrefix(res.Channels[0][model.KeyCatchupSource], "https://edge.example:443/site%3Fgroup/streaming/timeshift.php?") {
+		t.Fatalf("Xtream catchup URL altered: got %q", res.Channels[0][model.KeyCatchupSource])
+	}
+
+	// 2. ParseCustomHeaders keeps multi-pair Cookie values intact (including Stalker merge).
+	hdrs := ParseCustomHeaders("Cookie=session=one; clearance=two")
+	if len(hdrs) != 1 || hdrs["Cookie"] != "session=one; clearance=two" {
+		t.Fatalf("ParseCustomHeaders split Cookie value: %+v", hdrs)
+	}
+	hdrsMixed := ParseCustomHeaders("Referer=https://example.com; Cookie=session=one; clearance=two")
+	if hdrsMixed["Cookie"] != "session=one; clearance=two" || hdrsMixed["Referer"] != "https://example.com" {
+		t.Fatalf("ParseCustomHeaders mixed Referer+Cookie failed: %+v", hdrsMixed)
+	}
+	mergedCookie := mergeStalkerCookies(hdrs["Cookie"], "00:1A:79:00:00:01")
+	if !strings.Contains(mergedCookie, "session=one") || !strings.Contains(mergedCookie, "clearance=two") || !strings.Contains(mergedCookie, "mac=00%3A1A%3A79%3A00%3A00%3A01") {
+		t.Fatalf("Stalker merged cookie dropped pair: %q", mergedCookie)
+	}
+
+	// 3. Port-qualified NO_PROXY matches implicit default ports (https -> 443, http -> 80).
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18888")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:18888")
+	t.Setenv("NO_PROXY", "origin.example:443,plain.example:80")
+	sysClient, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: true})
+	if err != nil {
+		t.Fatalf("NewHTTPClient: %v", err)
+	}
+	tr := sysClient.Transport.(*http.Transport)
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://origin.example/list.m3u", nil)
+	if pu, err := tr.Proxy(httpsReq); err != nil || pu != nil {
+		t.Fatalf("expected https://origin.example to match NO_PROXY=origin.example:443, got proxy=%v err=%v", pu, err)
+	}
+	httpReq, _ := http.NewRequest(http.MethodGet, "http://plain.example/list.m3u", nil)
+	if pu, err := tr.Proxy(httpReq); err != nil || pu != nil {
+		t.Fatalf("expected http://plain.example to match NO_PROXY=plain.example:80, got proxy=%v err=%v", pu, err)
+	}
+	otherPortReq, _ := http.NewRequest(http.MethodGet, "https://origin.example:8443/list.m3u", nil)
+	if pu, err := tr.Proxy(otherPortReq); err != nil || pu == nil {
+		t.Fatalf("expected https://origin.example:8443 NOT to match NO_PROXY=origin.example:443, got proxy=%v err=%v", pu, err)
+	}
+
+	// 4. Custom proxy rejects conflicting URL scheme vs selected proxyType.
+	if _, err := ParseProxyURL("SOCKS5", "http://proxy.example:8080"); err == nil {
+		t.Fatal("expected SOCKS5 + http:// URL to fail validation")
+	}
+	if _, err := ParseProxyURL("HTTP", "socks5://proxy.example:1080"); err == nil {
+		t.Fatal("expected HTTP + socks5:// URL to fail validation")
+	}
+}
+
+func TestRound6CookieHostDetectURLRootPathAndLeadingDotNoProxy(t *testing.T) {
+	// 1. Cookie pairs named x-session / origin must NOT be split into standalone headers.
+	for _, raw := range []string{
+		"Cookie=session=one; x-session=two; origin=three",
+		"Cookie: session=one; x-session=two; origin=three",
+	} {
+		h := ParseCustomHeaders(raw)
+		if len(h) != 1 || h["Cookie"] != "session=one; x-session=two; origin=three" {
+			t.Fatalf("ParseCustomHeaders(%q) split cookie pairs: %+v", raw, h)
+		}
+	}
+	multi := ParseCustomHeaders("Cookie=session=one; clearance=two\nReferer=https://example.test/")
+	if multi["Cookie"] != "session=one; clearance=two" || multi["Referer"] != "https://example.test/" {
+		t.Fatalf("multiline Cookie + Referer failed: %+v", multi)
+	}
+
+	// 2. Custom Host header overrides req.Host and reaches origin.
+	var seenHost string
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		if r.Host != "virtual.example.test" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,VHostCh\nhttp://live.example/v.m3u8\n"))
+	}))
+	defer hostSrv.Close()
+	res, err := FetchRemote(context.Background(), hostSrv.Client(), hostSrv.URL+"/list.m3u", ParseCustomHeaders("Host=virtual.example.test"))
+	if err != nil || seenHost != "virtual.example.test" || len(res.Channels) != 1 {
+		t.Fatalf("custom Host override failed: err=%v seenHost=%q res=%+v", err, seenHost, res)
+	}
+
+	// 3a. DetectURL preserves percent-encoded %3F in Xtream subpath.
+	det := DetectURL("https://edge.example.test:443/site%3Fgroup/get.php?username=sample&password=example")
+	if det.Kind != URLKindXtreamList || det.ServerURL != "https://edge.example.test:443/site%3Fgroup" {
+		t.Fatalf("DetectURL rewrote percent-encoded Xtream path: %+v", det)
+	}
+
+	// 3b. Xtream explicit root "/" in server_info.url must NOT inherit fallback "/panel".
+	gotRoot := resolveXtreamStreamBase("http://panel.example.test/panel", ojson.Parse(`{"url":"http://edge.example.test:80/"}`))
+	if gotRoot != "http://edge.example.test:80" {
+		t.Fatalf("expected explicit root '/' not to inherit /panel, got %q", gotRoot)
+	}
+	gotHostOnly := resolveXtreamStreamBase("http://panel.example.test/panel", ojson.Parse(`{"url":"edge.example.test"}`))
+	if gotHostOnly != "http://edge.example.test/panel" {
+		t.Fatalf("expected host-only to still inherit /panel, got %q", gotHostOnly)
+	}
+
+	// 4. Leading-dot NO_PROXY matches subdomains ONLY, not the parent host.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:18888")
+	t.Setenv("NO_PROXY", ".origin.example.test:443")
+	sysClient, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: true})
+	if err != nil {
+		t.Fatalf("NewHTTPClient: %v", err)
+	}
+	tr := sysClient.Transport.(*http.Transport)
+	parentReq, _ := http.NewRequest(http.MethodGet, "https://origin.example.test/list.m3u", nil)
+	if pu, err := tr.Proxy(parentReq); err != nil || pu == nil {
+		t.Fatalf("leading-dot NO_PROXY must NOT bypass parent host, got proxy=%v err=%v", pu, err)
+	}
+	subReq, _ := http.NewRequest(http.MethodGet, "https://sub.origin.example.test/list.m3u", nil)
+	if pu, err := tr.Proxy(subReq); err != nil || pu != nil {
+		t.Fatalf("leading-dot NO_PROXY must bypass subdomain, got proxy=%v err=%v", pu, err)
+	}
+}
+
+func TestRound7HeaderParamsAndScopedIPv6Xtream(t *testing.T) {
+	// 1. Header parameters like profile="..." must NOT split into separate headers.
+	rawColon := "Content-Type: application/ld+json; profile=\"https://example.test/type\"\nReferer: https://example.test/"
+	hColon := ParseCustomHeaders(rawColon)
+	if len(hColon) != 2 || hColon["Content-Type"] != `application/ld+json; profile="https://example.test/type"` || hColon["Referer"] != "https://example.test/" {
+		t.Fatalf("colon header params split: %+v", hColon)
+	}
+	rawEq := "Content-Type=application/ld+json; profile=\"https://example.test/type\"\nReferer=https://example.test/"
+	hEq := ParseCustomHeaders(rawEq)
+	if len(hEq) != 2 || hEq["Content-Type"] != `application/ld+json; profile="https://example.test/type"` || hEq["Referer"] != "https://example.test/" {
+		t.Fatalf("equals header params split: %+v", hEq)
+	}
+
+	// 2. Scoped IPv6 Xtream conversion preserves RFC 6874 %25 zone escaping.
+	det := DetectURL("http://[fe80::1%25en0]:8080/panel/get.php?username=demo&password=test")
+	if det.Kind != URLKindXtreamList || det.ServerURL != "http://[fe80::1%25en0]:8080/panel" {
+		t.Fatalf("scoped IPv6 DetectURL corrupted zone escape: %+v", det)
+	}
+	norm, err := normalizeServerURL(det.ServerURL)
+	if err != nil || norm != "http://[fe80::1%25en0]:8080/panel" {
+		t.Fatalf("normalizeServerURL corrupted scoped IPv6: norm=%q err=%v", norm, err)
+	}
+	base := resolveXtreamStreamBase(norm, ojson.Parse(`{"url":"fe80::1%en0"}`))
+	if base != "http://[fe80::1%25en0]:8080/panel" {
+		t.Fatalf("resolveXtreamStreamBase corrupted scoped IPv6: got %q", base)
+	}
+}
+
+func TestRound8ScopedIPv6ZoneInheritanceAndNativeSystemProxy(t *testing.T) {
+	// 1. Xtream configured with scoped IPv6 + port retains BOTH %25en0 interface and :8080 port
+	// when server_info.url advertises the matching IPv6 without zone or port.
+	gotSame := resolveXtreamStreamBase("http://[fe80::1%25en0]:8080/panel", ojson.Parse(`{"url":"fe80::1"}`))
+	if gotSame != "http://[fe80::1%25en0]:8080/panel" {
+		t.Fatalf("Xtream dropped configured IPv6 zone/port: got %q, want %q", gotSame, "http://[fe80::1%25en0]:8080/panel")
+	}
+	gotExplicitPort := resolveXtreamStreamBase("http://[fe80::1%25en0]:8080/panel", ojson.Parse(`{"url":"fe80::1","port":"9090"}`))
+	if gotExplicitPort != "http://[fe80::1%25en0]:9090/panel" {
+		t.Fatalf("Xtream dropped configured IPv6 zone with explicit port: got %q", gotExplicitPort)
+	}
+	gotDiffZone := resolveXtreamStreamBase("http://[fe80::1%25en0]:8080/panel", ojson.Parse(`{"url":"http://[fe80::1%25en1]/alt"}`))
+	if gotDiffZone != "http://[fe80::1%25en1]/alt" {
+		t.Fatalf("Xtream incorrectly inherited zone/port across different interface: got %q", gotDiffZone)
+	}
+	if normBare, err := normalizeServerURL("fe80::1%25en0"); err != nil || normBare != "http://[fe80::1%25en0]" {
+		t.Fatalf("normalizeServerURL bare scoped IPv6 failed: norm=%q err=%v", normBare, err)
+	}
+
+	// 2. With all proxy env vars unset, UseSystemProxy delegates to MyGo's native OS proxy resolver.
+	for _, k := range proxyEnvNames {
+		t.Setenv(k, "")
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://subscription.example.test/list.m3u", nil)
+	sysClient, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: true})
+	if err != nil {
+		t.Fatalf("NewHTTPClient system proxy: %v", err)
+	}
+	gotProxy, gotErr := sysClient.Transport.(*http.Transport).Proxy(req)
+	wantProxy, wantErr := netproxy.Proxy(req)
+	if (gotErr != nil) != (wantErr != nil) || fmtURL(gotProxy) != fmtURL(wantProxy) {
+		t.Fatalf("system proxy mismatch vs mygo netproxy.Proxy: got=(%v,%v) want=(%v,%v)", gotProxy, gotErr, wantProxy, wantErr)
+	}
+
+	// 3. End-to-end verification: when native OS proxy returns a proxy URL and env vars are unset,
+	// UseSystemProxy routes live-source fetches through that native proxy.
+	proxiedURLs := make(chan string, 2)
+	nativeProxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxiedURLs <- r.URL.String()
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,NativeProxiedCh\nhttp://live.example/n.m3u8\n"))
+	}))
+	defer nativeProxySrv.Close()
+	parsedNative, _ := url.Parse(nativeProxySrv.URL)
+
+	savedNative := nativeSystemProxy
+	nativeSystemProxy = func(*http.Request) (*url.URL, error) {
+		cp := *parsedNative
+		return &cp, nil
+	}
+	t.Cleanup(func() { nativeSystemProxy = savedNative })
+
+	liveClient, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: true})
+	if err != nil {
+		t.Fatalf("NewHTTPClient native proxy: %v", err)
+	}
+	res, err := FetchRemote(context.Background(), liveClient, "http://native-only.invalid/list.m3u", nil)
+	if err != nil {
+		t.Fatalf("FetchRemote via native OS proxy failed: %v", err)
+	}
+	if proxiedURL := <-proxiedURLs; proxiedURL != "http://native-only.invalid/list.m3u" || len(res.Channels) != 1 || res.Channels[0].Name() != "NativeProxiedCh" {
+		t.Fatalf("expected fetch routed via native system proxy, url=%q channels=%+v", proxiedURL, res.Channels)
+	}
+
+	const mediaURL = "http://demo-a/demo-b"
+	env, cleanup, err := MediaSubprocessProxyEnv(nil, mediaURL, "", true, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	bridgeURL := &url.URL{Scheme: "http", Host: assertRound32BridgeEnv(t, env)}
+	transport := &http.Transport{Proxy: http.ProxyURL(bridgeURL)}
+	defer transport.CloseIdleConnections()
+	mediaClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := mediaClient.Get(mediaURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(proxiedURLs) != 1 {
+		t.Fatalf("bridge HTTP status = %d, native proxy requests = %d", resp.StatusCode, len(proxiedURLs))
+	}
+	if got := <-proxiedURLs; got != mediaURL {
+		t.Errorf("native proxy received %q, want %q", got, mediaURL)
+	}
+}
+
+func fmtURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return u.String()
 }

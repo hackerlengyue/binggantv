@@ -1,11 +1,13 @@
 package model
 
 import (
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
-	"net"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -73,6 +75,7 @@ const (
 	KeySubChannels      = "sub-channels"
 	KeySubChannelsCount = "sub-channels-count"
 	KeyChannelKey       = "key"
+	KeyEntryID          = "entry-id"
 	KeySeq              = "seq"
 	KeyStalkerCmd       = "stalker-cmd"
 	KeyStreamID         = "stream-id"
@@ -116,6 +119,22 @@ func (ch Channel) URL() string {
 	return strings.TrimSpace(ch[KeyURL])
 }
 
+// CatchupRule resolves the route's playback mode and template with playlist defaults.
+func (ch Channel) CatchupRule(defaultMode, defaultTemplate string) (mode, template string) {
+	mode = strings.ToLower(strings.TrimSpace(ch[KeyCatchup]))
+	template = strings.TrimSpace(ch[KeyCatchupSource])
+	if template == "" {
+		switch mode {
+		case "", "default", "append", "vod":
+			template = strings.TrimSpace(defaultTemplate)
+		}
+	}
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(defaultMode))
+	}
+	return mode, template
+}
+
 // Group returns the category name, falling back to "未分类".
 func (ch Channel) Group() string {
 	if v := strings.TrimSpace(ch[KeyGroupTitle]); v != "" {
@@ -133,31 +152,344 @@ func (ch Channel) TvgName() string { return strings.TrimSpace(ch[KeyTvgName]) }
 // TvgLogo returns tvg-logo.
 func (ch Channel) TvgLogo() string { return strings.TrimSpace(ch[KeyTvgLogo]) }
 
-// Key returns a stable deduplication key derived from name + url (cached in KeyChannelKey).
-func (ch Channel) Key() string {
-	if v := strings.TrimSpace(ch[KeyChannelKey]); v != "" {
-		return v
+// normalizePortalKey lowercases only scheme and host while preserving case-sensitive URL path and query.
+func normalizePortalKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
 	}
-	sum := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(ch.Name())) + "\x00" + ch.URL()))
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Host == "" {
+		return raw
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	return u.String()
+}
+
+// FusionIdentity identifies the paired streams of a split Fusion channel.
+func (ch Channel) FusionIdentity() string {
+	video := strings.TrimSpace(ch[KeyFusionVideo])
+	audio := strings.TrimSpace(ch[KeyFusionAudio])
+	if audio == "" || (video == "" && strings.TrimSpace(ch[KeyIsFusion]) != "1") {
+		return ""
+	}
+	if video == "" {
+		video = ch.URL()
+	}
+	return "fusion:" + video + "\x00" + audio
+}
+
+var headerIdentitySemicolonValues = map[string]struct{}{
+	"cookie":                    {},
+	"content-type":              {},
+	"content-disposition":       {},
+	"accept":                    {},
+	"accept-language":           {},
+	"accept-encoding":           {},
+	"cache-control":             {},
+	"link":                      {},
+	"forwarded":                 {},
+	"prefer":                    {},
+	"strict-transport-security": {},
+}
+
+func splitHeaderIdentityKV(seg string) (string, string, byte, bool) {
+	eqIdx := strings.IndexByte(seg, '=')
+	colIdx := strings.IndexByte(seg, ':')
+	var delim byte
+	idx := -1
+	switch {
+	case eqIdx >= 0 && (colIdx < 0 || eqIdx < colIdx):
+		idx = eqIdx
+		delim = '='
+	case colIdx >= 0:
+		idx = colIdx
+		delim = ':'
+	default:
+		return "", "", 0, false
+	}
+	k := strings.TrimSpace(seg[:idx])
+	v := strings.TrimSpace(seg[idx+1:])
+	if k == "" || strings.ContainsAny(k, " \t") {
+		return "", "", 0, false
+	}
+	return k, v, delim, true
+}
+
+// RequestHeaderIdentity returns a canonical fingerprint of per-channel request headers
+// (http-header, http-user-agent, http-referrer) matching source.ParseCustomHeaders syntax
+// ("Name: Value" or "Name=Value" with ';' separators), so streams differentiated only by
+// request headers retain distinct Favorite, Recently Played, and playback progress keys.
+// Returns "" when none are set.
+func (ch Channel) RequestHeaderIdentity() string {
+	if ch == nil {
+		return ""
+	}
+	hdrs := make(map[string]string)
+	setHeader := func(k, v string) {
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		if k == "" || v == "" {
+			return
+		}
+		hdrs[k] = v
+	}
+	if raw := strings.TrimSpace(ch[KeyHTTPHeader]); raw != "" {
+		normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(raw)
+		for _, line := range strings.Split(normalized, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line); ok && delim == ':' {
+				setHeader(firstK, firstV)
+				continue
+			}
+			var curKey string
+			rest := line
+			for rest != "" {
+				var seg string
+				if idx := strings.IndexByte(rest, ';'); idx >= 0 {
+					seg = strings.TrimSpace(rest[:idx])
+					rest = strings.TrimSpace(rest[idx+1:])
+				} else {
+					seg = strings.TrimSpace(rest)
+					rest = ""
+				}
+				if seg == "" {
+					continue
+				}
+				k, v, _, ok := splitHeaderIdentityKV(seg)
+				if !ok {
+					if curKey != "" {
+						hdrs[curKey] = hdrs[curKey] + "; " + seg
+					}
+					continue
+				}
+				lk := strings.ToLower(k)
+				if _, wholeLine := headerIdentitySemicolonValues[lk]; wholeLine {
+					val := v
+					if rest != "" {
+						if val != "" {
+							val = val + "; " + rest
+						} else {
+							val = rest
+						}
+					}
+					setHeader(lk, val)
+					break
+				}
+				setHeader(lk, v)
+				curKey = lk
+			}
+		}
+	}
+	if ua := strings.TrimSpace(ch[KeyHTTPUserAgent]); ua != "" {
+		hdrs["user-agent"] = ua
+	}
+	if ref := strings.TrimSpace(ch[KeyHTTPReferrer]); ref != "" {
+		hdrs["referer"] = ref
+	}
+	if len(hdrs) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(hdrs))
+	for k := range hdrs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	b.WriteString("hdr:")
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(k)
+		b.WriteString(": ")
+		b.WriteString(hdrs[k])
+	}
+	return b.String()
+}
+
+// Key returns the deduplication key for the channel name and stream identity.
+func (ch Channel) Key() string {
+	fusion := ch.FusionIdentity()
+	reqHdrs := ch.RequestHeaderIdentity()
+	if fusion == "" && reqHdrs == "" {
+		if v := strings.TrimSpace(ch[KeyChannelKey]); v != "" {
+			return v
+		}
+	}
+	identity := fusion
+	if identity == "" {
+		identity = ch.URL()
+		if cmd := strings.TrimSpace(ch[KeyStalkerCmd]); cmd != "" {
+			portal := normalizePortalKey(ch[KeyStalkerPortal])
+			mac := strings.ToLower(strings.TrimSpace(ch[KeyStalkerMAC]))
+			switch {
+			case mac != "":
+				identity = "stalker-mac:" + portal + "\x00" + mac + "\x00" + cmd
+			case portal != "":
+				identity = "stalker:" + portal + "\x00" + cmd
+			case identity == "":
+				identity = "stalker-cmd:" + cmd
+			}
+		} else if identity == "" {
+			if sid := strings.TrimSpace(ch[KeyStreamID]); sid != "" {
+				identity = "stream-id:" + sid
+			}
+		}
+	}
+	if reqHdrs != "" {
+		identity += "\x00" + reqHdrs
+	}
+	return ch.keyForIdentity(identity)
+}
+
+func (ch Channel) keyForIdentity(identity string) string {
+	sum := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(ch.Name())) + "\x00" + identity))
 	return hex.EncodeToString(sum[:8])
 }
 
-// EnsureKey populates KeyChannelKey if missing.
+// EnsureKey populates KeyChannelKey and refreshes legacy split Fusion and header-scoped keys.
 func (ch Channel) EnsureKey() {
-	if strings.TrimSpace(ch[KeyChannelKey]) == "" {
+	if strings.TrimSpace(ch[KeyChannelKey]) == "" || ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
 		ch[KeyChannelKey] = ch.Key()
 	}
 }
 
-// IsIPv6 reports whether the channel's URL host is a literal IPv6 address.
+// RecomputeKey recalculates KeyChannelKey from the current name and stream identity.
+func (ch Channel) RecomputeKey() string {
+	delete(ch, KeyChannelKey)
+	k := ch.Key()
+	ch[KeyChannelKey] = k
+	return k
+}
+
+// LegacyStalkerHistoryKeys returns portal-only and unscoped keys for a Stalker channel.
+func (ch Channel) LegacyStalkerHistoryKeys() []string {
+	if strings.TrimSpace(ch[KeyStalkerCmd]) == "" {
+		return nil
+	}
+	portal := strings.TrimSpace(ch[KeyStalkerPortal])
+	mac := strings.TrimSpace(ch[KeyStalkerMAC])
+	if portal == "" && mac == "" {
+		return nil
+	}
+	legacy := ch.Clone()
+	var keys []string
+	delete(legacy, KeyStalkerMAC)
+	if portal != "" && mac != "" {
+		keys = append(keys, legacy.RecomputeKey())
+	}
+	delete(legacy, KeyStalkerPortal)
+	return append(keys, legacy.RecomputeKey())
+}
+
+// EntryID returns the stable per-entry record identifier (distinct from deduplication Key).
+func (ch Channel) EntryID() string {
+	if v := strings.TrimSpace(ch[KeyEntryID]); v != "" {
+		return v
+	}
+	return ch.EntryIdentitySeed()
+}
+
+// EntryIdentitySeed computes a deterministic identity seed for a channel entry,
+// preferring stable provider IDs (stream-id / stalker-cmd) when present, otherwise
+// hashing name + url + group + tvg-id so same-name/URL entries in different groups stay distinct.
+func (ch Channel) EntryIdentitySeed() string {
+	if sid := strings.TrimSpace(ch[KeyStreamID]); sid != "" {
+		return "sid:" + sid
+	}
+	if cmd := strings.TrimSpace(ch[KeyStalkerCmd]); cmd != "" {
+		sum := sha1.Sum([]byte("cmd\x00" + cmd))
+		return "cmd:" + hex.EncodeToString(sum[:8])
+	}
+	identity := ch.FusionIdentity()
+	if identity == "" {
+		identity = ch.URL()
+	}
+	sum := sha1.Sum([]byte(
+		strings.ToLower(strings.TrimSpace(ch.Name())) + "\x00" +
+			identity + "\x00" +
+			strings.ToLower(strings.TrimSpace(ch.Group())) + "\x00" +
+			strings.TrimSpace(ch[KeyTvgID]),
+	))
+	return hex.EncodeToString(sum[:8])
+}
+
+// EnsureEntryID assigns a unique stable entry-id if absent.
+func (ch Channel) EnsureEntryID(fallback string) {
+	if strings.TrimSpace(ch[KeyEntryID]) == "" {
+		if fallback != "" {
+			ch[KeyEntryID] = fallback
+		} else {
+			ch[KeyEntryID] = ch.EntryIdentitySeed()
+		}
+	}
+}
+
+func newFreshEntryID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "e-" + hex.EncodeToString(b[:])
+}
+
+// ReconcileRefreshedEntryIDs preserves EntryIDs across a refresh ONLY for channels that match
+// 1-to-1 unambiguously by stable provider identity or (name, url, group, tvg-id) fingerprint.
+// Ambiguous or brand-new entries receive globally fresh random IDs so multi-refresh aliasing
+// can never reuse an earlier generation's EntryID for a different duplicate.
+func ReconcileRefreshedEntryIDs(prev, next []Channel) {
+	if len(next) == 0 {
+		return
+	}
+	prevCounts := make(map[string]int, len(prev))
+	prevBySeed := make(map[string]string, len(prev))
+	used := make(map[string]bool, len(prev)+len(next))
+	for _, ch := range prev {
+		if eid := strings.TrimSpace(ch[KeyEntryID]); eid != "" {
+			used[eid] = true
+		}
+		seed := ch.EntryIdentitySeed()
+		prevCounts[seed]++
+		if prevCounts[seed] == 1 {
+			prevBySeed[seed] = ch.EntryID()
+		} else {
+			delete(prevBySeed, seed)
+		}
+	}
+	nextCounts := make(map[string]int, len(next))
+	for _, ch := range next {
+		nextCounts[ch.EntryIdentitySeed()]++
+	}
+	for i := range next {
+		delete(next[i], KeyEntryID)
+		seed := next[i].EntryIdentitySeed()
+		if prevCounts[seed] == 1 && nextCounts[seed] == 1 {
+			if prevID := prevBySeed[seed]; prevID != "" {
+				next[i][KeyEntryID] = prevID
+				continue
+			}
+		}
+		// Ambiguous or new entry: allocate a globally fresh ID that never collides with prior generations.
+		candidate := newFreshEntryID()
+		for used[candidate] {
+			candidate = newFreshEntryID()
+		}
+		used[candidate] = true
+		next[i][KeyEntryID] = candidate
+	}
+}
+
+// IsIPv6 reports whether the channel's URL host is a literal IPv6 address (including scoped zone IDs).
 func (ch Channel) IsIPv6() bool {
 	u, err := url.Parse(ch.URL())
 	if err != nil {
 		return false
 	}
-	host := u.Hostname()
-	ip := net.ParseIP(host)
-	return ip != nil && ip.To4() == nil
+	addr, err := netip.ParseAddr(u.Hostname())
+	return err == nil && addr.Is6() && !addr.Is4In6()
 }
 
 // SubChannels decodes alternate routes stored in KeySubChannels.
@@ -230,6 +562,7 @@ type Config struct {
 	MergeSourceIDs     []string          `json:"mergeSourceIds,omitempty"`
 	ProxyID            string            `json:"proxyId,omitempty"`
 	Selected           bool              `json:"selected"`
+	Rev                int64             `json:"-"`
 	CreatedAt          time.Time         `json:"createdAt"`
 	UpdatedAt          time.Time         `json:"updatedAt"`
 }
@@ -242,7 +575,126 @@ func (c *Config) DisplayTitle() string {
 	return strings.TrimSpace(c.Title)
 }
 
+func (c *Config) metaFlag(key string) bool {
+	if c == nil || c.MetaData == nil {
+		return false
+	}
+	return c.MetaData[key] == "1"
+}
+
+func (c *Config) setMetaFlag(key string, on bool) {
+	if c == nil {
+		return
+	}
+	if !on {
+		if c.MetaData != nil {
+			delete(c.MetaData, key)
+		}
+		return
+	}
+	if c.MetaData == nil {
+		c.MetaData = make(map[string]string)
+	}
+	c.MetaData[key] = "1"
+}
+
+// HideBuiltinLogo reports whether per-config display disables built-in channel logos.
+func (c *Config) HideBuiltinLogo() bool { return c.metaFlag("hide_builtin_logo") }
+
+// SetHideBuiltinLogo toggles per-config built-in logo suppression.
+func (c *Config) SetHideBuiltinLogo(v bool) { c.setMetaFlag("hide_builtin_logo", v) }
+
+// HideGroup reports whether per-config display hides group badges on channel cards.
+func (c *Config) HideGroup() bool { return c.metaFlag("hide_group") }
+
+// SetHideGroup toggles per-config group badge suppression.
+func (c *Config) SetHideGroup(v bool) { c.setMetaFlag("hide_group", v) }
+
+// DirectProxy reports whether this configuration explicitly forces direct connections (bypassing global custom proxy).
+func (c *Config) DirectProxy() bool { return c.metaFlag("direct_proxy") }
+
+// SetDirectProxy toggles explicit direct connection mode on this configuration.
+func (c *Config) SetDirectProxy(v bool) { c.setMetaFlag("direct_proxy", v) }
+
+// FetchWithHeaders reports whether subscription playlist fetch should also apply the config's custom headers.
+func (c *Config) FetchWithHeaders() bool {
+	if c == nil || c.MetaData == nil {
+		return true
+	}
+	return c.MetaData["fetch_with_headers"] != "0"
+}
+
+// SetFetchWithHeaders stores whether playlist fetch should apply per-config headers.
+func (c *Config) SetFetchWithHeaders(v bool) {
+	if c == nil {
+		return
+	}
+	if v {
+		if c.MetaData != nil {
+			delete(c.MetaData, "fetch_with_headers")
+		}
+		return
+	}
+	if c.MetaData == nil {
+		c.MetaData = make(map[string]string)
+	}
+	c.MetaData["fetch_with_headers"] = "0"
+}
+
+var userMetaDataKeys = []string{"hide_builtin_logo", "hide_group", "direct_proxy", "fetch_with_headers"}
+
+// PreserveUserMetaData merges provider-supplied metadata with user-owned per-config flags
+// so subscription imports and refreshes never erase user choices.
+func PreserveUserMetaData(providerMeta, existingMeta map[string]string) map[string]string {
+	var out map[string]string
+	if len(providerMeta) > 0 {
+		out = make(map[string]string, len(providerMeta)+len(userMetaDataKeys))
+		for k, v := range providerMeta {
+			out[k] = v
+		}
+	}
+	if len(existingMeta) > 0 {
+		for _, k := range userMetaDataKeys {
+			if v, ok := existingMeta[k]; ok && v != "" {
+				if out == nil {
+					out = make(map[string]string, len(userMetaDataKeys))
+				}
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
+// MergeCategoriesPreservingExisting retains manually added (including empty) categories in order
+// and appends any newly observed group names from channels.
+func MergeCategoriesPreservingExisting(existing []string, channels []Channel) []string {
+	seen := make(map[string]struct{}, len(existing)+16)
+	out := make([]string, 0, len(existing)+8)
+	for _, raw := range existing {
+		g := strings.TrimSpace(raw)
+		if g == "" {
+			continue
+		}
+		if _, ok := seen[g]; ok {
+			continue
+		}
+		seen[g] = struct{}{}
+		out = append(out, g)
+	}
+	for _, g := range ExtractCategories(channels) {
+		if _, ok := seen[g]; ok {
+			continue
+		}
+		seen[g] = struct{}{}
+		out = append(out, g)
+	}
+	return out
+}
+
 // NormalizeDefaults ensures required defaults and cached counts are consistent.
+// Existing already-normalized channel maps are not written to, allowing worker goroutines
+// to share read-only slices of previously normalized channels without data races.
 func (c *Config) NormalizeDefaults() {
 	if c.RefreshInterval <= 0 {
 		c.RefreshInterval = DefaultRefreshIntervalMinutes
@@ -253,12 +705,76 @@ func (c *Config) NormalizeDefaults() {
 	if c.Type == ConfigTypeStalker {
 		c.NoPreview = true
 	}
+	// Two-pass O(N) unique EntryID allocator: reserve all existing unique IDs first,
+	// then allocate non-colliding IDs in linear time using per-seed cursors.
+	// Clone a channel map before changing its key or entry ID.
+	usedIDs := make(map[string]bool, len(c.Channels))
+	needsID := make([]int, 0)
 	for i := range c.Channels {
-		c.Channels[i].EnsureKey()
+		if strings.TrimSpace(c.Channels[i][KeyChannelKey]) == "" ||
+			((c.Channels[i].FusionIdentity() != "" || c.Channels[i].RequestHeaderIdentity() != "") &&
+				c.Channels[i][KeyChannelKey] != c.Channels[i].Key()) {
+			c.Channels[i] = c.Channels[i].Clone()
+			c.Channels[i].EnsureKey()
+		}
+		rawEID := c.Channels[i][KeyEntryID]
+		eid := strings.TrimSpace(rawEID)
+		if eid != "" && !usedIDs[eid] {
+			usedIDs[eid] = true
+			if rawEID != eid {
+				c.Channels[i] = c.Channels[i].Clone()
+				c.Channels[i][KeyEntryID] = eid
+			}
+		} else {
+			needsID = append(needsID, i)
+		}
+	}
+	nextSeq := make(map[string]int, len(needsID))
+	for _, i := range needsID {
+		base := c.Channels[i].EntryIdentitySeed()
+		n := nextSeq[base]
+		var candidate string
+		for {
+			if n == 0 {
+				candidate = base
+			} else {
+				candidate = fmt.Sprintf("%s#%d", base, n)
+			}
+			n++
+			if !usedIDs[candidate] {
+				break
+			}
+		}
+		nextSeq[base] = n
+		usedIDs[candidate] = true
+		c.Channels[i] = c.Channels[i].Clone()
+		c.Channels[i][KeyEntryID] = candidate
 	}
 	c.ChannelCount = len(c.Channels)
 	if len(c.CategoryList) == 0 && len(c.Channels) > 0 {
 		c.CategoryList = ExtractCategories(c.Channels)
+	} else if len(c.CategoryList) > 1 {
+		seenCats := make(map[string]struct{}, len(c.CategoryList))
+		hasDup := false
+		for _, cat := range c.CategoryList {
+			if _, ok := seenCats[cat]; ok {
+				hasDup = true
+				break
+			}
+			seenCats[cat] = struct{}{}
+		}
+		if hasDup {
+			dedup := make([]string, 0, len(c.CategoryList))
+			clear(seenCats)
+			for _, cat := range c.CategoryList {
+				if _, ok := seenCats[cat]; ok {
+					continue
+				}
+				seenCats[cat] = struct{}{}
+				dedup = append(dedup, cat)
+			}
+			c.CategoryList = dedup
+		}
 	}
 	now := time.Now()
 	if c.CreatedAt.IsZero() {

@@ -7,8 +7,10 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5
 	github.com/egoist/mygo v0.10.0
+	github.com/lobehub/lobe-mygo v0.0.0-20261116124832-d88b4ad7f238
 	github.com/ncruces/go-sqlite3 v0.38.1
 	github.com/wlynxg/chardet v1.0.5
+	golang.org/x/net v0.62.0
 	golang.org/x/text v0.44.0
 )
 
@@ -24,6 +26,5 @@ require (
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/image v0.46.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )

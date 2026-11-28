@@ -1,0 +1,419 @@
+package dlna
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	soapNamespace  = "http://schemas.xmlsoap.org/soap/envelope/"
+	httpProtocol   = "http-get:*:video/*:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+	rtspProtocol   = "rtsp-rtp-udp:*:video/*:*"
+	commandTimeout = 8 * time.Second
+)
+
+func BuildDIDLLite(title, streamURL string) string {
+	protocol := httpProtocol
+	scheme, _, _ := strings.Cut(streamURL, ":")
+	switch strings.ToLower(scheme) {
+	case "rtsp", "rtp", "udp":
+		protocol = rtspProtocol
+	}
+
+	return fmt.Sprintf(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+           xmlns:dc="http://purl.org/dc/elements/1.1/"
+           xmlns:sec="http://www.sec.co.kr/"
+           xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
+  <item id="f-0" parentID="0" restricted="0">
+    <dc:title>%s</dc:title>
+    <dc:creator>APTV</dc:creator>
+    <upnp:class>object.item.videoItem</upnp:class>
+    <res protocolInfo="%s">%s</res>
+  </item>
+</DIDL-Lite>`, escapeXML(title), protocol, escapeXML(streamURL))
+}
+
+func BuildSOAPEnvelope(serviceType, action, bodyXML string) []byte {
+	return soapEnvelope(fmt.Sprintf(`<u:%s xmlns:u="%s">%s</u:%s>`, action, escapeXML(serviceType), bodyXML, action))
+}
+
+func soapEnvelope(body string) []byte {
+	return []byte(xml.Header + `<s:Envelope xmlns:s="` + soapNamespace +
+		`" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>` +
+		body + `</s:Body></s:Envelope>`)
+}
+
+func escapeXML(value string) string {
+	var escaped strings.Builder
+	_ = xml.EscapeText(&escaped, []byte(value))
+	return escaped.String()
+}
+
+func soapArgument(name, value string) string {
+	return "<" + name + ">" + escapeXML(value) + "</" + name + ">"
+}
+
+type soapElement struct {
+	XMLName xml.Name
+	Inner   string `xml:",innerxml"`
+}
+
+func decodeSOAP(body []byte) (soapElement, error) {
+	// Real renderers have shipped envelopes with alternate prefixes, default or
+	// SOAP 1.2 namespaces, or no envelope namespace at all, so Envelope and Body
+	// are matched by local name. The payload stays validated: the root must be
+	// an Envelope, the Body must hold exactly one element, and callers check
+	// that element is the expected response or a Fault.
+	var envelope struct {
+		XMLName xml.Name `xml:"Envelope"`
+		Body    struct {
+			Elements []soapElement `xml:",any"`
+		} `xml:"Body"`
+	}
+	if err := xml.Unmarshal(body, &envelope); err != nil {
+		return soapElement{}, err
+	}
+	if len(envelope.Body.Elements) != 1 {
+		return soapElement{}, fmt.Errorf("expected one SOAP body element")
+	}
+	return envelope.Body.Elements[0], nil
+}
+
+// SOAPFault contains the error returned by a UPnP control service.
+type SOAPFault struct {
+	Code        int
+	Description string
+}
+
+func (f *SOAPFault) Error() string {
+	return fmt.Sprintf("UPnP error %d: %s", f.Code, f.Description)
+}
+
+// Client sends UPnP SOAP commands. The zero value uses http.DefaultClient.
+type Client struct {
+	HTTPClient *http.Client
+}
+
+func NewClient(client *http.Client) *Client {
+	return &Client{HTTPClient: client}
+}
+
+type PositionInfo struct {
+	TrackDuration time.Duration
+	RelTime       time.Duration
+	TrackURI      string
+}
+
+const instanceZero = "<InstanceID>0</InstanceID>"
+
+// avTransportServiceOrDefault normalizes an advertised AVTransport service type.
+// Both UPnP service versions are accepted; empty or unrecognized values (such
+// as those of hand-built Device literals) default to AVTransport:1.
+func avTransportServiceOrDefault(serviceType string) string {
+	if strings.TrimSpace(serviceType) == avTransport2Type {
+		return avTransport2Type
+	}
+	return avTransportType
+}
+
+// renderingControlServiceOrDefault normalizes an advertised RenderingControl
+// service type the same way, defaulting to RenderingControl:1.
+func renderingControlServiceOrDefault(serviceType string) string {
+	if strings.TrimSpace(serviceType) == renderingControl2Type {
+		return renderingControl2Type
+	}
+	return renderingControlType
+}
+
+func (c *Client) SetAVTransportURI(ctx context.Context, controlURL, streamURL, title string) error {
+	return c.SetAVTransportURIWithService(ctx, controlURL, avTransportType, streamURL, title)
+}
+
+// SetAVTransportURIWithService targets a device advertising a specific
+// AVTransport service version. An empty or unknown service type falls back to
+// AVTransport:1.
+func (c *Client) SetAVTransportURIWithService(ctx context.Context, controlURL, serviceType, streamURL, title string) error {
+	return c.transportService(ctx, controlURL, serviceType, "SetAVTransportURI",
+		soapArgument("CurrentURI", streamURL)+soapArgument("CurrentURIMetaData", BuildDIDLLite(title, streamURL)))
+}
+
+func (c *Client) SetNextAVTransportURI(ctx context.Context, controlURL, streamURL, title string) error {
+	return c.SetNextAVTransportURIWithService(ctx, controlURL, avTransportType, streamURL, title)
+}
+
+// SetNextAVTransportURIWithService targets a device advertising a specific
+// AVTransport service version.
+func (c *Client) SetNextAVTransportURIWithService(ctx context.Context, controlURL, serviceType, streamURL, title string) error {
+	return c.transportService(ctx, controlURL, serviceType, "SetNextAVTransportURI",
+		soapArgument("NextURI", streamURL)+soapArgument("NextURIMetaData", BuildDIDLLite(title, streamURL)))
+}
+
+func (c *Client) Play(ctx context.Context, controlURL string) error {
+	return c.PlayWithService(ctx, controlURL, avTransportType)
+}
+
+// PlayWithService targets a device advertising a specific AVTransport service
+// version.
+func (c *Client) PlayWithService(ctx context.Context, controlURL, serviceType string) error {
+	return c.transportService(ctx, controlURL, serviceType, "Play", "<Speed>1</Speed>")
+}
+
+func (c *Client) Pause(ctx context.Context, controlURL string) error {
+	return c.PauseWithService(ctx, controlURL, avTransportType)
+}
+
+// PauseWithService targets a device advertising a specific AVTransport service
+// version.
+func (c *Client) PauseWithService(ctx context.Context, controlURL, serviceType string) error {
+	return c.transportService(ctx, controlURL, serviceType, "Pause", "")
+}
+
+func (c *Client) Stop(ctx context.Context, controlURL string) error {
+	return c.StopWithService(ctx, controlURL, avTransportType)
+}
+
+// StopWithService targets a device advertising a specific AVTransport service
+// version.
+func (c *Client) StopWithService(ctx context.Context, controlURL, serviceType string) error {
+	return c.transportService(ctx, controlURL, serviceType, "Stop", "")
+}
+
+func (c *Client) Seek(ctx context.Context, controlURL string, target time.Duration) error {
+	return c.SeekWithService(ctx, controlURL, avTransportType, target)
+}
+
+// SeekWithService targets a device advertising a specific AVTransport service
+// version.
+func (c *Client) SeekWithService(ctx context.Context, controlURL, serviceType string, target time.Duration) error {
+	if target < 0 {
+		return fmt.Errorf("seek position must be non-negative")
+	}
+	return c.transportService(ctx, controlURL, serviceType, "Seek", "<Unit>REL_TIME</Unit>"+soapArgument("Target", formatUPnPTime(target)))
+}
+
+func (c *Client) GetPositionInfo(ctx context.Context, controlURL string) (PositionInfo, error) {
+	return c.GetPositionInfoWithService(ctx, controlURL, avTransportType)
+}
+
+// GetPositionInfoWithService targets a device advertising a specific
+// AVTransport service version.
+func (c *Client) GetPositionInfoWithService(ctx context.Context, controlURL, serviceType string) (PositionInfo, error) {
+	inner, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetPositionInfo", instanceZero)
+	if err != nil {
+		return PositionInfo{}, err
+	}
+	var result struct {
+		TrackDuration string `xml:"TrackDuration"`
+		RelTime       string `xml:"RelTime"`
+		TrackURI      string `xml:"TrackURI"`
+	}
+	if inner == "" {
+		return PositionInfo{}, fmt.Errorf("GetPositionInfo response has no position information")
+	}
+	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
+		return PositionInfo{}, fmt.Errorf("decode position information: %w", err)
+	}
+	duration, err := parseOptionalUPnPTime(result.TrackDuration)
+	if err != nil {
+		return PositionInfo{}, fmt.Errorf("invalid TrackDuration: %w", err)
+	}
+	position, err := parseOptionalUPnPTime(result.RelTime)
+	if err != nil {
+		return PositionInfo{}, fmt.Errorf("invalid RelTime: %w", err)
+	}
+	return PositionInfo{TrackDuration: duration, RelTime: position, TrackURI: result.TrackURI}, nil
+}
+
+// TransportInfo is the renderer playback state reported by GetTransportInfo.
+type TransportInfo struct {
+	CurrentTransportState  string
+	CurrentTransportStatus string
+	CurrentSpeed           string
+}
+
+// GetTransportInfo asks the renderer for its current transport state, which
+// reveals casts the device stopped on its own (STOPPED or NO_MEDIA_PRESENT).
+func (c *Client) GetTransportInfo(ctx context.Context, controlURL string) (TransportInfo, error) {
+	return c.GetTransportInfoWithService(ctx, controlURL, avTransportType)
+}
+
+// GetTransportInfoWithService targets a device advertising a specific
+// AVTransport service version.
+func (c *Client) GetTransportInfoWithService(ctx context.Context, controlURL, serviceType string) (TransportInfo, error) {
+	inner, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetTransportInfo", instanceZero)
+	if err != nil {
+		return TransportInfo{}, err
+	}
+	if inner == "" {
+		return TransportInfo{}, fmt.Errorf("GetTransportInfo response has no transport information")
+	}
+	var result struct {
+		CurrentTransportState  string `xml:"CurrentTransportState"`
+		CurrentTransportStatus string `xml:"CurrentTransportStatus"`
+		CurrentSpeed           string `xml:"CurrentSpeed"`
+	}
+	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
+		return TransportInfo{}, fmt.Errorf("decode transport information: %w", err)
+	}
+	return TransportInfo{
+		CurrentTransportState:  strings.TrimSpace(result.CurrentTransportState),
+		CurrentTransportStatus: strings.TrimSpace(result.CurrentTransportStatus),
+		CurrentSpeed:           strings.TrimSpace(result.CurrentSpeed),
+	}, nil
+}
+
+func (c *Client) SetVolume(ctx context.Context, renderingURL string, volume0to100 int) error {
+	return c.SetVolumeWithService(ctx, renderingURL, renderingControlType, volume0to100)
+}
+
+// SetVolumeWithService targets a device advertising a specific
+// RenderingControl service version.
+func (c *Client) SetVolumeWithService(ctx context.Context, renderingURL, serviceType string, volume0to100 int) error {
+	if volume0to100 < 0 || volume0to100 > 100 {
+		return fmt.Errorf("volume must be between 0 and 100")
+	}
+	return c.renderService(ctx, renderingURL, serviceType, "SetVolume", soapArgument("DesiredVolume", strconv.Itoa(volume0to100)))
+}
+
+func (c *Client) SetMute(ctx context.Context, renderingURL string, muted bool) error {
+	return c.SetMuteWithService(ctx, renderingURL, renderingControlType, muted)
+}
+
+// SetMuteWithService targets a device advertising a specific RenderingControl
+// service version.
+func (c *Client) SetMuteWithService(ctx context.Context, renderingURL, serviceType string, muted bool) error {
+	value := "0"
+	if muted {
+		value = "1"
+	}
+	return c.renderService(ctx, renderingURL, serviceType, "SetMute", soapArgument("DesiredMute", value))
+}
+
+func (c *Client) transport(ctx context.Context, endpoint, action, argumentXML string) error {
+	return c.transportService(ctx, endpoint, avTransportType, action, argumentXML)
+}
+
+func (c *Client) transportService(ctx context.Context, endpoint, serviceType, action, argumentXML string) error {
+	_, err := c.call(ctx, endpoint, avTransportServiceOrDefault(serviceType), action, instanceZero+argumentXML)
+	return err
+}
+
+func (c *Client) render(ctx context.Context, endpoint, action, argumentXML string) error {
+	return c.renderService(ctx, endpoint, renderingControlType, action, argumentXML)
+}
+
+func (c *Client) renderService(ctx context.Context, endpoint, serviceType, action, argumentXML string) error {
+	_, err := c.call(ctx, endpoint, renderingControlServiceOrDefault(serviceType), action, instanceZero+"<Channel>Master</Channel>"+argumentXML)
+	return err
+}
+
+func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXML string) (string, error) {
+	if _, err := parseHTTPURL(endpoint); err != nil {
+		return "", fmt.Errorf("%s control URL: %w", action, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	body := BuildSOAPEnvelope(service, action, argumentXML)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", action, err)
+	}
+	req.Header.Set("Content-Type", "text/xml; charset=\"utf-8\"")
+	req.Header.Set("SOAPAction", `"`+service+"#"+action+`"`)
+	client := c.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", action, err)
+	}
+	defer resp.Body.Close()
+	response, err := readXMLBody(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", action, err)
+	}
+	success := resp.StatusCode >= 200 && resp.StatusCode < 300
+	if len(bytes.TrimSpace(response)) == 0 && success {
+		return "", nil
+	}
+	message, decodeErr := decodeSOAP(response)
+	if decodeErr == nil && message.XMLName.Local == "Fault" {
+		return "", decodeSOAPFault(action, message)
+	}
+	if !success {
+		return "", fmt.Errorf("%s: HTTP %d", action, resp.StatusCode)
+	}
+	if decodeErr != nil {
+		return "", fmt.Errorf("decode %s SOAP response: %w", action, decodeErr)
+	}
+	if message.XMLName.Local != action+"Response" {
+		return "", fmt.Errorf("%s: unexpected SOAP response %s", action, message.XMLName.Local)
+	}
+	return message.Inner, nil
+}
+
+func decodeSOAPFault(action string, fault soapElement) error {
+	var data struct {
+		FaultString string `xml:"faultstring"`
+		Code        int    `xml:"detail>UPnPError>errorCode"`
+		Description string `xml:"detail>UPnPError>errorDescription"`
+	}
+	if err := xml.Unmarshal([]byte("<Fault>"+fault.Inner+"</Fault>"), &data); err != nil {
+		return fmt.Errorf("%s: invalid SOAP fault: %w", action, err)
+	}
+	if data.Description == "" {
+		data.Description = data.FaultString
+	}
+	return fmt.Errorf("%s: %w", action, &SOAPFault{Code: data.Code, Description: data.Description})
+}
+
+func formatUPnPTime(d time.Duration) string {
+	seconds := int64(d / time.Second)
+	return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+}
+
+func parseOptionalUPnPTime(value string) (time.Duration, error) {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "NOT_IMPLEMENTED" {
+		return 0, nil
+	}
+	return parseUPnPTime(value)
+}
+
+func parseUPnPTime(value string) (time.Duration, error) {
+	fields := strings.Split(value, ":")
+	invalidTime := fmt.Errorf("invalid UPnP time %q", value)
+	if len(fields) != 3 {
+		return 0, invalidTime
+	}
+	h, hErr := strconv.ParseUint(fields[0], 10, 32)
+	m, mErr := strconv.ParseUint(fields[1], 10, 8)
+	wholeSeconds, fraction, fractional := strings.Cut(fields[2], ".")
+	s, sErr := strconv.ParseUint(wholeSeconds, 10, 8)
+	if hErr != nil || mErr != nil || sErr != nil || m >= 60 || s >= 60 || h > uint64(math.MaxInt64/int64(time.Hour)) {
+		return 0, invalidTime
+	}
+	clock := time.Duration(h)*time.Hour + time.Duration(m)*time.Minute + time.Duration(s)*time.Second
+	if clock < 0 {
+		return 0, invalidTime
+	}
+	if !fractional {
+		return clock, nil
+	}
+	if fraction == "" || strings.Trim(fraction, "0123456789") != "" {
+		return 0, invalidTime
+	}
+	subsecond, err := time.ParseDuration("0." + fraction + "s")
+	if err != nil || clock > math.MaxInt64-subsecond {
+		return 0, invalidTime
+	}
+	return clock + subsecond, nil
+}

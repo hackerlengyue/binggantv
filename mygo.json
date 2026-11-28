@@ -3,6 +3,15 @@
   "identifier": "com.example.kankan",
   "version": "0.1.0",
   "out": "build",
+  "urlSchemes": ["aptv", "kankan"],
+  "fileAssociations": [
+    {
+      "ext": ["m3u", "m3u8", "txt"],
+      "name": "IPTV Playlist",
+      "mimeType": "audio/x-mpegurl",
+      "role": "Viewer"
+    }
+  ],
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 }
 }

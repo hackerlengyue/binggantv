@@ -1,0 +1,265 @@
+package netx
+
+import (
+	"net"
+	"net/netip"
+	"strings"
+)
+
+// NetworkStatus represents detected host network IP stack capability (APTV Ch. 6.5 & 14.1).
+type NetworkStatus string
+
+const (
+	StatusChecking             NetworkStatus = "checking"
+	StatusOffline              NetworkStatus = "offline"
+	StatusWaitingForConnection NetworkStatus = "waitingForConnection"
+	StatusIPv4Only             NetworkStatus = "ipv4Only"
+	StatusIPv6Only             NetworkStatus = "ipv6Only"
+	StatusDualStack            NetworkStatus = "dualStack"
+	StatusUnknown              NetworkStatus = "unknown"
+)
+
+// DisplayName returns the localized Chinese label for Settings -> Advanced -> Network.
+func (s NetworkStatus) DisplayName() string {
+	switch s {
+	case StatusChecking:
+		return "检测中"
+	case StatusOffline:
+		return "网络不可用"
+	case StatusWaitingForConnection:
+		return "等待网络连接"
+	case StatusIPv4Only:
+		return "仅 IPv4"
+	case StatusIPv6Only:
+		return "仅 IPv6"
+	case StatusDualStack:
+		return "IPv4 / IPv6 双栈"
+	default:
+		return "未知"
+	}
+}
+
+// DetectNetworkStatus inspects active non-loopback network interfaces to classify
+// IPv4 / IPv6 / dual-stack / offline reachability.
+func DetectNetworkStatus() NetworkStatus {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return StatusUnknown
+	}
+	var hasV4, hasV6 bool
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ip)
+			if !ok {
+				continue
+			}
+			addr = addr.Unmap()
+			if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+				continue
+			}
+			if addr.Is4() {
+				hasV4 = true
+			} else if addr.Is6() {
+				hasV6 = true
+			}
+		}
+	}
+	switch {
+	case hasV4 && hasV6:
+		return StatusDualStack
+	case hasV4:
+		return StatusIPv4Only
+	case hasV6:
+		return StatusIPv6Only
+	default:
+		return StatusOffline
+	}
+}
+
+// LocalLANIPv4 returns the best non-loopback private/routable IPv4 address for LAN services
+// (DLNA Enhanced Cast relay, LAN upload, DLNA receiver), falling back to "127.0.0.1".
+//
+// Down, loopback and point-to-point interfaces are dropped before selection so VPN
+// tunnels never leak into LAN advertisements; interfaces are ranked by
+// selectLocalLANIPv4, which prefers a physical LAN adapter over VM/container bridges.
+func LocalLANIPv4() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	var candidates []lanCandidate
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 ||
+			iface.Flags&net.FlagLoopback != 0 ||
+			iface.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			candidates = append(candidates, lanCandidate{
+				Interface: iface.Name,
+				Flags:     iface.Flags,
+				Addr:      ip,
+			})
+		}
+	}
+	return selectLocalLANIPv4(candidates)
+}
+
+// lanCandidate is one interface address observed by LocalLANIPv4. Keeping the
+// selection logic on plain values makes it testable without touching host
+// interfaces.
+type lanCandidate struct {
+	Interface string
+	Flags     net.Flags
+	Addr      net.IP
+}
+
+// Candidate preference ranks, best (lowest) first.
+const (
+	// rankPrimaryPrivate is a physical LAN adapter (en*/eth*/wlan*) with
+	// multicast support and an RFC 1918 address.
+	rankPrimaryPrivate = iota + 1
+	// rankNonVirtualPrivate is any other non-virtual adapter with an RFC 1918 address.
+	rankNonVirtualPrivate
+	// rankVirtualPrivate is a bridge/VM/container adapter with an RFC 1918 address.
+	rankVirtualPrivate
+	// rankPrimaryPublic is a physical LAN adapter with a public address.
+	rankPrimaryPublic
+	// rankNonVirtualPublic is any other non-virtual adapter with a public address.
+	rankNonVirtualPublic
+	// rankVirtualPublic is a bridge/VM/container adapter with a public address.
+	rankVirtualPublic
+)
+
+// primaryLANPrefixes lists interface name prefixes used by physical LAN
+// adapters on macOS, Linux and Windows (matched case-insensitively).
+var primaryLANPrefixes = []string{"en", "eth", "wlan", "wi-fi", "wl"}
+
+// virtualLANPrefixes lists interface name prefixes used by VPN tunnels,
+// VM/container bridges and other adapters whose addresses are typically not
+// reachable from other devices on the household LAN.
+var virtualLANPrefixes = []string{
+	"bridge", "docker", "vmnet", "vboxnet", "virbr", "veth",
+	"utun", "tun", "tap", "wg", "tailscale", "awdl", "llw",
+}
+
+// selectLocalLANIPv4 picks the best IPv4 address to advertise on the LAN and
+// returns "127.0.0.1" when no candidate qualifies.
+//
+// Candidates on down, loopback or point-to-point interfaces are rejected
+// outright, as are addresses that are not unicast IPv4 (IPv6, IPv4 loopback,
+// link-local 169.254/16, multicast, unspecified and broadcast). Physical LAN
+// adapters with multicast and an RFC 1918 address win, followed by other
+// non-virtual private addresses, virtual/bridge private addresses and finally
+// public addresses. Equal ranks keep the earliest candidate, i.e. the
+// operating system's interface order.
+func selectLocalLANIPv4(candidates []lanCandidate) string {
+	best := ""
+	bestRank := 0
+	for _, candidate := range candidates {
+		addr, ok := lanCandidateIPv4(candidate)
+		if !ok {
+			continue
+		}
+		rank := lanCandidateRank(candidate, addr)
+		if best != "" && rank >= bestRank {
+			continue
+		}
+		best = addr.String()
+		bestRank = rank
+	}
+	if best == "" {
+		return "127.0.0.1"
+	}
+	return best
+}
+
+// lanCandidateIPv4 validates one candidate and returns its unmapped IPv4 form.
+// Unmapping first also rejects IPv4-mapped IPv6 spellings of loopback,
+// link-local and multicast addresses, which the netip predicates would
+// otherwise classify as ordinary IPv6.
+func lanCandidateIPv4(candidate lanCandidate) (netip.Addr, bool) {
+	if candidate.Flags&net.FlagUp == 0 ||
+		candidate.Flags&net.FlagLoopback != 0 ||
+		candidate.Flags&net.FlagPointToPoint != 0 {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(candidate.Addr)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr = addr.Unmap()
+	if !addr.Is4() || addr.IsLoopback() || addr.IsUnspecified() ||
+		addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+		return netip.Addr{}, false
+	}
+	if addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+// lanCandidateRank maps a valid candidate to its preference rank.
+func lanCandidateRank(candidate lanCandidate, addr netip.Addr) int {
+	primary := hasAnyPrefix(candidate.Interface, primaryLANPrefixes)
+	virtual := hasAnyPrefix(candidate.Interface, virtualLANPrefixes)
+	multicast := candidate.Flags&net.FlagMulticast != 0
+	private := addr.IsPrivate()
+	switch {
+	case primary && multicast && private:
+		return rankPrimaryPrivate
+	case !virtual && private:
+		return rankNonVirtualPrivate
+	case private:
+		return rankVirtualPrivate
+	case primary && multicast:
+		return rankPrimaryPublic
+	case !virtual:
+		return rankNonVirtualPublic
+	default:
+		return rankVirtualPublic
+	}
+}
+
+// hasAnyPrefix reports whether name starts with one of the lowercase prefixes,
+// ignoring case so Windows adapter names such as "Ethernet" and "Wi-Fi" match.
+func hasAnyPrefix(name string, prefixes []string) bool {
+	name = strings.ToLower(name)
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
