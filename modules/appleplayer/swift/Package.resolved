@@ -1,0 +1,15 @@
+{
+  "originHash" : "949db13c7c9cd68906dda5b3410095c8ee242cf7498dbcb3c1475ebf5b6998a0",
+  "pins" : [
+    {
+      "identity" : "ffmpegkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/kingslay/FFmpegKit.git",
+      "state" : {
+        "revision" : "b80cde8f476bbc374310e9a34e2cf17104705030",
+        "version" : "6.1.5"
+      }
+    }
+  ],
+  "version" : 3
+}

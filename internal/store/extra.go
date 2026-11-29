@@ -146,10 +146,14 @@ func validateUserProxyHost(host string) error {
 	return err
 }
 
+// validateUserProxyPort validates UserProxy.Port, which APTV keeps as a nullable String
+// (Ch. 3.4): an empty port is legal and means the protocol default (HTTP 80, HTTPS 443,
+// SOCKS5 1080), resolved by the connection layer. Any non-empty value must be a plain
+// canonical decimal in 1..65535.
 func validateUserProxyPort(port string) (string, error) {
 	trimmed := strings.TrimSpace(port)
 	if trimmed == "" {
-		return "", fmt.Errorf("无效代理端口：%q", port)
+		return "", nil
 	}
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] < '0' || trimmed[i] > '9' {
@@ -189,7 +193,9 @@ func validateUserProxyURL(p model.UserProxy) error {
 		return fmt.Errorf("代理地址主机名解析不一致：%q", p.Host)
 	}
 	portStr := u.Port()
-	if portStr == "" || portStr != port {
+	// An empty port is legal and URLString omits it entirely, so both sides are ""; a written
+	// port must survive the round trip through url.Parse unchanged.
+	if portStr != port {
 		return fmt.Errorf("代理地址端口无效：%q", p.Port)
 	}
 	return nil
@@ -360,7 +366,12 @@ CREATE TABLE IF NOT EXISTS fusion_calibration (
 	if _, err := s.db.Exec(extraSchema); err != nil {
 		return fmt.Errorf("init extra schema: %w", err)
 	}
-	return s.migrateCanonicalHistoryKeys()
+	if err := s.initBookmarksTable(); err != nil {
+		return err
+	}
+	// Table creation only: canonicalizing legacy recently-played keys is a one-time data
+	// migration and runs from init's version-gated block, not on every open.
+	return nil
 }
 
 func (s *Store) migrateCanonicalHistoryKeys() error {
@@ -619,9 +630,24 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		proxyID      string
 		channelsJSON string
 	}
+	// Escape LIKE metacharacters in the ID and declare ESCAPE so a proxy ID containing '%',
+	// '_' or '\' matches literally. JSON encodes a backslash as "\\", so the verbatim ID is
+	// not present in channels_json text; the JSON-encoded spelling is matched as well.
+	// channels_json is only loaded when it may embed the ID: rows bound solely through the
+	// proxy_id column get '', so large playlists are not decoded or copied just to clear a
+	// dangling binding.
+	rawPattern := "%" + escapeLikePattern(id) + "%"
+	jsonPattern := likePatternForJSONText(id)
+	if jsonPattern == "" {
+		jsonPattern = rawPattern
+	}
 	rows, err := tx.Query(
-		`SELECT id, proxy_id, channels_json FROM configs WHERE proxy_id = ? OR channels_json LIKE ?`,
-		id, "%"+id+"%",
+		`SELECT id, proxy_id,
+		        CASE WHEN channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\'
+		             THEN channels_json ELSE '' END
+		 FROM configs
+		 WHERE proxy_id = ? OR channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\'`,
+		rawPattern, jsonPattern, id, rawPattern, jsonPattern,
 	)
 	if err != nil {
 		return nil, err
@@ -651,9 +677,9 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			changed = true
 		}
 		nextChannelsJSON := it.channelsJSON
-		if strings.Contains(it.channelsJSON, id) {
+		if nextChannelsJSON != "" {
 			var chs []model.Channel
-			if uErr := json.Unmarshal([]byte(it.channelsJSON), &chs); uErr == nil {
+			if uErr := json.Unmarshal([]byte(nextChannelsJSON), &chs); uErr == nil {
 				chChanged := false
 				for i := range chs {
 					if StripChannelProxyID(chs[i], id) {
@@ -672,6 +698,18 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			continue
 		}
 		var newRev int64
+		if it.channelsJSON == "" {
+			// The row matched only through proxy_id (or its channel list is already empty),
+			// so clearing the binding must not rewrite — and must never blank — channels_json.
+			if err := tx.QueryRow(
+				`UPDATE configs SET proxy_id = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+				nextProxyID, it.cfgID,
+			).Scan(&newRev); err != nil {
+				return nil, err
+			}
+			updatedRevs[it.cfgID] = newRev
+			continue
+		}
 		if err := tx.QueryRow(
 			`UPDATE configs SET proxy_id = ?, channels_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
 			nextProxyID, nextChannelsJSON, it.cfgID,
@@ -689,8 +727,9 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			chJSON string
 		}
 		sRows, qErr := tx.Query(
-			`SELECT key, channel_json FROM `+table+` WHERE channel_json LIKE ?`,
-			"%"+id+"%",
+			`SELECT key, channel_json FROM `+table+
+				` WHERE channel_json LIKE ? ESCAPE '\' OR channel_json LIKE ? ESCAPE '\'`,
+			rawPattern, jsonPattern,
 		)
 		if qErr != nil {
 			return nil, qErr
@@ -728,10 +767,55 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		}
 	}
 
+	// Keep the persistent sequence at or above every rev this delete just issued.
+	var highestRev int64
+	for _, rev := range updatedRevs {
+		if rev > highestRev {
+			highestRev = rev
+		}
+	}
+	if err := bumpConfigRevSeqTx(tx, highestRev); err != nil {
+		return nil, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return updatedRevs, nil
+}
+
+// escapeLikePattern escapes the LIKE metacharacters %, _ and \ so a value is matched
+// literally. Callers must append " ESCAPE '\'" to the LIKE expression.
+func escapeLikePattern(raw string) string {
+	if !strings.ContainsAny(raw, `%_\`) {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw) + 8)
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '%', '_', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
+// likePatternForJSONText returns the LIKE pattern (used with ESCAPE '\') that matches raw in
+// the JSON-encoded spelling a JSON column stores. JSON doubles backslashes and escapes
+// quotes and control bytes, so an ID containing a backslash never appears verbatim in the
+// text. It returns "" when the JSON spelling is identical to raw.
+func likePatternForJSONText(raw string) string {
+	encoded, err := json.Marshal(raw)
+	if err != nil || len(encoded) < 2 {
+		return ""
+	}
+	inner := string(encoded[1 : len(encoded)-1])
+	if inner == "" || inner == raw {
+		return ""
+	}
+	return "%" + escapeLikePattern(inner) + "%"
 }
 
 // StripChannelProxyID removes source-proxy-id references matching id from ch and its sub-channels.
@@ -937,8 +1021,13 @@ func (s *Store) ReorderFavorites(orderedKeys []string) error {
 // UpdateConfigBanCategories atomically updates ban_category_list_json and increments rev.
 func (s *Store) UpdateConfigBanCategories(id string, banList []string) (int64, error) {
 	banJSON := mustMarshalJSON(banList, "[]")
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
 	var newRev int64
-	err := s.db.QueryRow(
+	err = tx.QueryRow(
 		`UPDATE configs SET ban_category_list_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
 		banJSON, time.Now().Unix(), id,
 	).Scan(&newRev)
@@ -948,11 +1037,19 @@ func (s *Store) UpdateConfigBanCategories(id string, banList []string) (int64, e
 	if err != nil {
 		return 0, err
 	}
+	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return newRev, nil
 }
 
 // SetAllCategoriesBanned atomically computes the full ban list from the latest persisted categories
 // (so concurrently refreshed categories are never missed by Hide All) and increments rev in one tx.
+// channels_json is only read and unmarshaled when banAll needs it and the persisted category list
+// is empty, so Hide All/Show All on a large playlist stay cheap.
 func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -960,8 +1057,8 @@ func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string,
 	}
 	defer tx.Rollback()
 
-	var catsJSON, channelsJSON string
-	err = tx.QueryRow(`SELECT category_list_json, channels_json FROM configs WHERE id = ?`, id).Scan(&catsJSON, &channelsJSON)
+	var catsJSON string
+	err = tx.QueryRow(`SELECT category_list_json FROM configs WHERE id = ?`, id).Scan(&catsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil, fmt.Errorf("配置不存在：%s", id)
 	}
@@ -973,6 +1070,10 @@ func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string,
 		var cats []string
 		_ = json.Unmarshal([]byte(catsJSON), &cats)
 		if len(cats) == 0 {
+			var channelsJSON string
+			if err := tx.QueryRow(`SELECT channels_json FROM configs WHERE id = ?`, id).Scan(&channelsJSON); err != nil {
+				return 0, nil, err
+			}
 			var chs []model.Channel
 			_ = json.Unmarshal([]byte(channelsJSON), &chs)
 			cats = model.ExtractCategories(chs)
@@ -985,6 +1086,9 @@ func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string,
 		`UPDATE configs SET ban_category_list_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
 		banJSON, time.Now().Unix(), id,
 	).Scan(&newRev); err != nil {
+		return 0, nil, err
+	}
+	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
 		return 0, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1016,6 +1120,9 @@ func (s *Store) UpdateConfigProxyID(id, proxyID string) (int64, error) {
 		return 0, fmt.Errorf("配置不存在：%s", id)
 	}
 	if err != nil {
+		return 0, err
+	}
+	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

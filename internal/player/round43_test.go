@@ -83,6 +83,9 @@ func TestRound43FusionDriftConvergesOnCalibratedTarget(t *testing.T) {
 			}
 			audio.pos = tc.target + 300*time.Millisecond
 			for attempt := 1; attempt <= 4; attempt++ {
+				// Each attempt evaluates a full 2s micro-rate correction window;
+				// rapid ticks inside one window must not count as failures.
+				now = now.Add(2 * time.Second)
 				if drift, corrected := engine.Step(); !corrected || drift != 300 {
 					t.Fatalf("attempt %d at constant drift: drift=%g, corrected=%t", attempt, drift, corrected)
 				}

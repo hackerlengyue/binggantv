@@ -10,38 +10,34 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/MoeForge/moego/regexp"
-
 	"kankan/internal/model"
 )
 
-// Compiled attribute token regex matching exact delimiter-bounded attribute names, powered by moego/regexp.
-var (
-	reAttrToken = regexp.MustCompile(`(?:^|\s)([A-Za-z0-9_-]+)="([^"]*)"`)
-
-	knownChannelAttrKeys = map[string]struct{}{
-		model.KeyTvgID:         {},
-		model.KeyTvgName:       {},
-		model.KeyTvgLogo:       {},
-		model.KeyTvgCountry:    {},
-		model.KeyTvgLanguage:   {},
-		model.KeyTvgChno:       {},
-		model.KeyTvgShift:      {},
-		model.KeyGroupTitle:    {},
-		model.KeyCatchup:       {},
-		model.KeyCatchupSource: {},
-		model.KeyHTTPUserAgent: {},
-		model.KeyHTTPReferrer:  {},
-		model.KeyHTTPHeader:    {},
-		model.KeyHTTPProxy:     {},
-		model.KeySOCKS5Proxy:   {},
-		model.KeyIsFusion:      {},
-		model.KeyFusionVideo:   {},
-		model.KeyFusionAudio:   {},
-		model.KeyVideoDelay:    {},
-		model.KeyAudioDelay:    {},
-	}
-)
+// knownChannelAttrKeys holds the kebab-case attributes imported from #EXTINF
+// lines. Attribute parsing itself is a hand-written scanner (see
+// parseQuotedAttrsInto) so the hot path never pays regexp bookkeeping costs.
+var knownChannelAttrKeys = map[string]struct{}{
+	model.KeyTvgID:         {},
+	model.KeyTvgName:       {},
+	model.KeyTvgLogo:       {},
+	model.KeyTvgCountry:    {},
+	model.KeyTvgLanguage:   {},
+	model.KeyTvgChno:       {},
+	model.KeyTvgShift:      {},
+	model.KeyGroupTitle:    {},
+	model.KeyCatchup:       {},
+	model.KeyCatchupSource: {},
+	model.KeyHTTPUserAgent: {},
+	model.KeyHTTPReferrer:  {},
+	model.KeyHTTPHeader:    {},
+	model.KeyHTTPProxy:     {},
+	model.KeySOCKS5Proxy:   {},
+	model.KeyIsFusion:      {},
+	model.KeyFusionVideo:   {},
+	model.KeyFusionAudio:   {},
+	model.KeyVideoDelay:    {},
+	model.KeyAudioDelay:    {},
+}
 
 const (
 	keyKankanRouteMarker = "x-kankan-route"
@@ -78,6 +74,15 @@ const (
 	// line may spend, so crafted lines full of scheme-like comma positions
 	// cannot rescan the line tail quadratically.
 	maxNamedLineProbes = 64
+
+	// maxChannelMapHint caps the initial map capacity of one imported channel.
+	// The hint follows only the supported attributes that are actually retained,
+	// never the raw parsed count of the line.
+	maxChannelMapHint = 12
+
+	// channelMapFallbackFields covers the keys added after attribute import:
+	// name, group-title, and the four header/global fallbacks.
+	channelMapFallbackFields = 6
 )
 
 // Sentinel causes wrapped in model.SourceError (errors.Is reaches them).
@@ -158,20 +163,107 @@ func trimLeadingSpace(s string) string {
 	return s
 }
 
-func parseQuotedAttrs(raw string) map[string]string {
-	matches := reAttrToken.FindAllStringSubmatch(raw, -1)
-	if len(matches) == 0 {
-		return nil
+// isAttrNameByte reports whether b belongs to the [A-Za-z0-9_-] attribute-name
+// class of the original `(?:^|\s)([A-Za-z0-9_-]+)="([^"]*)"` pattern.
+func isAttrNameByte(b byte) bool {
+	return b >= 'a' && b <= 'z' ||
+		b >= 'A' && b <= 'Z' ||
+		b >= '0' && b <= '9' ||
+		b == '-' || b == '_'
+}
+
+// isAttrBoundaryByte mirrors the regexp `\s` class that may precede an
+// attribute name: space, tab, newline, form feed or carriage return.
+func isAttrBoundaryByte(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\f', '\r':
+		return true
 	}
-	out := make(map[string]string, len(matches))
-	for _, m := range matches {
-		if len(m) < 3 {
+	return false
+}
+
+// parseQuotedAttrsInto extracts double-quoted `name="value"` attributes from
+// raw into dst, lowercasing names and keeping the first occurrence of each
+// name. It is semantically identical to matching the historical regexp
+// `(?:^|\s)([A-Za-z0-9_-]+)="([^"]*)"` repeatedly (leftmost, non-overlapping)
+// but allocates nothing beyond lowercased names and unescaped values.
+func parseQuotedAttrsInto(dst map[string]string, raw string) {
+	scanQuotedAttrs(dst, raw, nil)
+}
+
+// isChannelAttrKey reports whether a lowercased #EXTINF attribute is imported
+// into channels (or is one of the internal x-kankan-* markers).
+func isChannelAttrKey(key string) bool {
+	if _, ok := knownChannelAttrKeys[key]; ok {
+		return true
+	}
+	return key == keyKankanRouteMarker || key == keyKankanNameMarker
+}
+
+// parseChannelAttrsInto extracts the recognized #EXTINF attributes from raw
+// into dst. The entire (line-length-bounded) attribute section is scanned and
+// unsupported names are skipped without occupying map space and without ending
+// the scan, so recognized attributes are always imported no matter how many
+// unknown attributes precede them, while a hostile line full of custom keys
+// still cannot grow the reusable scratch map.
+func parseChannelAttrsInto(dst map[string]string, raw string) {
+	scanQuotedAttrs(dst, raw, isChannelAttrKey)
+}
+
+// scanQuotedAttrs is the hand-written scanner shared by the header and channel
+// attribute parsers. A nil keep stores every attribute name; otherwise only
+// names accepted by keep are stored.
+func scanQuotedAttrs(dst map[string]string, raw string, keep func(string) bool) {
+	for i := 0; i < len(raw); {
+		// A name may only begin at the start of raw or right after ASCII
+		// whitespace, so only the first byte of a name-byte run is a
+		// candidate. Positions inside a run cannot begin a match because
+		// their predecessor is itself a name byte.
+		for i < len(raw) && (!isAttrNameByte(raw[i]) || (i > 0 && !isAttrBoundaryByte(raw[i-1]))) {
+			i++
+		}
+		if i >= len(raw) {
+			return
+		}
+		nameStart := i
+		j := nameStart
+		for j < len(raw) && isAttrNameByte(raw[j]) {
+			j++
+		}
+		if j+2 > len(raw) || raw[j] != '=' || raw[j+1] != '"' {
+			i = j
 			continue
 		}
-		k := strings.ToLower(m[1])
-		if _, exists := out[k]; !exists {
-			out[k] = unescapeAttr(m[2])
+		valueStart := j + 2
+		rel := strings.IndexByte(raw[valueStart:], '"')
+		if rel < 0 {
+			// Unterminated value: the token is not an attribute. Continue one
+			// byte later because the value itself may contain a boundary.
+			i++
+			continue
 		}
+		valueEnd := valueStart + rel
+		key := strings.ToLower(raw[nameStart:j])
+		if keep != nil && !keep(key) {
+			i = valueEnd + 1
+			continue
+		}
+		if _, exists := dst[key]; !exists {
+			dst[key] = unescapeAttr(raw[valueStart:valueEnd])
+		}
+		i = valueEnd + 1
+	}
+}
+
+// parseQuotedAttrs returns all attributes in raw, or nil when raw has none.
+func parseQuotedAttrs(raw string) map[string]string {
+	if !strings.Contains(raw, `="`) {
+		return nil
+	}
+	out := make(map[string]string, 8)
+	parseQuotedAttrsInto(out, raw)
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -300,6 +392,16 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 		canAttachAltRoute bool
 	)
 
+	// attrScratch is reused for every #EXTINF line so parsing a playlist does
+	// not allocate one throwaway attribute map per channel.
+	attrScratch := make(map[string]string, 24)
+
+	// extAptvScratch receives the attributes of #EXTXAptv extension lines. APTV's
+	// private extension keys have no channel representation, so the parsed values
+	// are discarded; the line is still recognized (and its attributes parsed) as
+	// metadata instead of falling through as an anonymous comment.
+	extAptvScratch := make(map[string]string, 8)
+
 	resetPendingEntry := func() {
 		hasInfo = false
 		currentInfo = ""
@@ -324,28 +426,41 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 		line, err := readLine(br)
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" {
-			upper := strings.ToUpper(trimmed)
+			// Case-insensitive directive detection without allocating an
+			// uppercased copy of every playlist line.
 			switch {
-			case strings.HasPrefix(upper, "#EXTINF"):
+			case hasASCIIPrefixFold(trimmed, "#extinf"):
 				// If a previous #EXTINF had no source URL, discard it cleanly and sever
-				// alternate-route attachment to any earlier primary channel.
+				// alternate-route attachment to any earlier primary channel. The
+				// abandoned entry's #EXTVLCOPT overrides go with it, so they can never
+				// leak into the entry that replaces it.
 				if hasInfo {
 					flushPendingSubs()
 					canAttachAltRoute = false
+					pendingVLCUA = ""
+					pendingVLCRef = ""
 				}
+				// A clean state=header -> state=info transition keeps pending
+				// #EXTVLCOPT UA/Referer options: APTV accumulates player options
+				// before the entry header, so
+				//   #EXTVLCOPT:http-user-agent=...
+				//   #EXTINF:-1,channel
+				//   http://...
+				// must still apply the option to that channel. They are consumed
+				// (and cleared) only by the stream URL below.
 				currentInfo = trimmed
 				hasInfo = true
-				pendingVLCUA = ""
-				pendingVLCRef = ""
 				pendingExtGrp = ""
-			case strings.HasPrefix(upper, "#EXTGRP:"):
+			case hasASCIIPrefixFold(trimmed, "#extgrp:"):
 				grp := strings.TrimSpace(trimmed[len("#EXTGRP:"):])
+				// #EXTGRP persists for following entries; when an entry header is
+				// already open it also becomes that entry's own group, which wins
+				// over the batch group but still loses to group-title.
+				currentExtGrp = grp
 				if hasInfo {
 					pendingExtGrp = grp
-				} else {
-					currentExtGrp = grp
 				}
-			case strings.HasPrefix(upper, "#EXTVLCOPT:"):
+			case hasASCIIPrefixFold(trimmed, "#extvlcopt:"):
 				opt := strings.TrimSpace(trimmed[len("#EXTVLCOPT:"):])
 				if k, v, ok := strings.Cut(opt, "="); ok {
 					switch strings.ToLower(strings.TrimSpace(k)) {
@@ -355,37 +470,65 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 						pendingVLCRef = strings.TrimSpace(v)
 					}
 				}
-			case strings.HasPrefix(trimmed, "#"):
-				// Ignore other comment / metadata lines (#EXT-X-..., #EXTXAptv, etc.).
+			case hasASCIIPrefixFold(trimmed, "#extxaptv"):
+				// APTV's private extension metadata (extXAptvPrefix in APTV's
+				// M3uParseUtil). These lines may carry key="value" attributes, with
+				// either a space or a ':' after the tag; parse them into their own
+				// scratch map so they can never be mistaken for #EXTINF attributes,
+				// size a channel map, or override channel metadata. APTV-only keys
+				// have no channel representation, so the parsed values are discarded.
+				extAptvSpec := strings.TrimPrefix(trimmed[len("#EXTXAptv"):], ":")
+				parseQuotedAttrsInto(extAptvScratch, extAptvSpec)
+				clear(extAptvScratch)
+			case trimmed[0] == '#':
+				// Ignore other comment / metadata lines (#EXT-X-..., etc.).
 			default:
 				if urls := splitMultiRouteURLs(trimmed); len(urls) > 0 {
-					attrPart, titlePart := splitExtInfLine(currentInfo)
-					var attrs map[string]string
+					var attrPart, titlePart string
 					if hasInfo {
-						attrs = parseQuotedAttrs(attrPart)
+						attrPart, titlePart = splitExtInfLine(currentInfo)
+						parseChannelAttrsInto(attrScratch, attrPart)
 					}
-					ch := buildM3UChannelMeta(attrs, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
+					ch := buildM3UChannelMeta(attrScratch, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
 						pendingVLCUA, pendingVLCRef, globalUA, globalRef, globalProxy, globalSOCKS5)
+					isAltRoute := hasInfo && attrScratch[keyKankanRouteMarker] == "1"
+					clear(attrScratch)
 					if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, urls); berr != nil {
 						return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: berr}
 					}
-					isAltRoute := hasInfo && attrs[keyKankanRouteMarker] == "1"
 					if isAltRoute && canAttachAltRoute && len(res.Channels) > 0 {
 						if pendingSubs == nil {
 							pendingSubs = res.Channels[len(res.Channels)-1].SubChannels()
 						}
-						if len(pendingSubs)+1 > maxSubChannelsPerChannel {
+						// Every '#'-delimited URL on the line becomes its own flat
+						// alternate route, so all of them share the per-channel cap
+						// and no route may be dropped to dodge it.
+						if len(pendingSubs)+len(urls) > maxSubChannelsPerChannel {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrTooManyChannels}
 						}
-						// Account for the JSON serialization copy produced by flushPendingSubs.
-						altJSONBytes := channelMaterializedBytes(ch) + len(urls[0])
+						// Account for the JSON serialization copy produced by
+						// flushPendingSubs for every appended route.
+						baseAltBytes := channelMaterializedBytes(ch)
+						altJSONBytes := 0
+						for _, u := range urls {
+							altJSONBytes += baseAltBytes + len(u)
+						}
 						if int64(totalParsedBytes)+int64(altJSONBytes) > maxTotalParsedBytes {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrPlaylistTooLarge}
 						}
 						totalParsedBytes += altJSONBytes
-						ch[model.KeyURL] = urls[0]
-						ch.EnsureKey()
-						pendingSubs = append(pendingSubs, ch)
+						for i, u := range urls {
+							route := ch
+							if i > 0 {
+								route = ch.Clone()
+								delete(route, model.KeySubChannels)
+								delete(route, model.KeySubChannelsCount)
+								delete(route, model.KeyChannelKey)
+							}
+							route[model.KeyURL] = u
+							route.EnsureKey()
+							pendingSubs = append(pendingSubs, route)
+						}
 					} else {
 						applyURLWithMultiRoutesSlice(ch, urls)
 						ch.EnsureKey()
@@ -428,7 +571,31 @@ func buildM3UChannelMeta(
 	vlcUA, vlcRef string,
 	globalUA, globalRef, globalProxy, globalSOCKS5 string,
 ) model.Channel {
-	ch := model.Channel{}
+	// Size the channel map from the attributes that will actually be retained,
+	// never from the raw parsed count: a hostile #EXTINF line carrying hundreds of
+	// unknown keys would otherwise force a large map bucket allocation for every
+	// channel while the retained channel stays tiny. Supported attributes are
+	// bounded by knownChannelAttrKeys, and the hint is capped so even that stays
+	// small.
+	retained := 0
+	if hasInfo {
+		for k, val := range attrs {
+			if val == "" {
+				continue
+			}
+			if _, ok := knownChannelAttrKeys[k]; ok {
+				retained++
+			}
+		}
+		if attrs[keyKankanNameMarker] != "" {
+			retained++
+		}
+	}
+	hint := retained + channelMapFallbackFields
+	if hint > maxChannelMapHint {
+		hint = maxChannelMapHint
+	}
+	ch := make(model.Channel, hint)
 	if hasInfo {
 		for k, val := range attrs {
 			if _, ok := knownChannelAttrKeys[k]; ok && val != "" {
@@ -616,8 +783,13 @@ func splitMultiRouteURLs(rawURL string) []string {
 	var out []string
 	start := 0
 	segIdx := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '#' && hasSupportedStreamSchemePrefix(trimLeadingSpace(s[i+1:])) {
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '#')
+		if rel < 0 {
+			break
+		}
+		i += rel
+		if hasSupportedStreamSchemePrefix(trimLeadingSpace(s[i+1:])) {
 			part := strings.TrimSpace(s[start:i])
 			if IsSupportedStreamURL(part) {
 				out = append(out, part)
@@ -627,6 +799,7 @@ func splitMultiRouteURLs(rawURL string) []string {
 			segIdx++
 			start = i + 1
 		}
+		i++
 	}
 	last := strings.TrimSpace(s[start:])
 	if IsSupportedStreamURL(last) {
@@ -676,6 +849,16 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		return "#EXTM3U\n", 0, 0
 	}
 	var b strings.Builder
+	if n := len(res.Channels); n > 0 {
+		// A fully attributed #EXTINF line plus its URL averages ~500 bytes;
+		// pre-sizing avoids repeated buffer doublings on large playlists while
+		// the cap keeps a channel list of tiny entries from over-reserving.
+		hint := n * 512
+		if hint > 16<<20 {
+			hint = 16 << 20
+		}
+		b.Grow(hint)
+	}
 	b.WriteString("#EXTM3U")
 	if len(res.URLTvgs) > 0 {
 		b.WriteString(` url-tvg="`)
@@ -867,29 +1050,69 @@ var singleLineTitleReplacer = strings.NewReplacer(
 	"\n", " ",
 )
 
-var attrEscaper = strings.NewReplacer(
-	"&", "&amp;",
-	`"`, "&quot;",
-	"\r", "&#13;",
-	"\n", "&#10;",
-)
-
-var attrUnescaper = strings.NewReplacer(
-	"&quot;", `"`,
-	"&#13;", "\r",
-	"&#10;", "\n",
-	"&amp;", "&",
-)
-
+// escapeAttr keeps M3U attribute values line-safe and quote-safe. It is a
+// single-pass equivalent of a strings.Replacer over the single-byte patterns
+// &, ", CR and LF, but only allocates when something actually needs escaping.
 func escapeAttr(s string) string {
-	return attrEscaper.Replace(s)
-}
-
-func unescapeAttr(s string) string {
-	if !strings.ContainsRune(s, '&') {
+	if !strings.ContainsAny(s, "&\"\r\n") {
 		return s
 	}
-	return attrUnescaper.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			b.WriteString("&amp;")
+		case '"':
+			b.WriteString("&quot;")
+		case '\r':
+			b.WriteString("&#13;")
+		case '\n':
+			b.WriteString("&#10;")
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// unescapeAttr reverses escapeAttr in a single left-to-right pass. At each '&'
+// the four entities are tried in the same order the previous Replacer used, so
+// encoded values (including doubly encoded ones such as "&amp;quot;") decode
+// exactly as before.
+func unescapeAttr(s string) string {
+	i := strings.IndexByte(s, '&')
+	if i < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:i])
+	for i < len(s) {
+		if s[i] != '&' {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		switch {
+		case strings.HasPrefix(s[i:], "&quot;"):
+			b.WriteByte('"')
+			i += len("&quot;")
+		case strings.HasPrefix(s[i:], "&#13;"):
+			b.WriteByte('\r')
+			i += len("&#13;")
+		case strings.HasPrefix(s[i:], "&#10;"):
+			b.WriteByte('\n')
+			i += len("&#10;")
+		case strings.HasPrefix(s[i:], "&amp;"):
+			b.WriteByte('&')
+			i += len("&amp;")
+		default:
+			b.WriteByte('&')
+			i++
+		}
+	}
+	return b.String()
 }
 
 // readLine reads one physical line, stripping trailing CR/LF. Lines longer

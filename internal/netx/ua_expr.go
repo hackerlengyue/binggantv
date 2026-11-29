@@ -108,7 +108,9 @@ func (n repNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
 	return nil
 }
 
-const randomTokenAlphabet = "0123456789abcdef"
+// randomTokenAlphabet is APTV's decimal RANDOM() charset (Ch. 6.3): RANDOM
+// produces a field of random digits, not hexadecimal characters.
+const randomTokenAlphabet = "0123456789"
 
 func (n randomTokenNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
 	if out.Len()+n.length > maxLen {
@@ -231,6 +233,9 @@ type uaParser struct {
 	runes []rune
 	pos   int
 	depth int
+	// literalParenDepth counts '(' characters preserved as UA text (rather than
+	// parsed as expression groups) whose matching ')' has not been emitted yet.
+	literalParenDepth int
 }
 
 const maxUAParseDepth = 32
@@ -283,6 +288,14 @@ func (p *uaParser) parseSequence(inGroup bool) (UAExprNode, error) {
 			break
 		}
 		if ch == ')' {
+			// A ')' that closes a preserved literal '(' is part of the UA text.
+			// Only a ')' with no literal partner keeps the historical error.
+			if p.literalParenDepth > 0 {
+				p.literalParenDepth--
+				p.pos++
+				items = append(items, literalNode{text: ")"})
+				continue
+			}
 			if inGroup {
 				break
 			}
@@ -307,6 +320,55 @@ func (p *uaParser) parseSequence(inGroup bool) (UAExprNode, error) {
 	return seqNode{items: items}, nil
 }
 
+// literalParenSpan reports whether the parenthesised span starting at openIdx
+// ('(') must be preserved as literal UA text instead of parsed as an expression
+// group. APTV Ch. 6.3 treats "(...)" as grouping only when the span carries a
+// top-level '|' alternative or is immediately followed by a quantifier
+// ({n,m}, '?', '+' or '*'); otherwise a browser UA such as
+// "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome" keeps its literal
+// parentheses. A span without a matching ')' is never literal, so an unbalanced
+// '(' keeps reporting the historical missing-')' syntax error.
+func literalParenSpan(runes []rune, openIdx int) bool {
+	depth := 0
+	escaped := false
+	hasTopLevelPipe := false
+	closeIdx := -1
+	for i := openIdx; i < len(runes) && closeIdx < 0; i++ {
+		r := runes[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				closeIdx = i
+			}
+		case '|':
+			if depth == 1 {
+				hasTopLevelPipe = true
+			}
+		}
+	}
+	if closeIdx < 0 || hasTopLevelPipe {
+		return false
+	}
+	if closeIdx+1 < len(runes) {
+		switch runes[closeIdx+1] {
+		case '{', '?', '+', '*':
+			return false
+		}
+	}
+	return true
+}
+
 func (p *uaParser) parseAtom() (UAExprNode, error) {
 	ch := p.runes[p.pos]
 	switch ch {
@@ -319,6 +381,20 @@ func (p *uaParser) parseAtom() (UAExprNode, error) {
 		p.pos++
 		return literalNode{text: lit}, nil
 	case '(':
+		if literalParenSpan(p.runes, p.pos) {
+			// Standard browser UAs are full of literal parentheses, for example
+			// "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)". APTV only gives
+			// "(...)" grouping semantics to spans with a top-level alternative or
+			// a trailing quantifier, so every other span is copied through as text.
+			// Literal nesting shares the parser depth cap so deeply nested spans
+			// cannot make the matching-paren scan quadratic.
+			if p.literalParenDepth >= maxUAParseDepth {
+				return nil, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
+			}
+			p.pos++
+			p.literalParenDepth++
+			return literalNode{text: "("}, nil
+		}
 		p.depth++
 		if p.depth > maxUAParseDepth {
 			return nil, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
@@ -357,9 +433,24 @@ func (p *uaParser) parseAtom() (UAExprNode, error) {
 	}
 }
 
+// matchKeyword reports whether the remaining input starts with the ASCII keyword. It compares
+// runes in place and never builds a string, so probing every character of a long literal UA
+// allocates nothing (the previous strings.HasPrefix over string(p.runes[pos:]) copied the whole
+// remainder on every character, which was quadratic).
+func (p *uaParser) matchKeyword(keyword string) bool {
+	if p.pos < 0 || p.pos+len(keyword) > len(p.runes) {
+		return false
+	}
+	for i := 0; i < len(keyword); i++ {
+		if p.runes[p.pos+i] != rune(keyword[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *uaParser) tryParseKeyword() (UAExprNode, bool, error) {
-	rem := string(p.runes[p.pos:])
-	if strings.HasPrefix(rem, "RANDOM") {
+	if p.matchKeyword("RANDOM") {
 		after := p.pos + len("RANDOM")
 		if after < len(p.runes) && p.runes[after] == '(' {
 			end := after + 1
@@ -376,13 +467,13 @@ func (p *uaParser) tryParseKeyword() (UAExprNode, bool, error) {
 			p.pos = end + 1
 			return randomTokenNode{length: n}, true, nil
 		}
-		// Standalone RANDOM generates an 8-char random hex token when not immediately inside a word.
+		// Standalone RANDOM generates an 8-char random digit token when not immediately inside a word.
 		if (p.pos == 0 || !isASCIIAlpha(p.runes[p.pos-1])) && (after >= len(p.runes) || !isASCIIAlpha(p.runes[after])) {
 			p.pos = after
 			return randomTokenNode{length: 8}, true, nil
 		}
 	}
-	if strings.HasPrefix(rem, "SHUFFLE(") {
+	if p.matchKeyword("SHUFFLE(") {
 		p.depth++
 		if p.depth > maxUAParseDepth {
 			return nil, true, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
@@ -524,6 +615,11 @@ type UASession struct {
 	rng      *rand.Rand
 }
 
+// maxUASessionResolved bounds the per-session resolution cache so a long-running session fed
+// many distinct expressions (e.g. a malicious subscription rotating UA strings) cannot grow
+// the map without limit. When the cap is reached the cache resets cleanly before re-inserting.
+const maxUASessionResolved = 1024
+
 // NewUASession returns a new User-Agent resolution session.
 func NewUASession() *UASession {
 	return &UASession{
@@ -548,6 +644,9 @@ func (s *UASession) Resolve(raw string) string {
 	if err != nil {
 		// Fall back to raw text on invalid user-typed UA so requests are never silently emptied.
 		return trimmed
+	}
+	if len(s.resolved) >= maxUASessionResolved {
+		clear(s.resolved)
 	}
 	s.resolved[trimmed] = val
 	return val

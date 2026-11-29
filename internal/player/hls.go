@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -283,10 +284,27 @@ func miniMasterStreamInf(line string, renditions []Rendition) string {
 		group := included[key]
 		if !isHLSRenditionType(key) || (group != "" && group == strings.Trim(value, `"`)) ||
 			(key == "CLOSED-CAPTIONS" && value == "NONE") {
-			kept = append(kept, attr)
+			kept = append(kept, normalizeStreamInfFrameRate(attr))
 		}
 	}
 	return streamInfTag + strings.Join(kept, ",")
+}
+
+// normalizeStreamInfFrameRate rewrites a FRAME-RATE attribute to APTV's fixed
+// three-decimal spelling (Ch. 5.7): FRAME-RATE=25 becomes FRAME-RATE=25.000 and
+// FRAME-RATE=29.97 becomes FRAME-RATE=29.970. Attributes without a usable
+// positive rate are returned unchanged so malformed masters still pass through.
+func normalizeStreamInfFrameRate(attr string) string {
+	key, value, ok := strings.Cut(attr, "=")
+	if !ok || !strings.EqualFold(strings.TrimSpace(key), "FRAME-RATE") {
+		return attr
+	}
+	raw := strings.TrimSpace(strings.Trim(value, `"`))
+	rate, err := strconv.ParseFloat(raw, 64)
+	if err != nil || !(rate > 0) || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return attr
+	}
+	return "FRAME-RATE=" + strconv.FormatFloat(rate, 'f', 3, 64)
 }
 
 // BuildMiniMaster retains the chosen variant, its renditions, and master session keys.

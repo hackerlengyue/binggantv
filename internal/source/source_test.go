@@ -152,8 +152,12 @@ func TestXtreamDirtyJSONAndEPG(t *testing.T) {
 	if len(res.Channels) != 2 {
 		t.Fatalf("expected 2 xtream channels, got %d", len(res.Channels))
 	}
-	if res.Channels[0].URL() != "http://media.example.com:8080/live/u/p/101.m3u8" || res.Channels[0].Group() != "体育" || res.Channels[0][model.KeyCatchup] != "xtream" {
+	if res.Channels[0].URL() != "http://media.example.com:8080/live/u/p/101.ts" || res.Channels[0].Group() != "体育" || res.Channels[0][model.KeyCatchup] != "xtream" {
 		t.Fatalf("unexpected xtream channel 0: %+v", res.Channels[0])
+	}
+	// APTV Ch. 4.6: epg_channel_id feeds tvg-id only; tvg-name stays the display name.
+	if res.Channels[0][model.KeyTvgID] != "cctv5" || res.Channels[0][model.KeyTvgName] != "CCTV-5" {
+		t.Fatalf("unexpected xtream EPG keys: %+v", res.Channels[0])
 	}
 	if res.Channels[1].URL() != "http://direct.example/13.m3u8" {
 		t.Fatalf("direct_source should take priority: %+v", res.Channels[1])
@@ -507,7 +511,7 @@ func TestNewHTTPClientProxyConfig(t *testing.T) {
 		t.Fatalf("NewHTTPClient custom SOCKS5 proxy: %v", err)
 	}
 	req, _ := http.NewRequest(http.MethodGet, "http://remote.invalid/list.m3u", nil)
-	pu, err := socksClient.Transport.(*http.Transport).Proxy(req)
+	pu, err := BaseHTTPTransport(socksClient.Transport).Proxy(req)
 	if err != nil || pu == nil || pu.String() != "socks5://127.0.0.1:1080" {
 		t.Fatalf("expected socks5://127.0.0.1:1080, got %v err=%v", pu, err)
 	}
@@ -518,7 +522,7 @@ func TestNewHTTPClientProxyConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sysOn client: %v", err)
 	}
-	puOn, err := sysOn.Transport.(*http.Transport).Proxy(req)
+	puOn, err := BaseHTTPTransport(sysOn.Transport).Proxy(req)
 	if err != nil || puOn == nil || puOn.String() != "http://127.0.0.1:18888" {
 		t.Fatalf("expected system proxy from HTTP_PROXY, got %v err=%v", puOn, err)
 	}
@@ -526,7 +530,7 @@ func TestNewHTTPClientProxyConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sysOff client: %v", err)
 	}
-	if sysOff.Transport.(*http.Transport).Proxy != nil {
+	if BaseHTTPTransport(sysOff.Transport).Proxy != nil {
 		t.Fatal("expected nil Proxy func when both system and custom proxies are disabled")
 	}
 
@@ -593,7 +597,7 @@ func TestRound5XtreamExplicitURLCookieParserNoProxyAndConflictingProxy(t *testin
 	if err != nil {
 		t.Fatalf("NewHTTPClient: %v", err)
 	}
-	tr := sysClient.Transport.(*http.Transport)
+	tr := BaseHTTPTransport(sysClient.Transport)
 	httpsReq, _ := http.NewRequest(http.MethodGet, "https://origin.example/list.m3u", nil)
 	if pu, err := tr.Proxy(httpsReq); err != nil || pu != nil {
 		t.Fatalf("expected https://origin.example to match NO_PROXY=origin.example:443, got proxy=%v err=%v", pu, err)
@@ -671,7 +675,7 @@ func TestRound6CookieHostDetectURLRootPathAndLeadingDotNoProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHTTPClient: %v", err)
 	}
-	tr := sysClient.Transport.(*http.Transport)
+	tr := BaseHTTPTransport(sysClient.Transport)
 	parentReq, _ := http.NewRequest(http.MethodGet, "https://origin.example.test/list.m3u", nil)
 	if pu, err := tr.Proxy(parentReq); err != nil || pu == nil {
 		t.Fatalf("leading-dot NO_PROXY must NOT bypass parent host, got proxy=%v err=%v", pu, err)
@@ -738,7 +742,7 @@ func TestRound8ScopedIPv6ZoneInheritanceAndNativeSystemProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHTTPClient system proxy: %v", err)
 	}
-	gotProxy, gotErr := sysClient.Transport.(*http.Transport).Proxy(req)
+	gotProxy, gotErr := BaseHTTPTransport(sysClient.Transport).Proxy(req)
 	wantProxy, wantErr := netproxy.Proxy(req)
 	if (gotErr != nil) != (wantErr != nil) || fmtURL(gotProxy) != fmtURL(wantProxy) {
 		t.Fatalf("system proxy mismatch vs mygo netproxy.Proxy: got=(%v,%v) want=(%v,%v)", gotProxy, gotErr, wantProxy, wantErr)

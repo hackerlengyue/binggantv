@@ -20,6 +20,19 @@ func findModelSpec(t *testing.T, models []ASRModelSpec, id string) ASRModelSpec 
 	return ASRModelSpec{}
 }
 
+// builtinModel returns the built-in catalog entry for id so tests never depend
+// on the declaration order (APTV lists english before mandarin).
+func builtinModel(t *testing.T, id string) asrModel {
+	t.Helper()
+	for _, m := range builtinASRModels {
+		if m.id == id {
+			return m
+		}
+	}
+	t.Fatalf("builtin ASR model %q not found", id)
+	return asrModel{}
+}
+
 func TestDeleteASRModelInstalledAndIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("KANKAN_ASR_MODEL_DIR", dir)

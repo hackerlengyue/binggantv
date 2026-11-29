@@ -26,6 +26,16 @@ import (
 	"kankan/internal/store"
 )
 
+func TestMain(m *testing.M) {
+	// Pin root UI interaction tests to Simplified Chinese so default "跟随系统"
+	// resolution stays deterministic on English/non-Chinese CI runners (e.g. LANG=en_US.UTF-8).
+	// Individual multi-language UI tests explicitly set a.settings.language, and locale
+	// auto-detection is tested directly in internal/i18n.
+	_ = os.Setenv("LC_ALL", "zh_CN.UTF-8")
+	_ = os.Setenv("LANG", "zh_CN.UTF-8")
+	os.Exit(m.Run())
+}
+
 func openMemoryStore(t *testing.T) *store.Store {
 	t.Helper()
 	st, err := store.Open(":memory:")
@@ -882,14 +892,15 @@ func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
 		t.Fatalf("expected deduplicated history length 1, got %d", len(a.quickPlayHistory))
 	}
 
-	// Same URL & options with a DIFFERENT display name must be preserved as a separate history entry.
+	// APTV Ch. 3.5: same URL & options under a different display name deduplicates via
+	// URL-normalized Fingerprint and updates the existing entry's display name.
 	a.quickPlayName = "测试频道 备用名称"
 	a.submitQuickPlayNetwork()
-	if len(a.quickPlayHistory) != 2 {
-		t.Fatalf("expected distinct display names preserved in history, got %d", len(a.quickPlayHistory))
+	if len(a.quickPlayHistory) != 1 || a.quickPlayHistory[0].Name != "测试频道 备用名称" {
+		t.Fatalf("expected URL-normalized fingerprint dedupe updating name, got len=%d first=%+v", len(a.quickPlayHistory), a.quickPlayHistory)
 	}
 
-	// Add a third record with EMPTY headers/proxies, then verify 填入 clears stale headers/proxies.
+	// Add a second record with EMPTY headers/proxies, then verify 填入 clears stale headers/proxies.
 	a.quickPlayURL = "http://live.example/2.m3u8"
 	a.quickPlayName = "纯净流"
 	a.quickPlayUA = ""
@@ -897,8 +908,8 @@ func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
 	a.quickPlayHTTPProxy = ""
 	a.quickPlaySOCKS5Proxy = ""
 	a.submitQuickPlayNetwork()
-	if len(a.quickPlayHistory) != 3 {
-		t.Fatalf("expected 3 history items, got %d", len(a.quickPlayHistory))
+	if len(a.quickPlayHistory) != 2 {
+		t.Fatalf("expected 2 history items, got %d", len(a.quickPlayHistory))
 	}
 
 	// Pollute form with stale proxy, then click 填入 on first row ("纯净流").
@@ -1461,6 +1472,8 @@ func TestBatchChannelAddPreservesLiveSelectionAndRunsOffUIThread(t *testing.T) {
 	if selectedCount != 1 {
 		t.Fatalf("expected exactly 1 selected config in SQLite, got %d", selectedCount)
 	}
+	// Inactive configs load as lightweight summaries at startup and hydrate channels on demand.
+	a2.ensureConfigChannelsLoaded("cfg-a")
 	if len(a2.findConfigByID("cfg-a").Channels) != 20000 {
 		t.Fatalf("expected 20000 persisted channels on cfg-a, got %d", len(a2.findConfigByID("cfg-a").Channels))
 	}
@@ -2260,16 +2273,19 @@ func TestRound7MergeCreationCASLogoPreservationMinSizeModalAndFastRefresh(t *tes
 	}
 
 	a.refreshConfigAsync(a.findConfigByID(bigMerge.ID))
-	select {
-	case fn := <-dispatchCh:
-		start := time.Now()
-		fn()
-		uiElapsed := time.Since(start)
-		if uiElapsed > 20*time.Millisecond {
-			t.Fatalf("large merge refresh UI callback blocked for %v; reconcile/marshal/commit must run off UI thread", uiElapsed)
+	deadline := time.After(15 * time.Second)
+	for a.busyMessage != "" {
+		select {
+		case fn := <-dispatchCh:
+			start := time.Now()
+			fn()
+			uiElapsed := time.Since(start)
+			if uiElapsed > 20*time.Millisecond {
+				t.Fatalf("large merge refresh UI callback blocked for %v; reconcile/marshal/commit must run off UI thread", uiElapsed)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for large merge refresh")
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for large merge refresh")
 	}
 	if len(a.findConfigByID(bigMerge.ID).Channels) != 50000 || a.busyMessage != "" {
 		t.Fatalf("large merge refresh did not complete cleanly: len=%d busy=%q", len(a.findConfigByID(bigMerge.ID).Channels), a.busyMessage)
@@ -2458,12 +2474,23 @@ func TestRound8HeadersXtreamTvgIDMergeDropAndZeroAllocRefresh(t *testing.T) {
 	}
 
 	// While callback is paused, save the open edit for removed Ch-0: CAS conflict reloads rev 2 into memory.
+	// Revisions now come from one persistent monotonic sequence (a restored config must
+	// allocate above every previously issued rev), so the committed revision is captured
+	// from SQLite instead of assuming a per-config 1,2,3… count.
+	revBeforeEdit := liveBig.Rev
+	wantRev, err := st.GetConfigRev("big-rem")
+	if err != nil {
+		t.Fatalf("GetConfigRev big-rem: %v", err)
+	}
+	if wantRev <= revBeforeEdit {
+		t.Fatalf("paused refresh committed no new revision: before=%d sqlite=%d", revBeforeEdit, wantRev)
+	}
 	a.saveEditedChannel()
 	if !a.editChModalOpen || a.editChError == "" {
 		t.Fatalf("expected edit of removed channel to fail cleanly, open=%v err=%q", a.editChModalOpen, a.editChError)
 	}
-	if liveBig.Rev != 2 || len(liveBig.Channels) != 49999 {
-		t.Fatalf("expected failed edit to have reloaded rev 2 (49999 channels), got rev=%d len=%d", liveBig.Rev, len(liveBig.Channels))
+	if liveBig.Rev != wantRev || len(liveBig.Channels) != 49999 {
+		t.Fatalf("expected failed edit to have reloaded rev %d (49999 channels), got rev=%d len=%d", wantRev, liveBig.Rev, len(liveBig.Channels))
 	}
 
 	// Resume the paused refresh callback: memory already holds rev 2, so callback must do O(1) work with tiny allocs!
@@ -2475,7 +2502,7 @@ func TestRound8HeadersXtreamTvgIDMergeDropAndZeroAllocRefresh(t *testing.T) {
 	if allocDelta > 1<<20 {
 		t.Fatalf("paused refresh callback redundantly decoded/normalized rev 2 on UI thread: allocated %d bytes (> 1 MiB)", allocDelta)
 	}
-	if a.busyMessage != "" || liveBig.Rev != 2 || len(liveBig.Channels) != 49999 {
-		t.Fatalf("unexpected state after resumed callback: busy=%q rev=%d len=%d", a.busyMessage, liveBig.Rev, len(liveBig.Channels))
+	if a.busyMessage != "" || liveBig.Rev != wantRev || len(liveBig.Channels) != 49999 {
+		t.Fatalf("unexpected state after resumed callback: busy=%q rev=%d wantRev=%d len=%d", a.busyMessage, liveBig.Rev, wantRev, len(liveBig.Channels))
 	}
 }

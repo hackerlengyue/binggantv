@@ -330,6 +330,7 @@ func TestRound54ModalsStalkerAdvancedSettings(t *testing.T) {
 	a.formHeaders = "X-Stalker-Auth: secret-42"
 	a.formEPGURL = "https://epg.example/stalker.xml"
 	a.formProxyChoice = "px-r54-stalker"
+	a.formFetchWithHeaders = true
 
 	a.submitStalkerConfig()
 	drainDispatchUntil(t, work, 5*time.Second, func() bool {

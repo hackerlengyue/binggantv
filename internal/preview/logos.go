@@ -1,6 +1,7 @@
 package preview
 
 import (
+	"container/list"
 	"image"
 	_ "image/png"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 )
 
@@ -28,24 +30,43 @@ const (
 // LogoResolver resolves built-in channel logo PNGs by normalized channel name (APTV Ch. 13.5).
 // Supports both normal dark-friendly assets (`CCTV1.png`) and light-mode variants (`CCTV1-light.png`).
 type LogoResolver struct {
-	indexOnce sync.Once
-	decodeMu  sync.Mutex // serializes cold decodes of the same asset
-	mu        sync.RWMutex
-	normal    map[string]string // normalized key -> path
-	light     map[string]string // normalized key -> path (-light variant)
-	decoded   map[string]image.Image
+	decodeMu sync.Mutex // serializes cold decodes of the same asset
+	mu       sync.RWMutex
+	normal   map[string]string // normalized key -> path
+	light    map[string]string // normalized key -> path (-light variant)
+	hashed   map[string]string // custom-logo hash stem ("h~...") -> path
+	decoded  map[string]image.Image
 	// decodedBytes approximates the memory held by decoded, in RGBA bytes.
 	decodedBytes int64
-	dirs         []string
+	// lru orders decoded cache keys by recency (front = most recently used)
+	// and lruIndex maps a cached path to its element, so budget enforcement
+	// evicts only the coldest logos in O(1) instead of clearing the whole
+	// cache and forcing every visible logo to decode again.
+	lru      *list.List
+	lruIndex map[string]*list.Element
+	dirs     []string
+	// gen is bumped by Reload. A cold decode captures it while holding mu just
+	// before reading the file and only publishes its result while the captured
+	// generation is still current, so a decode that opened a logo file which was
+	// then replaced (and Reloaded) cannot repopulate the cleared cache with the
+	// stale image. Guarded by mu.
+	gen uint64
+	// testBeforeStoreDecoded runs between a successful decode and the cache
+	// publication so tests can interleave a Reload with an in-flight decode.
+	testBeforeStoreDecoded func()
+	// indexed is set once the filename index has been published. It is atomic
+	// so UI render passes can ask whether a non-blocking lookup is possible
+	// without waiting on a concurrent Index scan.
+	indexed atomic.Bool
 }
 
 // DefaultLogoDirs returns standard search paths for built-in channel logos.
 func DefaultLogoDirs() []string {
 	var dirs []string
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
-		dirs = append(dirs, filepath.Join(cfgDir, "kankan", "logos"))
+	if dir, err := DefaultCustomLogoDir(); err == nil && dir != "" {
+		dirs = append(dirs, dir)
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := executablePathFn(); err == nil {
 		dirs = append(dirs, filepath.Join(filepath.Dir(exe), "resources", "logos"))
 	}
 	dirs = append(dirs, filepath.Join("resources", "logos"))
@@ -62,62 +83,102 @@ func NewLogoResolver(dirs ...string) *LogoResolver {
 		dirs = DefaultLogoDirs()
 	}
 	return &LogoResolver{
-		normal:  make(map[string]string),
-		light:   make(map[string]string),
-		decoded: make(map[string]image.Image),
-		dirs:    append([]string(nil), dirs...),
+		normal:   make(map[string]string),
+		light:    make(map[string]string),
+		hashed:   make(map[string]string),
+		decoded:  make(map[string]image.Image),
+		lru:      list.New(),
+		lruIndex: make(map[string]*list.Element),
+		dirs:     append([]string(nil), dirs...),
 	}
 }
 
-// Index scans configured directories once to build the filename index.
-// Concurrent callers block until the scan completes, so a lazy resolver never observes
-// a partially built (empty) index and reports a false miss.
-func (r *LogoResolver) Index() {
-	r.indexOnce.Do(func() {
-		r.mu.RLock()
-		dirs := append([]string(nil), r.dirs...)
-		r.mu.RUnlock()
+// IsIndexed reports whether the filename index has been published, so a
+// non-blocking lookup (GetCachedImage) can resolve a channel to an asset path.
+// It never triggers or waits for a scan.
+func (r *LogoResolver) IsIndexed() bool {
+	return r.indexed.Load()
+}
 
-		normMap := make(map[string]string, 512)
-		lightMap := make(map[string]string, 128)
-		for _, dir := range dirs {
-			entries, err := os.ReadDir(dir)
-			if err != nil {
+// Index scans configured directories once to build the filename index. Concurrent callers block
+// until the scan completes, so a lazy resolver never observes a partially built (empty) index and
+// reports a false miss. Use Reload to pick up logo files added after the first scan.
+func (r *LogoResolver) Index() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.indexed.Load() {
+		return
+	}
+	r.scanLocked()
+}
+
+// scanLocked rebuilds the normal/light filename indexes from r.dirs. Caller must hold r.mu.
+func (r *LogoResolver) scanLocked() {
+	normMap := make(map[string]string, 512)
+	lightMap := make(map[string]string, 128)
+	hashedMap := make(map[string]string, 8)
+	for _, dir := range r.dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
 				continue
 			}
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
+			name := e.Name()
+			if !strings.HasSuffix(strings.ToLower(name), ".png") {
+				continue
+			}
+			base := name[:len(name)-4]
+			full := filepath.Join(dir, name)
+			// Imported custom logos with names that cannot be embedded verbatim
+			// are stored under a deterministic hash stem; index those by their
+			// exact stem so two distinct channel names never collapse together.
+			if isCustomLogoHashStem(base) {
+				if _, exists := hashedMap[base]; !exists {
+					hashedMap[base] = full
 				}
-				name := e.Name()
-				if !strings.HasSuffix(strings.ToLower(name), ".png") {
-					continue
-				}
-				base := name[:len(name)-4]
-				full := filepath.Join(dir, name)
-				if strings.HasSuffix(strings.ToLower(base), "-light") {
-					key := NormalizeLogoKey(base[:len(base)-len("-light")])
-					if key != "" {
-						if _, exists := lightMap[key]; !exists {
-							lightMap[key] = full
-						}
-					}
-					continue
-				}
-				key := NormalizeLogoKey(base)
+				continue
+			}
+			if strings.HasSuffix(strings.ToLower(base), "-light") {
+				key := NormalizeLogoKey(base[:len(base)-len("-light")])
 				if key != "" {
-					if _, exists := normMap[key]; !exists {
-						normMap[key] = full
+					if _, exists := lightMap[key]; !exists {
+						lightMap[key] = full
 					}
+				}
+				continue
+			}
+			key := NormalizeLogoKey(base)
+			if key != "" {
+				if _, exists := normMap[key]; !exists {
+					normMap[key] = full
 				}
 			}
 		}
+	}
+	r.normal = normMap
+	r.light = lightMap
+	r.hashed = hashedMap
+	r.indexed.Store(true)
+}
 
-		r.mu.Lock()
-		r.normal = normMap
-		r.light = lightMap
-		r.mu.Unlock()
-	})
+// Reload re-scans the configured directories and clears the decoded-image cache, so logos
+// imported or deleted at runtime become visible without restarting the app. It
+// also bumps the resolver generation, which invalidates any decode that already
+// read a now-replaced logo file and has not published its result yet.
+func (r *LogoResolver) Reload() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gen++
+	clear(r.decoded)
+	r.decodedBytes = 0
+	if r.lru != nil {
+		r.lru.Init()
+	}
+	r.lruIndex = make(map[string]*list.Element)
+	r.scanLocked()
 }
 
 // Count returns total indexed built-in logo assets.
@@ -125,7 +186,7 @@ func (r *LogoResolver) Count() int {
 	r.Index()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.normal) + len(r.light)
+	return len(r.normal) + len(r.light) + len(r.hashed)
 }
 
 // ResolvePath finds the best matching local logo PNG path for channelName.
@@ -137,12 +198,30 @@ func (r *LogoResolver) ResolvePath(channelName string, lightTheme bool) string {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	return r.resolvePathLocked(key, lightTheme)
+}
+
+// resolvePathLocked resolves an already-normalized channel key to its best
+// matching asset path without touching the filesystem. Caller must hold r.mu.
+func (r *LogoResolver) resolvePathLocked(key string, lightTheme bool) string {
+	stem := customLogoStem(key)
+	hashedStem := ""
+	lookupKey := stem
+	if isCustomLogoHashStem(stem) {
+		hashedStem = stem
+		lookupKey = key
+	}
 	if lightTheme {
 		if p, ok := r.light[key]; ok {
 			return p
 		}
 	}
-	if p, ok := r.normal[key]; ok {
+	if hashedStem != "" {
+		if p, ok := r.hashed[hashedStem]; ok {
+			return p
+		}
+	}
+	if p, ok := r.normal[lookupKey]; ok {
 		return p
 	}
 	if p, ok := r.light[key]; ok {
@@ -151,15 +230,50 @@ func (r *LogoResolver) ResolvePath(channelName string, lightTheme bool) string {
 	return ""
 }
 
+// GetCachedImage is the non-blocking render-path lookup: it resolves an
+// already-indexed channel to its asset path and serves a decoded image only
+// when it is already in memory. It never calls Index() itself, never performs
+// os.Stat/os.Open/image.Decode, and answers immediately before the index is
+// published, so a UI pass may call it for every visible card every frame.
+// (A caller that runs Index concurrently still serializes on the resolver lock
+// for the duration of that one scan.)
+//
+// Returns hit=true with the cached image; otherwise it returns the indexed
+// asset path (or "" when nothing matches) so the caller can dispatch
+// DecodeLogoAtPath or ResolveOrGenerateBadge on a background worker. Before the
+// index is published it returns (nil, "", false) rather than reporting a false
+// miss.
+func (r *LogoResolver) GetCachedImage(channelName string, lightTheme bool) (image.Image, string, bool) {
+	key := NormalizeLogoKey(channelName)
+	if key == "" || !r.indexed.Load() {
+		return nil, "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.resolvePathLocked(key, lightTheme)
+	if p == "" {
+		return nil, "", false
+	}
+	img, ok := r.decoded[p]
+	if !ok {
+		return nil, p, false
+	}
+	r.touchLocked(p)
+	return img, p, true
+}
+
 // ResolveImage resolves and decodes the built-in logo image (cached in memory).
 func (r *LogoResolver) ResolveImage(channelName string, lightTheme bool) (image.Image, bool) {
 	p := r.ResolvePath(channelName, lightTheme)
 	if p == "" {
 		return nil, false
 	}
-	r.mu.RLock()
+	r.mu.Lock()
 	img, ok := r.decoded[p]
-	r.mu.RUnlock()
+	if ok {
+		r.touchLocked(p)
+	}
+	r.mu.Unlock()
 	if ok {
 		return img, true
 	}
@@ -168,9 +282,15 @@ func (r *LogoResolver) ResolveImage(channelName string, lightTheme bool) (image.
 	// first decode instead of reading and allocating it independently, then hit the cache.
 	r.decodeMu.Lock()
 	defer r.decodeMu.Unlock()
-	r.mu.RLock()
+	r.mu.Lock()
 	img, ok = r.decoded[p]
-	r.mu.RUnlock()
+	if ok {
+		r.touchLocked(p)
+	}
+	// Capture the generation alongside the path: the caller about to read the
+	// file must know which Reload epoch that read belongs to.
+	gen := r.gen
+	r.mu.Unlock()
 	if ok {
 		return img, true
 	}
@@ -178,8 +298,25 @@ func (r *LogoResolver) ResolveImage(channelName string, lightTheme bool) (image.
 	if !ok {
 		return nil, false
 	}
-	r.storeDecoded(p, img)
+	if r.testBeforeStoreDecoded != nil {
+		r.testBeforeStoreDecoded()
+	}
+	// A Reload that ran while the file was being decoded owns the cache now: the
+	// bytes just decoded may belong to the logo it replaced, so hand them to this
+	// caller but never publish them under the new generation.
+	r.storeDecodedIfGen(p, img, gen)
 	return img, true
+}
+
+// DecodeLogoAtPath decodes a logo PNG with the same size/dimension guards as
+// ResolveImage, without consulting or populating the resolver's index or
+// decoded cache. UI code hands a path obtained from GetCachedImage to a
+// background goroutine and decodes it there.
+func DecodeLogoAtPath(path string) (image.Image, bool) {
+	if strings.TrimSpace(path) == "" {
+		return nil, false
+	}
+	return decodeLogoAsset(path)
 }
 
 // decodeLogoAsset loads a logo with hard bounds on file size and decoded dimensions so a
@@ -224,22 +361,93 @@ func logoImageBytes(img image.Image) int64 {
 	return int64(b.Dx()) * int64(b.Dy()) * 4
 }
 
+// ensureLRULocked lazily builds the recency list/index (zero-value resolvers
+// and resolvers created before the LRU existed still work). Caller holds r.mu.
+func (r *LogoResolver) ensureLRULocked() {
+	if r.lru == nil {
+		r.lru = list.New()
+	}
+	if r.lruIndex == nil {
+		r.lruIndex = make(map[string]*list.Element, len(r.decoded))
+		for path := range r.decoded {
+			r.lruIndex[path] = r.lru.PushBack(path)
+		}
+	}
+}
+
+// touchLocked moves path to the most-recently-used end of the LRU. Caller holds r.mu.
+func (r *LogoResolver) touchLocked(path string) {
+	r.ensureLRULocked()
+	if el, ok := r.lruIndex[path]; ok {
+		r.lru.MoveToFront(el)
+		return
+	}
+	r.lruIndex[path] = r.lru.PushFront(path)
+}
+
+// removeDecodedLocked evicts one decoded entry and its accounting. Caller holds r.mu.
+func (r *LogoResolver) removeDecodedLocked(path string) {
+	if img, ok := r.decoded[path]; ok {
+		r.decodedBytes -= logoImageBytes(img)
+		delete(r.decoded, path)
+	}
+	if r.lruIndex != nil {
+		if el, ok := r.lruIndex[path]; ok {
+			r.lru.Remove(el)
+			delete(r.lruIndex, path)
+		}
+	}
+}
+
 // storeDecoded inserts a decoded logo while keeping both the entry count and the
-// approximate memory footprint bounded; the whole cache is dropped when either budget
-// is exceeded so large logo packs cannot grow memory without limit.
+// approximate memory footprint bounded. On overflow it evicts the least recently
+// used entries one by one (O(1) each) instead of clearing the whole cache, so
+// logos currently visible on screen stay resident and never thrash.
 func (r *LogoResolver) storeDecoded(path string, img image.Image) {
-	size := logoImageBytes(img)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.storeDecodedLocked(path, img)
+}
+
+// storeDecodedIfGen publishes a decoded logo only when no Reload ran since gen
+// was captured. Otherwise the decoded bytes may belong to a logo file that has
+// already been replaced, and inserting them would serve the stale image for the
+// rest of the process even though Reload cleared the cache.
+func (r *LogoResolver) storeDecodedIfGen(path string, img image.Image, gen uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gen != gen {
+		return
+	}
+	r.storeDecodedLocked(path, img)
+}
+
+// storeDecodedLocked is storeDecoded's body. Caller must hold r.mu.
+func (r *LogoResolver) storeDecodedLocked(path string, img image.Image) {
+	size := logoImageBytes(img)
+	if r.decoded == nil {
+		r.decoded = make(map[string]image.Image)
+	}
 	if old, ok := r.decoded[path]; ok {
 		r.decodedBytes -= logoImageBytes(old)
 	}
-	if len(r.decoded) >= maxDecodedLogos || r.decodedBytes+size > maxDecodedLogoBytes {
-		clear(r.decoded)
-		r.decodedBytes = 0
-	}
 	r.decoded[path] = img
 	r.decodedBytes += size
+	r.touchLocked(path)
+	for len(r.decoded) > maxDecodedLogos || r.decodedBytes > maxDecodedLogoBytes {
+		oldest := r.lru.Back()
+		if oldest == nil {
+			break
+		}
+		oldPath, _ := oldest.Value.(string)
+		// Keep the entry just stored even when a single image alone reaches the
+		// byte budget: the decode guards already cap one image at that size, and
+		// dropping it would force an immediate re-decode of a visible logo.
+		if oldPath == path {
+			break
+		}
+		r.removeDecodedLocked(oldPath)
+	}
 }
 
 // NormalizeLogoKey normalizes a channel display name into its canonical logo lookup key:

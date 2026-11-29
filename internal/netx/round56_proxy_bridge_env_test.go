@@ -1041,7 +1041,6 @@ func readRound56StatusInto(t *testing.T, br *bufio.Reader, head *bytes.Buffer) s
 	}
 }
 
-
 // ---------------------------------------------------------------------------
 // proxy_bridge.go: header caps, concurrency, idempotent Close, nil routeFunc
 // ---------------------------------------------------------------------------

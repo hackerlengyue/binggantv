@@ -53,11 +53,18 @@ type TranslatorConfig struct {
 	HasCustomGoogle    bool
 	DeepLAuthKey       string
 	DeepLEndpoint      string
+	// DeepLCustom selects the user's own DeepL key/endpoint. When false (the
+	// default) an empty DeepLAuthKey keeps using the keyless DeepL web
+	// fallback; a configured key still takes the documented REST path.
+	DeepLCustom        bool
 	TencentSecretID    string
 	TencentSecretKey   string
 	TencentRegion      string
 	MTranServerBaseURL string
 	MTranServerAPIKey  string
+	// MTranCustom selects a user-hosted MTranServer. When false (the default)
+	// an empty MTranServerBaseURL uses the built-in https://mt.aptv.app.
+	MTranCustom        bool
 	LLMBaseURL         string
 	LLMAPIKey          string
 	LLMModel           string
@@ -92,12 +99,21 @@ type TranslatorConfig struct {
 
 type translatorProxyCtxKey struct{}
 
-func withTranslatorProxy(ctx context.Context, cfg source.ProxyConfig) context.Context {
-	return context.WithValue(ctx, translatorProxyCtxKey{}, cfg)
+// translatorProxySettings carries one request's proxy policy together with the
+// Translator's cached custom-proxy client, so providerHTTP never rebuilds an
+// http.Transport per translated subtitle line.
+type translatorProxySettings struct {
+	config source.ProxyConfig
+	client *http.Client
+	err    error
 }
 
-func translatorProxyFromContext(ctx context.Context) (source.ProxyConfig, bool) {
-	v, ok := ctx.Value(translatorProxyCtxKey{}).(source.ProxyConfig)
+func withTranslatorProxy(ctx context.Context, settings translatorProxySettings) context.Context {
+	return context.WithValue(ctx, translatorProxyCtxKey{}, settings)
+}
+
+func translatorProxyFromContext(ctx context.Context) (translatorProxySettings, bool) {
+	v, ok := ctx.Value(translatorProxyCtxKey{}).(translatorProxySettings)
 	return v, ok
 }
 
@@ -106,9 +122,76 @@ var (
 	ErrTranslationRecentlyFailed    = errors.New("translation recently failed; retry after the failure cache expires")
 )
 
+// TranslationErrorCode enumerates the SubtitleTranslator.TranslationRequestError
+// branches APTV reports. Values are stable strings suitable for UI switches.
+type TranslationErrorCode string
+
+const (
+	TransErrMissingAPIKey        TranslationErrorCode = "missingAPIKey"
+	TransErrMissingCredentials   TranslationErrorCode = "missingCredentials"
+	TransErrInvalidEndpoint      TranslationErrorCode = "invalidEndpoint"
+	TransErrInvalidResponse      TranslationErrorCode = "invalidResponse"
+	TransErrRateLimited          TranslationErrorCode = "rateLimited"
+	TransErrGoogleWebRateLimited TranslationErrorCode = "googleWebRateLimited"
+	TransErrTimeout              TranslationErrorCode = "timeout"
+	TransErrNetworkError         TranslationErrorCode = "networkError"
+	TransErrHTTPStatus           TranslationErrorCode = "httpStatus"
+	TransErrAuthFailed           TranslationErrorCode = "authFailed"
+	TransErrQuotaExceeded        TranslationErrorCode = "quotaExceeded"
+	TransErrSystemUnavailable    TranslationErrorCode = "systemUnavailable"
+)
+
+// TranslationRequestError is the typed provider failure APTV surfaces instead
+// of one generic message. Code names the branch, Message carries the
+// user-facing guidance, and Err preserves the wrapped cause for errors.Is.
+type TranslationRequestError struct {
+	Code       TranslationErrorCode
+	Provider   Provider
+	StatusCode int
+	Message    string
+	Err        error
+}
+
+func (e *TranslationRequestError) Error() string {
+	if e == nil {
+		return ""
+	}
+	message := e.Message
+	if message == "" {
+		message = "translation request failed"
+	}
+	if e.Err != nil {
+		return message + ": " + e.Err.Error()
+	}
+	return message
+}
+
+func (e *TranslationRequestError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// translationStatusErrorCode maps an HTTP status onto APTV's error branches so
+// callers can react to auth, quota, and rate-limit failures separately.
+func translationStatusErrorCode(status int) TranslationErrorCode {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return TransErrAuthFailed
+	case http.StatusPaymentRequired:
+		return TransErrQuotaExceeded
+	case http.StatusTooManyRequests:
+		return TransErrRateLimited
+	default:
+		return TransErrHTTPStatus
+	}
+}
+
 const (
 	failureCacheTTL     = 30 * time.Second
 	maxCacheEntries     = 4096
+	cacheEvictionRatio  = 4 // evict the oldest 25% instead of the whole cache
 	maxContextLines     = 20
 	defaultContextLines = 5
 )
@@ -141,9 +224,16 @@ type Translator struct {
 	config        TranslatorConfig
 	configVersion uint64
 	cache         map[string]string
+	cacheOrder    []string // insertion order of cache keys, for age-based eviction
 	failureCache  map[string]time.Time
 	inFlight      map[string]*inFlightCall
 	edge          *edgeTokenCache
+
+	// customProxyClient is built once per configuration and reused by every
+	// request; UpdateConfig and Close release the previous client's idle
+	// connections.
+	customProxyClient *http.Client
+	customProxyErr    error
 }
 
 type inFlightCall struct {
@@ -169,15 +259,58 @@ func (t *Translator) ConfigVersion() uint64 {
 
 // UpdateConfig invalidates cached translations, failures, and Edge credentials.
 // Calls already in progress may complete against their original configuration.
+// A custom proxy client is rebuilt here (never per request) and the previous
+// client's idle connections are closed.
 func (t *Translator) UpdateConfig(config TranslatorConfig) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.config = normalizeConfig(config)
 	t.configVersion++
 	t.cache = make(map[string]string)
+	t.cacheOrder = nil
 	t.failureCache = make(map[string]time.Time)
 	t.inFlight = make(map[string]*inFlightCall)
 	t.edge = &edgeTokenCache{gate: make(chan struct{}, 1)}
+	previous := t.customProxyClient
+	t.customProxyClient, t.customProxyErr = newCustomProxyClient(t.config)
+	if previous != nil && previous != t.customProxyClient {
+		previous.CloseIdleConnections()
+	}
+}
+
+// newCustomProxyClient builds the pooled client for a custom proxy setting.
+// A nil client with a nil error means no custom proxy is configured.
+func newCustomProxyClient(config TranslatorConfig) (*http.Client, error) {
+	if !config.UseCustomProxy {
+		return nil, nil
+	}
+	client, err := source.NewHTTPClient(15*time.Second, source.ProxyConfig{
+		UseCustomProxy:  true,
+		CustomProxyType: config.CustomProxyType,
+		CustomProxyAddr: config.CustomProxyAddr,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("invalid translation proxy: %w", err)
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return client, nil
+}
+
+// Close releases idle connections held by the cached custom-proxy client while
+// keeping the client itself reusable. The Translator can keep translating
+// afterwards: the next request reuses the same pooled client (or the settings
+// configured by the last UpdateConfig), so closing sockets never breaks a
+// custom-proxy configuration.
+func (t *Translator) Close() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	client := t.customProxyClient
+	t.mu.Unlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 }
 
 func normalizeConfig(config TranslatorConfig) TranslatorConfig {
@@ -218,7 +351,12 @@ func (c TranslatorConfig) resolved() (TranslatorConfig, error) {
 		c.Provider = ProviderGoogle
 		c.HasCustomGoogle = false
 	default:
-		return c, ErrSystemTranslationUnavailable
+		return c, &TranslationRequestError{
+			Code:     TransErrSystemUnavailable,
+			Provider: ProviderSystem,
+			Message:  "系统翻译不可用",
+			Err:      ErrSystemTranslationUnavailable,
+		}
 	}
 	return c, nil
 }
@@ -257,6 +395,7 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 	}
 
 	version := t.configVersion
+	proxyClient, proxyErr := t.customProxyClient, t.customProxyErr
 	call := t.inFlight[key]
 	if call == nil {
 		// A subscriber cancellation only stops the request once all subscribers
@@ -264,7 +403,7 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 		requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &inFlightCall{done: make(chan struct{}), cancel: cancel}
 		t.inFlight[key] = call
-		go t.translateShared(requestCtx, call, version, config, t.edge, text, key)
+		go t.translateShared(requestCtx, call, version, config, t.edge, proxyClient, proxyErr, text, key)
 	}
 	call.waiters++
 	t.mu.Unlock()
@@ -286,19 +425,16 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 	}
 }
 
-func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, version uint64, config TranslatorConfig, edge *edgeTokenCache, text, key string) {
+func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, version uint64, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, text, key string) {
 	defer call.cancel()
-	call.result, call.err = requestTranslation(ctx, config, edge, text, key)
+	call.result, call.err = requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, key)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.configVersion == version && t.inFlight[key] == call {
 		delete(t.inFlight, key)
 		if call.err == nil {
-			if len(t.cache) >= maxCacheEntries {
-				clear(t.cache)
-			}
-			t.cache[key] = call.result
+			t.cacheTranslationLocked(key, call.result)
 		} else if ctx.Err() == nil {
 			now := time.Now()
 			if len(t.failureCache) >= maxCacheEntries {
@@ -316,11 +452,39 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 	close(call.done)
 }
 
+// cacheTranslationLocked stores a translation and evicts the oldest quarter of
+// the cache when it is full. A full clear would reprocess every visible
+// subtitle at once; age-based eviction keeps the popular recent tail.
+func (t *Translator) cacheTranslationLocked(key, value string) {
+	if len(t.cache) >= maxCacheEntries {
+		t.evictOldestCacheLocked(len(t.cache) / cacheEvictionRatio)
+	}
+	if _, exists := t.cache[key]; !exists {
+		t.cacheOrder = append(t.cacheOrder, key)
+	}
+	t.cache[key] = value
+}
+
+func (t *Translator) evictOldestCacheLocked(count int) {
+	if count < 1 {
+		count = 1
+	}
+	if count > len(t.cacheOrder) {
+		count = len(t.cacheOrder)
+	}
+	for _, key := range t.cacheOrder[:count] {
+		delete(t.cache, key)
+	}
+	remaining := copy(t.cacheOrder, t.cacheOrder[count:])
+	t.cacheOrder = t.cacheOrder[:remaining]
+}
+
 // TestConnection sends an uncached English sample to the configured provider.
 func (t *Translator) TestConnection(ctx context.Context) (latency time.Duration, sample string, err error) {
 	start := time.Now()
 	t.mu.Lock()
 	config, edge := normalizeConfig(t.config), t.edge
+	proxyClient, proxyErr := t.customProxyClient, t.customProxyErr
 	t.mu.Unlock()
 	config, err = config.resolved()
 	if err != nil {
@@ -329,16 +493,20 @@ func (t *Translator) TestConnection(ctx context.Context) (latency time.Duration,
 
 	const text = "Hello world"
 	config.SourceLang = "en"
-	sample, err = requestTranslation(ctx, config, edge, text, llmUserMessage(config, text, nil, MediaContext{}))
+	sample, err = requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, llmUserMessage(config, text, nil, MediaContext{}))
 	return time.Since(start), sample, err
 }
 
-func requestTranslation(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, text, llmMessage string) (string, error) {
-	ctx = withTranslatorProxy(ctx, source.ProxyConfig{
-		UseSystemProxy:  !config.DisableSystemProxy,
-		UseCustomProxy:  config.UseCustomProxy,
-		CustomProxyType: config.CustomProxyType,
-		CustomProxyAddr: config.CustomProxyAddr,
+func requestTranslation(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, text, llmMessage string) (string, error) {
+	ctx = withTranslatorProxy(ctx, translatorProxySettings{
+		config: source.ProxyConfig{
+			UseSystemProxy:  !config.DisableSystemProxy,
+			UseCustomProxy:  config.UseCustomProxy,
+			CustomProxyType: config.CustomProxyType,
+			CustomProxyAddr: config.CustomProxyAddr,
+		},
+		client: proxyClient,
+		err:    proxyErr,
 	})
 	var result string
 	var err error

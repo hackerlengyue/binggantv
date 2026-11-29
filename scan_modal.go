@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,44 +30,249 @@ import (
 
 const defaultScanMaxCandidates = 2000
 
+// scanStateMu serializes the scanner state the scan goroutine writes through a.dispatch
+// (progress and completion) and the UI thread reads while rendering. When no dispatcher is
+// wired, a.dispatch runs its closure inline, so those writes really happen on the scan
+// goroutine and would otherwise race every render pass.
+//
+// a.scanResults is published copy-on-write: writers store a freshly allocated slice and
+// never mutate a slice that was already published, so a snapshot may be iterated after the
+// lock is released.
+var scanStateMu sync.Mutex
+
+// scanStateSnapshot is the render-time view of the scanner, taken under scanStateMu.
+type scanStateSnapshot struct {
+	running   bool
+	err       string
+	phase     scan.Phase
+	total     int
+	completed int
+	found     int
+	results   []scan.Result
+	saving    bool
+}
+
+func (a *app) snapshotScanState() scanStateSnapshot {
+	var s scanStateSnapshot
+	scanStateMu.Lock()
+	s.running = a.scanRunning
+	s.err = a.scanErr
+	s.phase = a.scanPhase
+	s.total = a.scanTotal
+	s.completed = a.scanCompleted
+	s.found = a.scanFound
+	// Cap the published view: the scanner appends to the same backing array, so a capped
+	// snapshot can never observe a row published after this frame (elements below len are
+	// never mutated, and the writer keeps the spare capacity for amortized appends).
+	s.results = a.scanResults[:len(a.scanResults):len(a.scanResults)]
+	scanStateMu.Unlock()
+	s.saving = a.isScanSaving()
+	return s
+}
+
+// scanSeenIndexes maps each app to the candidate indexes already present in
+// a.scanResults. It is guarded by scanStateMu and reset whenever a scan starts or ends.
+// A per-hit linear scan of the result slice made publishing N reachable channels
+// O(N²); a set lookup keeps every hit O(1).
+var scanSeenIndexes = map[*app]map[int]struct{}{}
+
+// resetScanSeenLocked drops the dedup index. Callers hold scanStateMu.
+func (a *app) resetScanSeenLocked() {
+	delete(scanSeenIndexes, a)
+}
+
+// appendScanReachLocked publishes r once. New rows are appended to a.scanResults, whose
+// spare capacity is kept for amortized O(1) appends; only growth reallocates (and copies),
+// never each individual hit. Callers hold scanStateMu.
+func (a *app) appendScanReachLocked(r scan.Result) {
+	seen := scanSeenIndexes[a]
+	if seen == nil {
+		// Seed from rows a test or a previous writer already published, so a fresh map
+		// cannot introduce a duplicate of an existing index.
+		seen = make(map[int]struct{}, len(a.scanResults)+8)
+		for i := range a.scanResults {
+			seen[a.scanResults[i].Candidate.Index] = struct{}{}
+		}
+		scanSeenIndexes[a] = seen
+	}
+	if _, dup := seen[r.Candidate.Index]; dup {
+		return
+	}
+	seen[r.Candidate.Index] = struct{}{}
+	a.scanResults = append(a.scanResults, r)
+}
+
+// scanSnapshotCounters derives the found / failed / total triad from one snapshot. Both the
+// progress line and the summary strip call it, so they always report the same numbers. found
+// also counts published result rows, which keeps a fixture that only seeded results (no
+// progress counters) reporting its rows instead of a misleading zero.
+func scanSnapshotCounters(snap scanStateSnapshot) (found, failed, total int) {
+	found = max(snap.found, len(snap.results))
+	failed = max(0, snap.completed-found)
+	total = snap.total
+	return found, failed, total
+}
+
+// scanSummaryText renders the summary strip's three counters through the translated summary
+// phrase. The dictionaries spell the failure and total counts as literal zeros, so those two
+// counters are turned back into format verbs before formatting: every language keeps its
+// wording while the numbers stay live.
+func scanSummaryText(language string, found, failed, total int) string {
+	tmpl := i18n.T(language, "成功: %d  失败: 0  共: 0")
+	if strings.Count(tmpl, " 0") < 2 {
+		return fmt.Sprintf("%d / %d / %d", found, failed, total)
+	}
+	tmpl = strings.Replace(tmpl, " 0", " %d", 2)
+	return fmt.Sprintf(tmpl, found, failed, total)
+}
+
+// scanResultsHaveAudioLayout reports whether any published result carries a probed audio
+// layout, so the optional 音频 column only claims row width when it has something to show.
+func scanResultsHaveAudioLayout(results []scan.Result) bool {
+	for i := range results {
+		if strings.TrimSpace(results[i].Meta.AudioLayout) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) setScanErr(msg string) {
+	scanStateMu.Lock()
+	a.scanErr = msg
+	scanStateMu.Unlock()
+}
+
+// scanTemplateErrorText renders a template or candidate-cap failure with the scanner's
+// own 「备扫链接格式有误」 wording plus a localized reason (APTV Ch. 5.9.1). The inner
+// scan.ExpansionError text is English and never shown to the user.
+func scanTemplateErrorText(language string, err error) string {
+	base := i18n.T(language, "备扫链接格式有误")
+	var exp *scan.ExpansionError
+	if !errors.As(err, &exp) {
+		return base + "：" + err.Error()
+	}
+	var reason string
+	switch exp.Kind {
+	case scan.ExpansionTooManyCandidates:
+		reason = fmt.Sprintf(i18n.T(language, "候选地址数量超过上限（%d）"), exp.Limit)
+	case scan.ExpansionDescendingRange:
+		reason = i18n.T(language, "扫描区间的起止顺序有误")
+	default:
+		reason = i18n.T(language, "请填写包含区间如 (0-9) 或 (0-f) 的备扫链接模板")
+	}
+	return base + "：" + reason
+}
+
+// bumpScanWinGen invalidates the callbacks of the previous scan-window generation.
+func (a *app) bumpScanWinGen() {
+	scanStateMu.Lock()
+	a.scanWinGen++
+	scanStateMu.Unlock()
+}
+
+func (a *app) scanWinGeneration() uint64 {
+	scanStateMu.Lock()
+	gen := a.scanWinGen
+	scanStateMu.Unlock()
+	return gen
+}
+
+// Scan save ownership: each save claims a token, and only the save still holding that token
+// may clear the busy flag. An older save that completes after a newer one started therefore
+// cannot clear the newer save's busy state (and re-enable its buttons mid-write).
 var (
-	scanSavingMu   sync.Mutex
-	scanSavingApps = map[*app]bool{}
+	scanSavingMu    sync.Mutex
+	scanSaveTokens  = map[*app]uint64{}
+	scanSaveCounter uint64
 )
+
+// beginScanSave claims the app's save slot and returns this save's token, or 0 when a save
+// is already in flight.
+func (a *app) beginScanSave() uint64 {
+	scanSavingMu.Lock()
+	defer scanSavingMu.Unlock()
+	if scanSaveTokens[a] != 0 {
+		return 0
+	}
+	scanSaveCounter++
+	scanSaveTokens[a] = scanSaveCounter
+	return scanSaveCounter
+}
+
+// endScanSave releases the save slot only while token still owns it; a stale completion is
+// ignored.
+func (a *app) endScanSave(token uint64) {
+	if token == 0 {
+		return
+	}
+	scanSavingMu.Lock()
+	if scanSaveTokens[a] == token {
+		delete(scanSaveTokens, a)
+	}
+	scanSavingMu.Unlock()
+}
 
 func (a *app) isScanSaving() bool {
 	scanSavingMu.Lock()
-	v := scanSavingApps[a]
+	v := scanSaveTokens[a] != 0
 	scanSavingMu.Unlock()
 	return v
 }
 
-func (a *app) setScanSaving(v bool) {
-	scanSavingMu.Lock()
-	if v {
-		scanSavingApps[a] = true
-	} else {
-		delete(scanSavingApps, a)
+// isCurrentScanSave reports whether token still owns the app's save slot. Completion effects
+// (closing the scanner, reporting an error) belong only to that save.
+func (a *app) isCurrentScanSave(token uint64) bool {
+	if token == 0 {
+		return false
 	}
+	scanSavingMu.Lock()
+	current := scanSaveTokens[a]
+	scanSavingMu.Unlock()
+	return current == token
+}
+
+// resetScanSave abandons the save slot, e.g. when the scan modal reopens.
+func (a *app) resetScanSave() {
+	scanSavingMu.Lock()
+	delete(scanSaveTokens, a)
 	scanSavingMu.Unlock()
 }
 
 func (a *app) stopScanTool() {
-	if a.scanCancel != nil {
-		a.scanCancel()
-		a.scanCancel = nil
-	}
+	scanStateMu.Lock()
+	cancel := a.scanCancel
+	a.scanCancel = nil
 	a.scanRunning = false
-	a.setScanSaving(false)
+	a.resetScanSeenLocked()
+	scanStateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	// Save ownership is deliberately NOT released here: a save still writing owns its slot
+	// until its goroutine finishes, so a second save cannot start behind its back. The window
+	// generation is bumped instead, so a completion that lands after Stop applies no UI effect
+	// (it must not close a scanner the user has already moved on from).
+	a.bumpScanWinGen()
 }
 
 func (a *app) startScanTool() {
-	if a.scanRunning {
+	scanStateMu.Lock()
+	running := a.scanRunning
+	scanStateMu.Unlock()
+	if running {
 		return
 	}
 	tpl := strings.TrimSpace(a.scanTemplate)
 	if tpl == "" {
-		a.scanErr = i18n.T(a.settings.language, "请填写包含区间如 (0-9) 或 (0-f) 的备扫链接模板")
+		a.setScanErr(i18n.T(a.settings.language, "请填写包含区间如 (0-9) 或 (0-f) 的备扫链接模板"))
+		return
+	}
+	// APTV Ch. 5.9.1: an invalid template or a candidate cap breach is reported as the
+	// scan tool's own 「备扫链接格式有误」 message before any probing starts, instead of
+	// surfacing scan.Run's English expansion error after a round trip.
+	if _, err := scan.CountCandidates(tpl, defaultScanMaxCandidates); err != nil {
+		a.setScanErr(scanTemplateErrorText(a.settings.language, err))
 		return
 	}
 	client, err := a.effectiveHTTPClient()
@@ -122,9 +328,10 @@ func (a *app) startScanTool() {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(a.baseContext())
+	scanStateMu.Lock()
 	a.scanGen++
 	myGen := a.scanGen
-	ctx, cancel := context.WithCancel(a.baseContext())
 	a.scanCancel = cancel
 	a.scanRunning = true
 	a.scanPhase = scan.PhaseRunning
@@ -132,14 +339,18 @@ func (a *app) startScanTool() {
 	a.scanCompleted = 0
 	a.scanFound = 0
 	a.scanResults = nil
+	a.resetScanSeenLocked()
 	a.scanErr = ""
+	scanStateMu.Unlock()
 
 	scanProxyURL, proxyErr := a.resolveProxyURLForChannel(nil, nil)
 	if proxyErr != nil {
 		cancel()
+		scanStateMu.Lock()
 		a.scanRunning = false
 		a.scanCancel = nil
 		a.scanErr = proxyErr.Error()
+		scanStateMu.Unlock()
 		return
 	}
 	cfg := scan.Config{
@@ -154,6 +365,18 @@ func (a *app) startScanTool() {
 		DisableSystemProxy: !a.settings.useSystemHTTPProxy,
 		RTSPOverTCP:        a.settings.rtspOverTCP,
 		Client:             client,
+	}
+	// Resolve every localized completion string on the UI thread: the goroutine below (and
+	// a dispatch that runs inline when no dispatcher is wired) must never read a.settings.
+	lang := a.settings.language
+	cancelledNotice := i18n.T(lang, "已取消扫描，保留 %d 个可用频道")
+	completedNotice := i18n.T(lang, "扫描完成，共发现 %d 个可用频道")
+	// Progress and completion only change the scanner surface: the dedicated scan window
+	// when one is wired, otherwise the fallback modal rendered inside the main window.
+	// Player / Settings / Browser / Quick Play no longer repaint on every scan tick.
+	progressScope := winScopeScan | winScopeMain
+	if a.hasScanWindow() {
+		progressScope = winScopeScan
 	}
 
 	go func() {
@@ -173,7 +396,9 @@ func (a *app) startScanTool() {
 				cp := *p.Latest
 				latestCopy = &cp
 			}
-			a.dispatch(func() {
+			a.dispatchTo(progressScope, func() {
+				scanStateMu.Lock()
+				defer scanStateMu.Unlock()
 				if a.scanGen != myGen || !a.scanRunning {
 					return
 				}
@@ -182,16 +407,9 @@ func (a *app) startScanTool() {
 				a.scanCompleted = snap.Completed
 				a.scanFound = snap.Found
 				if latestCopy != nil && latestCopy.Reachable {
-					dup := false
-					for _, existing := range a.scanResults {
-						if existing.Candidate.Index == latestCopy.Candidate.Index {
-							dup = true
-							break
-						}
-					}
-					if !dup {
-						a.scanResults = append(a.scanResults, *latestCopy)
-					}
+					// O(1) dedup + amortized append: publishing N hits no longer copies
+					// the whole result slice once per hit.
+					a.appendScanReachLocked(*latestCopy)
 				}
 			})
 		})
@@ -203,8 +421,11 @@ func (a *app) startScanTool() {
 				reachable = append(reachable, r)
 			}
 		}
-		a.dispatch(func() {
+		a.dispatchTo(progressScope, func() {
+			notice := ""
+			scanStateMu.Lock()
 			if a.scanGen != myGen {
+				scanStateMu.Unlock()
 				return
 			}
 			a.scanCancel = nil
@@ -213,16 +434,25 @@ func (a *app) startScanTool() {
 			a.scanTotal = lastTotal
 			a.scanCompleted = len(results)
 			a.scanFound = len(reachable)
+			a.resetScanSeenLocked()
 			if runErr != nil {
-				a.scanErr = runErr.Error()
+				var exp *scan.ExpansionError
+				if errors.As(runErr, &exp) {
+					a.scanErr = scanTemplateErrorText(lang, runErr)
+				} else {
+					a.scanErr = runErr.Error()
+				}
+				scanStateMu.Unlock()
 				return
 			}
 			a.scanResults = reachable
 			if phase == scan.PhaseCancelled {
-				a.setNotice(fmt.Sprintf("已取消扫描，保留 %d 个可用频道", len(reachable)), false)
+				notice = fmt.Sprintf(cancelledNotice, len(reachable))
 			} else {
-				a.setNotice(fmt.Sprintf("扫描完成，共发现 %d 个可用频道", len(reachable)), false)
+				notice = fmt.Sprintf(completedNotice, len(reachable))
 			}
+			scanStateMu.Unlock()
+			a.setNotice(notice, false)
 		})
 	}()
 }
@@ -238,7 +468,7 @@ func (a *app) scanResultChannel(r scan.Result) model.Channel {
 	ch := model.Channel{
 		model.KeyName:       r.Candidate.Name,
 		model.KeyURL:        r.Candidate.URL,
-		model.KeyGroupTitle: "扫源结果",
+		model.KeyGroupTitle: i18n.T(a.settings.language, "扫源结果"),
 	}
 	ua := strings.TrimSpace(r.UserAgent)
 	if ua == "" {
@@ -252,7 +482,10 @@ func (a *app) scanResultChannel(r scan.Result) model.Channel {
 }
 
 func (a *app) scanResultChannels(minHeight int) []model.Channel {
-	channels := scan.ResultsToChannels(a.scanResults, "扫源结果", minHeight)
+	scanStateMu.Lock()
+	results := a.scanResults
+	scanStateMu.Unlock()
+	channels := scan.ResultsToChannels(results, i18n.T(a.settings.language, "扫源结果"), minHeight)
 	if fallbackUA := a.scanFallbackUserAgent(); fallbackUA != "" {
 		for _, ch := range channels {
 			if strings.TrimSpace(ch[model.KeyHTTPUserAgent]) == "" {
@@ -288,19 +521,29 @@ func (a *app) buildScanExportM3U() (string, bool) {
 }
 
 func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
-	if a.isScanSaving() {
+	// Resolve every localized string before any goroutine starts: completions may run inline
+	// on the save goroutine when no dispatcher is wired, and must never read a.settings.
+	noMatchesMsg := i18n.T(a.settings.language, "没有符合条件（%s）的可用频道")
+	titleTemplate := i18n.T(a.settings.language, "扫源结果 (%s · %s)")
+	prepareErrPrefix := i18n.T(a.settings.language, "准备配置失败：")
+	savedTemplate := i18n.T(a.settings.language, "已添加配置「%s」（%d 个频道）")
+	saveErrPrefix := i18n.T(a.settings.language, "保存配置失败：")
+
+	token := a.beginScanSave()
+	if token == 0 {
 		return
 	}
 	channels := a.scanResultChannels(minHeight)
 	if len(channels) == 0 {
-		a.scanErr = fmt.Sprintf(i18n.T(a.settings.language, "没有符合条件（%s）的可用频道"), label)
+		a.endScanSave(token)
+		a.setScanErr(fmt.Sprintf(noMatchesMsg, label))
 		return
 	}
 	var headers map[string]string
 	if ua := commonChannelUserAgent(channels); ua != "" {
 		headers = map[string]string{"User-Agent": ua}
 	}
-	title := fmt.Sprintf("扫源结果 (%s · %s)", label, time.Now().Format("01-02 15:04"))
+	title := fmt.Sprintf(titleTemplate, label, time.Now().Format("01-02 15:04"))
 	cfg := &model.Config{
 		ID:           store.NewID("cfg"),
 		Title:        title,
@@ -314,23 +557,30 @@ func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
 	cfg.NormalizeDefaults()
 	prepared, err := store.PrepareConfigSaveNormalized(cfg)
 	if err != nil {
-		a.scanErr = i18n.T(a.settings.language, "准备配置失败：") + err.Error()
+		a.endScanSave(token)
+		a.setScanErr(prepareErrPrefix + err.Error())
 		return
 	}
-	a.setScanSaving(true)
-	myWinGen := a.scanWinGen
+	myWinGen := a.scanWinGeneration()
 	a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
-		a.setScanSaving(false)
-		if a.scanWinGen == myWinGen {
-			a.scanModalOpen = false
-			a.closeScanWindow()
+		// Only the save that still owns the slot, for the scanner the user is still looking
+		// at, may close the window or report success. Stop (or a reopened scanner) invalidates
+		// the generation without releasing this save's ownership.
+		owned := a.isCurrentScanSave(token)
+		a.endScanSave(token)
+		if !owned || a.scanWinGeneration() != myWinGen {
+			return
 		}
-		a.setNotice(fmt.Sprintf("已添加配置「%s」（%d 个频道）", saved.DisplayTitle(), saved.ChannelCount), false)
+		a.scanModalOpen = false
+		a.closeScanWindow()
+		a.setNotice(fmt.Sprintf(savedTemplate, saved.DisplayTitle(), saved.ChannelCount), false)
 	}, func(saveErr error) {
-		a.setScanSaving(false)
-		if a.scanWinGen == myWinGen {
-			a.scanErr = i18n.T(a.settings.language, "保存配置失败：") + saveErr.Error()
+		owned := a.isCurrentScanSave(token)
+		a.endScanSave(token)
+		if !owned || a.scanWinGeneration() != myWinGen {
+			return
 		}
+		a.setScanErr(saveErrPrefix + saveErr.Error())
 	})
 }
 
@@ -375,27 +625,39 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 func (a *app) exportScanResultsM3UAsync() {
 	content, ok := a.buildScanExportM3U()
 	if !ok {
-		a.scanErr = i18n.T(a.settings.language, "暂无可导出的扫描结果")
+		a.setScanErr(a.locText("暂无可导出的扫描结果"))
 		return
 	}
+	// Resolve every localized string and the dialog function on the UI thread before the
+	// worker starts: a language change while the save dialog is up must not race the worker's
+	// reads of a.settings, and the dialog keeps the title it opened with.
 	win := a.mainWindow()
+	title := a.locText("导出扫源结果 M3U")
+	defaultPath := a.locText("扫源结果.m3u")
+	filterName := a.locText("M3U 播放列表")
+	exportErrPrefix := a.locText("导出失败：")
+	exportOKTemplate := a.locText("已导出扫源结果到 %s")
+	save := mygo.Dialog.Save
+	if a.testSaveM3UDialog != nil {
+		save = a.testSaveM3UDialog
+	}
 	go func() {
-		outPath, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+		outPath, err := save(mygo.SaveDialogOptions{
 			Parent:      win,
-			Title:       "导出扫源结果 M3U",
-			DefaultPath: "扫源结果.m3u",
-			Filters:     []mygo.FileFilter{{Name: "M3U 播放列表", Extensions: []string{"m3u"}}},
+			Title:       title,
+			DefaultPath: defaultPath,
+			Filters:     []mygo.FileFilter{{Name: filterName, Extensions: []string{"m3u"}}},
 		})
 		if err != nil || strings.TrimSpace(outPath) == "" {
 			return
 		}
 		writeErr := writeFileAtomic(outPath, []byte(content), 0o644)
-		a.dispatch(func() {
+		a.dispatchTo(winScopeScan, func() {
 			if writeErr != nil {
-				a.setNotice("导出失败："+writeErr.Error(), true)
+				a.setNotice(exportErrPrefix+writeErr.Error(), true)
 				return
 			}
-			a.setNotice("已导出扫源结果到 "+outPath, false)
+			a.setNotice(fmt.Sprintf(exportOKTemplate, outPath), false)
 		})
 	}()
 }
@@ -405,6 +667,18 @@ func (a *app) scanWindowView(c *ui.Context) {
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
+	// Esc stops a running scan; when the scanner is idle it closes the window.
+	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		scanStateMu.Lock()
+		running := a.scanRunning
+		scanStateMu.Unlock()
+		a.bumpScanWinGen()
+		a.stopScanTool()
+		if !running {
+			a.scanModalOpen = false
+			a.closeScanWindow()
+		}
+	})
 
 	ui.Column(c.Key("scan-win-root")).Fill().Padding(18, 22, 18, 22).Gap(12).Children(func() {
 		a.renderScanToolBody(c, true)
@@ -426,18 +700,23 @@ func (a *app) renderScanModal(c *ui.Context) {
 	if winH > 0 {
 		modalH = min(modalH, max(float32(280), winH-48))
 	}
-	m := lobeModal(c.Key("modal-scan-tool"), &a.scanModalOpen, func() {
+	m := lobeModalKeyed(c, "modal-scan-tool", &a.scanModalOpen, func() {
 		ui.Column(c).Width(modalW).Height(modalH).Gap(12).Children(func() {
-			lobeModalHeader(c, i18n.T(a.settings.language, "扫源工具"), a.scanRunning, "scan-close", i18n.T(a.settings.language, "关闭"), func() {
-				a.scanWinGen++
+			lobeModalHeader(c, i18n.T(a.settings.language, "扫源工具"), a.isScanSaving(), "scan-close", i18n.T(a.settings.language, "关闭"), func() {
+				a.bumpScanWinGen()
 				a.stopScanTool()
 				a.scanModalOpen = false
 			})
-			a.renderScanToolBody(c, false)
+			// The body is the flex remainder of the fixed-height panel: the results area
+			// shrinks before the footer, so the action bar keeps its space at 720x480 even
+			// with Advanced Options expanded.
+			ui.Column(c).FillWidth().Grow(1).Shrink(1).MinHeight(0).Gap(12).Children(func() {
+				a.renderScanToolBody(c, false)
+			})
 		})
 	})
 	if m.Dismissed() {
-		a.scanWinGen++
+		a.bumpScanWinGen()
 		a.stopScanTool()
 	}
 }
@@ -445,17 +724,29 @@ func (a *app) renderScanModal(c *ui.Context) {
 func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	tk := lobeTokens(c)
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	// One snapshot for the whole pass: the scan goroutine may publish results between
+	// frames, but a single render must see a consistent state and must never touch the
+	// shared fields directly.
+	snap := a.snapshotScanState()
+	winW, _ := c.Size()
+	compact := winW > 0 && winW < 620
+	// APTV Ch. 5.9.2: the media probe also reports the audio layout. Show it beside
+	// 编码/帧率 only when a result actually carries one and the row has the width for it.
+	showAudio := !compact && (winW <= 0 || winW >= 720) && scanResultsHaveAudioLayout(snap.results)
 
 	// Top URL template bar + Start/Stop button on one clean row (matches APTV Scanner).
 	ui.Column(c).FillWidth().Gap(6).Shrink(0).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				in := lobeInput(c.Key("scan-tpl"), &a.scanTemplate, "http://ip:port/000000001000(0-9)/index.m3u8", a.scanRunning, a.scanErr != "")
-				if in.Submitted() && !a.scanRunning {
+				in := lobeInput(c.Key("scan-tpl"), &a.scanTemplate, "http://ip:port/000000001000(0-9)/index.m3u8", snap.running, snap.err != "")
+				if in.Changed() && snap.err != "" {
+					a.setScanErr("")
+				}
+				if in.Submitted() && !snap.running {
 					a.startScanTool()
 				}
 			})
-			if a.scanRunning {
+			if snap.running {
 				if action.Button(c.Key("scan-cancel"), tr("停止扫描"), action.ButtonProps{
 					Variant: action.Default,
 				}).Clicked() {
@@ -474,8 +765,8 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 		if cnt, err := scan.CountCandidates(a.scanTemplate, defaultScanMaxCandidates); err == nil {
 			previewHint = fmt.Sprintf(tr("将展开 %d 个候选地址（上限 %d）"), cnt, defaultScanMaxCandidates)
 		}
-		if a.scanErr != "" {
-			ui.Text(c, a.scanErr).FontSize(11.5).TextColor(tk.Error)
+		if snap.err != "" {
+			ui.Text(c, snap.err).FontSize(11.5).TextColor(tk.Error)
 		} else {
 			ui.Text(c, previewHint).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
 		}
@@ -503,18 +794,18 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			}).FillWidth().Radius(tk.BorderRadius).Padding(12, 14).Gap(10).Children(func() {
 				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 					ui.Field(c.Key("f-scan-ua"), "User-Agent", func() {
-						lobeInput(c.Key("scan-ua"), &a.scanCustomUA, tr("留空使用全局默认 User-Agent"), a.scanRunning, false)
+						lobeInput(c.Key("scan-ua"), &a.scanCustomUA, tr("留空使用全局默认 User-Agent"), snap.running, false)
 					}).Grow(2)
 					ui.Field(c.Key("f-scan-conc"), tr("并发数"), func() {
-						lobeNumberInput(c.Key("scan-conc"), &a.scanConcurrency, 1, 99, 1, a.scanRunning)
+						lobeNumberInput(c.Key("scan-conc"), &a.scanConcurrency, 1, 99, 1, snap.running)
 					}).Shrink(0)
 					ui.Field(c.Key("f-scan-to"), tr("超时（秒）"), func() {
-						lobeNumberInput(c.Key("scan-to"), &a.scanTimeout, 1, 99, 1, a.scanRunning)
+						lobeNumberInput(c.Key("scan-to"), &a.scanTimeout, 1, 99, 1, snap.running)
 					}).Shrink(0)
 				})
 				enh := a.scanMode == 1
-				cb := choice.Checkbox(c.Key("scan-enhanced-cb"), &enh, tr("增强模式（支持组播/RTSP 探测与分辨率/编码识别）"), choice.CheckboxProps{}).Disabled(a.scanRunning)
-				if cb.Changed() && !a.scanRunning {
+				cb := choice.Checkbox(c.Key("scan-enhanced-cb"), &enh, tr("增强模式（支持组播/RTSP 探测与分辨率/编码识别）"), choice.CheckboxProps{}).Disabled(snap.running)
+				if cb.Changed() && !snap.running {
 					if enh {
 						a.scanMode = 1
 					} else {
@@ -525,105 +816,135 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 		}
 	})
 
-	// Multi-column results table (primary visible region).
+	// Multi-column results table (primary visible region). In the fallback modal it must give
+	// height back to the footer when Advanced Options expands, so its minimum is lower there
+	// and it also shrinks; the standalone window keeps the roomier floor.
+	resultsMinHeight := float32(140)
+	if !standalone {
+		resultsMinHeight = 80
+	}
 	layout.Block(c, layout.BlockProps{
 		Variant: layout.BlockOutlined,
-	}).FillWidth().Grow(1).MinHeight(140).Radius(tk.BorderRadiusLG).Clip().Children(func() {
+	}).FillWidth().Grow(1).Shrink(1).MinHeight(resultsMinHeight).Radius(tk.BorderRadiusLG).Clip().Children(func() {
 		// Table header row.
 		ui.Row(c).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).Background(tk.FillQuaternary).Shrink(0).Children(func() {
 			ui.Text(c, tr("序号")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(32).SingleLine().Shrink(0)
 			ui.Text(c, tr("名称")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(96).SingleLine().Shrink(0)
-			ui.Text(c, tr("编码")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+			if !compact {
+				// 编码 and 帧率 are the first columns to go when the window is narrow: the
+				// address keeps its room instead of being squeezed out of the row.
+				ui.Text(c, tr("编码")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+			}
+			if showAudio {
+				ui.Text(c, tr("音频")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+			}
 			ui.Text(c, tr("分辨率")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(76).SingleLine().Shrink(0)
-			ui.Text(c, tr("帧率")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
+			if !compact {
+				ui.Text(c, tr("帧率")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
+			}
 			ui.Text(c, tr("延迟")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
 			ui.Text(c, tr("地址")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine()
 			ui.Box(c).Width(72).Shrink(0)
 		})
 		layout.Divider(c, layout.DividerProps{})
 
-		if len(a.scanResults) == 0 {
+		if len(snap.results) == 0 {
 			ui.Column(c).FillWidth().Grow(1).Center().Padding(24).Children(func() {
 				msg := tr("输入包含区间表达式的地址并点击「开始扫描」")
-				if a.scanRunning {
+				if snap.running {
 					msg = tr("正在探测候选地址...")
-				} else if a.scanTotal > 0 {
+				} else if snap.total > 0 {
 					msg = tr("未发现可用频道")
 				}
 				ui.Text(c, msg).FontSize(13).TextColor(tk.TextDescription)
 			})
 		} else {
-			layout.ScrollArea(c.Key("scan-results-scroll"), layout.ScrollAreaProps{}, func() {
+			// Virtual list: only the rows in view are built, so thousands of scan hits
+			// stay cheap, and each row keeps its identity by candidate index.
+			ls := ui.Local(c.Root(), "scan-results-list-state", func() ui.ListState { return ui.ListState{} })
+			ls.Key = func(i int) any { return snap.results[i].Candidate.Index }
+			lv := ui.List(c.Key("scan-results-list"), ls, len(snap.results), func(i int) {
+				r := snap.results[i]
+				codec := "--"
+				if r.Meta.Codec != "" {
+					codec = strings.ToUpper(r.Meta.Codec)
+				}
+				res := "--"
+				if r.Meta.DPI != "" {
+					res = r.Meta.DPI
+				} else if r.Meta.Width > 0 && r.Meta.Height > 0 {
+					res = fmt.Sprintf("%dx%d", r.Meta.Width, r.Meta.Height)
+				}
+				fps := "--"
+				if r.Meta.FPS > 0 {
+					fps = fmt.Sprintf("%.0f", r.Meta.FPS)
+				}
+				lat := "--"
+				if r.Meta.Latency > 0 {
+					lat = fmt.Sprintf("%dms", r.Meta.Latency.Milliseconds())
+				}
 				ui.Column(c).FillWidth().Children(func() {
-					for i, r := range a.scanResults {
-						if i > 0 {
-							layout.Divider(c, layout.DividerProps{})
-						}
-						codec := "--"
-						if r.Meta.Codec != "" {
-							codec = strings.ToUpper(r.Meta.Codec)
-						}
-						res := "--"
-						if r.Meta.DPI != "" {
-							res = r.Meta.DPI
-						} else if r.Meta.Width > 0 && r.Meta.Height > 0 {
-							res = fmt.Sprintf("%dx%d", r.Meta.Width, r.Meta.Height)
-						}
-						fps := "--"
-						if r.Meta.FPS > 0 {
-							fps = fmt.Sprintf("%.0f", r.Meta.FPS)
-						}
-						lat := "--"
-						if r.Meta.Latency > 0 {
-							lat = fmt.Sprintf("%dms", r.Meta.Latency.Milliseconds())
-						}
-						ui.Row(c.Key(fmt.Sprintf("scan-hit-%d", r.Candidate.Index))).FillWidth().
-							AlignItems(ui.Center).Gap(8).Padding(7, 12).Children(func() {
-							ui.Text(c, fmt.Sprintf("%02d", i+1)).FontSize(12).Font("monospace").TextColor(tk.TextDescription).Width(32).SingleLine().Shrink(0)
-							ui.Text(c, r.Candidate.Name).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Width(96).SingleLine().Shrink(0)
+					if i > 0 {
+						layout.Divider(c, layout.DividerProps{})
+					}
+					ui.Row(c.Key(fmt.Sprintf("scan-hit-%d", r.Candidate.Index))).FillWidth().
+						AlignItems(ui.Center).Gap(8).Padding(7, 12).Children(func() {
+						ui.Text(c, fmt.Sprintf("%02d", i+1)).FontSize(12).Font("monospace").TextColor(tk.TextDescription).Width(32).SingleLine().Shrink(0)
+						ui.Text(c, r.Candidate.Name).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Width(96).SingleLine().Shrink(0)
+						if !compact {
 							ui.Text(c, codec).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
-							ui.Box(c).Width(76).Shrink(0).Children(func() {
-								if r.Meta.DPI != "" {
-									lobeTag(c, r.Meta.DPI, display.TagInfo, display.TagFilled)
-								} else {
-									ui.Text(c, res).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
-								}
-							})
-							ui.Text(c, fps).FontSize(11.5).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
-							ui.Text(c, lat).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
-							ui.Text(c, r.Candidate.URL).FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
-							if action.Button(c.Key(fmt.Sprintf("scan-play-%d", r.Candidate.Index)), tr("试播"), action.ButtonProps{
-								Variant: action.Filled,
-								Size:    theme.Small,
-							}).Width(72).Shrink(0).Clicked() {
-								ch := a.scanResultChannel(r)
-								a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+						}
+						if showAudio {
+							audio := strings.TrimSpace(r.Meta.AudioLayout)
+							if audio == "" {
+								audio = "--"
+							}
+							ui.Text(c, audio).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+						}
+						ui.Box(c).Width(76).Shrink(0).Children(func() {
+							if r.Meta.DPI != "" {
+								lobeTag(c, r.Meta.DPI, display.TagInfo, display.TagFilled)
+							} else {
+								ui.Text(c, res).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
 							}
 						})
-					}
+						if !compact {
+							ui.Text(c, fps).FontSize(11.5).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
+						}
+						ui.Text(c, lat).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+						ui.Text(c, r.Candidate.URL).FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
+						if action.Button(c.Key(fmt.Sprintf("scan-play-%d", r.Candidate.Index)), tr("试播"), action.ButtonProps{
+							Variant: action.Filled,
+							Size:    theme.Small,
+						}).Width(72).Shrink(0).Clicked() {
+							ch := a.scanResultChannel(r)
+							a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+						}
+					})
 				})
-			}).FillWidth().Grow(1)
+			})
+			lv.FillWidth().Grow(1)
 		}
 	})
 
 	// Footer: progress + counters + Export + Add as Config (All / 1080P+ / 4K+).
 	ui.Column(c).FillWidth().Gap(8).Shrink(0).Children(func() {
-		if a.scanRunning || a.scanTotal > 0 {
+		if snap.running || snap.total > 0 {
+			found, failed, total := scanSnapshotCounters(snap)
 			pct := float32(0)
-			if a.scanTotal > 0 {
-				pct = float32(a.scanCompleted) * 100 / float32(a.scanTotal)
+			if total > 0 {
+				pct = float32(snap.completed) * 100 / float32(total)
 			}
 			status := feedback.ProgressActive
-			if a.scanPhase == scan.PhaseCompleted {
+			if snap.phase == scan.PhaseCompleted {
 				status = feedback.ProgressSuccess
-			} else if a.scanPhase == scan.PhaseCancelled {
+			} else if snap.phase == scan.PhaseCancelled {
 				status = feedback.ProgressNormal
 			}
-			failed := max(0, a.scanCompleted-a.scanFound)
-			statusStr := fmt.Sprintf(tr("进度 %d / %d · 发现可用 %d 条 · 失败 %d"), a.scanCompleted, a.scanTotal, a.scanFound, failed)
-			if a.scanPhase == scan.PhaseCompleted {
+			statusStr := fmt.Sprintf(tr("进度 %d / %d · 发现可用 %d 条 · 失败 %d"), snap.completed, total, found, failed)
+			if snap.phase == scan.PhaseCompleted {
 				statusStr += tr("（已完成）")
-			} else if a.scanPhase == scan.PhaseCancelled {
+			} else if snap.phase == scan.PhaseCancelled {
 				statusStr += tr("（已取消）")
 			}
 			feedback.Progress(c.Key("scan-progress"), pct, feedback.ProgressProps{
@@ -635,19 +956,23 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 		}
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			if standalone && a.scanTotal == 0 {
-				ui.Text(c, fmt.Sprintf(tr("成功: %d  失败: 0  共: 0"), len(a.scanResults))).FontSize(12).TextColor(tk.TextDescription)
+			// The idle all-zero strip (成功: 0 失败: 0 共: 0) said nothing and is gone; it
+			// stays once a scan has produced results. Its three counters come from the same
+			// snapshot as the progress line above, so the two can never disagree.
+			if standalone && (snap.running || snap.total > 0 || len(snap.results) > 0) {
+				found, failed, total := scanSnapshotCounters(snap)
+				ui.Text(c, scanSummaryText(a.settings.language, found, failed, total)).FontSize(12).TextColor(tk.TextDescription)
 			}
 			ui.Spacer(c)
-			if len(a.scanResults) > 0 && !a.scanRunning {
-				saving := a.isScanSaving()
+			if len(snap.results) > 0 && !snap.running {
+				saving := snap.saving
 				if action.Button(c.Key("scan-export"), tr("导出 M3U"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Clicked() {
 					a.exportScanResultsM3UAsync()
 				}
-				if len(scan.MinHeightFilter(a.scanResults, 1080)) > 0 {
+				if hasScanMinHeight(snap.results, 1080) {
 					if action.Button(c.Key("scan-add-1080"), tr("仅 1080P+"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
@@ -655,7 +980,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 						a.saveScanResultsAsConfig(1080, "1080P+")
 					}
 				}
-				if len(scan.MinHeightFilter(a.scanResults, 2160)) > 0 {
+				if hasScanMinHeight(snap.results, 2160) {
 					if action.Button(c.Key("scan-add-4k"), tr("仅 4K+"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
@@ -667,9 +992,24 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 					Variant: action.Primary,
 					Size:    theme.Small,
 				}).Disabled(saving).Clicked() {
-					a.saveScanResultsAsConfig(0, "全部")
+					a.saveScanResultsAsConfig(0, tr("全部"))
 				}
 			}
 		})
 	})
+}
+
+// hasScanMinHeight reports whether results hold a row at least minHeight tall. It is the
+// existence check behind the 1080P+ / 4K+ buttons: unlike scan.MinHeightFilter it builds no
+// slice, so a render pass over thousands of results allocates nothing.
+func hasScanMinHeight(results []scan.Result, minHeight int) bool {
+	if minHeight <= 0 {
+		return len(results) > 0
+	}
+	for i := range results {
+		if results[i].Meta.Height >= minHeight {
+			return true
+		}
+	}
+	return false
 }

@@ -3,7 +3,6 @@ package player
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -18,7 +17,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -28,6 +26,8 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
+	"github.com/klauspost/compress/gzip"
 
 	"kankan/internal/netx"
 	"kankan/internal/parser/m3u"
@@ -81,6 +81,17 @@ type StreamMetrics struct {
 	SubtitleTracks  []TrackItem
 	RelayMode       string // "direct", "hls-proxy", "ffmpeg-hls"
 	HardwareDecode  bool
+	// DynamicRange is the classified HDR kind ("SDR", "HDR10", "HLG",
+	// "Dolby Vision", "HDR") derived from the probed color metadata, or "" when
+	// it was not probed.
+	DynamicRange string
+	// ImageBitDepth is the decoded luma bit depth (8, 10, 12, 16), or 0 when
+	// FFprobe did not report it.
+	ImageBitDepth int
+	// ColorTransfer and ColorPrimaries keep FFprobe's raw color metadata for
+	// diagnostics; ClassifyDynamicRange already folded them into DynamicRange.
+	ColorTransfer  string
+	ColorPrimaries string
 }
 
 // FormatNetworkSpeed formats bytes/sec matching APTV's formatNetworkSpeed (Ch. 6.5).
@@ -127,6 +138,7 @@ type StreamOptions struct {
 	TranscodeVideo        bool
 	UseFMP4HLS            bool
 	CopyVideoCodec        string
+	CopyAudioAAC          bool
 	DeinterlaceDoubleRate bool
 	RTSPRedirect          bool
 	RTSPOverTCP           bool
@@ -135,19 +147,25 @@ type StreamOptions struct {
 	AudioDelayMs          int
 	AudioTrackIndex       int
 	ExplicitAudioTrack    bool
-	IsFinite              bool
-	ForceTransmux         bool
-	BindLAN               bool
-	SecondOpen            bool
-	MiniBufferTimeSec     int
-	OptimizeMulticast     bool
-	Timeout               time.Duration
-	HTTPClient            *http.Client
-	FFmpegPath            string
-	FFprobePath           string
-	disableHTTPSeeking    bool
-	probedLiveMP4         bool
-	cacheHTTPInput        bool
+	// ForceAVSync locks audio timestamps to the video clock (APTV Ch. 1.5 &
+	// 7.6): FFmpeg keeps regenerating PTS and the audio encoder resamples with
+	// async=1 so a drifting upstream clock cannot desynchronize playback.
+	ForceAVSync            bool
+	IsFinite               bool
+	ForceTransmux          bool
+	DisableProbeEscalation bool
+	BindLAN                bool
+	SecondOpen             bool
+	MiniBufferTimeSec      int
+	OptimizeMulticast      bool
+	Timeout                time.Duration
+	HTTPClient             *http.Client
+	FFmpegPath             string
+	FFprobePath            string
+	disableHTTPSeeking     bool
+	probedLiveMP4          bool
+	probedPlaylist         bool
+	cacheHTTPInput         bool
 }
 
 func (opts StreamOptions) usesVideoFilters() bool {
@@ -187,15 +205,22 @@ type Session struct {
 	upstreamSess      *Session
 	audioUpstreamSess *Session
 
-	mu        sync.Mutex
-	totalRead atomic.Int64
-	samples   []speedSample
-	stopped        bool
-	hasKnownLength bool
-	exited         bool
-	endListWritten bool
-	exitErr        error
-	onStop         func()
+	mu                sync.Mutex
+	totalRead         atomic.Int64
+	samples           []speedSample
+	lastValidPlaylist string
+	stopped           bool
+	hasKnownLength    bool
+	exited            bool
+	endListWritten    bool
+	exitErr           error
+	// detachStop is installed by the owning RelayServer. Under the server lock
+	// it atomically removes the session from the routable registry and records
+	// a pending teardown that RelayServer.Close waits for, returning the
+	// completion callback the cleanup must invoke once teardown has finished.
+	// It is nil for sessions created outside a server (tests, standalone
+	// probes).
+	detachStop func() (finish func())
 }
 
 var errLiveFFmpegEOF = errors.New("直播流已结束 (EOF)")
@@ -236,24 +261,38 @@ func (s *Session) recordBytes(n int64) {
 	now := time.Now()
 	s.mu.Lock()
 	s.samples = append(s.samples, speedSample{at: now, bytes: n})
-	cutoff := now.Add(-3 * time.Second)
+	cutoff := now.Add(-5 * time.Second)
 	trim := 0
 	for trim < len(s.samples) && s.samples[trim].at.Before(cutoff) {
 		trim++
 	}
 	if trim > 0 {
-		s.samples = append([]speedSample(nil), s.samples[trim:]...)
+		// Compact in place. Allocating a fresh slice on every read churned the GC
+		// during streaming; the sliding window is tiny, so copying over the dead
+		// prefix keeps the backing array instead.
+		s.samples = s.samples[:copy(s.samples, s.samples[trim:])]
 	}
 	s.mu.Unlock()
 }
 
 // BytesPerSecond returns the sliding-window live throughput in bytes/sec.
+// For FFmpeg HLS relays that read via an upstream HTTP proxy session, prefer
+// the upstream proxy's network throughput rather than bursty loopback disk reads.
 func (s *Session) BytesPerSecond() float64 {
 	if s == nil {
 		return 0
 	}
+	if s.upstreamSess != nil {
+		if up := s.upstreamSess.bytesPerSecondSelf(); up > 0 {
+			return up
+		}
+	}
+	return s.bytesPerSecondSelf()
+}
+
+func (s *Session) bytesPerSecondSelf() float64 {
 	now := time.Now()
-	cutoff := now.Add(-3 * time.Second)
+	cutoff := now.Add(-5 * time.Second)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var sum int64
@@ -278,63 +317,155 @@ func (s *Session) BytesPerSecond() float64 {
 }
 
 // TotalBytes returns cumulative bytes streamed through this relay session.
+// For FFmpeg HLS relays backed by an upstream HTTP proxy session, prefer the
+// upstream proxy's network counter so speed samplers measure real download
+// traffic rather than loopback disk reads.
 func (s *Session) TotalBytes() int64 {
 	if s == nil {
 		return 0
+	}
+	if s.upstreamSess != nil {
+		if up := s.upstreamSess.totalRead.Load(); up > 0 {
+			return up
+		}
 	}
 	return s.totalRead.Load()
 }
 
 // Stop terminates any background FFmpeg process, SOCKS bridge, temp directory, and unregisters the session.
+// It waits for FFmpeg teardown (until the process has been reaped), so callers
+// on the UI thread should prefer StopAsync.
 func (s *Session) Stop() {
+	if cleanup := s.beginStop(); cleanup != nil {
+		cleanup()
+	}
+}
+
+// StopAsync stops a session without waiting on background teardown. The
+// session is detached from its relay server, its pending teardown is registered
+// with the server, and its context is canceled before StopAsync returns, so no
+// new request can enter and in-flight handlers see the cancellation
+// immediately; the FFmpeg reap, proxy teardown and temp directory removal then
+// run in a goroutine. RelayServer.Close waits for both routable sessions and
+// pending teardowns, so a session that existed when shutdown began always has
+// this teardown observed before Close returns.
+// Stop and StopAsync are idempotent and safe to call concurrently.
+func (s *Session) StopAsync() {
+	if cleanup := s.beginStop(); cleanup != nil {
+		go cleanup()
+	}
+}
+
+// beginStop claims the session's single stop transition. It detaches the
+// session from its server and registers its pending teardown, then cancels its
+// context; the returned cleanup releases the remaining resources. Registration
+// and the stopped flag are set in one critical section, so a concurrent Stop,
+// StopAsync or RelayServer.Close either still sees the session routable (and
+// waits for or claims its stop itself) or sees its pending teardown, never
+// neither. A nil result reports that another Stop/StopAsync already claimed it.
+func (s *Session) beginStop() (cleanup func()) {
 	if s == nil {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
-		return
+		return nil
 	}
-	s.stopped = true
 	cancel := s.cancel
 	done := s.cmdDone
 	tempDir := s.tempDir
 	cleanupProxy := s.cleanupProxy
 	upstreamSess := s.upstreamSess
 	audioUpstreamSess := s.audioUpstreamSess
-	onStop := s.onStop
+	detach := s.detachStop
+	// Register the pending teardown before marking the session stopped:
+	// RelayServer.Close matches its registry snapshot against the pending set
+	// under the server lock, so this ordering guarantees it waits for the
+	// cleanup below even when another goroutine observed stopped first.
+	var finish func()
+	if detach != nil {
+		finish = detach()
+	}
+	s.stopped = true
 	s.mu.Unlock()
 
-	if onStop != nil {
-		onStop()
+	cleanup = func() {
+		if upstreamSess != nil {
+			upstreamSess.Stop()
+		}
+		if audioUpstreamSess != nil {
+			audioUpstreamSess.Stop()
+		}
+		if done != nil {
+			// cancel() above already terminated the process (SIGKILL /
+			// TerminateProcess through exec.CommandContext), and cmd.Wait only
+			// returns after the OS reaped it; WaitDelay bounds only leftover
+			// pipe I/O. Wait unconditionally so teardown never returns while the
+			// FFmpeg process is still alive or unreaped, which would otherwise
+			// let temp-file removal and RelayServer.Close race the subprocess.
+			<-done
+		}
+		if s.client != nil {
+			s.client.CloseIdleConnections()
+		}
+		if s.blockingClient != nil && s.blockingClient != s.client {
+			s.blockingClient.CloseIdleConnections()
+		}
+		if cleanupProxy != nil {
+			cleanupProxy()
+		}
+		relayRemoveTempDir(tempDir)
+		if finish != nil {
+			finish()
+		}
 	}
+
+	// Cancel after detaching: once the session left the server registry no new
+	// HTTP request can reach it, and in-flight handlers observing sessCtx
+	// return immediately.
 	if cancel != nil {
 		cancel()
 	}
 	s.allowed.Clear()
-	if upstreamSess != nil {
-		upstreamSess.Stop()
+	return cleanup
+}
+
+// Temp-directory removal retry bounds. Windows refuses to delete a segment
+// file while a handler still serves it, so a failed removal caused by a
+// finishing response is retried briefly instead of leaking the whole dir.
+const (
+	relayTempDirRemovalAttempts = 5
+	relayTempDirRemovalDelay    = 100 * time.Millisecond
+)
+
+// removeRelayTempDir removes dir, retrying a bounded number of times while it
+// still exists. The retry is a no-op on systems where deletion succeeds
+// immediately, and it lets a segment response that is still winding down
+// release its handle before the directory is abandoned.
+func removeRelayTempDir(dir string) {
+	removeRelayTempDirWith(dir, os.RemoveAll, relayTempDirRemovalAttempts, relayTempDirRemovalDelay)
+}
+
+// relayRemoveTempDir is a seam so shutdown tests can hold a session's temp-dir
+// cleanup open and observe RelayServer.Close waiting for it.
+var relayRemoveTempDir = removeRelayTempDir
+
+func removeRelayTempDirWith(dir string, remove func(string) error, attempts int, delay time.Duration) bool {
+	if dir == "" || remove == nil {
+		return true
 	}
-	if audioUpstreamSess != nil {
-		audioUpstreamSess.Stop()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(ffmpegWaitDelay):
+	for attempt := 1; ; attempt++ {
+		if remove(dir) == nil {
+			return true
 		}
-	}
-	if s.client != nil {
-		s.client.CloseIdleConnections()
-	}
-	if s.blockingClient != nil && s.blockingClient != s.client {
-		s.blockingClient.CloseIdleConnections()
-	}
-	if cleanupProxy != nil {
-		cleanupProxy()
-	}
-	if tempDir != "" {
-		_ = os.RemoveAll(tempDir)
+		if attempt >= attempts {
+			return false
+		}
+		time.Sleep(delay)
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return true
+		}
 	}
 }
 
@@ -354,14 +485,104 @@ type RelayServer struct {
 	lastLANIP string
 	baseAddr  string // host:port advertised to clients
 	sessions  map[string]*Session
+
+	// pendingStops records every session whose stop transition was claimed but
+	// whose teardown has not finished yet. A stopping session moves here from
+	// sessions atomically under mu, so Close either finds it routable or waits
+	// for its completion. pendingCond broadcasts on every completion.
+	pendingStops map[*Session]struct{}
+	pendingCond  *sync.Cond
+
+	// closed is set (under mu) by the first Close and never cleared: a closed
+	// server accepts no new sessions. closeCtx is canceled by Close so in-flight
+	// startup attempts abort promptly. inFlightStarts counts StartSession /
+	// StartHTTPProxySession calls that have not finished (including their
+	// aborted-startup cleanup), and Close waits for it to reach zero.
+	closed         bool
+	closeCtx       context.Context
+	closeCancel    context.CancelFunc
+	inFlightStarts int
+
+	// closeDone is created by the first Close and closed once that call has
+	// finished session teardown, in-flight startup cleanup and HTTP server
+	// shutdown. Every concurrent or later Close waits on it before returning,
+	// so no caller can observe a half-shut-down server; closeErr is the result
+	// they all share.
+	closeDone chan struct{}
+	closeErr  error
 }
 
 // NewRelayServer creates a new RelayServer. If bindLAN is true, listens on 0.0.0.0:0 for LAN TV access.
 func NewRelayServer(bindLAN bool) *RelayServer {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &RelayServer{
-		bindLAN:  bindLAN,
-		sessions: make(map[string]*Session),
+		bindLAN:     bindLAN,
+		sessions:    make(map[string]*Session),
+		closeCtx:    closeCtx,
+		closeCancel: closeCancel,
 	}
+}
+
+// errRelayServerClosed is returned by StartSession and StartHTTPProxySession
+// after RelayServer.Close.
+var errRelayServerClosed = errors.New("本地流媒体中继服务已关闭")
+
+// RelayStartError wraps a StartSession failure with the concrete relay mode
+// ("ffmpeg-hls" or "hls-proxy") that was actually attempted. StartSession can
+// escalate to FFmpeg after probing the media even when ForceTransmux is false,
+// so callers cannot infer the failed mode from their own options.
+type RelayStartError struct {
+	Mode string
+	Err  error
+}
+
+// Error keeps the wrapped error's exact text: callers that surface or match the
+// startup message see the same string as before the mode was attached.
+func (e *RelayStartError) Error() string {
+	if e == nil || e.Err == nil {
+		return "本地流媒体中继启动失败"
+	}
+	return e.Err.Error()
+}
+
+// Unwrap preserves errors.Is / errors.As against the wrapped startup error.
+func (e *RelayStartError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// FailedRelayMode returns the attempted relay mode carried by err, or "".
+func FailedRelayMode(err error) string {
+	var startErr *RelayStartError
+	if errors.As(err, &startErr) && startErr != nil {
+		return startErr.Mode
+	}
+	return ""
+}
+
+// beginStart registers one in-flight StartSession / StartHTTPProxySession
+// attempt before any network or subprocess work begins. A closed server rejects
+// it immediately. The returned finish callback must run exactly once, after an
+// aborted startup has cleaned up its subprocess and temp directory; Close waits
+// for every registered attempt to finish before it returns.
+func (r *RelayServer) beginStart() (finish func(), closeCtx context.Context, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, nil, errRelayServerClosed
+	}
+	if r.pendingCond == nil {
+		r.pendingCond = sync.NewCond(&r.mu)
+	}
+	r.inFlightStarts++
+	return func() {
+		r.mu.Lock()
+		r.inFlightStarts--
+		r.pendingCond.Broadcast()
+		r.mu.Unlock()
+	}, r.closeCtx, nil
 }
 
 func (r *RelayServer) pickLANHostLocked(probed string) string {
@@ -385,6 +606,9 @@ func (r *RelayServer) ensureStarted() (string, uint64, context.Context, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return "", 0, nil, errRelayServerClosed
+	}
 	if r.srv != nil {
 		if r.bindLAN {
 			host := r.pickLANHostLocked(probedLANIP)
@@ -426,12 +650,33 @@ func (r *RelayServer) ensureStarted() (string, uint64, context.Context, error) {
 	return r.baseAddr, r.epoch, srvCtx, nil
 }
 
-// Close shuts down the relay HTTP server and all active sessions.
+// Close shuts down the relay HTTP server and all active sessions. It does not
+// return until every session teardown it claimed, every in-flight
+// StartSession / StartHTTPProxySession attempt, and the HTTP server shutdown
+// have finished. Concurrent or later Close calls share that single shutdown
+// and only return once it completed, so none of them can observe the server
+// before its HTTP listener and sessions are fully gone.
 func (r *RelayServer) Close() error {
 	r.mu.Lock()
+	if r.closeDone != nil {
+		// Another Close owns the shutdown. Waiting on it (rather than on the
+		// session counters, which may already be drained while the HTTP server
+		// shutdown is still running) guarantees this caller returns only after
+		// the whole shutdown finished.
+		done := r.closeDone
+		r.mu.Unlock()
+		<-done
+		r.mu.Lock()
+		err := r.closeErr
+		r.mu.Unlock()
+		return err
+	}
+	r.closeDone = make(chan struct{})
 	r.epoch++
+	r.closed = true
 	srv := r.srv
 	srvCancel := r.srvCancel
+	closeCancel := r.closeCancel
 	r.srv = nil
 	r.ln = nil
 	r.port = 0
@@ -439,25 +684,113 @@ func (r *RelayServer) Close() error {
 	r.baseAddr = ""
 	r.srvCtx = nil
 	r.srvCancel = nil
-	active := make([]*Session, 0, len(r.sessions))
-	for _, s := range r.sessions {
-		active = append(active, s)
+	if r.pendingCond == nil {
+		r.pendingCond = sync.NewCond(&r.mu)
 	}
-	clear(r.sessions)
+	// Move every routable session directly into the pending set under the same
+	// lock that clears the registry. A concurrent Close therefore either sees a
+	// session routable and claims it itself, or sees its pending teardown, but
+	// never an empty gap between the two. Every entry is registered before Stop
+	// is called outside the lock, so no Close can observe it missing.
+	active := make([]*Session, 0, len(r.sessions))
+	var selfFinish []func()
+	for id, s := range r.sessions {
+		delete(r.sessions, id)
+		if r.pendingStops == nil {
+			r.pendingStops = make(map[*Session]struct{})
+		}
+		r.pendingStops[s] = struct{}{}
+		active = append(active, s)
+		// Sessions registered through registerSession install detachStop, whose
+		// finish callback removes the pending entry when teardown completes. A
+		// session placed in the registry directly (tests) has no such callback,
+		// so Close clears its entry after the synchronous Stop below.
+		if s.detachStop == nil {
+			selfFinish = append(selfFinish, r.pendingStopFinish(s))
+		}
+	}
 	r.mu.Unlock()
 
+	// Abort in-flight startups: they derive their start context from closeCtx,
+	// clean up any FFmpeg process and temp directory they created, and only then
+	// release their inFlightStarts slot.
+	if closeCancel != nil {
+		closeCancel()
+	}
 	if srvCancel != nil {
 		srvCancel()
 	}
 	for _, s := range active {
 		s.Stop()
 	}
+	for _, finish := range selfFinish {
+		finish()
+	}
+	// Wait for every claimed teardown and in-flight startup attempt. Sessions
+	// stopped before Close detached themselves from the registry and moved to
+	// pendingStops instead, and a stop running concurrently with the loop above
+	// is either already pending or still routable (so Stop above claims it).
+	// The condition releases mu while waiting, so completions can still take the
+	// lock and broadcast.
+	r.mu.Lock()
+	for len(r.pendingStops) > 0 || r.inFlightStarts > 0 {
+		r.pendingCond.Wait()
+	}
+	r.mu.Unlock()
+	var closeErr error
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		return srv.Shutdown(ctx)
+		closeErr = srv.Shutdown(ctx)
+		cancel()
+		if closeErr != nil {
+			// A handler blocked writing to a stalled downstream connection keeps
+			// Shutdown waiting for the whole grace period. Force the listener and
+			// every open connection closed so those writes fail immediately
+			// instead of leaking handlers and sockets past Close.
+			_ = srv.Close()
+		}
 	}
-	return nil
+	r.mu.Lock()
+	r.closeErr = closeErr
+	r.mu.Unlock()
+	// Wake every concurrent Close; closeErr is visible to them before this.
+	close(r.closeDone)
+	return closeErr
+}
+
+// pendingStopFinish returns an idempotent callback that removes sess from the
+// pending set and wakes Close. It is created before Stop so a pending entry
+// always has a matching remover.
+func (r *RelayServer) pendingStopFinish(sess *Session) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			delete(r.pendingStops, sess)
+			r.pendingCond.Broadcast()
+			r.mu.Unlock()
+		})
+	}
+}
+
+// detachSession atomically removes a stopping session from the routable
+// registry and records it as a pending teardown for Close. The returned
+// completion callback removes it from the pending set and wakes Close; it is
+// safe to call more than once.
+func (r *RelayServer) detachSession(sess *Session) (finish func()) {
+	r.mu.Lock()
+	if current, ok := r.sessions[sess.ID]; ok && current == sess {
+		delete(r.sessions, sess.ID)
+	}
+	if r.pendingStops == nil {
+		r.pendingStops = make(map[*Session]struct{})
+	}
+	if r.pendingCond == nil {
+		r.pendingCond = sync.NewCond(&r.mu)
+	}
+	r.pendingStops[sess] = struct{}{}
+	r.mu.Unlock()
+	return r.pendingStopFinish(sess)
 }
 
 // NeedsFFmpegTransmux reports whether the stream URL or options require local FFmpeg HLS transmuxing
@@ -507,6 +840,11 @@ func (r *RelayServer) StartHTTPProxySession(ctx context.Context, opts StreamOpti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	finishStart, closeCtx, err := r.beginStart()
+	if err != nil {
+		return nil, err
+	}
+	defer finishStart()
 	baseAddr, startEpoch, srvCtx, err := r.ensureStarted()
 	if err != nil {
 		return nil, err
@@ -517,14 +855,22 @@ func (r *RelayServer) StartHTTPProxySession(ctx context.Context, opts StreamOpti
 		stopCancel := context.AfterFunc(srvCtx, cancelStart)
 		defer stopCancel()
 	}
+	if closeCtx != nil {
+		stopCancel := context.AfterFunc(closeCtx, cancelStart)
+		defer stopCancel()
+	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 10 * time.Second
 	}
 	opts.URL = strings.TrimSpace(opts.URL)
 	if opts.URL == "" {
-		return nil, errors.New("播放地址为空")
+		return nil, &RelayStartError{Mode: "hls-proxy", Err: errors.New("播放地址为空")}
 	}
-	return r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, "")
+	sess, err := r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, "")
+	if err != nil {
+		return nil, &RelayStartError{Mode: "hls-proxy", Err: err}
+	}
+	return sess, nil
 }
 
 // StartSession prepares a local playback URL (either HTTP/HLS proxy or FFmpeg local HLS transmuxer).
@@ -532,6 +878,11 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	finishStart, closeCtx, err := r.beginStart()
+	if err != nil {
+		return nil, err
+	}
+	defer finishStart()
 	baseAddr, startEpoch, srvCtx, err := r.ensureStarted()
 	if err != nil {
 		return nil, err
@@ -540,6 +891,10 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 	defer cancelStart()
 	if srvCtx != nil {
 		stopCancel := context.AfterFunc(srvCtx, cancelStart)
+		defer stopCancel()
+	}
+	if closeCtx != nil {
+		stopCancel := context.AfterFunc(closeCtx, cancelStart)
 		defer stopCancel()
 	}
 	if opts.Timeout <= 0 {
@@ -565,8 +920,26 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 		}
 	}
 
+	// A system-engine retry (DisableProbeEscalation) must stay on the system
+	// path: probing may refine how the HTTP proxy serves the stream, but it may
+	// never switch back to the FFmpeg transmux the caller just fell back from.
+	// ForceTransmux is an explicit request, so it still wins.
+	systemOnly := opts.DisableProbeEscalation && !opts.ForceTransmux
 	if NeedsFFmpegTransmux(opts) {
-		return r.startFFmpegHLSSession(startCtx, baseAddr, startEpoch, opts)
+		if !systemOnly {
+			sess, err := r.startFFmpegHLSSession(startCtx, baseAddr, startEpoch, opts)
+			if err != nil {
+				return nil, &RelayStartError{Mode: "ffmpeg-hls", Err: err}
+			}
+			return sess, nil
+		}
+		// HTTP(S) inputs can still be carried by the proxy for the system
+		// player; explicit FFmpeg transformations and non-HTTP inputs cannot.
+		// Fail such retries with the system path's mode so the caller moves on
+		// instead of silently repeating the FFmpeg engine.
+		if reason := systemOnlyUnservableReason(opts); reason != "" {
+			return nil, &RelayStartError{Mode: "hls-proxy", Err: errors.New(reason)}
+		}
 	}
 	proxyExt := ""
 	audioOnlyProxy := false
@@ -578,11 +951,27 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 			probe := probeHTTPMedia(startCtx, opts)
 			audioOnlyProxy = probe.audioOnly
 			if probe.isPlaylist {
-				if runtime.GOOS == "darwin" && probe.hevcHint {
-					return r.startFFmpegHLSSessionWithProbe(startCtx, baseAddr, startEpoch, opts, &probe)
+				// AVPlayer handles HEVC HLS natively; the FFmpeg fMP4 escalation
+				// is probe-driven, so a system-only retry must not take it.
+				if !systemOnly && runtime.GOOS == "darwin" && probe.hevcHint {
+					sess, err := r.startFFmpegHLSSessionWithProbe(startCtx, baseAddr, startEpoch, opts, &probe)
+					if err != nil {
+						return nil, &RelayStartError{Mode: "ffmpeg-hls", Err: err}
+					}
+					return sess, nil
 				}
 			} else if probe.needsFFmpeg || probe.transcodeVideo || probe.unknownMP4Codec {
-				return r.startFFmpegHLSSessionWithProbe(startCtx, baseAddr, startEpoch, opts, &probe)
+				// Same rule for raw TS, legacy containers and undecodable
+				// codecs: probing normally escalates to FFmpeg, but a
+				// system-only retry keeps the HTTP proxy so 自动 1's System
+				// fallback never silently repeats the engine that just failed.
+				if !systemOnly {
+					sess, err := r.startFFmpegHLSSessionWithProbe(startCtx, baseAddr, startEpoch, opts, &probe)
+					if err != nil {
+						return nil, &RelayStartError{Mode: "ffmpeg-hls", Err: err}
+					}
+					return sess, nil
+				}
 			} else if probe.isMP4 {
 				proxyExt = ".mp4"
 				opts.HLSPreselect = false
@@ -590,10 +979,30 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 		}
 	}
 	sess, err := r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, proxyExt)
-	if err == nil && sess != nil && audioOnlyProxy {
+	if err != nil {
+		return nil, &RelayStartError{Mode: "hls-proxy", Err: err}
+	}
+	if sess != nil && audioOnlyProxy {
 		sess.AudioOnly = true
 	}
-	return sess, err
+	return sess, nil
+}
+
+// systemOnlyUnservableReason reports why a DisableProbeEscalation retry cannot
+// be carried by the system HTTP proxy, or "" when the proxy can serve it. The
+// proxy cannot read non-HTTP schemes or local files, and it must not silently
+// drop FFmpeg-only transformations (fusion audio, video filters, compatibility
+// transcode, audio delay or track selection). Those retries fail cleanly on
+// the system path instead of falling back into FFmpeg.
+func systemOnlyUnservableReason(opts StreamOptions) string {
+	if !isHTTPRelayInput(opts.URL) {
+		return "该直播源需要 FFmpeg 转封装，系统播放器无法直接播放"
+	}
+	if opts.FusionAudioURL != "" || opts.usesVideoFilters() || opts.TranscodeVideo ||
+		opts.AudioDelayMs != 0 || opts.AudioTrackIndex > 0 || opts.ExplicitAudioTrack {
+		return "该直播源启用了 FFmpeg 专属的音视频处理，系统播放器无法直接播放"
+	}
+	return ""
 }
 
 func validateRelayInput(rawURL, proxyURL string, allowLocalFile bool) error {
@@ -745,7 +1154,7 @@ func buildStreamHTTPClient(opts StreamOptions) (*http.Client, error) {
 		// Active media streams must not be truncated by a whole-request HTTP client Timeout,
 		// while initial connection and response headers MUST honor opts.Timeout.
 		cp.Timeout = 0
-		if baseTr, ok := cp.Transport.(*http.Transport); ok && baseTr != nil {
+		if baseTr := baseHTTPTransport(cp.Transport); baseTr != nil {
 			tr := baseTr.Clone()
 			if opts.DisableSystemProxy {
 				tr.Proxy = nil
@@ -782,6 +1191,23 @@ func buildStreamHTTPClient(opts StreamOptions) (*http.Client, error) {
 	}
 	applyStartupHeaderTimeout(tr, opts.Timeout)
 	return &http.Client{Transport: tr, Timeout: 0}, nil
+}
+
+// baseHTTPTransport returns the *http.Transport behind rt, following Unwrap()
+// links so clients wrapped in retry or same-origin layers can still be cloned
+// and reconfigured (headers timeout, system-proxy policy).
+func baseHTTPTransport(rt http.RoundTripper) *http.Transport {
+	for rt != nil {
+		if tr, ok := rt.(*http.Transport); ok {
+			return tr
+		}
+		unwrapper, ok := rt.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			return nil
+		}
+		rt = unwrapper.Unwrap()
+	}
+	return nil
 }
 
 func canonicalOrigin(rawURL string) string {
@@ -896,6 +1322,7 @@ type httpMediaProbe struct {
 	knownLength        bool
 	isPlaylist         bool
 	isMP4              bool
+	isFLV              bool
 	isRawTS            bool
 	needsFFmpeg        bool
 	isHEVC             bool
@@ -908,6 +1335,10 @@ type httpMediaProbe struct {
 	unknownVideoCodec  bool
 	liveMP4            bool
 	cacheInput         bool
+	flvVideoCodec      string
+	flvAudioCodec      string
+	flvHasVideo        bool
+	flvEightBitH264    bool
 }
 
 type httpMediaSample struct {
@@ -915,6 +1346,7 @@ type httpMediaSample struct {
 	knownLength    bool
 	mp4Signature   bool
 	mp4            mp4Media
+	flv            flvMedia
 	transcodeVideo bool
 	needsMore      bool
 }
@@ -992,7 +1424,7 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 			truncated := retryRange && netx.InspectPartialGzipHLS(resp) == netx.PartialGzipTruncated
 			sample := httpMediaSample{knownLength: knownLength || headHasLength}
 			if !truncated {
-				err = netx.DecodeGzipResponse(resp)
+				err = decodeRelayGzipResponse(resp)
 				truncated = retryRange && err != nil
 			}
 			if !truncated && err == nil {
@@ -1015,6 +1447,8 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 						switch {
 						case bytes.HasPrefix(sample.body, ebmlMagic):
 							sample.transcodeVideo = probeEBMLVideo(&prefix, 0, maxContainerProbeBytes, 0)
+						case bytes.HasPrefix(sample.body, []byte("FLV")):
+							sample.flv = probeFLVMedia(&prefix)
 						case probeHasMP4FileType(sample.body):
 							sample.mp4Signature = true
 							sample.mp4 = probeMP4Media(&prefix)
@@ -1135,15 +1569,30 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 			probe.unknownVideoCodec = false
 			return probe
 		}
-		probe.transcodeVideo = probe.transcodeVideo || sample.transcodeVideo || sample.mp4.transcodeVideo || probeIsWebM(resp)
+		probe.transcodeVideo = probe.transcodeVideo || sample.transcodeVideo || sample.mp4.transcodeVideo || sample.flv.transcodeVideo || probeIsWebM(resp)
 		probe.isMP4 = sample.mp4Signature || sample.mp4.layout != mp4Unrecognized || probeIsMP4(resp) || headIsMP4
-		probe.isHEVC = sample.mp4.isHEVC && sample.mp4.videoCodecKnown
-		probe.audioOnly = sample.mp4.videoCodecKnown && sample.mp4.hasAudio && !sample.mp4.hasVideo
+		probe.isFLV = sample.flv.recognized || bytes.HasPrefix(sample.body, []byte("FLV")) ||
+			probeMediaType(resp) == "video/x-flv" || probeMediaType(resp) == "video/flv"
+		if sample.flv.recognized {
+			probe.flvVideoCodec = sample.flv.videoCodec
+			probe.flvAudioCodec = sample.flv.audioCodec
+			probe.flvHasVideo = sample.flv.hasVideo
+			probe.flvEightBitH264 = sample.flv.h264EightBit
+			if sample.flv.videoCodec == "hevc" {
+				probe.isHEVC = true
+			}
+		}
+		probe.isHEVC = probe.isHEVC || (sample.mp4.isHEVC && sample.mp4.videoCodecKnown)
+		probe.audioOnly = (sample.mp4.videoCodecKnown && sample.mp4.hasAudio && !sample.mp4.hasVideo) ||
+			(sample.flv.recognized && sample.flv.hasAudio && !sample.flv.hasVideo && sample.flv.videoCodec == "" && !sample.flv.transcodeVideo)
 		probe.transcodeVideo = probe.transcodeVideo || (probe.isHEVC && runtime.GOOS != "darwin")
 		probe.unknownMP4Codec = probe.unknownMP4Codec ||
 			(sample.mp4.layout != mp4Unrecognized && !sample.mp4.videoCodecKnown)
 		legacyMedia := probeNeedsFFmpeg(resp, sample.body) || (head != nil && probeNeedsFFmpeg(head, nil))
-		probe.unknownVideoCodec = !probe.isMP4 && (legacyMedia ||
+		flvCodecResolved := sample.flv.recognized && (sample.flv.transcodeVideo ||
+			(sample.flv.videoCodec == "h264" && (runtime.GOOS == "darwin" || sample.flv.h264EightBit)) ||
+			(sample.flv.videoCodec == "hevc" && runtime.GOOS == "darwin"))
+		probe.unknownVideoCodec = !probe.isMP4 && !flvCodecResolved && (legacyMedia ||
 			(checkOtherCodecs && (len(sample.body) > 0 || legacyContainer)))
 		if !sample.knownLength && sample.mp4.layout == mp4Fragmented {
 			probe.liveMP4 = true
@@ -1423,6 +1872,15 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	if err != nil {
 		return nil, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			// Startup aborted (cancelled context, failed preselection, or a relay
+			// shutdown race): release pooled connections instead of leaving idle
+			// transports parked in the background until GC.
+			client.CloseIdleConnections()
+		}
+	}()
 	client = wrapSameOriginClient(client)
 	hdrs := make(map[string]string, len(opts.Headers)+1)
 	for k, v := range opts.Headers {
@@ -1496,6 +1954,7 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 		sess.Stop()
 		return nil, err
 	}
+	committed = true
 	return sess, nil
 }
 
@@ -1508,11 +1967,7 @@ func (r *RelayServer) registerSession(ctx context.Context, startEpoch uint64, se
 	if r.srv == nil || r.epoch != startEpoch {
 		return errors.New("本地流媒体中继服务已关闭")
 	}
-	sess.onStop = func() {
-		r.mu.Lock()
-		delete(r.sessions, sess.ID)
-		r.mu.Unlock()
-	}
+	sess.detachStop = func() func() { return r.detachSession(sess) }
 	r.sessions[sess.ID] = sess
 	return nil
 }
@@ -1525,7 +1980,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ff := preview.FindFFmpeg(opts.FFmpegPath)
+	ff := FindFFmpeg(opts.FFmpegPath)
 	if ff == "" {
 		return nil, errors.New("未找到 ffmpeg，无法播放 RTSP/组播/TS 流或执行转封装")
 	}
@@ -1549,9 +2004,13 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 		}
 		opts.IsFinite = opts.IsFinite || probe.finite || (probe.isRawTS && probe.knownLength)
 		opts.probedLiveMP4 = probe.liveMP4
+		opts.probedPlaylist = probe.isPlaylist
 		opts.cacheHTTPInput = probe.cacheInput
 		opts.disableHTTPSeeking = probe.disableHTTPSeeking || probe.cacheInput
 		opts.TranscodeVideo = opts.TranscodeVideo || probe.transcodeVideo
+		if probe.flvAudioCodec == "aac" {
+			opts.CopyAudioAAC = true
+		}
 		if strings.EqualFold(relayInputExtension(opts.URL), ".webm") {
 			opts.TranscodeVideo = true
 		}
@@ -1563,11 +2022,19 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 	// The local proxy normalizes HLS paths and MIME types, and scopes credentials to the origin.
 	ffmpegInput := opts.URL
 	copyVideo := !opts.TranscodeVideo && !opts.usesVideoFilters()
-	probeCodec := copyVideo && (opts.AllowLocalFile && isLocalRelayInput(opts.URL) ||
+	flvCopyCodec := ""
+	if copyVideo && probe.flvVideoCodec != "" {
+		if probe.flvVideoCodec == "hevc" && runtime.GOOS == "darwin" {
+			flvCopyCodec = "hevc"
+		} else if probe.flvVideoCodec == "h264" && (runtime.GOOS == "darwin" || probe.flvEightBitH264) {
+			flvCopyCodec = "h264"
+		}
+	}
+	probeCodec := copyVideo && flvCopyCodec == "" && (opts.AllowLocalFile && isLocalRelayInput(opts.URL) ||
 		probe.unknownMP4Codec || probe.unknownVideoCodec || probe.isRawTS || probe.isPlaylist ||
 		(runtime.GOOS != "darwin" && probe.isMP4 && !probe.isHEVC && !probe.audioOnly))
-	useProxyUpstream := isHTTP && (probeCodec || hasFusionAudio || hasCredentialHeaders(opts.Headers) || opts.HTTPClient != nil ||
-		strings.TrimSpace(opts.Referer) != "" || probe.isPlaylist || probe.rejectedRange || opts.cacheHTTPInput)
+	useProxyUpstream := isHTTP && (probeCodec || flvCopyCodec != "" || hasFusionAudio || hasCredentialHeaders(opts.Headers) || opts.HTTPClient != nil ||
+		strings.TrimSpace(opts.Referer) != "" || probe.isPlaylist || probe.isFLV || probe.rejectedRange || opts.cacheHTTPInput)
 	localProxyAddr := baseAddr
 	if r.bindLAN {
 		if _, port, err := net.SplitHostPort(baseAddr); err == nil {
@@ -1590,6 +2057,8 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 		switch {
 		case media.isPlaylist:
 			ext = ".m3u8"
+		case media.isFLV:
+			ext = ".flv"
 		case media.isRawTS:
 			ext = ".ts"
 		case media.isMP4 && relayInputExtension(inputURL) == "":
@@ -1619,6 +2088,10 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 
 	audioOnly := probe.audioOnly
 	switch {
+	case copyVideo && flvCopyCodec == "hevc":
+		opts.UseFMP4HLS, opts.CopyVideoCodec = true, "hevc"
+	case copyVideo && flvCopyCodec == "h264":
+		opts.CopyVideoCodec = "h264"
 	case copyVideo && probe.isHEVC:
 		opts.UseFMP4HLS, opts.CopyVideoCodec = true, "hevc"
 	case probeCodec:
@@ -1814,6 +2287,34 @@ func newFFmpegCommand(ctx context.Context, executable string, args ...string) *e
 	return cmd
 }
 
+// ffprobeOutputLimit caps how much probe JSON is retained. Untrusted media
+// metadata (tags, chained playlists, embedded cover art) can otherwise make
+// ffprobe emit unbounded JSON straight into memory.
+const ffprobeOutputLimit = 4 << 20
+
+// boundedOutputWriter keeps at most limit bytes of a subprocess's stdout while
+// continuing to accept (and discard) the rest, so the child never blocks on a
+// full pipe.
+type boundedOutputWriter struct {
+	buf   []byte
+	limit int
+}
+
+func (b *boundedOutputWriter) Write(p []byte) (int, error) {
+	if room := b.limit - len(b.buf); room > 0 {
+		b.buf = append(b.buf, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// runBoundedFFprobe runs a probe with a capped stdout and returns what it read.
+func runBoundedFFprobe(cmd *exec.Cmd) ([]byte, error) {
+	out := &boundedOutputWriter{limit: ffprobeOutputLimit}
+	cmd.Stdout = out
+	err := cmd.Run()
+	return out.buf, err
+}
+
 const ffmpegStderrLimit = 64 << 10
 
 // ffmpegStderr keeps the end of the diagnostic stream. Read it after cmd.Wait.
@@ -1882,7 +2383,7 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 		if opts.DisableSystemProxy {
 			cmd.Env = netx.NoProxyEnv(os.Environ())
 		}
-		return cmd.Output()
+		return runBoundedFFprobe(cmd)
 	}
 	parseStreams := func(output []byte) (codecOut string, transcodeOut bool, hasVideoOut bool, incompleteVideoOut bool, hasAudioOut bool) {
 		for _, stream := range ojson.ParseBytes(output).Get("streams").Array() {
@@ -1999,7 +2500,7 @@ func firstHLSSegmentAudioOnly(ctx context.Context, ffprobeOverride, dir, segment
 	}
 	cmd := newFFmpegCommand(ctx, ffprobe, append(args, "-i", input)...)
 	cmd.Stdin = stdin
-	output, err := cmd.Output()
+	output, err := runBoundedFFprobe(cmd)
 	if err != nil {
 		return false
 	}
@@ -2033,6 +2534,109 @@ func sanitizedRelayError(err error) string {
 	return msg
 }
 
+// relayWriteTimeout bounds a single downstream write. A player that stops
+// reading (paused tab, sleeping TV, stalled LAN cast) must not pin the handler
+// or RelayServer.Close indefinitely.
+const relayWriteTimeout = 15 * time.Second
+
+// extendRelayWriteDeadline pushes the response writer's write deadline forward.
+// httptest.ResponseRecorder and other non-network writers do not support
+// deadlines; ResponseController reports that as an error, which is harmless.
+func extendRelayWriteDeadline(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relayWriteTimeout))
+}
+
+// rollingDeadlineWriter refreshes the write deadline before every Write, so a
+// long transfer stays bounded per write rather than per file.
+type rollingDeadlineWriter struct {
+	http.ResponseWriter
+}
+
+func (d rollingDeadlineWriter) Write(p []byte) (int, error) {
+	extendRelayWriteDeadline(d.ResponseWriter)
+	return d.ResponseWriter.Write(p)
+}
+
+// countingResponseWriter records the bytes a handler actually writes to the
+// client. http.ServeContent consults the request method and Range header
+// itself, so counting at write time keeps a ranged 206 response's transferred
+// bytes equal to the range length and a HEAD response (no body writes) at zero
+// instead of the whole file size.
+type countingResponseWriter struct {
+	http.ResponseWriter
+	session *Session
+}
+
+func (c *countingResponseWriter) Write(p []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(p)
+	if n > 0 {
+		c.session.recordBytes(int64(n))
+	}
+	return n, err
+}
+
+// relayCopyBufPool recycles the 32 KiB buffers used to pump upstream bodies to
+// downstream players; allocating one per stream churned the GC.
+var relayCopyBufPool = sync.Pool{
+	New: func() any { return new([32 << 10]byte) },
+}
+
+// relayGzipReaders recycles playlist/probe gzip decompressors. Each reader
+// allocates a flate state, and live playlists are refetched continuously, so
+// borrowing from the pool keeps that allocation out of the streaming hot path.
+var relayGzipReaders = sync.Pool{
+	New: func() any { return new(gzip.Reader) },
+}
+
+// relayGzipBody decodes a gzip response body and returns the borrowed reader
+// to relayGzipReaders when the body is closed.
+type relayGzipBody struct {
+	reader    *gzip.Reader
+	upstream  io.ReadCloser
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (b *relayGzipBody) Read(p []byte) (int, error) {
+	return b.reader.Read(p)
+}
+
+func (b *relayGzipBody) Close() error {
+	b.closeOnce.Do(func() {
+		err := b.reader.Close()
+		relayGzipReaders.Put(b.reader)
+		b.closeErr = errors.Join(err, b.upstream.Close())
+	})
+	return b.closeErr
+}
+
+// decodeRelayGzipResponse decodes an explicitly requested gzip body through a
+// pooled klauspost reader. It mirrors netx.DecodeGzipResponse's bookkeeping
+// (Content-Encoding removed, length unknown, Uncompressed set), and both
+// packages alias the same sentinel errors, so callers' ErrChecksum checks
+// keep working.
+func decodeRelayGzipResponse(resp *http.Response) error {
+	values := resp.Header.Values("Content-Encoding")
+	if len(values) != 1 || !strings.EqualFold(strings.TrimSpace(values[0]), "gzip") {
+		return nil
+	}
+	reader := relayGzipReaders.Get().(*gzip.Reader)
+	if err := reader.Reset(resp.Body); err != nil {
+		// A reader whose Reset failed is mid-initialization; drop it instead of
+		// returning it to the pool.
+		return err
+	}
+	resp.Body = &relayGzipBody{reader: reader, upstream: resp.Body}
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Content-Length")
+	resp.ContentLength = -1
+	resp.Uncompressed = true
+	return nil
+}
+
 func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	// Path: /proxy/<id>/<filename>?u=<base64url>
 	rest := strings.TrimPrefix(req.URL.Path, "/proxy/")
@@ -2054,12 +2658,13 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		base, _ := url.Parse(sess.OriginalURL)
 		rewritten, rwErr := sess.rewritePlaylistBounded(sess.miniMasterBody, base, source.HLSVariables{})
 		if rwErr != nil {
-			http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
+			writeHLSRewriteError(w, rwErr)
 			return
 		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 		w.Header().Set("Cache-Control", "no-cache")
+		extendRelayWriteDeadline(w)
 		_, _ = io.WriteString(w, rewritten)
 		return
 	}
@@ -2113,7 +2718,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		reqClient := wrapSameOriginClientWithJar(client, sess.jar)
 		resp, err := reqClient.Do(upReq)
 		if err == nil && resp.StatusCode == http.StatusOK {
-			if err = netx.DecodeGzipResponse(resp); err != nil {
+			if err = decodeRelayGzipResponse(resp); err != nil {
 				resp.Body.Close()
 				return nil, err
 			}
@@ -2238,12 +2843,13 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if hasPlaylistHeader {
 			rewritten, rwErr := sess.rewritePlaylistBounded(text, resp.Request.URL, inherited)
 			if rwErr != nil {
-				http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
+				writeHLSRewriteError(w, rwErr)
 				return
 			}
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 			w.Header().Set("Cache-Control", "no-cache")
+			extendRelayWriteDeadline(w)
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, rewritten)
 			return
@@ -2278,6 +2884,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	for _, encoding := range resp.Header.Values("Content-Encoding") {
 		w.Header().Add("Content-Encoding", encoding)
 	}
+	extendRelayWriteDeadline(w)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 	if len(sniffed) > 0 {
@@ -2292,11 +2899,16 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	if sniffEOF {
 		return
 	}
-	buf := make([]byte, 32*1024)
+	bufp := relayCopyBufPool.Get().(*[32 << 10]byte)
+	defer relayCopyBufPool.Put(bufp)
+	buf := bufp[:]
 	for {
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
 			sess.recordBytes(int64(n))
+			// Refresh the deadline before each write: a downstream that stops
+			// reading then fails this write instead of blocking the handler forever.
+			extendRelayWriteDeadline(w)
 			if _, wErr := w.Write(buf[:n]); wErr != nil {
 				return
 			}
@@ -2325,24 +2937,70 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	full := filepath.Join(sess.tempDir, filepath.Base(file))
-	data, err := os.ReadFile(full)
+	if strings.HasSuffix(strings.ToLower(file), ".m3u8") {
+		readPlaylist := func() ([]byte, error) {
+			playlist, err := openRelayFile(full)
+			if err != nil {
+				return nil, err
+			}
+			data, rErr := io.ReadAll(playlist)
+			_ = playlist.Close()
+			return data, rErr
+		}
+		data, err := readPlaylist()
+		if err != nil {
+			http.NotFound(w, req)
+			return
+		}
+		trimmed := bytes.TrimSpace(data)
+		if !bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+			// Guard against any transient non-atomic manifest update on disk:
+			// retry once briefly, then fall back to the last valid manifest so
+			// AVPlayer never receives a 0-byte 200 OK that stalls playback.
+			time.Sleep(20 * time.Millisecond)
+			if retry, rErr := readPlaylist(); rErr == nil && bytes.HasPrefix(bytes.TrimSpace(retry), []byte("#EXTM3U")) {
+				data = retry
+				trimmed = bytes.TrimSpace(data)
+			}
+		}
+		var text string
+		if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+			sess.recordBytes(int64(len(data)))
+			text = annotateLocalHLSPlaylist(string(data), localHLSPlaylistIsFinite(sess, data))
+			sess.mu.Lock()
+			sess.lastValidPlaylist = text
+			sess.mu.Unlock()
+		} else {
+			sess.mu.Lock()
+			text = sess.lastValidPlaylist
+			sess.mu.Unlock()
+			if text == "" {
+				http.Error(w, "playlist temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		extendRelayWriteDeadline(w)
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = io.WriteString(w, text)
+		return
+	}
+	// Media segments stream from disk with Range support instead of being read
+	// whole into memory: segments can be several megabytes, and native players
+	// issue ranged requests when seeking within them. Transferred bytes are
+	// recorded from what ServeContent actually writes, so a 206 range response
+	// or a HEAD probe does not count the full file. openRelayFile grants
+	// delete sharing on Windows so temp-dir cleanup is not blocked by a
+	// response that is still finishing.
+	f, err := openRelayFile(full)
 	if err != nil {
 		http.NotFound(w, req)
 		return
 	}
-	sess.recordBytes(int64(len(data)))
-	if strings.HasSuffix(strings.ToLower(file), ".m3u8") {
-		text := string(data)
-		if strings.HasPrefix(text, "#EXTM3U") && !strings.Contains(text, "#EXT-X-APP APTV") {
-			markers := "#EXTM3U\n#EXT-X-APP APTV"
-			if !sess.isFinite && !playlistHasTag(data, "#EXT-X-PLAYLIST-TYPE:EVENT") && !probePlaylistIsFinite(data) {
-				markers += "\n#EXT-X-APTV-TYPE live"
-			}
-			text = strings.Replace(text, "#EXTM3U", markers, 1)
-		}
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = io.WriteString(w, text)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, req)
 		return
 	}
 	contentType := "video/mp2t"
@@ -2351,7 +3009,62 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 		contentType = "video/mp4"
 	}
 	w.Header().Set("Content-Type", contentType)
-	_, _ = w.Write(data)
+	http.ServeContent(&countingResponseWriter{ResponseWriter: rollingDeadlineWriter{w}, session: sess}, req, filepath.Base(file), info.ModTime(), f)
+}
+
+const (
+	// localHLSAppMarker and localHLSTypeMarker identify a playlist as produced
+	// by this app (APTV Ch. 5.8).
+	localHLSAppMarker  = "#EXT-X-APP APTV"
+	localHLSTypeMarker = "#EXT-X-APTV-TYPE"
+)
+
+// localHLSPlaylistIsFinite classifies a locally generated media playlist: a
+// session flagged finite, an EVENT playlist, or one carrying ENDLIST/VOD is a
+// finite archive; everything else is a live window.
+func localHLSPlaylistIsFinite(sess *Session, data []byte) bool {
+	if sess != nil && sess.isFinite {
+		return true
+	}
+	return playlistHasTag(data, "#EXT-X-PLAYLIST-TYPE:EVENT") || probePlaylistIsFinite(data)
+}
+
+// annotateLocalHLSPlaylist prepends APTV's identification markers to a locally
+// generated playlist (APTV Ch. 5.8): #EXT-X-APP APTV plus the mandatory
+// #EXT-X-APTV-TYPE live|vod classification, so every local playlist carries
+// both. A playlist that already carries one marker gains only the missing line,
+// and text without an #EXTM3U header is returned unchanged.
+func annotateLocalHLSPlaylist(text string, finite bool) string {
+	if !strings.HasPrefix(text, "#EXTM3U") {
+		return text
+	}
+	hasApp := strings.Contains(text, localHLSAppMarker)
+	hasType := strings.Contains(text, localHLSTypeMarker)
+	if hasApp && hasType {
+		return text
+	}
+	newline := "\n"
+	if strings.HasPrefix(text, "#EXTM3U\r\n") {
+		newline = "\r\n"
+	}
+	playlistType := "live"
+	if finite {
+		playlistType = "vod"
+	}
+	var b strings.Builder
+	b.Grow(len(text) + len(localHLSAppMarker) + len(localHLSTypeMarker) + len(playlistType) + 8)
+	b.WriteString("#EXTM3U")
+	b.WriteString(newline)
+	if !hasApp {
+		b.WriteString(localHLSAppMarker)
+		b.WriteString(newline)
+	}
+	if !hasType {
+		b.WriteString(localHLSTypeMarker + " " + playlistType)
+		b.WriteString(newline)
+	}
+	b.WriteString(strings.TrimPrefix(strings.TrimPrefix(text, "#EXTM3U"), newline))
+	return b.String()
 }
 
 func (s *Session) rewritePlaylist(text string, baseURL *url.URL, inherited source.HLSVariables) string {
@@ -2362,10 +3075,38 @@ func (s *Session) rewritePlaylist(text string, baseURL *url.URL, inherited sourc
 	return out
 }
 
+// rewritePlaylistBounded rewrites one upstream manifest as a single atomic batch: every
+// target the rewritten playlist hands to the player is published together (or not at
+// all). A VOD playlist that cannot fit the proxy registry therefore fails the whole
+// response instead of returning HTTP 200 with already-evicted early segments.
 func (s *Session) rewritePlaylistBounded(text string, baseURL *url.URL, inherited source.HLSVariables) (string, error) {
-	return source.RewriteProxyHLSPlaylistWithVariablesBounded(text, baseURL, inherited, source.MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars source.HLSVariables) string {
-		return fmt.Sprintf("/proxy/%s/seg%s?t=%s", s.ID, ext, s.allowed.Register(absURL, vars))
+	batch := s.allowed.NewBatch()
+	rewritten, err := source.RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, baseURL, inherited, source.MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars source.HLSVariables) (string, error) {
+		token, regErr := batch.Register(absURL, vars)
+		if regErr != nil {
+			return "", regErr
+		}
+		return fmt.Sprintf("/proxy/%s/seg%s?t=%s", s.ID, ext, token), nil
 	})
+	if err != nil {
+		batch.Abort()
+		return "", err
+	}
+	if err := batch.Commit(); err != nil {
+		return "", err
+	}
+	return rewritten, nil
+}
+
+// writeHLSRewriteError reports a failed manifest rewrite as 502, distinguishing a
+// playlist whose protected target set cannot fit the proxy registry from one that
+// exceeds the playlist byte budget.
+func writeHLSRewriteError(w http.ResponseWriter, err error) {
+	if errors.Is(err, source.ErrHLSProxyBudgetExceeded) {
+		http.Error(w, "upstream HLS playlist references too many segments", http.StatusBadGateway)
+		return
+	}
+	http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 }
 
 func rewriteHLSPlaylist(text string, baseURL *url.URL, sessionID string, register func(absURL string) string) string {
@@ -2384,6 +3125,15 @@ func isLikelyHLSURL(raw string) bool {
 	ext := strings.ToLower(relayInputExtension(raw))
 	return ext == ".m3u8" || ext == ".m3u"
 }
+
+// Bounds for the unauthenticated RTSP DESCRIBE redirect probe. Servers on the
+// local network or the internet may be hostile or broken and streaming an
+// endless status/header block, so the probe reads a hard byte budget and only
+// a fixed number of header lines.
+const (
+	rtspProbeResponseLimit = 16 << 10
+	rtspProbeHeaderLimit   = 64
+)
 
 // DetectRTSPRedirect sends a lightweight RTSP DESCRIBE to follow 301/302 Location redirects (APTV Ch. 6.7).
 func DetectRTSPRedirect(ctx context.Context, rawURL, userAgent string) (string, error) {
@@ -2406,35 +3156,65 @@ func DetectRTSPRedirect(ctx context.Context, rawURL, userAgent string) (string, 
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
-	reqStr := fmt.Sprintf("DESCRIBE %s RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: %s\r\nAccept: application/sdp\r\n\r\n", u.String(), userAgent)
-	if _, err := io.WriteString(conn, reqStr); err != nil {
+	// A user agent carrying CR/LF/NUL would inject arbitrary RTSP headers into
+	// the wire request; drop the header entirely when it cannot be sanitized.
+	var req strings.Builder
+	req.WriteString("DESCRIBE " + u.String() + " RTSP/1.0\r\nCSeq: 1\r\n")
+	if ua, ok := sanitizeHeaderValue(userAgent); ok && ua != "" {
+		req.WriteString("User-Agent: " + ua + "\r\n")
+	}
+	req.WriteString("Accept: application/sdp\r\n\r\n")
+	if _, err := io.WriteString(conn, req.String()); err != nil {
 		return "", err
 	}
-	br := bufio.NewReader(conn)
+	br := bufio.NewReader(io.LimitReader(conn, rtspProbeResponseLimit))
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
-		return "", err
+		// Truncated/oversized status line: treat as "no redirect" instead of
+		// buffering unbounded untrusted input.
+		return "", nil
 	}
 	fields := strings.Fields(statusLine)
 	if len(fields) < 2 || (fields[1] != "301" && fields[1] != "302") {
 		return "", nil
 	}
-	for {
+	for lines := 0; lines < rtspProbeHeaderLimit; lines++ {
 		line, err := br.ReadString('\n')
 		line = strings.TrimSpace(line)
 		if line == "" || err != nil {
 			break
 		}
 		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Location") {
-			return strings.TrimSpace(v), nil
+			loc, ok := sanitizeHeaderValue(v)
+			if !ok || loc == "" {
+				return "", nil
+			}
+			return loc, nil
 		}
 	}
 	return "", nil
 }
 
-// FindFFprobe locates ffprobe across explicit override, PATH, and Homebrew folders.
+// FindFFmpeg locates ffmpeg across explicit override, the copy packaged beside
+// the executable, PATH, and Homebrew folders. The bundled build wins over PATH
+// so packaged .app / .AppImage / Windows builds keep the pinned ffmpeg they
+// shipped and were tested with.
+func FindFFmpeg(override string) string {
+	if p := strings.TrimSpace(override); p != "" {
+		if fi, err := os.Stat(p); err == nil && fi != nil && !fi.IsDir() {
+			return p
+		}
+	}
+	if p := FindBundledBinary("ffmpeg"); p != "" {
+		return p
+	}
+	return preview.FindFFmpeg("")
+}
+
+// FindFFprobe locates ffprobe across explicit override, the copy packaged
+// beside the executable, PATH, and Homebrew folders.
 func FindFFprobe(override string) string {
-	candidates := []string{override}
+	candidates := []string{override, FindBundledBinary("ffprobe")}
 	if p, err := exec.LookPath("ffprobe"); err == nil {
 		candidates = append(candidates, p)
 	}
@@ -2526,18 +3306,13 @@ func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHT
 		args = append(args, "-rtsp_transport", "tcp")
 	}
 	if isHTTP && !useProxyUpstream {
-		ua := strings.TrimSpace(opts.UserAgent)
+		ua := sanitizedUserAgent(opts.UserAgent)
 		if ua == "" {
 			ua = source.DefaultUserAgent()
 		}
 		args = append(args, "-user_agent", ua)
 		var hdrBuf strings.Builder
-		for k, v := range opts.Headers {
-			if strings.EqualFold(strings.TrimSpace(k), "user-agent") || strings.TrimSpace(k) == "" {
-				continue
-			}
-			hdrBuf.WriteString(strings.TrimSpace(k) + ": " + strings.TrimSpace(v) + "\r\n")
-		}
+		writeFFmpegHeaderBlock(&hdrBuf, "", opts.Headers, false)
 		if hdrBuf.Len() > 0 {
 			args = append(args, "-headers", hdrBuf.String())
 		}
@@ -2551,7 +3326,7 @@ func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHT
 	}
 	defer cleanupProxy()
 	cmd.Env = env
-	return cmd.Output()
+	return runBoundedFFprobe(cmd)
 }
 
 func parseStreamMetrics(out []byte) *StreamMetrics {
@@ -2579,6 +3354,16 @@ func parseStreamMetrics(out []byte) *StreamMetrics {
 				if vbr, err := strconv.ParseInt(st.Get("bit_rate").String(), 10, 64); err == nil && vbr > 0 {
 					m.VideoBitrate = vbr
 				}
+				m.ColorTransfer = st.Get("color_transfer").String()
+				m.ColorPrimaries = st.Get("color_primaries").String()
+				m.ImageBitDepth = ffprobeImageBitDepth(st.Get("pix_fmt").String(), st.Get("bits_per_raw_sample").String())
+				m.DynamicRange = string(ClassifyDynamicRange(
+					m.ColorTransfer,
+					m.ColorPrimaries,
+					st.Get("profile").String(),
+					m.ImageBitDepth,
+					false,
+				))
 			}
 		case "audio":
 			sampleRate, _ := strconv.Atoi(st.Get("sample_rate").String())
@@ -2587,6 +3372,12 @@ func parseStreamMetrics(out []byte) *StreamMetrics {
 				Channels: int(st.Get("channels").Int()), ChannelLayout: st.Get("channel_layout").String(), SampleRate: sampleRate,
 			})
 		case "subtitle":
+			// FLV live streams (Huya/Douyu) expose an untitled script-data track as
+			// codec_type="subtitle", codec_name="text"; ignore it so auto-subtitle
+			// does not open a permanent second live connection trying to decode it.
+			if strings.EqualFold(codec, "text") && strings.TrimSpace(lang) == "" && strings.TrimSpace(title) == "" {
+				continue
+			}
 			m.SubtitleTracks = append(m.SubtitleTracks, TrackItem{
 				Index: idx, Language: lang, Title: title, Codec: codec,
 			})
@@ -2594,6 +3385,42 @@ func parseStreamMetrics(out []byte) *StreamMetrics {
 	}
 	m.SetAudioTracks(m.AudioTracks, 0)
 	return m
+}
+
+// ffprobeImageBitDepth resolves the decoded luma bit depth from FFprobe's
+// stream facts. bits_per_raw_sample is authoritative when present; otherwise
+// the pixel format name carries the depth (yuv420p10le, p010le, nv12, ...).
+func ffprobeImageBitDepth(pixFmt, bitsPerRawSample string) int {
+	if depth, err := strconv.Atoi(strings.TrimSpace(bitsPerRawSample)); err == nil && depth > 0 && depth <= 16 {
+		return depth
+	}
+	return pixelFormatBitDepth(pixFmt)
+}
+
+// pixelFormatBitDepth extracts the sample depth encoded in an FFmpeg pixel
+// format name. Plain 8-bit formats such as "nv12" and "yuv420p" must not be
+// misread as 12- or 10-bit, so only the explicit depth spellings match.
+func pixelFormatBitDepth(pixFmt string) int {
+	lower := strings.ToLower(strings.TrimSpace(pixFmt))
+	if lower == "" {
+		return 0
+	}
+	switch {
+	case strings.Contains(lower, "p016"), strings.Contains(lower, "p216"), strings.Contains(lower, "p416"),
+		strings.Contains(lower, "p16"), strings.Contains(lower, "gray16"):
+		return 16
+	case strings.Contains(lower, "p012"), strings.Contains(lower, "p212"), strings.Contains(lower, "p412"),
+		strings.Contains(lower, "p12"), strings.Contains(lower, "gray12"):
+		return 12
+	case strings.Contains(lower, "p010"), strings.Contains(lower, "p210"), strings.Contains(lower, "p410"),
+		strings.Contains(lower, "p10"), strings.Contains(lower, "y210"), strings.Contains(lower, "gray10"),
+		strings.Contains(lower, "rgb10"):
+		return 10
+	case strings.Contains(lower, "p9"):
+		return 9
+	default:
+		return 8
+	}
 }
 
 // SetAudioTracks updates the track list and the metadata for the selected track.

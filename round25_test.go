@@ -193,9 +193,9 @@ func TestRound25EPGRefreshFetchesNewProgramme(t *testing.T) {
 		t.Fatal(err)
 	}
 	round23Await(t, refreshStarted)
-	if entries := a.epgMgr.ListCacheEntries(); len(entries) != 0 {
-		t.Errorf("old EPG cache survived refresh: %+v", entries)
-	}
+	// Non-destructive force refresh preserves the previous cached guide while the
+	// replacement request is still in flight (so a timeout does not erase it),
+	// then replaces both memory and disk once the fresh guide downloads.
 	release()
 	assertProgramme("demo-b", 2, false)
 

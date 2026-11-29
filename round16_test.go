@@ -337,14 +337,37 @@ func TestRound16AggregateSearchPaginatesBeyond60(t *testing.T) {
 	if !tt.HasText("共 65 个频道") || !tt.HasText("展开更多") {
 		t.Fatalf("expected 65 matches with 展开更多 card, texts=%q", tt.Texts())
 	}
+	// Round 58 starts each strip at 20 cards so a wide search cannot eagerly
+	// probe 60×N thumbnails; 展开更多 pages in +20 steps.
+	if !tt.HasText("MatchItem-20") || tt.HasText("MatchItem-21") {
+		t.Fatalf("expected the initial strip capped at 20 cards, texts=%q", tt.Texts())
+	}
 	if tt.HasText("MatchItem-65") {
-		t.Fatal("card 65 should appear after clicking 展开更多")
+		t.Fatal("card 65 should appear after paging through 展开更多")
+	}
+	if err := tt.Click("展开更多 (+45)"); err != nil {
+		t.Fatalf("click 展开更多 (+45): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("MatchItem-40") || tt.HasText("MatchItem-41") {
+		t.Fatalf("first page step must show 40 cards, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("展开更多 (+25)"); err != nil {
+		t.Fatalf("click 展开更多 (+25): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("MatchItem-60") || tt.HasText("MatchItem-61") {
+		t.Fatalf("second page step must show 60 cards, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("展开更多 (+5)"); err != nil {
 		t.Fatalf("click 展开更多 (+5): %v", err)
 	}
+	tt.Frame()
 	if !tt.HasText("MatchItem-65") {
 		t.Fatalf("expected MatchItem-65 visible after expanding search strip, texts=%q", tt.Texts())
+	}
+	if tt.HasText("展开更多") {
+		t.Fatalf("no 展开更多 card may remain once every match is shown, texts=%q", tt.Texts())
 	}
 }
 
@@ -555,9 +578,15 @@ func TestRound16IdenticalConcurrentMergeFusionOffsetsScanGenProxyResetSubStyleMi
 	a.player.drawerOpen = true
 	a.player.drawerTab = 1
 	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
-	wantRange := utcStart.Local().Format("15:04") + " - " + utcStop.Local().Format("15:04")
-	if !pt.HasText(wantRange) {
-		t.Fatalf("EPG row time mismatch: want local %q, texts=%q", wantRange, pt.Texts())
+	// Round 58 drops the duplicated start time from the row meta: the start chip
+	// stays local and the meta shows only the stop plus the duration.
+	wantStart := utcStart.Local().Format("15:04")
+	wantStopMeta := "→ " + utcStop.Local().Format("15:04")
+	if !pt.HasText(wantStart) || !pt.HasText(wantStopMeta) || !pt.HasText("时长：1h") {
+		t.Fatalf("EPG row time mismatch: want local start %q and meta %q, texts=%q", wantStart, wantStopMeta, pt.Texts())
+	}
+	if legacy := wantStart + " - " + utcStop.Local().Format("15:04"); pt.HasText(legacy) {
+		t.Fatalf("EPG row still repeats the start time in its range meta (%q), texts=%q", legacy, pt.Texts())
 	}
 
 	// 7. P2-16: LAN upload response says awaiting desktop confirmation, not auto-imported.

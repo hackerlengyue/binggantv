@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"kankan/internal/model"
+	"kankan/internal/netx"
+	"kankan/internal/source"
 )
 
 // Config defines the candidates, worker limits, and connection options for a scan.
@@ -64,6 +67,67 @@ type Progress struct {
 
 var errProbeTimeout = fmt.Errorf("scan probe: %w", context.DeadlineExceeded)
 
+// progressSink serializes scan state updates and progress delivery. The state mutex is
+// never held while onProgress runs, so a callback may inspect the scan without deadlocking.
+type progressSink struct {
+	onProgress func(Progress)
+	// emitMu orders state updates with callback delivery: callbacks never overlap and
+	// Completed/Founds counters never go backwards, even with many workers.
+	emitMu   sync.Mutex
+	mu       sync.Mutex
+	progress Progress
+	results  []Result
+}
+
+func newProgressSink(onProgress func(Progress)) *progressSink {
+	return &progressSink{onProgress: onProgress}
+}
+
+func (s *progressSink) deliver(snapshot Progress) {
+	if s.onProgress != nil {
+		s.onProgress(snapshot)
+	}
+}
+
+// setPhase updates the phase and delivers the resulting snapshot.
+func (s *progressSink) setPhase(phase Phase) {
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+	s.mu.Lock()
+	s.progress.Phase = phase
+	snapshot := s.progress
+	s.mu.Unlock()
+	s.deliver(snapshot)
+}
+
+// record appends a completed probe and delivers its snapshot while mu is released.
+func (s *progressSink) record(result Result) {
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+	s.mu.Lock()
+	s.results = append(s.results, result)
+	s.progress.Completed++
+	if result.Reachable {
+		s.progress.Found++
+	}
+	snapshot := s.progress
+	snapshot.Latest = &result
+	s.mu.Unlock()
+	s.deliver(snapshot)
+}
+
+// snapshot returns a consistent view of the counters and collected results.
+func (s *progressSink) snapshot() (Progress, []Result) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.progress, slices.Clone(s.results)
+}
+
+func (s *progressSink) resultsSnapshot() []Result {
+	_, results := s.snapshot()
+	return results
+}
+
 // Run probes candidates with a bounded worker pool and reports progress serially.
 // Cancellation returns PhaseCancelled with the finished probes in candidate order.
 // Configuration errors return PhaseIdle. Individual probe errors are in Result.
@@ -72,34 +136,50 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		ctx = context.Background()
 	}
 	if cfg.Concurrency < 1 || cfg.Concurrency > 99 {
-		return nil, PhaseIdle, fmt.Errorf("scan concurrency must be between 1 and 99 (got %d)", cfg.Concurrency)
+		return nil, PhaseIdle, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidConcurrency,
+			Detail: fmt.Sprintf("scan concurrency must be between 1 and 99 (got %d)", cfg.Concurrency),
+		}
 	}
 	if cfg.Timeout < time.Second || cfg.Timeout > 99*time.Second {
-		return nil, PhaseIdle, fmt.Errorf("scan timeout must be between 1s and 99s (got %s)", cfg.Timeout)
+		return nil, PhaseIdle, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidTimeout,
+			Detail: fmt.Sprintf("scan timeout must be between 1s and 99s (got %s)", cfg.Timeout),
+		}
 	}
 	if cfg.Mode != ModeHTTP && cfg.Mode != ModeEnhanced {
-		return nil, PhaseIdle, fmt.Errorf("unsupported scan mode %q", cfg.Mode)
+		return nil, PhaseIdle, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidMode,
+			Detail: fmt.Sprintf("unsupported scan mode %q", cfg.Mode),
+		}
+	}
+	// Reject invalid User-Agent expressions before any worker launches (APTV
+	// Ch. 9.2 & 14.2). A header-supplied User-Agent overrides Config.UserAgent at
+	// request time, so the effective UA is what must be valid.
+	effectiveUA := effectiveScanUserAgent(cfg.UserAgent, cfg.Headers)
+	if err := netx.ValidateUAExpr(effectiveUA); err != nil {
+		return nil, PhaseIdle, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidUserAgent,
+			Detail: fmt.Sprintf("invalid scan user agent: %v", err),
+			Err:    err,
+		}
 	}
 	candidates, err := ExpandTemplate(cfg.Template, cfg.MaxCandidates)
 	if err != nil {
-		return nil, PhaseIdle, err
+		return nil, PhaseIdle, newTemplateConfigurationError(err)
 	}
-	progress := Progress{Phase: PhaseRunning, Total: len(candidates)}
-	report := func(snapshot Progress) {
-		if onProgress != nil {
-			onProgress(snapshot)
-		}
-	}
+	progress := newProgressSink(onProgress)
+	progress.progress = Progress{Phase: PhaseRunning, Total: len(candidates)}
+	progress.results = make([]Result, 0, len(candidates))
 	streamURLs := make([]*url.URL, len(candidates))
 	for i, candidate := range candidates {
 		if ctx.Err() != nil {
-			progress.Phase = PhaseCancelled
-			report(progress)
+			progress.setPhase(PhaseCancelled)
 			return nil, PhaseCancelled, nil
 		}
 		streamURLs[i], err = validateStreamURL(candidate.URL, cfg.Mode)
 		if err != nil {
-			return nil, PhaseIdle, fmt.Errorf("scan candidate %d: %w", candidate.Index+1, err)
+			return nil, PhaseIdle, newCandidateConfigurationError(candidate.Index, err)
 		}
 	}
 	var ffprobe string
@@ -110,13 +190,34 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		}
 	}
 	cfg.Headers = maps.Clone(cfg.Headers)
-	effectiveUA := effectiveScanUserAgent(cfg.UserAgent, cfg.Headers)
-	report(progress)
 
-	results := make([]Result, 0, len(candidates))
+	// Resolve the proxy policy before any worker starts. A caller-supplied client owns its
+	// own policy, but a nil client must never reach the origin directly via http.DefaultClient
+	// when ProxyURL or DisableSystemProxy is configured.
+	if cfg.Mode == ModeHTTP && cfg.Client == nil {
+		client, clientErr := newManagedScanHTTPClient(cfg)
+		if clientErr != nil {
+			return nil, PhaseIdle, clientErr
+		}
+		cfg.Client = client
+		defer client.CloseIdleConnections()
+	}
+	probeProxy := cfg.ProxyURL
+	if cfg.Mode == ModeEnhanced && strings.TrimSpace(cfg.ProxyURL) != "" {
+		// FFprobe only understands plain HTTP proxy environment variables. SOCKS5 and
+		// HTTPS proxies are bridged through one loopback listener for the whole scan
+		// instead of starting (and tearing down) a listener for every candidate.
+		localProxy, closeBridge, bridgeErr := startSharedScanProxyBridge(cfg.ProxyURL)
+		if bridgeErr != nil {
+			return nil, PhaseIdle, bridgeErr
+		}
+		defer closeBridge()
+		probeProxy = localProxy
+	}
+	progress.setPhase(PhaseRunning)
+
 	var (
 		workers sync.WaitGroup
-		mu      sync.Mutex
 		next    atomic.Int64
 	)
 	for range min(cfg.Concurrency, len(candidates)) {
@@ -133,7 +234,12 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 				if cfg.Mode == ModeHTTP {
 					meta, err = HTTPProbe(probeCtx, cfg.Client, candidates[i].URL, cfg.UserAgent, cfg.Headers)
 				} else {
-					meta, err = probeMediaWithProxyOpts(probeCtx, ffprobe, streamURLs[i], cfg.UserAgent, cfg.Headers, cfg.ProxyURL, cfg.DisableSystemProxy, cfg.RTSPOverTCP)
+					meta, err = probeMediaWithScanOptions(probeCtx, ffprobe, streamURLs[i], cfg.UserAgent, cfg.Headers, scanProbeOptions{
+						proxyURL:           probeProxy,
+						disableSystemProxy: cfg.DisableSystemProxy,
+						rtspOverTCP:        cfg.RTSPOverTCP,
+						fast:               true,
+					})
 				}
 				// A completed classification can return while the parent is being cancelled,
 				// for example if cancellation arrives during response-body cleanup.
@@ -148,30 +254,90 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 				if err != nil {
 					result.Error = err.Error()
 				}
-
-				mu.Lock()
-				results = append(results, result)
-				progress.Completed++
-				if result.Reachable {
-					progress.Found++
-				}
-				snapshot := progress
-				snapshot.Latest = &result
-				report(snapshot)
-				mu.Unlock()
+				progress.record(result)
 			}
 		})
 	}
 	workers.Wait()
+	results := progress.resultsSnapshot()
 	slices.SortFunc(results, func(a, b Result) int {
 		return cmp.Compare(a.Candidate.Index, b.Candidate.Index)
 	})
-	progress.Phase = PhaseCompleted
+	phase := PhaseCompleted
 	if ctx.Err() != nil {
-		progress.Phase = PhaseCancelled
+		phase = PhaseCancelled
 	}
-	report(progress)
-	return results, progress.Phase, nil
+	progress.setPhase(phase)
+	return results, phase, nil
+}
+
+// newManagedScanHTTPClient builds the pooled client Run uses when the caller did not
+// supply one. It enforces the configured proxy policy and keeps enough idle connections
+// per host for the configured worker count.
+func newManagedScanHTTPClient(cfg Config) (*http.Client, error) {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	var tr *http.Transport
+	if ok && transport != nil {
+		tr = transport.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.MaxIdleConnsPerHost = max(16, cfg.Concurrency)
+	proxyURL, err := scanProxyURL(cfg.ProxyURL)
+	if err != nil {
+		return nil, &ConfigurationError{Reason: ConfigurationReasonInvalidProxy, Detail: err.Error(), Err: err}
+	}
+	switch {
+	case proxyURL != nil:
+		tr.Proxy = http.ProxyURL(proxyURL)
+	case cfg.DisableSystemProxy:
+		tr.Proxy = nil
+	default:
+		// Honour the same dynamic resolver as enhanced scans and source fetches:
+		// http.ProxyFromEnvironment ignores ALL_PROXY, mixed-case NO_PROXY spellings,
+		// and macOS/Windows OS-level proxy settings.
+		tr.Proxy = source.SystemProxyDynamic
+	}
+	return &http.Client{Transport: tr}, nil
+}
+
+// scanProxyURL validates the configured proxy address, returning nil when none is set.
+func scanProxyURL(rawProxyURL string) (*url.URL, error) {
+	rawProxyURL = strings.TrimSpace(rawProxyURL)
+	if rawProxyURL == "" {
+		return nil, nil
+	}
+	proxyURL, err := source.ParseProxyURL("", rawProxyURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid scan proxy: %w", err)
+	}
+	return proxyURL, nil
+}
+
+// startSharedScanProxyBridge starts the single loopback HTTP bridge that serves every
+// FFprobe candidate of a scan. Plain HTTP proxies need no bridge and are returned as-is.
+func startSharedScanProxyBridge(rawProxyURL string) (string, func(), error) {
+	rawProxyURL = strings.TrimSpace(rawProxyURL)
+	env, cleanup, err := netx.SubprocessProxyEnv(os.Environ(), rawProxyURL)
+	if err != nil {
+		return "", nil, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidProxy,
+			Detail: fmt.Sprintf("invalid scan proxy: %v", err),
+			Err:    err,
+		}
+	}
+	if cleanup == nil {
+		cleanup = func() {}
+	}
+	localProxy := rawProxyURL
+	for _, entry := range env {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(name, "http_proxy") && value != "" {
+			localProxy = value
+			break
+		}
+	}
+	return localProxy, cleanup, nil
 }
 
 // MinHeightFilter selects results at or above the given height, in input order.

@@ -119,7 +119,7 @@ type FusionCalibration struct {
 
 // ConfigDeepLink holds parsed aptv:// URL scheme parameters (APTV Ch. 4.10).
 type ConfigDeepLink struct {
-	Action    string // "add", "play", "xtream", "stalker", "remote"
+	Action    string // "add", "play", "xtream", "stalker", "remote", "blank"
 	Type      ConfigType
 	Title     string
 	URL       string
@@ -130,6 +130,13 @@ type ConfigDeepLink struct {
 	UserAgent string
 	Referer   string
 	Headers   string
+
+	// Optional add-config prefill flags carried by the link (APTV Ch. 4.10).
+	Proxy           string // HTTP/SOCKS5 proxy URL for this config
+	AutoRefresh     bool   // refresh the source automatically when it is opened
+	RefreshInterval int    // refresh interval in minutes (0 = leave the default)
+	DisablePreview  bool   // never fetch preview images for this config
+	DisableDelay    bool   // hide the delay badge for this config
 }
 
 // ParseDeepLink parses an aptv:// or kankan:// deep link URL into prefill parameters.
@@ -138,6 +145,10 @@ type ConfigDeepLink struct {
 //   - aptv://xtream?url=http://...&username=u&password=p&title=...
 //   - aptv://stalker?url=http://...&mac=00:1A:79:...&title=...
 //   - aptv://play?url=http://...&name=...&ua=...&referer=...
+//   - aptv://blank?title=...   (blank config: no URL required)
+//
+// Any add form also accepts proxy, auto_refresh, refresh_interval, disable_preview and
+// disable_delay prefill parameters.
 //
 // The scheme and action are case-insensitive (KANKAN://PLAY works). Percent-decoded
 // parameter values have C0 control bytes and DEL stripped: deep links arrive from other
@@ -160,24 +171,35 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 		action = strings.ToLower(strings.Trim(u.Path, "/"))
 	}
 	dl := &ConfigDeepLink{
-		Action:    action,
-		Title:     strings.TrimSpace(firstQuery(q, "title", "name")),
-		URL:       strings.TrimSpace(firstQuery(q, "url", "remoteUrl", "server", "portal")),
-		Username:  strings.TrimSpace(firstQuery(q, "username", "user")),
-		Password:  strings.TrimSpace(firstQuery(q, "password", "pass")),
-		MAC:       strings.TrimSpace(firstQuery(q, "mac")),
-		EPGURL:    strings.TrimSpace(firstQuery(q, "epg", "epgUrl", "epg_url")),
-		UserAgent: strings.TrimSpace(firstQuery(q, "ua", "userAgent", "user-agent")),
-		Referer:   strings.TrimSpace(firstQuery(q, "referer", "referrer")),
-		Headers:   strings.TrimSpace(firstQueryMultiline(q, "headers", "header")),
+		Action:          action,
+		Title:           strings.TrimSpace(firstQuery(q, "title", "name")),
+		URL:             strings.TrimSpace(firstQuery(q, "url", "remoteUrl", "server", "portal")),
+		Username:        strings.TrimSpace(firstQuery(q, "username", "user")),
+		Password:        strings.TrimSpace(firstQuery(q, "password", "pass")),
+		MAC:             strings.TrimSpace(firstQuery(q, "mac")),
+		EPGURL:          strings.TrimSpace(firstQuery(q, "epg", "epgUrl", "epg_url")),
+		UserAgent:       strings.TrimSpace(firstQuery(q, "ua", "userAgent", "user-agent")),
+		Referer:         strings.TrimSpace(firstQuery(q, "referer", "referrer")),
+		Headers:         strings.TrimSpace(firstQueryMultiline(q, "headers", "header")),
+		Proxy:           strings.TrimSpace(firstQuery(q, "proxy", "httpProxy", "http_proxy", "socks5", "socks5Proxy", "socks5_proxy")),
+		AutoRefresh:     parseDeepLinkBool(firstQuery(q, "auto_refresh", "autoRefresh", "auto-refresh")),
+		RefreshInterval: parseDeepLinkMinutes(firstQuery(q, "refresh_interval", "refreshInterval", "refresh-interval")),
+		DisablePreview:  parseDeepLinkBool(firstQuery(q, "disable_preview", "disablePreview", "disable-preview", "no_preview", "noPreview")),
+		DisableDelay:    parseDeepLinkBool(firstQuery(q, "disable_delay", "disableDelay", "disable-delay", "hide_delay", "hideDelay")),
 	}
 	typeParam := strings.ToLower(strings.TrimSpace(stripDeepLinkControls(q.Get("type"))))
+	// play keeps precedence over every add-shape action, exactly as before; blank is the only
+	// add shape that does not need a source URL.
 	switch {
 	case action == "play" || typeParam == "play":
 		dl.Action = "play"
 		if dl.URL == "" {
 			return nil, errors.New("深链缺少播放地址 url")
 		}
+	case action == "blank" || typeParam == "blank":
+		// A blank config is created without a source, so it deliberately needs no URL.
+		dl.Action = "blank"
+		dl.Type = ConfigTypeBlank
 	case action == "xtream" || typeParam == "xtream" || (dl.Username != "" && dl.Password != ""):
 		dl.Action = "xtream"
 		dl.Type = ConfigTypeXtream
@@ -192,6 +214,26 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 		return nil, errors.New("深链缺少目标地址 url")
 	}
 	return dl, nil
+}
+
+// parseDeepLinkBool reads a boolean prefill flag: "1", "true", "yes" and "on" (any case)
+// mean true; anything else (including an absent parameter) means false.
+func parseDeepLinkBool(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// parseDeepLinkMinutes reads a positive refresh interval in minutes. Invalid, zero or
+// absurd values are ignored so the caller keeps the config's default interval.
+func parseDeepLinkMinutes(v string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 || n > 60*24*365 {
+		return 0
+	}
+	return n
 }
 
 func firstQuery(q url.Values, keys ...string) string {

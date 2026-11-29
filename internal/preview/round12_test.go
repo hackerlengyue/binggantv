@@ -127,6 +127,7 @@ func TestRound12CancelAllAndClearCachePreventStaleDiskRepopulation(t *testing.T)
 			if err := os.WriteFile(mgr.diskPath(key), jpgBytes, 0o644); err != nil {
 				t.Fatalf("write disk thumb: %v", err)
 			}
+			registerDiskThumbForTest(t, mgr, key)
 
 			entered := make(chan struct{})
 			release := make(chan struct{})

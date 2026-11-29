@@ -115,27 +115,29 @@ func TestRound50SplitFusionSettingsSelectAudibleTrack(t *testing.T) {
 	assertASRTarget(0)
 
 	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 650)
-	const german, french = "音频：DEU · AAC", "音频：FRA · AAC"
-	openTracks := func() {
+	const germanSubmenu, frenchSubmenu, frenchTrack = "音频：DEU · AAC", "音频：FRA · AAC", "FRA · AAC"
+	openTracks := func(want string) {
 		t.Helper()
 		view.Frame()
 		if err := view.Click("播放设置"); err != nil {
 			t.Fatal(err)
 		}
+		// Round 58 groups tracks under an Audio submenu whose label names the
+		// current track; the tracks themselves live in that submenu.
 		var audioItems []string
 		for _, item := range view.Menu() {
 			if strings.HasPrefix(item, "音频：") {
 				audioItems = append(audioItems, item)
 			}
 		}
-		if !slices.Equal(audioItems, []string{german, french}) {
-			t.Fatalf("audio menu=%q, full menu=%q", audioItems, view.Menu())
+		if !slices.Equal(audioItems, []string{want}) {
+			t.Fatalf("audio menu=%q, want [%q], full menu=%q", audioItems, want, view.Menu())
 		}
 	}
-	openTracks()
+	openTracks(germanSubmenu)
 	prevReq := a.player.loadReqID
 	prevAudio := a.player.fusionAudioRelaySess
-	if err := view.ChooseMenuItem(french); err != nil {
+	if err := view.ChooseMenuItem(germanSubmenu, frenchTrack); err != nil {
 		t.Fatal(err)
 	}
 	if a.player.loadReqID == prevReq || a.player.audioTrackIdx != 1 || !a.player.audioTrackExplicit {
@@ -158,7 +160,8 @@ func TestRound50SplitFusionSettingsSelectAudibleTrack(t *testing.T) {
 		}
 	}
 	assertFrenchOutput(a.player.fusionAudioRelaySess.LocalURL, "")
-	openTracks()
+	// The submenu now names the selected French track.
+	openTracks(frenchSubmenu)
 	view.CloseMenu()
 
 	assigned := make(chan string, 1)

@@ -12,6 +12,7 @@ import (
 	_ "image/png"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,15 +25,52 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kankan/internal/netx"
 	"kankan/internal/source"
 )
 
-// FindFFmpeg locates ffmpeg across explicit override, PATH, and standard Homebrew/system folders.
+// executablePathFn resolves the running executable's path. It is a package
+// variable so tests can substitute a fake install layout for bundled tool
+// discovery without touching the real binary.
+var executablePathFn = os.Executable
+
+// bundledFFmpegPaths returns the ffmpeg locations shipped next to the app
+// executable, in priority order: bin/ first, then the executable directory
+// itself, then (macOS .app bundles) Contents/Resources/{bin,}.
+func bundledFFmpegPaths(exeDir string) []string {
+	names := []string{"ffmpeg"}
+	if runtime.GOOS == "windows" {
+		names = []string{"ffmpeg.exe", "ffmpeg"}
+	}
+	var out []string
+	for _, n := range names {
+		out = append(out, filepath.Join(exeDir, "bin", n))
+	}
+	for _, n := range names {
+		out = append(out, filepath.Join(exeDir, n))
+	}
+	if runtime.GOOS == "darwin" {
+		resDir := filepath.Join(exeDir, "..", "Resources")
+		for _, n := range names {
+			out = append(out, filepath.Join(resDir, "bin", n))
+		}
+		for _, n := range names {
+			out = append(out, filepath.Join(resDir, n))
+		}
+	}
+	return out
+}
+
+// FindFFmpeg locates ffmpeg across explicit override, binaries bundled next to
+// the executable, PATH, and standard Homebrew/system folders.
 func FindFFmpeg(override string) string {
 	candidates := []string{override}
+	if exe, err := executablePathFn(); err == nil && strings.TrimSpace(exe) != "" {
+		candidates = append(candidates, bundledFFmpegPaths(filepath.Dir(exe))...)
+	}
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
 		candidates = append(candidates, p)
 	}
@@ -86,6 +124,36 @@ const (
 	thumbnailFailCooldown = 30 * time.Second
 	subprocessWaitDelay   = 3 * time.Second
 	staleTempFileAge      = 5 * time.Minute
+	// maxPendingThumbJobs bounds the queued thumbnail captures so scrolling
+	// through thousands of channels cannot accumulate an unbounded backlog of
+	// blocked goroutines; when the queue is full the oldest queued key is
+	// dropped so the newest visible channels keep their place.
+	maxPendingThumbJobs = 64
+	// maxUnlimitedConcurrency is the active-capture cap used when previews are
+	// configured with -1 ("不限", APTV Ch. 7.5). It is high enough to feel
+	// uncapped for a visible grid while still bounding concurrent FFmpeg
+	// processes on modest machines.
+	maxUnlimitedConcurrency = 16
+	// maxStderrBytes bounds the FFmpeg stderr retained per thumbnail grab so a
+	// chatty or hostile stream cannot grow memory without limit.
+	maxStderrBytes = 256 << 10
+	// stderrTruncationMarker separates the retained stderr prefix from the
+	// retained tail when FFmpeg produced more than maxStderrBytes.
+	stderrTruncationMarker = "\n--- stderr truncated ---\n"
+	// diskCacheReconcileEvery bounds how many thumbnail commits may pass
+	// before the approximate on-disk cache counters are reconciled against a
+	// real directory scan. Over-budget commits reconcile immediately.
+	diskCacheReconcileEvery = 32
+	// maxWarmupWorkers bounds concurrent disk→memory thumbnail promotions so a
+	// large visible grid cannot spawn one goroutine per cached card.
+	maxWarmupWorkers = 4
+	// maxQueuedWarmups bounds the promotions waiting for a worker; when the
+	// queue is full the oldest queued key is dropped so continuous scrolling
+	// keeps the newest visible channels.
+	maxQueuedWarmups = 256
+	// diskIndexScanAttempts bounds how often a directory scan is retaken when a
+	// generation bump lands between the scan and its publication.
+	diskIndexScanAttempts = 3
 )
 
 func isASCIIAlpha(b byte) bool {
@@ -351,23 +419,84 @@ type cachedThumb struct {
 	accessed time.Time
 }
 
+// thumbWarmup is one asynchronous disk→memory thumbnail promotion shared by
+// every caller that asked for the same key while it was running. At most one
+// redraw wakeup and one completion callback are retained (the newest wins), so
+// a 60fps render loop asking for the same pending card every frame can never
+// grow the callback set without bound. gen is the capture generation captured
+// when the promotion was first requested; the worker refuses to read the disk,
+// publish into the memory cache, or fire a wakeup once that generation has been
+// superseded by a cancel/clear. Each callback also records the generation it
+// was registered under, so a request made before a generation bump can never
+// inherit an image loaded for the newer generation.
+type thumbWarmup struct {
+	gen       uint64
+	started   bool
+	redraw    func(image.Image, bool)
+	redrawGen uint64
+	done      func(image.Image, bool)
+	doneGen   uint64
+}
+
+// notify delivers the promotion outcome to the retained callbacks. A callback
+// registered for a superseded generation never observes an image from the
+// current one: it is told the promotion failed instead.
+func (w *thumbWarmup) notify(gen uint64, img image.Image, ok bool) {
+	if w.redraw != nil {
+		if w.redrawGen != gen {
+			w.redraw(nil, false)
+		} else {
+			w.redraw(img, ok)
+		}
+	}
+	if w.done != nil {
+		if w.doneGen != gen {
+			w.done(nil, false)
+		} else {
+			w.done(img, ok)
+		}
+	}
+}
+
+// thumbJob is one queued thumbnail capture. Jobs wait in Manager.pending until
+// a concurrency slot frees up, then runThumbJob executes exactly one.
+type thumbJob struct {
+	key        string
+	req        ThumbnailRequest
+	parentCtx  context.Context
+	mgrCtx     context.Context
+	timeout    time.Duration
+	ffmpegPath string
+	gen        uint64
+	onDone     func(ThumbnailResult)
+}
+
 // Manager manages bounded concurrent FFmpeg thumbnail grabs, disk/memory caching, and latency probes.
 type Manager struct {
 	cacheDir   string
 	ffmpegPath string
 
-	mu                   sync.Mutex
-	diskMu               sync.RWMutex
-	concurrency          int
-	timeout              time.Duration
-	maxDiskFiles         int
-	maxDiskBytes         int64
-	thumbs               map[string]*cachedThumb
-	thumbVer             map[string]uint64
-	thumbVerEpoch        uint64
-	capturedAt           map[string]time.Time
-	stale                map[string]struct{}
-	resolutions          map[string]string
+	mu     sync.Mutex
+	diskMu sync.RWMutex
+	// No lock may be held across a warmup callback: render-path callbacks call
+	// back into the manager (CancelAll, ClearCache, HandleMemoryPressure) and
+	// would deadlock against any held lock. Generation-atomic publication in
+	// storeDiskThumbIfCurrent is what keeps a pre-clear image out of m.thumbs,
+	// so delivery needs no barrier of its own.
+	concurrency   int
+	timeout       time.Duration
+	maxDiskFiles  int
+	maxDiskBytes  int64
+	thumbs        map[string]*cachedThumb
+	thumbVer      map[string]uint64
+	thumbVerEpoch uint64
+	capturedAt    map[string]time.Time
+	stale         map[string]struct{}
+	resolutions   map[string]string
+	// streamMeta caches the raw capture metadata (dimensions and frame rate)
+	// behind the resolution label, so channel cards can show the APTV FPS badge
+	// (25fps/50fps/60fps) without another FFmpeg process (APTV Ch. 7.5/12.3).
+	streamMeta           map[string]StreamMeta
 	inFlight             map[string]struct{}
 	failedAt             map[string]time.Time
 	latencies            map[string]LatencyEntry
@@ -377,50 +506,266 @@ type Manager struct {
 	gen                  uint64
 	runCtx               context.Context
 	runCancel            context.CancelFunc
-	sem                  chan struct{}
 	latencySem           chan struct{}
 	testBeforeDiskCommit func()
 	testAfterClearGen    func()
+	// testDiskIndexScanned runs between a disk-index directory scan and the
+	// publication of its snapshot so tests can land a generation bump in that
+	// window. Read and written under mu.
+	testDiskIndexScanned func()
+	// testWarmupBeforeLoad runs at the start of a disk warmup worker, before
+	// any generation check or disk read.
+	testWarmupBeforeLoad func()
+	// testWarmupBeforeDeliver runs after a disk warmup's final generation check
+	// and before its callbacks fire, with no lock held. Read under mu.
+	testWarmupBeforeDeliver func()
+	// testScanDiskNames overrides the directory scan behind
+	// installDiskIndexLocked so tests can inject a scan failure. Read under mu.
+	testScanDiskNames func(cacheDir string) (map[string]struct{}, error)
+
+	// pending holds queued thumbnail jobs (FIFO, bounded by
+	// maxPendingThumbJobs). activeCount is the number of jobs currently
+	// holding a concurrency slot; both are guarded by mu and together form the
+	// single mutable scheduler that replaces the old per-request goroutines
+	// blocking on a swappable semaphore.
+	pending     []*thumbJob
+	activeCount int
+
+	// diskKeys mirrors the basenames of managed thumbnail files currently on
+	// disk so markStaleLocked can tell disk-backed keys from churned ones
+	// without touching the filesystem while holding mu. It is seeded by the
+	// background startup scan, refreshed by InvalidateThumbnails and every
+	// directory reconciliation, and updated on commits/evictions. Guarded by mu.
+	diskKeys map[string]struct{}
+
+	// diskKeysReady is set once diskKeys holds a complete snapshot: immediately
+	// when no disk cache is configured, otherwise when the startup scan has
+	// finished (or a full directory reconciliation has published one). Render
+	// paths then treat "not in diskKeys" as "not on disk" and skip the two
+	// ENOENT syscalls per uncached card per frame. Before it is set the answer
+	// is unknown and lookups fall back to the filesystem.
+	diskKeysReady atomic.Bool
+
+	// diskIndexDone is closed when the startup sweep + index snapshot has
+	// finished so tests and shutdown paths can wait deterministically.
+	diskIndexDone chan struct{}
+
+	// warmups coalesces asynchronous disk→memory thumbnail promotions: at most
+	// one worker per key runs at a time and every caller that asked meanwhile
+	// is notified when it finishes. warmupQueue holds the keys waiting for one
+	// of the maxWarmupWorkers workers (FIFO, bounded by maxQueuedWarmups) and
+	// warmupActive is the number of promotions currently reading the disk.
+	// Guarded by mu.
+	warmups      map[string]*thumbWarmup
+	warmupQueue  []string
+	warmupActive int
+
+	// Approximate on-disk thumbnail cache totals, guarded by diskMu. They are
+	// updated incrementally on every commit and reconciled against a real
+	// directory scan only when a ceiling is exceeded or every
+	// diskCacheReconcileEvery commits.
+	diskFiles          int
+	diskBytes          int64
+	diskSinceReconcile int
+}
+
+// resolvePreviewConcurrency maps the user-facing preview concurrency preference
+// to the active capture cap. APTV Ch. 7.5: -1 means unlimited, 0 disables
+// previews; every other value is taken literally.
+func resolvePreviewConcurrency(concurrency int) int {
+	if concurrency < 0 {
+		return maxUnlimitedConcurrency
+	}
+	return concurrency
 }
 
 // NewManager creates a preview & latency manager storing JPEG thumbnails in cacheDir (memory-only if empty).
+// The stale-temp sweep and the disk-cache index snapshot run on a background
+// goroutine, so constructing a manager at startup never blocks the UI thread on
+// directory I/O; call WaitDiskIndexReady for a deterministic sync point.
+// A negative concurrency selects the uncapped (-1 "不限") limit.
 func NewManager(cacheDir, ffmpegPath string, concurrency int, timeout time.Duration) *Manager {
-	if concurrency < 0 {
-		concurrency = 2
-	}
+	concurrency = resolvePreviewConcurrency(concurrency)
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
+	freshCacheDir := false
 	if cacheDir != "" {
+		if _, statErr := os.Stat(cacheDir); os.IsNotExist(statErr) {
+			freshCacheDir = true
+		}
 		_ = os.MkdirAll(cacheDir, 0o755)
-		sweepStaleTempFiles(cacheDir)
 	}
 	runCtx, runCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cacheDir:     cacheDir,
-		ffmpegPath:   ffmpegPath,
-		concurrency:  concurrency,
-		timeout:      timeout,
-		maxDiskFiles: maxDiskCacheFiles,
-		maxDiskBytes: maxDiskCacheBytes,
-		thumbs:       make(map[string]*cachedThumb),
-		thumbVer:     make(map[string]uint64),
-		capturedAt:   make(map[string]time.Time),
-		stale:        make(map[string]struct{}),
-		resolutions:  make(map[string]string),
-		inFlight:     make(map[string]struct{}),
-		failedAt:     make(map[string]time.Time),
-		latencies:    make(map[string]LatencyEntry),
-		latInFlight:  make(map[string]struct{}),
-		activeRun:    make(map[uint64]context.CancelFunc),
-		runCtx:       runCtx,
-		runCancel:    runCancel,
-		latencySem:   make(chan struct{}, maxLatencyConcurrency),
+		cacheDir:      cacheDir,
+		ffmpegPath:    ffmpegPath,
+		concurrency:   concurrency,
+		timeout:       timeout,
+		maxDiskFiles:  maxDiskCacheFiles,
+		maxDiskBytes:  maxDiskCacheBytes,
+		thumbs:        make(map[string]*cachedThumb),
+		thumbVer:      make(map[string]uint64),
+		capturedAt:    make(map[string]time.Time),
+		stale:         make(map[string]struct{}),
+		resolutions:   make(map[string]string),
+		streamMeta:    make(map[string]StreamMeta),
+		inFlight:      make(map[string]struct{}),
+		failedAt:      make(map[string]time.Time),
+		latencies:     make(map[string]LatencyEntry),
+		latInFlight:   make(map[string]struct{}),
+		activeRun:     make(map[uint64]context.CancelFunc),
+		runCtx:        runCtx,
+		runCancel:     runCancel,
+		latencySem:    make(chan struct{}, maxLatencyConcurrency),
+		diskKeys:      make(map[string]struct{}),
+		diskIndexDone: make(chan struct{}),
+		warmups:       make(map[string]*thumbWarmup),
 	}
-	if concurrency > 0 {
-		m.sem = make(chan struct{}, concurrency)
-	}
+	m.startDiskIndex(freshCacheDir)
 	return m
+}
+
+// startDiskIndex sweeps stale temp files and seeds the in-memory disk index on
+// a background goroutine. The scan and the publication of its result both hold
+// diskMu, so no concurrent commit (which takes diskMu) can slip between reading
+// the directory and updating the mirror; keys committed before or after the
+// snapshot survive either way. The index is only marked ready once a complete
+// snapshot for the current generation has actually been installed: a cancel or
+// clear that bumps the generation mid-scan forces a fresh scan, and a cancelled
+// manager leaves the index unpublished so lookups fall back to the filesystem.
+// An in-memory-only or freshly created empty cache dir marks the index ready
+// immediately without spawning background disk I/O.
+func (m *Manager) startDiskIndex(freshCacheDir bool) {
+	if m.cacheDir == "" || freshCacheDir {
+		m.diskKeysReady.Store(true)
+		close(m.diskIndexDone)
+		return
+	}
+	go func() {
+		defer close(m.diskIndexDone)
+		m.diskMu.Lock()
+		defer m.diskMu.Unlock()
+		m.mu.Lock()
+		cancelled := m.runCtx != nil && m.runCtx.Err() != nil
+		m.mu.Unlock()
+		if cancelled {
+			return
+		}
+		sweepStaleTempFiles(m.cacheDir)
+		m.installDiskIndexLocked(true)
+	}()
+}
+
+// installDiskIndexLocked scans the cache directory and publishes the result
+// into m.diskKeys. A snapshot is installed only while the capture generation
+// and run context observed before the scan are still current; when a
+// cancel/clear bumps the generation in that window the directory is scanned
+// again instead of publishing a snapshot that predates the clear (or that
+// skipped installing its names). merge=true adds the scanned names to the
+// existing mirror (startup: keys committed around the scan must survive);
+// otherwise the scan replaces it (directory reconciliation). Returns true when
+// a snapshot was installed and the index marked ready. A failed directory scan
+// never publishes anything: the ready flag is withdrawn so lookups fail open to
+// the filesystem instead of treating every existing thumbnail as absent.
+// Caller must hold m.diskMu.
+func (m *Manager) installDiskIndexLocked(merge bool) bool {
+	for attempt := 0; attempt < diskIndexScanAttempts; attempt++ {
+		m.mu.Lock()
+		if m.runCtx != nil && m.runCtx.Err() != nil {
+			m.mu.Unlock()
+			return false
+		}
+		startGen := m.gen
+		hook := m.testDiskIndexScanned
+		scan := m.testScanDiskNames
+		m.mu.Unlock()
+
+		var names map[string]struct{}
+		var scanErr error
+		if scan != nil {
+			names, scanErr = scan(m.cacheDir)
+		} else {
+			names, scanErr = scanDiskThumbNames(m.cacheDir)
+		}
+		if hook != nil {
+			hook()
+		}
+		if scanErr != nil {
+			// An unreadable directory proves nothing about the cache contents.
+			// Withdraw the previous snapshot rather than publishing an
+			// authoritative empty index: render paths then consult the disk
+			// again instead of reporting every thumbnail absent until the next
+			// successful scan.
+			m.mu.Lock()
+			m.diskKeysReady.Store(false)
+			m.mu.Unlock()
+			return false
+		}
+
+		m.mu.Lock()
+		if m.gen != startGen || (m.runCtx != nil && m.runCtx.Err() != nil) {
+			m.mu.Unlock()
+			continue
+		}
+		if !merge || m.diskKeys == nil {
+			m.diskKeys = make(map[string]struct{}, len(names))
+		}
+		for name := range names {
+			m.diskKeys[name] = struct{}{}
+		}
+		m.diskKeysReady.Store(true)
+		m.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+// WaitDiskIndexReady blocks until the startup disk sweep and index snapshot
+// have completed. Render paths never wait; tests and shutdown use it for a
+// deterministic sync point.
+func (m *Manager) WaitDiskIndexReady() {
+	if m.diskIndexDone == nil {
+		return
+	}
+	<-m.diskIndexDone
+}
+
+// diskKeyKnownAbsentLocked reports whether the published disk index proves key
+// has no cached thumbnail file, letting render paths answer from memory instead
+// of paying os.Stat + os.Open for every card that was never cached. Before the
+// first complete snapshot the answer is always false (unknown → consult disk).
+// Caller must hold m.mu.
+func (m *Manager) diskKeyKnownAbsentLocked(key string) bool {
+	if !m.diskKeysReady.Load() {
+		return false
+	}
+	_, onDisk := m.diskKeys[thumbDiskName(key)]
+	return !onDisk
+}
+
+// scanDiskThumbNames returns the basenames of managed thumbnail files present
+// in cacheDir. A missing directory is an empty cache (empty set, nil error);
+// every other read failure is reported so the caller can withhold the index
+// instead of publishing an authoritative snapshot of nothing.
+func scanDiskThumbNames(cacheDir string) (map[string]struct{}, error) {
+	names := make(map[string]struct{})
+	if cacheDir == "" {
+		return names, nil
+	}
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return names, nil
+		}
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() && isManagedThumbFileName(e.Name()) {
+			names[e.Name()] = struct{}{}
+		}
+	}
+	return names, nil
 }
 
 // FormatResolutionLabel formats video dimensions into a concise resolution label.
@@ -439,6 +784,74 @@ func FormatResolutionLabel(w, h int) string {
 	default:
 		return fmt.Sprintf("%dP", h)
 	}
+}
+
+// StreamMeta is the capture metadata cached alongside a thumbnail: the source
+// dimensions and frame rate parsed from the same FFmpeg stderr line that
+// produced the resolution label, so the APTV FPS badge costs no extra process
+// (APTV Ch. 7.5 & 12.3).
+type StreamMeta struct {
+	Width  int
+	Height int
+	FPS    float64
+}
+
+// GetFPS returns the cached frame rate for key, or 0 when none is known.
+func (m *Manager) GetFPS(key string) float64 {
+	if key == "" {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.streamMeta[key].FPS
+}
+
+// GetStreamMeta returns the cached capture metadata for key.
+func (m *Manager) GetStreamMeta(key string) (StreamMeta, bool) {
+	if key == "" {
+		return StreamMeta{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	meta, ok := m.streamMeta[key]
+	if !ok || (meta.Width <= 0 && meta.Height <= 0 && meta.FPS <= 0) {
+		return StreamMeta{}, false
+	}
+	return meta, true
+}
+
+// SetFPS records a frame rate for key when it is a sane positive value,
+// preserving any cached dimensions.
+func (m *Manager) SetFPS(key string, fps float64) {
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	meta := m.streamMeta[key]
+	meta.FPS = sanitizeFrameRate(fps)
+	m.storeStreamMetaLocked(key, meta)
+}
+
+// SetStreamMeta records raw dimensions and a frame rate for key, merging with
+// whatever is already cached and refreshing the formatted resolution label.
+func (m *Manager) SetStreamMeta(key string, width, height int, fps float64) {
+	if key == "" {
+		return
+	}
+	meta := StreamMeta{Width: width, Height: height, FPS: sanitizeFrameRate(fps)}
+	m.mu.Lock()
+	m.storeStreamMetaLocked(key, meta)
+	m.mu.Unlock()
+}
+
+// sanitizeFrameRate drops non-finite and out-of-range rates (FFmpeg prints 0.00
+// fps for some still-image streams), so a zero never turns into a badge.
+func sanitizeFrameRate(fps float64) float64 {
+	if !(fps > 0) || fps > 1000 || math.IsNaN(fps) || math.IsInf(fps, 0) {
+		return 0
+	}
+	return fps
 }
 
 // GetResolution returns the cached formatted resolution label for key.
@@ -466,6 +879,9 @@ func (m *Manager) SetResolution(key string, width, height int) {
 	}
 	m.mu.Lock()
 	m.storeResolutionLocked(key, label)
+	meta := m.streamMeta[key]
+	meta.Width, meta.Height = width, height
+	m.storeStreamMetaLocked(key, meta)
 	m.mu.Unlock()
 }
 
@@ -477,24 +893,86 @@ func (m *Manager) ensureRunCtxLocked() context.Context {
 }
 
 // Configure updates concurrency and timeout limits dynamically when user preferences change.
+// Disabling previews (concurrency 0) immediately drops every queued job, cancels all
+// running captures, and starts a fresh run context, so nothing queued before the change
+// can ever spawn FFmpeg afterwards. A concurrency of -1 means unlimited (APTV Ch. 7.5)
+// and selects the high capped limit instead of disabling previews.
 func (m *Manager) Configure(concurrency int, timeout time.Duration) {
-	if concurrency < 0 {
-		concurrency = 0
-	}
+	concurrency = resolvePreviewConcurrency(concurrency)
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.timeout = timeout
-	if m.concurrency != concurrency {
-		m.concurrency = concurrency
-		if concurrency > 0 {
-			m.sem = make(chan struct{}, concurrency)
-		} else {
-			m.sem = nil
+	if concurrency == 0 {
+		m.concurrency = 0
+		m.gen++
+		m.clearPendingLocked()
+		staleWarmups := m.invalidateStaleWarmupsLocked()
+		oldCancel := m.runCancel
+		m.runCtx, m.runCancel = context.WithCancel(context.Background())
+		cancels := make([]context.CancelFunc, 0, len(m.activeRun))
+		for _, fn := range m.activeRun {
+			cancels = append(cancels, fn)
 		}
+		m.mu.Unlock()
+		for _, cb := range staleWarmups {
+			cb(nil, false)
+		}
+		if oldCancel != nil {
+			oldCancel()
+		}
+		for _, fn := range cancels {
+			fn()
+		}
+		return
 	}
+	m.concurrency = concurrency
+	m.scheduleLocked()
+	m.mu.Unlock()
+}
+
+// GetMemoryThumbnail returns a decoded thumbnail only when it is already in the
+// in-memory cache. Unlike GetThumbnail it never touches the filesystem and
+// never decodes, so UI render passes can call it per card per frame without
+// blocking the UI thread on disk I/O.
+func (m *Manager) GetMemoryThumbnail(key string) (image.Image, bool) {
+	if key == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ct, ok := m.thumbs[key]
+	if !ok {
+		return nil, false
+	}
+	ct.accessed = time.Now()
+	return ct.img, true
+}
+
+// IsPendingOrCooling reports whether work for key is already under way or
+// recently failed, letting render passes skip re-resolving headers and proxy
+// settings every frame. thumbBusy means a thumbnail capture is queued or
+// running, or the key is inside its failure cooldown; latBusy means a latency
+// probe is running or a fresh latency value is already cached. Neither check
+// performs disk or network I/O.
+func (m *Manager) IsPendingOrCooling(key string) (thumbBusy bool, latBusy bool) {
+	if key == "" {
+		return false, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, busy := m.inFlight[key]; busy {
+		thumbBusy = true
+	} else if failedAt, cooling := m.failedAt[key]; cooling && time.Since(failedAt) < thumbnailFailCooldown {
+		thumbBusy = true
+	}
+	if _, busy := m.latInFlight[key]; busy {
+		latBusy = true
+	} else if _, cached := m.getLatencyLocked(key); cached {
+		latBusy = true
+	}
+	return thumbBusy, latBusy
 }
 
 // GetThumbnail returns an already-cached decoded image from memory or disk.
@@ -508,6 +986,10 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 		img := ct.img
 		m.mu.Unlock()
 		return img, true
+	}
+	if m.diskKeyKnownAbsentLocked(key) {
+		m.mu.Unlock()
+		return nil, false
 	}
 	cacheDir := m.cacheDir
 	m.mu.Unlock()
@@ -526,6 +1008,13 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 		m.mu.Unlock()
 		m.diskMu.RUnlock()
 		return img, true
+	}
+	// The index may have been published while we waited for diskMu; re-check so
+	// a key the snapshot proves absent still skips the read.
+	if m.diskKeyKnownAbsentLocked(key) {
+		m.mu.Unlock()
+		m.diskMu.RUnlock()
+		return nil, false
 	}
 	snap := thumbDiskSnapshot{gen: m.gen, keyVer: m.thumbVer[key], epoch: m.thumbVerEpoch}
 	m.mu.Unlock()
@@ -566,6 +1055,10 @@ func (m *Manager) IsThumbnailStale(key string, maxAge time.Duration) bool {
 		}
 		return time.Since(ts) > maxAge
 	}
+	if m.diskKeyKnownAbsentLocked(key) {
+		m.mu.Unlock()
+		return false
+	}
 	cacheDir := m.cacheDir
 	m.mu.Unlock()
 
@@ -584,6 +1077,11 @@ func (m *Manager) IsThumbnailStale(key string, maxAge time.Duration) bool {
 			return true
 		}
 		return time.Since(ts) > maxAge
+	}
+	if m.diskKeyKnownAbsentLocked(key) {
+		m.mu.Unlock()
+		m.diskMu.RUnlock()
+		return false
 	}
 	_, invalidated := m.stale[key]
 	m.mu.Unlock()
@@ -605,6 +1103,10 @@ func (m *Manager) InvalidateThumbnails(keys []string) {
 	if len(keys) == 0 {
 		return
 	}
+	// Refresh the disk-cache mirror before taking m.mu: the stale-map eviction
+	// below must be able to keep a mark for every disk-backed key, and the
+	// directory scan must never happen while the render-path lock is held.
+	m.refreshDiskKeys()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, key := range keys {
@@ -614,6 +1116,20 @@ func (m *Manager) InvalidateThumbnails(keys []string) {
 		m.markStaleLocked(key)
 		delete(m.failedAt, key)
 	}
+}
+
+// refreshDiskKeys rebuilds the in-memory mirror of the on-disk thumbnail cache
+// without holding m.mu. diskMu is held across both the directory scan and the
+// publication, so a thumbnail committed concurrently lands either before the
+// scan (and is therefore part of it) or after the publication — never in the
+// window where replacing the mirror would drop a key that is on disk.
+func (m *Manager) refreshDiskKeys() {
+	if m.cacheDir == "" {
+		return
+	}
+	m.diskMu.Lock()
+	m.installDiskIndexLocked(false)
+	m.diskMu.Unlock()
 }
 
 var (
@@ -742,16 +1258,79 @@ func sweepStaleTempFilesOlderThan(cacheDir string, maxAge time.Duration) {
 func (m *Manager) evictDiskCache(cacheDir, keepBase string, maxFiles int, maxBytes int64) {
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
-	m.evictDiskCacheLocked(cacheDir, keepBase, maxFiles, maxBytes)
+	_, _ = m.evictDiskCacheLocked(cacheDir, keepBase, maxFiles, maxBytes)
+}
+
+// noteDiskCommitLocked accounts for a just-committed managed thumbnail of
+// addedBytes and enforces the cache ceilings. Counts are maintained
+// incrementally; a full cacheDir scan runs only when the totals come within
+// one reconciliation window of a ceiling, exceed one, or the commit counter
+// reaches diskCacheReconcileEvery — so a session that caches a few hundred of
+// a 1,000-file budget never pays the directory scan per commit.
+// Caller must hold m.diskMu.Lock() (and must NOT hold m.mu).
+func (m *Manager) noteDiskCommitLocked(cacheDir, keepBase string, addedBytes int64, maxFiles int, maxBytes int64) {
+	if cacheDir == "" {
+		return
+	}
+	if maxFiles <= 0 {
+		maxFiles = maxDiskCacheFiles
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxDiskCacheBytes
+	}
+	if addedBytes > 0 {
+		m.diskBytes += addedBytes
+	}
+	m.diskFiles++
+	m.diskSinceReconcile++
+	fileHeadroom := int64(diskCacheReconcileEvery)
+	byteHeadroom := maxBytes / 8
+	nearCeiling := int64(m.diskFiles)+fileHeadroom > int64(maxFiles) ||
+		m.diskBytes > maxBytes-byteHeadroom
+	if !nearCeiling && m.diskSinceReconcile < diskCacheReconcileEvery {
+		return
+	}
+	m.diskSinceReconcile = 0
+	files, bytes := m.evictDiskCacheLocked(cacheDir, keepBase, maxFiles, maxBytes)
+	m.diskFiles = files
+	m.diskBytes = bytes
+}
+
+// addDiskKeyLocked records a newly committed thumbnail basename in the
+// disk-cache mirror. Caller must hold m.mu.
+func (m *Manager) addDiskKeyLocked(name string) {
+	if name == "" {
+		return
+	}
+	if m.diskKeys == nil {
+		m.diskKeys = make(map[string]struct{})
+	}
+	m.diskKeys[name] = struct{}{}
+}
+
+// setDiskKeys replaces the disk-cache mirror with the given basenames and marks
+// it complete: the caller scanned the whole directory under diskMu, so misses
+// against this snapshot are authoritative for render-path lookups.
+func (m *Manager) setDiskKeys(names map[string]struct{}) {
+	if names == nil {
+		names = make(map[string]struct{})
+	}
+	m.mu.Lock()
+	m.diskKeys = names
+	m.mu.Unlock()
+	m.diskKeysReady.Store(true)
 }
 
 // evictDiskCacheLocked enforces file-count and total-byte ceilings on cacheDir
 // by removing the oldest regular managed thumbnail files (by ModTime), skipping
-// keepBase (the just-committed thumbnail) and any non-managed files. Caller
-// must hold m.diskMu.Lock() (and must NOT hold m.mu).
-func (m *Manager) evictDiskCacheLocked(cacheDir, keepBase string, maxFiles int, maxBytes int64) {
+// keepBase (the just-committed thumbnail) and any non-managed files. It also
+// refreshes the in-memory disk-cache mirror from the scan and returns the
+// surviving managed file count and total bytes so the caller can update its
+// approximate counters. Caller must hold m.diskMu.Lock() (and must NOT hold
+// m.mu).
+func (m *Manager) evictDiskCacheLocked(cacheDir, keepBase string, maxFiles int, maxBytes int64) (int, int64) {
 	if cacheDir == "" {
-		return
+		return 0, 0
 	}
 	if maxFiles <= 0 {
 		maxFiles = maxDiskCacheFiles
@@ -762,20 +1341,22 @@ func (m *Manager) evictDiskCacheLocked(cacheDir, keepBase string, maxFiles int, 
 
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return
+		return m.diskFiles, m.diskBytes
 	}
 	type diskThumbEntry struct {
 		name    string
 		size    int64
 		modTime time.Time
 	}
+	managed := make(map[string]struct{}, len(entries))
 	candidates := make([]diskThumbEntry, 0, len(entries))
 	var totalBytes int64
 	for _, e := range entries {
 		name := e.Name()
-		if !isManagedThumbFileName(name) {
+		if e.IsDir() || !isManagedThumbFileName(name) {
 			continue
 		}
+		managed[name] = struct{}{}
 		fi, infoErr := e.Info()
 		if infoErr != nil || !fi.Mode().IsRegular() {
 			continue
@@ -789,7 +1370,8 @@ func (m *Manager) evictDiskCacheLocked(cacheDir, keepBase string, maxFiles int, 
 	}
 	totalFiles := len(candidates)
 	if totalFiles <= maxFiles && totalBytes <= maxBytes {
-		return
+		m.setDiskKeys(managed)
+		return totalFiles, totalBytes
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if !candidates[i].modTime.Equal(candidates[j].modTime) {
@@ -807,8 +1389,11 @@ func (m *Manager) evictDiskCacheLocked(cacheDir, keepBase string, maxFiles int, 
 		if rmErr := os.Remove(filepath.Join(cacheDir, c.name)); rmErr == nil || os.IsNotExist(rmErr) {
 			totalFiles--
 			totalBytes -= c.size
+			delete(managed, c.name)
 		}
 	}
+	m.setDiskKeys(managed)
+	return totalFiles, totalBytes
 }
 
 func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
@@ -826,6 +1411,7 @@ func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
 			cacheDir = m.cacheDir
 			maxFiles = m.maxDiskFiles
 			maxBytes = m.maxDiskBytes
+			m.addDiskKeyLocked(committedBase)
 		} else {
 			_ = os.Remove(path)
 			path = ""
@@ -835,8 +1421,16 @@ func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
 	m.storeMemThumbLocked(key, img, path, time.Now(), false)
 	m.mu.Unlock()
 	if committedBase != "" {
-		m.evictDiskCacheLocked(cacheDir, committedBase, maxFiles, maxBytes)
+		m.noteDiskCommitLocked(cacheDir, committedBase, fileSize(filepath.Join(cacheDir, committedBase)), maxFiles, maxBytes)
 	}
+}
+
+// fileSize returns the size of path, or 0 when it cannot be stat'd.
+func fileSize(path string) int64 {
+	if fi, err := os.Stat(path); err == nil {
+		return fi.Size()
+	}
+	return 0
 }
 
 // thumbDiskSnapshot captures the generation, per-key version, and version-map
@@ -858,8 +1452,38 @@ func (m *Manager) storeResolutionLocked(key, label string) {
 		m.resolutions = make(map[string]string)
 	} else if len(m.resolutions) >= maxResolutionEntries {
 		clear(m.resolutions)
+		clear(m.streamMeta)
 	}
 	m.resolutions[key] = label
+}
+
+// storeStreamMetaLocked records capture metadata while bounding the map by
+// entry count like the resolution labels. Zero fields in meta leave the cached
+// value intact, and valid dimensions also refresh the resolution label. Caller
+// must hold m.mu.
+func (m *Manager) storeStreamMetaLocked(key string, meta StreamMeta) {
+	if m.streamMeta == nil {
+		m.streamMeta = make(map[string]StreamMeta)
+	} else if _, exists := m.streamMeta[key]; !exists && len(m.streamMeta) >= maxResolutionEntries {
+		clear(m.streamMeta)
+	}
+	current := m.streamMeta[key]
+	if meta.Width > 0 {
+		current.Width = meta.Width
+	}
+	if meta.Height > 0 {
+		current.Height = meta.Height
+	}
+	if fps := sanitizeFrameRate(meta.FPS); fps > 0 {
+		current.FPS = fps
+	}
+	if current.Width <= 0 && current.Height <= 0 && current.FPS <= 0 {
+		return
+	}
+	m.streamMeta[key] = current
+	if label := FormatResolutionLabel(current.Width, current.Height); label != "" {
+		m.storeResolutionLocked(key, label)
+	}
 }
 
 // bumpThumbVerLocked advances the per-key version guarding disk-cache commits
@@ -880,53 +1504,33 @@ func (m *Manager) bumpThumbVerLocked(key string) {
 }
 
 // markStaleLocked bounds the stale invalidation map against unbounded growth
-// under playlist/URL churn. When the map reaches maxStaleEntries, it first
-// drops entries that are absent from both memory and disk so invalidating all
-// disk-cached thumbnails never discards an active thumbnail's stale mark.
+// under playlist/URL churn. Eviction is purely in-memory: m.mu guards every
+// render-path thumbnail lookup, so scanning cacheDir (os.ReadDir/os.Stat) here
+// would stall the UI behind disk I/O. When the map reaches maxStaleEntries it
+// first drops keys that can be neither displayed nor reloaded — no in-memory
+// thumbnail and no file in the mirrored disk cache — then falls back to one
+// arbitrary key.
 func (m *Manager) markStaleLocked(key string) {
 	if m.stale == nil {
 		m.stale = make(map[string]struct{})
 	}
 	if _, exists := m.stale[key]; !exists && len(m.stale) >= maxStaleEntries {
-		var onDisk map[string]struct{}
-		if m.cacheDir != "" {
-			if entries, err := os.ReadDir(m.cacheDir); err == nil {
-				onDisk = make(map[string]struct{}, len(entries))
-				for _, e := range entries {
-					if !e.IsDir() && isManagedThumbFileName(e.Name()) {
-						onDisk[e.Name()] = struct{}{}
-					}
-				}
-			}
-		}
 		for k := range m.stale {
 			if _, inMem := m.thumbs[k]; inMem {
 				continue
 			}
-			if onDisk != nil {
-				if _, existsOnDisk := onDisk[thumbDiskName(k)]; existsOnDisk {
-					continue
-				}
-			} else if m.cacheDir != "" {
-				if fi, err := os.Stat(m.diskPath(k)); err == nil && !fi.IsDir() {
-					continue
-				}
+			if _, onDisk := m.diskKeys[thumbDiskName(k)]; onDisk {
+				continue
 			}
 			delete(m.stale, k)
+			if len(m.stale) < maxStaleEntries {
+				break
+			}
 		}
 		if len(m.stale) >= maxStaleEntries {
-			var victim string
 			for k := range m.stale {
-				if _, inMem := m.thumbs[k]; !inMem {
-					victim = k
-					break
-				}
-				if victim == "" {
-					victim = k
-				}
-			}
-			if victim != "" {
-				delete(m.stale, victim)
+				delete(m.stale, k)
+				break
 			}
 		}
 	}
@@ -1008,11 +1612,26 @@ func (m *Manager) storeDiskThumbIfCurrent(key string, img image.Image, path stri
 	if _, exists := m.thumbs[key]; exists {
 		return false
 	}
+	// A successful disk load proves the file exists, so record it in the mirror
+	// even when the startup snapshot missed it (for example a file restored by
+	// an external tool); later renders then keep the fast-path hit.
+	if path != "" {
+		m.addDiskKeyLocked(filepath.Base(path))
+	}
 	m.storeMemThumbLocked(key, img, path, captured, true)
 	return true
 }
 
+// commitDiskThumbIfGen commits a captured frame with resolution metadata only.
+// It keeps the older capture call shape working; callers that also parsed the
+// frame rate use commitDiskThumbMetaIfGen.
 func (m *Manager) commitDiskThumbIfGen(key string, img image.Image, tempPath string, width, height int, expectedGen uint64) (string, bool) {
+	return m.commitDiskThumbMetaIfGen(key, img, tempPath, StreamMeta{Width: width, Height: height}, expectedGen)
+}
+
+// commitDiskThumbMetaIfGen atomically publishes a captured frame and its
+// dimensions/FPS metadata when the capture generation is still current.
+func (m *Manager) commitDiskThumbMetaIfGen(key string, img image.Image, tempPath string, meta StreamMeta, expectedGen uint64) (string, bool) {
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
 	m.mu.Lock()
@@ -1032,6 +1651,7 @@ func (m *Manager) commitDiskThumbIfGen(key string, img image.Image, tempPath str
 			dest := m.diskPath(key)
 			if err := os.Rename(tempPath, dest); err == nil {
 				finalPath = dest
+				m.addDiskKeyLocked(filepath.Base(dest))
 			} else {
 				_ = os.Remove(tempPath)
 			}
@@ -1041,12 +1661,10 @@ func (m *Manager) commitDiskThumbIfGen(key string, img image.Image, tempPath str
 	}
 	m.bumpThumbVerLocked(key)
 	m.storeMemThumbLocked(key, img, finalPath, time.Now(), false)
-	if label := FormatResolutionLabel(width, height); label != "" {
-		m.storeResolutionLocked(key, label)
-	}
+	m.storeStreamMetaLocked(key, meta)
 	m.mu.Unlock()
 	if finalPath != "" && cacheDir != "" {
-		m.evictDiskCacheLocked(cacheDir, filepath.Base(finalPath), maxFiles, maxBytes)
+		m.noteDiskCommitLocked(cacheDir, filepath.Base(finalPath), fileSize(finalPath), maxFiles, maxBytes)
 	}
 	return finalPath, true
 }
@@ -1084,6 +1702,9 @@ func (m *Manager) storeMemThumbLocked(key string, img image.Image, path string, 
 }
 
 // RequestThumbnail schedules an asynchronous FFmpeg single-frame grab if not cached or recently failed.
+// Jobs go through a bounded FIFO queue (maxPendingThumbJobs) served by at most
+// the configured concurrency, so bulk requests for thousands of channels never
+// pile up blocked goroutines.
 func (m *Manager) RequestThumbnail(parentCtx context.Context, req ThumbnailRequest, onDone func(ThumbnailResult)) {
 	m.requestThumbnail(parentCtx, req, !req.Force, onDone)
 }
@@ -1125,6 +1746,17 @@ func (m *Manager) RequestRefresh(key, streamURL, ua string, headers map[string]s
 	})
 }
 
+// requestThumbnail enqueues a capture job under the manager's bounded pending
+// queue. No per-request goroutine is created: scheduleLocked launches jobs only
+// while a concurrency slot is free, so requesting thousands of channels costs
+// at most maxPendingThumbJobs queued entries instead of thousands of blocked
+// goroutines.
+//
+// Thumbnails already cached in memory are delivered immediately, and once the
+// disk index is published a disk-cached thumbnail is promoted on a background
+// worker instead of being read and decoded on the caller's thread, so a render
+// pass requesting every visible channel never blocks on the filesystem and
+// never spawns FFmpeg for an image the cache already holds.
 func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailRequest, respectFailCooldown bool, onDone func(ThumbnailResult)) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -1133,129 +1765,564 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 		return
 	}
 	if !req.Force {
-		if img, ok := m.GetThumbnail(req.Key); ok {
+		if img, ok := m.GetMemoryThumbnail(req.Key); ok {
 			if onDone != nil {
 				onDone(ThumbnailResult{Key: req.Key, Image: img})
 			}
 			return
 		}
-	}
-	m.mu.Lock()
-	if m.concurrency == 0 || m.sem == nil {
+		m.mu.Lock()
+		indexReady := m.diskKeysReady.Load()
+		_, onDisk := m.diskKeys[thumbDiskName(req.Key)]
+		requestGen := m.gen
 		m.mu.Unlock()
+		if indexReady && onDisk {
+			scheduled := m.startDiskWarmupForGen(req.Key, requestGen, func(img image.Image, ok bool) {
+				if ok {
+					if onDone != nil {
+						onDone(ThumbnailResult{Key: req.Key, Image: img})
+					}
+					return
+				}
+				// The disk entry vanished or could not be decoded. Fall back to
+				// a capture atomically under m.mu only if no ClearCache/Configure/
+				// cancel bumped the generation since this request was made.
+				m.enqueueThumbCaptureIfGen(parentCtx, req, respectFailCooldown, requestGen, onDone)
+			}, false)
+			if scheduled {
+				return
+			}
+			// Nothing was scheduled because either the image landed in memory
+			// or a ClearCache/CancelAll bumped the generation between our
+			// snapshot and startDiskWarmup. Deliver if in memory; otherwise only
+			// fall back to capture if requestGen is still current.
+			if img, ok := m.GetMemoryThumbnail(req.Key); ok {
+				if onDone != nil {
+					onDone(ThumbnailResult{Key: req.Key, Image: img})
+				}
+				return
+			}
+			m.enqueueThumbCaptureIfGen(parentCtx, req, respectFailCooldown, requestGen, onDone)
+			return
+		} else if !indexReady {
+			// Startup index not published yet: preserve the traditional
+			// synchronous cache probe for this brief window, so a disk-cached
+			// thumbnail still avoids a redundant capture.
+			if img, ok := m.GetThumbnail(req.Key); ok {
+				if onDone != nil {
+					onDone(ThumbnailResult{Key: req.Key, Image: img})
+				}
+				return
+			}
+		}
+	}
+	m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, onDone)
+}
+
+// enqueueThumbCapture queues an FFmpeg capture, enforcing the disabled-preview
+// state, failure cooldown, and duplicate suppression.
+func (m *Manager) enqueueThumbCapture(parentCtx context.Context, req ThumbnailRequest, respectFailCooldown bool, onDone func(ThumbnailResult)) {
+	m.enqueueThumbCaptureInternal(parentCtx, req, respectFailCooldown, false, 0, onDone)
+}
+
+func (m *Manager) enqueueThumbCaptureIfGen(parentCtx context.Context, req ThumbnailRequest, respectFailCooldown bool, expectedGen uint64, onDone func(ThumbnailResult)) {
+	m.enqueueThumbCaptureInternal(parentCtx, req, respectFailCooldown, true, expectedGen, onDone)
+}
+
+func (m *Manager) enqueueThumbCaptureInternal(parentCtx context.Context, req ThumbnailRequest, respectFailCooldown, checkGen bool, expectedGen uint64, onDone func(ThumbnailResult)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if checkGen && m.gen != expectedGen {
 		return
 	}
-	if _, busy := m.inFlight[req.Key]; busy {
-		m.mu.Unlock()
+	if m.concurrency <= 0 || parentCtx.Err() != nil {
 		return
 	}
 	if respectFailCooldown {
 		if tFail, ok := m.failedAt[req.Key]; ok {
 			if time.Since(tFail) < thumbnailFailCooldown {
-				m.mu.Unlock()
 				return
 			}
 			delete(m.failedAt, req.Key)
 		}
 	}
+	if _, busy := m.inFlight[req.Key]; busy {
+		// A job for this key can still hold the in-flight marker while being
+		// unable to run: its requester context was cancelled (view scrolled away),
+		// a Configure/cancel replaced the manager run context, or a generation bump
+		// superseded it, but it is still waiting in the bounded queue. Dropping the
+		// fresh request here would lose the retry entirely: the scheduler later
+		// discards the dead entry without ever running anything for this key.
+		// Replace the dead queued job in place with this request instead.
+		if idx := m.pendingIndexLocked(req.Key); idx >= 0 && m.pendingJobDeadLocked(m.pending[idx]) {
+			m.pending[idx] = m.newThumbJobLocked(req, parentCtx, onDone)
+			m.scheduleLocked()
+		}
+		// Otherwise a running capture already covers this key; the request is a
+		// genuine duplicate.
+		return
+	}
 	m.inFlight[req.Key] = struct{}{}
-	sem := m.sem
-	timeout := m.timeout
-	ff := m.ffmpegPath
-	gen := m.gen
-	mgrCtx := m.ensureRunCtxLocked()
+	// Bounded queue: drop the oldest queued key when full so continuous
+	// scrolling ends up with the newest visible channels queued.
+	for len(m.pending) >= maxPendingThumbJobs {
+		evicted := m.pending[0]
+		m.pending[0] = nil
+		m.pending = m.pending[1:]
+		delete(m.inFlight, evicted.key)
+	}
+	m.pending = append(m.pending, m.newThumbJobLocked(req, parentCtx, onDone))
+	m.scheduleLocked()
+}
+
+// RequestDiskWarmup promotes an on-disk cached thumbnail into the in-memory
+// cache on a background worker and runs onDone once it is available through
+// GetMemoryThumbnail. It performs no filesystem I/O on the caller's thread,
+// never spawns FFmpeg, and returns false when nothing was scheduled because the
+// thumbnail is already in memory, the disk index proves it is not cached, or no
+// disk cache is configured. Concurrent requests for the same key share one
+// worker, and the redraw wakeups are coalesced: a render pass may call this for
+// the same pending card every frame without accumulating callbacks.
+func (m *Manager) RequestDiskWarmup(key string, onDone func()) bool {
+	if key == "" {
+		return false
+	}
+	return m.startDiskWarmup(key, func(_ image.Image, ok bool) {
+		if ok && onDone != nil {
+			onDone()
+		}
+	}, true)
+}
+
+// startDiskWarmup enqueues at most one background promotion per key and
+// registers done (when non-nil) to observe its outcome, replacing any callback
+// of the same kind registered by an earlier request for this key.
+// coalesceRedraw marks a render-path wakeup rather than a completion callback,
+// so the two kinds never displace each other; each key keeps at most one of
+// each. Callers must not hold m.mu.
+func (m *Manager) startDiskWarmup(key string, done func(image.Image, bool), coalesceRedraw bool) bool {
+	return m.startDiskWarmupInternal(key, false, 0, done, coalesceRedraw)
+}
+
+func (m *Manager) startDiskWarmupForGen(key string, expectedGen uint64, done func(image.Image, bool), coalesceRedraw bool) bool {
+	return m.startDiskWarmupInternal(key, true, expectedGen, done, coalesceRedraw)
+}
+
+func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen uint64, done func(image.Image, bool), coalesceRedraw bool) bool {
+	m.mu.Lock()
+	if checkGen && m.gen != expectedGen {
+		m.mu.Unlock()
+		return false
+	}
+	if m.cacheDir == "" {
+		m.mu.Unlock()
+		return false
+	}
+	if _, inMem := m.thumbs[key]; inMem {
+		m.mu.Unlock()
+		return false
+	}
+	if m.diskKeyKnownAbsentLocked(key) {
+		m.mu.Unlock()
+		return false
+	}
+	curGen := m.gen
+	if w, ok := m.warmups[key]; ok {
+		if w.started {
+			// A running worker captured its generation when it started and
+			// refuses to deliver under any other one. A request made after a
+			// cancel/clear must start a fresh promotion instead of attaching
+			// to a job whose outcome can only be "superseded".
+			if w.gen != curGen {
+				m.mu.Unlock()
+				return false
+			}
+		} else if w.gen != curGen {
+			// The queued job will now run under the current generation, so
+			// callbacks retained from before the generation bump must not
+			// inherit it: drop them and report the supersession to the old
+			// completion waiter outside the lock.
+			superseded := w.done
+			w.redraw, w.redrawGen = nil, 0
+			w.done, w.doneGen = nil, 0
+			w.gen = curGen
+			if coalesceRedraw {
+				w.redraw, w.redrawGen = done, curGen
+			} else {
+				w.done, w.doneGen = done, curGen
+			}
+			m.mu.Unlock()
+			if superseded != nil {
+				superseded(nil, false)
+			}
+			return true
+		}
+		if coalesceRedraw {
+			w.redraw, w.redrawGen = done, curGen
+		} else {
+			w.done, w.doneGen = done, curGen
+		}
+		m.mu.Unlock()
+		return true
+	}
+	w := &thumbWarmup{gen: curGen}
+	if coalesceRedraw {
+		w.redraw, w.redrawGen = done, curGen
+	} else {
+		w.done, w.doneGen = done, curGen
+	}
+	if m.warmups == nil {
+		m.warmups = make(map[string]*thumbWarmup)
+	}
+	m.warmups[key] = w
+	var evicted *thumbWarmup
+	for len(m.warmupQueue) >= maxQueuedWarmups {
+		old, ok := m.popWarmupLocked()
+		if !ok {
+			break
+		}
+		if ow, ok := m.warmups[old]; ok && !ow.started {
+			delete(m.warmups, old)
+			evicted = ow
+		}
+	}
+	m.warmupQueue = append(m.warmupQueue, key)
+	m.pumpWarmupsLocked()
 	m.mu.Unlock()
+	if evicted != nil {
+		evicted.notify(evicted.gen, nil, false)
+	}
+	return true
+}
 
-	go func() {
-		defer func() {
-			m.mu.Lock()
-			delete(m.inFlight, req.Key)
-			m.mu.Unlock()
-		}()
+// popWarmupLocked removes and returns the oldest queued promotion key. Caller
+// must hold m.mu.
+func (m *Manager) popWarmupLocked() (string, bool) {
+	if len(m.warmupQueue) == 0 {
+		return "", false
+	}
+	key := m.warmupQueue[0]
+	m.warmupQueue[0] = ""
+	m.warmupQueue = m.warmupQueue[1:]
+	if len(m.warmupQueue) == 0 {
+		m.warmupQueue = nil
+	}
+	return key, true
+}
 
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-parentCtx.Done():
-			return
-		case <-mgrCtx.Done():
-			return
-		}
-
-		m.mu.Lock()
-		// The semaphore send and the cancellation cases can both be ready once
-		// the slot frees after a cancel; re-check every context so a cancelled
-		// request never spawns FFmpeg nor poisons the failure cooldown.
-		if m.gen != gen || mgrCtx.Err() != nil || parentCtx.Err() != nil {
-			m.mu.Unlock()
-			return
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, timeout)
-		stopMgrCancel := context.AfterFunc(mgrCtx, cancel)
-		m.nextJobID++
-		jobID := m.nextJobID
-		m.activeRun[jobID] = cancel
-		m.mu.Unlock()
-		defer func() {
-			stopMgrCancel()
-			cancel()
-			m.mu.Lock()
-			delete(m.activeRun, jobID)
-			m.mu.Unlock()
-		}()
-
-		img, tempPath, width, height, err := m.grabFrameSyncWithRes(ctx, ff, req)
-		m.mu.Lock()
-		stale := m.gen != gen || mgrCtx.Err() != nil
-		m.mu.Unlock()
-		if stale {
-			if tempPath != "" {
-				_ = os.Remove(tempPath)
-			}
-			return
-		}
-		if err != nil {
-			if tempPath != "" {
-				_ = os.Remove(tempPath)
-			}
-			m.mu.Lock()
-			if m.gen == gen {
-				m.recordFailedLocked(req.Key, time.Now())
-			}
-			m.mu.Unlock()
-			if onDone != nil {
-				onDone(ThumbnailResult{Key: req.Key, Err: err})
-			}
-			return
-		}
-		finalPath, ok := m.commitDiskThumbIfGen(req.Key, img, tempPath, width, height, gen)
+// pumpWarmupsLocked starts queued promotions while a worker slot is free.
+// Caller must hold m.mu. Every worker releases its slot and pumps again before
+// returning, so queued keys keep flowing without ever exceeding
+// maxWarmupWorkers concurrent disk reads.
+func (m *Manager) pumpWarmupsLocked() {
+	for m.warmupActive < maxWarmupWorkers {
+		key, ok := m.popWarmupLocked()
 		if !ok {
 			return
 		}
-		if onDone != nil {
-			onDone(ThumbnailResult{Key: req.Key, Image: img, Path: finalPath})
+		w, ok := m.warmups[key]
+		if !ok {
+			continue
 		}
+		w.started = true
+		m.warmupActive++
+		go m.runDiskWarmup(key, w.gen)
+	}
+}
+
+// invalidateStaleWarmupsLocked drops queued promotions that belong to a
+// superseded generation and returns their completion callbacks so the caller
+// can report the supersession after releasing mu. Starting such a job would
+// only occupy a worker slot to discover the generation moved on, and its
+// callbacks must never be handed an image loaded for newer state. Started
+// workers are left alone: they observe the generation change themselves and
+// deliver (nil, false). Caller must hold m.mu.
+func (m *Manager) invalidateStaleWarmupsLocked() []func(image.Image, bool) {
+	if len(m.warmups) == 0 {
+		return nil
+	}
+	curGen := m.gen
+	var stale []func(image.Image, bool)
+	if len(m.warmupQueue) > 0 {
+		kept := make([]string, 0, len(m.warmupQueue))
+		for _, key := range m.warmupQueue {
+			w, ok := m.warmups[key]
+			if !ok || w.started || w.gen == curGen {
+				kept = append(kept, key)
+				continue
+			}
+			delete(m.warmups, key)
+			if w.done != nil && w.doneGen != curGen {
+				stale = append(stale, w.done)
+			}
+		}
+		if len(kept) == 0 {
+			m.warmupQueue = nil
+		} else {
+			m.warmupQueue = kept
+		}
+	}
+	// Defensive: an unstarted entry missing from the queue would otherwise
+	// linger forever because pumpWarmupsLocked only pops from the queue.
+	for key, w := range m.warmups {
+		if w.started || w.gen == curGen {
+			continue
+		}
+		delete(m.warmups, key)
+		if w.done != nil && w.doneGen != curGen {
+			stale = append(stale, w.done)
+		}
+	}
+	return stale
+}
+
+// runDiskWarmup loads one disk-cached thumbnail on a bounded worker and
+// notifies the coalesced callbacks. The generation captured when the promotion
+// was requested is validated before the disk is read, before the image may be
+// published into the memory cache, and before a wakeup fires: a promotion
+// queued before a cancel or memory-pressure clear must never restore an
+// evicted thumbnail to the memory cache. A failed load (file vanished, corrupt,
+// or a cache generation change) drops the key from the disk mirror so later
+// requests fall through to a real capture instead of re-reading the same bad
+// file; the mirror is left alone when the generation moved on, because that
+// path (ClearCache, Configure, cancel) already owns the cache contents.
+//
+// The callbacks run with no lock held: they are external UI code that may call
+// CancelAll, ClearCache or HandleMemoryPressure synchronously, and holding any
+// lock across them would deadlock. Nothing is lost by releasing mu first:
+// storeDiskThumbIfCurrent already refused to publish the image under a stale
+// generation, so a clear that bumped the generation can never be undone by this
+// delivery. A delivery that was already past its generation check may still be
+// handed to its callback after the clear returned; the UI-side bitmap cache
+// guards against showing it with its own generation counter.
+func (m *Manager) runDiskWarmup(key string, gen uint64) {
+	if m.testWarmupBeforeLoad != nil {
+		m.testWarmupBeforeLoad()
+	}
+	img, ok := m.loadDiskThumbIfGen(key, gen)
+
+	m.mu.Lock()
+	current := m.gen == gen
+	if !ok && current {
+		if _, inMem := m.thumbs[key]; !inMem {
+			delete(m.diskKeys, thumbDiskName(key))
+		}
+	}
+	w := m.warmups[key]
+	delete(m.warmups, key)
+	if m.warmupActive > 0 {
+		m.warmupActive--
+	}
+	m.pumpWarmupsLocked()
+	beforeDeliver := m.testWarmupBeforeDeliver
+	m.mu.Unlock()
+
+	if w != nil {
+		if !current {
+			img, ok = nil, false
+		}
+		if beforeDeliver != nil {
+			beforeDeliver()
+		}
+		w.notify(gen, img, ok)
+	}
+}
+
+// loadDiskThumbIfGen is GetThumbnail restricted to one capture generation: it
+// refuses to read the disk or publish into the memory cache once the manager
+// generation has moved on, so a background promotion cannot resurrect
+// thumbnails that a cancel or clear just evicted. The caller passes the
+// generation captured when the promotion was requested.
+func (m *Manager) loadDiskThumbIfGen(key string, gen uint64) (image.Image, bool) {
+	m.diskMu.RLock()
+	m.mu.Lock()
+	if m.gen != gen {
+		m.mu.Unlock()
+		m.diskMu.RUnlock()
+		return nil, false
+	}
+	if ct, ok := m.thumbs[key]; ok {
+		ct.accessed = time.Now()
+		img := ct.img
+		m.mu.Unlock()
+		m.diskMu.RUnlock()
+		return img, true
+	}
+	if m.diskKeyKnownAbsentLocked(key) {
+		m.mu.Unlock()
+		m.diskMu.RUnlock()
+		return nil, false
+	}
+	snap := thumbDiskSnapshot{gen: gen, keyVer: m.thumbVer[key], epoch: m.thumbVerEpoch}
+	m.mu.Unlock()
+
+	p := m.diskPath(key)
+	raw, fi, err := readBoundedRegularFileWithInfo(p, maxThumbFileBytes)
+	m.diskMu.RUnlock()
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	img, err := decodeBoundedThumb(raw)
+	if err != nil {
+		return nil, false
+	}
+	if !m.storeDiskThumbIfCurrent(key, img, p, fi.ModTime(), snap) {
+		return nil, false
+	}
+	return img, true
+}
+
+// newThumbJobLocked snapshots the manager state a queued capture needs to run.
+// Caller must hold m.mu.
+func (m *Manager) newThumbJobLocked(req ThumbnailRequest, parentCtx context.Context, onDone func(ThumbnailResult)) *thumbJob {
+	return &thumbJob{
+		key:        req.Key,
+		req:        req,
+		parentCtx:  parentCtx,
+		mgrCtx:     m.ensureRunCtxLocked(),
+		timeout:    m.timeout,
+		ffmpegPath: m.ffmpegPath,
+		gen:        m.gen,
+		onDone:     onDone,
+	}
+}
+
+// pendingIndexLocked returns the index of the queued (not yet running) job for
+// key, or -1 when the key has no queued entry. Caller must hold m.mu.
+func (m *Manager) pendingIndexLocked(key string) int {
+	for i, job := range m.pending {
+		if job != nil && job.key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// pendingJobDeadLocked reports whether a queued job can no longer run, so a
+// fresh request for its key may safely replace it. Caller must hold m.mu.
+func (m *Manager) pendingJobDeadLocked(job *thumbJob) bool {
+	if job == nil {
+		return true
+	}
+	return job.gen != m.gen || job.parentCtx.Err() != nil || job.mgrCtx.Err() != nil
+}
+
+// clearPendingLocked drops every queued job and its in-flight marker. Caller
+// must hold m.mu; jobs already holding a slot are unaffected (they observe the
+// generation bump and abort before launching FFmpeg).
+func (m *Manager) clearPendingLocked() {
+	for i := range m.pending {
+		delete(m.inFlight, m.pending[i].key)
+		m.pending[i] = nil
+	}
+	m.pending = m.pending[:0]
+}
+
+// scheduleLocked launches queued jobs while a concurrency slot is free. Every
+// launch decision is made under m.mu against the live concurrency/activeCount/
+// generation state, so lowering the limit, disabling previews, or a cancel
+// takes effect immediately for jobs that were already queued.
+func (m *Manager) scheduleLocked() {
+	for m.concurrency > 0 && m.activeCount < m.concurrency && len(m.pending) > 0 {
+		job := m.pending[0]
+		m.pending[0] = nil
+		m.pending = m.pending[1:]
+		if job.gen != m.gen || job.parentCtx.Err() != nil || job.mgrCtx.Err() != nil {
+			delete(m.inFlight, job.key)
+			continue
+		}
+		m.activeCount++
+		go m.runThumbJob(job)
+	}
+}
+
+// runThumbJob executes one scheduled thumbnail capture. It holds a concurrency
+// slot for its whole lifetime and only then schedules the next queued job, so
+// no more than m.concurrency FFmpeg processes can ever run at once.
+func (m *Manager) runThumbJob(job *thumbJob) {
+	defer func() {
+		m.mu.Lock()
+		if m.activeCount > 0 {
+			m.activeCount--
+		}
+		delete(m.inFlight, job.key)
+		m.scheduleLocked()
+		m.mu.Unlock()
 	}()
+
+	// Re-check launcher state under m.mu: a Configure/cancel that landed
+	// between scheduling and this goroutine starting must never let the job
+	// spawn FFmpeg.
+	m.mu.Lock()
+	if job.gen != m.gen || m.concurrency <= 0 || job.mgrCtx.Err() != nil || job.parentCtx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(job.parentCtx, job.timeout)
+	stopMgrCancel := context.AfterFunc(job.mgrCtx, cancel)
+	m.nextJobID++
+	jobID := m.nextJobID
+	m.activeRun[jobID] = cancel
+	m.mu.Unlock()
+	defer func() {
+		stopMgrCancel()
+		cancel()
+		m.mu.Lock()
+		delete(m.activeRun, jobID)
+		m.mu.Unlock()
+	}()
+
+	img, tempPath, meta, err := m.grabFrameSyncWithRes(ctx, job.ffmpegPath, job.req)
+	m.mu.Lock()
+	stale := job.gen != m.gen || job.mgrCtx.Err() != nil
+	m.mu.Unlock()
+	if stale {
+		if tempPath != "" {
+			_ = os.Remove(tempPath)
+		}
+		return
+	}
+	if err != nil {
+		if tempPath != "" {
+			_ = os.Remove(tempPath)
+		}
+		m.mu.Lock()
+		if m.gen == job.gen {
+			m.recordFailedLocked(job.key, time.Now())
+		}
+		m.mu.Unlock()
+		if job.onDone != nil {
+			job.onDone(ThumbnailResult{Key: job.key, Err: err})
+		}
+		return
+	}
+	finalPath, ok := m.commitDiskThumbMetaIfGen(job.key, img, tempPath, meta, job.gen)
+	if !ok {
+		return
+	}
+	if job.onDone != nil {
+		job.onDone(ThumbnailResult{Key: job.key, Image: img, Path: finalPath})
+	}
 }
 
 func (m *Manager) grabFrameSync(ctx context.Context, ffmpegOverride string, req ThumbnailRequest) (image.Image, string, error) {
-	img, output, width, height, err := m.grabFrameSyncWithRes(ctx, ffmpegOverride, req)
-	if err == nil && req.Key != "" && width > 0 && height > 0 {
-		m.SetResolution(req.Key, width, height)
+	img, output, meta, err := m.grabFrameSyncWithRes(ctx, ffmpegOverride, req)
+	if err == nil && req.Key != "" {
+		m.SetStreamMeta(req.Key, meta.Width, meta.Height, meta.FPS)
 	}
 	return img, output, err
 }
 
-func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride string, req ThumbnailRequest) (image.Image, string, int, int, error) {
+func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride string, req ThumbnailRequest) (image.Image, string, StreamMeta, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := validateFFmpegMediaInput(req.StreamURL); err != nil {
-		return nil, "", 0, 0, fmt.Errorf("预览输入无效：%w", err)
+		return nil, "", StreamMeta{}, fmt.Errorf("预览输入无效：%w", err)
 	}
 	ff := FindFFmpeg(ffmpegOverride)
 	if ff == "" {
-		return nil, "", 0, 0, errors.New("未找到 ffmpeg，无法抓取预览图")
+		return nil, "", StreamMeta{}, errors.New("未找到 ffmpeg，无法抓取预览图")
 	}
 	lowerURL := strings.ToLower(strings.TrimSpace(req.StreamURL))
 	isHTTP := strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "https://")
@@ -1265,20 +2332,74 @@ func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride strin
 	}
 	if isHTTP {
 		if err := opts.ValidateHeaders(); err != nil {
-			return nil, "", 0, 0, fmt.Errorf("预览请求配置无效：%w", err)
+			return nil, "", StreamMeta{}, fmt.Errorf("预览请求配置无效：%w", err)
 		}
 	}
 	useProxyUpstream := isHTTP && (source.HasCredentialHeaders(req.Headers) || strings.TrimSpace(req.Referer) != "")
-	img, output, width, height, err := m.grabFrame(ctx, ff, req, opts, isHTTP, useProxyUpstream)
+	img, output, meta, err := m.grabFrame(ctx, ff, req, opts, isHTTP, useProxyUpstream)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) {
 		// The proxy can recover playlists on any path that reject FFmpeg's initial Range.
 		return m.grabFrame(ctx, ff, req, opts, true, true)
 	}
-	return img, output, width, height, err
+	return img, output, meta, err
 }
 
-func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest, opts source.SameOriginProxyOptions, isHTTP, useProxyUpstream bool) (image.Image, string, int, int, error) {
+// boundedStderrWriter is an io.Writer for FFmpeg stderr that retains a prefix
+// and a rolling tail bounded by maxStderrBytes in total. The prefix keeps the
+// "Input #0 ... Stream #0:0: Video ... 1920x1080" lines needed by resolution
+// parsing; the tail keeps the final error lines summarized on failure.
+type boundedStderrWriter struct {
+	head      bytes.Buffer
+	tail      []byte
+	headLimit int
+	tailLimit int
+	written   int64
+}
+
+func newBoundedStderrWriter() *boundedStderrWriter {
+	head := maxStderrBytes / 2
+	tail := maxStderrBytes - head - len(stderrTruncationMarker)
+	return &boundedStderrWriter{headLimit: head, tailLimit: tail}
+}
+
+func (w *boundedStderrWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	w.written += int64(n)
+	if room := w.headLimit - w.head.Len(); room > 0 {
+		take := min(room, len(p))
+		_, _ = w.head.Write(p[:take])
+		p = p[take:]
+	}
+	if len(p) == 0 {
+		return n, nil
+	}
+	w.tail = append(w.tail, p...)
+	if over := len(w.tail) - w.tailLimit; over > 0 {
+		copy(w.tail, w.tail[over:])
+		w.tail = w.tail[:w.tailLimit]
+	}
+	return n, nil
+}
+
+// truncated reports whether any bytes were dropped.
+func (w *boundedStderrWriter) truncated() bool {
+	return w.written > int64(w.head.Len()+len(w.tail))
+}
+
+// String returns the retained stderr, with a marker line between the prefix
+// and the tail when content was dropped.
+func (w *boundedStderrWriter) String() string {
+	if !w.truncated() {
+		return w.head.String()
+	}
+	return w.head.String() + stderrTruncationMarker + string(w.tail)
+}
+
+func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest, opts source.SameOriginProxyOptions, isHTTP, useProxyUpstream bool) (image.Image, string, StreamMeta, error) {
 	tempDir := ""
 	pattern := "kankan-thumb-*.jpg"
 	if m.cacheDir != "" {
@@ -1287,7 +2408,7 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	}
 	f, err := os.CreateTemp(tempDir, pattern)
 	if err != nil {
-		return nil, "", 0, 0, err
+		return nil, "", StreamMeta{}, err
 	}
 	outPath := f.Name()
 	_ = f.Close()
@@ -1304,16 +2425,16 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	isLocal := isLocalMediaInput(req.StreamURL)
 	if p := strings.TrimSpace(req.ProxyURL); p != "" && !isHTTP && !isLocal {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
-			return nil, "", 0, 0, fmt.Errorf("预览代理配置无效：%w", pErr)
+			return nil, "", StreamMeta{}, fmt.Errorf("预览代理配置无效：%w", pErr)
 		}
-		return nil, "", 0, 0, errors.New("预览抓取暂不支持通过代理访问非 HTTP/HTTPS 协议流")
+		return nil, "", StreamMeta{}, errors.New("预览抓取暂不支持通过代理访问非 HTTP/HTTPS 协议流")
 	}
 
 	inputTarget := normalizeMediaInput(req.StreamURL)
 	if useProxyUpstream {
 		localURL, stopProxy, pErr := source.StartSameOriginHTTPProxyWithOptions(ctx, req.StreamURL, opts)
 		if pErr != nil {
-			return nil, "", 0, 0, fmt.Errorf("启动同源预览代理失败：%w", pErr)
+			return nil, "", StreamMeta{}, fmt.Errorf("启动同源预览代理失败：%w", pErr)
 		}
 		defer stopProxy()
 		inputTarget = localURL
@@ -1322,10 +2443,14 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	// and normalization can only produce slash-, backslash-, or drive-prefixed
 	// paths, but the argv construction site itself carries the invariant.
 	if err := validateFFmpegMediaInput(inputTarget); err != nil {
-		return nil, "", 0, 0, fmt.Errorf("预览输入无效：%w", err)
+		return nil, "", StreamMeta{}, fmt.Errorf("预览输入无效：%w", err)
 	}
 
-	if isRTSP && req.RTSPOverTCP {
+	// Thumbnail grabs always use RTSP interleaved TCP (APTV Ch. 7.5 L1515 &
+	// Ch. 12.3 ACThumbnailGenerator): UDP RTP is unreliable across NAT and
+	// loses the first frames before the single-frame grab can decode them, so
+	// the per-request RTSPOverTCP preference does not apply here.
+	if isRTSP {
 		args = append(args, "-rtsp_transport", "tcp")
 	}
 	if isHTTP {
@@ -1352,6 +2477,12 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 			}
 		}
 	}
+	// Network/live inputs: cap probing so a single-frame grab returns quickly
+	// instead of analyzing the whole stream first. Local files keep FFmpeg's
+	// defaults so format/stream detection stays exact.
+	if !isLocal {
+		args = append(args, "-probesize", "512k", "-analyzeduration", "1000000")
+	}
 	args = append(args,
 		"-i", inputTarget,
 		"-frames:v", "1",
@@ -1364,49 +2495,59 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	configureSubprocess(cmd)
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), req.StreamURL, req.ProxyURL, isHTTP, req.DisableSystemProxy, useProxyUpstream)
 	if pErr != nil {
-		return nil, "", 0, 0, fmt.Errorf("预览代理配置无效：%w", pErr)
+		return nil, "", StreamMeta{}, fmt.Errorf("预览代理配置无效：%w", pErr)
 	}
 	defer cleanupProxy()
 	cmd.Env = env
 
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := newBoundedStderrWriter()
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		msg := summarizeFFmpegError(stderr.String())
 		if msg != "" {
-			return nil, "", 0, 0, fmt.Errorf("ffmpeg 抓帧失败：%s (%w)", msg, err)
+			return nil, "", StreamMeta{}, fmt.Errorf("ffmpeg 抓帧失败：%s (%w)", msg, err)
 		}
-		return nil, "", 0, 0, fmt.Errorf("ffmpeg 抓帧失败：%w", err)
+		return nil, "", StreamMeta{}, fmt.Errorf("ffmpeg 抓帧失败：%w", err)
 	}
 	raw, err := readBoundedRegularFile(outPath, maxThumbFileBytes)
 	if err != nil {
 		if errors.Is(err, errFileTooLarge) {
-			return nil, "", 0, 0, fmt.Errorf("解码预览图失败：预览图文件过大（%w）", err)
+			return nil, "", StreamMeta{}, fmt.Errorf("解码预览图失败：预览图文件过大（%w）", err)
 		}
-		return nil, "", 0, 0, errors.New("预览图生成为空")
+		return nil, "", StreamMeta{}, errors.New("预览图生成为空")
 	}
 	if len(raw) == 0 {
-		return nil, "", 0, 0, errors.New("预览图生成为空")
+		return nil, "", StreamMeta{}, errors.New("预览图生成为空")
 	}
 	img, err := decodeBoundedThumb(raw)
 	if err != nil {
-		return nil, "", 0, 0, fmt.Errorf("解码预览图失败：%w", err)
+		return nil, "", StreamMeta{}, fmt.Errorf("解码预览图失败：%w", err)
 	}
-	width, height := parseFFmpegVideoResolution(stderr.String())
+	width, height, fps := parseFFmpegVideoStreamMeta(stderr.String())
 	if (width <= 0 || height <= 0) && img != nil && img.Bounds().Dx() > 360 {
 		width, height = img.Bounds().Dx(), img.Bounds().Dy()
 	}
 	keepOut = true
-	return img, outPath, width, height, nil
+	return img, outPath, StreamMeta{Width: width, Height: height, FPS: fps}, nil
 }
 
 // parseFFmpegVideoResolution extracts the selected input video stream dimensions (WxH) from FFmpeg stderr.
-// It parses all input video streams keyed by stream ID (e.g. "0:0", "0:1") while ignoring Output # sections,
-// then consults Stream mapping: to return the dimensions of the stream FFmpeg actually selected for capture,
-// falling back to the first input video stream only when no mapping line is found.
 func parseFFmpegVideoResolution(stderr string) (int, int) {
-	type videoDim struct {
+	width, height, _ := parseFFmpegVideoStreamMeta(stderr)
+	return width, height
+}
+
+// parseFFmpegVideoStreamMeta extracts the selected input video stream dimensions
+// and frame rate from FFmpeg stderr. It parses all input video streams keyed by
+// stream ID (e.g. "0:0", "0:1") while ignoring Output # sections, then consults
+// Stream mapping: to return the metadata of the stream FFmpeg actually selected
+// for capture, falling back to the first input video stream only when no mapping
+// line is found. The frame rate comes from the same "..., 1920x1080, 50 fps"
+// field, so the FPS badge never needs a second FFmpeg probe.
+func parseFFmpegVideoStreamMeta(stderr string) (int, int, float64) {
+	type videoMeta struct {
 		w, h int
+		fps  float64
 	}
 	const (
 		sectionInput = iota
@@ -1414,8 +2555,8 @@ func parseFFmpegVideoResolution(stderr string) (int, int) {
 		sectionOutput
 	)
 	section := sectionInput
-	videoDims := make(map[string]videoDim)
-	var firstDim videoDim
+	videoDims := make(map[string]videoMeta)
+	var firstDim videoMeta
 	var mappedPrimaryID, mappedFilterID string
 
 	for _, line := range strings.Split(stderr, "\n") {
@@ -1444,16 +2585,18 @@ func parseFFmpegVideoResolution(stderr string) (int, int) {
 			if idx < 0 {
 				continue
 			}
-			w, h, ok := parseVideoDimensions(trimmed[idx+len("Video:"):])
+			rest := trimmed[idx+len("Video:"):]
+			w, h, ok := parseVideoDimensions(rest)
 			if !ok {
 				continue
 			}
+			meta := videoMeta{w: w, h: h, fps: parseVideoFrameRate(rest)}
 			if firstDim.w == 0 {
-				firstDim = videoDim{w: w, h: h}
+				firstDim = meta
 			}
 			if streamID, hasID := extractFFmpegStreamID(trimmed[:idx]); hasID {
 				if _, exists := videoDims[streamID]; !exists {
-					videoDims[streamID] = videoDim{w: w, h: h}
+					videoDims[streamID] = meta
 				}
 			}
 		case sectionMapping:
@@ -1481,15 +2624,68 @@ func parseFFmpegVideoResolution(stderr string) (int, int) {
 		}
 	}
 
+	selected := firstDim
 	if mappedPrimaryID != "" {
-		d := videoDims[mappedPrimaryID]
-		return d.w, d.h
+		selected = videoDims[mappedPrimaryID]
+	} else if mappedFilterID != "" {
+		selected = videoDims[mappedFilterID]
 	}
-	if mappedFilterID != "" {
-		d := videoDims[mappedFilterID]
-		return d.w, d.h
+	if selected.fps <= 0 {
+		selected.fps = firstDim.fps
 	}
-	return firstDim.w, firstDim.h
+	return selected.w, selected.h, selected.fps
+}
+
+// parseVideoFrameRate reads the frame rate from the comma-separated fields after
+// "Video:", preferring the display rate ("50 fps", also printed as
+// "25 fps (default)") and falling back to the base rate ("25 tbr").
+func parseVideoFrameRate(rest string) float64 {
+	fpsRate, tbrRate := 0.0, 0.0
+	for _, part := range strings.Split(rest, ",") {
+		field := strings.TrimSpace(part)
+		if field == "" {
+			continue
+		}
+		if fpsRate == 0 {
+			if rate, ok := frameRateField(field, "fps"); ok {
+				fpsRate = rate
+				continue
+			}
+		}
+		if tbrRate == 0 {
+			if rate, ok := frameRateField(field, "tbr"); ok {
+				tbrRate = rate
+			}
+		}
+	}
+	if fpsRate > 0 {
+		return fpsRate
+	}
+	return tbrRate
+}
+
+// frameRateField parses one "<num> <unit>" ffmpeg field such as "50 fps" or
+// "29.97 fps (default)".
+func frameRateField(field, unit string) (float64, bool) {
+	idx := strings.Index(field, unit)
+	if idx <= 0 {
+		return 0, false
+	}
+	number := strings.TrimSpace(field[:idx])
+	if space := strings.LastIndexAny(number, " \t"); space >= 0 {
+		number = strings.TrimSpace(number[space+1:])
+	}
+	if number == "" {
+		return 0, false
+	}
+	rate, err := strconv.ParseFloat(number, 64)
+	if err != nil {
+		return 0, false
+	}
+	if !(rate > 0) || rate > 1000 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0, false
+	}
+	return rate, true
 }
 
 func parseVideoDimensions(rest string) (int, int, bool) {
@@ -1571,6 +2767,8 @@ func summarizeFFmpegError(stderr string) string {
 func (m *Manager) CancelAll() {
 	m.mu.Lock()
 	m.gen++
+	m.clearPendingLocked()
+	staleWarmups := m.invalidateStaleWarmupsLocked()
 	oldCancel := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
 	cancels := make([]context.CancelFunc, 0, len(m.activeRun))
@@ -1578,12 +2776,57 @@ func (m *Manager) CancelAll() {
 		cancels = append(cancels, fn)
 	}
 	m.mu.Unlock()
+	for _, cb := range staleWarmups {
+		cb(nil, false)
+	}
 	if oldCancel != nil {
 		oldCancel()
 	}
 	for _, fn := range cancels {
 		fn()
 	}
+}
+
+// HandleMemoryPressure reacts to a low-memory condition (APTV Ch. 1.1): it
+// cancels every in-flight thumbnail capture job, drops every queued job so
+// none can start afterwards, evicts the decoded in-memory thumbnail cache,
+// and leaves the on-disk cache untouched so thumbnails can be reloaded lazily
+// later. A fresh run context is installed so previews resume on demand. It
+// returns the number of cancelled jobs (running plus queued) plus the number
+// of evicted in-memory entries.
+func (m *Manager) HandleMemoryPressure() int {
+	m.mu.Lock()
+	// Bump the generation so in-flight jobs abort and their disk commits are
+	// rejected; disk cache files are not removed.
+	m.gen++
+	cancelled := len(m.inFlight)
+	m.clearPendingLocked()
+	staleWarmups := m.invalidateStaleWarmupsLocked()
+	oldCancel := m.runCancel
+	m.runCtx, m.runCancel = context.WithCancel(context.Background())
+	cancels := make([]context.CancelFunc, 0, len(m.activeRun))
+	for _, fn := range m.activeRun {
+		cancels = append(cancels, fn)
+	}
+	evicted := len(m.thumbs)
+	clear(m.thumbs)
+	clear(m.capturedAt)
+	// The version-map epoch bump makes any disk load snapshotted before this
+	// point decline to commit into the now-empty memory cache.
+	clear(m.thumbVer)
+	m.thumbVerEpoch++
+	m.mu.Unlock()
+
+	for _, cb := range staleWarmups {
+		cb(nil, false)
+	}
+	if oldCancel != nil {
+		oldCancel()
+	}
+	for _, fn := range cancels {
+		fn()
+	}
+	return cancelled + evicted
 }
 
 // GetLatency returns a cached latency probe if fresh.
@@ -1671,7 +2914,32 @@ func (m *Manager) RequestLatency(parentCtx context.Context, client *http.Client,
 	}()
 }
 
+// latencyProbeClient is the shared fallback client for HTTP latency probes.
+// Building a client per probe (DefaultHTTPClient clones http.DefaultTransport
+// each time) threw away the connection pool for every channel and forced a
+// fresh TCP/TLS handshake; one shared client keeps connections warm.
+var latencyProbeClient = sync.OnceValue(func() *http.Client {
+	return source.SameOriginClient(source.DefaultHTTPClient(4 * time.Second))
+})
+
 // ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
+// probeBaseTransport returns the *http.Transport behind rt, following Unwrap()
+// links so a client whose transport is wrapped in retry/same-origin layers can
+// still have its proxy resolver consulted for non-HTTP probes.
+func probeBaseTransport(rt http.RoundTripper) *http.Transport {
+	for rt != nil {
+		if tr, ok := rt.(*http.Transport); ok {
+			return tr
+		}
+		unwrapper, ok := rt.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			return nil
+		}
+		rt = unwrapper.Unwrap()
+	}
+	return nil
+}
+
 func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua string, headers map[string]string) LatencyEntry {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1688,9 +2956,10 @@ func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua str
 	switch scheme {
 	case "http", "https":
 		if client == nil {
-			client = source.DefaultHTTPClient(4 * time.Second)
+			client = latencyProbeClient()
+		} else {
+			client = source.SameOriginClient(client)
 		}
-		client = source.SameOriginClient(client)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
@@ -1728,7 +2997,7 @@ func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua str
 			hostPort = net.JoinHostPort(u.Hostname(), defPort)
 		}
 		if client != nil {
-			if tr, ok := client.Transport.(*http.Transport); ok && tr != nil && tr.Proxy != nil {
+			if tr := probeBaseTransport(client.Transport); tr != nil && tr.Proxy != nil {
 				// Resolve system/custom proxies using the actual non-HTTP scheme
 				// (mapping TLS-wrapped rtmps/rtsps to "https") so rtmps/rtsps honor HTTPS_PROXY/ALL_PROXY
 				// and rtsp/rtmp consult ALL_PROXY without spuriously matching HTTP_PROXY.
@@ -1821,12 +3090,29 @@ func (m *Manager) CacheStats() (files int, totalBytes int64) {
 
 // ClearCache removes all cached thumbnails from both memory and disk, plus latency cache,
 // cancelling both active and queued jobs so none can recreate evicted entries.
+//
+// The generation bump under m.mu is what keeps the cache empty: every path that
+// repopulates m.thumbs (disk loads, warmup promotions, captures) publishes only
+// when the generation it snapshotted is still current. No lock is held across
+// the external callbacks below, so a callback invoking CancelAll/ClearCache/
+// HandleMemoryPressure can never deadlock. If the directory cannot be read or
+// any managed file cannot be removed, the disk index is withdrawn instead of
+// left authoritative over an empty mirror: surviving thumbnails then stay
+// reachable through the normal filesystem fallback.
 func (m *Manager) ClearCache() error {
+	var allStaleWarmups []func(image.Image, bool)
+	defer func() {
+		for _, cb := range allStaleWarmups {
+			cb(nil, false)
+		}
+	}()
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
 
 	m.mu.Lock()
 	m.gen++
+	m.clearPendingLocked()
+	allStaleWarmups = append(allStaleWarmups, m.invalidateStaleWarmupsLocked()...)
 	oldCancel := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
 	cancels := make([]context.CancelFunc, 0, len(m.activeRun))
@@ -1838,8 +3124,10 @@ func (m *Manager) ClearCache() error {
 	clear(m.capturedAt)
 	clear(m.stale)
 	clear(m.resolutions)
+	clear(m.streamMeta)
 	clear(m.failedAt)
 	clear(m.latencies)
+	clear(m.diskKeys)
 	cacheDir := m.cacheDir
 	afterGen := m.testAfterClearGen
 	m.mu.Unlock()
@@ -1855,11 +3143,18 @@ func (m *Manager) ClearCache() error {
 	}
 
 	var firstErr error
+	// diskIncomplete records that the emptied mirror may not match the disk:
+	// a directory that could not be read or a managed file that could not be
+	// removed leaves thumbnails behind, and treating them as provably absent
+	// would make GetThumbnail/requestThumbnail skip them until the next
+	// successful scan.
+	diskIncomplete := false
 	if cacheDir != "" {
 		entries, err := os.ReadDir(cacheDir)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				firstErr = err
+				diskIncomplete = true
 			}
 		} else {
 			names := make([]string, 0, len(entries))
@@ -1871,14 +3166,20 @@ func (m *Manager) ClearCache() error {
 			}
 			sort.Strings(names)
 			for _, name := range names {
-				if err := os.Remove(filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) && firstErr == nil {
-					firstErr = err
+				if err := os.Remove(filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) {
+					diskIncomplete = true
+					if firstErr == nil {
+						firstErr = err
+					}
 				}
 			}
 		}
 	}
+	m.diskFiles, m.diskBytes, m.diskSinceReconcile = 0, 0, 0
 	m.mu.Lock()
 	m.gen++
+	m.clearPendingLocked()
+	allStaleWarmups = append(allStaleWarmups, m.invalidateStaleWarmupsLocked()...)
 	oldCancel2 := m.runCancel
 	m.runCtx, m.runCancel = context.WithCancel(context.Background())
 	cancels2 := make([]context.CancelFunc, 0, len(m.activeRun))
@@ -1890,8 +3191,17 @@ func (m *Manager) ClearCache() error {
 	clear(m.capturedAt)
 	clear(m.stale)
 	clear(m.resolutions)
+	clear(m.streamMeta)
 	clear(m.failedAt)
 	clear(m.latencies)
+	clear(m.diskKeys)
+	if diskIncomplete {
+		// A managed file survived the clear (or the directory could not be
+		// listed). The emptied mirror no longer proves anything about the disk,
+		// so withdraw its authority: lookups fall back to the filesystem and a
+		// surviving thumbnail stays reachable instead of being reported absent.
+		m.diskKeysReady.Store(false)
+	}
 	m.mu.Unlock()
 	if oldCancel2 != nil {
 		oldCancel2()

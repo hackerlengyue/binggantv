@@ -1,95 +1,372 @@
 package i18n
 
 import (
+	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 )
 
 // Lang identifies a supported UI display language.
 type Lang string
 
+// Every language offered by the APTV-compatible language picker.
 const (
 	LangZhHans Lang = "zh-Hans"
 	LangZhHant Lang = "zh-Hant"
+	LangZhHK   Lang = "zh-HK"
 	LangEn     Lang = "en"
+	LangJa     Lang = "ja"
+	LangDe     Lang = "de"
+	LangEs     Lang = "es"
+	LangPt     Lang = "pt"
+	LangRu     Lang = "ru"
+	LangAr     Lang = "ar"
+	LangTh     Lang = "th"
+	LangTr     Lang = "tr"
+	LangVi     Lang = "vi"
 )
+
+// FollowSystem is the persisted settings value that means "follow the operating system locale".
+const FollowSystem = "跟随系统"
+
+// LanguageOption describes one selectable UI language for settings pickers.
+type LanguageOption struct {
+	Code         Lang   // canonical language tag
+	SettingValue string // value persisted in settings.language
+	NativeName   string // endonym shown to the user
+	EnglishName  string // English name used for locale matching and fallbacks
+}
+
+// supportedLanguages lists every language in picker order; the first entry is the fallback.
+var supportedLanguages = []LanguageOption{
+	{LangZhHans, "简体中文", "简体中文", "Simplified Chinese"},
+	{LangZhHant, "繁體中文", "繁體中文", "Traditional Chinese"},
+	{LangZhHK, "繁體中文（香港）", "繁體中文（香港）", "Traditional Chinese (Hong Kong)"},
+	{LangEn, "English", "English", "English"},
+	{LangJa, "日本語", "日本語", "Japanese"},
+	{LangDe, "Deutsch", "Deutsch", "German"},
+	{LangEs, "Español", "Español", "Spanish"},
+	{LangPt, "Português", "Português", "Portuguese"},
+	{LangRu, "Русский", "Русский", "Russian"},
+	{LangAr, "العربية", "العربية", "Arabic"},
+	{LangTh, "ไทย", "ไทย", "Thai"},
+	{LangTr, "Türkçe", "Türkçe", "Turkish"},
+	{LangVi, "Tiếng Việt", "Tiếng Việt", "Vietnamese"},
+}
+
+// SupportedLanguages returns every selectable UI language in display order.
+func SupportedLanguages() []LanguageOption {
+	out := make([]LanguageOption, len(supportedLanguages))
+	copy(out, supportedLanguages)
+	return out
+}
+
+// FollowSystemOption returns the "follow system" pseudo-option for language pickers.
+func FollowSystemOption() LanguageOption {
+	return LanguageOption{SettingValue: FollowSystem, NativeName: FollowSystem, EnglishName: "Follow System"}
+}
+
+// IsRTL reports whether lang is written right-to-left.
+func IsRTL(lang Lang) bool { return lang == LangAr }
 
 // detectSystemLocale returns the desktop platform locale (overridable in unit tests).
 var detectSystemLocale = platformSystemLocale
 
-func parseLocaleLang(raw string) (Lang, bool) {
-	for _, part := range strings.FieldsFunc(strings.ToLower(strings.TrimSpace(raw)), func(r rune) bool {
-		return r == ' ' || r == '\t' || r == ':' || r == ',' || r == ';'
-	}) {
-		// Strip encoding/modifier suffixes such as ".utf-8" or "@euro".
-		if dot := strings.IndexAny(part, ".@"); dot >= 0 {
-			part = part[:dot]
+// langFromLocaleToken maps one normalized POSIX/BCP-47 token ("zh_hant_tw", "ja_jp", ...) to a Lang.
+func langFromLocaleToken(norm string) (Lang, bool) {
+	if norm == "c" || norm == "posix" {
+		return LangZhHans, true
+	}
+	base, rest, _ := strings.Cut(norm, "_")
+	switch base {
+	case "zh":
+		switch {
+		case rest == "hk" || strings.HasPrefix(rest, "hk_") || strings.HasPrefix(rest, "hant_hk"):
+			return LangZhHK, true
+		case rest == "tw" || rest == "mo" || strings.HasPrefix(rest, "hant") || strings.Contains(rest, "hant"):
+			return LangZhHant, true
+		default:
+			return LangZhHans, true
 		}
-		norm := strings.ReplaceAll(part, "-", "_")
-		if norm == "" {
+	case "en":
+		return LangEn, true
+	case "ja":
+		return LangJa, true
+	case "de":
+		return LangDe, true
+	case "es":
+		return LangEs, true
+	case "pt":
+		return LangPt, true
+	case "ru":
+		return LangRu, true
+	case "ar":
+		return LangAr, true
+	case "th":
+		return LangTh, true
+	case "tr":
+		return LangTr, true
+	case "vi":
+		return LangVi, true
+	}
+	return "", false
+}
+
+// localeTokenSeparator reports whether b separates candidate locales in a POSIX
+// environment value such as "de_DE:en_US".
+func localeTokenSeparator(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', ':', ',', ';', '|':
+		return true
+	}
+	return false
+}
+
+// localeTokenNeedsNormalization reports whether a locale token contains an ASCII uppercase
+// letter or a BCP-47 hyphen, the only cases that require allocating a normalized copy.
+func localeTokenNeedsNormalization(token string) bool {
+	for i := 0; i < len(token); i++ {
+		if c := token[i]; c == '-' || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+// parseLocaleToken parses one locale token ("zh_cn.utf-8", "zh-Hant-TW", "c"). The common
+// lowercase underscore form is handled without allocating a lowercased/normalized copy.
+func parseLocaleToken(token string) (Lang, bool) {
+	// Strip encoding/modifier suffixes such as ".utf-8" or "@euro".
+	if suffix := strings.IndexAny(token, ".@"); suffix >= 0 {
+		token = token[:suffix]
+	}
+	if token == "" {
+		return "", false
+	}
+	if !localeTokenNeedsNormalization(token) {
+		return langFromLocaleToken(token)
+	}
+	return langFromLocaleToken(strings.ReplaceAll(strings.ToLower(token), "-", "_"))
+}
+
+// parseLocaleLang parses a POSIX/BCP-47 locale value. It scans tokens in place instead of
+// building a FieldsFunc slice, so single-token values like "zh_CN.UTF-8" allocate nothing.
+func parseLocaleLang(raw string) (Lang, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	for i := 0; i < len(s); {
+		for i < len(s) && localeTokenSeparator(s[i]) {
+			i++
+		}
+		start := i
+		for i < len(s) && !localeTokenSeparator(s[i]) {
+			i++
+		}
+		if start == i {
 			continue
 		}
-		if norm == "c" || norm == "posix" {
-			return LangZhHans, true
-		}
-		switch {
-		case norm == "zh_tw" || norm == "zh_hk" || norm == "zh_mo" ||
-			strings.HasPrefix(norm, "zh_hant") || strings.Contains(norm, "_hant"):
-			return LangZhHant, true
-		case norm == "zh" || strings.HasPrefix(norm, "zh_"):
-			return LangZhHans, true
-		case norm == "en" || strings.HasPrefix(norm, "en_"):
-			return LangEn, true
+		if lang, ok := parseLocaleToken(s[start:i]); ok {
+			return lang, true
 		}
 	}
 	return "", false
 }
 
-// ResolveLanguage resolves the UI setting ("跟随系统" / "简体中文" / "繁體中文" / "English") to a concrete Lang.
-func ResolveLanguage(setting string) Lang {
-	switch strings.TrimSpace(setting) {
-	case "English", "en":
-		return LangEn
-	case "繁體中文", "zh-Hant", "zh-HK", "zh-TW":
-		return LangZhHant
-	case "简体中文", "zh-Hans", "zh-CN":
-		return LangZhHans
-	default:
-		// Honor explicit POSIX/CLI environment locale when set; otherwise query
-		// the desktop OS locale (macOS defaults / Windows Win32 / Linux locale.conf).
-		for _, envKey := range []string{"LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"} {
-			if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
-				if lang, ok := parseLocaleLang(val); ok {
-					return lang
-				}
-			}
-		}
-		if detectSystemLocale != nil {
-			if lang, ok := parseLocaleLang(detectSystemLocale()); ok {
-				return lang
-			}
-		}
-		return LangZhHans
-	}
+// settingAliases accepts regional display names that are not stored picker values.
+var settingAliases = map[string]Lang{
+	"繁體中文（台灣）": LangZhHant,
+	"繁體中文(台灣)": LangZhHant,
+	"繁體中文（澳門）": LangZhHant,
+	"繁體中文(澳門)": LangZhHant,
+	"中文":       LangZhHans,
 }
 
-// T translates a zh-Hans UI phrase into the requested language, falling back cleanly to zh-Hans.
-func T(setting, zhHans string) string {
-	lang := ResolveLanguage(setting)
-	if lang == LangZhHans {
-		return zhHans
-	}
-	if lang == LangEn {
-		if v, ok := dictEn[zhHans]; ok && strings.TrimSpace(v) != "" {
-			return v
+// settingLookup indexes every accepted setting spelling so resolving a language is one map
+// lookup instead of a linear scan over every language with strings.EqualFold.
+var settingLookup map[string]Lang
+
+func init() {
+	lookup := make(map[string]Lang, len(supportedLanguages)*4+len(settingAliases))
+	for _, opt := range supportedLanguages {
+		for _, key := range [...]string{opt.SettingValue, opt.NativeName, string(opt.Code), strings.ToLower(opt.EnglishName)} {
+			if key == "" {
+				continue
+			}
+			if _, exists := lookup[key]; !exists {
+				lookup[key] = opt.Code
+			}
 		}
 	}
-	if lang == LangZhHant {
-		if v, ok := dictZhHant[zhHans]; ok && strings.TrimSpace(v) != "" {
+	for alias, lang := range settingAliases {
+		lookup[alias] = lang
+	}
+	settingLookup = lookup
+}
+
+// langFromSetting matches a picker value, native name, English name or locale tag.
+func langFromSetting(setting string) (Lang, bool) {
+	s := strings.TrimSpace(setting)
+	if s == "" {
+		return "", false
+	}
+	if lang, ok := settingLookup[s]; ok {
+		return lang, true
+	}
+	// English names are indexed lowercased, mirroring the previous EqualFold match.
+	if lower := strings.ToLower(s); lower != s {
+		if lang, ok := settingLookup[lower]; ok {
+			return lang, true
+		}
+	}
+	return parseLocaleLang(s)
+}
+
+// envLocaleMemoEntry memoizes one environment -> Lang resolution. consultedSystem records
+// whether the desktop locale was consulted, so an env-derived result never masks a later
+// platform query (and tests that override detectSystemLocale always miss the cache).
+type envLocaleMemoEntry struct {
+	lcAll, lcMsg, language, langEnv string
+	system                          string
+	consultedSystem                 bool
+	lang                            Lang
+}
+
+// envLocaleMemo caches the last environment-derived language. Translation happens many
+// times per frame, so re-parsing LC_ALL/LANG and re-querying the OS locale each time is
+// pure waste; the key includes every input so t.Setenv changes still take effect.
+var envLocaleMemo atomic.Pointer[envLocaleMemoEntry]
+
+// resolveEnvironmentLanguage resolves the Lang used when the setting is not a concrete
+// language ("跟随系统" or unrecognized). It honors explicit POSIX/CLI environment locales
+// first, then the desktop OS locale (macOS defaults / Windows Win32 / Linux locale.conf),
+// and memoizes the result lock-free.
+func resolveEnvironmentLanguage() Lang {
+	lcAll := strings.TrimSpace(os.Getenv("LC_ALL"))
+	lcMsg := strings.TrimSpace(os.Getenv("LC_MESSAGES"))
+	language := strings.TrimSpace(os.Getenv("LANGUAGE"))
+	langEnv := strings.TrimSpace(os.Getenv("LANG"))
+
+	if cached := envLocaleMemo.Load(); cached != nil && !cached.consultedSystem &&
+		cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
+		cached.language == language && cached.langEnv == langEnv {
+		return cached.lang
+	}
+	for _, val := range [...]string{lcAll, lcMsg, language, langEnv} {
+		if val == "" {
+			continue
+		}
+		if lang, ok := parseLocaleLang(val); ok {
+			envLocaleMemo.Store(&envLocaleMemoEntry{
+				lcAll: lcAll, lcMsg: lcMsg, language: language, langEnv: langEnv, lang: lang,
+			})
+			return lang
+		}
+	}
+
+	system := ""
+	if detectSystemLocale != nil {
+		system = detectSystemLocale()
+	}
+	if cached := envLocaleMemo.Load(); cached != nil && cached.consultedSystem &&
+		cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
+		cached.language == language && cached.langEnv == langEnv && cached.system == system {
+		return cached.lang
+	}
+	lang := LangZhHans
+	if resolved, ok := parseLocaleLang(system); ok {
+		lang = resolved
+	}
+	envLocaleMemo.Store(&envLocaleMemoEntry{
+		lcAll: lcAll, lcMsg: lcMsg, language: language, langEnv: langEnv,
+		system: system, consultedSystem: true, lang: lang,
+	})
+	return lang
+}
+
+// ResolveLanguage resolves the UI setting to a concrete Lang, honoring the OS locale
+// when the setting is "跟随系统" (or unrecognized).
+func ResolveLanguage(setting string) Lang {
+	if lang, ok := langFromSetting(setting); ok {
+		return lang
+	}
+	return resolveEnvironmentLanguage()
+}
+
+// TForLang translates a zh-Hans UI phrase into lang without consulting the setting or the
+// environment. Non-English languages fall back to English, then to the original zh-Hans text.
+func TForLang(lang Lang, zhHans string) string {
+	if v, ok := dictLookup(lang, zhHans); ok {
+		return v
+	}
+	if lang != LangEn && lang != LangZhHans {
+		if v, ok := dictLookup(LangEn, zhHans); ok {
 			return v
 		}
 	}
 	return zhHans
+}
+
+// Translator resolves setting once and returns a closure translating with that language, so
+// per-frame UI code does not re-resolve the setting for every string it renders.
+func Translator(setting string) func(string) string {
+	lang := ResolveLanguage(setting)
+	return func(zhHans string) string { return TForLang(lang, zhHans) }
+}
+
+// T translates a zh-Hans UI phrase into the requested language. Non-English
+// languages fall back to English, then to the original zh-Hans text.
+func T(setting, zhHans string) string {
+	return TForLang(ResolveLanguage(setting), zhHans)
+}
+
+// Tf translates a zh-Hans format string, then applies fmt.Sprintf with args.
+func Tf(setting, zhHansFormat string, args ...any) string {
+	return fmt.Sprintf(T(setting, zhHansFormat), args...)
+}
+
+func dictLookup(lang Lang, key string) (string, bool) {
+	lookup := func(dict map[string]string) (string, bool) {
+		v, ok := dict[key]
+		if !ok || strings.TrimSpace(v) == "" {
+			return "", false
+		}
+		return v, true
+	}
+	switch lang {
+	case LangZhHans:
+		return key, true
+	case LangZhHant:
+		return lookup(dictZhHant)
+	case LangZhHK:
+		if v, ok := lookup(dictZhHK); ok {
+			return v, true
+		}
+		return lookup(dictZhHant)
+	case LangEn:
+		return lookup(dictEn)
+	case LangJa:
+		return lookup(dictJa)
+	case LangDe:
+		return lookup(dictDe)
+	case LangEs:
+		return lookup(dictEs)
+	case LangPt:
+		return lookup(dictPt)
+	case LangRu:
+		return lookup(dictRu)
+	case LangAr:
+		return lookup(dictAr)
+	case LangTh:
+		return lookup(dictTh)
+	case LangTr:
+		return lookup(dictTr)
+	case LangVi:
+		return lookup(dictVi)
+	}
+	return "", false
 }
 
 var dictEn = map[string]string{
@@ -268,117 +545,118 @@ var dictEn = map[string]string{
 	"保存配置失败：":    "Failed to save config: ",
 	"暂无可导出的扫描结果": "No scan results to export yet",
 
-	"直播中":             "Live",
-	"拷贝":              "Copy",
-	"拷贝回看链接":          "Copy catchup URL",
-	"已拷贝回看链接":         "Copied catchup URL",
-	"已在日历中打开提醒":       "Opened reminder in Calendar",
-	"生成日历提醒失败：":       "Failed to create calendar reminder: ",
-	"打开系统日历失败：":       "Failed to open Calendar: ",
-	"重新加载中":           "Reloading",
+	"直播中":                    "Live",
+	"拷贝":                     "Copy",
+	"拷贝回看链接":                 "Copy catchup URL",
+	"已拷贝回看链接":                "Copied catchup URL",
+	"已在日历中打开提醒":              "Opened reminder in Calendar",
+	"生成日历提醒失败：":              "Failed to create calendar reminder: ",
+	"打开系统日历失败：":              "Failed to open Calendar: ",
+	"重新加载中":                  "Reloading",
 	"已加载 · 成功 (%d 档 · %dms)": "Loaded · OK (%d programs · %dms)",
-	"失败：":             "Failed: ",
-	"失败":              "Failed",
-	"跳过":              "Skipped",
-	"跳过：":             "Skipped: ",
-	"未尝试":             "Not attempted",
-	"EPG 加载诊断详情":      "EPG Diagnostics",
-	"重新加载中...":        "Reloading...",
-	"暂无 EPG 诊断记录":     "No EPG diagnostics yet",
-	"命中字段：%s = %s":    "Matched: %s = %s",
-	"排查建议":            "Troubleshooting",
+	"失败：":                    "Failed: ",
+	"失败":                     "Failed",
+	"跳过":                     "Skipped",
+	"跳过：":                    "Skipped: ",
+	"未尝试":                    "Not attempted",
+	"EPG 加载诊断详情":             "EPG Diagnostics",
+	"重新加载中...":               "Reloading...",
+	"暂无 EPG 诊断记录":            "No EPG diagnostics yet",
+	"命中字段：%s = %s":           "Matched: %s = %s",
+	"排查建议":                   "Troubleshooting",
 	"1. 核对频道 tvg-id / tvg-name 与 EPG 节目单是否一致": "1. Check that channel tvg-id / tvg-name matches the EPG guide",
 	"2. 检查 EPG 地址可达性与网络代理配置":                  "2. Check EPG URL reachability and network proxy settings",
 	"3. 核对系统时间与时区设置是否正确":                      "3. Verify system clock and time zone settings",
 	"4. 点击「刷新」强制重建 EPG 缓存":                    "4. Click Refresh to rebuild the EPG cache",
 
-	"外部播放器":           "External Player",
-	"使用 IINA 打开":      "Open in IINA",
-	"使用 VLC 打开":       "Open in VLC",
-	"停止投屏":            "Stop Casting",
-	"隐藏控制栏 (H)":       "Hide Controls (H)",
-	"显示控制栏 (H)":       "Show Controls (H)",
-	"迷你小窗 / 画中画":      "Mini Window / PiP",
-	"全屏 (F)":          "Fullscreen (F)",
-	"退出全屏 (F)":        "Exit Fullscreen (F)",
-	"窗口置顶":            "Always on Top",
-	"播放器窗口操作":         "Player Window Actions",
-	"播放控制":            "Playback Controls",
-	"字幕设置":            "Subtitle Settings",
-	"播放设置":            "Playback Settings",
-	"重新连接":            "Reconnect",
-	"用增强引擎重试":         "Retry with Enhanced Engine",
-	"用 IINA 打开":       "Open in IINA",
-	"正在投屏：":           "Casting to: ",
-	"直播":              "LIVE",
-	"字幕: 自动":          "Subtitles: Auto",
-	"字幕: 实时":          "Subtitles: Live",
-	"字幕: 双语":          "Subtitles: Bilingual",
-	"关闭字幕":            "Subtitles Off",
-	"内嵌字幕":            "Embedded Subtitles",
-	"自动内嵌字幕":          "Auto Embedded Subtitles",
-	"内嵌显示":            "Embedded Style",
-	"浮动显示":            "Floating Style",
+	"外部播放器":                      "External Player",
+	"使用 IINA 打开":                 "Open in IINA",
+	"使用 VLC 打开":                  "Open in VLC",
+	"停止投屏":                       "Stop Casting",
+	"隐藏控制栏 (H)":                  "Hide Controls (H)",
+	"显示控制栏 (H)":                  "Show Controls (H)",
+	"迷你小窗 / 画中画":                 "Mini Window / PiP",
+	"全屏 (F)":                     "Fullscreen (F)",
+	"退出全屏 (F)":                   "Exit Fullscreen (F)",
+	"窗口置顶":                       "Always on Top",
+	"播放器窗口操作":                    "Player Window Actions",
+	"播放控制":                       "Playback Controls",
+	"字幕设置":                       "Subtitle Settings",
+	"播放设置":                       "Playback Settings",
+	"重新连接":                       "Reconnect",
+	"用增强引擎重试":                    "Retry with Enhanced Engine",
+	"用 IINA 打开":                  "Open in IINA",
+	"正在投屏：":                      "Casting to: ",
+	"直播":                         "LIVE",
+	"字幕: 自动":                     "Subtitles: Auto",
+	"字幕: 实时":                     "Subtitles: Live",
+	"字幕: 双语":                     "Subtitles: Bilingual",
+	"关闭字幕":                       "Subtitles Off",
+	"内嵌字幕":                       "Embedded Subtitles",
+	"自动内嵌字幕":                     "Auto Embedded Subtitles",
+	"内嵌显示":                       "Embedded Style",
+	"浮动显示":                       "Floating Style",
 	"加载本地字幕 (.srt/.vtt/.ass)...": "Load Local Subtitles (.srt/.vtt/.ass)...",
-	"AI 实时字幕":         "AI Live Subtitles",
-	"AI 双语翻译字幕":       "AI Bilingual Subtitles",
-	"开":               "On",
-	"画质增强 (反交错/硬件超分)": "Video Quality Boost (Deinterlace / Upscale)",
-	"帧率增强（2x 倍帧）":     "Frame Rate Boost (2x)",
-	"自适应":             "Fit",
-	"铺满":              "Fill",
-	"默认音轨":            "Default Track",
-	"播放选项":            "Playback Options",
-	"正在播放":            "Now Playing",
-	"即将播放":            "Up Next",
-	"码率":              "Bitrate",
-	"下载":              "Download",
-	"声道":              "ch",
-	"视频信息":            "Video Info",
-	"音频信息":            "Audio Info",
-	"编码格式":            "Codec",
-	"动态范围":            "Dynamic Range",
-	"声道数":             "Channels",
-	"采样率":             "Sample Rate",
-	"传输与线路":           "Transport & Route",
-	"查看节目单来源详情":       "View EPG Source Details",
-	"今天":              "Today",
-	"今日":              "Today",
-	"已播放":             "Aired",
-	"正在直播":            "Live Now",
-	"未播放":             "Upcoming",
-	"时长":              "Duration",
-	"硬解":              "HW Decode",
-	"当前线路":            "Active Route",
-	"实时网速":            "Network Speed",
-	"播放内核":            "Playback Engine",
-	"解码方式":            "Decoder",
-	"视频码率":            "Video Bitrate",
-	"音视频编码":           "Codecs",
-	"周日":              "Sun",
-	"周一":              "Mon",
-	"周二":              "Tue",
-	"周三":              "Wed",
-	"周四":              "Thu",
-	"周五":              "Fri",
-	"周六":              "Sat",
-	"播放进度":            "Playback Progress",
-	"拖动定位播放进度":        "Drag to seek playback position",
-	"频道信息":            "Channel Info",
-	"投屏":              "Cast",
-	"增强投屏（中继转封装）":     "Enhanced Cast (Relay Transmux)",
+	"AI 实时字幕":                    "AI Live Subtitles",
+	"AI 双语翻译字幕":                  "AI Bilingual Subtitles",
+	"开":                          "On",
+	"画质增强 (反交错/硬件超分)":            "Video Quality Boost (Deinterlace / Upscale)",
+	"帧率增强（2x 倍帧）":                "Frame Rate Boost (2x)",
+	"自适应":                        "Fit",
+	"铺满":                         "Fill",
+	"默认音轨":                       "Default Track",
+	"播放选项":                       "Playback Options",
+	"正在播放":                       "Now Playing",
+	"即将播放":                       "Up Next",
+	"码率":                         "Bitrate",
+	"网速":                         "Speed",
+	"下载":                         "Download",
+	"声道":                         "ch",
+	"视频信息":                       "Video Info",
+	"音频信息":                       "Audio Info",
+	"编码格式":                       "Codec",
+	"动态范围":                       "Dynamic Range",
+	"声道数":                        "Channels",
+	"采样率":                        "Sample Rate",
+	"传输与线路":                      "Transport & Route",
+	"查看节目单来源详情":                  "View EPG Source Details",
+	"今天":                         "Today",
+	"今日":                         "Today",
+	"已播放":                        "Aired",
+	"正在直播":                       "Live Now",
+	"未播放":                        "Upcoming",
+	"时长":                         "Duration",
+	"硬解":                         "HW Decode",
+	"当前线路":                       "Active Route",
+	"实时网速":                       "Network Speed",
+	"播放内核":                       "Playback Engine",
+	"解码方式":                       "Decoder",
+	"视频码率":                       "Video Bitrate",
+	"音视频编码":                      "Codecs",
+	"周日":                         "Sun",
+	"周一":                         "Mon",
+	"周二":                         "Tue",
+	"周三":                         "Wed",
+	"周四":                         "Thu",
+	"周五":                         "Fri",
+	"周六":                         "Sat",
+	"播放进度":                       "Playback Progress",
+	"拖动定位播放进度":                   "Drag to seek playback position",
+	"频道信息":                       "Channel Info",
+	"投屏":                         "Cast",
+	"增强投屏（中继转封装）":                "Enhanced Cast (Relay Transmux)",
 	"正在局域网搜索 UPnP / DLNA 投屏设备...": "Searching LAN for UPnP / DLNA devices...",
-	"未发现局域网 DLNA 设备":  "No DLNA devices found on LAN",
-	"本机作为 DLNA 接收端":   "Use This Device as DLNA Receiver",
-	"提示：":             "Notice: ",
-	"运行中：":            "Running: ",
-	"增强投屏启动失败，已尝试使用原频道地址。": "Enhanced cast failed to start; trying the original channel URL instead.",
-	"当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」": "This channel is not an http/https URL. Most TVs cannot open it directly and may show no video. Enable Enhanced Cast if playback fails.",
+	"未发现局域网 DLNA 设备":              "No DLNA devices found on LAN",
+	"本机作为 DLNA 接收端":               "Use This Device as DLNA Receiver",
+	"提示：":                         "Notice: ",
+	"运行中：":                        "Running: ",
+	"增强投屏启动失败，已尝试使用原频道地址。":                                                         "Enhanced cast failed to start; trying the original channel URL instead.",
+	"当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」":                     "This channel is not an http/https URL. Most TVs cannot open it directly and may show no video. Enable Enhanced Cast if playback fails.",
 	"增强投屏启动失败，已尝试使用原频道地址。当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」": "Enhanced cast failed to start; trying the original channel URL instead. This channel is not an http/https URL and most TVs cannot open it directly.",
-	"增强投屏中继启动失败，当前频道已配置代理或凭据，禁止回退直连": "Enhanced cast relay failed to start. Direct fallback is disabled because this channel uses a proxy or credentials.",
-	"该设备正在被另一个投屏占用":   "This device is currently in use by another cast session.",
-	"当前没有正在进行的投屏":     "No active cast session.",
-	"频道播放地址无效":        "Invalid channel stream URL.",
+	"增强投屏中继启动失败，当前频道已配置代理或凭据，禁止回退直连":                                               "Enhanced cast relay failed to start. Direct fallback is disabled because this channel uses a proxy or credentials.",
+	"该设备正在被另一个投屏占用": "This device is currently in use by another cast session.",
+	"当前没有正在进行的投屏":   "No active cast session.",
+	"频道播放地址无效":      "Invalid channel stream URL.",
 	"投屏失败。可能的原因：\n1. 当前频道需要特定的 header 才可以播放；\n2. 投屏设备所使用的播放器不支持解码该频道；\n3. 当前频道只能在特定的网络环境下播放，如 IPv6。\n请检查频道与投屏设备的网络连接，或尝试开启「增强投屏」。": "Cast failed. Possible reasons:\n1. This channel requires custom headers;\n2. The target device does not support this stream codec;\n3. This channel requires a specific network such as IPv6.\nCheck network connectivity or try enabling Enhanced Cast.",
 }
 
@@ -558,116 +836,117 @@ var dictZhHant = map[string]string{
 	"保存配置失败：":    "儲存設定檔失敗：",
 	"暂无可导出的扫描结果": "暫無可匯出的掃描結果",
 
-	"直播中":             "直播中",
-	"拷贝":              "複製",
-	"拷贝回看链接":          "複製回看連結",
-	"已拷贝回看链接":         "已複製回看連結",
-	"已在日历中打开提醒":       "已在行事曆中開啟提醒",
-	"生成日历提醒失败：":       "建立行事曆提醒失敗：",
-	"打开系统日历失败：":       "開啟系統行事曆失敗：",
-	"重新加载中":           "重新載入中",
+	"直播中":                    "直播中",
+	"拷贝":                     "複製",
+	"拷贝回看链接":                 "複製回看連結",
+	"已拷贝回看链接":                "已複製回看連結",
+	"已在日历中打开提醒":              "已在行事曆中開啟提醒",
+	"生成日历提醒失败：":              "建立行事曆提醒失敗：",
+	"打开系统日历失败：":              "開啟系統行事曆失敗：",
+	"重新加载中":                  "重新載入中",
 	"已加载 · 成功 (%d 档 · %dms)": "已載入 · 成功 (%d 檔 · %dms)",
-	"失败：":             "失敗：",
-	"失败":              "失敗",
-	"跳过":              "略過",
-	"跳过：":             "略過：",
-	"未尝试":             "未嘗試",
-	"EPG 加载诊断详情":      "EPG 載入診斷詳情",
-	"重新加载中...":        "重新載入中...",
-	"暂无 EPG 诊断记录":     "暫無 EPG 診斷記錄",
-	"命中字段：%s = %s":    "命中欄位：%s = %s",
-	"排查建议":            "排查建議",
+	"失败：":                    "失敗：",
+	"失败":                     "失敗",
+	"跳过":                     "略過",
+	"跳过：":                    "略過：",
+	"未尝试":                    "未嘗試",
+	"EPG 加载诊断详情":             "EPG 載入診斷詳情",
+	"重新加载中...":               "重新載入中...",
+	"暂无 EPG 诊断记录":            "暫無 EPG 診斷記錄",
+	"命中字段：%s = %s":           "命中欄位：%s = %s",
+	"排查建议":                   "排查建議",
 	"1. 核对频道 tvg-id / tvg-name 与 EPG 节目单是否一致": "1. 核對頻道 tvg-id / tvg-name 與 EPG 節目單是否一致",
 	"2. 检查 EPG 地址可达性与网络代理配置":                  "2. 檢查 EPG 位址可達性與網路代理設定",
 	"3. 核对系统时间与时区设置是否正确":                      "3. 核對系統時間與時區設定是否正確",
 	"4. 点击「刷新」强制重建 EPG 缓存":                    "4. 點擊「重新整理」強制重建 EPG 快取",
 
-	"外部播放器":           "外部播放器",
-	"使用 IINA 打开":      "使用 IINA 開啟",
-	"使用 VLC 打开":       "使用 VLC 開啟",
-	"停止投屏":            "停止投屏",
-	"隐藏控制栏 (H)":       "隱藏控制列 (H)",
-	"显示控制栏 (H)":       "顯示控制列 (H)",
-	"迷你小窗 / 画中画":      "迷你小窗 / 畫中畫",
-	"全屏 (F)":          "全螢幕 (F)",
-	"退出全屏 (F)":        "離開全螢幕 (F)",
-	"窗口置顶":            "視窗置頂",
-	"播放器窗口操作":         "播放器視窗操作",
-	"播放控制":            "播放控制",
-	"字幕设置":            "字幕設定",
-	"播放设置":            "播放設定",
-	"重新连接":            "重新連線",
-	"用增强引擎重试":         "以增強引擎重試",
-	"用 IINA 打开":       "使用 IINA 開啟",
-	"正在投屏：":           "正在投屏：",
-	"直播":              "直播",
-	"字幕: 自动":          "字幕: 自動",
-	"字幕: 实时":          "字幕: 即時",
-	"字幕: 双语":          "字幕: 雙語",
-	"关闭字幕":            "關閉字幕",
-	"内嵌字幕":            "內嵌字幕",
-	"自动内嵌字幕":          "自動內嵌字幕",
-	"内嵌显示":            "內嵌顯示",
-	"浮动显示":            "浮動顯示",
+	"外部播放器":                      "外部播放器",
+	"使用 IINA 打开":                 "使用 IINA 開啟",
+	"使用 VLC 打开":                  "使用 VLC 開啟",
+	"停止投屏":                       "停止投屏",
+	"隐藏控制栏 (H)":                  "隱藏控制列 (H)",
+	"显示控制栏 (H)":                  "顯示控制列 (H)",
+	"迷你小窗 / 画中画":                 "迷你小窗 / 畫中畫",
+	"全屏 (F)":                     "全螢幕 (F)",
+	"退出全屏 (F)":                   "離開全螢幕 (F)",
+	"窗口置顶":                       "視窗置頂",
+	"播放器窗口操作":                    "播放器視窗操作",
+	"播放控制":                       "播放控制",
+	"字幕设置":                       "字幕設定",
+	"播放设置":                       "播放設定",
+	"重新连接":                       "重新連線",
+	"用增强引擎重试":                    "以增強引擎重試",
+	"用 IINA 打开":                  "使用 IINA 開啟",
+	"正在投屏：":                      "正在投屏：",
+	"直播":                         "直播",
+	"字幕: 自动":                     "字幕: 自動",
+	"字幕: 实时":                     "字幕: 即時",
+	"字幕: 双语":                     "字幕: 雙語",
+	"关闭字幕":                       "關閉字幕",
+	"内嵌字幕":                       "內嵌字幕",
+	"自动内嵌字幕":                     "自動內嵌字幕",
+	"内嵌显示":                       "內嵌顯示",
+	"浮动显示":                       "浮動顯示",
 	"加载本地字幕 (.srt/.vtt/.ass)...": "載入本機字幕 (.srt/.vtt/.ass)...",
-	"AI 实时字幕":         "AI 即時字幕",
-	"AI 双语翻译字幕":       "AI 雙語翻譯字幕",
-	"开":               "開",
-	"画质增强 (反交错/硬件超分)": "畫質增強 (去交錯/硬體超解析)",
-	"帧率增强（2x 倍帧）":     "影格率增強（2x 倍影格）",
-	"自适应":             "自適應",
-	"铺满":              "填滿",
-	"默认音轨":            "預設音軌",
-	"播放选项":            "播放選項",
-	"正在播放":            "正在播放",
-	"即将播放":            "即將播放",
-	"码率":              "位元率",
-	"下载":              "下載",
-	"声道":              "聲道",
-	"视频信息":            "視訊資訊",
-	"音频信息":            "音訊資訊",
-	"编码格式":            "編碼格式",
-	"动态范围":            "動態範圍",
-	"声道数":             "聲道數",
-	"采样率":             "取樣率",
-	"传输与线路":           "傳輸與線路",
-	"查看节目单来源详情":       "檢視節目單來源詳情",
-	"今天":              "今天",
-	"今日":              "今日",
-	"已播放":             "已播放",
-	"正在直播":            "正在直播",
-	"未播放":             "未播放",
-	"时长":              "時長",
-	"硬解":              "硬解",
-	"当前线路":            "目前線路",
-	"实时网速":            "即時網速",
-	"播放内核":            "播放核心",
-	"解码方式":            "解碼方式",
-	"视频码率":            "視訊位元率",
-	"音视频编码":           "影音編碼",
-	"周日":              "週日",
-	"周一":              "週一",
-	"周二":              "週二",
-	"周三":              "週三",
-	"周四":              "週四",
-	"周五":              "週五",
-	"周六":              "週六",
-	"播放进度":            "播放進度",
-	"拖动定位播放进度":        "拖曳定位播放進度",
-	"频道信息":            "頻道資訊",
-	"投屏":              "投屏",
-	"增强投屏（中继转封装）":     "增強投屏（中繼轉封裝）",
+	"AI 实时字幕":                    "AI 即時字幕",
+	"AI 双语翻译字幕":                  "AI 雙語翻譯字幕",
+	"开":                          "開",
+	"画质增强 (反交错/硬件超分)":            "畫質增強 (去交錯/硬體超解析)",
+	"帧率增强（2x 倍帧）":                "影格率增強（2x 倍影格）",
+	"自适应":                        "自適應",
+	"铺满":                         "填滿",
+	"默认音轨":                       "預設音軌",
+	"播放选项":                       "播放選項",
+	"正在播放":                       "正在播放",
+	"即将播放":                       "即將播放",
+	"码率":                         "位元率",
+	"网速":                         "網速",
+	"下载":                         "下載",
+	"声道":                         "聲道",
+	"视频信息":                       "視訊資訊",
+	"音频信息":                       "音訊資訊",
+	"编码格式":                       "編碼格式",
+	"动态范围":                       "動態範圍",
+	"声道数":                        "聲道數",
+	"采样率":                        "取樣率",
+	"传输与线路":                      "傳輸與線路",
+	"查看节目单来源详情":                  "檢視節目單來源詳情",
+	"今天":                         "今天",
+	"今日":                         "今日",
+	"已播放":                        "已播放",
+	"正在直播":                       "正在直播",
+	"未播放":                        "未播放",
+	"时长":                         "時長",
+	"硬解":                         "硬解",
+	"当前线路":                       "目前線路",
+	"实时网速":                       "即時網速",
+	"播放内核":                       "播放核心",
+	"解码方式":                       "解碼方式",
+	"视频码率":                       "視訊位元率",
+	"音视频编码":                      "影音編碼",
+	"周日":                         "週日",
+	"周一":                         "週一",
+	"周二":                         "週二",
+	"周三":                         "週三",
+	"周四":                         "週四",
+	"周五":                         "週五",
+	"周六":                         "週六",
+	"播放进度":                       "播放進度",
+	"拖动定位播放进度":                   "拖曳定位播放進度",
+	"频道信息":                       "頻道資訊",
+	"投屏":                         "投屏",
+	"增强投屏（中继转封装）":                "增強投屏（中繼轉封裝）",
 	"正在局域网搜索 UPnP / DLNA 投屏设备...": "正在區域網路搜尋 UPnP / DLNA 投屏裝置...",
-	"未发现局域网 DLNA 设备":  "未發現區域網路 DLNA 裝置",
-	"本机作为 DLNA 接收端":   "本機作為 DLNA 接收端",
-	"提示：":             "提示：",
-	"运行中：":            "執行中：",
-	"增强投屏启动失败，已尝试使用原频道地址。": "增強投屏啟動失敗，已嘗試使用原頻道位址。",
-	"当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」": "目前頻道不是 http/https 位址，多數電視無法直接開啟，可能投屏後沒有畫面。如無法播放請開啟「增強投屏」",
+	"未发现局域网 DLNA 设备":              "未發現區域網路 DLNA 裝置",
+	"本机作为 DLNA 接收端":               "本機作為 DLNA 接收端",
+	"提示：":                         "提示：",
+	"运行中：":                        "執行中：",
+	"增强投屏启动失败，已尝试使用原频道地址。":                                                         "增強投屏啟動失敗，已嘗試使用原頻道位址。",
+	"当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」":                     "目前頻道不是 http/https 位址，多數電視無法直接開啟，可能投屏後沒有畫面。如無法播放請開啟「增強投屏」",
 	"增强投屏启动失败，已尝试使用原频道地址。当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」": "增強投屏啟動失敗，已嘗試使用原頻道位址。目前頻道不是 http/https 位址，多數電視無法直接開啟，可能投屏後沒有畫面。",
-	"增强投屏中继启动失败，当前频道已配置代理或凭据，禁止回退直连": "增強投屏中繼啟動失敗，目前頻道已設定代理或憑證，禁止回退直連",
-	"该设备正在被另一个投屏占用":   "此裝置正被另一個投屏佔用",
-	"当前没有正在进行的投屏":     "目前沒有正在進行的投屏",
-	"频道播放地址无效":        "頻道播放位址無效",
+	"增强投屏中继启动失败，当前频道已配置代理或凭据，禁止回退直连":                                               "增強投屏中繼啟動失敗，目前頻道已設定代理或憑證，禁止回退直連",
+	"该设备正在被另一个投屏占用": "此裝置正被另一個投屏佔用",
+	"当前没有正在进行的投屏":   "目前沒有正在進行的投屏",
+	"频道播放地址无效":      "頻道播放位址無效",
 	"投屏失败。可能的原因：\n1. 当前频道需要特定的 header 才可以播放；\n2. 投屏设备所使用的播放器不支持解码该频道；\n3. 当前频道只能在特定的网络环境下播放，如 IPv6。\n请检查频道与投屏设备的网络连接，或尝试开启「增强投屏」。": "投屏失敗。可能的原因：\n1. 目前頻道需要特定的 header 才可以播放；\n2. 投屏裝置使用的播放器不支援解碼該頻道；\n3. 目前頻道只能在特定的網路環境下播放，如 IPv6。\n請檢查頻道與投屏裝置的網路連線，或嘗試開啟「增強投屏」。",
 }

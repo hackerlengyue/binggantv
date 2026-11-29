@@ -284,8 +284,8 @@ func TestRound56ExtraStructJSONTags(t *testing.T) {
 
 func TestRound56ParseDeepLinkActions(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
+		name  string
+		raw   string
 		check func(t *testing.T, dl *ConfigDeepLink)
 	}{
 		{
@@ -599,8 +599,8 @@ func TestRound56ParseDeepLinkSchemeCase(t *testing.T) {
 // reach ConfigDeepLink fields, whether interior or at the edges of a value.
 func TestRound56ParseDeepLinkControlChars(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
+		name  string
+		raw   string
 		check func(t *testing.T, dl *ConfigDeepLink)
 	}{
 		{
@@ -717,8 +717,7 @@ func TestRound56ParseDeepLinkErrors(t *testing.T) {
 		{"play with empty url value", "aptv://play?url=", "深链缺少播放地址 url"},
 		{"play with whitespace-only url", "aptv://play?url=%20%09", "深链缺少播放地址 url"},
 		{"add without url", "aptv://add", "深链缺少目标地址 url"},
-		{"blank action still requires url (guard is inert)", "aptv://blank", "深链缺少目标地址 url"},
-		{"type blank still requires url", "aptv://add?type=blank", "深链缺少目标地址 url"},
+		// blank is a supported action that deliberately needs no URL; see round59 tests.
 		{"bare scheme", "aptv://", "深链缺少目标地址 url"},
 		{"empty input", "", "不支持的深链协议"},
 		{"whitespace-only input", "   ", "不支持的深链协议"},

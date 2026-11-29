@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
@@ -44,17 +45,29 @@ import (
 )
 
 const (
-	kvKeyUIState         = "ui_state_v1"
-	kvKeyQuickPlayHist   = "quick_play_history_v1"
-	kvKeyLocalVideoHist  = "local_video_history_v1"
-	maxQuickPlayHistory  = 30
-	maxLocalVideoHistory = 50
-	defaultCastUserAgent = "AptvPlayer"
+	kvKeyUIState           = "ui_state_v1"
+	kvKeyQuickPlayHist     = "quick_play_history_v1"
+	kvKeyLocalVideoHist    = "local_video_history_v1"
+	kvKeyChannelASRModels  = "channel_asr_models_v1"
+	kvKeyChannelAudioTrks  = "channel_audio_tracks_v1"
+	maxQuickPlayHistory    = 30
+	maxLocalVideoHistory   = 50
+	defaultCastUserAgent   = "AptvPlayer"
+	maxFavoriteLookupCache = 8192
 )
 
 // defaultPlatformUserAgent returns a platform-derived default User-Agent matching source.DefaultUserAgent().
 func defaultPlatformUserAgent() string {
 	return source.DefaultUserAgent()
+}
+
+// cmdShortcutHint formats a command-shortcut hint for the running platform:
+// ⌘F on macOS and Ctrl+F elsewhere, so tooltips never teach the wrong chord.
+func cmdShortcutHint(key string) string {
+	if runtime.GOOS == "darwin" {
+		return "⌘" + key
+	}
+	return "Ctrl+" + key
 }
 
 // uiSettings holds preferences aligned with APTV Ch. 1.5 & Ch. 13.1 factory defaults.
@@ -166,99 +179,171 @@ type uiSettings struct {
 	subLLMMaxCtx     float64
 	subBilingualSwap bool
 	subFloating      bool
+
+	// 启动播放 (APTV Ch. 13.1)
+	playOnLaunch     bool
+	launchPlaySource string // "recently" / "config" / "favorite"
+
+	// 分屏与字幕显示 (APTV Ch. 13.1)
+	splitLayoutMode           string // "grid" / "mainSub"
+	subDisplayMode            string // "实时模式" / "平滑模式" / "稳定模式"
+	subMainFontSizeFullscreen float64
+	subOrigFontSizeFullscreen float64
+	subFloatCenterX           float64
+	subFloatCenterY           float64
+	subFloatFullCenterX       float64
+	subFloatFullCenterY       float64
+	enableSubPunctuation      bool
+
+	// APTV Ch. 13.1 L2529-2543 & Ch. 8.5.2 dual-track subtitle style.
+	subMainBold         bool   // 主字幕加粗
+	subBgMode           string // "transparent" / "color" / "blur"
+	subBgColor          string
+	subOutlineColor     string
+	subOrigTextColor    string
+	subOrigBold         bool
+	subOrigBgColor      string
+	subOrigBgOpacity    float64
+	subOrigOutlineWidth float64
+	subOrigOutlineColor string
+
+	// APTV Ch. 13.1 L2442-2445 & Ch. 1.5 desktop playback & enhancement.
+	playbackVolume          float64
+	videoQualityEnhancement bool
+	videoFrameInterpolation bool
+	forceAVSync             bool
+
+	// APTV Ch. 13.1 global proxy selection, translation provider overrides & UX flags.
+	selectProxyID             string // saved model.UserProxy ID used as the global proxy
+	subDeepLCustom            bool
+	subMTranCustom            bool
+	showBlankConfigTip        bool
+	addConfigAdvancedExpanded bool
+	themeColor                string
 }
 
 type persistedSettingsDTO struct {
-	Appearance             string   `json:"appearance"`
-	DefaultTab             string   `json:"defaultTab"`
-	ShowChannelTab         *bool    `json:"showChannelTab,omitempty"`
-	ShowFavoriteTab        bool     `json:"showFavoriteTab"`
-	ShowConfigTab          bool     `json:"showConfigTab"`
-	ShowSearchTab          bool     `json:"showSearchTab"`
-	Language               string   `json:"language"`
-	DefaultPlayer          string   `json:"defaultPlayer"`
-	PreferredDPI           string   `json:"preferredDPI"`
-	DefaultAspect          string   `json:"defaultAspect"`
-	SubtitleSelection      string   `json:"subtitleSelection"`
-	VideoEnhanceEnabled    bool     `json:"videoEnhanceEnabled"`
-	VideoEnhanceKeep       bool     `json:"videoEnhanceKeep"`
-	PlayTimeout            float64  `json:"playTimeout"`
-	MiniBufferTime         float64  `json:"miniBufferTime"`
-	SecondOpen             bool     `json:"secondOpen"`
-	ClearVideoOnSwitch     bool     `json:"clearVideoOnSwitch"`
-	AutoPlayNext           bool     `json:"autoPlayNext"`
-	ShowChannelInfo        bool     `json:"showChannelInfo"`
-	RecordPlaybackProgress bool     `json:"recordPlaybackProgress"`
-	ListStyle              string   `json:"listStyle"`
-	ShowGroup              bool     `json:"showGroup"`
-	ShowIPv6Icon           bool     `json:"showIPv6Icon"`
-	ShowDelay              bool     `json:"showDelay"`
-	ShowResolution         bool     `json:"showResolution"`
-	ShowPreview            bool     `json:"showPreview"`
-	UseBuiltinLogo         bool     `json:"useBuiltinLogo"`
-	ShowRecently           bool     `json:"showRecently"`
-	RecentlyMax            float64  `json:"recentlyMax"`
-	SwitchReversal         bool     `json:"switchReversal"`
-	EnableEPG              bool     `json:"enableEPG"`
-	EPGDefaultURL          string   `json:"epgDefaultURL"`
-	EPGBackupURL1          string   `json:"epgBackupURL1"`
-	EPGBackupURL2          string   `json:"epgBackupURL2"`
-	EPGBackupURL3          string   `json:"epgBackupURL3"`
-	RefreshInterval        float64  `json:"refreshInterval"`
-	HardwareDecode         bool     `json:"hardwareDecode"`
-	AutoDeinterlace        bool     `json:"autoDeinterlace"`
-	DeinterlaceDoubleRate  bool     `json:"deinterlaceDoubleRate"`
-	CustomUserAgent        string   `json:"customUserAgent"`
-	CustomHTTPHeaders      string   `json:"customHTTPHeaders"`
-	PreviewConcurrency     float64  `json:"previewConcurrency"`
-	PreviewTimeout         float64  `json:"previewTimeout"`
-	UseSystemHTTPProxy     bool     `json:"useSystemHTTPProxy"`
-	UseCustomProxy         bool     `json:"useCustomProxy"`
-	CustomProxyType        string   `json:"customProxyType"`
-	CustomProxyAddr        string   `json:"customProxyAddr"`
-	HLSVariantPreselect    bool     `json:"hlsVariantPreselect"`
-	RTSPRedirect           bool     `json:"rtspRedirect"`
-	RTSPOverTCP            bool     `json:"rtspOverTCP"`
-	OptimizeMulticast      bool     `json:"optimizeMulticast"`
-	ASRModelName           string   `json:"asrModelName"`
-	AutoRealtimeSubtitle   bool     `json:"autoRealtimeSubtitle"`
-	EnableSubTranslation   bool     `json:"enableSubTranslation"`
-	ValidateTranslation    bool     `json:"validateTranslation"`
-	SubTargetLang          string   `json:"subTargetLang"`
-	SubTranslationMode     string   `json:"subTranslationMode"`
-	SubProvider            string   `json:"subProvider"`
-	SubMainFontSize        float64  `json:"subMainFontSize"`
-	SubOrigFontSize        float64  `json:"subOrigFontSize"`
-	SubOutlineWidth        float64  `json:"subOutlineWidth"`
-	SubTextColor           string   `json:"subTextColor,omitempty"`
-	SubBgOpacity           *float64 `json:"subBgOpacity,omitempty"`
-	SubLLMDisableThink     bool     `json:"subLLMDisableThink"`
-	HomePodMode            bool     `json:"homePodMode"`
-	FloatPlayer            bool     `json:"floatPlayer"`
-	EnhancedSystemPlayer   *bool    `json:"enhancedSystemPlayer,omitempty"`
-	LookBackReplacePLTV    bool     `json:"lookBackReplacePLTV"`
-	CastUserAgent          string   `json:"castUserAgent"`
-	SubMSKey               string   `json:"subMSKey"`
-	SubMSRegion            string   `json:"subMSRegion"`
-	SubMSCustom            bool     `json:"subMSCustom"`
-	SubGoogleKey           string   `json:"subGoogleKey"`
-	SubGoogleCustom        bool     `json:"subGoogleCustom"`
-	SubDeepLKey            string   `json:"subDeepLKey"`
-	SubDeepLEndpoint       string   `json:"subDeepLEndpoint"`
-	SubTencentID           string   `json:"subTencentID"`
-	SubTencentKey          string   `json:"subTencentKey"`
-	SubTencentRegion       string   `json:"subTencentRegion"`
-	SubMTranURL            string   `json:"subMTranURL"`
-	SubMTranKey            string   `json:"subMTranKey"`
-	SubLLMBaseURL          string   `json:"subLLMBaseURL"`
-	SubLLMKey              string   `json:"subLLMKey"`
-	SubLLMModel            string   `json:"subLLMModel"`
-	SubLLMEnableCtx        bool     `json:"subLLMEnableCtx"`
-	SubLLMMaxCtx           float64  `json:"subLLMMaxCtx"`
-	SubBilingualSwap       bool     `json:"subBilingualSwap"`
-	SubFloating            bool     `json:"subFloating"`
-	SidebarWidth           float32  `json:"sidebarWidth"`
-	SidebarCollapsed       bool     `json:"sidebarCollapsed"`
+	Appearance                string   `json:"appearance"`
+	DefaultTab                string   `json:"defaultTab"`
+	ShowChannelTab            *bool    `json:"showChannelTab,omitempty"`
+	ShowFavoriteTab           bool     `json:"showFavoriteTab"`
+	ShowConfigTab             bool     `json:"showConfigTab"`
+	ShowSearchTab             bool     `json:"showSearchTab"`
+	Language                  string   `json:"language"`
+	DefaultPlayer             string   `json:"defaultPlayer"`
+	PreferredDPI              string   `json:"preferredDPI"`
+	DefaultAspect             string   `json:"defaultAspect"`
+	SubtitleSelection         string   `json:"subtitleSelection"`
+	VideoEnhanceEnabled       bool     `json:"videoEnhanceEnabled"`
+	VideoEnhanceKeep          bool     `json:"videoEnhanceKeep"`
+	PlayTimeout               float64  `json:"playTimeout"`
+	MiniBufferTime            float64  `json:"miniBufferTime"`
+	SecondOpen                bool     `json:"secondOpen"`
+	ClearVideoOnSwitch        bool     `json:"clearVideoOnSwitch"`
+	AutoPlayNext              bool     `json:"autoPlayNext"`
+	ShowChannelInfo           bool     `json:"showChannelInfo"`
+	RecordPlaybackProgress    bool     `json:"recordPlaybackProgress"`
+	ListStyle                 string   `json:"listStyle"`
+	ShowGroup                 bool     `json:"showGroup"`
+	ShowIPv6Icon              bool     `json:"showIPv6Icon"`
+	ShowDelay                 bool     `json:"showDelay"`
+	ShowResolution            bool     `json:"showResolution"`
+	ShowPreview               bool     `json:"showPreview"`
+	UseBuiltinLogo            bool     `json:"useBuiltinLogo"`
+	ShowRecently              bool     `json:"showRecently"`
+	RecentlyMax               float64  `json:"recentlyMax"`
+	SwitchReversal            bool     `json:"switchReversal"`
+	EnableEPG                 bool     `json:"enableEPG"`
+	EPGDefaultURL             string   `json:"epgDefaultURL"`
+	EPGBackupURL1             string   `json:"epgBackupURL1"`
+	EPGBackupURL2             string   `json:"epgBackupURL2"`
+	EPGBackupURL3             string   `json:"epgBackupURL3"`
+	RefreshInterval           float64  `json:"refreshInterval"`
+	HardwareDecode            bool     `json:"hardwareDecode"`
+	AutoDeinterlace           bool     `json:"autoDeinterlace"`
+	DeinterlaceDoubleRate     bool     `json:"deinterlaceDoubleRate"`
+	CustomUserAgent           string   `json:"customUserAgent"`
+	CustomHTTPHeaders         string   `json:"customHTTPHeaders"`
+	PreviewConcurrency        float64  `json:"previewConcurrency"`
+	PreviewTimeout            float64  `json:"previewTimeout"`
+	UseSystemHTTPProxy        bool     `json:"useSystemHTTPProxy"`
+	UseCustomProxy            bool     `json:"useCustomProxy"`
+	CustomProxyType           string   `json:"customProxyType"`
+	CustomProxyAddr           string   `json:"customProxyAddr"`
+	HLSVariantPreselect       bool     `json:"hlsVariantPreselect"`
+	RTSPRedirect              bool     `json:"rtspRedirect"`
+	RTSPOverTCP               bool     `json:"rtspOverTCP"`
+	OptimizeMulticast         bool     `json:"optimizeMulticast"`
+	ASRModelName              string   `json:"asrModelName"`
+	AutoRealtimeSubtitle      bool     `json:"autoRealtimeSubtitle"`
+	EnableSubTranslation      bool     `json:"enableSubTranslation"`
+	ValidateTranslation       bool     `json:"validateTranslation"`
+	SubTargetLang             string   `json:"subTargetLang"`
+	SubTranslationMode        string   `json:"subTranslationMode"`
+	SubProvider               string   `json:"subProvider"`
+	SubMainFontSize           float64  `json:"subMainFontSize"`
+	SubOrigFontSize           float64  `json:"subOrigFontSize"`
+	SubOutlineWidth           float64  `json:"subOutlineWidth"`
+	SubTextColor              string   `json:"subTextColor,omitempty"`
+	SubBgOpacity              *float64 `json:"subBgOpacity,omitempty"`
+	SubLLMDisableThink        bool     `json:"subLLMDisableThink"`
+	HomePodMode               bool     `json:"homePodMode"`
+	FloatPlayer               bool     `json:"floatPlayer"`
+	EnhancedSystemPlayer      *bool    `json:"enhancedSystemPlayer,omitempty"`
+	LookBackReplacePLTV       bool     `json:"lookBackReplacePLTV"`
+	CastUserAgent             string   `json:"castUserAgent"`
+	SubMSKey                  string   `json:"subMSKey"`
+	SubMSRegion               string   `json:"subMSRegion"`
+	SubMSCustom               bool     `json:"subMSCustom"`
+	SubGoogleKey              string   `json:"subGoogleKey"`
+	SubGoogleCustom           bool     `json:"subGoogleCustom"`
+	SubDeepLKey               string   `json:"subDeepLKey"`
+	SubDeepLEndpoint          string   `json:"subDeepLEndpoint"`
+	SubTencentID              string   `json:"subTencentID"`
+	SubTencentKey             string   `json:"subTencentKey"`
+	SubTencentRegion          string   `json:"subTencentRegion"`
+	SubMTranURL               string   `json:"subMTranURL"`
+	SubMTranKey               string   `json:"subMTranKey"`
+	SubLLMBaseURL             string   `json:"subLLMBaseURL"`
+	SubLLMKey                 string   `json:"subLLMKey"`
+	SubLLMModel               string   `json:"subLLMModel"`
+	SubLLMEnableCtx           bool     `json:"subLLMEnableCtx"`
+	SubLLMMaxCtx              float64  `json:"subLLMMaxCtx"`
+	SubBilingualSwap          bool     `json:"subBilingualSwap"`
+	SubFloating               bool     `json:"subFloating"`
+	PlayOnLaunch              bool     `json:"playOnLaunch,omitempty"`
+	LaunchPlaySource          string   `json:"launchPlaySource,omitempty"`
+	SplitLayoutMode           string   `json:"splitLayoutMode,omitempty"`
+	SubDisplayMode            string   `json:"subDisplayMode,omitempty"`
+	SubMainFontSizeFullscreen float64  `json:"subMainFontSizeFullscreen,omitempty"`
+	SubOrigFontSizeFullscreen float64  `json:"subOrigFontSizeFullscreen,omitempty"`
+	SubFloatCenterX           float64  `json:"subFloatCenterX,omitempty"`
+	SubFloatCenterY           float64  `json:"subFloatCenterY,omitempty"`
+	SubFloatFullCenterX       float64  `json:"subFloatFullCenterX,omitempty"`
+	SubFloatFullCenterY       float64  `json:"subFloatFullCenterY,omitempty"`
+	EnableSubPunctuation      *bool    `json:"enableSubPunctuation,omitempty"`
+	SubMainBold               *bool    `json:"subMainBold,omitempty"`
+	SubBgMode                 string   `json:"subBgMode,omitempty"`
+	SubBgColor                string   `json:"subBgColor,omitempty"`
+	SubOutlineColor           string   `json:"subOutlineColor,omitempty"`
+	SubOrigTextColor          string   `json:"subOrigTextColor,omitempty"`
+	SubOrigBold               bool     `json:"subOrigBold,omitempty"`
+	SubOrigBgColor            string   `json:"subOrigBgColor,omitempty"`
+	SubOrigBgOpacity          *float64 `json:"subOrigBgOpacity,omitempty"`
+	SubOrigOutlineWidth       *float64 `json:"subOrigOutlineWidth,omitempty"`
+	SubOrigOutlineColor       string   `json:"subOrigOutlineColor,omitempty"`
+	PlaybackVolume            *float64 `json:"playbackVolume,omitempty"`
+	VideoQualityEnhancement   bool     `json:"videoQualityEnhancement,omitempty"`
+	VideoFrameInterpolation   bool     `json:"videoFrameInterpolation,omitempty"`
+	ForceAVSync               bool     `json:"forceAVSync,omitempty"`
+	SelectProxyID             string   `json:"selectProxyID,omitempty"`
+	SubDeepLCustom            bool     `json:"subDeepLCustom,omitempty"`
+	SubMTranCustom            bool     `json:"subMTranCustom,omitempty"`
+	ShowBlankConfigTip        *bool    `json:"showBlankConfigTip,omitempty"`
+	AddConfigAdvancedExpanded bool     `json:"addConfigAdvancedExpanded,omitempty"`
+	ThemeColor                string   `json:"themeColor,omitempty"`
+	SidebarWidth              float32  `json:"sidebarWidth"`
+	SidebarCollapsed          bool     `json:"sidebarCollapsed"`
 }
 
 func sanitizeFloat64(v, fallback, minVal, maxVal float64) float64 {
@@ -312,6 +397,15 @@ func sanitizeSettingsHexColor(raw, fallback string) string {
 	return s
 }
 
+// sanitizeFloat64ZeroDefault treats an omitted (zero) DTO value as "use the
+// factory default", while every explicit value is clamped to its legal range.
+func sanitizeFloat64ZeroDefault(v, fallback, minVal, maxVal float64) float64 {
+	if v == 0 {
+		return sanitizeFloat64(fallback, fallback, minVal, maxVal)
+	}
+	return sanitizeFloat64(v, fallback, minVal, maxVal)
+}
+
 func sanitizeEnum(val, fallback string, allowed ...string) string {
 	trimmed := strings.TrimSpace(val)
 	for _, ok := range allowed {
@@ -321,6 +415,19 @@ func sanitizeEnum(val, fallback string, allowed ...string) string {
 	}
 	return fallback
 }
+
+// settingsDTOLanguageValues lists every APTV Ch. 13.1 UI language name and its
+// BCP-47 code (plus legacy zh-CN/zh-TW aliases) accepted by the settings sanitizer.
+var settingsDTOLanguageValues = []string{
+	"跟随系统",
+	"简体中文", "繁體中文", "繁體中文（香港）",
+	"English", "日本語", "Deutsch", "Español", "Português", "Русский", "العربية", "ไทย", "Türkçe", "Tiếng Việt",
+	"zh-Hans", "zh-Hant", "zh-HK", "zh-CN", "zh-TW",
+	"en", "ja", "de", "es", "pt", "ru", "ar", "th", "tr", "vi",
+}
+
+// settingsDTOLaunchPlaySources lists the accepted APTV Ch. 13.1 startup auto-play sources.
+var settingsDTOLaunchPlaySources = []string{"recently", "config", "favorite"}
 
 func isDefaultTabVisible(tab string, showCh, showFav, showCfg, showSearch bool) bool {
 	switch tab {
@@ -356,99 +463,136 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 	def := defaultUISettings()
 	showCh := s.showChannelTab
 	enhSys := s.enhancedSystemPlayer
+	subPunct := s.enableSubPunctuation
 	subColor := sanitizeSettingsHexColor(s.subTextColor, def.subTextColor)
 	subBgOpacity := sanitizeFloat64(s.subBgOpacity, def.subBgOpacity, 0, 1)
+	subMainBold := s.subMainBold
+	subOrigBgOpacity := sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
+	subOrigOutlineWidth := sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
+	playbackVolume := sanitizeFloat64(s.playbackVolume, def.playbackVolume, 0, 1)
+	showBlankConfigTip := s.showBlankConfigTip
 	return persistedSettingsDTO{
-		Appearance:             s.appearance,
-		DefaultTab:             s.defaultTab,
-		ShowChannelTab:         &showCh,
-		ShowFavoriteTab:        s.showFavoriteTab,
-		ShowConfigTab:          s.showConfigTab,
-		ShowSearchTab:          s.showSearchTab,
-		Language:               s.language,
-		DefaultPlayer:          s.defaultPlayer,
-		PreferredDPI:           s.preferredDPI,
-		DefaultAspect:          s.defaultAspect,
-		SubtitleSelection:      s.subtitleSelection,
-		VideoEnhanceEnabled:    s.videoEnhanceEnabled,
-		VideoEnhanceKeep:       s.videoEnhanceKeep,
-		PlayTimeout:            sanitizeFloat64(s.playTimeout, def.playTimeout, 0, 99),
-		MiniBufferTime:         sanitizeFloat64(s.miniBufferTime, def.miniBufferTime, 0, 30),
-		SecondOpen:             s.secondOpen,
-		ClearVideoOnSwitch:     s.clearVideoOnSwitch,
-		AutoPlayNext:           s.autoPlayNext,
-		ShowChannelInfo:        s.showChannelInfo,
-		RecordPlaybackProgress: s.recordPlaybackProgress,
-		ListStyle:              s.listStyle,
-		ShowGroup:              s.showGroup,
-		ShowIPv6Icon:           s.showIPv6Icon,
-		ShowDelay:              s.showDelay,
-		ShowResolution:         s.showResolution,
-		ShowPreview:            s.showPreview,
-		UseBuiltinLogo:         s.useBuiltinLogo,
-		ShowRecently:           s.showRecently,
-		RecentlyMax:            sanitizeFloat64(s.recentlyMax, def.recentlyMax, 1, 50),
-		SwitchReversal:         s.switchReversal,
-		EnableEPG:              s.enableEPG,
-		EPGDefaultURL:          s.epgDefaultURL,
-		EPGBackupURL1:          s.epgBackupURL1,
-		EPGBackupURL2:          s.epgBackupURL2,
-		EPGBackupURL3:          s.epgBackupURL3,
-		RefreshInterval:        sanitizeFloat64(s.refreshInterval, def.refreshInterval, 30, 1440),
-		HardwareDecode:         s.hardwareDecode,
-		AutoDeinterlace:        s.autoDeinterlace,
-		DeinterlaceDoubleRate:  s.deinterlaceDoubleRate,
-		CustomUserAgent:        s.customUserAgent,
-		CustomHTTPHeaders:      s.customHTTPHeaders,
-		PreviewConcurrency:     sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, 0, 99),
-		PreviewTimeout:         sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99),
-		UseSystemHTTPProxy:     s.useSystemHTTPProxy,
-		UseCustomProxy:         s.useCustomProxy,
-		CustomProxyType:        s.customProxyType,
-		CustomProxyAddr:        s.customProxyAddr,
-		HLSVariantPreselect:    s.hlsVariantPreselect,
-		RTSPRedirect:           s.rtspRedirect,
-		RTSPOverTCP:            s.rtspOverTCP,
-		OptimizeMulticast:      s.optimizeMulticast,
-		ASRModelName:           s.asrModelName,
-		AutoRealtimeSubtitle:   s.autoRealtimeSubtitle,
-		EnableSubTranslation:   s.enableSubTranslation,
-		ValidateTranslation:    s.validateTranslation,
-		SubTargetLang:          s.subTargetLang,
-		SubTranslationMode:     s.subTranslationMode,
-		SubProvider:            s.subProvider,
-		SubMainFontSize:        sanitizeFloat64(s.subMainFontSize, def.subMainFontSize, 10, 150),
-		SubOrigFontSize:        sanitizeFloat64(s.subOrigFontSize, def.subOrigFontSize, 10, 150),
-		SubOutlineWidth:        sanitizeFloat64(s.subOutlineWidth, def.subOutlineWidth, 0, 5),
-		SubTextColor:           subColor,
-		SubBgOpacity:           &subBgOpacity,
-		SubLLMDisableThink:     s.subLLMDisableThink,
-		HomePodMode:            s.homePodMode,
-		FloatPlayer:            s.floatPlayer,
-		EnhancedSystemPlayer:   &enhSys,
-		LookBackReplacePLTV:    s.lookBackReplacePLTV,
-		CastUserAgent:          s.castUserAgent,
-		SubMSKey:               s.subMSKey,
-		SubMSRegion:            s.subMSRegion,
-		SubMSCustom:            s.subMSCustom,
-		SubGoogleKey:           s.subGoogleKey,
-		SubGoogleCustom:        s.subGoogleCustom,
-		SubDeepLKey:            s.subDeepLKey,
-		SubDeepLEndpoint:       s.subDeepLEndpoint,
-		SubTencentID:           s.subTencentID,
-		SubTencentKey:          s.subTencentKey,
-		SubTencentRegion:       s.subTencentRegion,
-		SubMTranURL:            s.subMTranURL,
-		SubMTranKey:            s.subMTranKey,
-		SubLLMBaseURL:          s.subLLMBaseURL,
-		SubLLMKey:              s.subLLMKey,
-		SubLLMModel:            s.subLLMModel,
-		SubLLMEnableCtx:        s.subLLMEnableCtx,
-		SubLLMMaxCtx:           sanitizeFloat64(s.subLLMMaxCtx, def.subLLMMaxCtx, 1, 20),
-		SubBilingualSwap:       s.subBilingualSwap,
-		SubFloating:            s.subFloating,
-		SidebarWidth:           sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth),
-		SidebarCollapsed:       collapsed,
+		Appearance:                s.appearance,
+		DefaultTab:                s.defaultTab,
+		ShowChannelTab:            &showCh,
+		ShowFavoriteTab:           s.showFavoriteTab,
+		ShowConfigTab:             s.showConfigTab,
+		ShowSearchTab:             s.showSearchTab,
+		Language:                  s.language,
+		DefaultPlayer:             s.defaultPlayer,
+		PreferredDPI:              s.preferredDPI,
+		DefaultAspect:             s.defaultAspect,
+		SubtitleSelection:         s.subtitleSelection,
+		VideoEnhanceEnabled:       s.videoEnhanceEnabled,
+		VideoEnhanceKeep:          s.videoEnhanceKeep,
+		PlayTimeout:               sanitizeFloat64(s.playTimeout, def.playTimeout, 1, 99),
+		MiniBufferTime:            sanitizeFloat64(s.miniBufferTime, def.miniBufferTime, 0, 30),
+		SecondOpen:                s.secondOpen,
+		ClearVideoOnSwitch:        s.clearVideoOnSwitch,
+		AutoPlayNext:              s.autoPlayNext,
+		ShowChannelInfo:           s.showChannelInfo,
+		RecordPlaybackProgress:    s.recordPlaybackProgress,
+		ListStyle:                 s.listStyle,
+		ShowGroup:                 s.showGroup,
+		ShowIPv6Icon:              s.showIPv6Icon,
+		ShowDelay:                 s.showDelay,
+		ShowResolution:            s.showResolution,
+		ShowPreview:               s.showPreview,
+		UseBuiltinLogo:            s.useBuiltinLogo,
+		ShowRecently:              s.showRecently,
+		RecentlyMax:               sanitizeFloat64(s.recentlyMax, def.recentlyMax, 1, 50),
+		SwitchReversal:            s.switchReversal,
+		EnableEPG:                 s.enableEPG,
+		EPGDefaultURL:             s.epgDefaultURL,
+		EPGBackupURL1:             s.epgBackupURL1,
+		EPGBackupURL2:             s.epgBackupURL2,
+		EPGBackupURL3:             s.epgBackupURL3,
+		RefreshInterval:           sanitizeFloat64(s.refreshInterval, def.refreshInterval, 30, 1440),
+		HardwareDecode:            s.hardwareDecode,
+		AutoDeinterlace:           s.autoDeinterlace,
+		DeinterlaceDoubleRate:     s.deinterlaceDoubleRate,
+		CustomUserAgent:           s.customUserAgent,
+		CustomHTTPHeaders:         s.customHTTPHeaders,
+		PreviewConcurrency:        sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, 99),
+		PreviewTimeout:            sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99),
+		UseSystemHTTPProxy:        s.useSystemHTTPProxy,
+		UseCustomProxy:            s.useCustomProxy,
+		CustomProxyType:           s.customProxyType,
+		CustomProxyAddr:           s.customProxyAddr,
+		HLSVariantPreselect:       s.hlsVariantPreselect,
+		RTSPRedirect:              s.rtspRedirect,
+		RTSPOverTCP:               s.rtspOverTCP,
+		OptimizeMulticast:         s.optimizeMulticast,
+		ASRModelName:              s.asrModelName,
+		AutoRealtimeSubtitle:      s.autoRealtimeSubtitle,
+		EnableSubTranslation:      s.enableSubTranslation,
+		ValidateTranslation:       s.validateTranslation,
+		SubTargetLang:             s.subTargetLang,
+		SubTranslationMode:        s.subTranslationMode,
+		SubProvider:               s.subProvider,
+		SubMainFontSize:           sanitizeFloat64(s.subMainFontSize, def.subMainFontSize, 10, 150),
+		SubOrigFontSize:           sanitizeFloat64(s.subOrigFontSize, def.subOrigFontSize, 10, 150),
+		SubOutlineWidth:           sanitizeFloat64(s.subOutlineWidth, def.subOutlineWidth, 0, 5),
+		SubTextColor:              subColor,
+		SubBgOpacity:              &subBgOpacity,
+		SubLLMDisableThink:        s.subLLMDisableThink,
+		HomePodMode:               s.homePodMode,
+		FloatPlayer:               s.floatPlayer,
+		EnhancedSystemPlayer:      &enhSys,
+		LookBackReplacePLTV:       s.lookBackReplacePLTV,
+		CastUserAgent:             s.castUserAgent,
+		SubMSKey:                  s.subMSKey,
+		SubMSRegion:               s.subMSRegion,
+		SubMSCustom:               s.subMSCustom,
+		SubGoogleKey:              s.subGoogleKey,
+		SubGoogleCustom:           s.subGoogleCustom,
+		SubDeepLKey:               s.subDeepLKey,
+		SubDeepLEndpoint:          s.subDeepLEndpoint,
+		SubTencentID:              s.subTencentID,
+		SubTencentKey:             s.subTencentKey,
+		SubTencentRegion:          s.subTencentRegion,
+		SubMTranURL:               s.subMTranURL,
+		SubMTranKey:               s.subMTranKey,
+		SubLLMBaseURL:             s.subLLMBaseURL,
+		SubLLMKey:                 s.subLLMKey,
+		SubLLMModel:               s.subLLMModel,
+		SubLLMEnableCtx:           s.subLLMEnableCtx,
+		SubLLMMaxCtx:              sanitizeFloat64(s.subLLMMaxCtx, def.subLLMMaxCtx, 1, 20),
+		SubBilingualSwap:          s.subBilingualSwap,
+		SubFloating:               s.subFloating,
+		PlayOnLaunch:              s.playOnLaunch,
+		LaunchPlaySource:          sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
+		SplitLayoutMode:           sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid", "mainSub"),
+		SubDisplayMode:            sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
+		SubMainFontSizeFullscreen: sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
+		SubOrigFontSizeFullscreen: sanitizeFloat64(s.subOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150),
+		SubFloatCenterX:           sanitizeFloat64(s.subFloatCenterX, def.subFloatCenterX, 0.1, 0.9),
+		SubFloatCenterY:           sanitizeFloat64(s.subFloatCenterY, def.subFloatCenterY, 0.1, 0.95),
+		SubFloatFullCenterX:       sanitizeFloat64(s.subFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9),
+		SubFloatFullCenterY:       sanitizeFloat64(s.subFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95),
+		EnableSubPunctuation:      &subPunct,
+		SubMainBold:               &subMainBold,
+		SubBgMode:                 sanitizeEnum(s.subBgMode, def.subBgMode, "transparent", "color", "blur"),
+		SubBgColor:                sanitizeSettingsHexColor(s.subBgColor, def.subBgColor),
+		SubOutlineColor:           sanitizeSettingsHexColor(s.subOutlineColor, def.subOutlineColor),
+		SubOrigTextColor:          sanitizeSettingsHexColor(s.subOrigTextColor, def.subOrigTextColor),
+		SubOrigBold:               s.subOrigBold,
+		SubOrigBgColor:            sanitizeSettingsHexColor(s.subOrigBgColor, def.subOrigBgColor),
+		SubOrigBgOpacity:          &subOrigBgOpacity,
+		SubOrigOutlineWidth:       &subOrigOutlineWidth,
+		SubOrigOutlineColor:       sanitizeSettingsHexColor(s.subOrigOutlineColor, def.subOrigOutlineColor),
+		PlaybackVolume:            &playbackVolume,
+		VideoQualityEnhancement:   s.videoQualityEnhancement,
+		VideoFrameInterpolation:   s.videoFrameInterpolation,
+		ForceAVSync:               s.forceAVSync,
+		SelectProxyID:             strings.TrimSpace(s.selectProxyID),
+		SubDeepLCustom:            s.subDeepLCustom,
+		SubMTranCustom:            s.subMTranCustom,
+		ShowBlankConfigTip:        &showBlankConfigTip,
+		AddConfigAdvancedExpanded: s.addConfigAdvancedExpanded,
+		ThemeColor:                strings.TrimSpace(s.themeColor),
+		SidebarWidth:              sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth),
+		SidebarCollapsed:          collapsed,
 	}
 }
 
@@ -468,105 +612,160 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 	if !isDefaultTabVisible(defaultTab, showCh, showFav, showCfg, showSearch) {
 		defaultTab = firstVisibleDefaultTab(showCh, showFav, showCfg, showSearch)
 	}
-	enhSys := true
+	enhSys := def.enhancedSystemPlayer
 	if d.EnhancedSystemPlayer != nil {
 		enhSys = *d.EnhancedSystemPlayer
+	}
+	subPunct := def.enableSubPunctuation
+	if d.EnableSubPunctuation != nil {
+		subPunct = *d.EnableSubPunctuation
+	}
+	subMainBold := def.subMainBold
+	if d.SubMainBold != nil {
+		subMainBold = *d.SubMainBold
+	}
+	showBlankConfigTip := def.showBlankConfigTip
+	if d.ShowBlankConfigTip != nil {
+		showBlankConfigTip = *d.ShowBlankConfigTip
 	}
 	subColor := sanitizeSettingsHexColor(d.SubTextColor, def.subTextColor)
 	subBg := def.subBgOpacity
 	if d.SubBgOpacity != nil {
 		subBg = sanitizeFloat64(*d.SubBgOpacity, def.subBgOpacity, 0, 1)
 	}
+	subOrigBgOpacity := def.subOrigBgOpacity
+	if d.SubOrigBgOpacity != nil {
+		subOrigBgOpacity = sanitizeFloat64(*d.SubOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
+	}
+	subOrigOutlineWidth := def.subOrigOutlineWidth
+	if d.SubOrigOutlineWidth != nil {
+		subOrigOutlineWidth = sanitizeFloat64(*d.SubOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
+	}
+	playbackVolume := def.playbackVolume
+	if d.PlaybackVolume != nil {
+		playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, 1)
+	}
 	allowedSubTargetLangs := append(slices.Clone(subtitleTargetLanguageOptions), "繁體中文")
 	return uiSettings{
-		appearance:             sanitizeEnum(d.Appearance, def.appearance, "跟随系统", "浅色", "深色"),
-		defaultTab:             defaultTab,
-		showChannelTab:         showCh,
-		showFavoriteTab:        showFav,
-		showConfigTab:          showCfg,
-		showSearchTab:          showSearch,
-		language:               sanitizeEnum(d.Language, def.language, "跟随系统", "简体中文", "繁體中文", "English", "zh-Hans", "zh-CN", "zh-Hant", "zh-HK", "zh-TW", "en"),
-		defaultPlayer:          sanitizeEnum(d.DefaultPlayer, def.defaultPlayer, "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"),
-		preferredDPI:           sanitizeEnum(d.PreferredDPI, def.preferredDPI, "默认", "高清优先", "流畅优先", "high", "low"),
-		defaultAspect:          sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3"),
-		subtitleSelection:      sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭"),
-		videoEnhanceEnabled:    d.VideoEnhanceEnabled,
-		videoEnhanceKeep:       d.VideoEnhanceKeep,
-		playTimeout:            sanitizeFloat64(d.PlayTimeout, def.playTimeout, 0, 99),
-		miniBufferTime:         sanitizeFloat64(d.MiniBufferTime, def.miniBufferTime, 0, 30),
-		secondOpen:             d.SecondOpen,
-		clearVideoOnSwitch:     d.ClearVideoOnSwitch,
-		autoPlayNext:           d.AutoPlayNext,
-		showChannelInfo:        d.ShowChannelInfo,
-		recordPlaybackProgress: d.RecordPlaybackProgress,
-		listStyle:              sanitizeEnum(d.ListStyle, def.listStyle, "宫格", "单列表", "列表", "简洁"),
-		showGroup:              d.ShowGroup,
-		showIPv6Icon:           d.ShowIPv6Icon,
-		showDelay:              d.ShowDelay,
-		showResolution:         d.ShowResolution,
-		showPreview:            d.ShowPreview,
-		useBuiltinLogo:         d.UseBuiltinLogo,
-		showRecently:           d.ShowRecently,
-		recentlyMax:            sanitizeFloat64(d.RecentlyMax, def.recentlyMax, 1, 50),
-		switchReversal:         d.SwitchReversal,
-		enableEPG:              d.EnableEPG,
-		epgDefaultURL:          d.EPGDefaultURL,
-		epgBackupURL1:          d.EPGBackupURL1,
-		epgBackupURL2:          d.EPGBackupURL2,
-		epgBackupURL3:          d.EPGBackupURL3,
-		refreshInterval:        sanitizeFloat64(d.RefreshInterval, def.refreshInterval, 30, 1440),
-		hardwareDecode:         d.HardwareDecode,
-		autoDeinterlace:        d.AutoDeinterlace,
-		deinterlaceDoubleRate:  d.DeinterlaceDoubleRate,
-		customUserAgent:        d.CustomUserAgent,
-		customHTTPHeaders:      d.CustomHTTPHeaders,
-		previewConcurrency:     sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, 0, 99),
-		previewTimeout:         sanitizeFloat64(d.PreviewTimeout, def.previewTimeout, 1, 99),
-		useSystemHTTPProxy:     d.UseSystemHTTPProxy,
-		useCustomProxy:         d.UseCustomProxy,
-		customProxyType:        sanitizeEnum(strings.ToUpper(strings.TrimSpace(d.CustomProxyType)), def.customProxyType, "HTTP", "HTTPS", "SOCKS5", "SOCKS5H"),
-		customProxyAddr:        d.CustomProxyAddr,
-		hlsVariantPreselect:    d.HLSVariantPreselect,
-		rtspRedirect:           d.RTSPRedirect,
-		rtspOverTCP:            d.RTSPOverTCP,
-		optimizeMulticast:      d.OptimizeMulticast,
-		asrModelName:           sanitizeEnum(d.ASRModelName, def.asrModelName, "", "未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语"),
-		autoRealtimeSubtitle:   d.AutoRealtimeSubtitle,
-		enableSubTranslation:   d.EnableSubTranslation,
-		validateTranslation:    d.ValidateTranslation,
-		subTargetLang:          sanitizeEnum(d.SubTargetLang, def.subTargetLang, allowedSubTargetLangs...),
-		subTranslationMode:     sanitizeEnum(d.SubTranslationMode, def.subTranslationMode, "双语", "仅译文"),
-		subProvider:            sanitizeEnum(d.SubProvider, def.subProvider, "免费翻译（Edge 通道）", "微软", "谷歌", "DeepL", "腾讯", "MTranServer", "LLM"),
-		subMainFontSize:        sanitizeFloat64(d.SubMainFontSize, def.subMainFontSize, 10, 150),
-		subOrigFontSize:        sanitizeFloat64(d.SubOrigFontSize, def.subOrigFontSize, 10, 150),
-		subOutlineWidth:        sanitizeFloat64(d.SubOutlineWidth, def.subOutlineWidth, 0, 5),
-		subTextColor:           subColor,
-		subBgOpacity:           subBg,
-		subLLMDisableThink:     d.SubLLMDisableThink,
-		homePodMode:            d.HomePodMode,
-		floatPlayer:            d.FloatPlayer,
-		enhancedSystemPlayer:   enhSys,
-		lookBackReplacePLTV:    d.LookBackReplacePLTV,
-		castUserAgent:          d.CastUserAgent,
-		subMSKey:               d.SubMSKey,
-		subMSRegion:            d.SubMSRegion,
-		subMSCustom:            d.SubMSCustom,
-		subGoogleKey:           d.SubGoogleKey,
-		subGoogleCustom:        d.SubGoogleCustom,
-		subDeepLKey:            d.SubDeepLKey,
-		subDeepLEndpoint:       d.SubDeepLEndpoint,
-		subTencentID:           d.SubTencentID,
-		subTencentKey:          d.SubTencentKey,
-		subTencentRegion:       d.SubTencentRegion,
-		subMTranURL:            d.SubMTranURL,
-		subMTranKey:            d.SubMTranKey,
-		subLLMBaseURL:          d.SubLLMBaseURL,
-		subLLMKey:              d.SubLLMKey,
-		subLLMModel:            d.SubLLMModel,
-		subLLMEnableCtx:        d.SubLLMEnableCtx,
-		subLLMMaxCtx:           sanitizeFloat64(d.SubLLMMaxCtx, def.subLLMMaxCtx, 1, 20),
-		subBilingualSwap:       d.SubBilingualSwap,
-		subFloating:            d.SubFloating,
+		appearance:                sanitizeEnum(d.Appearance, def.appearance, "跟随系统", "浅色", "深色"),
+		defaultTab:                defaultTab,
+		showChannelTab:            showCh,
+		showFavoriteTab:           showFav,
+		showConfigTab:             showCfg,
+		showSearchTab:             showSearch,
+		language:                  sanitizeEnum(d.Language, def.language, settingsDTOLanguageValues...),
+		defaultPlayer:             sanitizeEnum(d.DefaultPlayer, def.defaultPlayer, "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"),
+		preferredDPI:              sanitizeEnum(d.PreferredDPI, def.preferredDPI, "默认", "高清优先", "流畅优先", "high", "low"),
+		defaultAspect:             sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3"),
+		subtitleSelection:         sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭"),
+		videoEnhanceEnabled:       d.VideoEnhanceEnabled,
+		videoEnhanceKeep:          d.VideoEnhanceKeep,
+		playTimeout:               sanitizeFloat64(d.PlayTimeout, def.playTimeout, 1, 99),
+		miniBufferTime:            sanitizeFloat64(d.MiniBufferTime, def.miniBufferTime, 0, 30),
+		secondOpen:                d.SecondOpen,
+		clearVideoOnSwitch:        d.ClearVideoOnSwitch,
+		autoPlayNext:              d.AutoPlayNext,
+		showChannelInfo:           d.ShowChannelInfo,
+		recordPlaybackProgress:    d.RecordPlaybackProgress,
+		listStyle:                 sanitizeEnum(d.ListStyle, def.listStyle, "宫格", "单列表", "列表", "简洁"),
+		showGroup:                 d.ShowGroup,
+		showIPv6Icon:              d.ShowIPv6Icon,
+		showDelay:                 d.ShowDelay,
+		showResolution:            d.ShowResolution,
+		showPreview:               d.ShowPreview,
+		useBuiltinLogo:            d.UseBuiltinLogo,
+		showRecently:              d.ShowRecently,
+		recentlyMax:               sanitizeFloat64(d.RecentlyMax, def.recentlyMax, 1, 50),
+		switchReversal:            d.SwitchReversal,
+		enableEPG:                 d.EnableEPG,
+		epgDefaultURL:             d.EPGDefaultURL,
+		epgBackupURL1:             d.EPGBackupURL1,
+		epgBackupURL2:             d.EPGBackupURL2,
+		epgBackupURL3:             d.EPGBackupURL3,
+		refreshInterval:           sanitizeFloat64(d.RefreshInterval, def.refreshInterval, 30, 1440),
+		hardwareDecode:            d.HardwareDecode,
+		autoDeinterlace:           d.AutoDeinterlace,
+		deinterlaceDoubleRate:     d.DeinterlaceDoubleRate,
+		customUserAgent:           d.CustomUserAgent,
+		customHTTPHeaders:         d.CustomHTTPHeaders,
+		previewConcurrency:        sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, -1, 99),
+		previewTimeout:            sanitizeFloat64(d.PreviewTimeout, def.previewTimeout, 1, 99),
+		useSystemHTTPProxy:        d.UseSystemHTTPProxy,
+		useCustomProxy:            d.UseCustomProxy,
+		customProxyType:           sanitizeEnum(strings.ToUpper(strings.TrimSpace(d.CustomProxyType)), def.customProxyType, "HTTP", "HTTPS", "SOCKS5", "SOCKS5H"),
+		customProxyAddr:           d.CustomProxyAddr,
+		hlsVariantPreselect:       d.HLSVariantPreselect,
+		rtspRedirect:              d.RTSPRedirect,
+		rtspOverTCP:               d.RTSPOverTCP,
+		optimizeMulticast:         d.OptimizeMulticast,
+		asrModelName:              sanitizeEnum(d.ASRModelName, def.asrModelName, "", "未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语"),
+		autoRealtimeSubtitle:      d.AutoRealtimeSubtitle,
+		enableSubTranslation:      d.EnableSubTranslation,
+		validateTranslation:       d.ValidateTranslation,
+		subTargetLang:             sanitizeEnum(d.SubTargetLang, def.subTargetLang, allowedSubTargetLangs...),
+		subTranslationMode:        sanitizeEnum(d.SubTranslationMode, def.subTranslationMode, "双语", "仅译文"),
+		subProvider:               sanitizeEnum(d.SubProvider, def.subProvider, "免费翻译（Edge 通道）", "微软", "谷歌", "DeepL", "腾讯", "MTranServer", "LLM"),
+		subMainFontSize:           sanitizeFloat64(d.SubMainFontSize, def.subMainFontSize, 10, 150),
+		subOrigFontSize:           sanitizeFloat64(d.SubOrigFontSize, def.subOrigFontSize, 10, 150),
+		subOutlineWidth:           sanitizeFloat64(d.SubOutlineWidth, def.subOutlineWidth, 0, 5),
+		subTextColor:              subColor,
+		subBgOpacity:              subBg,
+		subLLMDisableThink:        d.SubLLMDisableThink,
+		homePodMode:               d.HomePodMode,
+		floatPlayer:               d.FloatPlayer,
+		enhancedSystemPlayer:      enhSys,
+		lookBackReplacePLTV:       d.LookBackReplacePLTV,
+		castUserAgent:             d.CastUserAgent,
+		subMSKey:                  d.SubMSKey,
+		subMSRegion:               d.SubMSRegion,
+		subMSCustom:               d.SubMSCustom,
+		subGoogleKey:              d.SubGoogleKey,
+		subGoogleCustom:           d.SubGoogleCustom,
+		subDeepLKey:               d.SubDeepLKey,
+		subDeepLEndpoint:          d.SubDeepLEndpoint,
+		subTencentID:              d.SubTencentID,
+		subTencentKey:             d.SubTencentKey,
+		subTencentRegion:          d.SubTencentRegion,
+		subMTranURL:               d.SubMTranURL,
+		subMTranKey:               d.SubMTranKey,
+		subLLMBaseURL:             d.SubLLMBaseURL,
+		subLLMKey:                 d.SubLLMKey,
+		subLLMModel:               d.SubLLMModel,
+		subLLMEnableCtx:           d.SubLLMEnableCtx,
+		subLLMMaxCtx:              sanitizeFloat64(d.SubLLMMaxCtx, def.subLLMMaxCtx, 1, 20),
+		subBilingualSwap:          d.SubBilingualSwap,
+		subFloating:               d.SubFloating,
+		playOnLaunch:              d.PlayOnLaunch,
+		launchPlaySource:          sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
+		splitLayoutMode:           sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid", "mainSub"),
+		subDisplayMode:            sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
+		subMainFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
+		subOrigFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150),
+		subFloatCenterX:           sanitizeFloat64ZeroDefault(d.SubFloatCenterX, def.subFloatCenterX, 0.1, 0.9),
+		subFloatCenterY:           sanitizeFloat64ZeroDefault(d.SubFloatCenterY, def.subFloatCenterY, 0.1, 0.95),
+		subFloatFullCenterX:       sanitizeFloat64ZeroDefault(d.SubFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9),
+		subFloatFullCenterY:       sanitizeFloat64ZeroDefault(d.SubFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95),
+		enableSubPunctuation:      subPunct,
+		subMainBold:               subMainBold,
+		subBgMode:                 sanitizeEnum(d.SubBgMode, def.subBgMode, "transparent", "color", "blur"),
+		subBgColor:                sanitizeSettingsHexColor(d.SubBgColor, def.subBgColor),
+		subOutlineColor:           sanitizeSettingsHexColor(d.SubOutlineColor, def.subOutlineColor),
+		subOrigTextColor:          sanitizeSettingsHexColor(d.SubOrigTextColor, def.subOrigTextColor),
+		subOrigBold:               d.SubOrigBold,
+		subOrigBgColor:            sanitizeSettingsHexColor(d.SubOrigBgColor, def.subOrigBgColor),
+		subOrigBgOpacity:          subOrigBgOpacity,
+		subOrigOutlineWidth:       subOrigOutlineWidth,
+		subOrigOutlineColor:       sanitizeSettingsHexColor(d.SubOrigOutlineColor, def.subOrigOutlineColor),
+		playbackVolume:            playbackVolume,
+		videoQualityEnhancement:   d.VideoQualityEnhancement,
+		videoFrameInterpolation:   d.VideoFrameInterpolation,
+		forceAVSync:               d.ForceAVSync,
+		selectProxyID:             strings.TrimSpace(d.SelectProxyID),
+		subDeepLCustom:            d.SubDeepLCustom,
+		subMTranCustom:            d.SubMTranCustom,
+		showBlankConfigTip:        showBlankConfigTip,
+		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
+		themeColor:                strings.TrimSpace(d.ThemeColor),
 	}
 }
 
@@ -618,7 +817,7 @@ func defaultUISettings() uiSettings {
 		useSystemHTTPProxy:     true,
 		useCustomProxy:         false,
 		customProxyType:        "SOCKS5",
-		customProxyAddr:        "127.0.0.1:7890",
+		customProxyAddr:        "",
 		hlsVariantPreselect:    false,
 		rtspRedirect:           false,
 		rtspOverTCP:            false,
@@ -634,43 +833,136 @@ func defaultUISettings() uiSettings {
 		subOrigFontSize:        18,
 		subOutlineWidth:        1,
 		subTextColor:           "#FFFFFF",
-		subBgOpacity:           0.74,
+		subBgOpacity:           1.0,
 		subLLMDisableThink:     true,
-		enhancedSystemPlayer:   true,
+		enhancedSystemPlayer:   false,
 		castUserAgent:          defaultCastUserAgent,
 		subMSRegion:            "global",
 		subTencentRegion:       "ap-guangzhou",
-		subLLMEnableCtx:        true,
+		subLLMEnableCtx:        false,
 		subLLMMaxCtx:           5,
+
+		// APTV Ch. 13.1 启动 / 分屏 / 字幕显示 factory defaults.
+		playOnLaunch:              false,
+		launchPlaySource:          "recently",
+		splitLayoutMode:           "mainSub",
+		subDisplayMode:            "平滑模式",
+		subMainFontSizeFullscreen: 40,
+		subOrigFontSizeFullscreen: 30,
+		subFloatCenterX:           0.5,
+		subFloatCenterY:           0.85,
+		subFloatFullCenterX:       0.5,
+		subFloatFullCenterY:       0.88,
+		enableSubPunctuation:      true,
+
+		// APTV Ch. 13.1 L2529-2543 & Ch. 8.5.2 dual-track subtitle style defaults.
+		subMainBold:         true,
+		subBgMode:           "color",
+		subBgColor:          "",
+		subOutlineColor:     "",
+		subOrigTextColor:    "",
+		subOrigBold:         false,
+		subOrigBgColor:      "",
+		subOrigBgOpacity:    1.0,
+		subOrigOutlineWidth: 0.5,
+		subOrigOutlineColor: "",
+
+		// APTV Ch. 13.1 L2442-2445 & Ch. 1.5 desktop playback & enhancement defaults.
+		playbackVolume:          1.0,
+		videoQualityEnhancement: false,
+		videoFrameInterpolation: false,
+		forceAVSync:             false,
+
+		// APTV Ch. 13.1 proxy, translation & UX flag defaults.
+		selectProxyID:             "",
+		subDeepLCustom:            false,
+		subMTranCustom:            false,
+		showBlankConfigTip:        true,
+		addConfigAdvancedExpanded: false,
+		themeColor:                "",
 	}
 }
 
 type quickPlayRecord struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	URL         string `json:"url"`
-	UA          string `json:"ua,omitempty"`
-	Referer     string `json:"referer,omitempty"`
-	Headers     string `json:"headers,omitempty"`
-	HTTPProxy   string `json:"httpProxy,omitempty"`
-	SOCKS5Proxy string `json:"socks5Proxy,omitempty"`
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	URL          string    `json:"url"`
+	UA           string    `json:"ua,omitempty"`
+	Referer      string    `json:"referer,omitempty"`
+	Headers      string    `json:"headers,omitempty"`
+	HTTPProxy    string    `json:"httpProxy,omitempty"`
+	SOCKS5Proxy  string    `json:"socks5Proxy,omitempty"`
+	Fingerprint  string    `json:"fingerprint,omitempty"`
+	LastPlayedAt time.Time `json:"lastPlayedAt,omitempty"`
 }
 
-func (r quickPlayRecord) dedupeKey() string {
+// quickPlayFingerprint identifies one playback target for history deduplication
+// (APTV Ch. 3.5): the URL normalized to scheme/host/path/sorted query plus the
+// effective request headers and proxy routes, never the user-facing name.
+func quickPlayFingerprint(rawURL, headers, httpProxy, socks5Proxy string) string {
 	return strings.Join([]string{
-		strings.TrimSpace(r.Name),
-		strings.TrimSpace(r.URL),
-		strings.TrimSpace(r.UA),
-		strings.TrimSpace(r.Referer),
-		strings.TrimSpace(r.Headers),
-		strings.TrimSpace(r.HTTPProxy),
-		strings.TrimSpace(r.SOCKS5Proxy),
+		normalizeQuickPlayURL(rawURL),
+		strings.TrimSpace(headers),
+		strings.TrimSpace(httpProxy),
+		strings.TrimSpace(socks5Proxy),
 	}, "\x00")
 }
 
+// normalizeQuickPlayURL lowercases the scheme and host, drops default ports and
+// fragments, and sorts the query, so cosmetic URL variants dedupe to one record.
+func normalizeQuickPlayURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	if h, p, splitErr := net.SplitHostPort(host); splitErr == nil {
+		if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+			if strings.Contains(h, ":") {
+				h = "[" + h + "]"
+			}
+			host = h
+		}
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	b.WriteString(host)
+	b.WriteString(path)
+	if enc := u.Query().Encode(); enc != "" {
+		b.WriteString("?")
+		b.WriteString(enc)
+	}
+	return b.String()
+}
+
+// fingerprint returns the stored fingerprint, deriving it for legacy records
+// saved before fingerprints existed.
+func (r quickPlayRecord) fingerprint() string {
+	if fp := strings.TrimSpace(r.Fingerprint); fp != "" {
+		return fp
+	}
+	return quickPlayFingerprint(r.URL, r.Headers, r.HTTPProxy, r.SOCKS5Proxy)
+}
+
+func (r quickPlayRecord) dedupeKey() string {
+	return r.fingerprint()
+}
+
 type localVideoRecord struct {
-	Name string `json:"name"`
-	Path string `json:"path"`
+	Name                 string  `json:"name"`
+	Path                 string  `json:"path"`
+	FileSizeBytes        int64   `json:"fileSizeBytes,omitempty"`
+	LastPlaybackPosition float64 `json:"lastPlaybackPosition,omitempty"`
 }
 
 type playerUIState struct {
@@ -700,53 +992,67 @@ type playerUIState struct {
 	statusHint        string
 
 	// Active native video, fusion audio, & relay playback runtime.
-	video                 *ui.VideoPlayer
-	videoReqID            uint64
-	videoAttachedURL      string
-	activeProbeURL        string
-	fusionAudioVideo      *ui.VideoPlayer
-	fusionAudioMounted    bool
-	fusionEngine          *player.FusionSyncEngine
-	relaySess             *player.Session
-	fusionAudioRelaySess  *player.Session
-	loadReqID             uint64
-	loadCancel            context.CancelFunc
-	sessionActive         bool
-	isDLNAReceived        bool
-	skipPlaybackProgress  bool // Remains set for received media after the receiver stops.
-	dlnaMediaGen          uint64
-	savedOrdinaryVolume   float64
-	savedOrdinaryMuted    bool
-	hasSavedOrdinaryAudio bool
-	loading               bool
-	loadErr               string
-	failoverHandled       bool
-	triedEnhancedFallback bool
+	video                *ui.VideoPlayer
+	videoReqID           uint64
+	videoAttachedURL     string
+	activeProbeURL       string
+	fusionAudioVideo     *ui.VideoPlayer
+	fusionAudioMounted   bool
+	fusionEngine         *player.FusionSyncEngine
+	relaySess            *player.Session
+	fusionAudioRelaySess *player.Session
+
+	// Native in-process backend (appleplayer / libmpv). nil means the
+	// RelayServer + ui/video pipeline; every existing path must keep working.
+	// nativeSurf is created lazily by newNativePlayerSurface and deliberately
+	// kept alive across channel switches: only a full player-window close or
+	// app shutdown closes it.
+	nativeSurf               nativePlayerSurface
+	nativeUnsub              io.Closer // OnUpdate subscription, closed before Stop
+	nativeActive             bool      // nativeSurf is playing the current load
+	nativeFallbackToRelay    bool      // this load failed on native; stay on relay
+	nativeAirPlayRect        ui.Rect   // measured pw-cast anchor for the AirPlay picker
+	loadReqID                uint64
+	loadCancel               context.CancelFunc
+	sessionActive            bool
+	isDLNAReceived           bool
+	skipPlaybackProgress     bool // Remains set for received media after the receiver stops.
+	dlnaMediaGen             uint64
+	savedOrdinaryVolume      float64
+	savedOrdinaryMuted       bool
+	hasSavedOrdinaryAudio    bool
+	loading                  bool
+	loadErr                  string
+	failoverHandled          bool
+	triedEnhancedFallback    bool
 	triedSystemFallback      bool
 	triedCompatTranscode     bool
 	compatTranscodeExhausted bool
-	loadStartedAt         time.Time
-	videoAttachedAt       time.Time
-	videoStartPos         time.Duration
-	connectLatencyMs      int64
-	volumePopoverOpen     bool
-	controlsHidden        bool
-	autoNextHops          int
-	isLocalFile           bool
-	trustedLocalFile      bool
-	localPath             string
-	knownDuration         time.Duration // Latest positive duration for the current playback source.
-	resumeSec             float64
-	appliedResume         bool
-	lastSavedProgAt       time.Time
-	pendingSeek           *playbackSeek
-	audioTrackIdx         int
-	audioTrackExplicit    bool
-	subTrackIdx           int
+	loadStartedAt            time.Time
+	videoAttachedAt          time.Time
+	videoStartPos            time.Duration
+	connectLatencyMs         int64
+	volumePopoverOpen        bool
+	controlsHidden           bool
+	autoNextHops             int
+	isLocalFile              bool
+	trustedLocalFile         bool
+	localPath                string
+	knownDuration            time.Duration // Latest positive duration for the current playback source.
+	resumeSec                float64
+	appliedResume            bool
+	lastSavedProgAt          time.Time
+	pendingSeek              *playbackSeek
+	audioTrackIdx            int
+	audioTrackExplicit       bool
+	subTrackIdx              int
 
 	// Stream probe telemetry & fusion calibration.
 	metrics     *player.StreamMetrics
 	probeCancel context.CancelFunc
+
+	// Latest telemetry pushed by the in-process native backend. UI-thread only.
+	nativeSnap player.BackendSnapshot
 
 	// Catchup lookback state.
 	lookback *player.LookBackSession
@@ -813,8 +1119,14 @@ type app struct {
 	httpClient           *http.Client
 	managedHTTPClient    *http.Client
 	managedProxyCfg      source.ProxyConfig
-	appCtx               context.Context
-	appCancel            context.CancelFunc
+	// Per-proxy clients are pooled so repeated per-channel construction reuses one
+	// *http.Transport (and its keep-alive pool) instead of leaking a transport per call.
+	proxyClientsMu     sync.Mutex
+	proxyClients       map[source.ProxyConfig]*pooledProxyClient
+	proxyClientsClock  uint64
+	proxyClientsClosed bool
+	appCtx             context.Context
+	appCancel          context.CancelFunc
 
 	backupBusy               bool
 	backupReplaceConfirmOpen bool
@@ -835,6 +1147,8 @@ type app struct {
 	favSearchQuery         string // favorites page search
 	cfgSearchQuery         string // configs page search
 	globalSearchQuery      string // 聚合搜索 page search
+	globalSearchHandle     ui.Handle
+	globalSearchFocusNext  bool
 	configsEditMode        bool
 	configsEditSelected    map[string]bool
 	configsBatchDeleteOpen bool
@@ -857,18 +1171,49 @@ type app struct {
 	searchListState     ui.ListState
 	searchSelectedKey   string
 	channelMenuOpenKey  string
+	// toolbarFilterCache memoizes renderHomeToolbar's filter options and group
+	// counts, keyed by config identity and generation (Perf #2).
+	toolbarFilterCache    toolbarFilterStats
+	toolbarFilterCacheKey toolbarFilterStatsKey
+	toolbarFilterCacheOK  bool
 
-	configs             []*model.Config
-	configRevs          map[string]uint64
-	selectionEpoch      uint64
-	favorites           []model.Favorite
-	favoritesRev        uint64
-	favoriteKeys        map[string]bool
-	sidebarWidth        float32
-	defaultSidebarWidth float32
-	sidebarSized        bool
-	collapsed           bool
-	onCollapsedChange   func(bool)
+	configs    []*model.Config
+	configRevs map[string]uint64
+	// channelsLoaded tracks which configs' channel JSON has been hydrated from
+	// SQLite. Cold start lists summaries only and hydrates the active config plus
+	// whatever the user actually opens (Perf #1); nil bypasses lazy loading when
+	// the app has no store.
+	channelsLoaded map[string]bool
+	selectionEpoch uint64
+	favorites      []model.Favorite
+	favoritesRev   uint64
+	favoriteKeys   map[string]bool
+	// favoriteLookup memoizes isChannelFavorited by (cfgID, cfgRev, favoritesRev,
+	// entryID) so a 60fps grid never re-marshals SubChannels per tile (Perf #3).
+	favoriteLookup map[favoriteLookupCacheKey]bool
+	// Channel-scoped ASR model and audio track preferences (APTV Ch. 13.1),
+	// persisted in kv_settings and keyed by the channel's stable key.
+	channelASRModelMap   map[string]string
+	channelAudioTrackMap map[string]int
+	sidebarWidth         float32
+	defaultSidebarWidth  float32
+	sidebarSized         bool
+	collapsed            bool
+	onCollapsedChange    func(bool)
+	// UI settings persistence is debounced so a mouse drag does not write SQLite
+	// on every frame; the timer stores a UI-thread snapshot, never live state.
+	// uiPersistMu serializes explicit and debounced writes: a stale drag snapshot
+	// can never commit after a newer settings blob, and shutdown can guarantee no
+	// write is still in flight when the store closes.
+	uiPersistMu         sync.Mutex
+	uiPersistGen        uint64
+	uiPersistClosed     bool
+	shuttingDown        bool
+	sidebarPersistTimer *time.Timer
+	sidebarPersistDTO   *persistedSettingsDTO
+	// sidebarHandle tracks focus of the sidebar config list so the active row's
+	// checkmark keeps contrast against the primary highlight.
+	sidebarHandle ui.Handle
 
 	settings           uiSettings
 	settingsCategoryID string
@@ -879,6 +1224,7 @@ type app struct {
 	dispatchFn               func(func())
 	dispatchSyncFn           func(func())
 	mainWinFn                func() *mygo.Window
+	playerWinFn              func() *mygo.Window
 	quickWinFn               func() *mygo.Window
 	mainWinGenFn             func() uint64
 	quickWinGenFn            func() uint64
@@ -894,14 +1240,35 @@ type app struct {
 	openSettingsFn           func()
 	openScanFn               func()
 	closeScanFn              func()
+	openBrowserFn            func()
+	closeBrowserFn           func()
+	openSplitFn              func()
+	closeSplitFn             func()
 	openConfigFormFn         func(title string)
 	closeConfigFormFn        func()
 	focusMainFn              func()
 	invalidateAllFn          func()
+	settingsWinFn            func() *mygo.Window
+	setPlayerTitleFn         func(string)
+	dispatchScopedFn         func(windowScope, func())
+	invalidateScopeFn        func(windowScope)
+
+	// Startup auto-play (APTV Ch. 13.1) is attempted at most once per process.
+	startupAutoPlayed bool
+	// launchIntentHandled records that an explicit cold-start URL/file delivery
+	// (or a user playback request) already chose media, so deferred startup
+	// auto-play stands down instead of overriding what the user asked to open.
+	launchIntentHandled atomic.Bool
+
+	// Settings → About sheets & destructive Settings confirmations.
+	updateLogModalOpen bool
+	faqModalOpen       bool
+	dangerConfirmKind  string // "" / "deinterlace" / "doubleRate" / "homePod"
 
 	// Async feedback flushed via standard ui.Context.AddToast.
 	busyMessage       string
 	pendingToasts     []ui.Toast
+	scopedNotices     []scopedNotice
 	testSaveM3UDialog func(mygo.SaveDialogOptions) (string, error)
 
 	// Add-config modal state (type-specific form opened directly per source type).
@@ -1062,9 +1429,12 @@ type app struct {
 	batchMoveModalOpen bool
 
 	// Core subsystem engines & runtime data.
-	uaSession      *netx.UASession
-	epgMgr         *epg.Manager
-	previewMgr     *preview.Manager
+	uaSession  *netx.UASession
+	epgMgr     *epg.Manager
+	previewMgr *preview.Manager
+	// ipv6Detector answers AAAA/IPv6 capability badges for channel rows (Ch. 7);
+	// pages.go owns the detector and creates it on first use.
+	memGuard       *preview.MemoryPressureGuard
 	logoResolver   *preview.LogoResolver
 	relaySrv       *player.RelayServer
 	lanRelaySrv    *player.RelayServer
@@ -1105,6 +1475,7 @@ type app struct {
 	asrDownloading        bool
 	asrDownloadMsg        string
 	thumbBitmaps          map[string]*ui.Bitmap
+	thumbBitmapGen        uint64
 	logoBitmaps           map[string]*ui.Bitmap
 	remoteLogoMu          sync.Mutex
 	remoteLogoBitmaps     map[string]*ui.Bitmap
@@ -1231,10 +1602,20 @@ func defaultDemoConfigs() ([]*model.Config, []model.Favorite) {
 	return []*model.Config{cfg1, cfg2, cfg3}, favs
 }
 
+// defaultPlaybackVolume is the volume used when the persisted playback volume
+// preference is unset or invalid.
+const defaultPlaybackVolume = 1.0
+
+// clampPlaybackVolume normalizes the persisted playback volume to [0,1],
+// falling back to full volume for unset or invalid values.
+func clampPlaybackVolume(v float64) float64 {
+	return sanitizeFloat64(v, defaultPlaybackVolume, 0, 1)
+}
+
 func defaultPlayerState(s uiSettings) playerUIState {
 	st := playerUIState{
 		playing:    true,
-		volume:     1.0,
+		volume:     clampPlaybackVolume(s.playbackVolume),
 		rateIdx:    2,
 		dlnaVolume: 50,
 		dlnaStatus: dlna.CastStatus{State: dlna.CastIdle},
@@ -1258,6 +1639,13 @@ func (p *playerUIState) applyAspectPreference(aspect string) {
 
 func (p *playerUIState) applyPreferences(s uiSettings) {
 	p.applyAspectPreference(s.defaultAspect)
+	// The persisted playback volume seeds a fresh player instead of playback
+	// always starting at full volume. A player that already has an active
+	// session keeps the volume the user set there; applyPreferences also runs
+	// on every channel switch, which must not reset it.
+	if !p.sessionActive {
+		p.volume = clampPlaybackVolume(s.playbackVolume)
+	}
 	if s.subtitleSelection == "关闭" {
 		p.subtitleMode = 0
 	} else {
@@ -1307,7 +1695,7 @@ func (a *app) initEngines(diskBacked bool) {
 			if st.State == dlna.CastIdle {
 				a.player.dlnaActiveCtrlID = 0
 				a.releaseCastSleepLockFor(a.player.dlnaCastReqID)
-				a.setNotice("投屏设备已结束播放", false)
+				a.setNotice(i18n.T(a.settings.language, "投屏设备已结束播放"), false)
 			}
 			a.invalidateOtherWindows()
 		})
@@ -1411,9 +1799,10 @@ func (a *app) buildTranslatorConfig() subtitle.TranslatorConfig {
 	if maxCtx <= 0 {
 		maxCtx = 5
 	}
+	proxyType, proxyAddr := a.resolveGlobalProxyTypeAddr()
 	return subtitle.TranslatorConfig{
 		Provider:           prov,
-		SourceLang:         "auto",
+		SourceLang:         a.translatorSourceLang(),
 		TargetLang:         target,
 		MicrosoftAPIKey:    strings.TrimSpace(a.settings.subMSKey),
 		MicrosoftRegion:    strings.TrimSpace(a.settings.subMSRegion),
@@ -1422,11 +1811,13 @@ func (a *app) buildTranslatorConfig() subtitle.TranslatorConfig {
 		HasCustomGoogle:    a.settings.subGoogleCustom,
 		DeepLAuthKey:       strings.TrimSpace(a.settings.subDeepLKey),
 		DeepLEndpoint:      strings.TrimSpace(a.settings.subDeepLEndpoint),
+		DeepLCustom:        a.settings.subDeepLCustom,
 		TencentSecretID:    strings.TrimSpace(a.settings.subTencentID),
 		TencentSecretKey:   strings.TrimSpace(a.settings.subTencentKey),
 		TencentRegion:      strings.TrimSpace(a.settings.subTencentRegion),
 		MTranServerBaseURL: strings.TrimSpace(a.settings.subMTranURL),
 		MTranServerAPIKey:  strings.TrimSpace(a.settings.subMTranKey),
+		MTranCustom:        a.settings.subMTranCustom,
 		LLMBaseURL:         strings.TrimSpace(a.settings.subLLMBaseURL),
 		LLMAPIKey:          strings.TrimSpace(a.settings.subLLMKey),
 		LLMModel:           strings.TrimSpace(a.settings.subLLMModel),
@@ -1436,9 +1827,29 @@ func (a *app) buildTranslatorConfig() subtitle.TranslatorConfig {
 		SystemFallback:     subtitle.ProviderMicrosoft,
 		DisableSystemProxy: !a.settings.useSystemHTTPProxy,
 		UseCustomProxy:     a.settings.useCustomProxy,
-		CustomProxyType:    a.settings.customProxyType,
-		CustomProxyAddr:    strings.TrimSpace(a.settings.customProxyAddr),
+		CustomProxyType:    proxyType,
+		CustomProxyAddr:    proxyAddr,
 	}
+}
+
+// translatorSourceLang resolves APTV Ch. 14.1 L2778: when the selected ASR
+// model advertises a known language, translation uses that language as the
+// source instead of auto-detection.
+func (a *app) translatorSourceLang() string {
+	name := strings.TrimSpace(a.settings.asrModelName)
+	if name == "" || name == "未选择" {
+		return "auto"
+	}
+	id := a.selectedASRModelID()
+	if id == "" {
+		return "auto"
+	}
+	for _, spec := range subtitle.BuiltinASRModels() {
+		if spec.ID == id && strings.TrimSpace(spec.Language) != "" {
+			return strings.TrimSpace(spec.Language)
+		}
+	}
+	return "auto"
 }
 
 func (a *app) syncSubtitleTranslator() {
@@ -1529,12 +1940,26 @@ func (a *app) waitStoreWrites(timeout time.Duration) bool {
 }
 
 func (a *app) shutdown() {
+	// Seal UI-state persistence and stand down any deferred startup auto-play
+	// before tearing down the player and the store.
+	a.markShuttingDown()
+	if extra := a.pagesExtra(); extra != nil {
+		extra.logoDecodeMu.Lock()
+		extra.logoDecodeEpoch++
+		extra.logoDecodeMu.Unlock()
+	}
 	a.dlnaCastGen.Add(1)
 	if a.player.dlnaCastCancel != nil {
 		a.player.dlnaCastCancel()
 		a.player.dlnaCastCancel = nil
 	}
 	a.closePlayerSession()
+	// closePlayerSession detaches the native subscription and stops the engine;
+	// app shutdown is one of the two places allowed to close it for good.
+	a.stopNativePlayerSurface()
+	// Split-window slots own their own engines and relay sessions; tear them
+	// down before the shared relay servers close so no slot outlives them.
+	a.closeSplitRuntime()
 	a.stopScanTool()
 	a.stopLANUploadServer()
 	a.stopDLNAReceiver()
@@ -1558,7 +1983,72 @@ func (a *app) shutdown() {
 	if a.appCancel != nil {
 		a.appCancel()
 	}
+	a.memGuard = nil
+	// Flush a pending debounced sidebar width and release pooled proxy sockets.
+	a.flushSidebarWidthPersist(true)
+	a.closePooledProxyClients(true)
+	// Drop this app's cached sniffers so no transport client outlives the window.
+	a.clearPlaylistSniffers()
 	a.waitStoreWrites(0)
+}
+
+// memoryPressureCheckInterval paces the low-memory probe. The guard itself has a
+// 30s cooldown, so a transient allocation spike cannot pause previews twice.
+const memoryPressureCheckInterval = 15 * time.Second
+
+// startMemoryPressureGuard watches heap pressure in the background and pauses
+// preview generation when memory runs low (Wave 1.3). It stops with ctx.
+func (a *app) startMemoryPressureGuard(ctx context.Context) {
+	if ctx == nil || a.previewMgr == nil {
+		return
+	}
+	guard := preview.NewMemoryPressureGuard(0, func(uint64) {
+		if a.hasDispatcher() {
+			a.dispatch(func() { a.handleMemoryPressure() })
+			return
+		}
+		a.handleMemoryPressure()
+	})
+	a.memGuard = guard
+	go func() {
+		ticker := time.NewTicker(memoryPressureCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				guard.Check()
+			}
+		}
+	}()
+}
+
+// clearThumbBitmaps drops every decoded thumbnail bitmap and resets the LRU
+// bookkeeping. Bumping the generation invalidates captures that were queued
+// before the clear: their UI callback checks the generation and refuses to
+// recreate an entry the clear (or the memory-pressure guard) just dropped.
+func (a *app) clearThumbBitmaps() {
+	a.thumbBitmapGen++
+	clear(a.thumbBitmaps)
+	a.pagesExtra().thumbLRU = pagesBitmapLRU{}
+}
+
+// handleMemoryPressure frees memory in APTV Ch. 8.6 order: an active live ASR
+// capture (the largest transient buffer) stops FIRST, then queued/in-flight
+// preview captures are cancelled, decoded thumbnails evicted, and the user told
+// previews pause until a manual refresh.
+func (a *app) handleMemoryPressure() {
+	// Live ASR holds rolling PCM + decoder state; release it before preview work
+	// so the memory spike from cancelling both never stacks.
+	a.stopLiveASRCapture(true)
+	if a.previewMgr != nil {
+		a.previewMgr.HandleMemoryPressure()
+	}
+	a.previewPaused = true
+	a.clearThumbBitmaps()
+	a.setNotice(i18n.T(a.settings.language, "⚠️ 低内存提醒：已暂停预览图抓取，长按频道可手动刷新预览"), true)
+	a.invalidateOtherWindows()
 }
 
 func newApp() *app {
@@ -1623,12 +2113,29 @@ func (a *app) baseContext() context.Context {
 }
 
 func (a *app) currentProxyConfig() source.ProxyConfig {
+	proxyType, proxyAddr := a.resolveGlobalProxyTypeAddr()
 	return source.ProxyConfig{
 		UseSystemProxy:  a.settings.useSystemHTTPProxy,
 		UseCustomProxy:  a.settings.useCustomProxy,
-		CustomProxyType: a.settings.customProxyType,
-		CustomProxyAddr: a.settings.customProxyAddr,
+		CustomProxyType: proxyType,
+		CustomProxyAddr: proxyAddr,
 	}
+}
+
+// resolveGlobalProxyTypeAddr returns the type/address the global proxy settings
+// resolve to. A saved proxy selected in APTV Ch. 13.1's selectProxyID wins; a
+// stale selection falls back to the legacy customProxyAddr.
+func (a *app) resolveGlobalProxyTypeAddr() (string, string) {
+	proxyType := a.settings.customProxyType
+	addr := strings.TrimSpace(a.settings.customProxyAddr)
+	id := strings.TrimSpace(a.settings.selectProxyID)
+	if id == "" {
+		return proxyType, addr
+	}
+	if p, ok := a.userProxyByID(id); ok {
+		return p.Type, p.URLString()
+	}
+	return proxyType, addr
 }
 
 type failClosedRoundTripper struct{ err error }
@@ -1647,6 +2154,10 @@ func (a *app) syncManagedHTTPClient() {
 	cfg := a.currentProxyConfig()
 	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
 		return
+	}
+	if a.managedHTTPClient != nil {
+		// Proxy settings changed: drop pooled per-proxy sockets on the old routes.
+		a.closePooledProxyClients(false)
 	}
 	c, err := source.NewHTTPClient(0, cfg)
 	if err != nil {
@@ -1672,6 +2183,9 @@ func (a *app) effectiveHTTPClient() (*http.Client, error) {
 	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
 		return a.managedHTTPClient, nil
 	}
+	if a.managedHTTPClient != nil {
+		a.closePooledProxyClients(false)
+	}
 	c, err := source.NewHTTPClient(0, cfg)
 	if err != nil {
 		failClient := &http.Client{Transport: failClosedRoundTripper{err: err}}
@@ -1693,6 +2207,86 @@ func (a *app) httpClientForConfig(cfg *model.Config) (*http.Client, error) {
 	return a.httpClientForChannel(cfg, nil)
 }
 
+const (
+	defaultChannelHTTPTimeout = 15 * time.Second
+	maxPooledProxyClients     = 16
+)
+
+// pooledProxyClient is one cached client for a proxy policy. Clients with the
+// same policy share the underlying round tripper (a *http.Transport possibly
+// wrapped by the source retrier), so different timeouts wrap the same keep-alive
+// pool instead of allocating a transport each call.
+type pooledProxyClient struct {
+	client    *http.Client
+	transport http.RoundTripper
+	lastUsed  uint64
+}
+
+// pooledHTTPClient returns a client for proxyCfg from the bounded LRU cache,
+// creating (and evicting, with CloseIdleConnections) when absent.
+func (a *app) pooledHTTPClient(proxyCfg source.ProxyConfig, timeout time.Duration) (*http.Client, error) {
+	if timeout <= 0 {
+		timeout = defaultChannelHTTPTimeout
+	}
+	a.proxyClientsMu.Lock()
+	defer a.proxyClientsMu.Unlock()
+	if a.proxyClients == nil {
+		a.proxyClients = make(map[source.ProxyConfig]*pooledProxyClient)
+	}
+	a.proxyClientsClock++
+	clock := a.proxyClientsClock
+	if entry := a.proxyClients[proxyCfg]; entry != nil {
+		entry.lastUsed = clock
+		if entry.client.Timeout == timeout {
+			return entry.client, nil
+		}
+		// Share the pooled transport; only the deadline differs.
+		return &http.Client{Transport: entry.transport, Timeout: timeout}, nil
+	}
+	c, err := source.NewHTTPClient(timeout, proxyCfg)
+	if err != nil {
+		return nil, err
+	}
+	entry := &pooledProxyClient{client: c, transport: c.Transport, lastUsed: clock}
+	if a.proxyClientsClosed {
+		// Shutdown already ran: hand out a usable client without retaining it.
+		return c, nil
+	}
+	if len(a.proxyClients) >= maxPooledProxyClients {
+		oldestKey := proxyCfg
+		oldest := clock
+		first := true
+		for key, e := range a.proxyClients {
+			if first || e.lastUsed < oldest {
+				oldestKey, oldest, first = key, e.lastUsed, false
+			}
+		}
+		if evicted := a.proxyClients[oldestKey]; evicted != nil {
+			delete(a.proxyClients, oldestKey)
+			evicted.client.CloseIdleConnections()
+		}
+	}
+	a.proxyClients[proxyCfg] = entry
+	return c, nil
+}
+
+// closePooledProxyClients closes every idle pooled connection. Proxy changes call
+// it so stale routes cannot keep sockets alive; shutdown marks the pool closed.
+func (a *app) closePooledProxyClients(closed bool) {
+	a.proxyClientsMu.Lock()
+	entries := a.proxyClients
+	a.proxyClients = nil
+	if closed {
+		a.proxyClientsClosed = true
+	}
+	a.proxyClientsMu.Unlock()
+	for _, e := range entries {
+		if e != nil && e.client != nil {
+			e.client.CloseIdleConnections()
+		}
+	}
+}
+
 // httpClientForChannel honors per-channel proxy / merged source proxy ID before cfg.ProxyID.
 func (a *app) httpClientForChannel(cfg *model.Config, ch model.Channel) (*http.Client, error) {
 	if source.IsDetachedSourceSnapshot(cfg, ch) {
@@ -1700,56 +2294,56 @@ func (a *app) httpClientForChannel(cfg *model.Config, ch model.Channel) (*http.C
 	}
 	if ch != nil {
 		if s5 := strings.TrimSpace(ch[model.KeySOCKS5Proxy]); s5 != "" {
-			return source.NewHTTPClient(0, source.ProxyConfig{
+			return a.pooledHTTPClient(source.ProxyConfig{
 				UseSystemProxy:  a.settings.useSystemHTTPProxy,
 				UseCustomProxy:  true,
 				CustomProxyType: "SOCKS5",
 				CustomProxyAddr: s5,
-			})
+			}, 0)
 		}
 		if hp := strings.TrimSpace(ch[model.KeyHTTPProxy]); hp != "" {
-			return source.NewHTTPClient(0, source.ProxyConfig{
+			return a.pooledHTTPClient(source.ProxyConfig{
 				UseSystemProxy:  a.settings.useSystemHTTPProxy,
 				UseCustomProxy:  true,
 				CustomProxyType: "HTTP",
 				CustomProxyAddr: hp,
-			})
+			}, 0)
 		}
 		if srcPID := strings.TrimSpace(ch[model.KeySourceProxyID]); srcPID != "" {
 			for _, p := range a.userProxies {
 				if p.ID == srcPID {
-					return source.NewHTTPClient(0, source.ProxyConfig{
+					return a.pooledHTTPClient(source.ProxyConfig{
 						UseSystemProxy:  a.settings.useSystemHTTPProxy,
 						UseCustomProxy:  true,
 						CustomProxyType: p.Type,
 						CustomProxyAddr: p.URLString(),
-					})
+					}, 0)
 				}
 			}
 			return nil, fmt.Errorf("频道绑定的代理 %q 不存在或已被删除", srcPID)
 		}
 		if strings.TrimSpace(ch[model.KeySourceDirectProxy]) == "1" {
-			return source.NewHTTPClient(0, source.ProxyConfig{
+			return a.pooledHTTPClient(source.ProxyConfig{
 				UseSystemProxy: false,
 				UseCustomProxy: false,
-			})
+			}, 0)
 		}
 	}
 	if cfg != nil && cfg.DirectProxy() {
-		return source.NewHTTPClient(0, source.ProxyConfig{
+		return a.pooledHTTPClient(source.ProxyConfig{
 			UseSystemProxy: false,
 			UseCustomProxy: false,
-		})
+		}, 0)
 	}
 	if cfg != nil && strings.TrimSpace(cfg.ProxyID) != "" {
 		for _, p := range a.userProxies {
 			if p.ID == cfg.ProxyID {
-				return source.NewHTTPClient(0, source.ProxyConfig{
+				return a.pooledHTTPClient(source.ProxyConfig{
 					UseSystemProxy:  a.settings.useSystemHTTPProxy,
 					UseCustomProxy:  true,
 					CustomProxyType: p.Type,
 					CustomProxyAddr: p.URLString(),
-				})
+				}, 0)
 			}
 		}
 		return nil, fmt.Errorf("配置绑定的代理 %q 不存在或已被删除", cfg.ProxyID)
@@ -1794,24 +2388,102 @@ func (a *app) resolveStartupTab() string {
 	return a.firstVisibleTab()
 }
 
+// switchPrimaryTab selects the index-th visible primary tab, matching the
+// APTV ⌘1–⌘4 desktop shortcuts. Hidden tabs are skipped, so the numbering
+// always follows what the sidebar actually shows.
+func (a *app) switchPrimaryTab(index int) bool {
+	tabs := make([]string, 0, 4)
+	if a.settings.showChannelTab {
+		tabs = append(tabs, "home")
+	}
+	if a.settings.showFavoriteTab {
+		tabs = append(tabs, "favorites")
+	}
+	if a.settings.showConfigTab {
+		tabs = append(tabs, "configs")
+	}
+	if a.settings.showSearchTab {
+		tabs = append(tabs, "search")
+	}
+	if index < 0 || index >= len(tabs) {
+		return false
+	}
+	prevTab := a.activeTab
+	a.activeTab = tabs[index]
+	a.sidebarSel = a.activeTab
+	if a.activeTab == prevTab {
+		return false
+	}
+	a.batchSelectMode = false
+	clear(a.batchSelected)
+	a.batchMoveModalOpen = false
+	a.channelMenuOpenKey = ""
+	if a.activeTab == "search" {
+		a.globalSearchFocusNext = true
+	}
+	return true
+}
+
+// refreshCurrentContext implements the context-aware ⌘R shortcut: it refreshes
+// whichever surface the active tab presents.
+func (a *app) refreshCurrentContext() {
+	switch a.activeTab {
+	case "favorites":
+		a.refreshFavoritesAsync()
+	case "configs":
+		a.refreshAllConfigsAsync()
+	default:
+		if cfg := a.activeConfig(); cfg != nil && isConfigRefreshable(cfg) {
+			a.previewPaused = false
+			a.refreshConfigAsync(cfg)
+		}
+	}
+}
+
+// applyPersistedSettings applies a decoded settings DTO to the live app, filling
+// platform-dependent defaults and normalizing legacy migrations in one place.
+func (a *app) applyPersistedSettings(dto persistedSettingsDTO) {
+	a.settings = dto.toSettings()
+	if a.settings.customUserAgent == "" {
+		a.settings.customUserAgent = defaultPlatformUserAgent()
+	}
+	if a.settings.subProvider == "" || a.settings.subProvider == "Apple 系统翻译" {
+		a.settings.subProvider = "免费翻译（Edge 通道）"
+	}
+	if dto.SidebarWidth > 0 {
+		a.sidebarWidth = clampSidebarWidth(dto.SidebarWidth)
+	}
+	a.collapsed = dto.SidebarCollapsed
+	// A reloaded/restored profile can disable realtime subtitles underneath a live
+	// session; the shared transition is a no-op while realtime stays enabled.
+	a.syncSubtitleRuntimeFromSettings()
+}
+
+// syncSubtitleRuntimeFromSettings stops a live ASR pipeline when the current
+// settings no longer ask for realtime subtitles, and drops subtitle mode back to
+// auto (or off). Settings reset and backup restore already call the shared
+// pipeline reset in settings_page.go; this covers settings reloads in main.go.
+func (a *app) syncSubtitleRuntimeFromSettings() {
+	if a.settings.autoRealtimeSubtitle && a.settings.subtitleSelection != "关闭" {
+		return
+	}
+	a.stopLiveASRCapture(true)
+	a.player.subTransGen++
+	if a.settings.subtitleSelection == "关闭" {
+		a.player.subtitleMode = 0
+	} else if a.player.subtitleMode >= 2 {
+		a.player.subtitleMode = 1
+	}
+}
+
 func (a *app) loadPersistedStateFromStore() {
 	if a.store == nil {
 		return
 	}
 	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil && ok && strings.TrimSpace(raw) != "" {
-		dto := a.settings.toDTO(a.sidebarWidth, a.collapsed)
+		dto := a.toPersistedSettings()
 		if err := json.Unmarshal([]byte(raw), &dto); err == nil {
-			a.settings = dto.toSettings()
-			if a.settings.customUserAgent == "" {
-				a.settings.customUserAgent = defaultPlatformUserAgent()
-			}
-			if a.settings.subProvider == "" || a.settings.subProvider == "Apple 系统翻译" {
-				a.settings.subProvider = "免费翻译（Edge 通道）"
-			}
-			if dto.SidebarWidth > 0 {
-				a.sidebarWidth = clampSidebarWidth(dto.SidebarWidth)
-			}
-			a.collapsed = dto.SidebarCollapsed
+			a.applyPersistedSettings(dto)
 		}
 	}
 	if raw, ok, err := a.store.GetSetting(kvKeyQuickPlayHist); err == nil && ok && strings.TrimSpace(raw) != "" {
@@ -1824,6 +2496,11 @@ func (a *app) loadPersistedStateFromStore() {
 				rec.URL = strings.TrimSpace(rec.URL)
 				if rec.URL == "" {
 					continue
+				}
+				if strings.TrimSpace(rec.Fingerprint) == "" {
+					// Backfill the URL-normalized fingerprint for records saved
+					// before APTV Ch. 3.5 dedupe existed.
+					rec.Fingerprint = rec.fingerprint()
 				}
 				dk := rec.dedupeKey()
 				if seenKey[dk] {
@@ -1870,18 +2547,280 @@ func (a *app) loadPersistedStateFromStore() {
 			a.localVideoHistory = clean
 		}
 	}
+	a.loadChannelPreferenceMaps()
 }
 
+// loadChannelPreferenceMaps restores the per-channel ASR model and audio track
+// choices persisted in kv_settings (APTV Ch. 13.1).
+func (a *app) loadChannelPreferenceMaps() {
+	if a.store == nil {
+		return
+	}
+	if raw, ok, err := a.store.GetSetting(kvKeyChannelASRModels); err == nil && ok && strings.TrimSpace(raw) != "" {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			a.channelASRModelMap = make(map[string]string, len(m))
+			for k, v := range m {
+				k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+				if k == "" || v == "" {
+					continue
+				}
+				a.channelASRModelMap[k] = v
+			}
+		}
+	}
+	if raw, ok, err := a.store.GetSetting(kvKeyChannelAudioTrks); err == nil && ok && strings.TrimSpace(raw) != "" {
+		var m map[string]int
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			a.channelAudioTrackMap = make(map[string]int, len(m))
+			for k, v := range m {
+				k = strings.TrimSpace(k)
+				if k == "" || v < 0 {
+					continue
+				}
+				a.channelAudioTrackMap[k] = v
+			}
+		}
+	}
+}
+
+// channelASRModel returns the persisted per-channel ASR model override.
+func (a *app) persistedChannelASRModel(chKey string) string {
+	chKey = strings.TrimSpace(chKey)
+	if chKey == "" {
+		return ""
+	}
+	return strings.TrimSpace(a.channelASRModelMap[chKey])
+}
+
+// setChannelASRModel persists a per-channel ASR model override; an empty model
+// clears it.
+func (a *app) setPersistedChannelASRModel(chKey, modelID string) {
+	chKey = strings.TrimSpace(chKey)
+	if chKey == "" {
+		return
+	}
+	modelID = strings.TrimSpace(modelID)
+	if a.channelASRModelMap == nil {
+		a.channelASRModelMap = make(map[string]string)
+	}
+	if modelID == "" {
+		if _, ok := a.channelASRModelMap[chKey]; !ok {
+			return
+		}
+		delete(a.channelASRModelMap, chKey)
+	} else {
+		if a.channelASRModelMap[chKey] == modelID {
+			return
+		}
+		a.channelASRModelMap[chKey] = modelID
+	}
+	a.persistChannelPreferenceMap(kvKeyChannelASRModels, a.channelASRModelMap)
+}
+
+// channelAudioTrack returns the persisted per-channel audio track index.
+func (a *app) persistedChannelAudioTrack(chKey string) (int, bool) {
+	chKey = strings.TrimSpace(chKey)
+	if chKey == "" {
+		return 0, false
+	}
+	idx, ok := a.channelAudioTrackMap[chKey]
+	return idx, ok
+}
+
+// setChannelAudioTrack persists a per-channel audio track index; a negative
+// index clears the override.
+func (a *app) setPersistedChannelAudioTrack(chKey string, idx int) {
+	chKey = strings.TrimSpace(chKey)
+	if chKey == "" {
+		return
+	}
+	if a.channelAudioTrackMap == nil {
+		a.channelAudioTrackMap = make(map[string]int)
+	}
+	if idx < 0 {
+		if _, ok := a.channelAudioTrackMap[chKey]; !ok {
+			return
+		}
+		delete(a.channelAudioTrackMap, chKey)
+	} else {
+		if existing, ok := a.channelAudioTrackMap[chKey]; ok && existing == idx {
+			return
+		}
+		a.channelAudioTrackMap[chKey] = idx
+	}
+	a.persistChannelPreferenceMap(kvKeyChannelAudioTrks, a.channelAudioTrackMap)
+}
+
+// persistChannelPreferenceMap writes one per-channel preference map to
+// kv_settings; failures are logged, never fatal (the choice stays in memory).
+func (a *app) persistChannelPreferenceMap(key string, value any) {
+	if a.store == nil {
+		return
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		log.Printf("kankan: 保存频道偏好失败: %v", err)
+		return
+	}
+	if err := a.store.SetSetting(key, string(data)); err != nil {
+		log.Printf("kankan: 保存频道偏好失败: %v", err)
+	}
+}
+
+// toPersistedSettings snapshots the live settings for JSON persistence.
+func (a *app) toPersistedSettings() persistedSettingsDTO {
+	return a.settings.toDTO(a.sidebarWidth, a.collapsed)
+}
+
+// markShuttingDown stops debounced settings persistence from scheduling or
+// committing new writes once shutdown has begun.
+func (a *app) markShuttingDown() {
+	a.uiPersistMu.Lock()
+	a.shuttingDown = true
+	a.uiPersistMu.Unlock()
+}
+
+// isShuttingDown reports whether shutdown has begun, so deferred work cannot
+// touch windows or the store after teardown.
+func (a *app) isShuttingDown() bool {
+	a.uiPersistMu.Lock()
+	defer a.uiPersistMu.Unlock()
+	return a.shuttingDown
+}
+
+// persistUIState snapshots the live settings and writes them synchronously. It
+// shares uiPersistMu with the debounced sidebar writer and bumps the shared
+// generation, so any older drag snapshot still queued (or already waiting on the
+// mutex) is discarded instead of overwriting this newer blob.
 func (a *app) persistUIState() error {
 	if a.store == nil {
 		return nil
 	}
-	dto := a.settings.toDTO(a.sidebarWidth, a.collapsed)
+	dto := a.toPersistedSettings()
+	a.uiPersistMu.Lock()
+	defer a.uiPersistMu.Unlock()
+	if a.shuttingDown || a.uiPersistClosed {
+		return nil
+	}
+	a.uiPersistGen++
+	a.stopSidebarPersistTimerLocked()
+	a.sidebarPersistDTO = nil
+	return a.persistSettingsDTO(dto)
+}
+
+// persistSettingsDTO writes one already-snapshotted settings DTO to kv_settings.
+// The caller must hold uiPersistMu so debounced and explicit writes commit in a
+// single serial order.
+func (a *app) persistSettingsDTO(dto persistedSettingsDTO) error {
+	if a.store == nil {
+		return nil
+	}
 	data, err := json.Marshal(dto)
 	if err != nil {
 		return err
 	}
 	return a.store.SetSetting(kvKeyUIState, string(data))
+}
+
+// saveUIState persists UI preferences for user-initiated changes and logs the
+// failure instead of silently discarding it (P2-2).
+func (a *app) saveUIState() {
+	if err := a.persistUIState(); err != nil {
+		log.Printf("kankan: 保存界面设置失败: %v", err)
+	}
+}
+
+// sidebarPersistDebounce is the idle window after the last drag frame before the
+// sidebar width reaches SQLite.
+const sidebarPersistDebounce = 300 * time.Millisecond
+
+// stopSidebarPersistTimerLocked stops and clears the debounce timer. The caller
+// must hold uiPersistMu.
+func (a *app) stopSidebarPersistTimerLocked() {
+	if a.sidebarPersistTimer != nil {
+		a.sidebarPersistTimer.Stop()
+		a.sidebarPersistTimer = nil
+	}
+}
+
+// scheduleSidebarWidthPersist snapshots the current settings on the UI thread and
+// restarts a short idle timer, so a mouse drag never writes on every frame.
+func (a *app) scheduleSidebarWidthPersist() {
+	if a.store == nil {
+		return
+	}
+	a.uiPersistMu.Lock()
+	defer a.uiPersistMu.Unlock()
+	if a.shuttingDown || a.uiPersistClosed {
+		return
+	}
+	dto := a.toPersistedSettings()
+	a.uiPersistGen++
+	gen := a.uiPersistGen
+	a.sidebarPersistDTO = &dto
+	a.stopSidebarPersistTimerLocked()
+	a.sidebarPersistTimer = time.AfterFunc(sidebarPersistDebounce, func() {
+		a.flushSidebarWidthPersistFor(gen)
+	})
+}
+
+// flushSidebarWidthPersistFor writes the snapshot only when it is still the
+// newest generation, so a replaced timer - or one racing an explicit
+// persistUIState - never writes stale settings.
+func (a *app) flushSidebarWidthPersistFor(gen uint64) {
+	a.uiPersistMu.Lock()
+	defer a.uiPersistMu.Unlock()
+	if a.shuttingDown || a.uiPersistClosed || a.uiPersistGen != gen {
+		return
+	}
+	a.sidebarPersistTimer = nil
+	dto := a.sidebarPersistDTO
+	a.sidebarPersistDTO = nil
+	a.uiPersistGen++
+	if dto == nil {
+		return
+	}
+	if err := a.persistSettingsDTO(*dto); err != nil {
+		log.Printf("kankan: 保存侧边栏宽度失败: %v", err)
+	}
+}
+
+// cancelSidebarWidthPersist drops any pending drag snapshot and invalidates
+// in-flight timer callbacks.
+func (a *app) cancelSidebarWidthPersist() {
+	a.uiPersistMu.Lock()
+	a.stopSidebarPersistTimerLocked()
+	a.uiPersistGen++
+	a.sidebarPersistDTO = nil
+	a.uiPersistMu.Unlock()
+}
+
+// flushSidebarWidthPersist writes any pending width immediately and returns only
+// after the write commits. Shutdown passes closed=true: it marks the app as
+// shutting down and seals the persistence gate under uiPersistMu, so no timer,
+// drag frame, or explicit save can start a write after this returns - and any
+// write already in flight has finished - before the store closes.
+func (a *app) flushSidebarWidthPersist(closed bool) {
+	a.uiPersistMu.Lock()
+	if closed {
+		a.shuttingDown = true
+	}
+	a.stopSidebarPersistTimerLocked()
+	a.uiPersistGen++
+	dto := a.sidebarPersistDTO
+	a.sidebarPersistDTO = nil
+	if closed {
+		a.uiPersistClosed = true
+	}
+	var err error
+	if dto != nil {
+		err = a.persistSettingsDTO(*dto)
+	}
+	a.uiPersistMu.Unlock()
+	if err != nil {
+		log.Printf("kankan: 保存侧边栏宽度失败: %v", err)
+	}
 }
 
 func (a *app) persistQuickPlayHistory() error {
@@ -1910,6 +2849,7 @@ type windowHooks struct {
 	dispatch               func(func())
 	dispatchSync           func(func())
 	mainWin                func() *mygo.Window
+	playerWin              func() *mygo.Window
 	quickWin               func() *mygo.Window
 	mainWinGen             func() uint64
 	quickWinGen            func() uint64
@@ -1925,10 +2865,20 @@ type windowHooks struct {
 	openSettings           func()
 	openScan               func()
 	closeScan              func()
+	openBrowser            func()
+	closeBrowser           func()
+	openSplit              func()
+	closeSplit             func()
 	openConfigForm         func(title string)
 	closeConfigForm        func()
 	focusMain              func()
 	invalidateAll          func()
+	// Optional per-window hooks. They are nil-safe: callers fall back to the main
+	// window, the plain dispatcher, or a full invalidation when unbound.
+	settingsWin     func() *mygo.Window
+	setPlayerTitle  func(string)
+	dispatchScoped  func(windowScope, func())
+	invalidateScope func(windowScope)
 }
 
 func (a *app) setWindowHooks(h windowHooks) {
@@ -1936,6 +2886,7 @@ func (a *app) setWindowHooks(h windowHooks) {
 	a.dispatchFn = h.dispatch
 	a.dispatchSyncFn = h.dispatchSync
 	a.mainWinFn = h.mainWin
+	a.playerWinFn = h.playerWin
 	a.quickWinFn = h.quickWin
 	a.mainWinGenFn = h.mainWinGen
 	a.quickWinGenFn = h.quickWinGen
@@ -1951,10 +2902,18 @@ func (a *app) setWindowHooks(h windowHooks) {
 	a.openSettingsFn = h.openSettings
 	a.openScanFn = h.openScan
 	a.closeScanFn = h.closeScan
+	a.openBrowserFn = h.openBrowser
+	a.closeBrowserFn = h.closeBrowser
+	a.openSplitFn = h.openSplit
+	a.closeSplitFn = h.closeSplit
 	a.openConfigFormFn = h.openConfigForm
 	a.closeConfigFormFn = h.closeConfigForm
 	a.focusMainFn = h.focusMain
 	a.invalidateAllFn = h.invalidateAll
+	a.settingsWinFn = h.settingsWin
+	a.setPlayerTitleFn = h.setPlayerTitle
+	a.dispatchScopedFn = h.dispatchScoped
+	a.invalidateScopeFn = h.invalidateScope
 	a.dispatchMu.Unlock()
 }
 
@@ -2000,6 +2959,19 @@ func (a *app) dispatchSync(fn func()) {
 func (a *app) mainWindow() *mygo.Window {
 	a.dispatchMu.RLock()
 	fn := a.mainWinFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return nil
+}
+
+// currentPlayerWindow returns the live player window when the window manager
+// has bound the hook, so the AirPlay route picker can anchor to it. It stays
+// nil in headless tests, where callers fall back to the DLNA path.
+func (a *app) currentPlayerWindow() *mygo.Window {
+	a.dispatchMu.RLock()
+	fn := a.playerWinFn
 	a.dispatchMu.RUnlock()
 	if fn != nil {
 		return fn()
@@ -2055,6 +3027,62 @@ func (a *app) invalidateOtherWindows() {
 	}
 }
 
+// settingsWindow returns the live Settings window when the window manager has
+// bound the hook, falling back to the main window so title/dialog parents keep
+// working on builds that predate the dedicated hook.
+func (a *app) settingsWindow() *mygo.Window {
+	a.dispatchMu.RLock()
+	fn := a.settingsWinFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		if w := fn(); w != nil {
+			return w
+		}
+	}
+	return a.mainWindow()
+}
+
+// setPlayerWindowTitle retitles the native player window when the hook is bound;
+// otherwise it is a safe no-op.
+func (a *app) setPlayerWindowTitle(title string) {
+	a.dispatchMu.RLock()
+	fn := a.setPlayerTitleFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		fn(title)
+	}
+}
+
+// dispatchTo runs fn on the UI thread and dirties only scope when the window
+// manager supports scoped dispatch, falling back to the conservative all-window
+// dispatcher.
+func (a *app) dispatchTo(scope windowScope, fn func()) {
+	if fn == nil {
+		return
+	}
+	a.dispatchMu.RLock()
+	d := a.dispatchScopedFn
+	a.dispatchMu.RUnlock()
+	if d != nil {
+		d(scope, fn)
+		return
+	}
+	a.dispatch(fn)
+}
+
+// invalidateWindowScope repaints only the named windows when the hook is bound,
+// falling back to invalidating every window.
+func (a *app) invalidateWindowScope(scope windowScope) {
+	a.dispatchMu.RLock()
+	fn := a.invalidateScopeFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		fn(scope)
+		return
+	}
+	a.invalidateOtherWindows()
+}
+
 func (a *app) openQuickPlayWindow() {
 	a.quickPlayError = ""
 	a.dispatchMu.RLock()
@@ -2106,6 +3134,42 @@ func (a *app) closeScanWindow() {
 	if fn != nil {
 		fn()
 	}
+}
+
+// openBrowserWindow opens the built-in sniffer browser when browser_window.go
+// has wired its hook; otherwise it is a safe no-op.
+func (a *app) openBrowserWindow() {
+	a.dispatchMu.RLock()
+	fn := a.openBrowserFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// openSplitWindow opens the multi-view split-screen window when split_window.go
+// has wired its hook; otherwise it is a safe no-op.
+func (a *app) openSplitWindow() {
+	a.dispatchMu.RLock()
+	fn := a.openSplitFn
+	a.dispatchMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (a *app) hasBrowserWindow() bool {
+	a.dispatchMu.RLock()
+	has := a.openBrowserFn != nil
+	a.dispatchMu.RUnlock()
+	return has
+}
+
+func (a *app) hasSplitWindow() bool {
+	a.dispatchMu.RLock()
+	has := a.openSplitFn != nil
+	a.dispatchMu.RUnlock()
+	return has
 }
 
 func (a *app) hasConfigFormWindow() bool {
@@ -2168,7 +3232,123 @@ func (a *app) openPlayerCastWindow() {
 }
 
 func (a *app) openChannelInPlayer(ch model.Channel, playlist []model.Channel, idx int) {
+	// An explicit user playback request outranks any deferred startup auto-play.
+	a.noteLaunchIntent()
 	a.openChannelInPlayerFromConfig(a.activeConfigID, ch, playlist, idx)
+}
+
+// maybePlayOnLaunch performs the APTV Ch. 13.1 startup auto-play once per process.
+// It returns true when a channel was handed to the player. Empty sources are
+// treated as a graceful no-op so a fresh install never blocks startup.
+func (a *app) maybePlayOnLaunch() bool {
+	if !a.settings.playOnLaunch || a.startupAutoPlayed {
+		return false
+	}
+	a.startupAutoPlayed = true
+	// A deep link or restore may already have opened a channel before the main
+	// window became ready; never clobber that session.
+	if a.player.sessionActive {
+		return false
+	}
+
+	play := func(cfgID string, ch model.Channel) bool {
+		if ch == nil {
+			return false
+		}
+		a.openChannelInPlayerFromConfig(cfgID, ch, []model.Channel{ch}, 0)
+		return true
+	}
+
+	switch a.settings.launchPlaySource {
+	case "recently":
+		if len(a.recentPlayed) == 0 {
+			return false
+		}
+		rec := a.recentPlayed[0]
+		// History entries that carry no config are standalone: never borrow the
+		// active config, whose missing/broken proxy could block their playback.
+		return play(rec.ConfigID, rec.Channel)
+	case "favorite":
+		if len(a.favorites) == 0 {
+			return false
+		}
+		// Favorites are standalone entries; an unrelated active config's proxy
+		// policy must not leak into their launch.
+		return play("", a.favorites[0].Channel)
+	case "config":
+		cfg := a.activeConfig()
+		if cfg == nil {
+			return false
+		}
+		// Prefer the config's persisted Config.LastPlay (APTV Ch. 3.2), then matching
+		// recent history, then its first visible channel.
+		if len(cfg.LastPlay) > 0 && strings.TrimSpace(cfg.LastPlay.URL()) != "" {
+			return play(cfg.ID, cfg.LastPlay)
+		}
+		for _, rec := range a.recentPlayed {
+			if rec.ConfigID == cfg.ID && rec.Channel != nil {
+				return play(cfg.ID, rec.Channel)
+			}
+		}
+		banned := make(map[string]bool, len(cfg.BanCategoryList))
+		for _, b := range cfg.BanCategoryList {
+			banned[b] = true
+		}
+		for _, ch := range cfg.Channels {
+			if banned[ch.Group()] || strings.TrimSpace(ch.URL()) == "" {
+				continue
+			}
+			if play(cfg.ID, ch) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// launchAutoPlayGraceWindow delays the cold-start auto-play past the window in
+// which MyGo delivers launch URLs/files right after WhenReady, so an explicit
+// intent the user asked for always wins over the settings default.
+const launchAutoPlayGraceWindow = 150 * time.Millisecond
+
+// noteLaunchIntent records that an explicit launch file/URL (or a user playback
+// request) already chose media.
+func (a *app) noteLaunchIntent() {
+	a.launchIntentHandled.Store(true)
+}
+
+// hasPlayerSession reports whether the player already holds a channel or an
+// in-flight load, even before playback starts, so a deferred startup auto-play
+// never replaces an explicit launch that is still starting up.
+func (a *app) hasPlayerSession() bool {
+	return a.player.sessionActive || a.player.channel != nil || a.player.loading || a.player.loadCancel != nil
+}
+
+// autoPlayOnLaunchIfIdle is the deferred cold-start auto-play decision: explicit
+// launch intents and any existing player session always win over autoplay.
+func (a *app) autoPlayOnLaunchIfIdle() bool {
+	if a.launchIntentHandled.Load() || a.hasPlayerSession() {
+		return false
+	}
+	return a.maybePlayOnLaunch()
+}
+
+// scheduleLaunchAutoPlay defers the one-shot startup auto-play long enough for
+// OnOpenURL/OnOpenFile deliveries to mark their explicit intent first.
+func (a *app) scheduleLaunchAutoPlay() {
+	if !a.settings.playOnLaunch || !a.hasDispatcher() {
+		return
+	}
+	time.AfterFunc(launchAutoPlayGraceWindow, func() {
+		a.dispatch(func() {
+			if a.isShuttingDown() {
+				return
+			}
+			a.autoPlayOnLaunchIfIdle()
+		})
+	})
 }
 
 func (a *app) bumpConfigRev(id string) {
@@ -2202,9 +3382,12 @@ func (a *app) reloadFromStore() {
 		return
 	}
 	var firstErr error
-	if cfgs, err := a.store.ListConfigs(); err == nil {
+	if cfgs, err := a.store.ListConfigSummaries(); err == nil {
+		// Cold start reads metadata only (Perf #1): the active config's channel
+		// JSON is hydrated below, every other config on demand.
+		a.channelsLoaded = make(map[string]bool, len(cfgs))
 		for _, c := range cfgs {
-			c.NormalizeDefaults()
+			normalizeConfigSummary(c)
 		}
 		a.configs = cfgs
 	} else if firstErr == nil {
@@ -2224,13 +3407,123 @@ func (a *app) reloadFromStore() {
 	}
 	if proxies, err := a.store.ListUserProxies(); err == nil {
 		a.userProxies = proxies
+		// Named global proxy selection resolves against the freshly loaded list;
+		// legacy customProxyAddr remains the fallback when it no longer exists.
+		a.applySelectProxySetting()
 	} else if firstErr == nil {
 		firstErr = err
 	}
 	if firstErr != nil {
-		a.setNotice("读取本地数据异常："+firstErr.Error(), true)
+		a.setNotice(i18n.T(a.settings.language, "读取本地数据异常：")+firstErr.Error(), true)
 	}
 	a.reconcileActiveConfig()
+	// Boot hydrates exactly the config the UI is about to render.
+	if a.activeConfigID != "" {
+		a.ensureConfigChannelsLoaded(a.activeConfigID)
+	}
+}
+
+// normalizeConfigSummary applies metadata-only defaults to a lazily listed
+// config without letting NormalizeDefaults' channel-derived fields collapse the
+// persisted channel count to zero.
+func normalizeConfigSummary(cfg *model.Config) {
+	if cfg == nil {
+		return
+	}
+	count := cfg.ChannelCount
+	categories := cfg.CategoryList
+	cfg.NormalizeDefaults()
+	cfg.ChannelCount = count
+	cfg.CategoryList = categories
+}
+
+// markConfigChannelsLoaded records that id's in-memory channel slice is complete.
+func (a *app) markConfigChannelsLoaded(id string) {
+	if a.store == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	if a.channelsLoaded == nil {
+		a.channelsLoaded = make(map[string]bool)
+	}
+	a.channelsLoaded[id] = true
+}
+
+// ensureConfigChannelsLoaded hydrates one config's channels from SQLite the first
+// time the UI needs them. It reports whether channels are available; without a
+// store every config is already fully in memory.
+func (a *app) ensureConfigChannelsLoaded(id string) bool {
+	return a.ensureConfigChannelsLoadedErr(id) == nil
+}
+
+// ensureConfigChannelsLoadedErr is ensureConfigChannelsLoaded with the store read
+// error kept: callers that are about to write the config must abort instead of
+// snapshotting a metadata-only summary whose Channels are still empty.
+func (a *app) ensureConfigChannelsLoadedErr(id string) error {
+	if a.store == nil {
+		if a.findConfigByID(id) == nil {
+			return fmt.Errorf("配置不存在：%s", id)
+		}
+		return nil
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("配置不存在：%s", id)
+	}
+	if a.channelsLoaded == nil {
+		a.channelsLoaded = make(map[string]bool)
+	}
+	if a.channelsLoaded[id] {
+		return nil
+	}
+	cfg := a.findConfigByID(id)
+	if cfg == nil {
+		return fmt.Errorf("配置不存在：%s", id)
+	}
+	fresh, err := a.store.GetConfig(id)
+	if err != nil {
+		return err
+	}
+	fresh.NormalizeDefaults()
+	// Preserve the selection flag the sidebar reconciliation already settled on.
+	fresh.Selected = cfg.Selected
+	*cfg = *fresh
+	a.channelsLoaded[id] = true
+	return nil
+}
+
+// ensureAllActiveConfigsLoaded hydrates every non-archived config, for features
+// that genuinely need the full corpus (aggregate search, backup export).
+func (a *app) ensureAllActiveConfigsLoaded() {
+	if a.store == nil {
+		return
+	}
+	for _, cfg := range a.configs {
+		if cfg == nil || cfg.Archive {
+			continue
+		}
+		a.ensureConfigChannelsLoaded(cfg.ID)
+	}
+}
+
+// ensureMergeMembersLoaded hydrates a merge config's members so merge builds and
+// dependency snapshots never run against summary-only configs. It returns the
+// store read error of the first required member that could not be hydrated:
+// building the merge from the remaining members would silently persist a partial
+// playlist that drops the failed member's channels (P0 #1b).
+func (a *app) ensureMergeMembersLoaded(cfg *model.Config) error {
+	if a.store == nil || cfg == nil || cfg.Type != model.ConfigTypeMerge {
+		return nil
+	}
+	for _, id := range cfg.MergeSourceIDs {
+		member := a.findConfigByID(id)
+		if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
+			continue
+		}
+		if err := a.ensureConfigChannelsLoadedErr(id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *app) reloadFavoritesFromStore() error {
@@ -2248,7 +3541,7 @@ func (a *app) reloadFavoritesFromStore() error {
 
 func (a *app) refreshFavoritesAsync() {
 	if a.store == nil {
-		a.setNotice("收藏列表已刷新", false)
+		a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "收藏列表已刷新"), false)
 		return
 	}
 	st := a.store
@@ -2261,7 +3554,9 @@ func (a *app) refreshFavoritesAsync() {
 		a.endStoreWrite()
 		a.dispatch(func() {
 			if err != nil {
-				a.setNotice("刷新收藏列表失败："+err.Error(), true)
+				// Feedback belongs to the Main window that started the refresh;
+				// scoping prevents another focused window from stealing it (P1).
+				a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新收藏列表失败：")+err.Error(), true)
 				return
 			}
 			if a.favoritesRev != startRev {
@@ -2270,19 +3565,34 @@ func (a *app) refreshFavoritesAsync() {
 			}
 			a.favorites = favs
 			a.rebuildFavoriteIndex()
-			a.setNotice("收藏列表已刷新", false)
+			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "收藏列表已刷新"), false)
 		})
 	}()
 }
 
+// adoptActiveConfig records the active config settled by a store reconciliation
+// or a selection change and hydrates its channels immediately. A lazily listed
+// replacement keeps Channels empty until first use, so a config that becomes
+// active (for example after deleting or archiving the previous one) must be
+// hydrated here instead of rendering as an empty playlist (P1).
+func (a *app) adoptActiveConfig(id string) {
+	a.activeConfigID = id
+	if id != "" {
+		a.ensureConfigChannelsLoaded(id)
+	}
+}
+
 func (a *app) reconcileActiveConfig() {
 	if cur := a.findConfigByID(a.activeConfigID); cur != nil && !cur.Archive {
+		// The reconciled config is about to render: hydration is a no-op when it
+		// already happened and a SQLite read when a cold start listed summaries.
+		a.ensureConfigChannelsLoaded(a.activeConfigID)
 		return
 	}
 	a.activeConfigID = ""
 	for _, c := range a.configs {
 		if c.Selected && !c.Archive {
-			a.activeConfigID = c.ID
+			a.adoptActiveConfig(c.ID)
 			return
 		}
 	}
@@ -2294,6 +3604,7 @@ func (a *app) rebuildFavoriteIndex() {
 		idx[f.Key] = true
 	}
 	a.favoriteKeys = idx
+	clear(a.favoriteLookup)
 }
 
 func (a *app) findConfigByID(id string) *model.Config {
@@ -2307,10 +3618,18 @@ func (a *app) findConfigByID(id string) *model.Config {
 
 // activeConfig returns the explicitly selected non-archived configuration, or nil if none is applied.
 func (a *app) activeConfig() *model.Config {
-	if cfg := a.findConfigByID(a.activeConfigID); cfg != nil && !cfg.Archive {
-		return cfg
+	cfg := a.findConfigByID(a.activeConfigID)
+	if cfg == nil || cfg.Archive {
+		return nil
 	}
-	return nil
+	if a.store != nil && !a.channelsLoaded[cfg.ID] {
+		// A replacement adopted after delete/archive is hydrated on adoption, but a
+		// transient SQLite failure there must not leave the applied playlist empty
+		// forever. Retry here; ensureConfigChannelsLoadedErr only marks the config
+		// loaded on success, so a readable store heals the active config.
+		a.ensureConfigChannelsLoaded(cfg.ID)
+	}
+	return cfg
 }
 
 func (a *app) selectConfig(id string) error {
@@ -2318,20 +3637,24 @@ func (a *app) selectConfig(id string) error {
 		cfg := a.findConfigByID(id)
 		if cfg == nil {
 			err := fmt.Errorf("配置不存在")
-			a.setNotice("切换配置失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "切换配置失败：")+err.Error(), true)
 			return err
 		}
 		if cfg.Archive {
 			err := fmt.Errorf("已归档的配置不能应用")
-			a.setNotice("切换配置失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "切换配置失败：")+err.Error(), true)
 			return err
 		}
 	}
 	if a.store != nil {
 		if err := a.store.SelectConfig(id); err != nil {
-			a.setNotice("切换配置失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "切换配置失败：")+err.Error(), true)
 			return err
 		}
+	}
+	// The newly active config is about to render: hydrate its channels once.
+	if id != "" {
+		a.ensureConfigChannelsLoaded(id)
 	}
 	a.selectionEpoch++
 	a.previewPaused = false
@@ -2356,6 +3679,8 @@ func (a *app) applyCommittedNewConfig(cfg *model.Config, activate bool) {
 	} else {
 		a.configs = append(a.configs, cfg)
 	}
+	// A freshly committed config always carries its own (possibly empty) channels.
+	a.markConfigChannelsLoaded(cfg.ID)
 	a.bumpConfigRev(cfg.ID)
 	if activate {
 		a.selectionEpoch++
@@ -2469,6 +3794,13 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 		return fmt.Errorf("配置为空")
 	}
 	cp := cloneConfig(cfg)
+	// A config listed as a lazy summary carries no channels in memory; a
+	// metadata-only edit must not persist an empty channel set over SQLite.
+	if a.store != nil && cp.ID != "" && len(cp.Channels) == 0 && !a.channelsLoaded[cp.ID] {
+		if fresh, err := a.store.GetConfig(cp.ID); err == nil {
+			cp.Channels = fresh.Channels
+		}
+	}
 	existing := a.findConfigByID(cp.ID)
 	if cp.ID == "" {
 		cp.ID = store.NewID("cfg")
@@ -2518,6 +3850,7 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 	} else {
 		a.configs = append(a.configs, cp)
 	}
+	a.markConfigChannelsLoaded(cp.ID)
 	a.bumpConfigRev(cp.ID)
 	if effectiveActivate {
 		a.selectionEpoch++
@@ -2541,13 +3874,14 @@ func (a *app) deleteConfig(id string) error {
 	if a.store != nil {
 		nextID, err := a.store.DeleteConfigAndReconcile(id)
 		if err != nil {
-			a.setNotice("删除配置失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "删除配置失败：")+err.Error(), true)
 			return err
 		}
 		a.configs = slices.DeleteFunc(a.configs, func(c *model.Config) bool { return c.ID == id })
 		a.bumpConfigRev(id)
 		a.selectionEpoch++
-		a.activeConfigID = nextID
+		// The store reconciled a replacement; hydrate it before the sidebar renders.
+		a.adoptActiveConfig(nextID)
 		for _, c := range a.configs {
 			c.Selected = c.ID == nextID
 		}
@@ -2565,7 +3899,8 @@ func (a *app) deleteConfig(id string) error {
 		a.selectedFilter = ""
 		a.homeSelectedID = ""
 	}
-	a.setNotice("已删除配置", false)
+	delete(a.channelsLoaded, id)
+	a.setNotice(i18n.T(a.settings.language, "已删除配置"), false)
 	return nil
 }
 
@@ -2580,7 +3915,7 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 	if a.store != nil {
 		activeID, rowRev, err := a.store.SetConfigArchiveAndReconcileWithRev(cfg.ID, nextArchive)
 		if err != nil {
-			a.setNotice("更新归档状态失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "更新归档状态失败：")+err.Error(), true)
 			return err
 		}
 		if live := a.findConfigByID(cfg.ID); live != nil {
@@ -2590,9 +3925,16 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 				if fresh, getErr := a.store.GetConfig(cfg.ID); getErr == nil {
 					fresh.NormalizeDefaults()
 					*live = *fresh
+					a.markConfigChannelsLoaded(fresh.ID)
 				} else {
+					// The full row could not be reread, so live.Channels may predate the write
+					// that advanced the revision. Advancing Rev while keeping them would let a
+					// later channel mutation pass CAS with stale channels and overwrite the
+					// intervening update: drop them and force a reload on next use.
 					live.Archive = nextArchive
 					live.Rev = rowRev
+					live.Channels = nil
+					delete(a.channelsLoaded, live.ID)
 				}
 			} else {
 				live.Archive = nextArchive
@@ -2601,7 +3943,9 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 		}
 		a.bumpConfigRev(cfg.ID)
 		a.selectionEpoch++
-		a.activeConfigID = activeID
+		// Archiving the applied config makes the store reconcile a replacement;
+		// hydrate it before the sidebar renders it as an empty playlist.
+		a.adoptActiveConfig(activeID)
 		for _, c := range a.configs {
 			c.Selected = c.ID == activeID
 		}
@@ -2627,9 +3971,9 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 	}
 
 	if nextArchive {
-		a.setNotice("已归档「"+title+"」", false)
+		a.setNotice(i18n.T(a.settings.language, "已归档「")+title+"」", false)
 	} else {
-		a.setNotice("已移出归档「"+title+"」", false)
+		a.setNotice(i18n.T(a.settings.language, "已移出归档「")+title+"」", false)
 	}
 	return nil
 }
@@ -2648,11 +3992,42 @@ func sortFavorites(favs []model.Favorite) {
 }
 
 func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
-	if cfg != nil {
-		cp := source.SnapshotChannelWithSource(ch, cfg)
-		return a.favoriteKeys[cp.RecomputeKey()]
+	if len(a.favoriteKeys) == 0 {
+		// Fast path: with no favorites at all, nothing can be favorited and the
+		// expensive source snapshot/re-key is never needed (Perf #3).
+		return false
 	}
-	return a.favoriteKeys[ch.Key()]
+	entryID := ch.EntryID()
+	chKey := ch.Key()
+	cfgID := ""
+	var cfgRev uint64
+	if cfg != nil {
+		cfgID = cfg.ID
+		cfgRev = a.configRevs[cfgID]
+	}
+	key := favoriteLookupCacheKey{
+		cfgID:        cfgID,
+		cfgRev:       cfgRev,
+		favoritesRev: a.favoritesRev,
+		entryID:      entryID,
+		chKey:        chKey,
+	}
+	if v, ok := a.favoriteLookup[key]; ok {
+		return v
+	}
+	var favorited bool
+	if cfg != nil {
+		favorited = a.favoriteKeys[source.SnapshotChannelWithSource(ch, cfg).RecomputeKey()]
+	} else {
+		favorited = a.favoriteKeys[chKey]
+	}
+	if a.favoriteLookup == nil {
+		a.favoriteLookup = make(map[favoriteLookupCacheKey]bool, 256)
+	} else if len(a.favoriteLookup) >= maxFavoriteLookupCache {
+		clear(a.favoriteLookup)
+	}
+	a.favoriteLookup[key] = favorited
+	return favorited
 }
 
 func (a *app) toggleFavorite(ch model.Channel) error {
@@ -2679,7 +4054,7 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 	if a.store != nil {
 		added, err := a.store.ToggleFavorite(cp)
 		if err != nil {
-			a.setNotice("更新收藏失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "更新收藏失败：")+err.Error(), true)
 			return err
 		}
 		a.favoritesRev++
@@ -2693,9 +4068,9 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 		}
 		a.rebuildFavoriteIndex()
 		if added {
-			a.setNotice("已收藏「"+cp.Name()+"」", false)
+			a.setNotice(i18n.T(a.settings.language, "已收藏「")+cp.Name()+"」", false)
 		} else {
-			a.setNotice("已取消收藏「"+cp.Name()+"」", false)
+			a.setNotice(i18n.T(a.settings.language, "已取消收藏「")+cp.Name()+"」", false)
 		}
 		a.invalidateOtherWindows()
 		return nil
@@ -2717,9 +4092,40 @@ type filterTabOption struct {
 	label string // displayed tab label
 }
 
+// toolbarFilterStatsKey identifies one pass over a config's channels for the
+// home toolbar: the config generation plus the lengths it was computed from.
+type toolbarFilterStatsKey struct {
+	cfgID  string
+	cfgRev uint64
+	chLen  int
+	banLen int
+}
+
+// toolbarFilterStats is the memoized result of the home toolbar's filter scan.
+type toolbarFilterStats struct {
+	opts         []filterTabOption
+	groupCounts  map[string]int
+	totalVisible int
+}
+
+// favoriteLookupCacheKey scopes one isChannelFavorited answer to the config
+// generation, the favorites generation, and the channel's stable identities.
+type favoriteLookupCacheKey struct {
+	cfgID        string
+	cfgRev       uint64
+	favoritesRev uint64
+	entryID      string
+	chKey        string
+}
+
 func (a *app) filterOptionsForActive() []filterTabOption {
+	return filterOptionsForConfig(a.activeConfig())
+}
+
+// filterOptionsForConfig builds the 全部频道 ▾ entries for cfg, honoring its
+// banned groups and de-duplicating its category list in order.
+func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
 	opts := []filterTabOption{{value: "", label: model.FilterAllChannels}}
-	cfg := a.activeConfig()
 	if cfg == nil {
 		return opts
 	}
@@ -2742,6 +4148,125 @@ func (a *app) filterOptionsForActive() []filterTabOption {
 	return opts
 }
 
+// toolbarFilterStatsFor memoizes the home toolbar's filter menu data
+// (Perf #2): without it every 60fps frame rescanned up to 20k channels to
+// recount group totals. The cache is keyed by the config generation, so any
+// edit, refresh, or config switch recomputes exactly once.
+func (a *app) toolbarFilterStatsFor(cfg *model.Config) toolbarFilterStats {
+	opts := filterOptionsForConfig(cfg)
+	if cfg == nil {
+		return toolbarFilterStats{opts: opts}
+	}
+	key := toolbarFilterStatsKey{
+		cfgID:  cfg.ID,
+		cfgRev: a.configRevs[cfg.ID],
+		chLen:  len(cfg.Channels),
+		banLen: len(cfg.BanCategoryList),
+	}
+	if a.toolbarFilterCacheOK && a.toolbarFilterCacheKey == key {
+		return a.toolbarFilterCache
+	}
+	stats := toolbarFilterStats{
+		opts:        opts,
+		groupCounts: make(map[string]int, len(opts)),
+	}
+	banned := make(map[string]bool, len(cfg.BanCategoryList))
+	for _, b := range cfg.BanCategoryList {
+		banned[b] = true
+	}
+	for _, ch := range cfg.Channels {
+		if banned[ch.Group()] {
+			continue
+		}
+		stats.totalVisible++
+		stats.groupCounts[ch.Group()]++
+	}
+	a.toolbarFilterCacheKey = key
+	a.toolbarFilterCache = stats
+	a.toolbarFilterCacheOK = true
+	return stats
+}
+
+// scopedNotice is one toast addressed to a specific native window, so an action
+// in Settings/Player/Quick Play/Scan never surfaces over the background Main window.
+type scopedNotice struct {
+	scope windowScope
+	toast ui.Toast
+}
+
+const maxScopedNotices = 64
+
+// maxPendingToasts bounds the window-agnostic toast queue. Background
+// auto-refresh failures can keep arriving while no window is focused (inactive
+// windows skip draining), so an uncapped queue would grow without limit.
+const maxPendingToasts = 64
+
+// appendPendingToast bounds the window-agnostic toast queue, evicting the oldest
+// entry once full, so repeated background errors can never grow it without limit.
+func (a *app) appendPendingToast(toast ui.Toast) {
+	if len(a.pendingToasts) >= maxPendingToasts {
+		a.pendingToasts = append(a.pendingToasts[:0], a.pendingToasts[1:]...)
+	}
+	a.pendingToasts = append(a.pendingToasts, toast)
+}
+
+// appendScopedNotice applies the same cap to the per-window queue, which has the
+// same unbounded background-writer risk.
+func (a *app) appendScopedNotice(n scopedNotice) {
+	if len(a.scopedNotices) >= maxScopedNotices {
+		a.scopedNotices = append(a.scopedNotices[:0], a.scopedNotices[1:]...)
+	}
+	a.scopedNotices = append(a.scopedNotices, n)
+}
+
+// setBackgroundNotice coalesces an identical background error already waiting in
+// the global queue. Unlike user-action feedback - which keeps one notice per
+// event - a repeated auto-refresh failure while no window drains the queue is
+// redundant and must not crowd out newer messages.
+func (a *app) setBackgroundNotice(msg string, isErr bool) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	typ := "success"
+	if isErr {
+		typ = "error"
+	}
+	for _, queued := range a.pendingToasts {
+		if queued.ID == msg && queued.Type == typ {
+			return
+		}
+	}
+	a.appendPendingToast(ui.Toast{
+		ID:    msg,
+		Title: msg,
+		Type:  typ,
+	})
+}
+
+// setBackgroundNoticeFor is setBackgroundNotice for one window's queue.
+func (a *app) setBackgroundNoticeFor(scope windowScope, msg string, isErr bool) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	if scope == winScopeAll || scope == winScopeNone {
+		a.setBackgroundNotice(msg, isErr)
+		return
+	}
+	typ := "success"
+	if isErr {
+		typ = "error"
+	}
+	for _, queued := range a.scopedNotices {
+		if queued.scope == scope && queued.toast.ID == msg && queued.toast.Type == typ {
+			return
+		}
+	}
+	a.appendScopedNotice(scopedNotice{
+		scope: scope,
+		toast: ui.Toast{ID: msg, Title: msg, Type: typ},
+	})
+}
+
 func (a *app) setNotice(msg string, isErr bool) {
 	if strings.TrimSpace(msg) == "" {
 		return
@@ -2750,10 +4275,45 @@ func (a *app) setNotice(msg string, isErr bool) {
 	if isErr {
 		typ = "error"
 	}
-	a.pendingToasts = append(a.pendingToasts, ui.Toast{
+	a.appendPendingToast(ui.Toast{
 		ID:    msg,
 		Title: msg,
 		Type:  typ,
+	})
+}
+
+// setNoticeFor queues msg for one window only. winScopeAll and winScopeNone keep
+// the legacy global behavior so existing callers and headless tests are unchanged.
+func (a *app) setNoticeFor(scope windowScope, msg string, isErr bool) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	if scope == winScopeAll || scope == winScopeNone {
+		a.setNotice(msg, isErr)
+		return
+	}
+	typ := "success"
+	if isErr {
+		typ = "error"
+	}
+	a.appendScopedNotice(scopedNotice{
+		scope: scope,
+		toast: ui.Toast{ID: msg, Title: msg, Type: typ},
+	})
+}
+
+// setInfoNoticeFor queues an informational toast for one window only.
+func (a *app) setInfoNoticeFor(scope windowScope, msg string) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	if scope == winScopeAll || scope == winScopeNone {
+		a.setInfoNotice(msg)
+		return
+	}
+	a.appendScopedNotice(scopedNotice{
+		scope: scope,
+		toast: ui.Toast{ID: msg, Title: msg, Type: "info"},
 	})
 }
 
@@ -2761,14 +4321,15 @@ func (a *app) setInfoNotice(msg string) {
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
-	a.pendingToasts = append(a.pendingToasts, ui.Toast{
+	a.appendPendingToast(ui.Toast{
 		ID:    msg,
 		Title: msg,
 		Type:  "info",
 	})
 }
 
-func (a *app) flushToasts(c *ui.Context) {
+// flushPendingToasts drains the legacy window-agnostic queue.
+func (a *app) flushPendingToasts(c *ui.Context) {
 	if len(a.pendingToasts) == 0 {
 		return
 	}
@@ -2776,6 +4337,78 @@ func (a *app) flushToasts(c *ui.Context) {
 		c.AddToast(toast)
 	}
 	a.pendingToasts = a.pendingToasts[:0]
+}
+
+// renderToastFor displays the legacy queue plus scoped notices addressed to scope
+// (or to every window), leaving notices for other windows queued. scope may be
+// winScopeAll to drain everything, as a single-window build does.
+func (a *app) renderToastFor(c *ui.Context, scope windowScope) {
+	if c == nil {
+		return
+	}
+	a.flushPendingToasts(c)
+	if len(a.scopedNotices) == 0 {
+		return
+	}
+	kept := a.scopedNotices[:0]
+	for _, n := range a.scopedNotices {
+		if scope == winScopeAll || n.scope == winScopeAll || n.scope&scope != 0 {
+			c.AddToast(n.toast)
+			continue
+		}
+		kept = append(kept, n)
+	}
+	a.scopedNotices = kept
+}
+
+// winScopeAuxWindows covers windows the app hooks cannot name by pointer
+// (player, scan, browser, split); an active one of them may drain notices meant
+// for those surfaces, but never a Main/Settings/Quick notice.
+const winScopeAuxWindows = winScopePlayer | winScopeScan | winScopeBrowser | winScopeSplit
+
+// windowScopeFor names the window a Context belongs to, as far as the bound
+// window hooks can tell: only one window is active at a time, so an inactive
+// Context, or a headless build with no focused native window, reports
+// winScopeNone and must not consume scoped notices meant for another window.
+func (a *app) windowScopeFor(c *ui.Context) windowScope {
+	if c != nil && !c.WindowActive() {
+		return winScopeNone
+	}
+	fw := mygo.FocusedWindow()
+	if fw == nil {
+		return winScopeNone
+	}
+	a.dispatchMu.RLock()
+	sfn, qfn := a.settingsWinFn, a.quickWinFn
+	a.dispatchMu.RUnlock()
+	if sfn != nil {
+		if w := sfn(); w != nil && w == fw {
+			return winScopeSettings
+		}
+	}
+	if qfn != nil {
+		if w := qfn(); w != nil && w == fw {
+			return winScopeQuick
+		}
+	}
+	if w := a.mainWindow(); w != nil && w == fw {
+		return winScopeMain
+	}
+	// An active window without a hook pointer: one of the auxiliary windows.
+	return winScopeAuxWindows
+}
+
+func (a *app) flushToasts(c *ui.Context) {
+	if c != nil && !c.WindowActive() {
+		// A background repaint must not steal a toast meant for the focused surface.
+		return
+	}
+	scope := a.windowScopeFor(c)
+	if scope == winScopeNone {
+		a.flushPendingToasts(c)
+		return
+	}
+	a.renderToastFor(c, scope)
 }
 
 func cloneConfig(cfg *model.Config) *model.Config {
@@ -2965,10 +4598,28 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 		// An upstream merge dependency changed while merge refresh was in flight; discard stale result.
 		return false, nil
 	}
+	// Lazy summaries carry no channels; hydrate before reconciling EntryIDs so
+	// refreshes preserve favorite identities. A failed read must abort the apply:
+	// writing the summary back would erase the persisted channel list.
+	if err := a.ensureConfigChannelsLoadedErr(targetID); err != nil {
+		return false, fmt.Errorf("读取配置失败：%w", err)
+	}
 	updated := cloneConfig(cur)
 	expectedDeps := toExpectedStoreDeps(depSnap)
 	if refreshErr != nil {
 		updated.Invalid = true
+		// Belt-and-suspenders: never persist a summary-shaped payload over a row that
+		// still has channels. Re-read the authoritative channels or abort.
+		if a.store != nil && updated.ID != "" && len(updated.Channels) == 0 && updated.ChannelCount > 0 {
+			fresh, getErr := a.store.GetConfig(updated.ID)
+			if getErr != nil {
+				return false, fmt.Errorf("读取配置失败：%w", getErr)
+			}
+			fresh.NormalizeDefaults()
+			updated.Channels = fresh.Channels
+			updated.CategoryList = fresh.CategoryList
+			updated.ChannelCount = fresh.ChannelCount
+		}
 		if a.store != nil {
 			prep, prepErr := store.PrepareConfigSave(updated)
 			if prepErr != nil {
@@ -2984,6 +4635,7 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 			updated.Rev = newRev
 		}
 		*cur = *updated
+		a.markConfigChannelsLoaded(targetID)
 		a.bumpConfigRev(targetID)
 		return true, nil
 	}
@@ -3026,16 +4678,34 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 		updated.Rev = newRev
 	}
 	*cur = *updated
+	a.markConfigChannelsLoaded(targetID)
 	a.bumpConfigRev(targetID)
 	return true, nil
 }
 
 // prepareRefreshedConfig builds the merged, ID-reconciled, normalized, and pre-marshaled Config
-// payload off the UI thread so large refreshes never block UI rendering.
-func prepareRefreshedConfig(base *model.Config, prevChannels []model.Channel, refreshed *model.Config, refreshErr error) (*store.PreparedConfigSave, error) {
+// payload off the UI thread so large refreshes never block UI rendering. When the provider
+// refresh failed and a store is supplied, a summary-shaped base (empty Channels with a positive
+// ChannelCount) is re-read from SQLite first: a failed refresh must never serialize an empty
+// channel list over the saved one.
+func prepareRefreshedConfig(base *model.Config, prevChannels []model.Channel, refreshed *model.Config, refreshErr error, stores ...*store.Store) (*store.PreparedConfigSave, error) {
+	var st *store.Store
+	if len(stores) > 0 {
+		st = stores[0]
+	}
 	updated := shallowCloneConfig(base)
 	if refreshErr != nil {
 		updated.Invalid = true
+		if st != nil && updated.ID != "" && len(updated.Channels) == 0 && updated.ChannelCount > 0 {
+			fresh, err := st.GetConfig(updated.ID)
+			if err != nil {
+				return nil, fmt.Errorf("读取配置失败：%w", err)
+			}
+			fresh.NormalizeDefaults()
+			updated.Channels = fresh.Channels
+			updated.CategoryList = fresh.CategoryList
+			updated.ChannelCount = fresh.ChannelCount
+		}
 		return store.PrepareConfigSaveNormalized(updated)
 	}
 
@@ -3081,6 +4751,7 @@ func (a *app) reloadConfigFromStoreAsync(id string, minRev int64) {
 			// so preserve cur.Seq against an older deferred SQLite snapshot.
 			fresh.Seq = cur.Seq
 			*cur = *fresh
+			a.markConfigChannelsLoaded(id)
 			a.bumpConfigRev(id)
 		})
 	}()
@@ -3114,6 +4785,7 @@ func (a *app) applyPreparedCommittedRefresh(
 		prepared.Config.Selected = cur.Selected
 		prepared.Config.Seq = cur.Seq
 		*cur = *prepared.Config
+		a.markConfigChannelsLoaded(targetID)
 		a.bumpConfigRev(targetID)
 		a.invalidateConfigThumbnails(cur)
 		return true, nil
@@ -3126,6 +4798,7 @@ func (a *app) applyPreparedCommittedRefresh(
 		prepared.Config.Seq = cur.Seq
 		prepared.Config.Rev = newRev
 		*cur = *prepared.Config
+		a.markConfigChannelsLoaded(targetID)
 		a.bumpConfigRev(targetID)
 		a.invalidateConfigThumbnails(cur)
 		return true, nil
@@ -3138,8 +4811,75 @@ func (a *app) applyPreparedCommittedRefresh(
 	return true, nil
 }
 
+// mergeMemberRefreshJob snapshots one refreshable upstream member of a merge
+// config so a merge rebuild can refresh it first (APTV Ch. 4.8).
+type mergeMemberRefreshJob struct {
+	id            string
+	startRev      uint64
+	expectedDBRev int64
+	baseSnap      *model.Config
+	snapshot      *model.Config
+	client        *http.Client
+}
+
+// mergeMemberRefreshOutcome is one upstream member's refresh result, applied to
+// memory on the UI thread ahead of the merge result.
+type mergeMemberRefreshOutcome struct {
+	id        string
+	startRev  uint64
+	prepared  *store.PreparedConfigSave
+	newRev    int64
+	persisted bool
+	saveErr   error
+	failed    bool
+}
+
+// mergeMemberRefreshJobs collects cfg's refreshable, non-merge upstream members.
+// It hydrates the members as a convenience for direct callers; production refresh
+// paths first check ensureMergeMembersLoaded's error and abort, because snapshots
+// taken from a member that failed hydration would rebuild the merge without its
+// channels (P0 #1b).
+func (a *app) mergeMemberRefreshJobs(cfg *model.Config) []mergeMemberRefreshJob {
+	if cfg == nil || cfg.Type != model.ConfigTypeMerge || len(cfg.MergeSourceIDs) == 0 {
+		return nil
+	}
+	_ = a.ensureMergeMembersLoaded(cfg)
+	jobs := make([]mergeMemberRefreshJob, 0, len(cfg.MergeSourceIDs))
+	seen := make(map[string]bool, len(cfg.MergeSourceIDs))
+	for _, id := range cfg.MergeSourceIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		member := a.findConfigByID(id)
+		if member == nil || member.Archive || !isConfigRefreshable(member) || member.Type == model.ConfigTypeMerge {
+			continue
+		}
+		client, err := a.httpClientForConfig(member)
+		if err != nil {
+			continue
+		}
+		jobs = append(jobs, mergeMemberRefreshJob{
+			id:            member.ID,
+			startRev:      a.configRevs[member.ID],
+			expectedDBRev: member.Rev,
+			baseSnap:      shallowCloneConfig(member),
+			snapshot:      a.withEffectiveRequestHeaders(member),
+			client:        client,
+		})
+	}
+	return jobs
+}
+
 func (a *app) refreshConfigAsync(cfg *model.Config) {
 	if !isConfigRefreshable(cfg) || a.busyMessage != "" {
+		return
+	}
+	// Lazy summaries carry no channels: hydrate the target before snapshotting so
+	// refresh reconciliation never re-issues every channel's EntryID. A failed read
+	// aborts the refresh: snapshotting the summary could later persist an empty list.
+	if err := a.ensureConfigChannelsLoadedErr(cfg.ID); err != nil {
+		a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：读取配置失败：")+err.Error(), true)
 		return
 	}
 	var client *http.Client
@@ -3147,9 +4887,23 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 		var clientErr error
 		client, clientErr = a.httpClientForConfig(cfg)
 		if clientErr != nil {
-			a.setNotice("刷新失败："+clientErr.Error(), true)
+			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+clientErr.Error(), true)
 			return
 		}
+	}
+	// APTV Ch. 4.8: a merge refresh first refreshes its refreshable members, so
+	// the rebuilt merged config sees fresh upstream channels.
+	var memberJobs []mergeMemberRefreshJob
+	if cfg.Type == model.ConfigTypeMerge {
+		// Every required member must be hydrated before the merge snapshot is
+		// captured. A member that stays a summary would contribute zero channels,
+		// and saving that build would delete the member's channels from the merge
+		// (P0 #1b): abort instead of persisting a partial playlist.
+		if err := a.ensureMergeMembersLoaded(cfg); err != nil {
+			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：读取配置失败：")+err.Error(), true)
+			return
+		}
+		memberJobs = a.mergeMemberRefreshJobs(cfg)
 	}
 	reqCtx := a.baseContext()
 	targetID := cfg.ID
@@ -3184,6 +4938,52 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 			}
 		}
 		defer finishWrite()
+		memberOutcomes := make([]mergeMemberRefreshOutcome, 0, len(memberJobs))
+		memberIdx := make(map[string]int, len(memberJobs))
+		for _, mj := range memberJobs {
+			if reqCtx.Err() != nil {
+				break
+			}
+			merr := source.RefreshConfig(reqCtx, mj.client, mj.snapshot, nil)
+			if reqCtx.Err() != nil || errors.Is(merr, context.Canceled) {
+				break
+			}
+			out := mergeMemberRefreshOutcome{id: mj.id, startRev: mj.startRev}
+			if merr != nil {
+				out.failed = true
+			} else {
+				out.prepared, out.saveErr = prepareRefreshedConfig(mj.baseSnap, mj.baseSnap.Channels, mj.snapshot, nil, st)
+				if out.saveErr == nil && st != nil && out.prepared != nil {
+					out.newRev, out.saveErr = st.SavePreparedConfigCAS(out.prepared, mj.expectedDBRev)
+					out.persisted = out.saveErr == nil
+				}
+			}
+			memberIdx[mj.id] = len(memberOutcomes)
+			memberOutcomes = append(memberOutcomes, out)
+		}
+		if len(memberOutcomes) > 0 {
+			for i, c := range allCopy {
+				if c == nil {
+					continue
+				}
+				idx, ok := memberIdx[c.ID]
+				if !ok {
+					continue
+				}
+				if out := memberOutcomes[idx]; out.prepared != nil && out.saveErr == nil {
+					allCopy[i] = out.prepared.Config
+				}
+			}
+			for _, out := range memberOutcomes {
+				if out.prepared == nil || !out.persisted {
+					continue
+				}
+				if dep, ok := expectedDeps[out.id]; ok {
+					dep.Rev = out.newRev
+					expectedDeps[out.id] = dep
+				}
+			}
+		}
 		err := source.RefreshConfig(reqCtx, client, cfgCopy, allCopy)
 		if reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
 			finishWrite()
@@ -3193,7 +4993,7 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 			return
 		}
 		// Reconcile IDs, normalize, marshal JSON, and atomically commit to SQLite completely off the UI thread.
-		prepared, saveErr := prepareRefreshedConfig(baseSnap, baseSnap.Channels, cfgCopy, err)
+		prepared, saveErr := prepareRefreshedConfig(baseSnap, baseSnap.Channels, cfgCopy, err, st)
 		var newRev int64
 		persisted := false
 		if saveErr == nil && st != nil {
@@ -3206,20 +5006,34 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 			if reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
-			applied, commitErr := a.applyPreparedCommittedRefresh(targetID, startRev, depSnap, prepared, newRev, persisted, saveErr)
+			// Upstream member results land first so memory holds the same member
+			// revisions the merge build consumed.
+			for _, out := range memberOutcomes {
+				if out.prepared == nil || out.saveErr != nil {
+					continue
+				}
+				_, _ = a.applyPreparedCommittedRefresh(out.id, out.startRev, nil, out.prepared, out.newRev, out.persisted, nil)
+			}
+			applyDeps := depSnap
+			if !persisted && len(depSnap) > 0 {
+				// A store-less build has no SQLite dep check; re-read the in-memory
+				// dependency generations after applying the member results.
+				applyDeps = a.captureMergeDepState(cfg)
+			}
+			applied, commitErr := a.applyPreparedCommittedRefresh(targetID, startRev, applyDeps, prepared, newRev, persisted, saveErr)
 			if commitErr != nil {
-				a.setNotice("保存刷新结果失败："+commitErr.Error(), true)
+				a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "保存刷新结果失败：")+commitErr.Error(), true)
 				return
 			}
 			if !applied {
-				a.setNotice("配置或其来源在刷新期间已变更，已跳过本次结果", false)
+				a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "配置或其来源在刷新期间已变更，已跳过本次结果"), false)
 				return
 			}
 			if err != nil {
-				a.setNotice("刷新失败："+err.Error(), true)
+				a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+err.Error(), true)
 				return
 			}
-			a.setNotice(fmt.Sprintf("已刷新「%s」，共 %d 个频道", targetTitle, prepared.Config.ChannelCount), false)
+			a.setNoticeFor(winScopeMain, fmt.Sprintf(i18n.T(a.settings.language, "已刷新「%s」，共 %d 个频道"), targetTitle, prepared.Config.ChannelCount), false)
 		})
 	}()
 }
@@ -3265,7 +5079,7 @@ func (a *app) refreshAllConfigsAsync() {
 		}
 	}
 	if len(ids) == 0 {
-		a.setNotice("当前没有可远程刷新的配置", false)
+		a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "当前没有可远程刷新的配置"), false)
 		return
 	}
 	a.refreshConfigIDsWithContextAsync(a.baseContext(), ids, false)
@@ -3310,6 +5124,240 @@ func (a *app) triggerDueAutoRefreshesWithContext(ctx context.Context, now time.T
 	return len(due)
 }
 
+// foregroundRefreshReport summarizes one APTV Ch. 2.4 foreground refresh pass.
+type foregroundRefreshReport struct {
+	dueRefresh int
+	epgStale   bool
+	epgRefresh bool
+}
+
+// handleAppForeground is the APTV Ch. 2.4 AppForegroundRefreshCoordinator: when
+// the app returns to the foreground, a stale guide for the config in playback is
+// refreshed and due auto-refresh configs are kicked. It is a no-op while another
+// refresh owns the busy latch or the app is shutting down.
+func (a *app) handleAppForeground(now time.Time) foregroundRefreshReport {
+	var report foregroundRefreshReport
+	if a.isShuttingDown() || a.busyMessage != "" {
+		return report
+	}
+	report.epgStale = a.activeEPGStale(now)
+	if report.epgStale {
+		report.epgRefresh = a.refreshActiveEPGOnForeground()
+	}
+	report.dueRefresh = a.triggerDueAutoRefreshes(now)
+	return report
+}
+
+// activeEPGStale reports whether the guide the player would serve right now is
+// missing or older than the configured refresh interval (APTV Ch. 2.4). It
+// probes the exact cache keys the player lookup writes, so credentialed guide
+// URLs, url-tvg fallbacks and inherited merge-member guides resolve to the
+// guide actually in playback instead of the sidebar's raw URL string. When a
+// channel is playing, the probe is scoped to that channel and to the civil day
+// the drawer is showing: a DIYP schedule cached for another channel or day
+// must not make the playing guide look fresh.
+func (a *app) activeEPGStale(now time.Time) bool {
+	if !a.settings.enableEPG || a.epgMgr == nil {
+		return false
+	}
+	specs := a.activeEPGSources()
+	if len(specs) == 0 {
+		return false
+	}
+	interval := time.Duration(max(30, int(a.settings.refreshInterval))) * time.Minute
+	var ch model.Channel
+	var day time.Time
+	if a.player.channel != nil {
+		ch = a.activeRouteChannel()
+		if ch == nil {
+			ch = a.player.channel
+		}
+		// A zero selection means the normal "now" lookup; the manager defaults
+		// it to now, while a backfilled past day is probed as that day.
+		day = a.playerExtra().epgSelectedDate
+	}
+	return !a.epgMgr.HasFreshCacheForChannel(specs, ch, day, now, interval)
+}
+
+// refreshActiveEPGOnForeground re-runs the player's guide lookup for a guide the
+// foreground pass judged stale. The refresh is forced: a plain lookup would
+// serve the same cached schedule that just failed the staleness check, so
+// foreground refresh would never actually refetch a guide aged past the refresh
+// interval (P2 #13). A lookup already in flight is left running: restarting it
+// would cancel the request whose result is about to be published. A backfilled
+// date the user is viewing is preserved, so the foreground pass never silently
+// jumps back to today.
+func (a *app) refreshActiveEPGOnForeground() bool {
+	if a.player.channel == nil || !a.hasDispatcher() || a.player.epgLoading {
+		return false
+	}
+	if selDate := a.playerExtra().epgSelectedDate; !selDate.IsZero() {
+		a.loadPlayerEPGForDateAsync(selDate, true)
+	} else {
+		a.loadPlayerEPGAsyncWithForce(true)
+	}
+	return true
+}
+
+// activeEPGSources resolves the guide sources a player EPG lookup would query
+// right now. With live playback it mirrors loadPlayerEPGAsyncWithForce: the
+// playing channel's config, url-tvg lists, inherited merge-member guides and
+// legacy Xtream owners, all bound to the same proxy transport. Without
+// playback it falls back to the sidebar config plus the global default and
+// backup guides, and returns nil when no guide source is configured.
+func (a *app) activeEPGSources() []epg.SourceSpec {
+	if !a.settings.enableEPG || a.epgMgr == nil {
+		return nil
+	}
+	cfg := a.activeConfig()
+	playing := a.player.channel != nil
+	if playing {
+		if a.player.channel[model.KeySkipGlobalHeaders] == "1" {
+			// loadPlayerEPGAsyncWithForce refuses to query guides for routes that
+			// opt out of global headers, so no cache entry can exist for them.
+			return nil
+		}
+		cfg = a.findConfigByID(a.player.configID)
+	}
+	effCfg := a.withEffectiveEPGHeaders(cfg)
+
+	var route model.Channel
+	var members []*model.Config
+	var memberConfigs map[string]*model.Config
+	var legacyOwner *model.Config
+	if playing {
+		route = a.activeRouteChannel()
+		if route == nil {
+			route = a.player.channel
+		}
+		route = route.Clone()
+		stalkerCmd, _, _, _, _ := a.stalkerParamsForChannel(nil, route)
+		det := source.DetectURL(route.URL())
+		if cfg != nil && cfg.Type == model.ConfigTypeMerge && stalkerCmd == "" &&
+			(strings.TrimSpace(route[model.KeyStreamID]) != "" || det.Kind == source.URLKindXtreamChannel) &&
+			strings.TrimSpace(route[model.KeyXtreamServer]) == "" &&
+			strings.TrimSpace(route[model.KeyXtreamUser]) == "" &&
+			strings.TrimSpace(route[model.KeyXtreamPass]) == "" {
+			if owner := a.findLegacyXtreamOwner(cfg, route); owner != nil {
+				legacyOwner = owner
+				route[model.KeyXtreamServer] = strings.TrimSpace(owner.RemoteURL)
+				route[model.KeyXtreamUser] = strings.TrimSpace(owner.Username)
+				route[model.KeyXtreamPass] = strings.TrimSpace(owner.Password)
+				if strings.TrimSpace(route[model.KeyStreamID]) == "" {
+					route[model.KeyStreamID] = det.StreamID
+				}
+			}
+		}
+		members, memberConfigs = a.mergeEPGMembers(cfg, route)
+	}
+	sources := epg.BuildSourcePriorityWithMergeMembers(
+		effCfg,
+		route,
+		members,
+		a.settings.epgDefaultURL,
+		a.settings.epgBackupURL1,
+		a.settings.epgBackupURL2,
+		a.settings.epgBackupURL3,
+	)
+	if len(sources) == 0 {
+		return nil
+	}
+	a.bindEPGSourceTransports(sources, cfg, route, memberConfigs, legacyOwner)
+	return sources
+}
+
+// bindEPGSourceTransports attaches the proxy client and cache identity that
+// loadPlayerEPGAsyncWithForce resolves for each source, so a cache probe asks
+// for the exact keys the lookup writes instead of a transport-agnostic guess.
+// Headers, transport keys and cache-validity snapshots must stay byte-identical
+// to that lookup: they are hash inputs of the EPG cache key.
+func (a *app) bindEPGSourceTransports(sources []epg.SourceSpec, cfg *model.Config, route model.Channel, memberConfigs map[string]*model.Config, legacyOwner *model.Config) {
+	type requestScope struct {
+		cfg        *model.Config
+		configOnly bool
+	}
+	type requestTransport struct {
+		client             *http.Client
+		err                error
+		proxyURL           string
+		disableSystemProxy bool
+	}
+	var globalHdrs map[string]string
+	globalUA := defaultPlatformUserAgent()
+	if route == nil || route[model.KeySkipGlobalHeaders] != "1" {
+		globalHdrs = source.ParseCustomHeaders(a.settings.customHTTPHeaders)
+		globalUA = a.resolveUA(a.settings.customUserAgent)
+	}
+	transports := make(map[requestScope]requestTransport)
+	var snap *source.SystemProxySnapshot
+	for i := range sources {
+		spec := &sources[i]
+		scope := requestScope{cfg: cfg}
+		routeCh := route
+		switch {
+		case spec.MergeMemberID != "":
+			scope.cfg = memberConfigs[spec.MergeMemberID]
+			if spec.MergeMemberID != route[model.KeyMergeSourceID] {
+				scope.configOnly = true
+				routeCh = nil
+			}
+		case spec.FromConfig && cfg != nil && cfg.Type == model.ConfigTypeMerge:
+			scope.configOnly = true
+			routeCh = nil
+		case !spec.FromConfig && strings.EqualFold(spec.Kind, "xtream") && legacyOwner != nil:
+			scope.cfg = legacyOwner
+			ua, _, headers := a.resolveChannelHeaders(legacyOwner, route)
+			headers["User-Agent"] = ua
+			spec.Headers = headers
+		}
+		if len(spec.Headers) == 0 {
+			merged := make(map[string]string, len(globalHdrs)+1)
+			if globalUA != "" {
+				merged["User-Agent"] = globalUA
+			}
+			if !spec.FromConfig {
+				for k, v := range globalHdrs {
+					if strings.EqualFold(k, "User-Agent") {
+						v = a.resolveUA(v)
+					}
+					merged[k] = v
+				}
+			}
+			spec.Headers = merged
+		}
+		transport, ok := transports[scope]
+		if !ok {
+			transport.proxyURL, transport.err = a.resolveProxyURLForChannel(scope.cfg, routeCh)
+			if transport.err == nil {
+				transport.client, transport.err = a.httpClientForChannel(scope.cfg, routeCh)
+			}
+			transport.disableSystemProxy = a.disableSystemProxyForChannel(scope.cfg, routeCh)
+			transports[scope] = transport
+		}
+		spec.Client, spec.ClientErr = transport.client, transport.err
+		if transport.err != nil {
+			continue
+		}
+		switch {
+		case transport.proxyURL != "":
+			spec.TransportKey = "proxy:" + transport.proxyURL
+		case transport.disableSystemProxy:
+			spec.TransportKey = "direct"
+		default:
+			if snap == nil {
+				snap = source.CaptureSystemProxySnapshot()
+			}
+			rawURL := spec.URL
+			spec.TransportKey = snap.TransportKey(rawURL)
+			// The callback runs during the cache probe, after the player's own
+			// snapshot is gone, so bind the URL by value.
+			spec.CacheValid = func() bool { return snap.CacheValid(rawURL) }
+			spec.NativeHops = snap.ObservedNativeHops
+			spec.ValidateHops = snap.ValidateNativeHops
+		}
+	}
+}
+
 func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -3351,10 +5399,27 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	var primaryJobs []batchRefreshJob
 	mergeIDs := make([]string, 0)
 	var preFailed int
-	var firstClientErr error
-	var firstClientErrID string
+	var firstPreErr error
+	var firstPreErrID string
+	notePreFailure := func(id string, err error) {
+		if err == nil {
+			return
+		}
+		preFailed++
+		if firstPreErr == nil {
+			firstPreErr = err
+			firstPreErrID = id
+		}
+	}
 	for _, c := range a.configs {
 		if !want[c.ID] || !isConfigRefreshable(c) {
+			continue
+		}
+		// A lazily listed config must be hydrated before its refresh baseline is
+		// snapshotted, or a failed refresh could later persist an empty channel list.
+		// A failed store read aborts this config instead of snapshotting its summary.
+		if err := a.ensureConfigChannelsLoadedErr(c.ID); err != nil {
+			notePreFailure(c.ID, fmt.Errorf("读取配置失败：%w", err))
 			continue
 		}
 		if c.Type == model.ConfigTypeMerge {
@@ -3362,11 +5427,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		} else {
 			jobClient, clientErr := a.httpClientForConfig(c)
 			if clientErr != nil {
-				preFailed++
-				if firstClientErr == nil {
-					firstClientErr = clientErr
-					firstClientErrID = c.ID
-				}
+				notePreFailure(c.ID, clientErr)
 				continue
 			}
 			primaryJobs = append(primaryJobs, batchRefreshJob{
@@ -3382,25 +5443,29 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	}
 	totalJobs := len(primaryJobs) + len(mergeIDs)
 	if totalJobs == 0 {
-		if firstClientErr != nil {
+		if firstPreErr != nil {
 			showNotice := !isAuto
 			if isAuto {
 				if a.autoRefreshLastErrAt == nil {
 					a.autoRefreshLastErrAt = make(map[string]time.Time)
 				}
 				now := time.Now()
-				if now.Sub(a.autoRefreshLastErrAt[firstClientErrID]) >= 10*time.Minute {
-					a.autoRefreshLastErrAt[firstClientErrID] = now
+				if now.Sub(a.autoRefreshLastErrAt[firstPreErrID]) >= 10*time.Minute {
+					a.autoRefreshLastErrAt[firstPreErrID] = now
 					showNotice = true
 				}
 			}
 			if showNotice {
-				a.setNotice("刷新失败："+firstClientErr.Error(), true)
+				if isAuto {
+					// Background failures coalesce while the Main queue is undrained.
+					a.setBackgroundNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
+				} else {
+					a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+firstPreErr.Error(), true)
+				}
 			}
 		}
 		return
 	}
-	_ = preFailed
 	var client *http.Client
 	if isAuto {
 		a.busyMessage = fmt.Sprintf("正在自动刷新 %d 个配置...", totalJobs)
@@ -3422,6 +5487,14 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 				skipped++
 				continue
 			}
+			// Merge builds read member channels: hydrate them before capturing the
+			// committed copy the stage-2 worker consumes. A member that cannot be
+			// hydrated aborts this merge as failed; rebuilding from the remaining
+			// members would persist a partial playlist (P0 #1b).
+			if err := a.ensureMergeMembersLoaded(mCfg); err != nil {
+				failed++
+				continue
+			}
 			depSnap := a.captureMergeDepState(mCfg)
 			mergeJobs = append(mergeJobs, batchRefreshJob{
 				id:            mCfg.ID,
@@ -3438,7 +5511,11 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			a.busyMessage = ""
 			if !isAuto || failed > 0 {
 				if msg, isErr := formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
-					a.setNotice(msg, isErr)
+					if isAuto {
+						a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
+					} else {
+						a.setNoticeFor(winScopeMain, msg, isErr)
+					}
 				}
 			}
 			return
@@ -3477,7 +5554,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 					break
 				}
-				prepared, saveErr := prepareRefreshedConfig(job.baseSnap, job.baseSnap.Channels, job.snapshot, err)
+				prepared, saveErr := prepareRefreshedConfig(job.baseSnap, job.baseSnap.Channels, job.snapshot, err, st)
 				var newRev int64
 				persisted := false
 				if saveErr == nil && st != nil {
@@ -3512,7 +5589,11 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 				}
 				if !isAuto || failed > 0 {
 					if msg, isErr := formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
-						a.setNotice(msg, isErr)
+						if isAuto {
+							a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
+						} else {
+							a.setNoticeFor(winScopeMain, msg, isErr)
+						}
 					}
 				}
 			})
@@ -3520,7 +5601,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	}
 
 	if len(primaryJobs) == 0 {
-		runMergeStage(0, 0, 0)
+		runMergeStage(0, preFailed, 0)
 		return
 	}
 
@@ -3555,7 +5636,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				break
 			}
-			prepared, saveErr := prepareRefreshedConfig(job.baseSnap, job.baseSnap.Channels, job.snapshot, err)
+			prepared, saveErr := prepareRefreshedConfig(job.baseSnap, job.baseSnap.Channels, job.snapshot, err, st)
 			var newRev int64
 			persisted := false
 			if saveErr == nil && st != nil {
@@ -3589,7 +5670,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 					succeeded++
 				}
 			}
-			runMergeStage(succeeded, failed, skipped)
+			runMergeStage(succeeded, failed+preFailed, skipped)
 		})
 	}()
 }
@@ -3612,13 +5693,13 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 				return
 			}
 			if err != nil {
-				a.setNotice("拖入导入失败："+err.Error(), true)
+				a.setNotice(i18n.T(a.settings.language, "拖入导入失败：")+err.Error(), true)
 				return
 			}
 			a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
-				a.setNotice(fmt.Sprintf("已导入拖入文件「%s」（%d 个频道）", saved.DisplayTitle(), saved.ChannelCount), false)
+				a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入拖入文件「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
 			}, func(saveErr error) {
-				a.setNotice("保存失败："+saveErr.Error(), true)
+				a.setNotice(i18n.T(a.settings.language, "保存失败：")+saveErr.Error(), true)
 			})
 		})
 	}()
@@ -3655,7 +5736,7 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 				if a.currentMainWinGen() != winGen {
 					return
 				}
-				a.setNotice("打开文件对话框失败："+err.Error(), true)
+				a.setNotice(i18n.T(a.settings.language, "打开文件对话框失败：")+err.Error(), true)
 			})
 			return
 		}
@@ -3699,22 +5780,22 @@ func (a *app) applyLocalFileImportResult(fromAddModal bool, modalGen, winGen uin
 		}
 		a.closeAddConfigModal()
 		a.guideModalOpen = false
-		a.setNotice(fmt.Sprintf("已导入本地配置「%s」（%d 个频道）", cfg.DisplayTitle(), cfg.ChannelCount), false)
+		a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), cfg.DisplayTitle(), cfg.ChannelCount), false)
 		return
 	}
 	if a.currentMainWinGen() != winGen {
 		return
 	}
 	if importErr != nil {
-		a.setNotice("导入本地文件失败："+importErr.Error(), true)
+		a.setNotice(i18n.T(a.settings.language, "导入本地文件失败：")+importErr.Error(), true)
 		return
 	}
 	if err := a.saveAndActivateConfig(cfg, false); err != nil {
-		a.setNotice("保存失败："+err.Error(), true)
+		a.setNotice(i18n.T(a.settings.language, "保存失败：")+err.Error(), true)
 		return
 	}
 	a.guideModalOpen = false
-	a.setNotice(fmt.Sprintf("已导入本地配置「%s」（%d 个频道）", cfg.DisplayTitle(), cfg.ChannelCount), false)
+	a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), cfg.DisplayTitle(), cfg.ChannelCount), false)
 }
 
 func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, winGen uint64, prepared *store.PreparedConfigSave, importErr error) {
@@ -3732,7 +5813,7 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 				a.closeAddConfigModal()
 			}
 			a.guideModalOpen = false
-			a.setNotice(fmt.Sprintf("已导入本地配置「%s」（%d 个频道）", saved.DisplayTitle(), saved.ChannelCount), false)
+			a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
 		}, func(err error) {
 			if a.addModalOpen && a.addModalGen == modalGen {
 				a.addModalBusy = false
@@ -3745,14 +5826,14 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 		return
 	}
 	if importErr != nil {
-		a.setNotice("导入本地文件失败："+importErr.Error(), true)
+		a.setNotice(i18n.T(a.settings.language, "导入本地文件失败：")+importErr.Error(), true)
 		return
 	}
 	a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
 		a.guideModalOpen = false
-		a.setNotice(fmt.Sprintf("已导入本地配置「%s」（%d 个频道）", saved.DisplayTitle(), saved.ChannelCount), false)
+		a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
 	}, func(err error) {
-		a.setNotice("保存失败："+err.Error(), true)
+		a.setNotice(i18n.T(a.settings.language, "保存失败：")+err.Error(), true)
 	})
 }
 
@@ -3773,7 +5854,7 @@ func (a *app) pickLocalVideoFileAsync() {
 				if a.currentQuickWinGen() != qGen {
 					return
 				}
-				a.setNotice("选择视频文件失败："+err.Error(), true)
+				a.setNotice(i18n.T(a.settings.language, "选择视频文件失败：")+err.Error(), true)
 			})
 			return
 		}
@@ -3792,10 +5873,26 @@ func (a *app) pickLocalVideoFileAsync() {
 					continue
 				}
 				name := localVideoDisplayName(cleanPath)
+				var prevPos float64
+				for _, v := range next {
+					if normalizeLocalVideoPath(v.Path) == cleanPath {
+						prevPos = v.LastPlaybackPosition
+						break
+					}
+				}
+				var sizeBytes int64
+				if fi, statErr := os.Stat(cleanPath); statErr == nil && !fi.IsDir() {
+					sizeBytes = fi.Size()
+				}
 				next = slices.DeleteFunc(next, func(v localVideoRecord) bool {
 					return normalizeLocalVideoPath(v.Path) == cleanPath
 				})
-				next = append([]localVideoRecord{{Name: name, Path: cleanPath}}, next...)
+				next = append([]localVideoRecord{{
+					Name:                 name,
+					Path:                 cleanPath,
+					FileSizeBytes:        sizeBytes,
+					LastPlaybackPosition: prevPos,
+				}}, next...)
 			}
 			if len(next) > maxLocalVideoHistory {
 				next = next[:maxLocalVideoHistory]
@@ -3803,7 +5900,7 @@ func (a *app) pickLocalVideoFileAsync() {
 			a.localVideoHistory = next
 			if err := a.persistLocalVideoHistory(); err != nil {
 				a.localVideoHistory = prev
-				a.setNotice("保存本地视频记录失败："+err.Error(), true)
+				a.setNotice(i18n.T(a.settings.language, "保存本地视频记录失败：")+err.Error(), true)
 			}
 		})
 	}()
@@ -4119,29 +6216,57 @@ func (a *app) writeM3UExport(path string, content string, exported, skipped int,
 	a.dispatch(func() {
 		switch {
 		case err != nil:
-			a.setNotice("导出失败："+err.Error(), true)
+			a.setNotice(i18n.T(a.settings.language, "导出失败：")+err.Error(), true)
 		case skipped > 0:
-			a.setInfoNotice(fmt.Sprintf("已导出 %d 个频道到 %s，已跳过 %d 个无法解析的频道", exported, path, skipped))
+			a.setInfoNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导出 %d 个频道到 %s，已跳过 %d 个无法解析的频道"), exported, path, skipped))
 		default:
-			a.setNotice(fmt.Sprintf("已导出 %d 个频道到 %s", exported, path), false)
+			a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导出 %d 个频道到 %s"), exported, path), false)
 		}
 	})
 }
 
-func (a *app) saveM3UExportPath(win *mygo.Window, title, defaultName string) string {
+// m3uExportDialog holds one M3U save dialog's strings, resolved on the UI thread before the
+// worker that opens the native dialog starts. The worker never reads a.settings, so a language
+// change or a Settings reset while the dialog is up cannot race the strings it shows.
+type m3uExportDialog struct {
+	title       string
+	defaultName string
+	filterName  string
+	failPrefix  string
+}
+
+// captureM3UExportDialog resolves a save dialog's title, default filename and filter name in the
+// current UI language. titleKey and defaultNameKey are dictionary keys of the export being
+// started.
+func (a *app) captureM3UExportDialog(titleKey, defaultNameKey string) m3uExportDialog {
+	return m3uExportDialog{
+		title:       a.locText(titleKey),
+		defaultName: a.locText(defaultNameKey),
+		filterName:  a.locText("M3U 播放列表"),
+		failPrefix:  a.locText("打开保存对话框失败："),
+	}
+}
+
+// saveM3UExportPath opens the save dialog for a resolved export scope. It runs on the export
+// worker, so everything it shows comes from dialog; a dialog without a filter name (a caller
+// that only supplied a title) is opened without a filter.
+func (a *app) saveM3UExportPath(win *mygo.Window, dialog m3uExportDialog) string {
 	save := mygo.Dialog.Save
 	if a.testSaveM3UDialog != nil {
 		save = a.testSaveM3UDialog
 	}
-	path, err := save(mygo.SaveDialogOptions{
+	opts := mygo.SaveDialogOptions{
 		Parent:      win,
-		Title:       title,
-		DefaultPath: defaultName,
-		Filters:     []mygo.FileFilter{{Name: "M3U 播放列表", Extensions: []string{"m3u"}}},
-	})
+		Title:       dialog.title,
+		DefaultPath: dialog.defaultName,
+	}
+	if dialog.filterName != "" {
+		opts.Filters = []mygo.FileFilter{{Name: dialog.filterName, Extensions: []string{"m3u"}}}
+	}
+	path, err := save(opts)
 	if err != nil {
 		a.dispatch(func() {
-			a.setNotice("打开保存对话框失败："+err.Error(), true)
+			a.setNotice(dialog.failPrefix+err.Error(), true)
 		})
 		return ""
 	}
@@ -4152,14 +6277,21 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 	if cfg == nil {
 		return
 	}
+	// Exporting a lazily listed config needs its real channel list first.
+	if !a.ensureConfigChannelsLoaded(cfg.ID) && len(cfg.Channels) == 0 {
+		a.setNotice(i18n.T(a.settings.language, "读取配置内容失败：")+cfg.DisplayTitle(), true)
+		return
+	}
 	cp := shallowCloneConfig(cfg)
 	ctx := a.baseContext()
 	requests := a.exportRequestSnapshot()
-	defaultName := sanitizeFilename(cp.DisplayTitle()) + ".m3u"
+	// Resolve the save dialog's title, default filename and filter on the UI thread: the worker
+	// must not read a.settings while the user can change the language or reset Settings.
+	dialog := a.captureM3UExportDialog("导出 M3U 播放列表", sanitizeFilename(cp.DisplayTitle())+".m3u")
 	win := a.mainWindow()
 
 	go func() {
-		outPath := a.saveM3UExportPath(win, "导出 M3U 播放列表", defaultName)
+		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
 			return
 		}
@@ -4196,7 +6328,7 @@ func (a *app) favoriteExportConfigID(ch model.Channel) string {
 
 func (a *app) exportFavoritesM3UAsync() {
 	if len(a.favorites) == 0 {
-		a.setNotice("暂无可导出的收藏频道", false)
+		a.setNotice(i18n.T(a.settings.language, "暂无可导出的收藏频道"), false)
 		return
 	}
 	chs := make([]model.Channel, len(a.favorites))
@@ -4207,10 +6339,13 @@ func (a *app) exportFavoritesM3UAsync() {
 	}
 	ctx := a.baseContext()
 	requests := a.exportRequestSnapshot()
+	// Resolve the save dialog's strings on the UI thread: the worker must not read a.settings
+	// while the user can change the language or reset Settings.
+	dialog := a.captureM3UExportDialog("导出收藏列表", "我的收藏.m3u")
 	win := a.mainWindow()
 
 	go func() {
-		outPath := a.saveM3UExportPath(win, "导出收藏列表", "我的收藏.m3u")
+		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
 			return
 		}
@@ -4245,7 +6380,7 @@ func (a *app) setCollapsed(collapsed bool) {
 	a.collapsed = collapsed
 	a.notifyCollapsedChange()
 	if err := a.persistUIState(); err != nil {
-		a.setNotice("保存侧边栏状态失败："+err.Error(), true)
+		a.setNotice(i18n.T(a.settings.language, "保存侧边栏状态失败：")+err.Error(), true)
 	}
 }
 
@@ -4287,6 +6422,25 @@ func (a *app) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettingsWindow)
 	c.OnShortcut(ui.Cmd, ui.KeyL, a.openQuickPlayWindow)
 
+	// APTV desktop shortcuts. A page modal owns its keys first: while one is open
+	// these must not switch tabs or open companion windows underneath it.
+	guardShortcut := func(fn func()) func() {
+		return func() {
+			if a.pageModalOpen() {
+				return
+			}
+			fn()
+		}
+	}
+	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4} {
+		idx := i
+		c.OnShortcut(ui.Cmd, key, guardShortcut(func() { a.switchPrimaryTab(idx) }))
+	}
+	c.OnShortcut(ui.Cmd, ui.KeyR, guardShortcut(a.refreshCurrentContext))
+	c.OnShortcut(ui.Cmd, ui.KeyN, guardShortcut(func() { a.openAddConfigModal(0) }))
+	c.OnShortcut(ui.Cmd, ui.KeyB, guardShortcut(a.openBrowserWindow))
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyM, guardShortcut(a.openSplitWindow))
+
 	a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
 	bar := c.TitleBar()
 	barH := resolvedTitleBarHeight(bar)
@@ -4301,9 +6455,8 @@ func (a *app) view(c *ui.Context) {
 		}).SplitReset(a.resetWidth()).Fill()
 		if split.Changed() {
 			a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
-			if err := a.persistUIState(); err != nil {
-				a.setNotice("保存侧边栏宽度失败："+err.Error(), true)
-			}
+			// Persist after the drag settles instead of writing SQLite per frame.
+			a.scheduleSidebarWidthPersist()
 		}
 	}
 
@@ -4311,10 +6464,18 @@ func (a *app) view(c *ui.Context) {
 	a.flushToasts(c)
 }
 
+// sidebarConfigRowOwnsFocus reports whether the active config row itself owns
+// the sidebar's focused-selection highlight. Only then do its children (count and
+// checkmark) switch to the primary-foreground token; when focus sits on another
+// row (e.g. 频道), the row keeps the normal accent check so it stays visible.
+func (a *app) sidebarConfigRowOwnsFocus(cfgID string, focused bool) bool {
+	return focused && cfgID == a.activeConfigID && a.sidebarSel == "cfg:"+cfgID
+}
+
 func (a *app) renderSidebarToggleButton(c *ui.Context) {
-	label := "收起侧边栏"
+	label := i18n.T(a.settings.language, "收起侧边栏")
 	if a.collapsed {
-		label = "展开侧边栏"
+		label = i18n.T(a.settings.language, "展开侧边栏")
 	}
 	if lobeActionIcon(c.Key("sidebar-toggle"), lucide.PanelLeft(), label, false, false) {
 		a.toggleSidebar()
@@ -4363,7 +6524,7 @@ func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH flo
 			setBtn := ui.ButtonBase(c.Key("sidebar-settings-btn")).Row().FillWidth().
 				AlignItems(ui.Center).Justify(ui.Start).
 				Gap(th.Space(2)).Padding(th.Space(1.5), th.Space(2)).Radius(th.Radius).Shrink(0).
-				Cursor(ui.CursorPointer).Label(tLang("设置")).Tooltip("打开设置 (⌘,)")
+				Cursor(ui.CursorPointer).Label(tLang("设置")).Tooltip(tLang("打开设置") + " (" + cmdShortcutHint(",") + ")")
 			switch {
 			case setBtn.Pressed():
 				setBtn.Background(th.SurfacePressed)
@@ -4383,21 +6544,41 @@ func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH flo
 			}
 
 			// Retain the 我的配置 section heading even when empty, matching real APTV.
+			cfgCount := 0
 			ui.SidebarSection(c, tLang("我的配置"), nil, func() {
 				for _, cfg := range a.configs {
 					if cfg.Archive {
 						continue
 					}
+					cfgCount++
 					item := ui.SidebarItem(c, "cfg:"+cfg.ID, iconFolder, cfg.DisplayTitle())
+					// When the sidebar holds focus, only the chosen row paints on the
+					// accent fill; the count and checkmark must switch to its foreground
+					// color or the checkmark vanishes into the highlight (P1-8). Focusing
+					// a different row (e.g. 频道) must NOT recolor this one, or the
+					// checkmark nearly disappears on the light background.
+					chosenFocused := a.sidebarConfigRowOwnsFocus(cfg.ID, c.Focused(a.sidebarHandle))
 					item.Children(func() {
-						ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+						countColor := tk.TextDescription
+						if chosenFocused {
+							countColor = tk.PrimaryForeground
+						}
+						ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).TextColor(countColor).SingleLine()
 						if cfg.ID == a.activeConfigID {
-							ui.Icon(c, lucide.Check()).FontSize(13).TextColor(tk.Primary)
+							checkColor := tk.Primary
+							if chosenFocused {
+								checkColor = tk.PrimaryForeground
+							}
+							ui.Icon(c, lucide.Check()).FontSize(13).TextColor(checkColor)
 						}
 					})
 				}
+				if cfgCount == 0 {
+					ui.Text(c, tLang("暂无配置")).FontSize(12).TextColor(tk.TextDescription).Padding(6, 8)
+				}
 			})
 		}).Grow(1).FillWidth().Background(ui.Transparent).Label("主导航")
+		sb.Bind(&a.sidebarHandle)
 
 		if sb.Changed() {
 			prevTab := a.activeTab
@@ -4416,6 +6597,11 @@ func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH flo
 				clear(a.batchSelected)
 				a.batchMoveModalOpen = false
 				a.channelMenuOpenKey = ""
+				if a.activeTab == "search" && len(c.KeysDown()) == 0 {
+					// A pointer switch to 聚合搜索 puts the caret in the box; keyboard
+					// traversal keeps its focus on the sidebar so Down still walks items.
+					a.globalSearchFocusNext = true
+				}
 			}
 		}
 	})
@@ -4458,14 +6644,14 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 
 			switch a.activeTab {
 			case "home":
-				title := "频道列表"
-				sub := "共 0 个频道"
+				title := i18n.T(a.settings.language, "频道列表")
+				sub := i18n.T(a.settings.language, "共 0 个频道")
 				if cfg != nil {
 					title = cfg.DisplayTitle()
-					sub = fmt.Sprintf("共%d个频道", cfg.ChannelCount)
+					sub = fmt.Sprintf(i18n.T(a.settings.language, "共%d个频道"), cfg.ChannelCount)
 				}
 				// Title shrinks cleanly at 720-DIP minimum width so search & toolbar controls stay inside bounds.
-				ui.Column(c).Grow(1).MinWidth(32).Gap(1).Children(func() {
+				ui.Column(c).Grow(1).Shrink(1).MinWidth(64).Gap(1).Children(func() {
 					ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
 					ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
@@ -4475,7 +6661,7 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 			case "favorites":
 				ui.Column(c).Grow(1).MinWidth(48).Gap(1).Children(func() {
 					ui.Text(c, i18n.T(a.settings.language, "收藏")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, fmt.Sprintf("共 %d 个频道", len(a.favorites))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 个频道"), len(a.favorites))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
 				a.renderBusyIndicator(c)
 				a.renderFavoritesToolbar(c)
@@ -4483,7 +6669,7 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 			case "configs":
 				ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
 					ui.Text(c, i18n.T(a.settings.language, "配置中心")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, fmt.Sprintf("共 %d 项配置", len(a.configs))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 项配置"), len(a.configs))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
 				a.renderBusyIndicator(c)
 				a.renderConfigsToolbar(c)
@@ -4491,9 +6677,15 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 			case "search":
 				ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
 					ui.Text(c, i18n.T(a.settings.language, "聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, "在您添加的所有配置中搜索频道").FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					ui.Text(c, i18n.T(a.settings.language, "在您添加的所有配置中搜索频道")).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
-				lobeToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, "搜索", "聚合搜索输入", 210, 88)
+				searchEl := lobeToolbarSearchWithShortcut(c.Key("global-search-field"), &a.globalSearchQuery, i18n.T(a.settings.language, "搜索"), i18n.T(a.settings.language, "聚合搜索输入"), a.toolbarSearchShortcut(), 210, 88)
+				searchEl.Bind(&a.globalSearchHandle)
+				if a.globalSearchFocusNext {
+					// Entering 聚合搜索 puts the caret in the box so typing starts at once (P1-5).
+					a.globalSearchHandle.Focus(c)
+					a.globalSearchFocusNext = false
+				}
 			}
 		})
 		layout.Divider(c, layout.DividerProps{})
@@ -4514,7 +6706,9 @@ func (a *app) isNarrowContentBar(c *ui.Context) bool {
 		sideW = clampSidebarWidth(a.sidebarWidth)
 	}
 	bar := c.TitleBar()
-	return (winW - sideW - bar.Right) < 420
+	// 720 DIP with the default ~238 DIP sidebar leaves ~470 DIP of content, which
+	// the full toolbar (browser + split + filter label + search) cannot fit.
+	return (winW - sideW - bar.Right) < 540
 }
 
 func (a *app) renderBusyIndicator(c *ui.Context) {
@@ -4523,16 +6717,52 @@ func (a *app) renderBusyIndicator(c *ui.Context) {
 	}
 	tk := lobeTokens(c)
 	narrow := a.isNarrowContentBar(c)
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	ui.Row(c.Key("busy-indicator")).AlignItems(ui.Center).Gap(5).MaxWidth(96).MinWidth(16).Shrink(1).Tooltip(a.busyMessage).Children(func() {
 		feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
 		if !narrow {
-			ui.Text(c, "刷新中").FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(1)
+			ui.Text(c, tr("刷新中")).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(1)
 		}
 	})
 }
 
 func (a *app) renderToolbarButton(c *ui.Context, key, label, tooltip string, icon *ui.SVG, disabled bool) bool {
-	return lobeActionIcon(c.Key(key), icon, label, false, disabled)
+	// Title is the accessible name; the tooltip carries the shortcut hint that
+	// used to be dropped here (P1-7).
+	btn := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
+		Variant:   action.ActionIconBorderless,
+		BlockSize: 28,
+		GlyphSize: 15,
+		Title:     label,
+	}).Disabled(disabled)
+	if tooltip != "" {
+		btn = btn.Tooltip(tooltip)
+	}
+	return btn.Clicked()
+}
+
+// toolbarSearchShortcut binds the active toolbar search to Cmd/Ctrl+F unless a
+// page modal owns Escape/typing; modals must not steal focus into a toolbar.
+func (a *app) toolbarSearchShortcut() string {
+	if a.pageModalOpen() {
+		return ""
+	}
+	return "mod+f"
+}
+
+// renderToolbarToggleButton is the pressed-state variant used by batch selection.
+func (a *app) renderToolbarToggleButton(c *ui.Context, key, label, tooltip string, icon *ui.SVG, active, disabled bool) bool {
+	btn := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
+		Variant:   action.ActionIconBorderless,
+		BlockSize: 28,
+		GlyphSize: 15,
+		Active:    active,
+		Title:     label,
+	}).Disabled(disabled)
+	if tooltip != "" {
+		btn = btn.Tooltip(tooltip)
+	}
+	return btn.Clicked()
 }
 
 func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
@@ -4540,32 +6770,36 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
 	narrow := a.isNarrowContentBar(c)
 
 	ui.Toolbar(c.Key("home-toolbar"), func() {
-		if a.renderToolbarButton(c, "toolbar-quick-play", "快速播放", "快速播放 (⌘L)", lucide.Tv(), false) {
+		if a.renderToolbarButton(c, "toolbar-quick-play", tr("快速播放"), tr("快速播放")+" ("+cmdShortcutHint("L")+")", lucide.Tv(), false) {
 			a.openQuickPlayWindow()
+		}
+
+		// Compact quick entries for the built-in sniffer browser and multi-view
+		// split screen. Hidden in the narrow (minimum-width) toolbar so the
+		// existing responsive layout stays untouched; the always-rendered 更多操作
+		// menu below keeps both commands reachable.
+		if !narrow {
+			if a.renderToolbarButton(c, "toolbar-browser", tr("嗅探浏览器"), tr("嗅探浏览器")+" ("+cmdShortcutHint("B")+")", lucide.Globe(), false) {
+				a.openBrowserWindow()
+			}
+			if a.renderToolbarButton(c, "toolbar-split", tr("多屏分屏"), tr("多屏分屏")+" ("+cmdShortcutHint("⇧M")+")", lucide.Columns2(), false) {
+				a.openSplitWindow()
+			}
 		}
 
 		if cfg != nil {
 			// Real APTV toolbar group popover: 全部频道 ▾ with 编辑分类 + per-group counts.
-			opts := a.filterOptionsForActive()
+			// The scan is memoized per config generation so it never runs per frame.
+			stats := a.toolbarFilterStatsFor(cfg)
+			opts := stats.opts
+			groupCounts := stats.groupCounts
+			totalVisible := stats.totalVisible
 			curFilterLabel := tr("全部频道")
 			for _, opt := range opts {
 				if opt.value == a.selectedFilter {
 					curFilterLabel = opt.label
 					break
 				}
-			}
-			groupCounts := make(map[string]int, len(opts))
-			banned := make(map[string]bool, len(cfg.BanCategoryList))
-			for _, b := range cfg.BanCategoryList {
-				banned[b] = true
-			}
-			totalVisible := 0
-			for _, ch := range cfg.Channels {
-				if banned[ch.Group()] {
-					continue
-				}
-				totalVisible++
-				groupCounts[ch.Group()]++
 			}
 			buildFilterMenu := func(m *ui.Menu) {
 				if m.Item(tr("编辑分类")).Chosen() {
@@ -4590,74 +6824,84 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
 					Active:    a.selectedFilter != "",
 					BlockSize: 28,
 					GlyphSize: 15,
-					Title:     "频道分类筛选",
+					Title:     tr("频道分类筛选"),
 				})
 				fBtn.Menu(buildFilterMenu)
 			} else {
-				lobeMenuButton(c.Key("home-group-menu"), curFilterLabel, "频道分类筛选", "切换频道分组或编辑分类", a.selectedFilter != "", buildFilterMenu)
+				lobeMenuButton(c.Key("home-group-menu"), curFilterLabel, tr("频道分类筛选"), tr("切换频道分组或编辑分类"), a.selectedFilter != "", buildFilterMenu)
 			}
 
 			if isConfigRefreshable(cfg) {
-				if a.renderToolbarButton(c, "toolbar-refresh", "刷新", "刷新当前配置", lucide.RefreshCw(), a.busyMessage != "") {
+				if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置")+" ("+cmdShortcutHint("R")+")", lucide.RefreshCw(), a.busyMessage != "") {
 					a.previewPaused = false
 					a.refreshConfigAsync(cfg)
 				}
 			}
+		}
 
-			// Real APTV ellipsis menu: quick play, list style, preview controls, add channel, batch mode.
+		// Real APTV ellipsis menu: quick play, list style, preview controls, add channel, batch mode.
+		// The narrow toolbar hides the browser/split buttons, so this menu must stay
+		// reachable even when no config is active - those two entries are always in it.
+		if cfg != nil || narrow {
 			moreBtn := action.ActionIcon(c.Key("home-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
 				Variant:   action.ActionIconBorderless,
 				BlockSize: 28,
 				GlyphSize: 15,
-				Title:     "更多操作",
+				Title:     tr("更多操作"),
 			})
 			moreBtn.Menu(func(m *ui.Menu) {
 				if m.Item(tr("快速播放")).Chosen() {
 					a.openQuickPlayWindow()
 				}
+				if m.Item(tr("嗅探浏览器")).Chosen() {
+					a.openBrowserWindow()
+				}
+				if m.Item(tr("多屏分屏")).Chosen() {
+					a.openSplitWindow()
+				}
 				m.Separator()
 				styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
 				if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
 					a.settings.listStyle = "宫格"
-					_ = a.persistUIState()
+					a.saveUIState()
 				}
 				if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
 					a.settings.listStyle = "单列表"
-					_ = a.persistUIState()
+					a.saveUIState()
 				}
 				if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
 					a.settings.listStyle = "简洁"
-					_ = a.persistUIState()
+					a.saveUIState()
 				}
 				m.Separator()
-				if m.Item("刷新无预览频道").Chosen() {
+				if m.Item(tr("刷新无预览频道")).Chosen() {
 					a.refreshMissingPreviewsForActive()
 				}
 				if a.previewPaused {
-					if m.Item("恢复获取预览图").Chosen() {
+					if m.Item(tr("恢复获取预览图")).Chosen() {
 						a.resumeFetchingPreviews()
 					}
 				} else {
-					if m.Item("停止获取预览图").Chosen() {
+					if m.Item(tr("停止获取预览图")).Chosen() {
 						a.stopFetchingPreviews()
 					}
 				}
 				if isConfigWritable(cfg) {
 					m.Separator()
-					if m.Item("添加单个频道").Chosen() {
+					if m.Item(tr("添加单个频道")).Chosen() {
 						a.openAddChannelModalTab(cfg.ID, 0)
 					}
-					if m.Item("添加多个频道").Chosen() {
+					if m.Item(tr("添加多个频道")).Chosen() {
 						a.openAddChannelModalTab(cfg.ID, 1)
 					}
-					if m.Item("添加融合频道").Chosen() {
+					if m.Item(tr("添加融合频道")).Chosen() {
 						a.openAddChannelModalTab(cfg.ID, 2)
 					}
 				}
 				m.Separator()
-				batchLbl := "批量选择频道"
+				batchLbl := tr("批量选择频道")
 				if a.batchSelectMode {
-					batchLbl = "退出批量选择"
+					batchLbl = tr("退出批量选择")
 				}
 				if m.Item(batchLbl).Chosen() {
 					a.batchSelectMode = !a.batchSelectMode
@@ -4665,13 +6909,14 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
 				}
 			})
 		}
-	}).Label("频道操作").Shrink(0)
+	}).Label("频道操作").Shrink(1)
 
 	if cfg != nil {
+		shortKey := a.toolbarSearchShortcut()
 		if narrow {
-			lobeToolbarSearch(c.Key("toolbar-search"), &a.searchQuery, "搜索频道", "搜索频道", 112, 56)
+			lobeToolbarSearchWithShortcut(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), shortKey, 100, 48)
 		} else {
-			lobeToolbarSearch(c.Key("toolbar-search"), &a.searchQuery, "搜索频道", "搜索频道", 148, 72)
+			lobeToolbarSearchWithShortcut(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), shortKey, 132, 64)
 		}
 	}
 }
@@ -4679,39 +6924,48 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
 func (a *app) renderFavoritesToolbar(c *ui.Context) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	ui.Toolbar(c.Key("fav-toolbar"), func() {
-		if a.renderToolbarButton(c, "fav-sync", "同步收藏", "刷新收藏列表", lucide.RefreshCw(), false) {
+		if a.renderToolbarButton(c, "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), lucide.RefreshCw(), false) {
 			a.refreshFavoritesAsync()
 		}
-		if a.renderToolbarButton(c, "fav-share", "导出收藏", "导出收藏为 M3U", lucide.Share(), false) {
+		if a.renderToolbarButton(c, "fav-share", tr("导出收藏"), tr("导出收藏为 M3U"), lucide.Share(), false) {
 			a.exportFavoritesM3UAsync()
+		}
+		batchLabel := tr("批量选择频道")
+		if a.batchSelectMode {
+			batchLabel = tr("退出批量选择")
+		}
+		if a.renderToolbarToggleButton(c, "fav-batch-toggle", batchLabel, tr("批量选择频道"), lucide.ListChecks(), a.batchSelectMode, len(a.favorites) == 0 && !a.batchSelectMode) {
+			a.batchSelectMode = !a.batchSelectMode
+			clear(a.batchSelected)
 		}
 		styleBtn := action.ActionIcon(c.Key("fav-style-menu"), lucide.LayoutGrid(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
 			BlockSize: 28,
 			GlyphSize: 15,
-			Title:     "列表样式",
+			Title:     tr("列表样式"),
 		})
 		styleBtn.Menu(func(m *ui.Menu) {
 			styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
 			if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
 				a.settings.listStyle = "宫格"
-				_ = a.persistUIState()
+				a.saveUIState()
 			}
 			if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
 				a.settings.listStyle = "单列表"
-				_ = a.persistUIState()
+				a.saveUIState()
 			}
 			if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
 				a.settings.listStyle = "简洁"
-				_ = a.persistUIState()
+				a.saveUIState()
 			}
 		})
 	}).Label("收藏操作").Shrink(1)
 
-	lobeToolbarSearch(c.Key("fav-search-field"), &a.favSearchQuery, "搜索", "搜索收藏", 150, 76)
+	lobeToolbarSearchWithShortcut(c.Key("fav-search-field"), &a.favSearchQuery, tr("搜索"), tr("搜索收藏"), a.toolbarSearchShortcut(), 140, 72)
 }
 
 func (a *app) renderConfigsToolbar(c *ui.Context) {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.configsEditMode {
 		if a.configsEditSelected == nil {
 			a.configsEditSelected = make(map[string]bool)
@@ -4726,9 +6980,9 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 		selectedCount := len(selectedVisible)
 		allSelected := len(visibleIDs) > 0 && selectedCount == len(visibleIDs)
 		ui.Toolbar(c.Key("cfg-edit-toolbar"), func() {
-			selLbl := "全选"
+			selLbl := tr("全选")
 			if allSelected {
-				selLbl = "取消全选"
+				selLbl = tr("取消全选")
 			}
 			if action.Button(c.Key("cfg-edit-sel-all"), selLbl, action.ButtonProps{
 				Variant: action.Default,
@@ -4744,9 +6998,9 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 					}
 				}
 			}
-			delLbl := "删除所选"
+			delLbl := tr("删除所选")
 			if selectedCount > 0 {
-				delLbl = fmt.Sprintf("删除所选 (%d)", selectedCount)
+				delLbl = fmt.Sprintf(tr("删除所选 (%d)"), selectedCount)
 			}
 			if action.Button(c.Key("cfg-edit-del-sel"), delLbl, action.ButtonProps{
 				Variant: action.Default,
@@ -4755,7 +7009,7 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 				a.configsBatchDeleteIDs = slices.Clone(selectedVisible)
 				a.configsBatchDeleteOpen = true
 			}
-			if action.Button(c.Key("cfg-edit-done"), "完成", action.ButtonProps{
+			if action.Button(c.Key("cfg-edit-done"), tr("完成"), action.ButtonProps{
 				Variant: action.Primary,
 				Size:    theme.Small,
 			}).Clicked() {
@@ -4766,13 +7020,13 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 		return
 	}
 
-	lobeToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, "搜索配置", "搜索配置", 148, 76)
+	lobeToolbarSearchWithShortcut(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), a.toolbarSearchShortcut(), 140, 72)
 
 	ui.Toolbar(c.Key("cfg-toolbar"), func() {
-		if a.renderToolbarButton(c, "cfg-scan", "扫源工具", "扫源工具", lucide.ScanSearch(), false) {
+		if a.renderToolbarButton(c, "cfg-scan", tr("扫源工具"), tr("扫源工具"), lucide.ScanSearch(), false) {
 			a.openScanModal()
 		}
-		if a.renderToolbarButton(c, "cfg-refresh-all", "刷新全部配置", "刷新全部可远程刷新的配置", lucide.RefreshCw(), a.busyMessage != "") {
+		if a.renderToolbarButton(c, "cfg-refresh-all", tr("刷新全部配置"), tr("刷新全部可远程刷新的配置"), lucide.RefreshCw(), a.busyMessage != "") {
 			a.refreshAllConfigsAsync()
 		}
 
@@ -4780,23 +7034,23 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 		addBtn := action.StyleButton(kc, ui.ButtonBase(kc), "", action.ButtonProps{
 			Variant: action.Primary,
 			Size:    theme.Small,
-		}).Label("添加配置").Tooltip("添加配置")
+		}).Label(tr("添加配置")).Tooltip(tr("添加配置") + " (" + cmdShortcutHint("N") + ")")
 		addBtn.Children(func() {
 			ui.Icon(c, lucide.Plus()).FontSize(14)
 			ui.Icon(c, lucide.ChevronDown()).FontSize(11)
 		})
 		addBtn.Menu(func(m *ui.Menu) {
-			if m.Item("订阅配置").Chosen() {
+			if m.Item(tr("订阅配置")).Chosen() {
 				a.openAddConfigModal(0)
 			}
-			if m.Item("本地配置").Chosen() {
+			if m.Item(tr("本地配置")).Chosen() {
 				// Match real APTV: selecting 本地配置 opens the native file chooser directly.
 				a.importLocalFileDialogAsync(false)
 			}
-			if m.Item("空白配置").Chosen() {
+			if m.Item(tr("空白配置")).Chosen() {
 				a.openAddConfigModal(2)
 			}
-			if m.Item("聚合配置").Chosen() {
+			if m.Item(tr("聚合配置")).Chosen() {
 				a.openAddConfigModal(3)
 			}
 			if m.Item("Xtream Codes").Chosen() {
@@ -4806,15 +7060,15 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 				a.openAddConfigModal(5)
 			}
 			m.Separator()
-			if m.Item("粘贴文本导入...").Chosen() {
+			if m.Item(tr("粘贴文本导入...")).Chosen() {
 				a.openAddConfigModal(1)
 			}
-			if m.Item("局域网传源...").Chosen() {
+			if m.Item(tr("局域网传源...")).Chosen() {
 				a.openLANUploadModal()
 			}
 		})
 
-		if action.Button(c.Key("cfg-edit-toggle"), "编辑", action.ButtonProps{
+		if action.Button(c.Key("cfg-edit-toggle"), tr("编辑"), action.ButtonProps{
 			Variant: action.Filled,
 			Size:    theme.Small,
 		}).Disabled(len(a.configs) == 0).Clicked() {
@@ -4856,7 +7110,7 @@ func main() {
 
 	a := newAppWithStore(st)
 	if recoveredBackup != "" {
-		a.setNotice("检测到本地数据库损坏，已隔离备份至 "+filepath.Base(recoveredBackup)+" 并重建", true)
+		a.setNotice(i18n.T(a.settings.language, "检测到本地数据库损坏，已隔离备份至 ")+filepath.Base(recoveredBackup)+" 并重建", true)
 	}
 	wm := &windowManager{app: a}
 	a.onCollapsedChange = wm.syncSidebarMenu
@@ -4869,9 +7123,15 @@ func main() {
 		wm.openMainWindow()
 	})
 	mygo.App.OnOpenURL(func(rawURL string) {
+		// Mark the explicit intent before routing, so deferred startup auto-play
+		// never overrides the deep link the user actually asked to open.
+		a.noteLaunchIntent()
 		a.handleDeepLink(rawURL)
 	})
 	mygo.App.OnOpenFile(func(path string) {
+		// Cold-start file delivery is an explicit launch intent too, even when the
+		// file turns out to be a playlist import rather than direct playback.
+		a.noteLaunchIntent()
 		ext := strings.ToLower(filepath.Ext(path))
 		switch ext {
 		case ".m3u", ".m3u8", ".txt":
@@ -4897,6 +7157,9 @@ func main() {
 		if !hasVisibleWindows {
 			wm.openMainWindow()
 		}
+		// APTV Ch. 2.4: returning to the foreground re-validates the guide and
+		// kicks any auto-refresh that came due while the app was in the background.
+		a.handleAppForeground(time.Now())
 	})
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	defer cancelScheduler()
@@ -4906,7 +7169,23 @@ func main() {
 	mygo.App.WhenReady(func() {
 		wm.openMainWindow()
 		a.startAutoRefreshScheduler(schedulerCtx)
+		a.startMemoryPressureGuard(schedulerCtx)
+		// Built-in logo indexing scans several directories; keep it off the startup
+		// path and repaint once the index is ready.
+		if a.logoResolver != nil {
+			go func() {
+				a.logoResolver.Index()
+				a.dispatch(func() { a.invalidateWindowScope(winScopeMain) })
+			}()
+		}
 		a.refreshNetworkStatusAsync()
+		// Launch auto-play (APTV Ch. 13.1) runs only once the live window
+		// dispatcher is wired, never inside bare headless app construction. It is
+		// deferred past the cold-start file/URL delivery window so an explicit
+		// launch intent always wins.
+		if a.hasDispatcher() {
+			a.scheduleLaunchAutoPlay()
+		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)

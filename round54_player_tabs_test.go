@@ -134,13 +134,13 @@ func TestRound54SubtitleModeAndAutoRealtimeResetOnSwitch(t *testing.T) {
 		t.Fatalf("subtitleMode with enableSubTranslation=true = %d, want 3", a.player.subtitleMode)
 	}
 
-	// Auto2 reverse fallback should flip triedSystemFallback once.
+	// 自动 2 (Enhanced→System) failure should flip triedSystemFallback once.
 	a.settings.defaultPlayer = "自动 2"
 	a.player.triedSystemFallback = false
 	a.player.failoverHandled = false
 	a.handlePlaybackFailure(a.player.loadReqID)
 	if !a.player.triedSystemFallback {
-		t.Fatalf("expected 自动 2 failure to trigger reverse fallback to system engine")
+		t.Fatalf("expected 自动 2 failure to trigger fallback to system engine")
 	}
 	if !strings.Contains(a.player.statusHint, "系统引擎") && a.player.statusHint != "播放就绪" {
 		t.Fatalf("unexpected statusHint after 自动 2 fallback: %q", a.player.statusHint)
@@ -237,6 +237,7 @@ func TestRound54EditFusionChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.reloadFromStore()
+	a.ensureConfigChannelsLoaded(cfg.ID)
 	live := a.findConfigByID(cfg.ID)
 	a.openEditChannelModal(cfg.ID, live.Channels[0], false)
 	if !a.editChIsFusion || a.editChFusionAudio != "https://example.com/a1.m3u8" {

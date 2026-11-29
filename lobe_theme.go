@@ -12,6 +12,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+
+	"kankan/internal/i18n"
 )
 
 // kankanLobeTheme configures Lobe MyGo's authentic light and dark design tokens once for the app lifetime.
@@ -40,6 +42,33 @@ func applyAPTVTheme(c *ui.Context, forceDark bool, appearance string) *ui.Theme 
 
 func lobeTokens(c *ui.Context) *theme.Tokens {
 	return theme.TokensOf(c)
+}
+
+// lobeLangDirection resolves the reading direction of a UI language setting: a
+// right-to-left language such as Arabic lays the whole interface out from the
+// right, every other language from the left.
+func lobeLangDirection(lang string) ui.Direction {
+	if i18n.IsRTL(i18n.ResolveLanguage(lang)) {
+		return ui.RightToLeft
+	}
+	return ui.LeftToRight
+}
+
+// applyLanguageDirection lays the window's root element out in the direction its
+// language reads. It must run before the view builds any child, so every element
+// (and every popup attached to it) inherits the direction.
+func applyLanguageDirection(c *ui.Context, lang string) ui.Direction {
+	dir := lobeLangDirection(lang)
+	if c != nil {
+		c.Root().Direction(dir)
+	}
+	return dir
+}
+
+// lobeApplyLangDirection is applyLanguageDirection under the Lobe-prefixed name
+// used by the window wrappers, so a language change reaches every window.
+func lobeApplyLangDirection(c *ui.Context, lang string) ui.Direction {
+	return applyLanguageDirection(c, lang)
 }
 
 // lobeActionIcon renders a compact Lobe ActionIcon (28x28) suitable for window titlebars and toolbars.
@@ -80,7 +109,7 @@ func lobeMenuButton(c *ui.Context, label, a11yLabel, tooltip string, active bool
 	b := action.StyleButton(c, ui.ButtonBase(c), "", action.ButtonProps{
 		Variant: variant,
 		Size:    theme.Small,
-	}).PaddingX(7).Gap(4).MaxWidth(156)
+	}).PaddingX(7).Gap(4).MaxWidth(124)
 	if a11yLabel != "" {
 		b.Label(a11yLabel)
 	}
@@ -101,25 +130,54 @@ func lobeMenuButton(c *ui.Context, label, a11yLabel, tooltip string, active bool
 
 // lobeToolbarSearch renders a Lobe SearchBar inside a shrinkable width-bounded wrapper for toolbars.
 func lobeToolbarSearch(c *ui.Context, query *string, placeholder, label string, w, minW float32) {
+	lobeToolbarSearchWithShortcut(c, query, placeholder, label, "", w, minW)
+}
+
+// lobeToolbarSearchWithShortcut renders a Lobe SearchBar that focuses itself from anywhere in the
+// window on shortKey (as display.Hotkey takes it, "mod+f"), showing the tag while it stays empty.
+func lobeToolbarSearchWithShortcut(c *ui.Context, query *string, placeholder, label, shortKey string, w, minW float32) ui.Element {
+	var in ui.Element
 	ui.Column(c).Width(w).MinWidth(minW).Shrink(1).Children(func() {
-		field.SearchBar(c, query, field.SearchBarProps{
+		in = field.SearchBar(c, query, field.SearchBarProps{
 			Placeholder: placeholder,
+			ShortKey:    shortKey,
 			Variant:     field.InputFilled,
 			Size:        theme.Small,
 		}).Label(label)
 	})
+	return in
+}
+
+// lobeFieldColumn starts the wrapper of a Lobe field: full width unless width says otherwise, and
+// disabled as a whole when disabled so its hover border and I-beam cursor never answer.
+func lobeFieldColumn(c *ui.Context, width float32, disabled bool) ui.Element {
+	col := ui.Column(c)
+	if width > 0 {
+		col.Width(width)
+	} else {
+		col.FillWidth()
+	}
+	if !disabled {
+		return col
+	}
+	// Disabled alone dims to half; show the field at 65% instead, so it still reads as unavailable
+	// without turning illegible, and swap the text input's I-beam for the arrow.
+	return col.Disabled(true).DimDisabled(false).Opacity(0.65).Cursor(ui.CursorDefault)
 }
 
 // lobeInput renders a full-width Lobe outlined text input.
 func lobeInput(c *ui.Context, value *string, placeholder string, disabled, invalid bool) ui.Element {
 	var in ui.Element
-	ui.Column(c).FillWidth().Children(func() {
+	lobeFieldColumn(c, 0, disabled).Children(func() {
 		in = field.Input(c, value, field.InputProps{
 			Variant:     field.InputOutlined,
 			Size:        theme.Middle,
 			Placeholder: placeholder,
 			Invalid:     invalid,
-		}).Disabled(disabled)
+		}).Disabled(disabled).DimDisabled(!disabled)
+		if disabled {
+			in.Cursor(ui.CursorDefault)
+		}
 	})
 	return in
 }
@@ -127,13 +185,16 @@ func lobeInput(c *ui.Context, value *string, placeholder string, disabled, inval
 // lobePasswordInput renders a full-width Lobe password input with visibility toggle.
 func lobePasswordInput(c *ui.Context, value *string, placeholder string, disabled, invalid bool) ui.Element {
 	var in ui.Element
-	ui.Column(c).FillWidth().Children(func() {
+	lobeFieldColumn(c, 0, disabled).Children(func() {
 		in = field.InputPassword(c, value, field.InputProps{
 			Variant:     field.InputOutlined,
 			Size:        theme.Middle,
 			Placeholder: placeholder,
 			Invalid:     invalid,
-		}).Disabled(disabled)
+		}).Disabled(disabled).DimDisabled(!disabled)
+		if disabled {
+			in.Cursor(ui.CursorDefault)
+		}
 	})
 	return in
 }
@@ -141,14 +202,17 @@ func lobePasswordInput(c *ui.Context, value *string, placeholder string, disable
 // lobeTextArea renders a full-width Lobe outlined text area.
 func lobeTextArea(c *ui.Context, value *string, placeholder string, minRows, maxRows int, disabled, invalid bool) ui.Element {
 	var area ui.Element
-	ui.Column(c).FillWidth().Children(func() {
+	lobeFieldColumn(c, 0, disabled).Children(func() {
 		area = field.TextArea(c, value, field.TextAreaProps{
 			Variant:     field.InputOutlined,
 			Placeholder: placeholder,
 			MinRows:     minRows,
 			MaxRows:     maxRows,
 			Invalid:     invalid,
-		}).Disabled(disabled)
+		}).Disabled(disabled).DimDisabled(!disabled)
+		if disabled {
+			area.Cursor(ui.CursorDefault)
+		}
 	})
 	return area
 }
@@ -156,20 +220,28 @@ func lobeTextArea(c *ui.Context, value *string, placeholder string, minRows, max
 // lobeNumberInput renders a compact Lobe InputNumber and returns true if *value changed this frame.
 // Stepper controls are hidden when disabled, and NaN/Inf inputs are rejected so persisted JSON stays valid.
 func lobeNumberInput(c *ui.Context, value *float64, minVal, maxVal, step float64, disabled bool) bool {
+	return lobeNumberInputSized(c, value, minVal, maxVal, step, 116, disabled)
+}
+
+// lobeNumberInputSized is lobeNumberInput at width, for the narrow two-column config forms: 0 fills it.
+func lobeNumberInputSized(c *ui.Context, value *float64, minVal, maxVal, step float64, width float32, disabled bool) bool {
 	prev := *value
 	if math.IsNaN(prev) || math.IsInf(prev, 0) {
 		prev = minVal
 		*value = prev
 	}
-	ui.Column(c).Width(116).Children(func() {
-		field.InputNumber(c, value, field.InputNumberProps{
+	lobeFieldColumn(c, width, disabled).Children(func() {
+		in := field.InputNumber(c, value, field.InputNumberProps{
 			Min:        minVal,
 			Max:        maxVal,
 			Step:       step,
 			NoControls: disabled,
 			Variant:    field.InputOutlined,
 			Size:       theme.Middle,
-		}).Disabled(disabled)
+		}).Disabled(disabled).DimDisabled(!disabled)
+		if disabled {
+			in.Cursor(ui.CursorDefault)
+		}
 	})
 	if disabled {
 		*value = prev
@@ -219,12 +291,24 @@ func lobeSelectString(c *ui.Context, selected *string, options []string, width f
 
 // lobeModal wraps MyGo's synchronous Modal overlay with Lobe UI's elevated surface, border, and 12px radius.
 func lobeModal(c *ui.Context, open *bool, fn func()) ui.Element {
+	if open == nil {
+		return ui.Element{}
+	}
 	tk := lobeTokens(c)
 	m := ui.Modal(c, open, fn)
 	if *open {
 		m.Background(tk.BgElevated).Border(1, tk.Border).Radius(tk.BorderRadiusLG).Padding(18, 20)
 	}
 	return m
+}
+
+// lobeModalKeyed is lobeModal with a stable key, keying the modal only while it is open: a closed
+// modal hands MyGo no element, so its key would otherwise be claimed by the next sibling built.
+func lobeModalKeyed(c *ui.Context, key string, open *bool, fn func()) ui.Element {
+	if open == nil || !*open {
+		return ui.Element{}
+	}
+	return lobeModal(c.Key(key), open, fn)
 }
 
 // lobeModalHeader renders a clean Lobe modal title row with optional loading spinner and close button.
@@ -276,7 +360,7 @@ func lobeSettingsGroup(c *ui.Context, title string, body func()) {
 	tk := lobeTokens(c)
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		if title != "" {
-			ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(tk.TextDescription).Margin(0, 0, 0, 4)
+			ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(tk.TextDescription).Margin(0, 0, 0, 12)
 		}
 		layout.Block(c, layout.BlockProps{
 			Variant: layout.BlockOutlined,
@@ -325,7 +409,7 @@ func lobeSettingsSwitchRow(c *ui.Context, key, label, desc string, val *bool, sh
 		if lblBtn.Clicked() {
 			*val = !*val
 		}
-		choice.Switch(c.Key(key), val, choice.SwitchProps{})
+		choice.Switch(c.Key(key), val, choice.SwitchProps{}).Label(label)
 	})
 	return *val != prev
 }
@@ -352,7 +436,8 @@ func lobeSettingsLinkRow(c *ui.Context, key, label, desc, value string, showDivi
 			}
 		})
 		if value != "" {
-			ui.Text(c, value).FontSize(12.5).TextColor(tk.TextDescription).SingleLine()
+			ui.Text(c, value).FontSize(12.5).TextColor(tk.TextDescription).SingleLine().
+				MaxWidth(160).MinWidth(0).Shrink(1)
 		}
 		ui.Icon(c, lucide.ChevronRight()).FontSize(14).TextColor(tk.TextQuaternary)
 	})
@@ -362,11 +447,15 @@ func lobeSettingsLinkRow(c *ui.Context, key, label, desc, value string, showDivi
 // lobeSettingsNavRow renders an APTV-style rich icon-badge row in the Settings window sidebar.
 func lobeSettingsNavRow(c *ui.Context, key string, icon *ui.SVG, badgeBg ui.Color, title, subtitle string, active, danger bool) bool {
 	tk := lobeTokens(c)
-	btn := ui.ButtonBase(c.Key(key)).Row().FillWidth().Padding(7, 10).AlignItems(ui.Center).Justify(ui.Start).Gap(10).
+	btn := ui.ButtonBase(c.Key(key)).Row().FillWidth().Padding(6, 10).AlignItems(ui.Center).Justify(ui.Start).Gap(10).
 		Radius(tk.BorderRadius).Cursor(ui.CursorPointer).Label(title)
+	// The active row uses the native Lobe/macOS selection fill, not the brand color: every badge keeps
+	// its own hue, and the title stays legible in both appearances.
 	switch {
+	case active && btn.Pressed():
+		btn.Background(tk.Fill)
 	case active:
-		btn.Background(tk.Primary)
+		btn.Background(tk.FillSecondary)
 	case btn.Pressed():
 		btn.Background(tk.Fill)
 	case btn.Hovered():
@@ -375,19 +464,21 @@ func lobeSettingsNavRow(c *ui.Context, key string, icon *ui.SVG, badgeBg ui.Colo
 	btn.Children(func() {
 		iconBg := badgeBg
 		iconFg := ui.Hex("#FFFFFF")
-		ui.Box(c).Size(28, 28).Radius(7).Center().Shrink(0).Background(iconBg).Children(func() {
-			ui.Icon(c, icon).FontSize(15).TextColor(iconFg)
+		ui.Box(c).Size(24, 24).Radius(6).Center().Shrink(0).Background(iconBg).Children(func() {
+			ui.Icon(c, icon).FontSize(14).TextColor(iconFg)
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 			titleColor := tk.Text
+			weight := 500
 			subColor := tk.TextDescription
 			if active {
-				titleColor = tk.PrimaryForeground
-				subColor = tk.PrimaryForeground.Alpha(0.82)
-			} else if danger {
+				titleColor = tk.TextHeading
+				weight = 600
+			}
+			if danger {
 				titleColor = tk.Error
 			}
-			ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(titleColor).SingleLine()
+			ui.Text(c, title).FontSize(13).FontWeight(weight).TextColor(titleColor).SingleLine()
 			if subtitle != "" {
 				ui.Text(c, subtitle).FontSize(10.5).TextColor(subColor).SingleLine()
 			}

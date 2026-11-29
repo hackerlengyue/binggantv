@@ -1,0 +1,854 @@
+package subtitle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+)
+
+// Punctuation restoration mirrors APTV Ch. 8.2: an optional
+// sherpa-onnx-punct-ct-transformer model restores CJK/English punctuation, and
+// a deterministic local fallback keeps captions readable when the model (or the
+// sherpa-onnx-offline-punctuation CLI) is not installed.
+var (
+	// ErrPunctuationModelMissing reports that the punctuation model is not installed.
+	ErrPunctuationModelMissing = errors.New("标点恢复模型未安装")
+	// ErrPunctuationCreationFailed reports that the punctuation restorer could not be created.
+	ErrPunctuationCreationFailed = errors.New("标点恢复初始化失败")
+)
+
+const (
+	punctuationModelID        = "punctuation"
+	punctuationModelName      = "Punctuation (ZH/EN)"
+	punctuationModelLanguage  = "zh-en"
+	punctuationModelRuntime   = "offline"
+	punctuationModelDirectory = "sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
+	punctuationCLIName        = "sherpa-onnx-offline-punctuation"
+
+	// punctuationCLITimeout bounds a single external restoration so a hung
+	// helper can never stall live caption delivery.
+	punctuationCLITimeout = 2 * time.Second
+)
+
+// Package-level hooks for deterministic resolution-cache tests.
+var (
+	// punctuationResolveTTL bounds how long a resolved helper binary and model
+	// file pair is reused before the filesystem/PATH is consulted again.
+	punctuationResolveTTL = 30 * time.Second
+	punctuationNowFn      = time.Now
+)
+
+// PunctuationModelSpec describes the optional punctuation model. Download it
+// with DownloadASRModel(ctx, client, PunctuationModelSpec(), modelDir) and
+// remove it with DeletePunctuationModelIn.
+func PunctuationModelSpec() ASRModelSpec {
+	spec := ASRModelSpec{
+		ID:          punctuationModelID,
+		Name:        punctuationModelName,
+		Language:    punctuationModelLanguage,
+		Runtime:     punctuationModelRuntime,
+		DownloadURL: asrModelCDN + punctuationModelDirectory + ".tar.bz2",
+	}
+	if dir, _, _, ok := NewPunctuationRestorer("", "").installation(); ok {
+		spec.Installed = true
+		spec.LocalPath = dir
+	}
+	return spec
+}
+
+// PunctuationRestorer restores terminal punctuation on finalized captions. It
+// never fails hard: when neither the model nor the helper binary is available
+// it applies a deterministic CJK/English fallback. The zero value is not
+// usable; construct it with NewPunctuationRestorer.
+type PunctuationRestorer struct {
+	modelDir string
+	binPath  string
+
+	cacheMu sync.Mutex
+	cache   punctuationCLIInvocation
+}
+
+// punctuationCLIInvocation is a cached (binary, model) lookup. Failures are
+// cached as well so a missing helper or model costs one lookup per
+// punctuationResolveTTL instead of one per finalized caption.
+type punctuationCLIInvocation struct {
+	bin, model string
+	ok         bool
+	checked    time.Time
+}
+
+// NewPunctuationRestorer creates a restorer for modelDir (falling back to
+// KANKAN_ASR_MODEL_DIR or the user's kankan/asr-models directory when empty)
+// and an optional explicit sherpa-onnx-offline-punctuation binary.
+func NewPunctuationRestorer(modelDir, binPath string) *PunctuationRestorer {
+	return &PunctuationRestorer{
+		modelDir: strings.TrimSpace(modelDir),
+		binPath:  strings.TrimSpace(binPath),
+	}
+}
+
+// ModelInstalled reports whether the punctuation model files exist under the
+// configured model directory.
+func (r *PunctuationRestorer) ModelInstalled() bool {
+	_, _, _, ok := r.installation()
+	return ok
+}
+
+// Validate returns ErrPunctuationModelMissing when the model is absent.
+func (r *PunctuationRestorer) Validate() error {
+	if r.ModelInstalled() {
+		return nil
+	}
+	return ErrPunctuationModelMissing
+}
+
+// Restore cleans text and adds terminal punctuation to finalized captions.
+// Partial updates (final == false) are only normalized: pressing a period onto
+// a growing ASR partial would flicker. Finalized chunks first try the local
+// sherpa-onnx-offline-punctuation helper (bounded to punctuationCLITimeout and
+// cancellable through ctx) and otherwise use the deterministic fallback.
+func (r *PunctuationRestorer) Restore(ctx context.Context, text string, final bool) string {
+	clean := normalizeCaptionText(text)
+	if clean == "" {
+		return ""
+	}
+	if hasTerminalPunctuation(clean) {
+		return clean
+	}
+	if !final {
+		return clean
+	}
+	if restored, ok := r.restoreWithCLI(ctx, clean); ok {
+		if restored = normalizeCaptionText(restored); restored != "" {
+			clean = restored
+			if hasTerminalPunctuation(clean) {
+				return clean
+			}
+		}
+	}
+	out := punctuateFallback(clean)
+	if out == "" {
+		// A punctuation-only final (for example "，") trims to nothing in the
+		// fallback. Return the recognized text instead of an empty caption:
+		// callers rely on Restore to finalize the active partial and reset
+		// their stabilizer, which never happens for a dropped line.
+		return clean
+	}
+	return out
+}
+
+// restoreWithCLI invokes sherpa-onnx-offline-punctuation when both the model
+// and the helper binary are present. The resolved paths are cached for
+// punctuationResolveTTL so per-sentence restoration never re-walks the model
+// directory or PATH. Every failure path returns ok == false so the caller
+// falls back to the deterministic punctuator.
+func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, text string) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	bin, modelPath, ok := r.invocation()
+	if !ok {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false
+	}
+	// sherpa-onnx-offline-punctuation parses "--name=value" options and takes
+	// the text as its positional argument. A positional value starting with "-"
+	// would be mistaken for an unknown option, so such captions fall back to
+	// the deterministic punctuator instead of risking a parse error.
+	if strings.HasPrefix(text, "-") {
+		return "", false
+	}
+	runCtx, cancel := context.WithTimeout(ctx, punctuationCLITimeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, bin, "--ct-transformer="+modelPath, text)
+	configureSubprocess(cmd)
+	// Keep helper output bounded: a runaway process cannot balloon caption
+	// memory or starve live delivery.
+	const maxOutput = 1 << 20
+	var stdout limitedCommandOutput
+	stdout.limit = maxOutput
+	cmd.Stdout = &stdout
+	cmd.Stderr = io.Discard
+	if err := runSubprocess(cmd); err != nil {
+		return "", false
+	}
+	if stdout.overflow {
+		return "", false
+	}
+	out := normalizeCaptionText(lastMeaningfulLine(stdout.String()))
+	if out == "" || !sameCaptionContent(out, text) {
+		return "", false
+	}
+	return out, true
+}
+
+// invocation returns the helper binary together with the model weight path,
+// reusing a previous resolution for punctuationResolveTTL.
+func (r *PunctuationRestorer) invocation() (bin, modelPath string, ok bool) {
+	now := punctuationNowFn()
+	r.cacheMu.Lock()
+	cached := r.cache
+	r.cacheMu.Unlock()
+	if !cached.checked.IsZero() && now.Sub(cached.checked) < punctuationResolveTTL {
+		return cached.bin, cached.model, cached.ok
+	}
+	_, modelPath, _, ok = r.installation()
+	bin = ""
+	if ok {
+		if p, err := lookPathOrStandardPaths(r.cliName()); err == nil {
+			bin = p
+		} else {
+			ok = false
+		}
+	}
+	r.cacheMu.Lock()
+	r.cache = punctuationCLIInvocation{bin: bin, model: modelPath, ok: ok, checked: now}
+	r.cacheMu.Unlock()
+	return bin, modelPath, ok
+}
+
+func (r *PunctuationRestorer) cliName() string {
+	if r != nil && r.binPath != "" {
+		return r.binPath
+	}
+	return punctuationCLIName
+}
+
+// installation returns the directory holding the punctuation model together
+// with its weight and optional sidecar vocabulary files.
+func (r *PunctuationRestorer) installation() (string, string, string, bool) {
+	if r == nil {
+		return "", "", "", false
+	}
+	base := asrModelDir(r.modelDir)
+	if base == "" {
+		return "", "", "", false
+	}
+	for _, candidate := range punctuationModelDirs(base) {
+		if dir, modelPath, vocabPath, ok := punctuationFilesIn(candidate); ok {
+			return dir, modelPath, vocabPath, true
+		}
+	}
+	return "", "", "", false
+}
+
+// punctuationModelDirs lists candidate model directories in lookup order,
+// covering versioned installs (.active pointer and .vNNN siblings) used by
+// DownloadASRModel as well as manually extracted archives.
+func punctuationModelDirs(base string) []string {
+	var dirs []string
+	seen := map[string]struct{}{}
+	add := func(path string) {
+		path = canonicalPath(path)
+		if path == "" || path == string(filepath.Separator) {
+			return
+		}
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		dirs = append(dirs, path)
+	}
+	if active, err := os.ReadFile(filepath.Join(base, punctuationModelDirectory+".active")); err == nil {
+		name := strings.TrimSpace(string(active))
+		if name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`+"\x00") {
+			add(filepath.Join(base, name))
+		}
+	}
+	add(filepath.Join(base, punctuationModelDirectory))
+	add(filepath.Join(base, punctuationModelID))
+	if entries, err := os.ReadDir(base); err == nil {
+		prefix := punctuationModelDirectory + ".v"
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
+				add(filepath.Join(base, entry.Name()))
+			}
+		}
+	}
+	// Some users extract the archive contents directly into the model root.
+	add(base)
+	return dirs
+}
+
+// punctuationFilesIn verifies that dir contains a usable CT-transformer model.
+// The vocabulary advertised in the model directory name is embedded in the ONNX
+// graph, so a sidecar vocabulary is optional: tokens.json, bpe.vocab, or
+// vocab.txt are returned when present, and an empty vocabulary path is a valid
+// installation (the real sherpa-onnx-punct-ct-transformer archive ships only
+// model.int8.onnx and tokens.json).
+func punctuationFilesIn(dir string) (string, string, string, bool) {
+	modelPath, vocabPath, _, ok := punctuationModelFilesIn(dir)
+	if !ok {
+		return "", "", "", false
+	}
+	return dir, modelPath, vocabPath, true
+}
+
+// punctuationModelFilesIn is the single flat-install classifier shared by
+// discovery (punctuationFilesIn, used by installation/ModelInstalled) and
+// deletion (DeletePunctuationModelIn). It reports the CT-transformer weight,
+// the first sidecar vocabulary, and every model file (weight plus sidecars)
+// that sits directly inside dir.
+//
+// A directory whose flat files match an ASR model layout is never a punctuation
+// install: ASR archives ship tokens.txt with model.int8.onnx (CTC, SenseVoice,
+// Paraformer), encoder/decoder/joiner ONNX weights (transducers), Whisper
+// model.bin/model.pt/ggml-*.bin weights, or a name matching a built-in ASR
+// spec. Treating any of those as punctuation would both misreport installation
+// and make DeletePunctuationModelIn remove files that belong to an ASR model.
+func punctuationModelFilesIn(dir string) (string, string, []string, bool) {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return "", "", nil, false
+	}
+	if isBuiltinASRDirectoryName(filepath.Base(dir)) {
+		return "", "", nil, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", "", nil, false
+	}
+	regular := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !regularModelFile(filepath.Join(dir, name)) {
+			continue
+		}
+		regular[strings.ToLower(name)] = name
+	}
+	if flatASRFileLayout(regular) {
+		return "", "", nil, false
+	}
+	modelPath := ""
+	var files []string
+	for _, name := range []string{"model.int8.onnx", "model.onnx"} {
+		actual, ok := regular[name]
+		if !ok {
+			continue
+		}
+		path := filepath.Join(dir, actual)
+		if modelPath == "" {
+			modelPath = path
+		}
+		// Every recognized weight is part of the installation, so deleting the
+		// install can never leave a second weight behind that discovery would
+		// immediately report as installed again.
+		files = append(files, path)
+	}
+	if modelPath == "" {
+		return "", "", nil, false
+	}
+	vocabPath := ""
+	for _, name := range []string{"tokens.json", "bpe.vocab", "vocab.txt"} {
+		actual, ok := regular[name]
+		if !ok {
+			continue
+		}
+		path := filepath.Join(dir, actual)
+		if vocabPath == "" {
+			vocabPath = path
+		}
+		files = append(files, path)
+	}
+	return modelPath, vocabPath, files, true
+}
+
+// flatASRFileLayout reports whether the regular files directly inside a
+// directory match a known ASR model layout. Punctuation CT-transformer installs
+// ship model.int8.onnx plus an optional tokens.json/bpe.vocab/vocab.txt; ASR
+// models add ASR token tables (tokens.txt, tiny.en-tokens.txt) and
+// encoder/decoder/joiner or Whisper weights.
+func flatASRFileLayout(files map[string]string) bool {
+	for name := range files {
+		switch name {
+		case "am.mvn", "model.bin", "model.pt":
+			return true
+		}
+		switch {
+		case strings.HasSuffix(name, "tokens.txt"),
+			strings.HasSuffix(name, ".pt"),
+			strings.HasPrefix(name, "ggml-") && strings.HasSuffix(name, ".bin"):
+			return true
+		}
+		if !strings.HasSuffix(name, ".onnx") {
+			continue
+		}
+		for _, role := range []string{"encoder", "decoder", "joiner"} {
+			if strings.Contains(name, role) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBuiltinASRDirectoryName reports whether name matches a built-in ASR model
+// spec (its stable ID or its download directory). Such a directory is an ASR
+// install no matter which files it currently holds.
+func isBuiltinASRDirectoryName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	for _, model := range builtinASRModels {
+		if strings.EqualFold(name, model.id) || strings.EqualFold(name, model.directory) {
+			return true
+		}
+	}
+	return false
+}
+
+// DeletePunctuationModel removes the punctuation model from the directory
+// selected by KANKAN_ASR_MODEL_DIR or the user's kankan/asr-models
+// configuration directory. It is idempotent when the model is not installed.
+func DeletePunctuationModel() error {
+	return DeletePunctuationModelIn("")
+}
+
+// punctuationRootModelFiles lists the files of a flat punctuation install that
+// was extracted directly into the ASR model root. It reuses the discovery
+// classifier (punctuationModelFilesIn), so every flat installation reported as
+// installed is removable by DeletePunctuationModelIn, while a flat ASR model
+// (tokens.txt plus ASR weights) is never listed and never touched.
+func punctuationRootModelFiles(base string) []string {
+	_, _, files, ok := punctuationModelFilesIn(base)
+	if !ok {
+		return nil
+	}
+	return files
+}
+
+// DeletePunctuationModelIn removes the punctuation model (including versioned
+// installs, the active pointer, and legacy flat files in the ASR root) from
+// modelDir. It never deletes the model root itself, never touches other ASR
+// model directories, and refuses unsafe paths.
+func DeletePunctuationModelIn(modelDir string) error {
+	rawBase := strings.TrimSpace(asrModelDir(modelDir))
+	if rawBase == "" {
+		return errors.New("cannot determine ASR model directory")
+	}
+	rawClean := filepath.Clean(rawBase)
+	if rawClean == "." || rawClean == string(filepath.Separator) || filepath.Dir(rawClean) == rawClean {
+		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
+	}
+	cleanBase := canonicalPath(rawClean)
+	if cleanBase == "" || cleanBase == string(filepath.Separator) || filepath.Dir(cleanBase) == cleanBase {
+		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
+	}
+
+	asrDirMu.Lock()
+
+	if _, err := os.Stat(cleanBase); errors.Is(err, os.ErrNotExist) {
+		asrDirMu.Unlock()
+		return nil
+	} else if err != nil {
+		asrDirMu.Unlock()
+		return err
+	}
+
+	seen := map[string]struct{}{}
+	var targets []string
+	addTarget := func(path string) {
+		path = canonicalPath(path)
+		if !isSafeChildPath(cleanBase, path) {
+			return
+		}
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		targets = append(targets, path)
+	}
+
+	ptrPath := filepath.Join(cleanBase, punctuationModelDirectory+".active")
+	if b, err := os.ReadFile(ptrPath); err == nil {
+		activeName := strings.TrimSpace(string(b))
+		if activeName != "" && activeName != "." && activeName != ".." &&
+			(activeName == punctuationModelDirectory || strings.HasPrefix(activeName, punctuationModelDirectory+".v")) &&
+			!strings.ContainsAny(activeName, `/\`+"\x00") {
+			addTarget(filepath.Join(cleanBase, activeName))
+		}
+	}
+	if isSafeChildPath(cleanBase, ptrPath) {
+		if err := os.Remove(ptrPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			asrDirMu.Unlock()
+			return fmt.Errorf("remove punctuation model pointer %q: %w", ptrPath, err)
+		}
+	}
+
+	addTarget(filepath.Join(cleanBase, punctuationModelDirectory))
+	addTarget(filepath.Join(cleanBase, punctuationModelID))
+	if entries, err := os.ReadDir(cleanBase); err == nil {
+		prefix := punctuationModelDirectory + ".v"
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), prefix) {
+				addTarget(filepath.Join(cleanBase, entry.Name()))
+			}
+		}
+	}
+	// Legacy installs extracted the archive flat into the ASR root. Remove the
+	// named model files only; the root itself and sibling model directories
+	// stay untouched.
+	for _, path := range punctuationRootModelFiles(cleanBase) {
+		addTarget(path)
+	}
+
+	var firstErr error
+	var reaps []string
+	for _, candidate := range targets {
+		info, err := os.Lstat(candidate)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("stat punctuation model path %q: %w", candidate, err)
+			}
+			continue
+		}
+		if info.IsDir() {
+			// Rename the live path away under the lock so a concurrent
+			// reinstall can never be deleted by the removal below.
+			if reapPath, ok := vacateASRPathLocked(candidate); ok {
+				reaps = append(reaps, reapPath)
+				delete(asrDeferredCleanup, candidate)
+				continue
+			}
+		}
+		var rmErr error
+		if info.IsDir() {
+			rmErr = removeTombstonedDir(candidate)
+		} else {
+			rmErr = asrRemoveFn(candidate)
+		}
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("remove punctuation model path %q: %w", candidate, rmErr)
+			}
+			continue
+		}
+		if !pathExistsLstat(candidate) {
+			removeRegularFileIfPresent(candidate + asrDeletePendingMarker)
+		}
+	}
+	asrDirMu.Unlock()
+	for _, reapPath := range reaps {
+		reapASRDir(reapPath)
+	}
+	return firstErr
+}
+
+// normalizeCaptionText trims and collapses whitespace and tidies spacing
+// around CJK punctuation and between CJK characters.
+func normalizeCaptionText(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	pendingSpace := false
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			pendingSpace = b.Len() > 0
+			continue
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(tidyCJKPunctuation(b.String()))
+}
+
+// tidyCJKPunctuation removes spaces that would look wrong in CJK text:
+// between two CJK characters, before CJK punctuation, and after CJK
+// punctuation. Latin word spacing is preserved.
+func tidyCJKPunctuation(text string) string {
+	runes := []rune(text)
+	out := make([]rune, 0, len(runes))
+	for i, r := range runes {
+		if r != ' ' {
+			out = append(out, r)
+			continue
+		}
+		if len(out) == 0 {
+			continue
+		}
+		var next rune
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		prev := out[len(out)-1]
+		if out[len(out)-1] == ' ' {
+			continue
+		}
+		if isCJKPunctuation(prev) || isCJKPunctuation(next) || (isNoSpaceCJK(prev) && isNoSpaceCJK(next)) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}
+
+// isNoSpaceCJK reports whether r belongs to a script that does not separate
+// words with spaces. Hangul is intentionally excluded because Korean does.
+func isNoSpaceCJK(r rune) bool {
+	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r)
+}
+
+// isCJKPunctuation covers CJK and full-width punctuation plus curly quotes.
+func isCJKPunctuation(r rune) bool {
+	switch r {
+	case '，', '。', '、', '；', '：', '？', '！', '（', '）', '【', '】', '《', '》',
+		'「', '」', '『', '』', '“', '”', '‘', '’', '…', '—', '～', '·':
+		return true
+	}
+	if r >= 0xFF00 && r <= 0xFFEF { // full-width forms
+		return unicode.IsPunct(r)
+	}
+	return false
+}
+
+// terminalPunctuation is the set that ends a complete caption.
+func isTerminalPunctuation(r rune) bool {
+	switch r {
+	case '。', '？', '！', '?', '!', '.', '…':
+		return true
+	}
+	return false
+}
+
+// closingPunctuation may follow a terminal mark and still end the sentence.
+func isClosingMark(r rune) bool {
+	switch r {
+	case '”', '’', '"', '\'', ')', '）', ']', '】', '》', '」', '』':
+		return true
+	}
+	return false
+}
+
+// hasTerminalPunctuation reports whether text already ends a sentence,
+// ignoring trailing closing quotes/brackets.
+func hasTerminalPunctuation(text string) bool {
+	runes := []rune(strings.TrimSpace(text))
+	for i := len(runes) - 1; i >= 0; i-- {
+		if isClosingMark(runes[i]) {
+			continue
+		}
+		return isTerminalPunctuation(runes[i])
+	}
+	return false
+}
+
+// punctuateFallback adds a natural terminal mark to a finalized caption.
+func punctuateFallback(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" || hasTerminalPunctuation(text) {
+		return text
+	}
+	text = strings.TrimRight(text, "，、；：,;:—-– ")
+	if text == "" {
+		return ""
+	}
+	cjk := containsNoSpaceCJK(text)
+	question := isInterrogativeCaption(text, cjk)
+	if !cjk {
+		text = capitalizeFirstLatin(text)
+	}
+	switch {
+	case question && cjk:
+		return text + "？"
+	case question:
+		return text + "?"
+	case cjk:
+		return text + "。"
+	default:
+		return text + "."
+	}
+}
+
+func containsNoSpaceCJK(text string) bool {
+	for _, r := range text {
+		if isNoSpaceCJK(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInterrogativeCaption applies lightweight cue detection so finalized
+// captions receive a question mark instead of a period.
+func isInterrogativeCaption(text string, cjk bool) bool {
+	if cjk {
+		trimmed := strings.TrimRight(text, "，、；：,;:—-– ？！?!.…")
+		for _, suffix := range []string{"吗", "呢"} {
+			if strings.HasSuffix(trimmed, suffix) {
+				return true
+			}
+		}
+		for _, cue := range []string{
+			"什么", "为什么", "怎么", "怎样", "如何", "哪里", "哪儿", "谁",
+			"多少", "多久", "多大", "是否", "是不是", "有没有", "能不能",
+			"可不可以", "对不对", "好不好", "行不行", "要不要", "会不会",
+			"几时", "何时", "为何", "哪一", "哪天", "哪些",
+		} {
+			if strings.Contains(trimmed, cue) {
+				return true
+			}
+		}
+		return false
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(text))
+	words := strings.FieldsFunc(lower, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\''
+	})
+	if len(words) == 0 {
+		return false
+	}
+	if len(words) >= 2 {
+		switch words[0] + " " + words[1] {
+		case "is it", "are you", "are there", "do you", "does it", "did you",
+			"can you", "could you", "would you", "will you", "have you",
+			"has it", "how many", "how much", "how long", "how old",
+			"what is", "where is", "who is", "why is":
+			return true
+		}
+	}
+	switch words[0] {
+	case "what", "what's", "why", "who", "whom", "whose", "where", "where's",
+		"when", "when's", "how", "how's", "which",
+		"is", "are", "am", "was", "were", "do", "does", "did",
+		"can", "could", "should", "would", "will", "shall", "may", "might", "must":
+		return true
+	}
+	return false
+}
+
+// capitalizeFirstLatin uppercases the first letter of a Latin sentence. Text
+// that starts with a digit or symbol is left untouched.
+func capitalizeFirstLatin(text string) string {
+	runes := []rune(text)
+	for i, r := range runes {
+		switch {
+		case r == ' ' || r == '"' || r == '\'' || r == '“' || r == '‘' || r == '(' || r == '[':
+			continue
+		case unicode.IsLetter(r):
+			upper := unicode.ToUpper(r)
+			if upper != r {
+				runes[i] = upper
+			}
+			return string(runes)
+		default:
+			return text
+		}
+	}
+	return text
+}
+
+// lastMeaningfulLine returns the last non-empty line of CLI output.
+func lastMeaningfulLine(out string) string {
+	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+// isRestorablePunctuation reports whether r is a mark the punctuation model may
+// legitimately add, remove, or normalize. Meaning-bearing symbols (%, $, +, -,
+// /, =, @, #, &, *, currency signs, ...) are deliberately excluded so the
+// output guard can reject content edits such as "50%" -> "50".
+func isRestorablePunctuation(r rune) bool {
+	switch r {
+	case ',', '.', '?', '!', ':', ';',
+		'"', '\'', '(', ')', '[', ']':
+		// ASCII punctuation that only groups or ends sentences.
+	case '，', '。', '、', '；', '：', '？', '！',
+		'“', '”', '‘', '’', '（', '）', '【', '】', '《', '》',
+		'「', '」', '『', '』', '…', '—', '–', '～', '·':
+		// CJK/full-width sentence punctuation and quotes.
+	default:
+		return false
+	}
+	return true
+}
+
+// captionContentKey reduces caption text to its meaning-bearing content:
+// letters, digits, and meaning-bearing symbols survive; restorable sentence
+// punctuation is dropped; and spaces between content runs are preserved. That
+// makes "a part" different from "apart" (word boundary) and "50%" different
+// from "50" (symbol), while a genuine punctuation insertion such as
+// "你好，世界。" vs "你好世界" or "hello, world" vs "hello world" still matches.
+// A decimal point or thousands separator immediately flanked by ASCII digits
+// survives too, so "3.14" and "314" (or "1,000" and "1000") never compare equal.
+func captionContentKey(text string) (string, bool) {
+	runes := []rune(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	space := false
+	for i, r := range runes {
+		if unicode.IsSpace(r) {
+			if b.Len() > 0 {
+				space = true
+			}
+			continue
+		}
+		if isRestorablePunctuation(r) && !isNumericSeparatorAt(runes, i) {
+			continue
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String(), b.Len() > 0
+}
+
+// isNumericSeparatorAt reports whether runes[i] is a '.' or ',' that sits
+// directly between two ASCII digits and therefore belongs to a numeric token
+// (3.14, 1,000). Dropping such a mark would change the recognized value.
+func isNumericSeparatorAt(runes []rune, i int) bool {
+	if i <= 0 || i+1 >= len(runes) {
+		return false
+	}
+	switch runes[i] {
+	case '.', ',':
+	default:
+		return false
+	}
+	return isASCIIDigit(runes[i-1]) && isASCIIDigit(runes[i+1])
+}
+
+func isASCIIDigit(r rune) bool {
+	return r >= '0' && r <= '9'
+}
+
+// sameCaptionContent guards against helper output that changed the recognized
+// words or symbols instead of only adding punctuation.
+func sameCaptionContent(candidate, original string) bool {
+	a, aOK := captionContentKey(candidate)
+	b, bOK := captionContentKey(original)
+	return aOK && bOK && a == b
+}

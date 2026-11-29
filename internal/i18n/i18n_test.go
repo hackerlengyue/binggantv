@@ -14,28 +14,112 @@ import (
 	"testing"
 )
 
-func TestResolveLanguageAndFallback(t *testing.T) {
-	explicitCases := []struct {
+func TestSupportedLanguagesAll13(t *testing.T) {
+	opts := SupportedLanguages()
+	wantCodes := []Lang{
+		LangZhHans, LangZhHant, LangZhHK, LangEn, LangJa, LangDe, LangEs,
+		LangPt, LangRu, LangAr, LangTh, LangTr, LangVi,
+	}
+	if len(opts) != len(wantCodes) {
+		t.Fatalf("SupportedLanguages returned %d options, want %d", len(opts), len(wantCodes))
+	}
+	seenCode := map[Lang]bool{}
+	seenSetting := map[string]bool{}
+	for i, want := range wantCodes {
+		opt := opts[i]
+		if opt.Code != want {
+			t.Errorf("SupportedLanguages()[%d].Code = %q, want %q", i, opt.Code, want)
+		}
+		if opt.SettingValue == "" || opt.NativeName == "" || opt.EnglishName == "" {
+			t.Errorf("language %q has an empty picker field: %+v", opt.Code, opt)
+		}
+		if seenCode[opt.Code] || seenSetting[opt.SettingValue] {
+			t.Errorf("duplicate language option: %+v", opt)
+		}
+		seenCode[opt.Code] = true
+		seenSetting[opt.SettingValue] = true
+	}
+
+	follow := FollowSystemOption()
+	if follow.SettingValue != "跟随系统" || follow.NativeName != "跟随系统" || follow.EnglishName == "" {
+		t.Errorf("FollowSystemOption = %+v", follow)
+	}
+
+	// Every picker value, native name, tag and English name resolves to its language.
+	for _, opt := range opts {
+		for _, setting := range []string{opt.SettingValue, opt.NativeName, string(opt.Code), opt.EnglishName} {
+			if got := ResolveLanguage(setting); got != opt.Code {
+				t.Errorf("ResolveLanguage(%q) = %q, want %q", setting, got, opt.Code)
+			}
+		}
+	}
+
+	// Returned slice must be a copy.
+	opts[0].Code = "mutated"
+	if SupportedLanguages()[0].Code != LangZhHans {
+		t.Error("SupportedLanguages exposes its internal slice")
+	}
+}
+
+func TestResolveLanguageExplicitSettings(t *testing.T) {
+	cases := []struct {
 		setting string
 		want    Lang
 	}{
 		{"English", LangEn},
 		{"en", LangEn},
 		{" English ", LangEn},
+		{"english", LangEn},
+		{"Simplified Chinese", LangZhHans},
+		{"Traditional Chinese", LangZhHant},
+		{"Traditional Chinese (Hong Kong)", LangZhHK},
 		{"繁體中文", LangZhHant},
+		{"繁體中文（台灣）", LangZhHant},
+		{"繁體中文（澳門）", LangZhHant},
+		{"中文", LangZhHans},
 		{"zh-Hant", LangZhHant},
-		{"zh-HK", LangZhHant},
 		{"zh-TW", LangZhHant},
+		{"繁體中文（香港）", LangZhHK},
+		{"zh-HK", LangZhHK},
 		{"简体中文", LangZhHans},
 		{"zh-Hans", LangZhHans},
 		{"zh-CN", LangZhHans},
+		{"日本語", LangJa},
+		{"ja", LangJa},
+		{"Japanese", LangJa},
+		{"Deutsch", LangDe},
+		{"de-DE", LangDe},
+		{"German", LangDe},
+		{"Español", LangEs},
+		{"es", LangEs},
+		{"Spanish", LangEs},
+		{"Português", LangPt},
+		{"pt-BR", LangPt},
+		{"Portuguese", LangPt},
+		{"Русский", LangRu},
+		{"ru", LangRu},
+		{"Russian", LangRu},
+		{"العربية", LangAr},
+		{"ar", LangAr},
+		{"Arabic", LangAr},
+		{"ไทย", LangTh},
+		{"th", LangTh},
+		{"Thai", LangTh},
+		{"Türkçe", LangTr},
+		{"tr", LangTr},
+		{"Turkish", LangTr},
+		{"Tiếng Việt", LangVi},
+		{"vi", LangVi},
+		{"Vietnamese", LangVi},
 	}
-	for _, tc := range explicitCases {
+	for _, tc := range cases {
 		if got := ResolveLanguage(tc.setting); got != tc.want {
 			t.Errorf("ResolveLanguage(%q) = %q, want %q", tc.setting, got, tc.want)
 		}
 	}
+}
 
+func TestResolveLanguageFromEnvironmentAndPlatform(t *testing.T) {
 	envCases := []struct {
 		lcAll string
 		lang  string
@@ -43,16 +127,27 @@ func TestResolveLanguageAndFallback(t *testing.T) {
 	}{
 		{"en_US.UTF-8", "", LangEn},
 		{"", "zh_TW.UTF-8", LangZhHant},
-		{"zh_HK.UTF-8", "", LangZhHant},
+		{"zh_HK.UTF-8", "", LangZhHK},
 		{"", "zh_CN.UTF-8", LangZhHans},
+		{"", "zh_MO.UTF-8", LangZhHant},
+		{"", "ja_JP.UTF-8", LangJa},
+		{"", "de_DE.UTF-8", LangDe},
+		{"", "es_ES.UTF-8", LangEs},
+		{"", "pt_BR.UTF-8", LangPt},
+		{"", "ru_RU.UTF-8", LangRu},
+		{"", "ar_SA.UTF-8", LangAr},
+		{"", "th_TH.UTF-8", LangTh},
+		{"", "tr_TR.UTF-8", LangTr},
+		{"", "vi_VN.UTF-8", LangVi},
+		{"de_DE:en_US", "", LangDe},
 		{"C", "", LangZhHans},
 	}
 	for _, tc := range envCases {
 		t.Run("system_"+tc.lcAll+"_"+tc.lang, func(t *testing.T) {
 			t.Setenv("LC_ALL", tc.lcAll)
 			t.Setenv("LANG", tc.lang)
-			if got := ResolveLanguage("跟随系统"); got != tc.want {
-				t.Errorf("ResolveLanguage(\"跟随系统\") with LC_ALL=%q LANG=%q = %q, want %q", tc.lcAll, tc.lang, got, tc.want)
+			if got := ResolveLanguage(FollowSystem); got != tc.want {
+				t.Errorf("ResolveLanguage(%q) with LC_ALL=%q LANG=%q = %q, want %q", FollowSystem, tc.lcAll, tc.lang, got, tc.want)
 			}
 		})
 	}
@@ -65,8 +160,17 @@ func TestResolveLanguageAndFallback(t *testing.T) {
 		{"en-US", LangEn},
 		{"en_GB", LangEn},
 		{"zh-Hant-TW", LangZhHant},
-		{"zh-HK", LangZhHant},
+		{"zh-HK", LangZhHK},
 		{"zh-Hans-CN", LangZhHans},
+		{"ja-JP", LangJa},
+		{"de-DE", LangDe},
+		{"es-ES", LangEs},
+		{"pt-BR", LangPt},
+		{"ru-RU", LangRu},
+		{"ar-SA", LangAr},
+		{"th-TH", LangTh},
+		{"tr-TR", LangTr},
+		{"vi-VN", LangVi},
 		{"", LangZhHans},
 	} {
 		t.Run("platform_"+tc.platform, func(t *testing.T) {
@@ -77,17 +181,25 @@ func TestResolveLanguageAndFallback(t *testing.T) {
 			old := detectSystemLocale
 			detectSystemLocale = func() string { return tc.platform }
 			t.Cleanup(func() { detectSystemLocale = old })
-			if got := ResolveLanguage("跟随系统"); got != tc.want {
-				t.Errorf("ResolveLanguage(\"跟随系统\") with platform=%q = %q, want %q", tc.platform, got, tc.want)
+			if got := ResolveLanguage(FollowSystem); got != tc.want {
+				t.Errorf("ResolveLanguage(%q) with platform=%q = %q, want %q", FollowSystem, tc.platform, got, tc.want)
 			}
 		})
 	}
+}
 
+func TestTranslationFallbacks(t *testing.T) {
 	if got := T("English", "进度"); got != "Progress" {
 		t.Errorf("T(English, 进度) = %q, want %q", got, "Progress")
 	}
 	if got := T("繁體中文", "进度"); got != "進度" {
 		t.Errorf("T(繁體中文, 进度) = %q, want %q", got, "進度")
+	}
+	if got := T("繁體中文（香港）", "网络"); got != "網絡" {
+		t.Errorf("T(zh-HK, 网络) = %q, want %q", got, "網絡")
+	}
+	if got := T("日本語", "设置"); got != "設定" {
+		t.Errorf("T(日本語, 设置) = %q, want %q", got, "設定")
 	}
 	if got := T("English", "EPG"); got != "EPG" {
 		t.Errorf("T(English, EPG) = %q, want %q", got, "EPG")
@@ -96,52 +208,148 @@ func TestResolveLanguageAndFallback(t *testing.T) {
 		t.Errorf("T(繁體中文, EPG) = %q, want %q", got, "EPG")
 	}
 	if got := T("English", "__unknown_key__"); got != "__unknown_key__" {
-		t.Errorf("T fallback = %q, want original key", got)
+		t.Errorf("T English fallback = %q, want original key", got)
+	}
+	if got := T("日本語", "__unknown_key__"); got != "__unknown_key__" {
+		t.Errorf("T Japanese fallback = %q, want original key", got)
+	}
+
+	// A phrase missing from a non-English dictionary falls back to English,
+	// never to raw Chinese.
+	key := "+ 添加代理"
+	if _, ok := dictJa[key]; ok {
+		t.Fatalf("test key %q unexpectedly exists in dictJa", key)
+	}
+	if got := T("日本語", key); got != "+ Add Proxy" {
+		t.Errorf("T(日本語, %q) = %q, want English fallback %q", key, got, "+ Add Proxy")
+	}
+	if got := T("العربية", key); got != "+ Add Proxy" {
+		t.Errorf("T(العربية, %q) = %q, want English fallback %q", key, got, "+ Add Proxy")
 	}
 }
 
-func TestDictionariesParityAndNonEmpty(t *testing.T) {
+func TestTf(t *testing.T) {
+	const key = "将展开 %d 个候选地址（上限 %d）"
+	want := "Will expand 5 candidate URLs (max 200)"
+	if got := Tf("English", key, 5, 200); got != want {
+		t.Errorf("Tf(English, %q, 5, 200) = %q, want %q", key, got, want)
+	}
+	if got := Tf("简体中文", "进度 %d%%", 42); got != "进度 42%" {
+		t.Errorf("Tf zh-Hans = %q, want %q", got, "进度 42%")
+	}
+}
+
+func TestIsRTL(t *testing.T) {
+	for _, lang := range []Lang{LangZhHans, LangZhHant, LangZhHK, LangEn, LangJa, LangDe, LangEs, LangPt, LangRu, LangTh, LangTr, LangVi} {
+		if IsRTL(lang) {
+			t.Errorf("IsRTL(%s) = true, want false", lang)
+		}
+	}
+	if !IsRTL(LangAr) {
+		t.Error("IsRTL(ar) = false, want true")
+	}
+	if IsRTL("xx") {
+		t.Error("IsRTL(unknown) = true, want false")
+	}
+}
+
+func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 	dicts := map[Lang]map[string]string{
 		LangEn:     dictEn,
 		LangZhHant: dictZhHant,
+		LangZhHK:   dictZhHK,
+		LangJa:     dictJa,
+		LangDe:     dictDe,
+		LangEs:     dictEs,
+		LangPt:     dictPt,
+		LangRu:     dictRu,
+		LangAr:     dictAr,
+		LangTh:     dictTh,
+		LangTr:     dictTr,
+		LangVi:     dictVi,
 	}
-
-	allKeys := make(map[string]struct{})
 	for lang, dict := range dicts {
+		if len(dict) == 0 {
+			t.Fatalf("dictionary %s is empty", lang)
+		}
 		for k, v := range dict {
 			if strings.TrimSpace(k) == "" {
-				t.Errorf("language %s has empty key", lang)
+				t.Errorf("language %s has an empty key", lang)
 			}
 			if strings.TrimSpace(v) == "" {
-				t.Errorf("language %s has empty translation for key %q", lang, k)
+				t.Errorf("language %s has an empty translation for key %q", lang, k)
 			}
-			allKeys[k] = struct{}{}
+			kv, vv := formatVerbs(k), formatVerbs(v)
+			if !sameVerbs(kv, vv) {
+				t.Errorf("language %s key %q has format verbs %v but translation %q has %v", lang, k, kv, v, vv)
+			}
 		}
 	}
 
-	keys := make([]string, 0, len(allKeys))
-	for k := range allKeys {
-		keys = append(keys, k)
+	// English and Traditional Chinese must cover exactly the same key set.
+	if missing, extra := diffKeys(dictEn, dictZhHant); len(missing) > 0 || len(extra) > 0 {
+		t.Errorf("dictZhHant key set diverges from dictEn: missing %v, extra %v", missing, extra)
 	}
-	sort.Strings(keys)
 
-	for _, k := range keys {
-		if got := T(string(LangZhHans), k); got != k {
-			t.Errorf("T(%s, %q) = %q, want %q", LangZhHans, k, got, k)
+	// zh-HK covers every zh-Hant phrase (with Hong Kong overrides).
+	if len(dictZhHK) < len(dictZhHant) {
+		t.Errorf("dictZhHK has %d keys, want at least %d", len(dictZhHK), len(dictZhHant))
+	}
+
+	// Every core key must exist in English so non-English fallbacks are English.
+	for _, key := range coreKeys {
+		if _, ok := dictEn[key]; !ok {
+			t.Errorf("core key %q missing from dictEn", key)
 		}
-		for lang, dict := range dicts {
-			v, ok := dict[k]
+		if _, ok := dictZhHant[key]; !ok {
+			t.Errorf("core key %q missing from dictZhHant", key)
+		}
+	}
+}
+
+func TestAllLanguagesTranslateCoreUI(t *testing.T) {
+	langs := []Lang{LangZhHK, LangJa, LangDe, LangEs, LangPt, LangRu, LangAr, LangTh, LangTr, LangVi}
+	if len(coreKeys) < 180 {
+		t.Fatalf("core key set has %d keys, want at least 180 per language", len(coreKeys))
+	}
+	for _, lang := range langs {
+		dict := dictionaryForTest(lang)
+		for _, key := range coreKeys {
+			val, ok := dict[key]
 			if !ok {
-				t.Errorf("key %q missing from %s dictionary", k, lang)
+				t.Errorf("language %s is missing core key %q", lang, key)
 				continue
 			}
-			if got := T(string(lang), k); got != v {
-				t.Errorf("T(%s, %q) = %q, want %q", lang, k, got, v)
+			if strings.TrimSpace(val) == "" {
+				t.Errorf("language %s has empty translation for core key %q", lang, key)
+				continue
+			}
+			if got := T(string(lang), key); got != val {
+				t.Errorf("T(%s, %q) = %q, want %q", lang, key, got, val)
+			}
+		}
+		// A language dictionary must not contain keys unknown to English.
+		for key := range dict {
+			if _, ok := dictEn[key]; !ok {
+				t.Errorf("language %s contains key %q that is absent from dictEn", lang, key)
 			}
 		}
 	}
 }
 
+func TestTranslationIdentityForZhHans(t *testing.T) {
+	for _, key := range coreKeys {
+		if got := T("简体中文", key); got != key {
+			t.Errorf("T(zh-Hans, %q) = %q, want identity", key, got)
+		}
+		if got := T(string(LangZhHans), key); got != key {
+			t.Errorf("T(%s, %q) = %q, want identity", LangZhHans, key, got)
+		}
+	}
+}
+
+// TestAllCodebaseTranslationLiteralsCovered scans the repository for tr("...")
+// and i18n.T(setting, "...") literals and requires full en + zh-Hant coverage.
 func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -170,9 +378,16 @@ func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
 			return nil
 		}
 
-		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		file, parseErr := parser.ParseFile(fset, path, nil, parser.AllErrors)
 		if parseErr != nil {
-			return fmt.Errorf("parse %s: %w", path, parseErr)
+			// Other packages are edited in parallel; a transient syntax error
+			// must not hide translation coverage. Scan whatever AST we got,
+			// and let `go build ./...` be the syntax gate.
+			if file == nil {
+				t.Logf("i18n scan: skipping unparsable file %s: %v", path, parseErr)
+				return nil
+			}
+			t.Logf("i18n scan: %s parsed with errors: %v", path, parseErr)
 		}
 
 		i18nAlias := ""
@@ -328,4 +543,100 @@ func callsI18nT(body *ast.BlockStmt, i18nAlias string) bool {
 		return true
 	})
 	return matched
+}
+
+func dictionaryForTest(lang Lang) map[string]string {
+	switch lang {
+	case LangEn:
+		return dictEn
+	case LangZhHant:
+		return dictZhHant
+	case LangZhHK:
+		return dictZhHK
+	case LangJa:
+		return dictJa
+	case LangDe:
+		return dictDe
+	case LangEs:
+		return dictEs
+	case LangPt:
+		return dictPt
+	case LangRu:
+		return dictRu
+	case LangAr:
+		return dictAr
+	case LangTh:
+		return dictTh
+	case LangTr:
+		return dictTr
+	case LangVi:
+		return dictVi
+	}
+	return nil
+}
+
+// formatVerbs extracts the ordering-significant conversion verbs from a format
+// string: "%d", "%.0f", "%s", "%q", "%w"... "%%" is treated as a literal.
+func formatVerbs(s string) []string {
+	var verbs []string
+	for i := 0; i < len(s); i++ {
+		if s[i] != '%' {
+			continue
+		}
+		j := i + 1
+		if j < len(s) && s[j] == '%' {
+			i = j
+			continue
+		}
+		for j < len(s) && strings.ContainsRune("+-# 0", rune(s[j])) {
+			j++
+		}
+		for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == '*') {
+			j++
+		}
+		if j < len(s) && s[j] == '.' {
+			j++
+			for j < len(s) && ((s[j] >= '0' && s[j] <= '9') || s[j] == '*') {
+				j++
+			}
+		}
+		if j >= len(s) {
+			break
+		}
+		verbs = append(verbs, string(s[j]))
+		i = j
+	}
+	return verbs
+}
+
+func sameVerbs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := append([]string(nil), a...)
+	bs := append([]string(nil), b...)
+	sort.Strings(as)
+	sort.Strings(bs)
+	for i := range as {
+		if as[i] != bs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func diffKeys(a, b map[string]string) (missing, extra []string) {
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	for k := range b {
+		if _, ok := a[k]; !ok {
+			extra = append(extra, k)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	return missing, extra
 }

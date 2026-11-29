@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,9 +23,15 @@ import (
 type DiscoveryState string
 
 const (
-	DiscoveryIdle      DiscoveryState = "idle"
+	DiscoveryIdle     DiscoveryState = "idle"
+	DiscoveryScanning DiscoveryState = "scanning"
+	// DiscoverySearching is retained for callers that used the earlier name of
+	// the in-progress state; it carries the same meaning as DiscoveryScanning.
 	DiscoverySearching DiscoveryState = "searching"
 	DiscoveryNotFound  DiscoveryState = "notFound"
+	// DiscoveryNoLAN reports that the host has no usable LAN interface, so an
+	// SSDP scan cannot reach any renderer (APTV Ch. 9.1.1: "未检测到可用局域网").
+	DiscoveryNoLAN DiscoveryState = "noLAN"
 
 	ssdpGroup             = "239.255.255.250:1900"
 	avTransportType       = "urn:schemas-upnp-org:service:AVTransport:1"
@@ -43,6 +51,10 @@ type Device struct {
 	Location            string
 	AVTransportURL      string
 	RenderingControlURL string
+	// OpenHomePlaylistControlURL is the control URL of the OpenHome Playlist
+	// service. OpenHome renderers control playback through that service instead
+	// of AVTransport, so a device may have it while AVTransportURL stays empty.
+	OpenHomePlaylistControlURL string
 	// AVTransportServiceType and RenderingControlServiceType record the service
 	// version the device advertised (:1 or :2) so SOAP calls repeat it back in
 	// the SOAPAction header and envelope namespace. They stay empty when a
@@ -66,9 +78,307 @@ func (d Device) RenderingControlService() string {
 	return renderingControlServiceOrDefault(d.RenderingControlServiceType)
 }
 
+// usesOpenHomePlaylist reports whether the device must be driven through its
+// OpenHome Playlist service because it advertises no AVTransport control URL.
+func (d Device) usesOpenHomePlaylist() bool {
+	return d.AVTransportURL == "" && d.OpenHomePlaylistControlURL != ""
+}
+
 func BuildMSearchPacket(st string, mx int, userAgent string) []byte {
 	return []byte(fmt.Sprintf("M-SEARCH * HTTP/1.1\r\nHOST: %s\r\nMAN: \"ssdp:discover\"\r\nMX: %d\r\nST: %s\r\nUSER-AGENT: %s\r\n\r\n",
 		ssdpGroup, mx, st, userAgent))
+}
+
+const (
+	// defaultSSDPMaxAge is the CACHE-CONTROL max-age a renderer advertises in
+	// its M-SEARCH responses and ssdp:alive announcements.
+	defaultSSDPMaxAge = 30 * time.Minute
+	// ssdpAliveRefreshInterval re-announces a receiver at half its advertised
+	// max-age, so listeners never let the entry expire between announcements.
+	ssdpAliveRefreshInterval = defaultSSDPMaxAge / 2
+)
+
+// SSDPAnnouncementKind distinguishes the two multicast NOTIFY announcements a
+// renderer broadcasts to the SSDP group.
+type SSDPAnnouncementKind uint8
+
+const (
+	// SSDPAlive is "NTS: ssdp:alive": the sender is available.
+	SSDPAlive SSDPAnnouncementKind = iota + 1
+	// SSDPByebye is "NTS: ssdp:byebye": the sender is leaving the network.
+	SSDPByebye
+)
+
+// String returns the NTS value of the announcement kind.
+func (k SSDPAnnouncementKind) String() string {
+	switch k {
+	case SSDPAlive:
+		return "ssdp:alive"
+	case SSDPByebye:
+		return "ssdp:byebye"
+	default:
+		return ""
+	}
+}
+
+// SSDPAnnouncement is one parsed "NOTIFY * HTTP/1.1" multicast packet that a
+// renderer broadcasts alongside its M-SEARCH responses (APTV Ch. 9.1.1).
+type SSDPAnnouncement struct {
+	Kind     SSDPAnnouncementKind
+	NT       string
+	USN      string
+	UDN      string
+	Location string
+	MaxAge   time.Duration
+	Server   string
+}
+
+// UDNFromUSN extracts the "uuid:..." device name from an SSDP USN value,
+// dropping the "::<notification type>" suffix. It returns "" when usn does not
+// start with a UUID device name.
+func UDNFromUSN(usn string) string {
+	udn, _, _ := strings.Cut(strings.TrimSpace(usn), "::")
+	udn = strings.TrimSpace(udn)
+	if len(udn) <= len("uuid:") || !strings.EqualFold(udn[:len("uuid:")], "uuid:") {
+		return ""
+	}
+	return udn
+}
+
+// ParseSSDPNotify parses a multicast NOTIFY announcement. It accepts only
+// ssdp:alive and ssdp:byebye notifications that carry a USN, and reports false
+// for M-SEARCH, M-SEARCH responses, and malformed packets.
+func ParseSSDPNotify(packet []byte) (SSDPAnnouncement, bool) {
+	line, header, err := readSSDPPacket(packet)
+	if err != nil {
+		return SSDPAnnouncement{}, false
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "NOTIFY") || fields[1] != "*" {
+		return SSDPAnnouncement{}, false
+	}
+	announcement := SSDPAnnouncement{
+		NT:       strings.TrimSpace(header.Get("NT")),
+		USN:      strings.TrimSpace(header.Get("USN")),
+		Location: strings.TrimSpace(header.Get("Location")),
+		Server:   strings.TrimSpace(header.Get("Server")),
+	}
+	switch strings.ToLower(strings.TrimSpace(header.Get("NTS"))) {
+	case "ssdp:alive":
+		announcement.Kind = SSDPAlive
+	case "ssdp:byebye":
+		announcement.Kind = SSDPByebye
+	default:
+		return SSDPAnnouncement{}, false
+	}
+	announcement.UDN = UDNFromUSN(announcement.USN)
+	if announcement.UDN == "" {
+		if udn := strings.TrimSpace(header.Get("UDN")); udn != "" {
+			announcement.UDN = udn
+		}
+	}
+	if announcement.UDN == "" {
+		return SSDPAnnouncement{}, false
+	}
+	if announcement.Kind == SSDPAlive {
+		announcement.MaxAge = parseSSDPMaxAge(header.Get("CACHE-CONTROL"))
+	}
+	return announcement, true
+}
+
+// parseSSDPMaxAge reads the max-age directive of a CACHE-CONTROL header,
+// returning zero when the header is missing or malformed.
+func parseSSDPMaxAge(cacheControl string) time.Duration {
+	for _, directive := range strings.Split(strings.ToLower(cacheControl), ",") {
+		name, value, ok := strings.Cut(strings.TrimSpace(directive), "=")
+		if !ok || strings.TrimSpace(name) != "max-age" {
+			continue
+		}
+		seconds, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || seconds <= 0 {
+			return 0
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	return 0
+}
+
+// BuildSSDPNotifyPacket formats one NOTIFY * HTTP/1.1 announcement. Alive
+// announcements carry CACHE-CONTROL, LOCATION and SERVER; byebye announcements
+// carry only the mandatory header set.
+func BuildSSDPNotifyPacket(kind SSDPAnnouncementKind, nt, usn, location, server string, maxAge time.Duration) []byte {
+	var b strings.Builder
+	b.WriteString("NOTIFY * HTTP/1.1\r\nHOST: " + ssdpGroup + "\r\n")
+	if kind == SSDPAlive {
+		if maxAge <= 0 {
+			maxAge = defaultSSDPMaxAge
+		}
+		fmt.Fprintf(&b, "CACHE-CONTROL: max-age=%d\r\n", int64(maxAge/time.Second))
+		if location != "" {
+			b.WriteString("LOCATION: " + location + "\r\n")
+		}
+		if server != "" {
+			b.WriteString("SERVER: " + server + "\r\n")
+		}
+	}
+	b.WriteString("NT: " + nt + "\r\n")
+	b.WriteString("NTS: " + kind.String() + "\r\n")
+	b.WriteString("USN: " + usn + "\r\n\r\n")
+	return []byte(b.String())
+}
+
+// DeviceCache maintains the renderers learned from SSDP NOTIFY announcements.
+// ssdp:alive adds or refreshes an entry keyed by UDN; ssdp:byebye removes it by
+// USN/UDN. It is safe for concurrent use.
+type DeviceCache struct {
+	mu      sync.Mutex
+	nowFn   func() time.Time
+	devices map[string]cachedAnnouncement
+}
+
+type cachedAnnouncement struct {
+	device  Device
+	expires time.Time
+}
+
+// NewDeviceCache returns an empty announcement cache driven by the wall clock.
+func NewDeviceCache() *DeviceCache {
+	return &DeviceCache{devices: make(map[string]cachedAnnouncement)}
+}
+
+func (c *DeviceCache) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *DeviceCache) ensureLocked() {
+	if c.devices == nil {
+		c.devices = make(map[string]cachedAnnouncement)
+	}
+}
+
+// Apply parses packet as an SSDP NOTIFY announcement and folds it into the
+// cache. It reports false for packets that are not ssdp:alive/byebye.
+func (c *DeviceCache) Apply(packet []byte) bool {
+	announcement, ok := ParseSSDPNotify(packet)
+	if !ok {
+		return false
+	}
+	return c.ApplyAnnouncement(announcement)
+}
+
+// ApplyAnnouncement folds a parsed announcement into the cache. An ssdp:alive
+// adds or refreshes the device, an ssdp:byebye removes it.
+func (c *DeviceCache) ApplyAnnouncement(announcement SSDPAnnouncement) bool {
+	if announcement.UDN == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked()
+	if announcement.Kind == SSDPByebye {
+		delete(c.devices, announcement.UDN)
+		return true
+	}
+	maxAge := announcement.MaxAge
+	if maxAge <= 0 {
+		maxAge = defaultSSDPMaxAge
+	}
+	now := c.now()
+	device := Device{ID: announcement.UDN, Location: announcement.Location, LastSeen: now}
+	// Keep a richer entry an earlier description fetch already produced.
+	if previous, ok := c.devices[announcement.UDN]; ok {
+		device = previous.device
+		device.LastSeen = now
+		if announcement.Location != "" {
+			device.Location = announcement.Location
+		}
+		if device.ID == "" {
+			device.ID = announcement.UDN
+		}
+	}
+	c.devices[announcement.UDN] = cachedAnnouncement{device: device, expires: now.Add(maxAge)}
+	return true
+}
+
+// Put stores a fully resolved device under its UDN, refreshing its expiry.
+func (c *DeviceCache) Put(device Device) bool {
+	if device.ID == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ensureLocked()
+	now := c.now()
+	c.devices[device.ID] = cachedAnnouncement{device: device, expires: now.Add(defaultSSDPMaxAge)}
+	return true
+}
+
+// Devices returns the alive, unexpired devices in name/UDN order.
+func (c *DeviceCache) Devices() []Device {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	devices := make([]Device, 0, len(c.devices))
+	for udn, entry := range c.devices {
+		if !now.Before(entry.expires) {
+			delete(c.devices, udn)
+			continue
+		}
+		devices = append(devices, entry.device)
+	}
+	slices.SortFunc(devices, func(a, b Device) int {
+		if byName := strings.Compare(strings.ToLower(a.FriendlyName), strings.ToLower(b.FriendlyName)); byName != 0 {
+			return byName
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return devices
+}
+
+// Lookup returns the cached device identified by UDN or USN.
+func (c *DeviceCache) Lookup(id string) (Device, bool) {
+	udn := UDNFromUSN(id)
+	if udn == "" {
+		udn = strings.TrimSpace(id)
+	}
+	if udn == "" {
+		return Device{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.devices[udn]
+	if !ok || !c.now().Before(entry.expires) {
+		if ok {
+			delete(c.devices, udn)
+		}
+		return Device{}, false
+	}
+	return entry.device, true
+}
+
+// Remove forgets a device by UDN or USN and reports whether it was cached.
+func (c *DeviceCache) Remove(id string) bool {
+	udn := UDNFromUSN(id)
+	if udn == "" {
+		udn = strings.TrimSpace(id)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.devices[udn]; !ok {
+		return false
+	}
+	delete(c.devices, udn)
+	return true
+}
+
+// Len returns the number of cached (including not-yet-swept expired) devices.
+func (c *DeviceCache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.devices)
 }
 
 type deviceDescription struct {
@@ -108,7 +418,7 @@ func ParseDeviceDescription(location string, xmlBody []byte) (*Device, error) {
 	}
 	device := root.Device.renderer(base, baseIsPrefix)
 	if device == nil {
-		return nil, fmt.Errorf("UPnP description has no device with a UDN and AVTransport control URL")
+		return nil, fmt.Errorf("UPnP description has no device with a UDN and AVTransport or OpenHome Playlist control URL")
 	}
 	device.Location = location
 	device.LastSeen = time.Now()
@@ -141,9 +451,11 @@ func (d deviceDescription) renderer(base *url.URL, baseIsPrefix bool) *Device {
 		case renderingControlType, renderingControl2Type:
 			device.RenderingControlURL = resolved.String()
 			device.RenderingControlServiceType = serviceType
+		case OpenHomePlaylistServiceType:
+			device.OpenHomePlaylistControlURL = resolved.String()
 		}
 	}
-	if device.ID != "" && device.AVTransportURL != "" {
+	if device.ID != "" && (device.AVTransportURL != "" || device.OpenHomePlaylistControlURL != "") {
 		return device
 	}
 	for _, child := range d.Devices {
@@ -199,10 +511,40 @@ func isHTTPURL(parsed *url.URL) bool {
 // Discover sends IPv4 SSDP queries and returns renderers ordered by name and UDN.
 // A timeout limits the entire scan, including device description requests.
 func Discover(ctx context.Context, client *http.Client, timeout time.Duration) ([]Device, error) {
-	return discoverAt(ctx, client, timeout, ssdpGroup, ssdpInterfaces())
+	return discoverScan(ctx, client, timeout, ssdpGroup, ssdpInterfaces(), true)
 }
 
+// listenDiscoverySocket opens the IPv4 socket used by SSDP discovery. Tests
+// replace it to exercise bind failures.
+var listenDiscoverySocket = func() (*net.UDPConn, error) {
+	return net.ListenUDP("udp4", nil)
+}
+
+// listenAnnouncementSocket opens a best-effort listener for the multicast
+// NOTIFY announcements renderers broadcast to the standard SSDP group. The
+// discovery socket is bound to an ephemeral port, so those announcements never
+// reach it. Tests replace it to feed announcements without touching port 1900.
+var listenAnnouncementSocket = func() (*net.UDPConn, error) {
+	group, err := net.ResolveUDPAddr("udp4", ssdpGroup)
+	if err != nil {
+		return nil, err
+	}
+	// ListenMulticastUDP requests SO_REUSEADDR where the platform supports it,
+	// so the listener can coexist with other SSDP implementations on the host.
+	return net.ListenMulticastUDP("udp4", nil, group)
+}
+
+// discoverAt performs an SSDP scan without the multicast announcement
+// listener. Deterministic tests drive it with fake M-SEARCH sockets.
 func discoverAt(ctx context.Context, client *http.Client, timeout time.Duration, destination string, interfaces []ssdpInterface) ([]Device, error) {
+	return discoverScan(ctx, client, timeout, destination, interfaces, false)
+}
+
+// discoverScan runs one SSDP scan. When watchAnnouncements is set it also
+// listens for multicast NOTIFY announcements on the standard SSDP group for the
+// scan's lifetime. That listener is best effort: when port 1900 is unavailable
+// or cannot be joined, discovery silently continues with M-SEARCH responses.
+func discoverScan(ctx context.Context, client *http.Client, timeout time.Duration, destination string, interfaces []ssdpInterface, watchAnnouncements bool) ([]Device, error) {
 	devices := []Device{}
 	if err := ctx.Err(); err != nil {
 		return devices, err
@@ -211,7 +553,7 @@ func discoverAt(ctx context.Context, client *http.Client, timeout time.Duration,
 		timeout = 4 * time.Second
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = directLANClient
 	}
 	scan, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -219,9 +561,10 @@ func discoverAt(ctx context.Context, client *http.Client, timeout time.Duration,
 	window := time.Until(deadline)
 	searchWindow := window - min(window/4, time.Second)
 
-	conn, err := net.ListenUDP("udp4", nil)
+	conn, err := listenDiscoverySocket()
 	if err != nil {
-		return devices, ctx.Err()
+		// A broken socket must surface as an error, not as an empty scan.
+		return devices, err
 	}
 	defer conn.Close()
 	stopRead := context.AfterFunc(scan, func() { _ = conn.Close() })
@@ -233,22 +576,25 @@ func discoverAt(ctx context.Context, client *http.Client, timeout time.Duration,
 	searchDeadline := time.Now().Add(searchWindow)
 	_ = conn.SetDeadline(searchDeadline)
 	mx := min(5, max(1, int(searchWindow/time.Second)))
-	if !sendMSearch(conn, target, mx, interfaces) {
-		return devices, ctx.Err()
+	sent, sendErr := sendMSearch(conn, target, mx, interfaces)
+	if sent == 0 && sendErr != nil {
+		// Every M-SEARCH packet failed while the scan was still live: report
+		// the network error instead of masquerading as an empty successful scan.
+		return devices, sendErr
 	}
 
-	const maxLocations = 256
-	locations := make(chan string, maxLocations)
+	locations := make(chan discoveryCandidate, maxDiscoveryLocations)
+	sink := &discoveryLocationSink{ctx: scan, locations: locations, seen: make(map[string]struct{})}
 	var workers sync.WaitGroup
 	var resultsMu sync.Mutex
 	byID := make(map[string]Device)
 	for range 8 {
 		workers.Go(func() {
-			for location := range locations {
+			for candidate := range locations {
 				if scan.Err() != nil {
 					return
 				}
-				device, err := fetchDescription(scan, client, location)
+				device, err := fetchDescriptionForPeer(scan, client, candidate.location, candidate.peer)
 				if err == nil {
 					resultsMu.Lock()
 					existing, found := byID[device.ID]
@@ -261,22 +607,60 @@ func discoverAt(ctx context.Context, client *http.Client, timeout time.Duration,
 		})
 	}
 
-	seen := make(map[string]struct{})
+	// Renderers announce themselves on the multicast group instead of
+	// answering the ephemeral M-SEARCH socket, so a second socket listens for
+	// them until the scan budget ends (APTV Ch. 9.1.1).
+	var producers sync.WaitGroup
+	if watchAnnouncements {
+		if announcements, listenErr := listenAnnouncementSocket(); listenErr == nil && announcements != nil {
+			producers.Add(1)
+			go func() {
+				defer producers.Done()
+				readSSDPAnnouncements(scan, announcements, sink)
+			}()
+		}
+	}
+
 	packet := make([]byte, 65535)
-	for len(seen) < maxLocations {
-		n, _, err := conn.ReadFromUDP(packet)
+	for {
+		n, from, err := conn.ReadFromUDP(packet)
 		if err != nil {
 			break
 		}
+		var peer net.IP
 		location := ssdpLocation(packet[:n])
+		if location == "" {
+			// Renderers also announce themselves with NOTIFY * HTTP/1.1
+			// ssdp:alive packets; accept their advertised location during the
+			// scan window instead of discarding it (APTV Ch. 9.1.1). Unlike an
+			// M-SEARCH reply (which arrives on the socket the query was sent
+			// from), a NOTIFY is unsolicited: pin it to the UDP sender so the
+			// description is only fetched from the host that announced it.
+			announcement, ok := ParseSSDPNotify(packet[:n])
+			if !ok || announcement.Kind != SSDPAlive {
+				continue
+			}
+			if from == nil || !isLANPeerHost(from.IP) {
+				continue
+			}
+			// Reject a LOCATION that names any other host before it reaches the
+			// sink: the sink deduplicates by LOCATION, so an off-peer NOTIFY
+			// carrying a valid device's URL would otherwise suppress that
+			// device's genuine reply or announcement later in the same scan.
+			if !isLANPeerLocation(announcement.Location, from.IP) {
+				continue
+			}
+			peer = append(net.IP(nil), from.IP...)
+			location = announcement.Location
+		}
 		if _, err := parseHTTPURL(location); err != nil {
 			continue
 		}
-		if _, duplicate := seen[location]; !duplicate {
-			seen[location] = struct{}{}
-			locations <- location
+		if !sink.offer(discoveryCandidate{location: location, peer: peer}) {
+			break
 		}
 	}
+	producers.Wait()
 	close(locations)
 	workers.Wait()
 	for _, device := range byID {
@@ -291,36 +675,137 @@ func discoverAt(ctx context.Context, client *http.Client, timeout time.Duration,
 	return devices, ctx.Err()
 }
 
-func sendMSearch(conn *net.UDPConn, target *net.UDPAddr, mx int, interfaces []ssdpInterface) bool {
+// maxDiscoveryLocations bounds how many distinct description URLs one scan
+// fetches, from M-SEARCH responses and multicast announcements together.
+const maxDiscoveryLocations = 256
+
+// discoveryCandidate is one description URL found during a scan. peer is the
+// announcing LAN host for a NOTIFY seen on either the search or the multicast
+// socket, and nil for M-SEARCH responses, which keep their historical
+// unrestricted handling.
+type discoveryCandidate struct {
+	location string
+	peer     net.IP
+}
+
+// discoveryLocationSink deduplicates description URLs produced by the M-SEARCH
+// read loop and the multicast announcement listener, and stops accepting them
+// once the scan ends or the location budget is exhausted.
+type discoveryLocationSink struct {
+	ctx       context.Context
+	locations chan<- discoveryCandidate
+	mu        sync.Mutex
+	seen      map[string]struct{}
+}
+
+// offer queues one candidate and reports whether the scan should keep going.
+// Duplicate locations are accepted silently so the caller keeps reading.
+func (s *discoveryLocationSink) offer(candidate discoveryCandidate) bool {
+	s.mu.Lock()
+	if _, duplicate := s.seen[candidate.location]; duplicate {
+		s.mu.Unlock()
+		return true
+	}
+	if len(s.seen) >= maxDiscoveryLocations {
+		s.mu.Unlock()
+		return false
+	}
+	s.seen[candidate.location] = struct{}{}
+	s.mu.Unlock()
+	select {
+	case s.locations <- candidate:
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
+}
+
+// readSSDPAnnouncements reads multicast NOTIFY packets from conn until the scan
+// context ends (which closes the socket). Only ssdp:alive announcements from a
+// LAN peer whose LOCATION names that same peer are forwarded, so an off-LAN or
+// spoofed announcement cannot steer discovery at an arbitrary host.
+func readSSDPAnnouncements(ctx context.Context, conn *net.UDPConn, sink *discoveryLocationSink) {
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	packet := make([]byte, 65535)
+	for {
+		n, from, err := conn.ReadFromUDP(packet)
+		if err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		announcement, ok := ParseSSDPNotify(packet[:n])
+		if !ok || announcement.Kind != SSDPAlive || strings.TrimSpace(announcement.Location) == "" {
+			continue
+		}
+		if from == nil || !isLANPeerHost(from.IP) {
+			continue
+		}
+		if !isLANPeerLocation(announcement.Location, from.IP) {
+			continue
+		}
+		peer := append(net.IP(nil), from.IP...)
+		if !sink.offer(discoveryCandidate{location: announcement.Location, peer: peer}) {
+			return
+		}
+	}
+}
+
+// sendMSearch broadcasts the discovery packets and reports how many were sent
+// along with the last send error. Zero sent packets plus an error means
+// discovery could not reach the network at all.
+func sendMSearch(conn *net.UDPConn, target *net.UDPAddr, mx int, interfaces []ssdpInterface) (int, error) {
 	const userAgent = "kankan/1.0 UPnP/1.0"
 	packets := [][]byte{
 		BuildMSearchPacket(avTransportType, mx, userAgent),
 		BuildMSearchPacket(mediaRendererType, mx, userAgent),
+		BuildMSearchPacket(OpenHomePlaylistServiceType, mx, userAgent),
+		BuildMSearchPacket(openHomeMediaRendererType, mx, userAgent),
 	}
-	send := func() bool {
-		sent := false
+	send := func() (int, error) {
+		sent := 0
+		var lastErr error
 		for _, packet := range packets {
-			if _, err := conn.WriteToUDP(packet, target); err == nil {
-				sent = true
+			if _, err := conn.WriteToUDP(packet, target); err != nil {
+				lastErr = err
+				continue
 			}
+			sent++
 		}
-		return sent
+		return sent, lastErr
 	}
 	if !target.IP.IsMulticast() {
 		return send()
 	}
 
-	sent := false
+	total := 0
+	var lastErr error
 	for _, iface := range interfaces {
-		if err := configureMulticast(conn, iface.ip); err == nil && send() {
-			sent = true
+		if err := configureMulticast(conn, iface.ip); err != nil {
+			lastErr = err
+			continue
+		}
+		sent, err := send()
+		total += sent
+		if err != nil {
+			lastErr = err
 		}
 	}
-	if sent {
-		return true
+	if total > 0 {
+		return total, nil
 	}
-	_ = configureMulticast(conn, [4]byte{})
-	return send()
+	if err := configureMulticast(conn, [4]byte{}); err != nil {
+		lastErr = err
+	}
+	sent, err := send()
+	total += sent
+	if err != nil {
+		lastErr = err
+	}
+	return total, lastErr
 }
 
 type ssdpInterface struct {
@@ -384,19 +869,65 @@ func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
 	return append(private, other...)
 }
 
+// listNetworkInterfaces and interfaceAddresses are seams so tests can simulate
+// hosts with no usable LAN interface without touching the real network stack.
+var (
+	listNetworkInterfaces = net.Interfaces
+	interfaceAddresses    = func(iface net.Interface) ([]net.Addr, error) { return iface.Addrs() }
+)
+
 // LAN interfaces retain their own multicast route when a VPN owns the default.
 func ssdpInterfaces() []ssdpInterface {
-	ifaces, _ := net.Interfaces()
+	ifaces, _ := listNetworkInterfaces()
 	candidates := make([]ssdpInterfaceCandidate, 0, len(ifaces))
 	for _, iface := range ifaces {
 		const required = net.FlagUp | net.FlagMulticast
 		if iface.Flags&required != required || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 			continue
 		}
-		addrs, _ := iface.Addrs()
+		addrs, _ := interfaceAddresses(iface)
 		candidates = append(candidates, ssdpInterfaceCandidate{device: iface, addrs: addrs})
 	}
 	return selectSSDPInterfaces(candidates)
+}
+
+// HasUsableLANInterface reports whether the host has at least one up,
+// multicast-capable IPv4 interface that SSDP discovery and announcements can
+// use. The cast UI surfaces "未检测到可用局域网" when it returns false
+// (APTV Ch. 9.1.1).
+func HasUsableLANInterface() bool {
+	return len(ssdpInterfaces()) > 0
+}
+
+// DiscoveryStateFor classifies one discovery attempt for the cast UI. A host
+// without a usable LAN interface can never see a renderer, so NoLAN wins over
+// the scan progress and empty results.
+func DiscoveryStateFor(scanning bool, deviceCount int) DiscoveryState {
+	if !HasUsableLANInterface() {
+		return DiscoveryNoLAN
+	}
+	if scanning {
+		return DiscoveryScanning
+	}
+	if deviceCount == 0 {
+		return DiscoveryNotFound
+	}
+	return DiscoveryIdle
+}
+
+// Message returns the user-facing hint for a discovery state. States without a
+// dedicated hint return an empty string.
+func (s DiscoveryState) Message() string {
+	switch s {
+	case DiscoveryNoLAN:
+		return "未检测到可用局域网"
+	case DiscoveryScanning, DiscoverySearching:
+		return "正在局域网搜索 UPnP / DLNA 投屏设备..."
+	case DiscoveryNotFound:
+		return "未发现局域网 DLNA 设备"
+	default:
+		return ""
+	}
 }
 
 func configureMulticast(conn *net.UDPConn, ip [4]byte) error {
@@ -456,6 +987,80 @@ func fetchDescription(ctx context.Context, client *http.Client, location string)
 		location = resp.Request.URL.String()
 	}
 	return ParseDeviceDescription(location, body)
+}
+
+// fetchDescriptionForPeer fetches a description advertised by a multicast
+// announcement. The announced LOCATION and every redirect followed while
+// fetching it must name the announcing peer itself; peer is nil for M-SEARCH
+// responses, which keep the historical unrestricted handling.
+func fetchDescriptionForPeer(ctx context.Context, client *http.Client, location string, peer net.IP) (*Device, error) {
+	if peer == nil {
+		return fetchDescription(ctx, client, location)
+	}
+	if !isLANPeerLocation(location, peer) {
+		return nil, fmt.Errorf("UPnP announcement points outside the LAN: %s", location)
+	}
+	// Pin redirects without mutating the caller's client: a renderer that
+	// bounces discovery through a public or loopback endpoint must not make the
+	// scanner chase it.
+	pinned := *client
+	previous := client.CheckRedirect
+	pinned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !isLANPeerURL(req.URL, peer) {
+			return fmt.Errorf("UPnP description redirect left the LAN: %s", req.URL.Redacted())
+		}
+		if previous != nil {
+			return previous(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return fetchDescription(ctx, &pinned, location)
+}
+
+// isLANPeerHost reports whether ip identifies a host on the local network:
+// loopback, RFC 1918 private space, or an IPv4 link-local (APIPA) address.
+// Multicast announcements from anywhere else are ignored by discovery.
+func isLANPeerHost(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast()
+}
+
+// isLANPeerLocation reports whether location is an HTTP(S) URL on the
+// announcing peer's host.
+func isLANPeerLocation(location string, peer net.IP) bool {
+	parsed, err := parseHTTPURL(location)
+	if err != nil {
+		return false
+	}
+	return isLANPeerURL(parsed, peer)
+}
+
+// isLANPeerURL checks one request URL against the announcing peer. The
+// announcement and every redirect it leads to must name the announcing peer's
+// own address: another private or link-local host on the same LAN is still a
+// different service and may not be substituted (spoofing a renderer's LOCATION
+// must not redirect discovery to an unrelated host).
+func isLANPeerURL(parsed *url.URL, peer net.IP) bool {
+	if parsed == nil || !isHTTPURL(parsed) {
+		return false
+	}
+	peer4 := peer.To4()
+	if peer4 == nil || !isLANPeerHost(peer4) {
+		return false
+	}
+	target := net.ParseIP(parsed.Hostname())
+	if target == nil || !isLANPeerHost(target) {
+		return false
+	}
+	// net.IP.Equal normalizes IPv4-in-IPv6 forms, so ::ffff:192.168.1.20 and
+	// 192.168.1.20 count as the same peer.
+	return target.To4().Equal(peer4)
 }
 
 func readXMLBody(r io.Reader) ([]byte, error) {

@@ -179,8 +179,8 @@ func TestPlayerEPGCatchupFusionAndSubtitleOverlay(t *testing.T) {
 	// FusionSync calibration persists to SQLite.
 	a.player.drawerTab = 0
 	pt.Frame()
-	if err := pt.Click("+100ms"); err != nil {
-		t.Fatalf("click +100ms: %v", err)
+	if err := pt.Click("+100"); err != nil {
+		t.Fatalf("click +100: %v", err)
 	}
 	cal, ok, err := st.GetFusionCalibration(a.player.channel.Key())
 	if err != nil || !ok || cal.AudioDelayMs != 100 {

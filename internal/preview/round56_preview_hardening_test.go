@@ -189,7 +189,7 @@ func TestRound56GrabRejectsInjectionBeforeFFmpeg(t *testing.T) {
 			name: "header_crlf_rejected",
 			req: ThumbnailRequest{
 				Key: "inj-crlf", StreamURL: "http://example.test/x.ts",
-				Headers: map[string]string{"X-Evil": "value\r\nX-Smuggled: 1"},
+				Headers:            map[string]string{"X-Evil": "value\r\nX-Smuggled: 1"},
 				DisableSystemProxy: true,
 			},
 			want: "预览请求配置无效",
@@ -198,7 +198,7 @@ func TestRound56GrabRejectsInjectionBeforeFFmpeg(t *testing.T) {
 			name: "header_nul_rejected",
 			req: ThumbnailRequest{
 				Key: "inj-nul", StreamURL: "http://example.test/x.ts",
-				Headers: map[string]string{"X-Evil": "value\x00"},
+				Headers:            map[string]string{"X-Evil": "value\x00"},
 				DisableSystemProxy: true,
 			},
 			want: "预览请求配置无效",
@@ -487,6 +487,9 @@ func TestRound56DecodeBoundedThumbGuard(t *testing.T) {
 		if err := os.WriteFile(mgr.diskPath("planted-good"), makeRound54JPEGBytes(t, 8, 8, color.RGBA{R: 200, G: 20, B: 20, A: 255}), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		for _, key := range []string{"planted-bomb", "planted-garbage", "planted-good"} {
+			registerDiskThumbForTest(t, mgr, key)
+		}
 		if _, ok := mgr.GetThumbnail("planted-bomb"); ok {
 			t.Fatal("planted bomb thumbnail was accepted")
 		}
@@ -746,6 +749,7 @@ func TestRound56ResolutionAndThumbVersionBounds(t *testing.T) {
 	if err := os.WriteFile(mgr.diskPath("reload-key"), makeRound54JPEGBytes(t, 8, 8, color.RGBA{R: 30, G: 200, B: 90, A: 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	registerDiskThumbForTest(t, mgr, "reload-key")
 	got, ok := mgr.GetThumbnail("reload-key")
 	if !ok || got == nil {
 		t.Fatal("disk reload broken after version-map resets")
@@ -808,6 +812,7 @@ func TestRound56ConcurrentCacheOpsRace(t *testing.T) {
 		if err := os.WriteFile(mgr.diskPath(fmt.Sprintf("raced-%d", i)), makeRound54JPEGBytes(t, 8, 8, color.RGBA{R: uint8(i * 10), G: 40, B: 90, A: 255}), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		registerDiskThumbForTest(t, mgr, fmt.Sprintf("raced-%d", i))
 	}
 
 	var wg sync.WaitGroup
@@ -876,9 +881,9 @@ func TestRound56ConcurrentThumbnailPipelineRace(t *testing.T) {
 				key := fmt.Sprintf("race-ch-%d", (g*7+i)%18)
 				mgr.RequestThumbnail(context.Background(), ThumbnailRequest{
 					Key:                key,
-					StreamURL:           "http://example.test/live" + key + ".ts",
-					DisableSystemProxy:  true,
-					Force:               true,
+					StreamURL:          "http://example.test/live" + key + ".ts",
+					DisableSystemProxy: true,
+					Force:              true,
 				}, nil)
 			}
 		}(g)
@@ -921,9 +926,9 @@ func TestRound56ConcurrentThumbnailPipelineRace(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		mgr.RequestThumbnail(context.Background(), ThumbnailRequest{
 			Key:                fmt.Sprintf("quiet-%d", i),
-			StreamURL:           fmt.Sprintf("http://example.test/quiet%d.ts", i),
-			DisableSystemProxy:  true,
-			Force:               true,
+			StreamURL:          fmt.Sprintf("http://example.test/quiet%d.ts", i),
+			DisableSystemProxy: true,
+			Force:              true,
 		}, func(res ThumbnailResult) { quietDone <- res })
 	}
 	for i := 0; i < 4; i++ {
@@ -1149,7 +1154,7 @@ func TestRound56NewManagerSweepsStaleTempFilesOnly(t *testing.T) {
 		}
 	}
 
-	_ = NewManager(cacheDir, "", 1, 2*time.Second)
+	NewManager(cacheDir, "", 1, 2*time.Second).WaitDiskIndexReady()
 
 	for _, gone := range []string{stale1, stale2} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {

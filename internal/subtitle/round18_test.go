@@ -48,10 +48,10 @@ printf '{"text":"%s"}\n' "$(cat "$tok" | tr -d '\n')" >&2
 		var tarBuf bytes.Buffer
 		tw := tar.NewWriter(&tarBuf)
 		files := map[string][]byte{
-			specDir + "/tokens.txt":       []byte(tokenContent),
-			specDir + "/encoder-v.onnx":   bytes.Repeat([]byte("e"), 65536),
-			specDir + "/decoder-v.onnx":   bytes.Repeat([]byte("d"), 65536),
-			specDir + "/joiner-v.onnx":    bytes.Repeat([]byte("j"), 65536),
+			specDir + "/tokens.txt":     []byte(tokenContent),
+			specDir + "/encoder-v.onnx": bytes.Repeat([]byte("e"), 65536),
+			specDir + "/decoder-v.onnx": bytes.Repeat([]byte("d"), 65536),
+			specDir + "/joiner-v.onnx":  bytes.Repeat([]byte("j"), 65536),
 		}
 		for name, content := range files {
 			_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(content))})

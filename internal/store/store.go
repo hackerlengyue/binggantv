@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,11 +19,34 @@ import (
 	"kankan/internal/model"
 )
 
+// configRevSeqKey is the internal kv_settings key holding the persistent monotonic config
+// revision sequence. It is never exported into a user backup and is preserved across
+// replace restores: a config restored after its row was deleted must receive a rev higher
+// than any rev previously issued for that ID, or a stale CAS write prepared before the
+// restore would match the restored row and overwrite it.
+const configRevSeqKey = "__internal_config_rev_seq"
+
+// storeSchemaVersion is the PRAGMA user_version this build writes after its startup
+// migrations complete. Version 3 marks a database whose configs table has every column
+// (including the last_play_json and category_map_json playback/derived caches), whose lookup
+// indexes exist, whose favorite and recently-played keys were canonicalized, and whose config
+// revision sequence was seeded, so a later Open can skip those passes entirely instead of
+// rescanning every favorite row and the configs table on each launch.
+// Bump it whenever init gains a migration, and make the new migration run for every stored
+// version below the new value.
+const storeSchemaVersion = 3
+
 // Store persists configurations, favorites, and settings in pure-Go SQLite.
 type Store struct {
 	db       *sql.DB
 	path     string
 	inMemory bool
+	// favKeysCanonical reports that every favorites row's SQL key already equals its
+	// channel's canonical RecomputeKey, so ToggleFavorite can treat a primary-key miss as
+	// "not favorited" instead of scanning and decoding the whole favorites table. It is set
+	// by init: true when this database was already at storeSchemaVersion, otherwise the
+	// result of the one migration pass that just ran.
+	favKeysCanonical bool
 }
 
 // IsInMemory reports whether this store was opened with ":memory:".
@@ -96,10 +121,15 @@ func Open(dbPath string) (*Store, error) {
 	return s, nil
 }
 
-// Close closes the underlying database handle.
+// Close closes the underlying database handle. For filesystem databases it first truncates
+// the WAL so the on-disk file is compact and fully checkpointed on the next open.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
+	}
+	if !s.inMemory {
+		// A checkpoint failure is not fatal: closing still returns the real close error below.
+		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
 	err := s.db.Close()
 	if !s.inMemory {
@@ -110,7 +140,10 @@ func (s *Store) Close() error {
 
 func (s *Store) init(inMemory bool) error {
 	if !inMemory {
-		if _, err := s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;`); err != nil {
+		// WAL keeps readers and the single writer from blocking each other; NORMAL sync is
+		// durable across app crashes (only a power loss can lose the last transaction) and
+		// avoids an fsync on every commit; MEMORY temp tables keep sorts/grouping off disk.
+		if _, err := s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;`); err != nil {
 			return fmt.Errorf("sqlite pragmas: %w", err)
 		}
 	}
@@ -132,6 +165,8 @@ CREATE TABLE IF NOT EXISTS configs (
 	channels_json TEXT NOT NULL DEFAULT '[]',
 	category_list_json TEXT NOT NULL DEFAULT '[]',
 	ban_category_list_json TEXT NOT NULL DEFAULT '[]',
+	category_map_json TEXT NOT NULL DEFAULT '',
+	last_play_json TEXT NOT NULL DEFAULT '',
 	selected_category TEXT NOT NULL DEFAULT '',
 	channel_count INTEGER NOT NULL DEFAULT 0,
 	seq INTEGER NOT NULL DEFAULT 0,
@@ -166,13 +201,92 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
-	if err := s.ensureConfigColumns(); err != nil {
-		return err
-	}
+	// Extra tables are created unconditionally: CREATE TABLE IF NOT EXISTS is a catalog lookup,
+	// not a scan, and a database created by a build that predates one of them still needs it.
 	if err := s.initExtraTables(); err != nil {
 		return err
 	}
-	return s.migrateFavoriteKeys()
+	userVersion, err := s.schemaVersion()
+	if err != nil {
+		return err
+	}
+	if userVersion >= storeSchemaVersion {
+		// This database already ran every migration below on an earlier launch. Rows are only
+		// ever written with canonical favorite keys, so the favorite scan in ToggleFavorite
+		// can be skipped too.
+		s.favKeysCanonical = true
+		return nil
+	}
+	if err := s.ensureConfigColumns(); err != nil {
+		return err
+	}
+	if err := s.createIndexes(); err != nil {
+		return err
+	}
+	canonicalFavKeys, err := s.migrateFavoriteKeys()
+	if err != nil {
+		return err
+	}
+	if err := s.migrateCanonicalHistoryKeys(); err != nil {
+		return err
+	}
+	if err := s.seedConfigRevSeq(); err != nil {
+		return err
+	}
+	s.favKeysCanonical = canonicalFavKeys
+	if canonicalFavKeys {
+		return s.setSchemaVersion(storeSchemaVersion)
+	}
+	// A collision between two different favorite payloads leaves a legacy key behind. The
+	// database is not recorded as migrated so the next Open reruns this pass (and keeps
+	// ToggleFavorite's fallback scan) rather than silently orphaning that row forever.
+	return nil
+}
+
+// schemaVersion reads PRAGMA user_version, the migration state marker SQLite stores inside
+// the database file itself (no extra table, no user-visible key).
+func (s *Store) schemaVersion() (int, error) {
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return 0, fmt.Errorf("read schema version: %w", err)
+	}
+	return version, nil
+}
+
+// setSchemaVersion records that every migration up to version has completed. PRAGMA does not
+// accept bound parameters, so the version is formatted from an integer constant.
+func (s *Store) setSchemaVersion(version int) error {
+	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
+		return fmt.Errorf("record schema version: %w", err)
+	}
+	return nil
+}
+
+// createIndexes adds the lookup/order indexes used by the hot list, history, resume and
+// bookmark queries. They are created after the tables exist so both fresh and upgraded
+// databases get them; CREATE INDEX IF NOT EXISTS makes the call idempotent on every open.
+func (s *Store) createIndexes() error {
+	const indexes = `
+CREATE INDEX IF NOT EXISTS idx_recently_play_order ON recently_play(played_at DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_playback_progress_lookup ON playback_progress(kind, id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_favorites_order ON favorites(seq ASC, created_at DESC, key ASC);
+CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_removed, position ASC);
+`
+	if _, err := s.db.Exec(indexes); err != nil {
+		return fmt.Errorf("init indexes: %w", err)
+	}
+	return nil
+}
+
+// seedConfigRevSeq raises the persistent revision sequence to at least the highest rev
+// currently persisted, so an upgraded database that predates the sequence can never hand a
+// restored config a revision below one that was already issued.
+func (s *Store) seedConfigRevSeq() error {
+	var maxRev int64
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(rev), 0) FROM configs`).Scan(&maxRev); err != nil {
+		return fmt.Errorf("seed config rev sequence: %w", err)
+	}
+	return bumpConfigRevSeqTx(s.db, maxRev)
 }
 
 func (s *Store) ensureConfigColumns() error {
@@ -212,6 +326,8 @@ func (s *Store) ensureConfigColumns() error {
 		{"channels_json", `ALTER TABLE configs ADD COLUMN channels_json TEXT NOT NULL DEFAULT '[]'`},
 		{"category_list_json", `ALTER TABLE configs ADD COLUMN category_list_json TEXT NOT NULL DEFAULT '[]'`},
 		{"ban_category_list_json", `ALTER TABLE configs ADD COLUMN ban_category_list_json TEXT NOT NULL DEFAULT '[]'`},
+		{"category_map_json", `ALTER TABLE configs ADD COLUMN category_map_json TEXT NOT NULL DEFAULT ''`},
+		{"last_play_json", `ALTER TABLE configs ADD COLUMN last_play_json TEXT NOT NULL DEFAULT ''`},
 		{"selected_category", `ALTER TABLE configs ADD COLUMN selected_category TEXT NOT NULL DEFAULT ''`},
 		{"channel_count", `ALTER TABLE configs ADD COLUMN channel_count INTEGER NOT NULL DEFAULT 0`},
 		{"seq", `ALTER TABLE configs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0`},
@@ -282,83 +398,148 @@ func OpenOrRecover(path string) (*Store, string, error) {
 }
 
 // migrateFavoriteKeys transactionally canonicalizes any legacy favorite row whose SQL key
-// disagrees with its channel's canonical key, and aligns embedded KeyChannelKey/KeyEntryID.
-func (s *Store) migrateFavoriteKeys() error {
-	type legacyRow struct {
-		oldKey    string
-		newKey    string
-		chJSON    string
+// disagrees with its channel's canonical key, aligns embedded KeyChannelKey/KeyEntryID, and
+// reports whether every row is canonical afterwards.
+//
+// A legacy row whose canonical key is already taken by a row carrying a *different* channel
+// snapshot is never overwritten: the two are distinct favorites that only happen to share a
+// deduplication key (for example rows written before request-header identity distinguished
+// them), so the newly processed row is left untouched under its legacy key and the pass
+// reports false. Identical snapshots under two legacy keys are the same record and are
+// deduplicated down to one row. Callers keep ToggleFavorite's fallback scan alive whenever
+// the pass reports false.
+func (s *Store) migrateFavoriteKeys() (bool, error) {
+	type favMigrationRow struct {
+		key       string
+		canonical model.Channel // canonicalized channel; nil for corrupt/unparseable rows
+		newKey    string        // non-empty when the row needs a write
+		chJSON    string        // canonical JSON for that write
 		seq       int
 		createdAt int64
 	}
-	rows, err := s.db.Query(`SELECT key, channel_json, seq, created_at FROM favorites`)
+	rows, err := s.db.Query(`SELECT key, channel_json, seq, created_at FROM favorites ORDER BY key`)
 	if err != nil {
-		return fmt.Errorf("scan legacy favorites: %w", err)
+		return false, fmt.Errorf("scan legacy favorites: %w", err)
 	}
-	var fixes []legacyRow
+	byKey := make(map[string]*favMigrationRow)
+	order := make([]string, 0)
 	for rows.Next() {
 		var oldKey, chJSON string
 		var seq int
 		var createdAt int64
 		if err := rows.Scan(&oldKey, &chJSON, &seq, &createdAt); err != nil {
 			_ = rows.Close()
-			return err
+			return false, err
 		}
+		row := &favMigrationRow{key: oldKey, seq: seq, createdAt: createdAt}
 		var ch model.Channel
-		if uErr := json.Unmarshal([]byte(chJSON), &ch); uErr != nil || len(ch) == 0 {
-			// Skip corrupt/unparseable rows instead of collapsing them into a blank favorite.
-			continue
-		}
-		origEmbeddedKey := ch[model.KeyChannelKey]
-		origEntryID := ch[model.KeyEntryID]
-		newKey := ch.RecomputeKey()
-		ch[model.KeyEntryID] = newKey
-		if oldKey != newKey || origEmbeddedKey != newKey || origEntryID != newKey {
-			data, err := json.Marshal(ch)
-			if err != nil {
-				_ = rows.Close()
-				return err
+		if uErr := json.Unmarshal([]byte(chJSON), &ch); uErr == nil && len(ch) > 0 {
+			origEmbeddedKey := ch[model.KeyChannelKey]
+			origEntryID := ch[model.KeyEntryID]
+			canonicalKey := ch.RecomputeKey()
+			ch[model.KeyEntryID] = canonicalKey
+			row.canonical = ch
+			if oldKey != canonicalKey || origEmbeddedKey != canonicalKey || origEntryID != canonicalKey {
+				data, mErr := json.Marshal(ch)
+				if mErr != nil {
+					_ = rows.Close()
+					return false, mErr
+				}
+				row.newKey = canonicalKey
+				row.chJSON = string(data)
 			}
-			fixes = append(fixes, legacyRow{
-				oldKey:    oldKey,
-				newKey:    newKey,
-				chJSON:    string(data),
-				seq:       seq,
-				createdAt: createdAt,
-			})
 		}
+		// Corrupt/unparseable rows stay in byKey as occupants (canonical == nil) so a
+		// migration can never overwrite one; they are skipped instead of collapsing into a
+		// blank favorite.
+		byKey[oldKey] = row
+		order = append(order, oldKey)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
+		return false, err
 	}
 	_ = rows.Close()
-	if len(fixes) == 0 {
-		return nil
+
+	// Reserve every key that survives the migration, including the ones freed by moving rows:
+	// the update is two-phase (all deletes before all inserts), so a swapped legacy pair can
+	// safely target keys the other row releases.
+	occupant := make(map[string]*favMigrationRow, len(byKey))
+	for _, key := range order {
+		occupant[key] = byKey[key]
+	}
+	for _, key := range order {
+		if row := byKey[key]; row.newKey != "" && row.newKey != row.key {
+			delete(occupant, key)
+		}
+	}
+
+	canonical := true
+	var moves, refreshes, drops []*favMigrationRow
+	for _, key := range order {
+		row := byKey[key]
+		if row.newKey == "" {
+			continue
+		}
+		if row.newKey == row.key {
+			// Same key, stale embedded KeyChannelKey/KeyEntryID: rewrite the payload in place.
+			refreshes = append(refreshes, row)
+			continue
+		}
+		occ, taken := occupant[row.newKey]
+		if !taken {
+			occupant[row.newKey] = row
+			moves = append(moves, row)
+			continue
+		}
+		if occ.canonical != nil && favoriteChannelsEqual(occ.canonical, row.canonical) {
+			// The same favorite was stored under two legacy keys; one canonical row is enough.
+			drops = append(drops, row)
+			continue
+		}
+		// A different favorite owns the canonical key. Leave this row exactly as it is: two
+		// distinct snapshots must both survive a startup migration.
+		canonical = false
+	}
+	if len(moves) == 0 && len(refreshes) == 0 && len(drops) == 0 {
+		return canonical, nil
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	// Two-phase update: delete all old keys first so swapped legacy keys (A->B, B->A)
 	// never delete a row inserted earlier in the same migration pass.
-	for _, f := range fixes {
-		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, f.oldKey); err != nil {
-			return err
+	for _, row := range drops {
+		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, row.key); err != nil {
+			return false, err
 		}
 	}
-	for _, f := range fixes {
+	for _, row := range moves {
+		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, row.key); err != nil {
+			return false, err
+		}
+	}
+	for _, row := range moves {
 		if _, err := tx.Exec(
 			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
 			 ON CONFLICT(key) DO UPDATE SET channel_json=excluded.channel_json`,
-			f.newKey, f.chJSON, f.seq, f.createdAt,
+			row.newKey, row.chJSON, row.seq, row.createdAt,
 		); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return tx.Commit()
+	for _, row := range refreshes {
+		if _, err := tx.Exec(`UPDATE favorites SET channel_json = ? WHERE key = ?`, row.chJSON, row.key); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return canonical, nil
 }
 
 // NewID generates a random 16-char hex ID.
@@ -381,6 +562,49 @@ const directProxyChoice = "__direct__"
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 	QueryRow(query string, args ...any) *sql.Row
+}
+
+// configRevSeqValueTx reads the persistent monotonic config revision sequence, never
+// returning less than the highest rev currently persisted in configs. Callers that assign
+// a restored config's rev must allocate above the returned value.
+func configRevSeqValueTx(ex sqlExecer) (int64, error) {
+	var seq int64
+	err := ex.QueryRow(`SELECT CAST(v AS INTEGER) FROM kv_settings WHERE k = ?`, configRevSeqKey).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		seq = 0
+	} else if err != nil {
+		return 0, fmt.Errorf("read config rev sequence: %w", err)
+	}
+	var maxRev int64
+	if err := ex.QueryRow(`SELECT COALESCE(MAX(rev), 0) FROM configs`).Scan(&maxRev); err != nil {
+		return 0, fmt.Errorf("read max config rev: %w", err)
+	}
+	if maxRev > seq {
+		seq = maxRev
+	}
+	return seq, nil
+}
+
+// bumpConfigRevSeqTx raises the persistent revision sequence to at least rev. Every config
+// write calls it after committing its new rev so a later replace-restore can allocate a
+// revision strictly above anything already issued, even for rows that have since been
+// deleted. It only ever moves the sequence forward.
+func bumpConfigRevSeqTx(ex sqlExecer, rev int64) error {
+	var current int64
+	err := ex.QueryRow(`SELECT CAST(v AS INTEGER) FROM kv_settings WHERE k = ?`, configRevSeqKey).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read config rev sequence: %w", err)
+	}
+	if err == nil && current >= rev {
+		return nil
+	}
+	if _, err := ex.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		configRevSeqKey, strconv.FormatInt(rev, 10),
+	); err != nil {
+		return fmt.Errorf("persist config rev sequence: %w", err)
+	}
+	return nil
 }
 
 // clearMissingConfigProxyTx must run inside the write transaction that persists cfg. When cfg
@@ -411,15 +635,17 @@ func clearMissingConfigProxyTx(ex sqlExecer, cfg *model.Config) error {
 // PreparedConfigSave holds a normalized Config and its pre-marshaled JSON columns so heavy
 // playlist normalization and serialization can happen off the UI thread.
 type PreparedConfigSave struct {
-	Config        *model.Config
-	AutoAssignSeq bool
-	urlTvgsJSON   string
-	headersJSON   string
-	metaJSON      string
-	channelsJSON  string
-	catsJSON      string
-	banCatsJSON   string
-	mergeIDsJSON  string
+	Config          *model.Config
+	AutoAssignSeq   bool
+	urlTvgsJSON     string
+	headersJSON     string
+	metaJSON        string
+	channelsJSON    string
+	catsJSON        string
+	banCatsJSON     string
+	categoryMapJSON string
+	lastPlayJSON    string
+	mergeIDsJSON    string
 }
 
 // PrepareConfigSave normalizes cfg once and pre-encodes all JSON columns for SQLite persistence.
@@ -445,20 +671,42 @@ func PrepareConfigSaveNormalized(cfg *model.Config) (*PreparedConfigSave, error)
 	}
 	cfg.UpdatedAt = time.Now()
 	return &PreparedConfigSave{
-		Config:       cfg,
-		urlTvgsJSON:  mustMarshalJSON(cfg.URLTvgs, "[]"),
-		headersJSON:  mustMarshalJSON(cfg.Headers, "{}"),
-		metaJSON:     mustMarshalJSON(cfg.MetaData, "{}"),
-		channelsJSON: mustMarshalJSON(cfg.Channels, "[]"),
-		catsJSON:     mustMarshalJSON(cfg.CategoryList, "[]"),
-		banCatsJSON:  mustMarshalJSON(cfg.BanCategoryList, "[]"),
-		mergeIDsJSON: mustMarshalJSON(cfg.MergeSourceIDs, "[]"),
+		Config:          cfg,
+		urlTvgsJSON:     mustMarshalJSON(cfg.URLTvgs, "[]"),
+		headersJSON:     mustMarshalJSON(cfg.Headers, "{}"),
+		metaJSON:        mustMarshalJSON(cfg.MetaData, "{}"),
+		channelsJSON:    mustMarshalJSON(cfg.Channels, "[]"),
+		catsJSON:        mustMarshalJSON(cfg.CategoryList, "[]"),
+		banCatsJSON:     mustMarshalJSON(cfg.BanCategoryList, "[]"),
+		categoryMapJSON: mustMarshalJSON(cfg.CategoryMap, "{}"),
+		lastPlayJSON:    mustMarshalJSON(cfg.LastPlay, "{}"),
+		mergeIDsJSON:    mustMarshalJSON(cfg.MergeSourceIDs, "[]"),
 	}, nil
 }
 
 // UpdateConfigMetadata updates ONLY user-editable config metadata columns without touching
 // channels_json, category_list_json, channel_count, or selected. Returns the new persisted rev.
 func (s *Store) UpdateConfigMetadata(cfg *model.Config) (int64, error) {
+	return s.updateConfigMetadata(cfg, nil)
+}
+
+// UpdateConfigMetadataChecked updates ONLY user-editable config metadata columns, and only
+// while every column it overwrites still holds either the value the editor loaded (origin) or
+// the value this save writes. A backup restore that changed a metadata column to a third value
+// matches no row and returns ErrConfigConflict, so a stale edit form can never revert restored
+// metadata. Concurrent changes this save does not contradict (a deleted proxy already unbound
+// from the row, a channel refresh that left the metadata alone) still let it through.
+func (s *Store) UpdateConfigMetadataChecked(cfg, origin *model.Config) (int64, error) {
+	if origin == nil {
+		return 0, errors.New("nil origin config")
+	}
+	if cfg == nil || strings.TrimSpace(cfg.ID) == "" || origin.ID != cfg.ID {
+		return 0, errors.New("invalid config")
+	}
+	return s.updateConfigMetadata(cfg, origin)
+}
+
+func (s *Store) updateConfigMetadata(cfg, origin *model.Config) (int64, error) {
 	if cfg == nil || strings.TrimSpace(cfg.ID) == "" {
 		return 0, errors.New("invalid config")
 	}
@@ -476,7 +724,7 @@ func (s *Store) UpdateConfigMetadata(cfg *model.Config) (int64, error) {
 	metaJSON := mustMarshalJSON(cfg.MetaData, "{}")
 	mergeIDsJSON := mustMarshalJSON(cfg.MergeSourceIDs, "[]")
 	now := time.Now()
-	const q = `
+	q := `
 UPDATE configs SET
 	title = ?,
 	remote_url = ?,
@@ -494,22 +742,68 @@ UPDATE configs SET
 	proxy_id = ?,
 	updated_at = ?,
 	rev = rev + 1
-WHERE id = ?
-RETURNING rev;
-`
-	var newRev int64
-	err = tx.QueryRow(q,
+WHERE id = ?`
+	args := []any{
 		cfg.DisplayTitle(), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
 		headersJSON, metaJSON, cfg.RefreshInterval,
 		boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
 		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay),
 		mergeIDsJSON, strings.TrimSpace(cfg.ProxyID), now.Unix(), cfg.ID,
-	).Scan(&newRev)
+	}
+	if origin != nil {
+		// Each written column must still hold the value the form loaded, or the value being
+		// written, and nothing else. A third value means another writer changed it after the
+		// form opened: the UPDATE matches no row and the caller reports a conflict.
+		q += `
+	AND (title = ? OR title = ?)
+	AND (remote_url = ? OR remote_url = ?)
+	AND (username = ? OR username = ?)
+	AND (password = ? OR password = ?)
+	AND (epg_url = ? OR epg_url = ?)
+	AND (headers_json = ? OR headers_json = ?)
+	AND (meta_data_json = ? OR meta_data_json = ?)
+	AND (refresh_interval = ? OR refresh_interval = ?)
+	AND (auto_refresh = ? OR auto_refresh = ?)
+	AND (auto_refresh_preview = ? OR auto_refresh_preview = ?)
+	AND (no_preview = ? OR no_preview = ?)
+	AND (hide_delay = ? OR hide_delay = ?)
+	AND (merge_source_ids_json = ? OR merge_source_ids_json = ?)
+	AND (proxy_id = ? OR proxy_id = ?)`
+		args = append(args,
+			cfg.DisplayTitle(), origin.DisplayTitle(),
+			cfg.RemoteURL, origin.RemoteURL,
+			cfg.Username, origin.Username,
+			cfg.Password, origin.Password,
+			cfg.EPGURL, origin.EPGURL,
+			headersJSON, mustMarshalJSON(origin.Headers, "{}"),
+			metaJSON, mustMarshalJSON(origin.MetaData, "{}"),
+			cfg.RefreshInterval, origin.RefreshInterval,
+			boolToInt(cfg.AutoRefresh), boolToInt(origin.AutoRefresh),
+			boolToInt(cfg.AutoRefreshPreview), boolToInt(origin.AutoRefreshPreview),
+			boolToInt(cfg.NoPreview), boolToInt(origin.NoPreview),
+			boolToInt(cfg.HideDelay), boolToInt(origin.HideDelay),
+			mergeIDsJSON, mustMarshalJSON(origin.MergeSourceIDs, "[]"),
+			strings.TrimSpace(cfg.ProxyID), strings.TrimSpace(origin.ProxyID),
+		)
+	}
+	q += `
+RETURNING rev;
+`
+	var newRev int64
+	err = tx.QueryRow(q, args...).Scan(&newRev)
 	if errors.Is(err, sql.ErrNoRows) {
+		if origin != nil {
+			// The row is gone, or a metadata column moved to a third value while the form
+			// was open. Both mean this form is stale.
+			return 0, ErrConfigConflict
+		}
 		return 0, fmt.Errorf("配置不存在：%s", cfg.ID)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("update config metadata %s: %w", cfg.ID, err)
+	}
+	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -527,6 +821,31 @@ func (s *Store) GetConfigRev(id string) (int64, error) {
 		return 0, err
 	}
 	return rev, nil
+}
+
+// UpdateConfigLastPlay persists which channel was last played in a config (APTV Ch. 3.2).
+// It writes only last_play_json, so the call is O(1) on a multi-megabyte playlist: channels_json,
+// category columns, updated_at and rev are deliberately untouched. Leaving rev alone keeps an
+// in-flight channel refresh (SavePreparedConfigCAS) from failing with ErrConfigConflict just
+// because the user started a stream meanwhile. An empty channel clears the record.
+func (s *Store) UpdateConfigLastPlay(configID string, ch model.Channel) error {
+	id := strings.TrimSpace(configID)
+	if id == "" {
+		return errors.New("empty config id")
+	}
+	data := mustMarshalJSON(ch, "{}")
+	res, err := s.db.Exec(`UPDATE configs SET last_play_json = ? WHERE id = ?`, data, id)
+	if err != nil {
+		return fmt.Errorf("update config last play %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("配置不存在：%s", id)
+	}
+	return nil
 }
 
 // SelectedConfigID returns the ID of the currently selected non-archived config, or "".
@@ -616,6 +935,7 @@ UPDATE configs SET
 	channels_json=?,
 	category_list_json=?,
 	ban_category_list_json=?,
+	category_map_json=?,
 	selected_category=?,
 	channel_count=?,
 	refresh_interval=?,
@@ -635,7 +955,7 @@ WHERE id = ? AND rev = ?;
 	res, err := tx.Exec(q,
 		cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
 		p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
-		p.channelsJSON, p.catsJSON, p.banCatsJSON, cfg.SelectedCategory,
+		p.channelsJSON, p.catsJSON, p.banCatsJSON, p.categoryMapJSON, cfg.SelectedCategory,
 		cfg.ChannelCount, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
 		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
 		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID,
@@ -652,10 +972,13 @@ WHERE id = ? AND rev = ?;
 	if n == 0 {
 		return 0, ErrConfigConflict
 	}
+	nextRev := expectedRev + 1
+	if err := bumpConfigRevSeqTx(tx, nextRev); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	nextRev := expectedRev + 1
 	cfg.Rev = nextRev
 	return nextRev, nil
 }
@@ -720,6 +1043,20 @@ func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) er
 	if err := clearMissingConfigProxyTx(ex, cfg); err != nil {
 		return err
 	}
+	// A newly inserted config must never reuse a revision number that was already issued.
+	// Replace restores delete rows but keep the persistent sequence, so allocating the
+	// insert rev above that mark is what makes a config recreated under the same ID (for
+	// example by a refresh that re-saves a restored-away config) reject a stale CAS that
+	// still carries the deleted row's old revision. The conflict path ignores this value
+	// and keeps incrementing the stored row instead.
+	revSeq, err := configRevSeqValueTx(ex)
+	if err != nil {
+		return err
+	}
+	insertRev := revSeq + 1
+	// last_play_json is written on INSERT but deliberately not on the ON CONFLICT update path:
+	// playback state belongs to UpdateConfigLastPlay, and a long-running source refresh that
+	// prepared its save from an older snapshot must not roll back the last played channel.
 	const qPreserveSelected = `
 INSERT INTO configs (
 	id, title, config_type, remote_url, username, password, epg_url,
@@ -727,14 +1064,14 @@ INSERT INTO configs (
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
-	?, ?, 1, ?, ?
+	?, ?, ?, ?, ?, ?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	title=excluded.title,
 	config_type=excluded.config_type,
@@ -751,6 +1088,7 @@ INSERT INTO configs (
 	channels_json=excluded.channels_json,
 	category_list_json=excluded.category_list_json,
 	ban_category_list_json=excluded.ban_category_list_json,
+	category_map_json=excluded.category_map_json,
 	selected_category=excluded.selected_category,
 	channel_count=excluded.channel_count,
 	seq=excluded.seq,
@@ -775,14 +1113,14 @@ INSERT INTO configs (
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
-	?, ?, 1, ?, ?
+	?, ?, ?, ?, ?, ?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	title=excluded.title,
 	config_type=excluded.config_type,
@@ -799,6 +1137,7 @@ INSERT INTO configs (
 	channels_json=excluded.channels_json,
 	category_list_json=excluded.category_list_json,
 	ban_category_list_json=excluded.ban_category_list_json,
+	category_map_json=excluded.category_map_json,
 	selected_category=excluded.selected_category,
 	channel_count=excluded.channel_count,
 	seq=excluded.seq,
@@ -822,17 +1161,21 @@ RETURNING rev;
 		q = qUpdateSelected
 	}
 	var newRev int64
-	err := ex.QueryRow(q,
+	err = ex.QueryRow(q,
 		cfg.ID, cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
 		p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
 		p.channelsJSON, p.catsJSON, p.banCatsJSON, cfg.SelectedCategory,
 		cfg.ChannelCount, cfg.Seq, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
 		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
-		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, boolToInt(cfg.Selected),
+		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, p.lastPlayJSON, p.categoryMapJSON,
+		boolToInt(cfg.Selected), insertRev,
 		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(),
 	).Scan(&newRev)
 	if err != nil {
 		return fmt.Errorf("save config %s: %w", cfg.ID, err)
+	}
+	if err := bumpConfigRevSeqTx(ex, newRev); err != nil {
+		return err
 	}
 	cfg.Rev = newRev
 	return nil
@@ -847,7 +1190,7 @@ SELECT
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 FROM configs
 WHERE TRIM(id) <> ''
 ORDER BY seq ASC, created_at ASC;
@@ -869,6 +1212,41 @@ ORDER BY seq ASC, created_at ASC;
 	return out, rows.Err()
 }
 
+// ListConfigSummaries returns every config's metadata without selecting or unmarshaling
+// channels_json, so a cold start can populate the config list without paying for megabytes
+// of channel JSON. Channels is left nil, while ChannelCount, CategoryList, BanCategoryList,
+// LastPlay, CategoryMap, Selected, Rev and all other metadata stay accurate. Callers that
+// need channels must use ListConfigs or GetConfig.
+func (s *Store) ListConfigSummaries() ([]*model.Config, error) {
+	const q = `
+SELECT
+	id, title, config_type, remote_url, username, password, epg_url,
+	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
+	category_list_json, ban_category_list_json, selected_category,
+	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
+	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
+FROM configs
+WHERE TRIM(id) <> ''
+ORDER BY seq ASC, created_at ASC;
+`
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("list config summaries: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]*model.Config, 0)
+	for rows.Next() {
+		cfg, err := scanConfigMetadata(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cfg)
+	}
+	return out, rows.Err()
+}
+
 // GetConfig loads one config by ID.
 func (s *Store) GetConfig(id string) (*model.Config, error) {
 	const q = `
@@ -878,7 +1256,7 @@ SELECT
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 FROM configs WHERE id = ?;
 `
 	row := s.db.QueryRow(q, id)
@@ -947,6 +1325,9 @@ func (s *Store) SetConfigArchiveAndReconcileWithRev(id string, archive bool) (st
 		return "", 0, fmt.Errorf("配置不存在：%s", id)
 	}
 	if err != nil {
+		return "", 0, err
+	}
+	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
 		return "", 0, err
 	}
 	// Only fall back to another usable config when the currently applied config was archived.
@@ -1192,32 +1573,54 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 	}
 	defer tx.Rollback()
 
-	// Find any matching row by canonical key, raw key, or legacy row whose JSON resolves to canonical key.
+	// Fast path: the canonical key (and, when it differs, the caller's raw key) are primary
+	// keys, so a plain index lookup answers the common add/remove without decoding any stored
+	// favorite JSON. The legacy scan below only runs for a store whose startup migration could
+	// not canonicalize every row (a collision between two different payloads), where rows
+	// written before that pass could still hide under a non-canonical key; once
+	// favKeysCanonical is true a miss is definitive and no scan is needed.
 	matchKeys := []string{}
-	rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
-	if err != nil {
-		return false, err
+	matches := make(map[string]struct{}, 2)
+	for _, k := range []string{key, rawKey} {
+		if k == "" {
+			continue
+		}
+		if _, dup := matches[k]; dup {
+			continue
+		}
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, k).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		matches[k] = struct{}{}
+		matchKeys = append(matchKeys, k)
 	}
-	for rows.Next() {
-		var rowKey, chJSON string
-		if err := rows.Scan(&rowKey, &chJSON); err != nil {
+	if len(matchKeys) == 0 && !s.favKeysCanonical {
+		rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var rowKey, chJSON string
+			if err := rows.Scan(&rowKey, &chJSON); err != nil {
+				_ = rows.Close()
+				return false, err
+			}
+			var stored model.Channel
+			if err := json.Unmarshal([]byte(chJSON), &stored); err == nil && stored != nil && stored.RecomputeKey() == key {
+				matchKeys = append(matchKeys, rowKey)
+			}
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
-		if rowKey == key || (rawKey != "" && rowKey == rawKey) {
-			matchKeys = append(matchKeys, rowKey)
-			continue
-		}
-		var stored model.Channel
-		if err := json.Unmarshal([]byte(chJSON), &stored); err == nil && stored != nil && stored.RecomputeKey() == key {
-			matchKeys = append(matchKeys, rowKey)
-		}
-	}
-	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return false, err
 	}
-	_ = rows.Close()
 
 	if len(matchKeys) > 0 {
 		for _, mk := range matchKeys {
@@ -1234,8 +1637,12 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Append at the tail of the favorites order (APTV Ch. 3.3): seq is allocated from the
+	// current maximum inside this transaction, so the first favorite is 0 and every later one
+	// keeps a deterministic append order instead of colliding at 0.
 	if _, err := tx.Exec(
-		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, 0, ?)`,
+		`INSERT INTO favorites (key, channel_json, seq, created_at)
+		 VALUES (?, ?, (SELECT COALESCE(MAX(seq), -1) + 1 FROM favorites), ?)`,
 		key, string(data), time.Now().Unix(),
 	); err != nil {
 		return false, err
@@ -1287,6 +1694,267 @@ func (s *Store) UpdateFavorite(oldKey string, fav model.Favorite) error {
 	return tx.Commit()
 }
 
+// ErrFavoriteConflict indicates a favorite was modified or restored by another action after
+// the editor loaded it, so the pending edit must be reopened against the fresh row.
+var ErrFavoriteConflict = errors.New("收藏已被其他操作修改或恢复，请重新打开编辑")
+
+// ErrFavoriteNotFound indicates the favorite being edited no longer exists.
+var ErrFavoriteNotFound = errors.New("该收藏已不存在")
+
+// canonicalFavoriteChannel clones ch and aligns its dedup key and entry ID to its current
+// identity, so two snapshots of the same favorite compare equal field by field.
+func canonicalFavoriteChannel(ch model.Channel) (model.Channel, string) {
+	cp := ch.Clone()
+	key := cp.RecomputeKey()
+	cp[model.KeyEntryID] = key
+	return cp, key
+}
+
+// favoriteChannelsEqual reports whether two canonicalized channel snapshots are identical.
+func favoriteChannelsEqual(a, b model.Channel) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		if bv, ok := b[k]; !ok || bv != av {
+			return false
+		}
+	}
+	return true
+}
+
+// UpdateFavoriteChecked atomically updates a favorite only while the stored row still
+// matches the snapshot the editor started from, so a stale edit form can never overwrite a
+// row that a backup restore (or another edit) changed while it was open.
+//
+// originalKey names the row being edited (the canonical key ListFavorites returns). expected
+// must be the loaded snapshot: its channel is recanonicalized and compared field by field
+// against the stored channel, and Seq plus CreatedAt (when set) must match too. A missing
+// row returns ErrFavoriteNotFound; any snapshot mismatch returns ErrFavoriteConflict.
+//
+// A channel identity change renames the row. When a different favorite already occupies the
+// new key, nothing is written and ErrFavoriteConflict is returned instead of clobbering it.
+func (s *Store) UpdateFavoriteChecked(originalKey string, expected, updated model.Favorite) (model.Favorite, error) {
+	originalKey = strings.TrimSpace(originalKey)
+	if originalKey == "" {
+		originalKey = strings.TrimSpace(expected.Key)
+	}
+	if originalKey == "" {
+		return model.Favorite{}, ErrFavoriteNotFound
+	}
+	updCh, newKey := canonicalFavoriteChannel(updated.Channel)
+	expCh, expKey := canonicalFavoriteChannel(expected.Channel)
+	if expKey == "" {
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+	data, err := json.Marshal(updCh)
+	if err != nil {
+		return model.Favorite{}, err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Favorite{}, err
+	}
+	defer tx.Rollback()
+
+	var chJSON string
+	var storedSeq int
+	var storedCreated int64
+	err = tx.QueryRow(
+		`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`, originalKey,
+	).Scan(&chJSON, &storedSeq, &storedCreated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Favorite{}, ErrFavoriteNotFound
+	}
+	if err != nil {
+		return model.Favorite{}, err
+	}
+
+	var storedCh model.Channel
+	if err := json.Unmarshal([]byte(chJSON), &storedCh); err != nil || storedCh == nil {
+		// An undecodable stored row cannot match any editor snapshot.
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+	storedCh, storedKey := canonicalFavoriteChannel(storedCh)
+	if storedKey != expKey || !favoriteChannelsEqual(storedCh, expCh) || storedSeq != expected.Seq {
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+	if !expected.CreatedAt.IsZero() && storedCreated != expected.CreatedAt.Unix() {
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+
+	// Keep the stored creation time when the caller did not supply one; editing a favorite
+	// must never reorder the list.
+	created := updated.CreatedAt.Unix()
+	if updated.CreatedAt.IsZero() {
+		created = storedCreated
+		if created == 0 {
+			created = time.Now().Unix()
+		}
+	}
+
+	if newKey != originalKey {
+		var existing int
+		switch err := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, newKey).Scan(&existing); {
+		case err == nil:
+			// A distinct favorite already owns the new identity: refuse rather than overwrite it.
+			return model.Favorite{}, ErrFavoriteConflict
+		case !errors.Is(err, sql.ErrNoRows):
+			return model.Favorite{}, err
+		}
+		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, originalKey); err != nil {
+			return model.Favorite{}, err
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET channel_json=excluded.channel_json, seq=excluded.seq, created_at=excluded.created_at`,
+		newKey, string(data), updated.Seq, created,
+	); err != nil {
+		return model.Favorite{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Favorite{}, err
+	}
+
+	updated.Key = newKey
+	updated.Channel = updCh
+	updated.CreatedAt = time.Unix(created, 0)
+	return updated, nil
+}
+
+// MergeOrUpdateFavoriteChecked updates or renames a favorite in ONE transaction, checking both
+// ends of a rename. The source row must still match expected (as UpdateFavoriteChecked requires).
+// When the new identity belongs to a different existing favorite, that destination must still
+// match destExpected, the snapshot the editor saw when it opened: a backup restore or another
+// edit that changed it after the form opened therefore returns ErrFavoriteConflict instead of
+// being clobbered. A destination that did not exist when the editor opened (destExpected nil)
+// but exists now is a concurrent creation and is refused the same way.
+func (s *Store) MergeOrUpdateFavoriteChecked(originalKey string, expected, updated model.Favorite, destExpected *model.Favorite) (model.Favorite, error) {
+	originalKey = strings.TrimSpace(originalKey)
+	if originalKey == "" {
+		originalKey = strings.TrimSpace(expected.Key)
+	}
+	if originalKey == "" {
+		return model.Favorite{}, ErrFavoriteNotFound
+	}
+	updCh, newKey := canonicalFavoriteChannel(updated.Channel)
+	expCh, expKey := canonicalFavoriteChannel(expected.Channel)
+	if expKey == "" {
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+	data, err := json.Marshal(updCh)
+	if err != nil {
+		return model.Favorite{}, err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Favorite{}, err
+	}
+	defer tx.Rollback()
+
+	var chJSON string
+	var storedSeq int
+	var storedCreated int64
+	err = tx.QueryRow(
+		`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`, originalKey,
+	).Scan(&chJSON, &storedSeq, &storedCreated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Favorite{}, ErrFavoriteNotFound
+	}
+	if err != nil {
+		return model.Favorite{}, err
+	}
+
+	var storedCh model.Channel
+	if err := json.Unmarshal([]byte(chJSON), &storedCh); err != nil || storedCh == nil {
+		// An undecodable stored row cannot match any editor snapshot.
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+	storedCh, storedKey := canonicalFavoriteChannel(storedCh)
+	if storedKey != expKey || !favoriteChannelsEqual(storedCh, expCh) || storedSeq != expected.Seq {
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+	if !expected.CreatedAt.IsZero() && storedCreated != expected.CreatedAt.Unix() {
+		return model.Favorite{}, ErrFavoriteConflict
+	}
+
+	// Keep the stored creation time when the caller did not supply one; editing a favorite
+	// must never reorder the list.
+	created := updated.CreatedAt.Unix()
+	if updated.CreatedAt.IsZero() {
+		created = storedCreated
+		if created == 0 {
+			created = time.Now().Unix()
+		}
+	}
+
+	if newKey != originalKey {
+		var destJSON string
+		var destSeq int
+		var destCreated int64
+		destErr := tx.QueryRow(
+			`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`, newKey,
+		).Scan(&destJSON, &destSeq, &destCreated)
+		switch {
+		case destErr == nil:
+			// The destination must be exactly the row the editor started from; a restored or
+			// concurrently edited destination is never overwritten.
+			if !favoriteRowMatchesSnapshot(destJSON, destSeq, destCreated, destExpected) {
+				return model.Favorite{}, ErrFavoriteConflict
+			}
+		case errors.Is(destErr, sql.ErrNoRows):
+			if destExpected != nil {
+				// The destination the editor saw was removed while the form was open.
+				return model.Favorite{}, ErrFavoriteConflict
+			}
+		default:
+			return model.Favorite{}, destErr
+		}
+		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, originalKey); err != nil {
+			return model.Favorite{}, err
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET channel_json=excluded.channel_json, seq=excluded.seq, created_at=excluded.created_at`,
+		newKey, string(data), updated.Seq, created,
+	); err != nil {
+		return model.Favorite{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Favorite{}, err
+	}
+
+	updated.Key = newKey
+	updated.Channel = updCh
+	updated.CreatedAt = time.Unix(created, 0)
+	return updated, nil
+}
+
+// favoriteRowMatchesSnapshot reports whether a stored favorite row still equals snap, the row
+// an editor loaded. A nil snapshot never matches: the editor did not see that row.
+func favoriteRowMatchesSnapshot(chJSON string, seq int, created int64, snap *model.Favorite) bool {
+	if snap == nil {
+		return false
+	}
+	var storedCh model.Channel
+	if err := json.Unmarshal([]byte(chJSON), &storedCh); err != nil || storedCh == nil {
+		return false
+	}
+	storedCh, storedKey := canonicalFavoriteChannel(storedCh)
+	snapCh, snapKey := canonicalFavoriteChannel(snap.Channel)
+	if storedKey == "" || storedKey != snapKey || seq != snap.Seq || !favoriteChannelsEqual(storedCh, snapCh) {
+		return false
+	}
+	if !snap.CreatedAt.IsZero() && created != snap.CreatedAt.Unix() {
+		return false
+	}
+	return true
+}
+
 // GetSetting reads a key from the isolated kv_settings table.
 func (s *Store) GetSetting(key string) (string, bool, error) {
 	var val string
@@ -1315,9 +1983,11 @@ func (s *Store) DeleteSetting(key string) error {
 	return err
 }
 
-// ResetSettings clears only kv_settings without touching configs or favorites.
+// ResetSettings clears only kv_settings without touching configs or favorites. The internal
+// config revision sequence is preserved so resetting user settings can never let a stale CAS
+// write match a config revision issued earlier.
 func (s *Store) ResetSettings() error {
-	_, err := s.db.Exec(`DELETE FROM kv_settings`)
+	_, err := s.db.Exec(`DELETE FROM kv_settings WHERE k <> ?`, configRevSeqKey)
 	return err
 }
 
@@ -1325,20 +1995,27 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
+// scanConfig decodes one full config row. channels_json — by far the largest column — is
+// scanned as a byte slice and decoded with json.UnmarshalNoCopy: the driver copies the column
+// into that slice on Scan and nothing writes to it afterwards, so the decoded strings may view
+// it directly. That removes the []byte(channelsJSON) copy and most of the per-string heap
+// allocations of a multi-megabyte channel list.
 func scanConfig(r rowScanner) (*model.Config, error) {
 	var cfg model.Config
 	var cfgType string
-	var urlTvgsJSON, headersJSON, metaJSON, channelsJSON, catsJSON, banCatsJSON, mergeIDsJSON string
+	var urlTvgsJSON, headersJSON, metaJSON, catsJSON, banCatsJSON, mergeIDsJSON string
+	var lastPlayJSON, catMapJSON string
+	var channelsRaw []byte
 	var autoRefresh, autoRefreshPreview, noPreview, hideDelay, archive, invalid, selected int
 	var createdUnix, updatedUnix int64
 
 	err := r.Scan(
 		&cfg.ID, &cfg.Title, &cfgType, &cfg.RemoteURL, &cfg.Username, &cfg.Password, &cfg.EPGURL,
 		&urlTvgsJSON, &cfg.Catchup, &cfg.CatchupSource, &headersJSON, &metaJSON, &cfg.ExtraInfo,
-		&channelsJSON, &catsJSON, &banCatsJSON, &cfg.SelectedCategory,
+		&channelsRaw, &catsJSON, &banCatsJSON, &cfg.SelectedCategory,
 		&cfg.ChannelCount, &cfg.Seq, &cfg.RefreshInterval, &autoRefresh, &autoRefreshPreview,
 		&noPreview, &hideDelay, &archive, &invalid, &cfg.ExpDate, &mergeIDsJSON,
-		&cfg.ProxyID, &selected, &cfg.Rev, &createdUnix, &updatedUnix,
+		&cfg.ProxyID, &lastPlayJSON, &catMapJSON, &selected, &cfg.Rev, &createdUnix, &updatedUnix,
 	)
 	if err != nil {
 		return nil, err
@@ -1347,14 +2024,15 @@ func scanConfig(r rowScanner) (*model.Config, error) {
 	_ = json.Unmarshal([]byte(urlTvgsJSON), &cfg.URLTvgs)
 	_ = json.Unmarshal([]byte(headersJSON), &cfg.Headers)
 	_ = json.Unmarshal([]byte(metaJSON), &cfg.MetaData)
-	if strings.TrimSpace(channelsJSON) != "" {
-		if uErr := json.Unmarshal([]byte(channelsJSON), &cfg.Channels); uErr != nil {
+	if len(bytes.TrimSpace(channelsRaw)) != 0 {
+		if uErr := json.UnmarshalNoCopy(channelsRaw, &cfg.Channels); uErr != nil {
 			return nil, fmt.Errorf("decode config %s channels_json: %w", cfg.ID, uErr)
 		}
 	}
 	_ = json.Unmarshal([]byte(catsJSON), &cfg.CategoryList)
 	_ = json.Unmarshal([]byte(banCatsJSON), &cfg.BanCategoryList)
 	_ = json.Unmarshal([]byte(mergeIDsJSON), &cfg.MergeSourceIDs)
+	decodeConfigCaches(&cfg, lastPlayJSON, catMapJSON)
 
 	cfg.AutoRefresh = autoRefresh != 0
 	cfg.AutoRefreshPreview = autoRefreshPreview != 0
@@ -1369,6 +2047,68 @@ func scanConfig(r rowScanner) (*model.Config, error) {
 		cfg.ChannelCount = len(cfg.Channels)
 	}
 	return &cfg, nil
+}
+
+// scanConfigMetadata decodes one config row selected without channels_json. Channels stays
+// nil and ChannelCount is taken verbatim from the row, so no channel JSON is ever decoded.
+func scanConfigMetadata(r rowScanner) (*model.Config, error) {
+	var cfg model.Config
+	var cfgType string
+	var urlTvgsJSON, headersJSON, metaJSON, catsJSON, banCatsJSON, mergeIDsJSON string
+	var lastPlayJSON, catMapJSON string
+	var autoRefresh, autoRefreshPreview, noPreview, hideDelay, archive, invalid, selected int
+	var createdUnix, updatedUnix int64
+
+	err := r.Scan(
+		&cfg.ID, &cfg.Title, &cfgType, &cfg.RemoteURL, &cfg.Username, &cfg.Password, &cfg.EPGURL,
+		&urlTvgsJSON, &cfg.Catchup, &cfg.CatchupSource, &headersJSON, &metaJSON, &cfg.ExtraInfo,
+		&catsJSON, &banCatsJSON, &cfg.SelectedCategory,
+		&cfg.ChannelCount, &cfg.Seq, &cfg.RefreshInterval, &autoRefresh, &autoRefreshPreview,
+		&noPreview, &hideDelay, &archive, &invalid, &cfg.ExpDate, &mergeIDsJSON,
+		&cfg.ProxyID, &lastPlayJSON, &catMapJSON, &selected, &cfg.Rev, &createdUnix, &updatedUnix,
+	)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Type = model.ConfigType(cfgType)
+	_ = json.Unmarshal([]byte(urlTvgsJSON), &cfg.URLTvgs)
+	_ = json.Unmarshal([]byte(headersJSON), &cfg.Headers)
+	_ = json.Unmarshal([]byte(metaJSON), &cfg.MetaData)
+	_ = json.Unmarshal([]byte(catsJSON), &cfg.CategoryList)
+	_ = json.Unmarshal([]byte(banCatsJSON), &cfg.BanCategoryList)
+	_ = json.Unmarshal([]byte(mergeIDsJSON), &cfg.MergeSourceIDs)
+	decodeConfigCaches(&cfg, lastPlayJSON, catMapJSON)
+
+	cfg.AutoRefresh = autoRefresh != 0
+	cfg.AutoRefreshPreview = autoRefreshPreview != 0
+	cfg.NoPreview = noPreview != 0
+	cfg.HideDelay = hideDelay != 0
+	cfg.Archive = archive != 0
+	cfg.Invalid = invalid != 0
+	cfg.Selected = selected != 0
+	cfg.CreatedAt = time.Unix(createdUnix, 0)
+	cfg.UpdatedAt = time.Unix(updatedUnix, 0)
+	return &cfg, nil
+}
+
+// decodeConfigCaches decodes the two small per-config JSON caches. A corrupted value only
+// loses playback/derived state, so it is dropped instead of failing the whole config read, and
+// an empty column (a row written before the columns existed) leaves the field nil.
+func decodeConfigCaches(cfg *model.Config, lastPlayJSON, catMapJSON string) {
+	cfg.LastPlay = nil
+	if raw := strings.TrimSpace(lastPlayJSON); raw != "" && raw != "null" {
+		var lastPlay model.Channel
+		if err := json.Unmarshal([]byte(raw), &lastPlay); err == nil && len(lastPlay) > 0 {
+			cfg.LastPlay = lastPlay
+		}
+	}
+	cfg.CategoryMap = nil
+	if raw := strings.TrimSpace(catMapJSON); raw != "" && raw != "null" {
+		var catMap map[string]int
+		if err := json.Unmarshal([]byte(raw), &catMap); err == nil && len(catMap) > 0 {
+			cfg.CategoryMap = catMap
+		}
+	}
 }
 
 func mustMarshalJSON(v any, fallback string) string {

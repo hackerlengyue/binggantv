@@ -217,33 +217,67 @@ func splitHeaderIdentityKV(seg string) (string, string, byte, bool) {
 	return k, v, delim, true
 }
 
+// headerIdentityNewlineReplacer normalizes CRLF and lone CR line endings in http-header.
+// Hoisted to package scope so repeated RequestHeaderIdentity calls allocate no replacer.
+var headerIdentityNewlineReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
 // RequestHeaderIdentity returns a canonical fingerprint of per-channel request headers
 // (http-header, http-user-agent, http-referrer) matching source.ParseCustomHeaders syntax
 // ("Name: Value" or "Name=Value" with ';' separators), so streams differentiated only by
 // request headers retain distinct Favorite, Recently Played, and playback progress keys.
+// An RFC 9110 "Name:" line with no value is an explicit clear: it suppresses the header a
+// caller would otherwise inherit, so it is fingerprinted differently from an absent header.
 // Returns "" when none are set.
 func (ch Channel) RequestHeaderIdentity() string {
 	if ch == nil {
 		return ""
 	}
+	rawHeader := strings.TrimSpace(ch[KeyHTTPHeader])
+	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
+	ref := strings.TrimSpace(ch[KeyHTTPReferrer])
+	if rawHeader == "" && ua == "" && ref == "" {
+		// Fast path: no per-channel header fields at all, so skip the map entirely.
+		return ""
+	}
 	hdrs := make(map[string]string)
-	setHeader := func(k, v string) {
+	setHeader := func(k, v string, explicitClear bool) {
 		k = strings.ToLower(strings.TrimSpace(k))
 		v = strings.TrimSpace(v)
-		if k == "" || v == "" {
+		if k == "" {
+			return
+		}
+		if v == "" {
+			// A later empty assignment overrides an earlier value on the wire: the
+			// header is then present with an empty value, which must fingerprint differently
+			// from the same header carrying the overridden value AND from an absent header.
+			// The RFC 9110 colon spelling ("Cookie:") is an explicit clear, so it also counts
+			// when no earlier value was set: it suppresses a header inherited from the source
+			// or config defaults, and must not collide with a channel that inherits it.
+			// The "Name=" spelling carries no such intent, so without an earlier assignment it
+			// adds nothing — except for User-Agent: the request pipeline always defaults an
+			// absent User-Agent to the configured/browser UA, while an explicit empty one
+			// suppresses the header on the wire, so the two requests (and outcomes) must stay
+			// distinct.
+			if explicitClear {
+				hdrs[k] = ""
+				return
+			}
+			if _, exists := hdrs[k]; exists || k == "user-agent" {
+				hdrs[k] = ""
+			}
 			return
 		}
 		hdrs[k] = v
 	}
-	if raw := strings.TrimSpace(ch[KeyHTTPHeader]); raw != "" {
-		normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(raw)
+	if rawHeader != "" {
+		normalized := headerIdentityNewlineReplacer.Replace(rawHeader)
 		for _, line := range strings.Split(normalized, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
 				continue
 			}
 			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line); ok && delim == ':' {
-				setHeader(firstK, firstV)
+				setHeader(firstK, firstV, true)
 				continue
 			}
 			var curKey string
@@ -260,10 +294,14 @@ func (ch Channel) RequestHeaderIdentity() string {
 				if seg == "" {
 					continue
 				}
-				k, v, _, ok := splitHeaderIdentityKV(seg)
+				k, v, delim, ok := splitHeaderIdentityKV(seg)
 				if !ok {
 					if curKey != "" {
-						hdrs[curKey] = hdrs[curKey] + "; " + seg
+						if prev := hdrs[curKey]; prev != "" {
+							hdrs[curKey] = prev + "; " + seg
+						} else {
+							hdrs[curKey] = seg
+						}
 					}
 					continue
 				}
@@ -277,18 +315,23 @@ func (ch Channel) RequestHeaderIdentity() string {
 							val = rest
 						}
 					}
-					setHeader(lk, val)
+					setHeader(lk, val, delim == ':')
 					break
 				}
-				setHeader(lk, v)
+				setHeader(lk, v, delim == ':')
 				curKey = lk
 			}
 		}
 	}
-	if ua := strings.TrimSpace(ch[KeyHTTPUserAgent]); ua != "" {
-		hdrs["user-agent"] = ua
+	if ua != "" {
+		// http-user-agent overrides a raw in-header User-Agent value, but not an
+		// explicit empty one: the empty assignment wins on the wire (it suppresses
+		// the default User-Agent), so it must keep its own fingerprint.
+		if cur, exists := hdrs["user-agent"]; !exists || cur != "" {
+			hdrs["user-agent"] = ua
+		}
 	}
-	if ref := strings.TrimSpace(ch[KeyHTTPReferrer]); ref != "" {
+	if ref != "" {
 		hdrs["referer"] = ref
 	}
 	if len(hdrs) == 0 {
@@ -314,8 +357,12 @@ func (ch Channel) RequestHeaderIdentity() string {
 
 // Key returns the deduplication key for the channel name and stream identity.
 func (ch Channel) Key() string {
-	fusion := ch.FusionIdentity()
-	reqHdrs := ch.RequestHeaderIdentity()
+	return ch.keyForIdentities(ch.FusionIdentity(), ch.RequestHeaderIdentity())
+}
+
+// keyForIdentities computes Key from already-resolved identities so callers that need the
+// identities anyway (e.g. NormalizeDefaults) never recompute them.
+func (ch Channel) keyForIdentities(fusion, reqHdrs string) string {
 	if fusion == "" && reqHdrs == "" {
 		if v := strings.TrimSpace(ch[KeyChannelKey]); v != "" {
 			return v
@@ -547,6 +594,7 @@ type Config struct {
 	ExtraInfo          string            `json:"extraInfo,omitempty"`
 	Channels           []Channel         `json:"channels,omitempty"`
 	CategoryList       []string          `json:"categoryList,omitempty"`
+	CategoryMap        map[string]int    `json:"categoryMap,omitempty"` // category -> index/count cache (APTV Ch. 3.2)
 	BanCategoryList    []string          `json:"banCategoryList,omitempty"`
 	SelectedCategory   string            `json:"selectedCategory,omitempty"`
 	ChannelCount       int               `json:"channelCount"`
@@ -559,6 +607,7 @@ type Config struct {
 	Archive            bool              `json:"archive"`
 	Invalid            bool              `json:"invalid"`
 	ExpDate            string            `json:"expDate,omitempty"`
+	LastPlay           Channel           `json:"lastPlay,omitempty"` // last channel played in this config (APTV Ch. 3.2)
 	MergeSourceIDs     []string          `json:"mergeSourceIds,omitempty"`
 	ProxyID            string            `json:"proxyId,omitempty"`
 	Selected           bool              `json:"selected"`
@@ -711,11 +760,17 @@ func (c *Config) NormalizeDefaults() {
 	usedIDs := make(map[string]bool, len(c.Channels))
 	needsID := make([]int, 0)
 	for i := range c.Channels {
-		if strings.TrimSpace(c.Channels[i][KeyChannelKey]) == "" ||
-			((c.Channels[i].FusionIdentity() != "" || c.Channels[i].RequestHeaderIdentity() != "") &&
-				c.Channels[i][KeyChannelKey] != c.Channels[i].Key()) {
-			c.Channels[i] = c.Channels[i].Clone()
-			c.Channels[i].EnsureKey()
+		// Resolve both identities once: Key() and the stored-key check below need them,
+		// and recomputing them per condition doubled map allocations for header-scoped channels.
+		ch := c.Channels[i]
+		fusion := ch.FusionIdentity()
+		hdrIdentity := ch.RequestHeaderIdentity()
+		if strings.TrimSpace(ch[KeyChannelKey]) == "" ||
+			((fusion != "" || hdrIdentity != "") &&
+				ch[KeyChannelKey] != ch.keyForIdentities(fusion, hdrIdentity)) {
+			ch = ch.Clone()
+			ch[KeyChannelKey] = ch.keyForIdentities(fusion, hdrIdentity)
+			c.Channels[i] = ch
 		}
 		rawEID := c.Channels[i][KeyEntryID]
 		eid := strings.TrimSpace(rawEID)

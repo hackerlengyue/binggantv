@@ -290,12 +290,13 @@ func TestRound56ReceiverAllowsValidNetworkSchemesAndEmptyClear(t *testing.T) {
 	}
 }
 
-type countingZeroReader struct {
+// round56ZeroReader produces a fixed-length zero-filled body, so streaming an
+// oversized chunked upload never allocates it in memory.
+type round56ZeroReader struct {
 	remaining int64
-	readBytes atomic.Int64
 }
 
-func (c *countingZeroReader) Read(p []byte) (int, error) {
+func (c *round56ZeroReader) Read(p []byte) (int, error) {
 	if c.remaining <= 0 {
 		return 0, io.EOF
 	}
@@ -307,19 +308,86 @@ func (c *countingZeroReader) Read(p []byte) (int, error) {
 		p[i] = 'A'
 	}
 	c.remaining -= n
-	c.readBytes.Add(n)
 	return int(n), nil
+}
+
+// round56ReadCountingListener counts the bytes the server reads from accepted
+// connections. A client-side count includes bytes still sitting in socket
+// buffers that the server never consumed, which made oversized-body assertions
+// flaky; measuring at the server removes that ambiguity.
+type round56ReadCountingListener struct {
+	net.Listener
+	bytes *atomic.Int64
+}
+
+func (l round56ReadCountingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return round56ReadCountingConn{Conn: conn, bytes: l.bytes}, nil
+}
+
+type round56ReadCountingConn struct {
+	net.Conn
+	bytes *atomic.Int64
+}
+
+func (c round56ReadCountingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.bytes.Add(int64(n))
+	}
+	return n, err
+}
+
+// CloseWrite preserves the *net.TCPConn half-close the HTTP server relies on
+// when it rejects a request before draining the body.
+func (c round56ReadCountingConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 func TestRound56ReceiverRejectsOversizedSOAPBody(t *testing.T) {
 	ctx := t.Context()
 	var callbacks atomic.Int32
-	addr, _ := round56StartHardeningReceiver(t, &Receiver{
-		OnReceive: func(ReceivedMedia) { callbacks.Add(1) },
+	var serverRead atomic.Int64
+	receiver := &Receiver{
+		ListenAddr:  "127.0.0.1:0",
+		DisableSSDP: true,
+		OnReceive:   func(ReceivedMedia) { callbacks.Add(1) },
+		listen: func(ctx context.Context, addr string) (net.Listener, error) {
+			listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return round56ReadCountingListener{Listener: listener, bytes: &serverRead}, nil
+		},
+	}
+	addr, err := receiver.Start(ctx)
+	if err != nil {
+		t.Fatalf("Receiver.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := receiver.Stop(); err != nil {
+			t.Errorf("Receiver.Stop: %v", err)
+		}
 	})
 	endpoint := "http://" + addr + avTransportPath + "/control"
 
-	// 1. Known Content-Length > 1 MiB.
+	// A dedicated client without keep-alive reuse keeps each oversized request
+	// on its own connection, so the server-side counter attributes reads
+	// unambiguously. ExpectContinueTimeout lets the client honor the server's
+	// early 413 instead of racing a doomed body write against the close.
+	httpClient := &http.Client{Transport: &http.Transport{
+		DisableKeepAlives:     true,
+		ExpectContinueTimeout: time.Second,
+	}}
+
+	// 1. Known Content-Length > 1 MiB. The 100-continue handshake means the
+	// server rejects from the headers alone and the body is never sent.
 	oversized := bytes.Repeat([]byte("A"), maxXMLSize+4096)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(oversized))
 	if err != nil {
@@ -327,14 +395,16 @@ func TestRound56ReceiverRejectsOversizedSOAPBody(t *testing.T) {
 	}
 	req.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
 	req.Header.Set("SOAPAction", `"`+avTransportType+`#SetAVTransportURI"`)
-	resp, err := http.DefaultClient.Do(req)
+	req.Header.Set("Expect", "100-continue")
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		t.Fatalf("oversized fixed-length POST: %v", err)
 	}
 	round56AssertSOAPFault(t, resp, http.StatusRequestEntityTooLarge, 402)
 
 	// 2. Chunked (unknown Content-Length) 16 MiB stream bounded by http.MaxBytesReader.
-	stream := &countingZeroReader{remaining: 16 << 20}
+	serverRead.Store(0)
+	stream := &round56ZeroReader{remaining: 16 << 20}
 	chunkedReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, stream)
 	if err != nil {
 		t.Fatal(err)
@@ -342,17 +412,22 @@ func TestRound56ReceiverRejectsOversizedSOAPBody(t *testing.T) {
 	chunkedReq.ContentLength = -1
 	chunkedReq.Header.Set("Content-Type", `text/xml; charset="utf-8"`)
 	chunkedReq.Header.Set("SOAPAction", `"`+avTransportType+`#SetAVTransportURI"`)
-	// Use a dedicated transport without keep-alive reuse issues after server closes connection.
-	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	chunkedResp, err := httpClient.Do(chunkedReq)
 	if err != nil {
 		t.Fatalf("oversized chunked POST: %v", err)
 	}
 	round56AssertSOAPFault(t, chunkedResp, http.StatusRequestEntityTooLarge, 402)
 
-	// Verify server stopped reading well before draining 16 MiB.
-	if read := stream.readBytes.Load(); read > int64(maxXMLSize)+(512<<10) {
-		t.Fatalf("server drained too much of oversized chunked stream: %d bytes", read)
+	// Verify the server read roughly the SOAP body cap and stopped there. The
+	// count includes request headers, chunk framing, one bufio readahead and
+	// net/http's bounded post-handler drain, so allow generous slack while
+	// staying far below the 16 MiB the client was willing to send.
+	read := serverRead.Load()
+	if read < int64(maxXMLSize) {
+		t.Fatalf("server read %d bytes, want at least the %d-byte body cap before rejecting", read, maxXMLSize)
+	}
+	if read > int64(maxXMLSize)+(512<<10) {
+		t.Fatalf("server drained %d bytes of the 16 MiB chunked stream, want the %d-byte body cap", read, maxXMLSize)
 	}
 	if callbacks.Load() != 0 {
 		t.Fatalf("OnReceive called %d times on oversized requests", callbacks.Load())

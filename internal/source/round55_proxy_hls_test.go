@@ -26,10 +26,10 @@ func TestRound55MixedCaseNoProxy(t *testing.T) {
 	}
 	snapshot := CaptureSystemProxySnapshot()
 	for _, target := range bypassed {
-		checkRound55Proxy(t, target, "", SystemProxyDynamic, client.Transport.(*http.Transport).Proxy, snapshot.ProxyFunc())
+		checkRound55Proxy(t, target, "", SystemProxyDynamic, BaseHTTPTransport(client.Transport).Proxy, snapshot.ProxyFunc())
 	}
 	checkRound55Proxy(t, "http://elsewhere.example/live.m3u8", "http://127.0.0.1:8920",
-		SystemProxyDynamic, client.Transport.(*http.Transport).Proxy, snapshot.ProxyFunc())
+		SystemProxyDynamic, BaseHTTPTransport(client.Transport).Proxy, snapshot.ProxyFunc())
 	if got := EffectiveSystemProxyForURL(bypassed[0]); got != "" {
 		t.Errorf("EffectiveSystemProxyForURL(%q) = %q, want direct", bypassed[0], got)
 	}

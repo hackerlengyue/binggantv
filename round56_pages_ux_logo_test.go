@@ -1104,6 +1104,14 @@ func TestRound56PagesFavoritesBatchDelete(t *testing.T) {
 	if err := view.Click("删除选中"); err != nil {
 		t.Fatalf("click 删除选中: %v", err)
 	}
+	// Round 58: 删除选中 asks first; one click never unfavorites a batch.
+	view.Frame()
+	if len(a.favorites) != 4 || !view.HasText("确认删除") {
+		t.Fatalf("删除选中 must wait for confirmation, favorites=%d texts=%q", len(a.favorites), view.Texts())
+	}
+	if err := view.Click("确认删除"); err != nil {
+		t.Fatalf("click 确认删除: %v", err)
+	}
 
 	if len(a.favorites) != 2 || a.favorites[0].Channel.Name() != "收藏甲" || a.favorites[1].Channel.Name() != "收藏丁" {
 		t.Fatalf("surviving favorites = %+v, want [收藏甲, 收藏丁]", a.favorites)
@@ -1661,6 +1669,14 @@ func TestRound56PagesBatchDeleteLastFavoriteExitsBatchMode(t *testing.T) {
 	}
 	if err := view.Click("删除选中"); err != nil {
 		t.Fatalf("click 删除选中: %v", err)
+	}
+	// Round 58: batch deletion needs the destructive confirmation.
+	view.Frame()
+	if len(a.favorites) != 2 || !view.HasText("确认删除") {
+		t.Fatalf("删除选中 must wait for confirmation, favorites=%d texts=%q", len(a.favorites), view.Texts())
+	}
+	if err := view.Click("确认删除"); err != nil {
+		t.Fatalf("click 确认删除: %v", err)
 	}
 	if len(a.favorites) != 0 {
 		t.Fatalf("expected 0 favorites left, got %d", len(a.favorites))

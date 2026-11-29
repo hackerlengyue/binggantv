@@ -620,6 +620,14 @@ func TestRound56PagesDeepLinkMutationsInvalidateOtherWindows(t *testing.T) {
 		if err := view.Click("删除选中"); err != nil {
 			t.Fatalf("click 删除选中: %v", err)
 		}
+		// Round 58: the batch bar asks for confirmation before deleting.
+		view.Frame()
+		if got := round56ChannelNames(cur.Channels); got != "频道甲,频道丙" || !view.HasText("确认删除") {
+			t.Fatalf("删除选中 must wait for confirmation, channels = %q texts=%q", got, view.Texts())
+		}
+		if err := view.Click("确认删除"); err != nil {
+			t.Fatalf("click 确认删除: %v", err)
+		}
 		if got := round56ChannelNames(cur.Channels); got != "频道丙" {
 			t.Fatalf("channels = %q, want 频道甲 deleted", got)
 		}

@@ -58,6 +58,12 @@ func (s *SystemProxySnapshot) getenv(key string) string {
 	return s.env[key]
 }
 
+// HasSystemProxyEnv reports whether any standard proxy environment variable is
+// currently set, without invoking the OS/PAC proxy resolver.
+func HasSystemProxyEnv() bool {
+	return hasAnyProxyEnv()
+}
+
 // TransportKey includes the captured proxy environment and initial native decisions.
 func (s *SystemProxySnapshot) TransportKey(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)

@@ -27,16 +27,44 @@ type StalkerClient struct {
 	Headers   map[string]string
 	Client    *http.Client
 
-	mu               sync.Mutex
+	// gate serializes the multi-request handshake/refresh sequences while letting queued
+	// callers abort as soon as their context is done (see acquireOp).
+	gateOnce         sync.Once
+	gate             chan struct{}
 	resolvedEndpoint string
 	token            string
 	seededSession    bool
 }
 
+func (s *StalkerClient) opGate() chan struct{} {
+	s.gateOnce.Do(func() { s.gate = make(chan struct{}, 1) })
+	return s.gate
+}
+
+// acquireOp waits for exclusive access to the client's session state. Unlike a mutex, the
+// wait honors ctx so a caller queued behind a stalled handshake returns immediately on
+// deadline/cancellation instead of blocking for the whole upstream timeout budget.
+func (s *StalkerClient) acquireOp(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gate := s.opGate()
+	select {
+	case gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *StalkerClient) releaseOp() { <-s.opGate() }
+
 // FetchLive executes MAG250 get_profile + handshake, then loads genres and live channels.
 func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.acquireOp(ctx); err != nil {
+		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "Stalker 请求已取消", Err: err}
+	}
+	defer s.releaseOp()
 
 	portalURL := strings.TrimSpace(s.PortalURL)
 	mac := strings.TrimSpace(s.MAC)
@@ -170,9 +198,12 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 }
 
 // SeedSession initializes a previously obtained Stalker endpoint and token to skip redundant handshakes.
+// It waits for any in-flight operation to finish so the seeded session is never interleaved
+// with a concurrent handshake.
 func (s *StalkerClient) SeedSession(endpoint, token string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	gate := s.opGate()
+	gate <- struct{}{}
+	defer func() { <-gate }()
 
 	s.resolvedEndpoint = strings.TrimSpace(endpoint)
 	s.token = strings.TrimSpace(token)
@@ -185,8 +216,10 @@ func (s *StalkerClient) CreateLink(ctx context.Context, cmd string) (string, err
 	if cmd == "" {
 		return "", &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "Stalker 频道缺少 cmd 参数"}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.acquireOp(ctx); err != nil {
+		return "", &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "Stalker 请求已取消", Err: err}
+	}
+	defer s.releaseOp()
 
 	var resolved string
 	err := s.withSession(ctx, true, func(endpoint string) error {
@@ -283,7 +316,7 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 	var lastErr error
 	var authErr *model.SourceError
 	for _, ep := range candidates {
-		// Step 1: handshake to obtain token (and support get_profile -> handshake flow).
+		// Step 1: handshake to obtain a token (the legacy handshake -> get_profile order).
 		hsURL := ep + "?action=handshake&type=stb&token=&JsHttpRequest=1-xml"
 		raw, err := s.doRequest(ctx, hsURL)
 		if err != nil {
@@ -294,25 +327,40 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 			lastErr = err
 			continue
 		}
-		tok := strings.TrimSpace(ojson.ParseBytes(raw).Get("js.token").String())
+		handshakeTok := strings.TrimSpace(ojson.ParseBytes(raw).Get("js.token").String())
+		tok := handshakeTok
 
-		// Step 2: get_profile with MAG250 metrics fingerprint.
-		profileURL := fmt.Sprintf("%s?metrics=%s&hd=1&not_valid_token=0&JsHttpRequest=1-xml&action=get_profile&num_banks=2&auth_second_step=1&type=stb",
+		// Step 2: get_profile with the MAG250 metrics fingerprint. APTV Ch. 4.7
+		// sends video_out=hdmi alongside the hd/num_banks/auth_second_step
+		// STB fingerprint already carried by the query below.
+		profileURL := fmt.Sprintf("%s?metrics=%s&hd=1&video_out=hdmi&not_valid_token=0&JsHttpRequest=1-xml&action=get_profile&num_banks=2&auth_second_step=1&type=stb",
 			ep, metricsEncoded)
 		if tok != "" {
 			s.token = tok
 			profileURL += "&token=" + url.QueryEscape(tok)
 		}
+		profileTok := ""
 		if pRaw, pErr := s.doRequest(ctx, profileURL); pErr == nil {
-			if pTok := strings.TrimSpace(ojson.ParseBytes(pRaw).Get("js.token").String()); pTok != "" {
-				tok = pTok
+			profileTok = strings.TrimSpace(ojson.ParseBytes(pRaw).Get("js.token").String())
+			if profileTok != "" {
+				tok = profileTok
 			}
 		}
 
-		// If handshake needed token after get_profile, retry handshake once.
-		if tok == "" {
+		switch {
+		case tok == "":
+			// Neither call produced a token: try the token-less handshake variant once.
 			if raw2, err2 := s.doRequest(ctx, ep+"?token=&JsHttpRequest=1-xml&action=handshake&type=stb"); err2 == nil {
 				tok = strings.TrimSpace(ojson.ParseBytes(raw2).Get("js.token").String())
+			}
+		case handshakeTok == "" && profileTok != "":
+			// Profile-first portals authenticate the other way around: get_profile
+			// returns the token and the handshake must carry it. Keep the profile
+			// token when the follow-up handshake yields nothing.
+			if raw2, err2 := s.doRequest(ctx, ep+"?token="+url.QueryEscape(profileTok)+"&JsHttpRequest=1-xml&action=handshake&type=stb"); err2 == nil {
+				if hTok := strings.TrimSpace(ojson.ParseBytes(raw2).Get("js.token").String()); hTok != "" {
+					tok = hTok
+				}
 			}
 		}
 		if tok != "" {
@@ -348,7 +396,7 @@ func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte
 	client = SameOriginClient(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, scrubURLError(err)
 	}
 	ApplyHeaders(req, s.Headers, stalkerMAG250UA)
 	req.Header.Set("Cookie", mergeStalkerCookies(req.Header.Get("Cookie"), normalizeMAC(s.MAC)))
@@ -361,7 +409,8 @@ func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		// Portal URLs carry ?token=; scrub it before the error reaches SourceError text.
+		return nil, scrubURLError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 

@@ -104,13 +104,13 @@ func withProbeDeadline(ctx context.Context) (context.Context, context.CancelFunc
 // It closes the response after recognizing media or reading at most 64 KiB.
 func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent string, headers map[string]string) (meta ProbeMetadata, err error) {
 	if _, err := validateStreamURL(rawURL, ModeHTTP); err != nil {
-		return meta, err
+		return meta, &ConfigurationError{Reason: ConfigurationReasonInvalidURL, Detail: err.Error(), Err: err}
 	}
 	ctx, cancel := withProbeDeadline(ctx)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return meta, err
+		return meta, &ProbeError{Reason: ProbeReasonRequestFailed, Detail: err.Error(), Err: err}
 	}
 	source.ApplyHeaders(req, headers, userAgent)
 	addedRange := req.Header.Get("Range") == ""
@@ -133,18 +133,22 @@ func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent strin
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-			return meta, fmt.Errorf("HTTP media probe: %w", probeErr)
+			return meta, newProbeTransportError(probeErr)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			_ = resp.Body.Close()
-			return meta, fmt.Errorf("HTTP media probe returned status %d", resp.StatusCode)
+			return meta, &ProbeError{
+				Reason:     ProbeReasonHTTPStatus,
+				StatusCode: resp.StatusCode,
+				Detail:     fmt.Sprintf("HTTP media probe returned status %d", resp.StatusCode),
+			}
 		}
 		err = checkHTTPMedia(resp.Body, meta.ContentType)
 		_ = resp.Body.Close()
 		// The scanner reads beyond the shared probe sample when it needs more bytes.
 		if !addedRange || resp.StatusCode != http.StatusPartialContent || !resp.Uncompressed ||
 			resp.Request == nil || resp.Request.Header.Get("Range") == "" || !errors.Is(err, io.ErrUnexpectedEOF) {
-			return meta, err
+			return meta, newProbeContentError(err)
 		}
 		req = req.Clone(ctx)
 		req.Header.Del("Range")
@@ -274,7 +278,7 @@ func isRIFFMediaHeader(data []byte) bool {
 func MediaProbe(ctx context.Context, ffprobePath, rawURL, userAgent string, headers map[string]string, rtspOverTCP bool) (ProbeMetadata, error) {
 	streamURL, err := validateStreamURL(rawURL, ModeEnhanced)
 	if err != nil {
-		return ProbeMetadata{}, err
+		return ProbeMetadata{}, &ConfigurationError{Reason: ConfigurationReasonInvalidURL, Detail: err.Error(), Err: err}
 	}
 	ffprobe, err := locateFFprobe(ffprobePath)
 	if err != nil {
@@ -283,18 +287,24 @@ func MediaProbe(ctx context.Context, ffprobePath, rawURL, userAgent string, head
 	return probeMedia(ctx, ffprobe, streamURL, userAgent, headers, rtspOverTCP)
 }
 
+// lookPathFFprobe resolves an executable name. It is a variable so tests can
+// simulate hosts where FFprobe is not installed.
+var lookPathFFprobe = exec.LookPath
+
 func locateFFprobe(path string) (string, error) {
 	for _, candidate := range []string{strings.TrimSpace(path), "ffprobe", "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"} {
 		if candidate != "" {
-			if resolved, err := exec.LookPath(candidate); err == nil {
+			if resolved, err := lookPathFFprobe(candidate); err == nil {
 				return resolved, nil
 			}
 		}
 	}
 	if path != "" {
-		return "", fmt.Errorf("ffprobe is unavailable (configured path %q)", path)
+		detail := fmt.Sprintf("ffprobe is unavailable (configured path %q)", path)
+		return "", &MediaProbeError{Reason: MediaProbeReasonFFprobeUnavailable, Detail: detail}
 	}
-	return "", errors.New("ffprobe is unavailable. Install it or configure its executable path")
+	detail := "ffprobe is unavailable. Install it or configure its executable path"
+	return "", &MediaProbeError{Reason: MediaProbeReasonFFprobeUnavailable, Detail: detail}
 }
 
 func probeMedia(ctx context.Context, ffprobe string, streamURL *url.URL, userAgent string, headers map[string]string, rtspOverTCP bool) (ProbeMetadata, error) {
@@ -305,17 +315,44 @@ func probeMediaWithProxy(ctx context.Context, ffprobe string, streamURL *url.URL
 	return probeMediaWithProxyOpts(ctx, ffprobe, streamURL, userAgent, headers, proxyURL, false, rtspOverTCP)
 }
 
+// scanProbeOptions carries the scan policy that is not part of the standalone probe API.
+type scanProbeOptions struct {
+	proxyURL           string
+	disableSystemProxy bool
+	rtspOverTCP        bool
+	// fast requests a small demuxer probe window, suitable for one-shot live scans.
+	fast bool
+}
+
 func probeMediaWithProxyOpts(ctx context.Context, ffprobe string, streamURL *url.URL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy, rtspOverTCP bool) (ProbeMetadata, error) {
+	return probeMediaWithScanOptions(ctx, ffprobe, streamURL, userAgent, headers, scanProbeOptions{
+		proxyURL:           proxyURL,
+		disableSystemProxy: disableSystemProxy,
+		rtspOverTCP:        rtspOverTCP,
+	})
+}
+
+func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *url.URL, userAgent string, headers map[string]string, probeOpts scanProbeOptions) (ProbeMetadata, error) {
 	ctx, cancel := withProbeDeadline(ctx)
 	defer cancel()
 
 	isHTTP := streamURL.Scheme == "http" || streamURL.Scheme == "https"
-	if p := strings.TrimSpace(proxyURL); p != "" && !isHTTP {
-		// Fail closed: ffprobe cannot enforce HTTP/SOCKS5 proxy settings on RTSP/RTMP/UDP/RTP streams.
+	if p := strings.TrimSpace(probeOpts.proxyURL); p != "" {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
-			return ProbeMetadata{}, fmt.Errorf("invalid scan proxy: %w", pErr)
+			return ProbeMetadata{}, &ConfigurationError{
+				Reason: ConfigurationReasonInvalidProxy,
+				Detail: fmt.Sprintf("invalid scan proxy: %v", pErr),
+				Err:    pErr,
+			}
 		}
-		return ProbeMetadata{}, fmt.Errorf("proxy routing is not supported for %s scan streams", streamURL.Scheme)
+		// Fail closed: ffprobe cannot enforce HTTP/SOCKS5 proxy settings on
+		// RTSP/RTMP/UDP/RTP streams.
+		if !isHTTP {
+			return ProbeMetadata{}, &ConfigurationError{
+				Reason: ConfigurationReasonInvalidProxy,
+				Detail: fmt.Sprintf("proxy routing is not supported for %s scan streams", streamURL.Scheme),
+			}
+		}
 	}
 
 	var httpArgs []string
@@ -329,24 +366,23 @@ func probeMediaWithProxyOpts(ctx context.Context, ffprobe string, streamURL *url
 	opts := source.SameOriginProxyOptions{
 		UserAgent:          userAgent,
 		Headers:            headers,
-		ProxyURL:           proxyURL,
-		DisableSystemProxy: disableSystemProxy,
+		ProxyURL:           probeOpts.proxyURL,
+		DisableSystemProxy: probeOpts.disableSystemProxy,
 	}
 	useProxyUpstream := isHTTP && source.HasCredentialHeaders(headers)
-	meta, err := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, useProxyUpstream, rtspOverTCP)
+	meta, err := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, useProxyUpstream, probeOpts.rtspOverTCP, probeOpts.fast)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) {
 		// A playlist can reject FFprobe's initial Range request even when its URL
 		// has no extension. The proxy retries that request without Range.
-		retryMeta, retryErr := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, true, rtspOverTCP)
+		retryMeta, retryErr := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, true, probeOpts.rtspOverTCP, probeOpts.fast)
 		retryMeta.Latency += meta.Latency
-		return retryMeta, retryErr
+		return retryMeta, classifyMediaProbeError(retryErr)
 	}
-	return meta, err
+	return meta, classifyMediaProbeError(err)
 }
 
-func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, httpArgs []string, opts source.SameOriginProxyOptions, useProxyUpstream, rtspOverTCP bool) (ProbeMetadata, error) {
-	args := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
+func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, httpArgs []string, opts source.SameOriginProxyOptions, useProxyUpstream, rtspOverTCP, fast bool) (ProbeMetadata, error) {
 	scheme := strings.ToLower(streamURL.Scheme)
 	isHTTP := scheme == "http" || scheme == "https"
 	inputTarget := streamURL.String()
@@ -358,19 +394,14 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 		defer stopProxy()
 		inputTarget = localURL
 	}
-	switch scheme {
-	case "http", "https":
-		if !useProxyUpstream {
-			args = append(args, httpArgs...)
-		}
-	case "rtsp", "rtsps":
-		if rtspOverTCP {
-			args = append(args, "-rtsp_transport", "tcp")
-		}
+	argsHTTP := httpArgs
+	if useProxyUpstream {
+		// The loopback same-origin proxy supplies all headers; ffprobe must not send them.
+		argsHTTP = nil
 	}
-	args = append(args, "-i", inputTarget)
+	args := mediaProbeArgs(scheme, inputTarget, argsHTTP, rtspOverTCP, fast)
 	cmd := exec.CommandContext(ctx, ffprobe, args...)
-	cmd.WaitDelay = 100 * time.Millisecond
+	configureScanSubprocess(cmd)
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), streamURL.String(), opts.ProxyURL, isHTTP, opts.DisableSystemProxy, useProxyUpstream)
 	if pErr != nil {
 		return ProbeMetadata{}, fmt.Errorf("invalid scan proxy: %w", pErr)
@@ -394,13 +425,37 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 	return parseMediaMetadata(meta, output.data.Bytes())
 }
 
+// mediaProbeArgs builds the FFprobe command line. Scan runs request a small demuxer
+// probe window so a stalled live stream cannot occupy a worker for the whole timeout.
+func mediaProbeArgs(scheme, inputTarget string, httpArgs []string, rtspOverTCP, fast bool) []string {
+	args := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
+	if fast {
+		args = append(args, "-probesize", "512k", "-analyzeduration", "1000000")
+	}
+	switch scheme {
+	case "http", "https":
+		args = append(args, httpArgs...)
+	case "rtsp", "rtsps":
+		if rtspOverTCP {
+			args = append(args, "-rtsp_transport", "tcp")
+		}
+	}
+	return append(args, "-i", inputTarget)
+}
+
 func mediaHTTPArgs(userAgent string, headers map[string]string) ([]string, error) {
 	if strings.ContainsAny(userAgent, "\r\n\x00") {
-		return nil, errors.New("invalid User-Agent for media probe")
+		return nil, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidUserAgent,
+			Detail: "invalid User-Agent for media probe",
+		}
 	}
 	for name, value := range headers {
 		if strings.ContainsAny(name+value, "\r\n\x00") {
-			return nil, fmt.Errorf("invalid media probe header %q", name)
+			return nil, &ConfigurationError{
+				Reason: ConfigurationReasonInvalidHeader,
+				Detail: fmt.Sprintf("invalid media probe header %q", name),
+			}
 		}
 	}
 	req := &http.Request{Header: make(http.Header)}
@@ -434,7 +489,10 @@ func (out *ffprobeOutput) Write(p []byte) (int, error) {
 
 func parseMediaMetadata(meta ProbeMetadata, data []byte) (ProbeMetadata, error) {
 	if !ojson.ValidBytes(data) {
-		return meta, errors.New("ffprobe returned invalid JSON metadata")
+		return meta, &MediaProbeError{
+			Reason: MediaProbeReasonDecodeFailed,
+			Detail: "ffprobe returned invalid JSON metadata",
+		}
 	}
 	var video, audio ojson.Result
 	for _, stream := range ojson.ParseBytes(data).Get("streams").Array() {
@@ -450,7 +508,11 @@ func parseMediaMetadata(meta ProbeMetadata, data []byte) (ProbeMetadata, error) 
 		}
 	}
 	if !video.Exists() && !audio.Exists() {
-		return meta, ErrNoMediaStream
+		return meta, &MediaProbeError{
+			Reason: MediaProbeReasonNoMediaStream,
+			Detail: ErrNoMediaStream.Error(),
+			Err:    ErrNoMediaStream,
+		}
 	}
 	if video.Exists() {
 		meta.Codec = video.Get("codec_name").String()

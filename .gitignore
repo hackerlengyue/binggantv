@@ -1,4 +1,5 @@
 /build/
+/dist/
 /.mygo/
 /kankan
 mygo_windows_*.syso

@@ -32,6 +32,7 @@ func TestRound42FusionOffsetFollowsActiveRoute(t *testing.T) {
 			a := newTestAppWithStore(t)
 			t.Cleanup(a.closePlayerSession)
 			a.disableVideoOpen = true
+			a.settings.defaultPlayer = "系统播放器"
 			a.settings.enhancedSystemPlayer = false
 			work := make(chan func(), 1)
 			a.dispatchFn = func(fn func()) { work <- fn }

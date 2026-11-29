@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -96,7 +97,20 @@ func (f *SOAPFault) Error() string {
 	return fmt.Sprintf("UPnP error %d: %s", f.Code, f.Description)
 }
 
-// Client sends UPnP SOAP commands. The zero value uses http.DefaultClient.
+// directLANClient reaches UPnP renderers on the local network. It deliberately
+// sets Proxy to nil instead of using http.DefaultClient, whose
+// ProxyFromEnvironment setting would route SOAP control and description
+// requests for LAN addresses through a system HTTP proxy and fail.
+var directLANClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               nil,
+		MaxIdleConnsPerHost: 16,
+		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+	},
+}
+
+// Client sends UPnP SOAP commands. The zero value uses a pooled direct-LAN
+// client that ignores proxy environment variables; set HTTPClient to override.
 type Client struct {
 	HTTPClient *http.Client
 }
@@ -329,7 +343,7 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 	req.Header.Set("SOAPAction", `"`+service+"#"+action+`"`)
 	client := c.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = directLANClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

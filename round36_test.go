@@ -329,12 +329,29 @@ func TestRound36LegacyXtreamOwnerPriority(t *testing.T) {
 }
 
 func TestRound36RedirectingMergeGuideCacheFollowsProxyPolicy(t *testing.T) {
-	const guideURL = "http://guide.test/demo-a.xml"
+	// The direct proxy policy (merge.SetDirectProxy / NO_PROXY) fetches through
+	// source's process-wide pooled transport, which this test cannot re-dial:
+	// Round 58 pools one transport per proxy policy and an earlier test in the
+	// suite may already have created the "direct" one with the real dialer. So
+	// the guide host is 0.0.0.0 instead of a fake DNS name: the kernel routes a
+	// direct dial of it to loopback, where the fixture listens, and
+	// isLoopbackHost() does not treat it as loopback, so the environment proxy
+	// and NO_PROXY apply exactly as they would for a real remote host.
+	directLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen direct guide: %v", err)
+	}
+	_, directPort, err := net.SplitHostPort(directLn.Addr().String())
+	if err != nil {
+		t.Fatalf("direct guide address: %v", err)
+	}
+	guideHost := "0.0.0.0:" + directPort
+	guideURL := "http://" + guideHost + "/demo-a.xml"
 	var directHits, proxyHits, redirectHits atomic.Int32
 	serveGuide := func(title string, hits *atomic.Int32) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits.Add(1)
-			if r.Host != "guide.test" || r.URL.Path != "/demo-a.xml" {
+			if r.Host != guideHost || r.URL.Path != "/demo-a.xml" {
 				t.Errorf("unexpected guide request: %s %s", r.Host, r.URL)
 			}
 			_, _ = fmt.Fprintf(w, `<tv><channel id="demo-a"><display-name>demo-a</display-name></channel>
@@ -342,8 +359,11 @@ func TestRound36RedirectingMergeGuideCacheFollowsProxyPolicy(t *testing.T) {
 		}))
 	}
 	direct := serveGuide("demo-a", &directHits)
+	direct.Listener = directLn
+	direct.Start()
 	defer direct.Close()
 	proxy := serveGuide("demo-b", &proxyHits)
+	proxy.Start()
 	defer proxy.Close()
 	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		redirectHits.Add(1)
@@ -355,25 +375,18 @@ func TestRound36RedirectingMergeGuideCacheFollowsProxyPolicy(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	t.Setenv("HTTP_PROXY", proxy.URL)
-	old := http.DefaultTransport
-	transport := old.(*http.Transport).Clone()
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if addr == "guide.test:80" {
-			addr = direct.Listener.Addr().String()
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-	http.DefaultTransport = transport
-	defer func() {
-		http.DefaultTransport = old
-		transport.CloseIdleConnections()
-	}()
 
 	ch := model.Channel{model.KeyURL: "http://127.0.0.1" + round36XtreamPath, model.KeyTvgID: "demo-a"}
 	merge := &model.Config{ID: "demo-a", Type: model.ConfigTypeMerge, EPGURL: redirect.URL + "/demo-a.xml"}
 	work := make(chan func(), 4)
+	baseTransport := &http.Transport{}
+	t.Cleanup(baseTransport.CloseIdleConnections)
 	a := &app{configs: []*model.Config{merge}, disableVideoOpen: true,
-		dispatchFn: func(fn func()) { work <- fn }, epgMgr: epg.NewManager(t.TempDir(), time.Hour)}
+		dispatchFn: func(fn func()) { work <- fn }, epgMgr: epg.NewManager(t.TempDir(), time.Hour),
+		// The system-proxy phases clone this client's transport and install the
+		// captured env proxy policy themselves (see loadPlayerEPGAsync); the
+		// direct phases use source's pooled "direct" transport.
+		httpClient: &http.Client{Transport: baseTransport}}
 	t.Cleanup(a.closePlayerSession)
 	a.settings.enableEPG = true
 	a.settings.useSystemHTTPProxy = true
@@ -396,7 +409,8 @@ func TestRound36RedirectingMergeGuideCacheFollowsProxyPolicy(t *testing.T) {
 	refresh("demo-a", true)
 	merge.SetDirectProxy(false)
 	refresh("demo-b", true)
-	t.Setenv("NO_PROXY", "guide.test")
+	guideIP, _, _ := net.SplitHostPort(guideHost)
+	t.Setenv("NO_PROXY", guideIP)
 	refresh("demo-a", false)
 	refresh("demo-a", true)
 	if redirectHits.Load() != 3 || directHits.Load() != 2 || proxyHits.Load() != 1 {

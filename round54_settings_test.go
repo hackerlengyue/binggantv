@@ -335,12 +335,18 @@ func TestRound54SettingsLiveSyncHomePodRecentlyMaxAndAspect43(t *testing.T) {
 		t.Fatalf("player.aspectIdx = %d, want 3", a.player.aspectIdx)
 	}
 
-	// 2. Toggling HomePod mode live-updates the attached FusionSyncEngine.
+	// 2. Toggling HomePod mode (APTV Ch. 1.5 Lab) live-updates the attached FusionSyncEngine after confirmation.
+	a.settingsCategoryID = "lab"
+	v.Frame()
 	if fusion.EffectiveOffsetMs() != 0 {
 		t.Fatalf("initial EffectiveOffsetMs = %d, want 0", fusion.EffectiveOffsetMs())
 	}
 	if err := v.Click("切换 HomePod 模式"); err != nil {
 		t.Fatalf("enable HomePod mode: %v", err)
+	}
+	v.Frame()
+	if err := v.Click("确认开启"); err != nil {
+		t.Fatalf("confirm HomePod mode: %v", err)
 	}
 	if !a.settings.homePodMode || fusion.EffectiveOffsetMs() != -200 {
 		t.Fatalf("after enabling HomePod: mode=%v offset=%d, want true / -200", a.settings.homePodMode, fusion.EffectiveOffsetMs())

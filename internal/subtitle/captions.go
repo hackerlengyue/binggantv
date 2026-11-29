@@ -11,10 +11,10 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"github.com/MoeForge/moego/regexp"
 
 	"kankan/internal/source"
 )
@@ -37,6 +39,10 @@ type Cue struct {
 var (
 	captionTags  = regexp.MustCompile(`(?i)</?(?:b|i|u|s|font|c|v|lang|ruby|rt)(?:\.[^\s>.]+)*(?:[ \t][^>]*|/)?>|<[0-9]{2}:(?:[0-9]{2}:)?[0-9]{2}\.[0-9]{3}>`)
 	assOverrides = regexp.MustCompile(`\{[^}]*\}`)
+
+	// assEscapeReplacer expands ASS text escapes once; hoisted so a long
+	// subtitle file does not rebuild it per dialogue line.
+	assEscapeReplacer = strings.NewReplacer(`\N`, " ", `\n`, " ", `\h`, " ")
 )
 
 // ParseSRT returns valid SubRip cues in start-time order.
@@ -46,17 +52,15 @@ func ParseSRT(raw string) []Cue {
 
 // ParseWebVTT returns valid WebVTT cues in start-time order.
 func ParseWebVTT(raw string) []Cue {
-	return parseArrowCues(captionLines(raw), true)
+	return parseWebVTTLines(captionLines(raw))
 }
 
-func captionLines(raw string) []string {
-	raw = strings.TrimPrefix(raw, "\ufeff")
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	return strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n")
-}
-
-func parseArrowCues(lines []string, vtt bool) []Cue {
-	if vtt && len(lines) > 0 && isVTTHeader(lines[0]) {
+// parseWebVTTLines parses WebVTT from already split lines.
+func parseWebVTTLines(lines []string) []Cue {
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	if len(lines) > 0 && isVTTHeader(strings.TrimSpace(lines[0])) {
 		// A blank line separates the WebVTT header metadata from the body. A
 		// malformed stream without one keeps the first real cue-timing line;
 		// metadata that merely contains "-->" must not shadow that cue.
@@ -67,6 +71,16 @@ func parseArrowCues(lines []string, vtt bool) []Cue {
 			lines = lines[1:]
 		}
 	}
+	return parseArrowCues(lines, true)
+}
+
+func captionLines(raw string) []string {
+	raw = strings.TrimPrefix(raw, "\ufeff")
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	return strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n")
+}
+
+func parseArrowCues(lines []string, vtt bool) []Cue {
 	var cues []Cue
 	for len(lines) > 0 {
 		if strings.TrimSpace(lines[0]) == "" {
@@ -89,18 +103,21 @@ func parseArrowCues(lines []string, vtt bool) []Cue {
 		// Both formats permit a cue identifier on the line before timing. A line
 		// containing "-->" is only timing when both sides parse as timestamps, so
 		// header-style metadata cannot swallow the cue that follows it.
-		if _, _, ok := parseCueTimingLine(block[0]); !ok {
-			block = block[1:]
-		}
-		if len(block) < 2 {
-			continue
-		}
-		from, to, ok := parseCueTimingLine(block[0])
+		start, stop, ok := parseCueTimingLine(block[0])
 		if !ok {
+			block = block[1:]
+			if len(block) < 2 {
+				continue
+			}
+			start, stop, ok = parseCueTimingLine(block[0])
+			if !ok {
+				continue
+			}
+		} else if len(block) < 2 {
 			continue
 		}
 		text := html.UnescapeString(captionTags.ReplaceAllString(strings.Join(block[1:], "\n"), ""))
-		cues = appendCue(cues, from, to, text)
+		cues = appendCueAt(cues, start, stop, text)
 	}
 	return sortCues(cues)
 }
@@ -108,22 +125,23 @@ func parseArrowCues(lines []string, vtt bool) []Cue {
 // parseCueTimingLine recognizes a real cue timing line: text on both sides of
 // the arrow must parse as timestamps and the cue must end after it starts.
 // WebVTT header metadata such as "X-Comment: A --> B" is therefore not
-// mistaken for a cue timing line.
-func parseCueTimingLine(line string) (from, to string, ok bool) {
+// mistaken for a cue timing line. Both timestamps are parsed once here so
+// callers never re-parse the same line.
+func parseCueTimingLine(line string) (start, end time.Duration, ok bool) {
 	from, rest, found := strings.Cut(line, "-->")
 	if !found {
-		return "", "", false
+		return 0, 0, false
 	}
 	endFields := strings.Fields(rest) // WebVTT cue layout follows the ending time.
 	if len(endFields) == 0 {
-		return "", "", false
+		return 0, 0, false
 	}
 	start, startOK := captionTimestamp(from)
 	end, endOK := captionTimestamp(endFields[0])
 	if !startOK || !endOK || start >= end {
-		return "", "", false
+		return 0, 0, false
 	}
-	return from, endFields[0], true
+	return start, end, true
 }
 
 func isVTTHeader(line string) bool {
@@ -133,10 +151,15 @@ func isVTTHeader(line string) bool {
 // ParseASS returns Advanced SubStation Alpha / SubStation Alpha dialogue cues
 // in start-time order, with ASS layout tags removed.
 func ParseASS(raw string) []Cue {
+	return parseASSLines(captionLines(raw))
+}
+
+// parseASSLines parses ASS/SSA from already split lines.
+func parseASSLines(lines []string) []Cue {
 	var cues []Cue
 	inEvents := true // also accept a standalone events block
 	count, startIndex, endIndex, textIndex := 10, 1, 2, 9
-	for _, line := range captionLines(raw) {
+	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			inEvents = strings.EqualFold(line, "[Events]")
@@ -169,7 +192,7 @@ func ParseASS(raw string) []Cue {
 				continue
 			}
 			text := assOverrides.ReplaceAllString(values[textIndex], "")
-			text = strings.NewReplacer(`\N`, " ", `\n`, " ", `\h`, " ").Replace(text)
+			text = assEscapeReplacer.Replace(text)
 			cues = appendCue(cues, values[startIndex], values[endIndex], text)
 		}
 	}
@@ -202,8 +225,15 @@ func splitASSFields(line string, count, textIndex int) []string {
 func appendCue(cues []Cue, from, to, text string) []Cue {
 	start, startOK := captionTimestamp(from)
 	end, endOK := captionTimestamp(to)
+	if !startOK || !endOK {
+		return cues
+	}
+	return appendCueAt(cues, start, end, text)
+}
+
+func appendCueAt(cues []Cue, start, end time.Duration, text string) []Cue {
 	text = strings.TrimSpace(text)
-	if !startOK || !endOK || start >= end || text == "" {
+	if start >= end || text == "" {
 		return cues
 	}
 	return append(cues, Cue{Start: start, End: end, Text: text})
@@ -288,23 +318,119 @@ func parseCaptionText(raw string) []Cue {
 			continue
 		}
 		if isVTTHeader(line) {
-			return ParseWebVTT(strings.TrimLeft(raw, " \t\r\n\ufeff"))
+			return parseWebVTTLines(lines)
 		}
 		switch strings.ToLower(line) {
 		case "[script info]", "[events]", "[v4 styles]", "[v4+ styles]":
-			return ParseASS(raw)
+			return parseASSLines(lines)
 		}
 		break
 	}
 	if cues := parseArrowCues(lines, false); len(cues) > 0 {
 		return cues
 	}
-	return ParseASS(raw)
+	return parseASSLines(lines)
+}
+
+// maxURLSubtitleBytes bounds an online subtitle download to 8 MiB so a hostile
+// or misbehaving URL can never exhaust memory.
+const maxURLSubtitleBytes = 8 << 20
+
+// urlSubtitleHTTPClient is used when FetchSubtitleFromURL receives a nil client.
+var urlSubtitleHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+// FetchSubtitleFromURL downloads an online subtitle (APTV's
+// URLSubtitleDataSource) and parses it as SubRip, WebVTT, or ASS/SSA.
+// headers carry the channel's request headers (User-Agent, Referer, cookies)
+// when the source requires them; invalid header names or values are skipped.
+func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) ([]Cue, error) {
+	endpoint, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
+		return nil, errors.New("字幕地址必须是有效的 HTTP(S) URL")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = urlSubtitleHTTPClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, errors.New("无法创建字幕下载请求")
+	}
+	for key, value := range headers {
+		if validSubtitleURLHeader(key, value) {
+			req.Header.Set(key, value)
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("下载字幕失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("下载字幕失败：HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxURLSubtitleBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取字幕内容失败：%w", err)
+	}
+	if int64(len(data)) > maxURLSubtitleBytes {
+		return nil, errors.New("字幕文件超过 8 MiB 限制")
+	}
+	cues := ParseAutoBytes(data)
+	if len(cues) == 0 {
+		return nil, errors.New("未在字幕文件中解析到有效字幕条")
+	}
+	return cues, nil
+}
+
+// validSubtitleURLHeader rejects header names or values that would corrupt the
+// HTTP request or inject additional header lines.
+func validSubtitleURLHeader(key, value string) bool {
+	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, " \t\r\n:") {
+		return false
+	}
+	return !strings.ContainsAny(value, "\r\n")
 }
 
 // CueAt returns the most recently started active cue, or nil. The returned
 // pointer refers to the input slice. Equal start times favor the first cue.
+//
+// Parsers return cues sorted by Start, so the common path binary-searches the
+// last started cue and scans backwards over overlapping groups. Callers that
+// pass unsorted slices (legacy test fixtures) keep the exact linear semantics
+// through a fallback scan.
 func CueAt(cues []Cue, pos time.Duration) *Cue {
+	if len(cues) == 0 {
+		return nil
+	}
+	if !cuesSortedByStart(cues) {
+		return cueAtLinear(cues, pos)
+	}
+	return cueAtSorted(cues, pos)
+}
+
+// CueAtSorted returns the most recently started active cue, or nil, for a slice
+// already ordered by Start, as ParseSRT, ParseWebVTT, ParseASS, ParseAuto and
+// sortCues all produce. It skips CueAt's O(N) ordering check and binary-searches
+// immediately, which is what per-frame callers such as a 60fps player loop over
+// thousands of cues need. Activeness rules and equal-start tie-breaking are
+// identical to CueAt; pass unordered slices to CueAt instead.
+func CueAtSorted(cues []Cue, pos time.Duration) *Cue {
+	return cueAtSorted(cues, pos)
+}
+
+func cuesSortedByStart(cues []Cue) bool {
+	for i := 1; i < len(cues); i++ {
+		if cues[i].Start < cues[i-1].Start {
+			return false
+		}
+	}
+	return true
+}
+
+func cueAtLinear(cues []Cue, pos time.Duration) *Cue {
 	var active *Cue
 	for i := range cues {
 		cue := &cues[i]
@@ -313,6 +439,28 @@ func CueAt(cues []Cue, pos time.Duration) *Cue {
 		}
 	}
 	return active
+}
+
+// cueAtSorted assumes cues are ordered by Start. It finds the first cue that
+// starts after pos, then walks backwards group by group (cues sharing a Start)
+// until it finds an active one, choosing the earliest index inside the group
+// to match the linear scan's tie-breaking.
+func cueAtSorted(cues []Cue, pos time.Duration) *Cue {
+	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > pos })
+	for hi > 0 {
+		start := cues[hi-1].Start
+		lo := hi - 1
+		for lo > 0 && cues[lo-1].Start == start {
+			lo--
+		}
+		for i := lo; i < hi; i++ {
+			if pos < cues[i].End {
+				return &cues[i]
+			}
+		}
+		hi = lo
+	}
+	return nil
 }
 
 const commandWaitDelay = 3 * time.Second
@@ -611,24 +759,22 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 	defer cleanupProxy()
 	cmd.Env = env
 
-	stdout, err := cmd.StdoutPipe()
+	capture, err := startCapturedStdout(cmd)
 	if err != nil {
-		return err
-	}
-	stopClose := context.AfterFunc(runCtx, func() { _ = stdout.Close() })
-	defer stopClose()
-	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start FFmpeg subtitle extraction: %w", err)
 	}
+	stopClose := context.AfterFunc(runCtx, func() { _ = capture.read.Close() })
+	defer stopClose()
 
 	const maxBytes = 32 << 20
 	limitedStdout := &rawByteLimitReader{
-		r:     stdout,
+		r:     capture.read,
 		limit: maxBytes,
 		onExceed: func() {
-			// Terminate FFmpeg and close stdout before cmd.Wait so a producer writing past 32 MiB never deadlocks.
+			// Terminate FFmpeg and drop the read end before finish waits for it
+			// so a producer writing past 32 MiB never deadlocks.
 			cancelRun()
-			_ = stdout.Close()
+			_ = capture.read.Close()
 		},
 	}
 	scanner := bufio.NewScanner(limitedStdout)
@@ -656,17 +802,22 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 	overflow := limitedStdout.overflow
 	if scanErr != nil && !overflow {
 		cancelRun()
-		_ = stdout.Close()
+		_ = capture.read.Close()
 	}
 	flushBlock()
-	waitErr := cmd.Wait()
+	// The helper is reaped concurrently; finish returns as soon as it exited and
+	// its leftover process group was terminated (see capturedStdout).
+	waitErr := capture.finish()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if overflow || errors.Is(scanErr, errSubtitleSizeLimit) {
 		return errors.New("embedded subtitle track exceeds the 32 MiB extraction limit")
 	}
-	if scanErr != nil {
+	// The drain deadline only fires when a descendant escaped the process-tree
+	// guard after FFmpeg exited, so the cues already emitted are the complete
+	// output and the closed pipe is not a capture failure.
+	if scanErr != nil && !capture.drainExpired() {
 		return fmt.Errorf("read FFmpeg subtitle output: %w", scanErr)
 	}
 	if waitErr != nil {
@@ -701,18 +852,22 @@ func (l *rawByteLimitReader) Read(p []byte) (int, error) {
 }
 
 // Keep subprocess output bounded even when the producer sends malformed data.
+// The buffer is a named field rather than embedded: embedding would promote
+// bytes.Buffer.ReadFrom, which io.Copy uses to bypass Write and the limit.
 type limitedCommandOutput struct {
-	bytes.Buffer
+	buf      bytes.Buffer
 	limit    int
 	overflow bool
 }
 
 func (out *limitedCommandOutput) Write(data []byte) (int, error) {
-	remaining := out.limit - out.Len()
+	remaining := out.limit - out.buf.Len()
 	if len(data) > remaining {
 		out.overflow = true
-		n, _ := out.Buffer.Write(data[:remaining])
+		n, _ := out.buf.Write(data[:remaining])
 		return n, errors.New("subprocess output limit exceeded")
 	}
-	return out.Buffer.Write(data)
+	return out.buf.Write(data)
 }
+
+func (out *limitedCommandOutput) String() string { return out.buf.String() }

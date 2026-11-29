@@ -336,10 +336,11 @@ func TestRound56PlayerParityIdleAutoHideAndWake(t *testing.T) {
 	}
 	a.player.drawerOpen = false
 
+	// Mini mode also auto-hides controls after 3s idle so the dock doesn't cover 21% of a compact window.
 	a.player.miniMode = true
 	view.Frame()
-	if a.playerControlsHidden() {
-		t.Fatal("controls should remain visible in mini mode")
+	if !a.playerControlsHidden() {
+		t.Fatal("controls should auto-hide in mini mode after 3s idle")
 	}
 	a.player.miniMode = false
 

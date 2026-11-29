@@ -102,9 +102,11 @@ func TestRound20SubtitleTranslationHonorsGlobalCustomProxy(t *testing.T) {
 	a.settings.customProxyType = "HTTP"
 	a.settings.customProxyAddr = pu.Host
 
-	// Enable global custom proxy through Settings UI control.
+	// Enable global custom proxy through Settings UI control. The 帧率翻倍 dependency
+	// hint (Round 58) sits above this switch, so the viewport is tall enough to keep it
+	// onscreen instead of clipped below y=960.
 	a.settingsCategoryID = "advanced"
-	setView := ui.NewTester(a.settingsWindowView, 820, 960)
+	setView := ui.NewTester(a.settingsWindowView, 820, 1280)
 	if err := setView.Click("使用全局自定义代理"); err != nil {
 		t.Fatalf("click 使用全局自定义代理: %v", err)
 	}

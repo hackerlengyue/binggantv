@@ -9,11 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MoeForge/moego/regexp"
 )
 
 const (
@@ -27,6 +28,14 @@ const (
 // ErrHLSPlaylistTooLarge is returned when EXT-X-DEFINE variable expansion or playlist
 // rewriting would exceed the configured cumulative output byte budget.
 var ErrHLSPlaylistTooLarge = errors.New("expanded HLS playlist exceeds size limit")
+
+// ErrHLSProxyBudgetExceeded is returned when a single playlist response references more
+// distinct upstream targets than the proxy registry can retain without evicting members of
+// that same response (for example a 4,096-segment VOD manifest under a pinned root).
+var ErrHLSProxyBudgetExceeded = errors.New("HLS playlist references more targets than the proxy registry can retain")
+
+// ErrHLSProxyBatchClosed is returned when a staged batch is reused after commit or abort.
+var ErrHLSProxyBatchClosed = errors.New("HLS proxy batch is already closed")
 
 var (
 	hlsQuotedAttribute = regexp.MustCompile(`(^|[, \t]+)[A-Z0-9-]+[ \t]*=[ \t]*"[^"]*"`)
@@ -140,6 +149,210 @@ func (a *HLSProxyTargets) Clear() {
 	a.totalBytes = 0
 }
 
+// pinnedCountLocked reports how many registered entries the LRU may never evict (the root).
+func (a *HLSProxyTargets) pinnedCountLocked() int {
+	if a.rootToken == "" {
+		return 0
+	}
+	if _, ok := a.targets[a.rootToken]; ok {
+		return 1
+	}
+	return 0
+}
+
+func (a *HLSProxyTargets) pinnedBytesLocked() int {
+	if a.rootToken == "" {
+		return 0
+	}
+	if root, ok := a.targets[a.rootToken]; ok {
+		return len(root.url) + len(root.inherited.definitions)
+	}
+	return 0
+}
+
+// HLSProxyBatch stages every target one playlist response rewrites to and publishes the
+// whole set atomically. A manifest therefore resolves completely or not at all: later
+// segments of a response can never evict earlier segments of that same response.
+//
+// A batch is owned by the goroutine that rewrites one playlist and must not be shared.
+type HLSProxyBatch struct {
+	registry  *HLSProxyTargets
+	countCap  int
+	bytesCap  int
+	entries   []hlsBatchEntry
+	index     map[hlsProxyTargetKey]int
+	usedBytes int
+	closed    bool
+}
+
+type hlsBatchEntry struct {
+	key       hlsProxyTargetKey
+	token     string
+	url       string
+	inherited HLSVariables
+	size      int
+}
+
+// NewBatch starts a staged registration set sized by the registry's non-pinned capacity.
+func (a *HLSProxyTargets) NewBatch() *HLSProxyBatch {
+	a.mu.Lock()
+	countCap := maxHLSProxyTargets - a.pinnedCountLocked()
+	bytesCap := maxHLSProxyRegistryBytes - a.pinnedBytesLocked()
+	a.mu.Unlock()
+	if countCap < 0 {
+		countCap = 0
+	}
+	if bytesCap < 0 {
+		bytesCap = 0
+	}
+	return &HLSProxyBatch{
+		registry: a,
+		countCap: countCap,
+		bytesCap: bytesCap,
+		index:    make(map[hlsProxyTargetKey]int, 16),
+	}
+}
+
+// Register stages rawURL and returns the token the rewritten playlist must reference.
+// It fails before anything is published when the manifest cannot fit the registry at all,
+// so a caller can discard the whole playlist instead of handing the player dead URLs.
+//
+// Every distinct target costs its full size in the batch budget, even when it is already
+// registered: Commit may never evict a member of its own batch, so the protected set is
+// the pinned root plus every staged target and that whole set must fit the registry.
+func (b *HLSProxyBatch) Register(rawURL string, inherited HLSVariables) (string, error) {
+	if b == nil || b.registry == nil || b.closed {
+		return "", ErrHLSProxyBatchClosed
+	}
+	key := hlsProxyTargetKey{url: rawURL, definitions: inherited.definitions}
+	if i, ok := b.index[key]; ok {
+		return b.entries[i].token, nil
+	}
+	if len(b.entries) >= b.countCap {
+		return "", ErrHLSProxyBudgetExceeded
+	}
+	size := len(rawURL) + len(inherited.definitions)
+	if b.usedBytes+size > b.bytesCap {
+		return "", ErrHLSProxyBudgetExceeded
+	}
+
+	reg := b.registry
+	reg.mu.Lock()
+	if token, ok := reg.tokens[key]; ok {
+		if target, live := reg.targets[token]; live {
+			reg.recent.MoveToFront(target.recent)
+			reg.mu.Unlock()
+			b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
+			return token, nil
+		}
+	}
+	reg.mu.Unlock()
+
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
+	token := hex.EncodeToString(raw[:])
+	b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
+	return token, nil
+}
+
+func (b *HLSProxyBatch) stage(entry hlsBatchEntry) {
+	b.index[entry.key] = len(b.entries)
+	b.entries = append(b.entries, entry)
+	b.usedBytes += entry.size
+}
+
+// Abort discards every staged target. Nothing was published, so the registry is unchanged.
+func (b *HLSProxyBatch) Abort() {
+	if b == nil {
+		return
+	}
+	b.closed = true
+	b.entries = nil
+	b.index = nil
+	b.usedBytes = 0
+}
+
+// Commit publishes every staged target, then evicts older targets (never the pinned root
+// and never a member of this batch) until the registry is back within its budget.
+//
+// The protected set is re-verified under the registry lock before publishing: the pinned
+// root may have moved (or other manifests may have filled the registry) since NewBatch.
+// Eviction can never remove a protected member, so an over-budget protected set is
+// rejected as a whole and nothing is published.
+func (b *HLSProxyBatch) Commit() error {
+	if b == nil || b.registry == nil || b.closed {
+		return ErrHLSProxyBatchClosed
+	}
+	reg := b.registry
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.pinnedCountLocked()+len(b.entries) > maxHLSProxyTargets ||
+		reg.pinnedBytesLocked()+b.usedBytes > maxHLSProxyRegistryBytes {
+		return ErrHLSProxyBudgetExceeded
+	}
+	if reg.targets == nil {
+		reg.targets = make(map[string]hlsProxyTarget, 16)
+		reg.tokens = make(map[hlsProxyTargetKey]string, 16)
+	}
+	protected := make(map[string]struct{}, len(b.entries))
+	for i := range b.entries {
+		entry := &b.entries[i]
+		if token, ok := reg.tokens[entry.key]; ok {
+			if target, live := reg.targets[token]; live {
+				reg.recent.MoveToFront(target.recent)
+				if token == entry.token {
+					protected[token] = struct{}{}
+					continue
+				}
+				// A concurrent manifest published this target first. Keep this response's own
+				// capability resolvable as well: its playlist was already rewritten with it,
+				// so reusing the other token would hand the player a dead URL.
+				reg.targets[entry.token] = hlsProxyTarget{url: entry.url, inherited: entry.inherited, recent: reg.recent.PushFront(entry.token)}
+				reg.tokens[entry.key] = entry.token
+				reg.totalBytes += entry.size
+				protected[entry.token] = struct{}{}
+				continue
+			}
+		}
+		reg.targets[entry.token] = hlsProxyTarget{url: entry.url, inherited: entry.inherited, recent: reg.recent.PushFront(entry.token)}
+		reg.tokens[entry.key] = entry.token
+		reg.totalBytes += entry.size
+		protected[entry.token] = struct{}{}
+	}
+	for len(reg.targets) > maxHLSProxyTargets || (reg.totalBytes > maxHLSProxyRegistryBytes && len(reg.targets) > 1) {
+		oldest := reg.recent.Back()
+		for oldest != nil {
+			token := oldest.Value.(string)
+			if token == reg.rootToken {
+				oldest = oldest.Prev()
+				continue
+			}
+			if _, keep := protected[token]; keep {
+				oldest = oldest.Prev()
+				continue
+			}
+			break
+		}
+		if oldest == nil {
+			break
+		}
+		evictedToken := oldest.Value.(string)
+		evicted := reg.targets[evictedToken]
+		reg.recent.Remove(oldest)
+		delete(reg.targets, evictedToken)
+		evictedKey := hlsProxyTargetKey{url: evicted.url, definitions: evicted.inherited.definitions}
+		if mapped, ok := reg.tokens[evictedKey]; ok && mapped == evictedToken {
+			delete(reg.tokens, evictedKey)
+		}
+		reg.totalBytes -= len(evicted.url) + len(evicted.inherited.definitions)
+	}
+	b.closed = true
+	b.entries = nil
+	b.index = nil
+	b.usedBytes = 0
+	return nil
+}
+
 var hlsDeliveryDirectives = [...]string{"_HLS_msn", "_HLS_part", "_HLS_skip"}
 
 // ForwardHLSDeliveryDirectives replaces stale reload controls on an allowlisted
@@ -181,11 +394,16 @@ func HLSBlockingReloadClient(base *http.Client) *http.Client {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	if tr, ok := transport.(*http.Transport); ok && tr != nil &&
+	if tr := BaseHTTPTransport(transport); tr != nil &&
 		tr.ResponseHeaderTimeout > 0 && tr.ResponseHeaderTimeout < minimum {
 		clone := tr.Clone()
 		clone.ResponseHeaderTimeout = minimum
-		client.Transport = clone
+		if _, retrying := transport.(*retryingRoundTripper); retrying {
+			// Keep the AFRetrier policy on the cloned connection setup.
+			client.Transport = &retryingRoundTripper{base: clone}
+		} else {
+			client.Transport = clone
+		}
 		return &client
 	}
 	if client.Timeout == base.Timeout {
@@ -509,6 +727,15 @@ func RewriteProxyHLSPlaylistWithVariables(text string, baseURL *url.URL, inherit
 // within maxBytes, returning ErrHLSPlaylistTooLarge if expanded output or cumulative resolved
 // upstream URIs exceed the configured budget.
 func RewriteProxyHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inherited HLSVariables, maxBytes int, proxyURI func(absURL, ext string, vars HLSVariables) string) (string, error) {
+	return RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, baseURL, inherited, maxBytes, func(absURL, ext string, vars HLSVariables) (string, error) {
+		return proxyURI(absURL, ext, vars), nil
+	})
+}
+
+// RewriteProxyHLSPlaylistWithVariablesBoundedErr is RewriteProxyHLSPlaylistWithVariablesBounded
+// with a fallible URI factory, so a caller that stages registrations (see HLSProxyBatch) can
+// abort the whole rewrite when a playlist exceeds its target budget.
+func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.URL, inherited HLSVariables, maxBytes int, proxyURI func(absURL, ext string, vars HLSVariables) (string, error)) (string, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxExpandedHLSPlaylistBytes
 	}
@@ -527,7 +754,7 @@ func RewriteProxyHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, 
 		if playlist || isKnownPlaylistPath(u.Path) {
 			ext = ".m3u8"
 		}
-		return proxyURI(abs, ext, vars), nil
+		return proxyURI(abs, ext, vars)
 	}
 
 	expanded, variables, err := ExpandHLSPlaylistWithVariablesBounded(text, baseURL, inherited, maxBytes)

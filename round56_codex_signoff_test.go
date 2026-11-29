@@ -348,13 +348,13 @@ func TestRound56CodexEPGDiagnosticsRedactionAndEnglishPlayerControls(t *testing.
 	if err := view.Click("Playback Settings"); err != nil {
 		t.Fatalf("open Playback Settings menu for IINA: %v", err)
 	}
-	if err := view.ChooseMenuItem("Open in IINA"); err != nil {
+	if err := view.ChooseMenuItem("External Player", "Open in IINA"); err != nil {
 		t.Fatalf("choose 'Open in IINA' menu item: %v", err)
 	}
 	if err := view.Click("Playback Settings"); err != nil {
 		t.Fatalf("reopen Playback Settings menu for VLC: %v", err)
 	}
-	if err := view.ChooseMenuItem("Open in VLC"); err != nil {
+	if err := view.ChooseMenuItem("External Player", "Open in VLC"); err != nil {
 		t.Fatalf("choose 'Open in VLC' menu item: %v", err)
 	}
 	if len(launched) != 2 || launched[0] != string(player.ExternalIINA) || launched[1] != string(player.ExternalVLC) {
@@ -402,8 +402,8 @@ func TestRound56CodexEPGDiagnosticsRedactionAndEnglishPlayerControls(t *testing.
 	if err := view.Click("Playback Settings"); err != nil {
 		t.Fatalf("open Playback Settings (Gear) menu: %v", err)
 	}
-	if err := view.ChooseMenuItem("Aspect Ratio：Fill"); err != nil {
-		t.Fatalf("choose 'Aspect Ratio：Fill' gear menu item: %v", err)
+	if err := view.ChooseMenuItem("Aspect Ratio：Fit", "Fill"); err != nil {
+		t.Fatalf("choose 'Aspect Ratio：Fit > Fill' gear menu item: %v", err)
 	}
 	if a.player.aspectIdx != 2 {
 		t.Fatalf("aspectIdx = %d after choosing Display：Fill, want 2", a.player.aspectIdx)
@@ -411,7 +411,7 @@ func TestRound56CodexEPGDiagnosticsRedactionAndEnglishPlayerControls(t *testing.
 	if err := view.Click("Playback Settings"); err != nil {
 		t.Fatalf("reopen Playback Settings menu: %v", err)
 	}
-	if err := view.ChooseMenuItem("Audio：Default Track"); err != nil {
+	if err := view.ChooseMenuItem("Audio：Default Track", "Default Track"); err != nil {
 		t.Fatalf("choose 'Audio：Default Track' gear menu item: %v", err)
 	}
 	for _, leaked := range []string{"关闭字幕", "自动内嵌字幕", "画质增强", "帧率增强", "自适应", "铺满", "默认音轨", "播放选项"} {

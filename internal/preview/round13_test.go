@@ -70,6 +70,7 @@ func TestRound13PreviewCacheRaces(t *testing.T) {
 		if err := os.WriteFile(mgr.diskPath(key), redBytes, 0o644); err != nil {
 			t.Fatalf("write old jpg: %v", err)
 		}
+		registerDiskThumbForTest(t, mgr, key)
 
 		paused := make(chan struct{})
 		release := make(chan struct{})
@@ -109,6 +110,7 @@ func TestRound13PreviewCacheRaces(t *testing.T) {
 		if err := os.WriteFile(mgr.diskPath(key), redBytes, 0o644); err != nil {
 			t.Fatalf("write old jpg: %v", err)
 		}
+		registerDiskThumbForTest(t, mgr, key)
 
 		clearEntered := make(chan struct{})
 		releaseClear := make(chan struct{})

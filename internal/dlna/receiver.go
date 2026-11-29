@@ -3,18 +3,25 @@ package dlna
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"kankan/internal/parser/m3u"
 )
@@ -24,10 +31,46 @@ const (
 	renderingControlPath  = "/RenderingControl"
 	connectionManagerPath = "/ConnectionManager"
 	descriptionPath       = "/description.xml"
+	mediaUploadPath       = "/media/upload"
+	mediaServePrefix      = "/media/"
 	upnpDeviceNamespace   = "urn:schemas-upnp-org:device-1-0"
 	upnpControlNamespace  = "urn:schemas-upnp-org:control-1-0"
 	maxURILength          = 8192
+
+	// defaultMaxUploadBytes caps a local media push when Receiver.MaxUploadBytes
+	// is unset. Senders stream the whole file in one request.
+	defaultMaxUploadBytes = int64(512 << 20)
+	maxUploadTitleRunes   = 120
+	defaultUploadTitle    = "本地上传视频"
+
+	// maxConcurrentUploads bounds simultaneous POST /media/upload handlers so a
+	// burst cannot fill the disk or pin every request goroutine.
+	maxConcurrentUploads = 2
+	// defaultUploadIdleTimeout bounds a single body read of an upload, so a
+	// stalled sender is dropped instead of pinning the handler forever.
+	defaultUploadIdleTimeout = 30 * time.Second
+	// defaultUploadTotalTimeout caps the whole upload even when a sender
+	// trickles bytes fast enough to keep refreshing the idle deadline.
+	defaultUploadTotalTimeout = 10 * time.Minute
+	// defaultDownloadIdleTimeout bounds a single write of a served pushed file,
+	// so a stalled player is dropped instead of pinning the handler and the
+	// open file descriptor forever.
+	defaultDownloadIdleTimeout = 30 * time.Second
+	// maxDownloadDuration caps one download even when a peer trickles reads
+	// fast enough to keep refreshing the idle write deadline.
+	maxDownloadDuration = 30 * time.Minute
+	// stopShutdownTimeout bounds the graceful drain in Stop so a stalled peer
+	// cannot delay teardown; remaining connections are closed right after.
+	stopShutdownTimeout = time.Second
 )
+
+// mediaUploadExtensions whitelists the file types a sender may push. The
+// extension chooses the temporary file name and served Content-Type; it never
+// comes from the upload's own headers.
+var mediaUploadExtensions = map[string]struct{}{
+	".mp4": {}, ".m4v": {}, ".mov": {}, ".mkv": {}, ".ts": {},
+	".flv": {}, ".webm": {}, ".mp3": {}, ".aac": {},
+}
 
 var ErrSSDPPortInUse = errors.New("SSDP 端口 1900 已被占用，请重新尝试")
 
@@ -60,6 +103,31 @@ type Receiver struct {
 	// MediaDurationProvider reports the duration of a specific media generation,
 	// including a prepared track while stopped. Return zero until it is known.
 	MediaDurationProvider func(mediaGen uint64) time.Duration
+	// MaxUploadBytes caps the body of POST /media/upload. Senders that share a
+	// local video file upload it to the receiver, which serves it back on the
+	// LAN and starts playback. A non-positive value uses the 512 MiB default.
+	MaxUploadBytes int64
+
+	// uploadIdleTimeout and uploadTotalTimeout tune the upload read deadlines.
+	// Zero values select the production defaults; tests set them before Start.
+	// A running receiver keeps the values it started with.
+	uploadIdleTimeout  time.Duration
+	uploadTotalTimeout time.Duration
+	// downloadIdleTimeout tunes the rolling write deadline of served pushed
+	// media. A zero value selects defaultDownloadIdleTimeout; tests set it
+	// before Start and a running receiver keeps the value it started with.
+	downloadIdleTimeout time.Duration
+	// listen opens the HTTP listener. Production leaves it nil, which listens
+	// on ListenAddr. Tests override it to wrap accepted connections, e.g. to
+	// count the bytes the server actually reads from a request body.
+	listen func(ctx context.Context, addr string) (net.Listener, error)
+	// notifySender overrides the SSDP NOTIFY broadcaster so tests can capture
+	// ssdp:alive/byebye announcements without multicast traffic. A non-nil
+	// value also enables announcements for a unicast SSDPAddr.
+	notifySender func(packets [][]byte, byebye bool) error
+	// notifyInterval overrides the alive refresh interval; zero selects half
+	// the advertised CACHE-CONTROL max-age (15 minutes).
+	notifyInterval time.Duration
 
 	mu  sync.Mutex
 	id  string
@@ -67,6 +135,7 @@ type Receiver struct {
 }
 
 type receiverRun struct {
+	ctx      context.Context
 	server   *http.Server
 	httpAddr *net.TCPAddr
 	ssdp     []ssdpListener
@@ -74,11 +143,48 @@ type receiverRun struct {
 	unwatch  func() bool
 	workers  sync.WaitGroup
 
+	// httpWG tracks active HTTP handlers. handlerMu guards handlersClosed so
+	// Stop can freeze new handler registrations before waiting on httpWG,
+	// making Add and Wait strictly ordered.
+	httpWG         sync.WaitGroup
+	handlerMu      sync.Mutex
+	handlersClosed bool
+
 	udn                   string
 	friendlyName          string
 	onReceive             func(ReceivedMedia)
 	positionProvider      func() (position, duration time.Duration)
 	mediaDurationProvider func(mediaGen uint64) time.Duration
+
+	// lanIP is the interface address handed to senders for pushed media.
+	lanIP          net.IP
+	mediaDir       string
+	maxUploadBytes int64
+
+	// uploadSem is a capacity-maxConcurrentUploads semaphore; uploadIdleTimeout
+	// and uploadTotalTimeout are the per-read and whole-upload deadlines.
+	uploadSem           chan struct{}
+	uploadIdleTimeout   time.Duration
+	uploadTotalTimeout  time.Duration
+	downloadIdleTimeout time.Duration
+
+	// SSDP NOTIFY announcements (APTV Ch. 9.1.1): the run broadcasts an
+	// ssdp:alive burst on Start and every notifyInterval, and one ssdp:byebye
+	// burst on Stop. notifyLocation is the LOCATION advertised in alive packets.
+	notifySender   func(packets [][]byte, byebye bool) error
+	notifyInterval time.Duration
+	notifyLocation string
+	notifyStarted  bool
+	notifyDone     chan struct{}
+
+	// pushedMu guards the single locally pushed media file that /media/<token>
+	// serves. It is separate from the SOAP command lock so a long upload or
+	// download never blocks Play/Pause/Stop.
+	pushedMu sync.RWMutex
+	pushed   *pushedMedia
+	// publishMu serializes install-and-notify of pushed media, so an older
+	// upload can never announce a URL a newer upload already replaced.
+	publishMu sync.Mutex
 
 	// cmdLock is a capacity-1 semaphore paired with commands so waiting SOAP
 	// requests can abort on context cancellation while all SOAP actions,
@@ -116,7 +222,13 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	if addr == "" {
 		addr = "0.0.0.0:0"
 	}
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	listen := r.listen
+	if listen == nil {
+		listen = func(ctx context.Context, addr string) (net.Listener, error) {
+			return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+		}
+	}
+	listener, err := listen(ctx, addr)
 	if err != nil {
 		return "", fmt.Errorf("启动 DLNA 接收服务: %w", err)
 	}
@@ -127,8 +239,25 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	if name == "" {
 		name = "看看"
 	}
+	// Uploaded media lives in a private temp directory owned by this run, so
+	// every upload disappears when the receiver stops.
+	mediaDir, err := os.MkdirTemp("", "kankan-dlna-media-")
+	if err != nil {
+		_ = listener.Close()
+		return "", fmt.Errorf("创建 DLNA 媒体上传目录: %w", err)
+	}
+	maxUpload := r.MaxUploadBytes
+	if maxUpload <= 0 {
+		maxUpload = defaultMaxUploadBytes
+	}
+	uploadIdle, uploadTotal := r.uploadTimeouts()
+	downloadIdle := r.downloadIdleTimeout
+	if downloadIdle <= 0 {
+		downloadIdle = defaultDownloadIdleTimeout
+	}
 	lifetime, cancel := context.WithCancel(ctx)
 	run := &receiverRun{
+		ctx:                   lifetime,
 		httpAddr:              listener.Addr().(*net.TCPAddr),
 		cancel:                cancel,
 		udn:                   r.id,
@@ -136,6 +265,12 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 		onReceive:             r.OnReceive,
 		positionProvider:      r.PositionProvider,
 		mediaDurationProvider: r.MediaDurationProvider,
+		mediaDir:              mediaDir,
+		maxUploadBytes:        maxUpload,
+		uploadSem:             make(chan struct{}, maxConcurrentUploads),
+		uploadIdleTimeout:     uploadIdle,
+		uploadTotalTimeout:    uploadTotal,
+		downloadIdleTimeout:   downloadIdle,
 		cmdLock:               make(chan struct{}, 1),
 		media:                 ReceivedMedia{Volume: 100, HasRenderingState: true},
 		transport:             "NO_MEDIA_PRESENT",
@@ -153,13 +288,6 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	if !r.DisableSSDP {
 		run.ssdp, err = listenSSDP(r.SSDPAddr, interfaces)
 	}
-	r.run = run
-	run.workers.Go(func() { _ = run.server.Serve(listener) })
-	for _, socket := range run.ssdp {
-		run.workers.Go(func() { run.serveSSDP(socket) })
-	}
-	run.unwatch = context.AfterFunc(lifetime, func() { _ = r.stop(run) })
-
 	var lanIP net.IP
 	if len(run.ssdp) > 0 {
 		lanIP = run.ssdp[0].ip
@@ -167,7 +295,44 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	if lanIP == nil && len(interfaces) > 0 {
 		lanIP = net.IP(interfaces[0].ip[:])
 	}
+	// Publish the LAN address before serving so upload handlers never race
+	// with the assignment.
+	run.lanIP = lanIP
+	r.run = run
+	run.workers.Go(func() { _ = run.server.Serve(listener) })
+	for _, socket := range run.ssdp {
+		run.workers.Go(func() { run.serveSSDP(socket) })
+	}
+	// Announce the renderer with ssdp:alive so renderer lists populate without
+	// waiting for an M-SEARCH, matching APTV Ch. 9.1.1. The sender override in
+	// tests both captures the packets and enables announcements for a unicast
+	// SSDPAddr without touching the multicast group.
+	if !r.DisableSSDP && (r.notifySender != nil || (len(run.ssdp) > 0 && lanIP != nil && ssdpAddrIsMulticast(r.SSDPAddr))) {
+		run.notifySender = r.notifySender
+		if run.notifySender == nil {
+			run.notifySender = broadcastSSDPNotify
+		}
+		run.notifyInterval = r.notifyInterval
+		if run.notifyInterval <= 0 {
+			run.notifyInterval = ssdpAliveRefreshInterval
+		}
+		run.notifyLocation = "http://" + run.addressFor(lanIP, nil) + descriptionPath
+		run.notifyDone = make(chan struct{})
+		run.notifyStarted = true
+		run.workers.Go(func() { run.ssdpNotifyLoop() })
+	}
+	run.unwatch = context.AfterFunc(lifetime, func() { _ = r.stop(run) })
+
 	return run.addressFor(lanIP, nil), err
+}
+
+// SetMaxUploadBytes caps the body of POST /media/upload. A non-positive value
+// restores the 512 MiB default. Call it before Start; a running receiver keeps
+// the limit it started with.
+func (r *Receiver) SetMaxUploadBytes(limit int64) {
+	r.mu.Lock()
+	r.MaxUploadBytes = limit
+	r.mu.Unlock()
 }
 
 // SSDPAddress returns the active UDP socket address, if enabled.
@@ -279,20 +444,59 @@ func (r *Receiver) Stop() error {
 
 func (r *Receiver) stop(expected *receiverRun) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	run := r.run
 	if run == nil || (expected != nil && expected != run) {
+		r.mu.Unlock()
 		return nil
 	}
 	r.run = nil
-	run.unwatch()
+	r.mu.Unlock()
+
+	// The run is detached from the Receiver now: every wait below runs without
+	// holding r.mu so concurrent Start/Stop and local state setters stay live.
+	if run.unwatch != nil {
+		run.unwatch()
+	}
 	run.cancel()
+	// The notify loop exits on cancellation, then the matching ssdp:byebye
+	// burst is sent while the sockets are still open so renderer lists drop
+	// this device immediately instead of waiting for the max-age to lapse.
+	if run.notifyStarted && run.notifyDone != nil {
+		<-run.notifyDone
+		_ = run.notifySender(run.notifyPackets(true), true)
+	}
 	for _, socket := range run.ssdp {
 		_ = socket.conn.Close()
 	}
-	err := run.server.Close()
+	var err error
+	if run.server != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), stopShutdownTimeout)
+		_ = run.server.Shutdown(shutdownCtx)
+		cancel()
+		err = run.server.Close()
+	}
 	run.workers.Wait()
+	// Handlers that outlived the graceful drain are closed now; wait for them
+	// before deleting the media directory they may still be writing.
+	run.closeHandlers()
+	run.clearPushedMedia()
+	if run.mediaDir != "" {
+		_ = os.RemoveAll(run.mediaDir)
+	}
 	return err
+}
+
+// uploadTimeouts returns the configured upload deadlines, substituting the
+// production defaults for zero values.
+func (r *Receiver) uploadTimeouts() (idle, total time.Duration) {
+	idle, total = r.uploadIdleTimeout, r.uploadTotalTimeout
+	if idle <= 0 {
+		idle = defaultUploadIdleTimeout
+	}
+	if total <= 0 {
+		total = defaultUploadTotalTimeout
+	}
+	return idle, total
 }
 
 func receiverUDN() string {
@@ -367,6 +571,408 @@ func (run *receiverRun) addressFor(ip net.IP, peer *net.UDPAddr) string {
 	return addr.String()
 }
 
+// pushedMedia is a local file a sender streamed to the receiver, served back
+// on /media/<token>.
+type pushedMedia struct {
+	token string
+	path  string
+	ext   string
+	title string
+	size  int64
+}
+
+// mediaUploadResponse is the JSON body returned by a successful upload.
+type mediaUploadResponse struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+	Bytes int64  `json:"bytes"`
+}
+
+// handleMediaUpload accepts a sender's local file, stores it privately and
+// reports the LAN URL the receiver serves it on. The media callback then
+// starts playback of that URL.
+func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
+	release, ok := run.acquireUploadSlot()
+	if !ok {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "上传并发数已达上限", http.StatusTooManyRequests)
+		return
+	}
+	defer release()
+
+	query := r.URL.Query()
+	ext, ok := normalizeMediaUploadExt(query.Get("ext"))
+	if !ok {
+		http.Error(w, "不支持的媒体扩展名", http.StatusBadRequest)
+		return
+	}
+	title := sanitizeMediaUploadTitle(query.Get("title"))
+	limit := run.maxUploadBytes
+	if limit <= 0 {
+		limit = defaultMaxUploadBytes
+	}
+	if r.ContentLength > limit {
+		http.Error(w, "媒体文件超过上传大小限制", http.StatusRequestEntityTooLarge)
+		return
+	}
+	// Uploads and downloads can outlast the SOAP-oriented server timeouts. The
+	// body limit still bounds them, the write deadline is cleared for the
+	// response, and every body read gets a rolling idle deadline plus the hard
+	// total deadline so a stalled or trickling sender cannot pin the handler.
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Time{})
+	if run.mediaDir == "" {
+		http.Error(w, "DLNA 媒体目录不可用", http.StatusInternalServerError)
+		return
+	}
+
+	file, err := os.CreateTemp(run.mediaDir, "upload-*"+ext)
+	if err != nil {
+		http.Error(w, "创建上传文件失败", http.StatusInternalServerError)
+		return
+	}
+	tempPath := file.Name()
+	idle, total := run.uploadTimeouts()
+	reader := &uploadDeadlineReader{
+		body:       http.MaxBytesReader(w, r.Body, limit),
+		controller: controller,
+		idle:       idle,
+		hard:       time.Now().Add(total),
+	}
+	written, copyErr := io.Copy(file, reader)
+	if closeErr := file.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		_ = os.Remove(tempPath)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(copyErr, &maxBytesErr) {
+			http.Error(w, "媒体文件超过上传大小限制", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if isUploadTimeout(copyErr) {
+			http.Error(w, "上传超时", http.StatusRequestTimeout)
+			return
+		}
+		http.Error(w, "读取上传内容失败", http.StatusBadRequest)
+		return
+	}
+	if written == 0 {
+		_ = os.Remove(tempPath)
+		http.Error(w, "上传内容为空", http.StatusBadRequest)
+		return
+	}
+	token, err := mediaUploadToken()
+	if err != nil {
+		_ = os.Remove(tempPath)
+		http.Error(w, "生成媒体地址失败", http.StatusInternalServerError)
+		return
+	}
+	path := filepath.Join(run.mediaDir, token+ext)
+	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		http.Error(w, "保存上传文件失败", http.StatusInternalServerError)
+		return
+	}
+
+	pushed := &pushedMedia{token: token, path: path, ext: ext, title: title, size: written}
+	mediaURL := "http://" + run.addressFor(run.lanIP, nil) + mediaServePrefix + token
+	// Installing the file and notifying the app are one serialized step: until
+	// this upload's callback has run, no later upload can replace and unlink
+	// the file the callback is about to announce.
+	if !run.publishPushedMedia(pushed, mediaURL) {
+		_ = os.Remove(path)
+		http.Error(w, "接收服务已停止", http.StatusServiceUnavailable)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(mediaUploadResponse{URL: mediaURL, Title: title, Bytes: written})
+}
+
+// publishPushedMedia installs pushed as the run's current media and notifies
+// the app while holding publishMu, so uploads publish in replacement order and
+// an older upload can never announce a URL a newer upload already unlinked.
+// It reports false when the run stopped before publication.
+func (run *receiverRun) publishPushedMedia(pushed *pushedMedia, mediaURL string) bool {
+	run.publishMu.Lock()
+	defer run.publishMu.Unlock()
+	run.pushedMu.Lock()
+	if run.stopped() {
+		run.pushedMu.Unlock()
+		return false
+	}
+	previous := run.pushed
+	run.pushed = pushed
+	run.pushedMu.Unlock()
+	// One pushed file at a time: the replaced file and its URL are gone.
+	if previous != nil {
+		_ = os.Remove(previous.path)
+	}
+	run.notifyPushedMedia(pushed, mediaURL)
+	return true
+}
+
+// acquireUploadSlot reserves one of the run's upload slots. It reports false
+// when the concurrency cap is already reached; release must run when the
+// handler returns.
+func (run *receiverRun) acquireUploadSlot() (release func(), ok bool) {
+	if run.uploadSem == nil {
+		return func() {}, true
+	}
+	select {
+	case run.uploadSem <- struct{}{}:
+		return func() { <-run.uploadSem }, true
+	default:
+		return nil, false
+	}
+}
+
+// uploadTimeouts returns the run's upload deadlines, substituting the
+// production defaults for zero values.
+func (run *receiverRun) uploadTimeouts() (idle, total time.Duration) {
+	idle, total = run.uploadIdleTimeout, run.uploadTotalTimeout
+	if idle <= 0 {
+		idle = defaultUploadIdleTimeout
+	}
+	if total <= 0 {
+		total = defaultUploadTotalTimeout
+	}
+	return idle, total
+}
+
+// stopped reports whether the run has been torn down.
+func (run *receiverRun) stopped() bool {
+	return run.ctx != nil && run.ctx.Err() != nil
+}
+
+// uploadDeadlineReader refreshes the connection read deadline before every
+// body read so a stalled sender is dropped after the idle window, while the
+// hard deadline ends uploads that trickle bytes just fast enough.
+type uploadDeadlineReader struct {
+	body       io.Reader
+	controller *http.ResponseController
+	idle       time.Duration
+	hard       time.Time
+}
+
+func (r *uploadDeadlineReader) Read(p []byte) (int, error) {
+	deadline := time.Now().Add(r.idle)
+	if r.hard.Before(deadline) {
+		deadline = r.hard
+	}
+	_ = r.controller.SetReadDeadline(deadline)
+	return r.body.Read(p)
+}
+
+// isUploadTimeout reports whether an upload read failed because its deadline
+// expired, either the rolling idle one or the hard total one.
+func isUploadTimeout(err error) bool {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// handleMediaServe serves the current pushed file. ServeContent implements
+// Range requests so players can seek within the uploaded file.
+func (run *receiverRun) handleMediaServe(w http.ResponseWriter, r *http.Request) {
+	if !allowHTTPMethod(w, r, http.MethodGet) {
+		return
+	}
+	token := strings.TrimPrefix(r.URL.Path, mediaServePrefix)
+	if token == "" || strings.ContainsAny(token, `/\`) {
+		http.NotFound(w, r)
+		return
+	}
+	run.pushedMu.RLock()
+	pushed := run.pushed
+	run.pushedMu.RUnlock()
+	if pushed == nil || pushed.token != token {
+		http.NotFound(w, r)
+		return
+	}
+	file, err := os.Open(pushed.path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	// Downloads can outlast the SOAP-oriented server timeouts, so the handler
+	// drives its own write deadline: it is refreshed before every write and a
+	// stalled peer is dropped after the idle window (or the hard cap) instead
+	// of pinning this handler and the file descriptor forever.
+	idle := run.downloadIdle()
+	hard := time.Now().Add(maxDownloadDuration)
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(clampDeadline(time.Now().Add(idle), hard))
+	writer := &downloadDeadlineWriter{
+		ResponseWriter: w,
+		controller:     controller,
+		idle:           idle,
+		hard:           hard,
+	}
+	w.Header().Set("Content-Type", mediaContentType(pushed.ext))
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeContent(writer, r, pushed.title+pushed.ext, info.ModTime(), file)
+}
+
+// downloadIdle returns the run's download write idle window.
+func (run *receiverRun) downloadIdle() time.Duration {
+	if run.downloadIdleTimeout > 0 {
+		return run.downloadIdleTimeout
+	}
+	return defaultDownloadIdleTimeout
+}
+
+// clampDeadline caps an idle write deadline by the hard download limit.
+func clampDeadline(deadline, hard time.Time) time.Time {
+	if hard.Before(deadline) {
+		return hard
+	}
+	return deadline
+}
+
+// downloadDeadlineWriter refreshes the connection's write deadline before
+// every write so a stalled download aborts cleanly and releases its file.
+type downloadDeadlineWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+	idle       time.Duration
+	hard       time.Time
+}
+
+func (w *downloadDeadlineWriter) Write(p []byte) (int, error) {
+	deadline := time.Now().Add(w.idle)
+	if w.hard.Before(deadline) {
+		deadline = w.hard
+	}
+	_ = w.controller.SetWriteDeadline(deadline)
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *downloadDeadlineWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+// clearPushedMedia forgets and deletes the current pushed file.
+func (run *receiverRun) clearPushedMedia() {
+	run.pushedMu.Lock()
+	pushed := run.pushed
+	run.pushed = nil
+	run.pushedMu.Unlock()
+	if pushed != nil {
+		_ = os.Remove(pushed.path)
+	}
+}
+
+// notifyPushedMedia publishes the pushed file as the receiver's current media
+// and tells the app to start playing it. The SOAP command lock keeps the
+// callback ordered with SOAP-driven events, and the current-entry check keeps
+// a superseded upload from ever being announced.
+func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL string) {
+	run.lockCommands()
+	defer run.unlockCommands()
+	// Re-check under pushedMu (the same lock that guards the pushed file) and
+	// then after acquiring the command lock, so a Stop that raced the upload
+	// never fires onReceive for a torn-down run, and an upload replaced in the
+	// meantime is not announced with a URL that no longer resolves.
+	run.pushedMu.RLock()
+	current := run.pushed == pushed
+	stopped := run.stopped()
+	run.pushedMu.RUnlock()
+	if stopped || !current {
+		return
+	}
+	run.mediaGen++
+	run.media = ReceivedMedia{
+		Title:             pushed.title,
+		URL:               mediaURL,
+		Volume:            run.media.Volume,
+		Muted:             run.media.Muted,
+		HasRenderingState: run.media.HasRenderingState,
+	}
+	run.duration = 0
+	run.transport = "PLAYING"
+	event := run.media
+	event.Action = "Play"
+	event.MediaGen = run.mediaGen
+	if run.onReceive != nil {
+		run.onReceive(event)
+	}
+}
+
+func mediaUploadToken() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// normalizeMediaUploadExt validates the requested extension, defaulting to
+// .mp4 when the sender names none.
+func normalizeMediaUploadExt(raw string) (string, bool) {
+	ext := strings.ToLower(strings.TrimSpace(raw))
+	if ext == "" {
+		return ".mp4", true
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	if _, ok := mediaUploadExtensions[ext]; !ok {
+		return "", false
+	}
+	return ext, true
+}
+
+// sanitizeMediaUploadTitle strips control characters and caps the displayed
+// title, falling back to a generic name when nothing usable remains.
+func sanitizeMediaUploadTitle(raw string) string {
+	var title strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		title.WriteRune(r)
+		count++
+		if count >= maxUploadTitleRunes {
+			break
+		}
+	}
+	if cleaned := strings.TrimSpace(title.String()); cleaned != "" {
+		return cleaned
+	}
+	return defaultUploadTitle
+}
+
+func mediaContentType(ext string) string {
+	if contentType := mime.TypeByExtension(ext); contentType != "" {
+		return contentType
+	}
+	switch ext {
+	case ".mkv":
+		return "video/x-matroska"
+	case ".m4v":
+		return "video/x-m4v"
+	case ".flv":
+		return "video/x-flv"
+	case ".ts":
+		return "video/mp2t"
+	case ".aac":
+		return "audio/aac"
+	}
+	return "application/octet-stream"
+}
+
 func (run *receiverRun) serveSSDP(socket ssdpListener) {
 	packet := make([]byte, 65535)
 	for {
@@ -379,7 +985,7 @@ func (run *receiverRun) serveSSDP(socket ssdpListener) {
 			continue
 		}
 		target := headers.Get("ST")
-		targets := []string{"upnp:rootdevice", run.udn, mediaRendererType, avTransportType, renderingControlType, connectionManagerType}
+		targets := run.ssdpNotifyTargets()
 		address := run.addressFor(socket.ip, peer)
 		for _, supported := range targets {
 			if target != supported && target != "ssdp:all" {
@@ -389,15 +995,131 @@ func (run *receiverRun) serveSSDP(socket ssdpListener) {
 			if supported != run.udn {
 				usn += "::" + supported
 			}
-			response := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nDATE: %s\r\nEXT:\r\nLOCATION: http://%s%s\r\nSERVER: UPnP/1.0 kankan/1.0\r\nST: %s\r\nUSN: %s\r\n\r\n",
-				time.Now().UTC().Format(http.TimeFormat), address, descriptionPath, supported, usn)
+			response := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=%d\r\nDATE: %s\r\nEXT:\r\nLOCATION: http://%s%s\r\nSERVER: UPnP/1.0 kankan/1.0\r\nST: %s\r\nUSN: %s\r\n\r\n",
+				int64(defaultSSDPMaxAge/time.Second), time.Now().UTC().Format(http.TimeFormat), address, descriptionPath, supported, usn)
 			_, _ = socket.conn.WriteToUDP([]byte(response), peer)
 		}
 	}
 }
 
+// ssdpNotifyTargets lists the notification types the receiver advertises: the
+// root device, its UDN, the MediaRenderer device, and the three services.
+func (run *receiverRun) ssdpNotifyTargets() []string {
+	return []string{"upnp:rootdevice", run.udn, mediaRendererType, avTransportType, renderingControlType, connectionManagerType}
+}
+
+// notifyPackets formats one NOTIFY announcement per advertised target.
+func (run *receiverRun) notifyPackets(byebye bool) [][]byte {
+	kind := SSDPAlive
+	if byebye {
+		kind = SSDPByebye
+	}
+	targets := run.ssdpNotifyTargets()
+	packets := make([][]byte, 0, len(targets))
+	for _, target := range targets {
+		usn := run.udn
+		if target != run.udn {
+			usn += "::" + target
+		}
+		packets = append(packets, BuildSSDPNotifyPacket(kind, target, usn, run.notifyLocation, "UPnP/1.0 kankan/1.0", defaultSSDPMaxAge))
+	}
+	return packets
+}
+
+// ssdpNotifyLoop broadcasts ssdp:alive on Start and refreshes it every
+// notifyInterval until the run stops. Stop sends the matching ssdp:byebye after
+// this loop exits.
+func (run *receiverRun) ssdpNotifyLoop() {
+	defer close(run.notifyDone)
+	_ = run.notifySender(run.notifyPackets(false), false)
+	ticker := time.NewTicker(run.notifyInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-run.ctx.Done():
+			return
+		case <-ticker.C:
+			_ = run.notifySender(run.notifyPackets(false), false)
+		}
+	}
+}
+
+// ssdpAddrIsMulticast reports whether addr is an SSDP multicast bind address.
+// An empty address selects the standard multicast group.
+func ssdpAddrIsMulticast(addr string) bool {
+	if strings.TrimSpace(addr) == "" {
+		return true
+	}
+	parsed, err := net.ResolveUDPAddr("udp4", addr)
+	return err == nil && parsed.IP.IsMulticast()
+}
+
+// broadcastSSDPNotify sends prepared NOTIFY packets to the SSDP multicast group
+// from every usable LAN interface, falling back to the default route when no
+// interface accepted the multicast interface option.
+func broadcastSSDPNotify(packets [][]byte, byebye bool) error {
+	_ = byebye
+	if len(packets) == 0 {
+		return nil
+	}
+	target, err := net.ResolveUDPAddr("udp4", ssdpGroup)
+	if err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	send := func() error {
+		var lastErr error
+		for _, packet := range packets {
+			if _, err := conn.WriteToUDP(packet, target); err != nil {
+				lastErr = err
+			}
+		}
+		return lastErr
+	}
+	sent := false
+	var lastErr error
+	for _, iface := range ssdpInterfaces() {
+		if err := configureMulticast(conn, iface.ip); err != nil {
+			lastErr = err
+			continue
+		}
+		sent = true
+		if err := send(); err != nil {
+			lastErr = err
+		}
+	}
+	if !sent {
+		if err := configureMulticast(conn, [4]byte{}); err != nil {
+			lastErr = err
+		}
+		if err := send(); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
 func (run *receiverRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !run.beginHandler() {
+		http.Error(w, "接收服务正在停止", http.StatusServiceUnavailable)
+		return
+	}
+	defer run.endHandler()
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	switch {
+	case r.URL.Path == mediaUploadPath:
+		if allowHTTPMethod(w, r, http.MethodPost) {
+			run.handleMediaUpload(w, r)
+		}
+		return
+	case strings.HasPrefix(r.URL.Path, mediaServePrefix):
+		run.handleMediaServe(w, r)
+		return
+	}
 	if r.URL.Path == descriptionPath {
 		if !allowHTTPMethod(w, r, http.MethodGet) {
 			return
@@ -420,6 +1142,32 @@ func (run *receiverRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.NotFound(w, r)
+}
+
+// beginHandler registers an active HTTP handler and reports false once Stop
+// has frozen new registrations. The handlerMu and handlersClosed pair keeps
+// WaitGroup Add calls strictly before the Wait in closeHandlers.
+func (run *receiverRun) beginHandler() bool {
+	run.handlerMu.Lock()
+	defer run.handlerMu.Unlock()
+	if run.handlersClosed {
+		return false
+	}
+	run.httpWG.Add(1)
+	return true
+}
+
+func (run *receiverRun) endHandler() {
+	run.httpWG.Done()
+}
+
+// closeHandlers stops new handler registrations and waits for every handler
+// that already started, so Stop can safely delete the media directory.
+func (run *receiverRun) closeHandlers() {
+	run.handlerMu.Lock()
+	run.handlersClosed = true
+	run.handlerMu.Unlock()
+	run.httpWG.Wait()
 }
 
 func allowHTTPMethod(w http.ResponseWriter, r *http.Request, method string) bool {

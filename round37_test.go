@@ -35,7 +35,7 @@ func TestRound37ExternalCatchupUsesOriginalRoutePolicy(t *testing.T) {
 		isLookback                bool
 	}{
 		{"attached blocks proxy", live, xtream, "专用代理", model.ConfigTypeMerge, true, true, true},
-		{"attached blocks headers", live, xtream, "自定义请求头", model.ConfigTypeMerge, false, true, true},
+		{"attached blocks headers", live, xtream, "特定的 header", model.ConfigTypeMerge, false, true, true},
 		{"detached retains its identity", xtream, live, "不支持的外部播放器", model.ConfigTypeMerge, true, true, true},
 		{"local file target bypasses HTTP policy", "file:///demo-a.mp4", "file:///demo-a.mp4", "不支持的外部播放器", model.ConfigTypeLocal, true, true, false},
 		{"catchup file target blocked by origin guard", live, "file:///demo-a.mp4", "远程直播源不允许访问本地文件路径", model.ConfigTypeMerge, true, true, true},

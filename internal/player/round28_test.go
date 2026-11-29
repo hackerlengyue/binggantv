@@ -237,7 +237,7 @@ printf '#EXTM3U\n#EXTINF:2,\nseg_00000.ts\n' > "$playlist"
 			args := string(raw)
 			if strings.Contains(args, "-hls_list_size\n0\n") != tc.finite ||
 				strings.Contains(args, "-hls_playlist_type\nevent\n") != tc.finite ||
-				strings.Contains(args, "delete_segments+append_list") == tc.finite {
+				strings.Contains(args, "delete_segments+independent_segments+temp_file") == tc.finite {
 				t.Errorf("FFmpeg args with finite=%t:\n%s", tc.finite, args)
 			}
 			if tc.playlistTag != "" {

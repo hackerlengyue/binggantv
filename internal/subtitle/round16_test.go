@@ -56,9 +56,9 @@ func TestRound16LegacyPartialOneByteASRModelRejectedAndReplaceable(t *testing.T)
 		t.Fatal(err)
 	}
 
-	models := BuiltinASRModels()
-	if models[0].Installed {
-		t.Fatalf("legacy 1-byte partial ONNX model must NOT be marked installed: %+v", models[0])
+	mandarin := findModelSpec(t, BuiltinASRModels(), "mandarin")
+	if mandarin.Installed {
+		t.Fatalf("legacy 1-byte partial ONNX model must NOT be marked installed: %+v", mandarin)
 	}
 
 	// Build a valid tar.bz2 archive using system bzip2 (if available) and verify DownloadASRModel replaces partial dir cleanly.
@@ -102,13 +102,12 @@ func TestRound16LegacyPartialOneByteASRModelRejectedAndReplaceable(t *testing.T)
 	}))
 	defer srv.Close()
 
-	spec := models[0]
+	spec := mandarin
 	spec.DownloadURL = srv.URL + "/mandarin.tar.bz2"
 	if _, err := DownloadASRModel(context.Background(), srv.Client(), spec, dir); err != nil {
 		t.Fatalf("DownloadASRModel replacing legacy partial failed: %v", err)
 	}
-	modelsAfter := BuiltinASRModels()
-	if !modelsAfter[0].Installed {
-		t.Fatalf("expected replaced ASR model with completion marker to be Installed=true: %+v", modelsAfter[0])
+	if installed := findModelSpec(t, BuiltinASRModels(), "mandarin"); !installed.Installed {
+		t.Fatalf("expected replaced ASR model with completion marker to be Installed=true: %+v", installed)
 	}
 }

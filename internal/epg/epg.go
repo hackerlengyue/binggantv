@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -54,6 +57,10 @@ type AttemptResult struct {
 	Error        string
 	Duration     time.Duration
 	FromCache    bool
+	// IsDIYP reports that this source's successful result came from a DIYP
+	// schedule, including an XMLTV-looking endpoint that actually served DIYP
+	// JSON.
+	IsDIYP bool
 }
 
 // LookupResult contains the first matching schedule and all source diagnostics.
@@ -64,6 +71,10 @@ type LookupResult struct {
 	MatchField    string
 	MatchValue    string
 	Attempts      []AttemptResult
+	// UsedDIYP reports that the winning source returned a DIYP schedule, either
+	// detected directly or through the XMLTV-to-DIYP fallback. Callers use this
+	// to offer the multi-day backfill drawer even when the URL looks like XMLTV.
+	UsedDIYP bool
 }
 
 // SourceSpec identifies a provider and the options needed to query it.
@@ -239,8 +250,51 @@ func channelHeadersForOrigin(ch model.Channel) map[string]string {
 	return hdrs
 }
 
+// MaxEPGBackfillDays is how many days back LookupForDate can resolve a DIYP
+// schedule, matching APTV's catch-up drawer (yesterday..7 days ago).
+const MaxEPGBackfillDays = 7
+
+// lookupDay carries the civil day a lookup is restricted to. explicit is false
+// for the normal "now" lookup, which keeps every programme a source returns.
+type lookupDay struct {
+	explicit bool
+	date     time.Time
+}
+
 // Lookup tries sources in order and records a diagnostic for each one.
 func (m *Manager) Lookup(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now time.Time) LookupResult {
+	return m.lookup(ctx, client, ch, sources, now, lookupDay{})
+}
+
+// LookupForDate resolves the programmes for one civil day (today or up to
+// MaxEPGBackfillDays ago), as needed by the catch-up EPG drawer. DIYP sources
+// are queried with the target date and cached per (URL, channel, date); other
+// sources are matched normally and filtered to the requested day.
+func (m *Manager) LookupForDate(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now, date time.Time) LookupResult {
+	loc := date.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	day := civilDayStart(date, loc)
+	today := civilDayStart(now.In(loc), loc)
+	if day.After(today) || day.Before(today.AddDate(0, 0, -MaxEPGBackfillDays)) {
+		result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
+		for i, spec := range sources {
+			result.Attempts[i] = AttemptResult{
+				SourceURL: spec.URL,
+				Error:     fmt.Sprintf("请求的节目单日期超出可回放范围（今天及前 %d 天）", MaxEPGBackfillDays),
+			}
+		}
+		return result
+	}
+	return m.lookup(ctx, client, ch, sources, now, lookupDay{explicit: true, date: day})
+}
+
+func civilDayStart(t time.Time, loc *time.Location) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, loc)
+}
+
+func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now time.Time, day lookupDay) LookupResult {
 	result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
 	for i, spec := range sources {
 		result.Attempts[i].SourceURL = spec.URL
@@ -252,14 +306,27 @@ func (m *Manager) Lookup(ctx context.Context, client *http.Client, ch model.Chan
 		attempt := &result.Attempts[i]
 		attempt.Attempted = true
 		started := time.Now()
-		programs, err := m.lookupSource(ctx, client, ch, spec, now, attempt)
+		programs, err := m.lookupSource(ctx, client, ch, spec, now, day, attempt)
 		attempt.Duration = time.Since(started)
+		if err == nil {
+			programs = ApplyTVGShift(programs, ch[model.KeyTvgShift])
+			if day.explicit {
+				programs = programmesOnDay(programs, day.date)
+				if len(programs) == 0 {
+					err = errors.New("请求日期没有节目")
+				}
+			}
+		}
 		if err != nil {
 			attempt.Error = err.Error()
+			// A DIYP schedule that did not survive the lookup's day filter is not
+			// a successful DIYP result.
+			attempt.IsDIYP = false
 			continue
 		}
 		attempt.Success = true
 		attempt.ProgramCount = len(programs)
+		result.UsedDIYP = attempt.IsDIYP
 		result.Programs = programs
 		result.Current, result.Next = FindNowNext(programs, now)
 		result.SourceURL = attempt.SourceURL
@@ -270,7 +337,7 @@ func (m *Manager) Lookup(ctx context.Context, client *http.Client, ch model.Chan
 	return result
 }
 
-func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, attempt *AttemptResult) ([]Programme, error) {
+func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult) ([]Programme, error) {
 	if spec.ClientErr != nil {
 		return nil, spec.ClientErr
 	}
@@ -289,7 +356,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 	case formatXMLTV:
 		entry, cached, err := m.loadGuide(ctx, client, spec)
 		if errors.Is(err, errDIYPResponse) {
-			return lookupDIYP(ctx, client, ch, spec, now, attempt)
+			return m.lookupDIYP(ctx, client, ch, spec, now, day, attempt)
 		}
 		attempt.FromCache = cached
 		if err != nil {
@@ -302,7 +369,21 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 		}
 		return slices.Clone(programs), nil
 	case formatDIYP:
-		programs, err := lookupDIYP(ctx, client, ch, spec, now, attempt)
+		if strings.TrimSpace(spec.Kind) == "" && !spec.ForceRefresh {
+			// An extensionless endpoint may serve XMLTV. Answer from a warm
+			// guide before probing DIYP over the network, so a slow probe can
+			// never starve a guide that is already cached.
+			if entry, ok := m.warmGuide(ctx, spec); ok {
+				attempt.FromCache = true
+				matched, field, value := entry.match(ch)
+				attempt.MatchField, attempt.MatchValue = field, value
+				if len(matched) == 0 {
+					return nil, errors.New("no matching XMLTV programmes")
+				}
+				return slices.Clone(matched), nil
+			}
+		}
+		programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt)
 		if err != nil && (errors.Is(err, errXMLTVResponse) || strings.TrimSpace(spec.Kind) == "") {
 			entry, cached, xmlErr := m.loadGuide(ctx, client, spec)
 			if xmlErr == nil {
@@ -317,6 +398,9 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			if errors.Is(err, errXMLTVResponse) {
 				attempt.FromCache = cached
 				return nil, xmlErr
+			}
+			if errors.Is(xmlErr, errUnexpectedHTMLResponse) && !errors.Is(err, errUnexpectedHTMLResponse) {
+				return nil, errors.Join(err, xmlErr)
 			}
 		}
 		return programs, err
@@ -349,7 +433,14 @@ func inferredFormat(endpoint string) string {
 	return formatDIYP
 }
 
-func lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, attempt *AttemptResult) ([]Programme, error) {
+// lookupDIYP queries the DIYP endpoint for the lookup's civil day (now for a
+// normal lookup, the requested day for a catch-up lookup), caching each parsed
+// schedule per (URL, channel, date).
+func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult) ([]Programme, error) {
+	date := now
+	if day.explicit {
+		date = day.date
+	}
 	tvgName, name := ch.TvgName(), ch.Name()
 	var failures []error
 	for _, candidate := range []struct{ field, value string }{
@@ -359,8 +450,11 @@ func lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec
 			continue
 		}
 		attempt.MatchField, attempt.MatchValue = candidate.field, candidate.value
-		programs, err := FetchDIYP(ctx, client, spec.URL, candidate.value, now, spec.Headers)
+		programs, err := m.fetchDIYPForDate(ctx, client, spec, candidate.value, date)
 		if err == nil && len(programs) > 0 {
+			// Record the DIYP win on the attempt so callers know the schedule
+			// came from DIYP even when the URL looked like XMLTV.
+			attempt.IsDIYP = true
 			return programs, nil
 		}
 		if err != nil {
@@ -374,6 +468,109 @@ func lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec
 		return nil, errors.Join(failures...)
 	}
 	return nil, errors.New("no DIYP programmes for channel name")
+}
+
+// fetchDIYPForDate returns one channel's DIYP schedule for date, answering from
+// the bounded in-memory cache when the (URL, transport, channel, date) entry is
+// fresh and still belongs to this lookup's proxy route.
+func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spec SourceSpec, channelName string, date time.Time) ([]Programme, error) {
+	key := diypCacheKey(spec, channelName, date.Format(time.DateOnly))
+	if !spec.ForceRefresh {
+		if programs, ok := m.cachedDIYPSchedule(spec, key, time.Now()); ok {
+			return programs, nil
+		}
+	}
+	// Capture the generation before the request starts: if ClearCache runs while
+	// it is in flight, storeDIYPSchedule drops this result instead of reviving
+	// the cleared cache.
+	gen := m.currentCacheGen()
+	programs, err := FetchDIYP(ctx, client, spec.URL, channelName, date, spec.Headers)
+	if err != nil {
+		return nil, err
+	}
+	// Never publish a schedule fetched through a route the transport no longer
+	// permits: a later lookup with the same key must not serve it.
+	if spec.CacheValid == nil || spec.CacheValid() {
+		m.storeDIYPSchedule(key, spec, date, programs, gen)
+	}
+	return programs, nil
+}
+
+// currentCacheGen snapshots the DIYP cache generation under mu.
+func (m *Manager) currentCacheGen() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cacheGen
+}
+
+// programmesOnDay keeps programmes whose [Start, Stop) interval overlaps the
+// civil day beginning at day. Open-ended programmes count as running past the
+// day start, so a catch-up view still shows them.
+func programmesOnDay(programs []Programme, day time.Time) []Programme {
+	start, end := day, day.AddDate(0, 0, 1)
+	out := make([]Programme, 0, len(programs))
+	for _, p := range programs {
+		if p.Start.IsZero() || !p.Start.Before(end) {
+			continue
+		}
+		if !p.Stop.IsZero() && !p.Stop.After(start) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// ApplyTVGShift shifts programme Start and Stop by the channel's tvg-shift
+// hours ("+1", "-2", "+0.5"). It never mutates the input: a shifted copy is
+// returned for a valid nonzero offset and the original slice otherwise.
+func ApplyTVGShift(programs []Programme, tvgShift string) []Programme {
+	offset, ok := parseTVGShift(tvgShift)
+	if !ok || offset == 0 || len(programs) == 0 {
+		return programs
+	}
+	shifted := slices.Clone(programs)
+	for i := range shifted {
+		if !shifted[i].Start.IsZero() {
+			shifted[i].Start = shifted[i].Start.Add(offset)
+		}
+		if !shifted[i].Stop.IsZero() {
+			shifted[i].Stop = shifted[i].Stop.Add(offset)
+		}
+	}
+	return shifted
+}
+
+// parseTVGShift parses APTV's tvg-shift value: signed decimal hours ("+1",
+// "-2", "+0.5") or signed HH:MM ("+01:30").
+func parseTVGShift(raw string) (time.Duration, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	sign := 1.0
+	switch s[0] {
+	case '+':
+		s = s[1:]
+	case '-':
+		sign, s = -1, s[1:]
+	}
+	if s == "" {
+		return 0, false
+	}
+	if hoursPart, minutesPart, hasColon := strings.Cut(s, ":"); hasColon {
+		hours, errH := strconv.Atoi(hoursPart)
+		minutes, errM := strconv.Atoi(minutesPart)
+		if errH != nil || errM != nil || hours < 0 || minutes < 0 || minutes >= 60 || hours > 24*7 {
+			return 0, false
+		}
+		return time.Duration(sign * (float64(hours)*float64(time.Hour) + float64(minutes)*float64(time.Minute))), true
+	}
+	hours, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(hours) || math.IsInf(hours, 0) || hours < 0 || hours > 24*7 {
+		return 0, false
+	}
+	return time.Duration(sign * hours * float64(time.Hour)), true
 }
 
 // FindNowNext finds the latest-starting active programme and the earliest upcoming programme starting strictly after now.
@@ -436,6 +633,17 @@ func EffectiveStop(programs []Programme, idx int) time.Time {
 	if !p.Stop.IsZero() {
 		return p.Stop
 	}
+	// Guides store programmes in start order, so sort.Search finds the first
+	// later start in O(log N). Verify the order first so arbitrary slices keep
+	// the documented "earliest later start" result.
+	if startsAscending(programs) {
+		if i := sort.Search(len(programs), func(i int) bool {
+			return programs[i].Start.After(p.Start)
+		}); i < len(programs) {
+			return programs[i].Start
+		}
+		return time.Time{}
+	}
 	var stop time.Time
 	for i := range programs {
 		q := &programs[i]
@@ -445,6 +653,89 @@ func EffectiveStop(programs []Programme, idx int) time.Time {
 		}
 	}
 	return stop
+}
+
+func startsAscending(programs []Programme) bool {
+	for i := 1; i < len(programs); i++ {
+		if programs[i].Start.Before(programs[i-1].Start) {
+			return false
+		}
+	}
+	return true
+}
+
+// FindNowNextSorted is FindNowNext for programmes sorted ascending by Start, as
+// every guide parser stores them. It uses sort.Search to jump to the newest
+// started programme group instead of rescanning the slice, and then matches
+// FindNowNext's rules exactly: an open-ended programme is current only while its
+// start is the latest started one, and among equal-start active programmes the
+// first in feed order wins.
+func FindNowNextSorted(programs []Programme, now time.Time) (current *Programme, next *Programme) {
+	nextIdx := sort.Search(len(programs), func(i int) bool {
+		return programs[i].Start.After(now)
+	})
+	if nextIdx < len(programs) {
+		next = &programs[nextIdx]
+	}
+	newest := nextIdx - 1
+	for last := newest; last >= 0; {
+		start := programs[last].Start
+		if start.IsZero() {
+			// FindNowNext ignores programmes without a start time. Sorted order
+			// puts them first, so no earlier group can be active either.
+			break
+		}
+		first := last
+		for first > 0 && programs[first-1].Start.Equal(start) {
+			first--
+		}
+		openIdx, stopIdx := -1, -1
+		for i := first; i <= last; i++ {
+			p := &programs[i]
+			if p.Stop.IsZero() {
+				// Only the newest started group may supply the open-ended
+				// current programme; an older open programme already ended when
+				// a later programme started.
+				if last == newest && openIdx < 0 {
+					openIdx = i
+				}
+				continue
+			}
+			if stopIdx < 0 && p.Stop.After(now) {
+				stopIdx = i
+			}
+		}
+		switch {
+		case openIdx >= 0 && (stopIdx < 0 || openIdx < stopIdx):
+			current = &programs[openIdx]
+		case stopIdx >= 0:
+			current = &programs[stopIdx]
+		}
+		if current != nil {
+			break
+		}
+		last = first - 1
+	}
+	return current, next
+}
+
+// EffectiveStopSorted is EffectiveStop for programmes sorted ascending by Start.
+// It skips the full ascending-order verification EffectiveStop performs for
+// arbitrary slices, so an open-ended programme resolves its end in O(log N).
+func EffectiveStopSorted(programs []Programme, idx int) time.Time {
+	if idx < 0 || idx >= len(programs) {
+		return time.Time{}
+	}
+	p := &programs[idx]
+	if !p.Stop.IsZero() {
+		return p.Stop
+	}
+	if i := sort.Search(len(programs), func(i int) bool {
+		return programs[i].Start.After(p.Start)
+	}); i < len(programs) {
+		return programs[i].Start
+	}
+	return time.Time{}
 }
 
 // NormalizeChannelName normalizes provider spelling and common resolution suffixes.
@@ -505,6 +796,41 @@ func sortProgrammes(programs []Programme) {
 
 // foldKey uses the same equivalence classes as strings.EqualFold for exact lookups.
 func foldKey(value string) string {
+	// ASCII fast path: fold ASCII letters to the same representative the
+	// SimpleFold scan picks (the uppercase rune) without iterating runes.
+	start, end := 0, len(value)
+	for start < end && value[start] < 0x80 && isASCIISpace(value[start]) {
+		start++
+	}
+	for end > start && value[end-1] < 0x80 && isASCIISpace(value[end-1]) {
+		end--
+	}
+	trimmed := value[start:end]
+	ascii, needsFold := true, false
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b >= 0x80 {
+			ascii = false
+			break
+		}
+		if b >= 'a' && b <= 'z' {
+			needsFold = true
+		}
+	}
+	if ascii {
+		if !needsFold {
+			return trimmed
+		}
+		folded := make([]byte, len(trimmed))
+		for i := 0; i < len(trimmed); i++ {
+			b := trimmed[i]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			folded[i] = b
+		}
+		return string(folded)
+	}
 	return strings.Map(func(r rune) rune {
 		smallest := r
 		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
@@ -517,14 +843,38 @@ func foldKey(value string) string {
 type guideEntry struct {
 	guide      *Guide
 	nativeHops map[string]string
-	ids        map[string]string
+	exactIDs   map[string]string // XMLTV id verbatim -> canonical id
+	foldedIDs  map[string]string // case-folded id -> canonical id when unique
+	ambiguous  map[string]bool   // case-folded ids claimed by several channels
 	names      map[string]string
 	normalized map[string]string
+	programmes int
+	lastUsed   time.Time
+}
+
+// addID indexes an XMLTV id exactly and, separately, case-insensitively while
+// tracking folded keys that more than one channel claims.
+func (entry *guideEntry) addID(id string) {
+	if id == "" {
+		return
+	}
+	entry.exactIDs[id] = id
+	key := foldKey(id)
+	if entry.ambiguous[key] {
+		return
+	}
+	if existing, ok := entry.foldedIDs[key]; ok && existing != id {
+		entry.ambiguous[key] = true
+		delete(entry.foldedIDs, key)
+		return
+	}
+	entry.foldedIDs[key] = id
 }
 
 func indexGuide(guide *Guide) *guideEntry {
 	entry := &guideEntry{
-		guide: guide, ids: make(map[string]string), names: make(map[string]string),
+		guide: guide, exactIDs: make(map[string]string), foldedIDs: make(map[string]string),
+		ambiguous: make(map[string]bool), names: make(map[string]string),
 		normalized: make(map[string]string),
 	}
 	add := func(index map[string]string, key, id string) {
@@ -538,15 +888,17 @@ func indexGuide(guide *Guide) *guideEntry {
 	}
 	declared := make(map[string]bool, len(guide.Channels))
 	addChannel := func(ch Channel) {
-		if len(guide.ProgramsByChannel[ch.ID]) == 0 {
+		programs := guide.ProgramsByChannel[ch.ID]
+		if len(programs) == 0 {
 			return
 		}
 		declared[ch.ID] = true
-		add(entry.ids, foldKey(ch.ID), ch.ID)
+		entry.addID(ch.ID)
 		addName(ch.ID, ch.ID)
 		for _, name := range ch.Names {
 			addName(name, ch.ID)
 		}
+		entry.programmes += len(programs)
 	}
 	for _, ch := range guide.Channels {
 		addChannel(ch)
@@ -566,8 +918,16 @@ func indexGuide(guide *Guide) *guideEntry {
 
 func (entry *guideEntry) match(ch model.Channel) ([]Programme, string, string) {
 	if value := ch.TvgID(); value != "" {
-		if id := entry.ids[foldKey(value)]; id != "" {
+		// Exact XMLTV ids always win; a case-folded fallback is used only when
+		// no exact id exists and the folded key maps to a single channel.
+		if id := entry.exactIDs[value]; id != "" {
 			return entry.guide.ProgramsByChannel[id], model.KeyTvgID, value
+		}
+		key := foldKey(value)
+		if !entry.ambiguous[key] {
+			if id := entry.foldedIDs[key]; id != "" {
+				return entry.guide.ProgramsByChannel[id], model.KeyTvgID, value
+			}
 		}
 	}
 	for _, candidate := range []struct{ field, value string }{

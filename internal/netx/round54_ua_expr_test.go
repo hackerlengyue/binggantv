@@ -51,7 +51,7 @@ func TestRound54UAExpressionsStillEvaluate(t *testing.T) {
 		{expr: `[a-f0-9]{8}`, pattern: regexp.MustCompile(`^[a-f0-9]{8}$`)},
 		{expr: `[A-Za-z]`, pattern: regexp.MustCompile(`^[A-Za-z]$`)},
 		{expr: `Foo/(a|b)`, pattern: regexp.MustCompile(`^Foo/(a|b)$`)},
-		{expr: `App/RANDOM(6)`, pattern: regexp.MustCompile(`^App/[0-9a-f]{6}$`)},
+		{expr: `App/RANDOM(6)`, pattern: regexp.MustCompile(`^App/[0-9]{6}$`)},
 		{expr: `App/SHUFFLE(abc)`, pattern: regexp.MustCompile(`^App/[abc]{3}$`)},
 	}
 

@@ -12,6 +12,7 @@
       "role": "Viewer"
     }
   ],
+  "macos": { "minimumSystemVersion": "13.0" },
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 }
 }

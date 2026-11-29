@@ -170,6 +170,15 @@ func TestRound29AggregateSearchReuses257RemoteLogos(t *testing.T) {
 		cfg.Channels = append(cfg.Channels, channel)
 	}
 	view := ui.NewTester(a.renderSearchPage, 720, 480)
+	// Round 58 caps every search strip at 20 cards initially to avoid eager
+	// 60×N probe storms; the reuse invariant spans all 257 hits, so show them
+	// all here. (The +20 paging itself is covered by the Round 16 pagination test.)
+	view.Frame()
+	a.searchStripLimit = make(map[string]int, len(a.configs))
+	for _, cfg := range a.configs {
+		a.searchStripLimit[cfg.ID] = total
+	}
+	view.Frame()
 	for range total {
 		round23Await(t, work)()
 	}

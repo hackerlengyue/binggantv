@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/MoeForge/moego/base64"
 )
 
 // DynamicProxyBridge routes each local HTTP proxy request through the resolver.
@@ -573,7 +574,7 @@ type proxyBridgeHalfCloser interface {
 func proxyBridgeRelayTunnel(client net.Conn, clientReader io.Reader, upstream net.Conn, upstreamReader io.Reader) {
 	done := make(chan struct{}, 2)
 	relay := func(dst net.Conn, src io.Reader) {
-		_, err := io.Copy(dst, src)
+		_, err := netxCopyBuffer(dst, src)
 		if half, ok := dst.(proxyBridgeHalfCloser); ok {
 			_ = half.CloseWrite()
 		}

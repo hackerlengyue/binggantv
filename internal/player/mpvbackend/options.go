@@ -1,0 +1,638 @@
+package mpvbackend
+
+import (
+	"math"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/ojson"
+
+	"kankan/internal/player"
+)
+
+// This file holds every decision the libmpv backend makes that does not need
+// to talk to libmpv. Keeping it build-tag free lets the whole option plan,
+// the track-list decoder, and the telemetry estimators be unit-tested on any
+// platform (including macOS, where the backend is a stub).
+
+const (
+	defaultMiniBufferSec = 3.0
+	minMiniBufferSec     = 0.5
+	maxMiniBufferSec     = 30.0
+
+	maxRenderWidth  = 1920
+	maxRenderHeight = 1080
+
+	// loadTimeout bounds how long a stream may stay "loading" before the
+	// backend reports a failure. Platforms with the mpv event queue learn
+	// about load failures sooner; this is the fallback for Windows, where
+	// mpv_wait_event cannot be called safely (see libmpv_windows.go).
+	loadTimeout = 20 * time.Second
+
+	// defaultUserAgent is sent when the request does not pin one. It also
+	// prevents the previous channel's User-Agent from leaking into a new
+	// stream, which mpv would otherwise keep because properties persist
+	// across loadfile.
+	defaultUserAgent = "mpv"
+
+	qualityEnhanceFilter = "unsharp=5:5:0.6:3:3:0.3"
+	loadFailureMessage   = "stream failed to load (timeout or unsupported format)"
+)
+
+type option struct {
+	Name  string
+	Value string
+}
+
+// baseOptions are applied once, before mpv_initialize. config=no keeps a
+// user's ~/.config/mpv/mpv.conf from overriding the embedded player.
+func baseOptions() []option {
+	return []option{
+		{Name: "config", Value: "no"},
+		{Name: "load-scripts", Value: "no"},
+		{Name: "osc", Value: "no"},
+		{Name: "input-default-bindings", Value: "no"},
+		{Name: "input-vo-keyboard", Value: "no"},
+		{Name: "vo", Value: "libmpv"},
+		{Name: "hwdec", Value: "auto-copy"},
+		{Name: "keep-open", Value: "yes"},
+		{Name: "idle", Value: "yes"},
+		{Name: "ytdl", Value: "no"},
+		{Name: "terminal", Value: "no"},
+		{Name: "msg-level", Value: "all=error"},
+		{Name: "demuxer-max-bytes", Value: "64MiB"},
+		{Name: "demuxer-max-back-bytes", Value: "16MiB"},
+		{Name: "network-timeout", Value: "10"},
+		// IPTV origins routinely use self-signed certificates; verifying
+		// them would make most of the catalog unplayable.
+		{Name: "tls-verify", Value: "no"},
+		{Name: "sub-auto", Value: "no"},
+		// The Go overlay draws subtitles itself. Letting mpv also burn them
+		// into the software-rendered bitmap would stack a second copy under
+		// the overlay's, with different styling and timing.
+		{Name: "sub-visibility", Value: "no"},
+	}
+}
+
+// mediaOptions is the complete, ordered property plan for one Open. Applying
+// the same list every time keeps stale state from a previous channel from
+// bleeding into the next one (UA, referrer, headers, filters, aspect, ...).
+func mediaOptions(req player.BackendOpenRequest) []option {
+	buf := planBuffer(req.MiniBufferSec, req.SecondOpen)
+	asp := planAspect(req.AspectMode)
+	opts := []option{
+		{Name: "hwdec", Value: hardwareDecodeValue(req.HardwareDecode)},
+		{Name: "user-agent", Value: userAgentValue(req.UserAgent)},
+		{Name: "referrer", Value: req.Referer},
+		{Name: "http-header-fields", Value: headerFields(req.Headers)},
+		{Name: "rtsp-transport", Value: rtspTransportValue(req.RTSPOverTCP)},
+		{Name: "cache-secs", Value: secondsValue(buf.CacheSecs)},
+		{Name: "demuxer-readahead-secs", Value: secondsValue(buf.ReadaheadSecs)},
+		{Name: "deinterlace", Value: deinterlaceValue(req)},
+		{Name: "vf", Value: videoFilterChain(req)},
+		{Name: "video-aspect-override", Value: asp.Override},
+		{Name: "panscan", Value: secondsValue(asp.Panscan)},
+		{Name: "audio-delay", Value: secondsValue(audioDelaySeconds(req.AudioDelayMs))},
+		{Name: "volume", Value: strconv.FormatFloat(volumePercent(req.Volume), 'f', 1, 64)},
+		{Name: "mute", Value: yesNo(req.Muted)},
+		{Name: "speed", Value: secondsValue(rateValue(req.Rate))},
+		{Name: "pause", Value: yesNo(!req.AutoPlay)},
+		{Name: "interpolation", Value: yesNo(req.FrameInterp)},
+	}
+	if req.FrameInterp {
+		// Keep the temporal scaler cheap: interpolation with the default
+		// high-quality scaler is far too slow for the CPU path on embedded
+		// boxes, while oversample still smooths 24/25 fps content.
+		opts = append(opts, option{Name: "tscale", Value: "oversample"})
+	}
+	return opts
+}
+
+func yesNo(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
+func hardwareDecodeValue(enabled bool) string {
+	if enabled {
+		return "auto-copy"
+	}
+	return "no"
+}
+
+func userAgentValue(ua string) string {
+	if ua = strings.TrimSpace(ua); ua != "" {
+		return ua
+	}
+	return defaultUserAgent
+}
+
+func rtspTransportValue(tcp bool) string {
+	if tcp {
+		return "tcp"
+	}
+	// Let libavformat pick, as FFmpeg does when -rtsp_transport is absent.
+	return "lavf"
+}
+
+// secondsValue formats a property value that libmpv reads as a number of
+// seconds. NaN and infinities are not valid mpv numbers.
+func secondsValue(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		v = 0
+	}
+	return strconv.FormatFloat(v, 'f', 3, 64)
+}
+
+func volumePercent(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 100
+	}
+	return math.Min(1, math.Max(0, v)) * 100
+}
+
+func rateValue(r float64) float64 {
+	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
+		return 1
+	}
+	return math.Min(100, math.Max(0.01, r))
+}
+
+func audioDelaySeconds(ms int) float64 {
+	return float64(ms) / 1000
+}
+
+func seekSeconds(pos float64) (float64, bool) {
+	if math.IsNaN(pos) || math.IsInf(pos, 0) {
+		return 0, false
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	return pos, true
+}
+
+// trackSelectorValue maps the public track-ID convention (-1 = off, 0 = auto,
+// >0 = explicit mpv track id) to the value of mpv's aid/sid property.
+func trackSelectorValue(id int) string {
+	switch {
+	case id < 0:
+		return "no"
+	case id == 0:
+		return "auto"
+	default:
+		return strconv.Itoa(id)
+	}
+}
+
+type bufferPlan struct {
+	CacheSecs     float64
+	ReadaheadSecs float64
+}
+
+// planBuffer translates the app's "minimum buffer" setting into mpv's demuxer
+// cache depth. SecondOpen ("起播秒开") halves the readahead so the first frame
+// appears sooner at the cost of a shallower safety margin.
+func planBuffer(miniBufferSec float64, secondOpen bool) bufferPlan {
+	mini := miniBufferSec
+	if math.IsNaN(mini) || mini <= 0 {
+		mini = defaultMiniBufferSec
+	}
+	mini = math.Min(maxMiniBufferSec, math.Max(minMiniBufferSec, mini))
+
+	readahead := mini
+	if secondOpen {
+		readahead = math.Max(minMiniBufferSec, mini/2)
+	}
+	return bufferPlan{CacheSecs: mini, ReadaheadSecs: readahead}
+}
+
+type aspectPlan struct {
+	Override string
+	Panscan  float64
+}
+
+// planAspect maps the app's aspect labels (0 自适应, 1 16:9, 2 铺满, 3 4:3)
+// onto mpv's video-aspect-override + panscan pair. 铺满 (cover) keeps the
+// source aspect and crops with panscan, matching the UI's Cover fit. "no" is
+// mpv's current spelling for "use the container/bitstream aspect"; the old
+// "-1" alias is deprecated and, unlike "no", flattens the bitstream PAR of TS
+// streams, which would turn 720x576 anamorphic SD into 4:3.
+func planAspect(mode int) aspectPlan {
+	switch mode {
+	case 1:
+		return aspectPlan{Override: "16:9"}
+	case 2:
+		return aspectPlan{Override: "no", Panscan: 1}
+	case 3:
+		return aspectPlan{Override: "4:3"}
+	default:
+		return aspectPlan{Override: "no"}
+	}
+}
+
+func wantsDoubleRateDeinterlace(req player.BackendOpenRequest) bool {
+	return req.AutoDeinterlace && req.DeinterlaceDoubleRate
+}
+
+// deinterlaceValue is mpv's built-in deinterlace switch. When a double-rate
+// yadif is requested, the filter chain owns deinterlacing instead, so the
+// built-in option must stay off or yadif would run twice.
+func deinterlaceValue(req player.BackendOpenRequest) string {
+	if !req.AutoDeinterlace || wantsDoubleRateDeinterlace(req) {
+		return "no"
+	}
+	return "yes"
+}
+
+// videoFilterChain builds the vf chain. Ordering matters: deinterlace first,
+// then sharpening, so unsharp does not amplify combing artifacts.
+func videoFilterChain(req player.BackendOpenRequest) string {
+	var filters []string
+	if wantsDoubleRateDeinterlace(req) {
+		filters = append(filters, "yadif=mode=send_field")
+	}
+	if req.QualityEnhance {
+		filters = append(filters, qualityEnhanceFilter)
+	}
+	return strings.Join(filters, ",")
+}
+
+// headerFields renders mpv's StringList property for http-header-fields.
+// Keys are sorted so the plan is deterministic, and commas inside values are
+// escaped with mpv's backslash syntax.
+func headerFields(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	type field struct {
+		name  string
+		value string
+	}
+	fields := make([]field, 0, len(headers))
+	for key, value := range headers {
+		name := strings.TrimSpace(key)
+		lower := strings.ToLower(name)
+		if !validHeaderName(name) {
+			continue
+		}
+		switch lower {
+		case "user-agent", "referer", "referrer":
+			// Carried by the dedicated user-agent / referrer properties.
+			continue
+		}
+		fields = append(fields, field{name: name, value: sanitizeHeaderValue(value)})
+	}
+	fields = slices.DeleteFunc(fields, func(f field) bool { return f.value == "" })
+	sort.Slice(fields, func(i, j int) bool {
+		li, lj := strings.ToLower(fields[i].name), strings.ToLower(fields[j].name)
+		if li != lj {
+			return li < lj
+		}
+		return fields[i].name < fields[j].name
+	})
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		parts = append(parts, escapeListValue(f.name+": "+f.value))
+	}
+	return strings.Join(parts, ",")
+}
+
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= ' ' || c >= 0x7f || c == ':' || c == ',' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeHeaderValue(value string) string {
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	value = strings.ReplaceAll(value, "\x00", "")
+	return strings.TrimSpace(value)
+}
+
+// escapeListValue escapes one mpv StringList item: backslash first, then the
+// list separator.
+func escapeListValue(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	return strings.ReplaceAll(value, ",", `\,`)
+}
+
+// totalBitrateBps reports the stream's approximate total bitrate, which is
+// what the HUD shows. Negative/NaN readings are treated as missing.
+func totalBitrateBps(video, audio float64) int64 {
+	var sum float64
+	if !math.IsNaN(video) && video > 0 {
+		sum += video
+	}
+	if !math.IsNaN(audio) && audio > 0 {
+		sum += audio
+	}
+	if sum <= 0 {
+		return 0
+	}
+	if sum > 9e18 {
+		return math.MaxInt64
+	}
+	return int64(sum)
+}
+
+// byteEstimator derives a monotonically increasing BytesRead counter. mpv
+// exposes buffered bytes but no lifetime byte counter, so the counter is
+// estimated from bitrate * position (or file size * progress for VOD) plus
+// the forward demuxer buffer, and never allowed to go backwards. Live HLS/FLV
+// streams report neither a bitrate nor a duration, so their counter instead
+// integrates mpv's cache-speed reading: without that term it froze at zero and
+// the HUD's network-speed line decayed away mid-playback.
+type byteEstimator struct {
+	last int64
+}
+
+func (e *byteEstimator) reset() {
+	e.last = 0
+}
+
+// observe folds one stats poll into the running estimate. cacheBps is mpv's
+// cache-speed in bytes per second and dtSec the time since the previous poll;
+// both are 0 when the caller has no reading yet.
+func (e *byteEstimator) observe(posSec, durationSec, totalBps, fwBytes, fileSize, cacheBps, dtSec float64) int64 {
+	if math.IsNaN(posSec) || posSec < 0 {
+		posSec = 0
+	}
+	if math.IsNaN(durationSec) || durationSec < 0 {
+		durationSec = 0
+	}
+	if math.IsNaN(fwBytes) || fwBytes < 0 {
+		fwBytes = 0
+	}
+	if math.IsNaN(fileSize) || fileSize < 0 {
+		fileSize = 0
+	}
+	if math.IsNaN(cacheBps) || cacheBps < 0 {
+		cacheBps = 0
+	}
+	if math.IsNaN(dtSec) || dtSec < 0 {
+		dtSec = 0
+	}
+
+	var raw float64
+	switch {
+	case totalBps > 0 && posSec > 0:
+		raw = totalBps / 8 * posSec
+	case fileSize > 0 && durationSec > 0 && posSec > 0:
+		raw = fileSize * math.Min(1, posSec/durationSec)
+	}
+	// A live stream without bitrate or duration has no position-based model;
+	// integrate the network speed instead so the counter keeps climbing.
+	if totalBps <= 0 && durationSec <= 0 && cacheBps > 0 && dtSec > 0 {
+		raw = math.Max(raw, float64(e.last)) + cacheBps*dtSec
+	}
+	raw += fwBytes
+	// Cap at the file size only for media with a known duration: live
+	// streams can report a growing (or segment-sized) file size that would
+	// otherwise freeze the counter.
+	if fileSize > 0 && durationSec > 0 && raw > fileSize {
+		raw = fileSize
+	}
+	if raw > 9e18 {
+		raw = 9e18
+	}
+	n := int64(raw)
+	if n < e.last {
+		n = e.last
+	}
+	e.last = n
+	return n
+}
+
+// playbackFlags is the raw mpv state polled by the backend, reduced to the
+// minimum needed to derive a player state.
+type playbackFlags struct {
+	EOF            bool
+	IdleActive     bool
+	Stopped        bool
+	PausedForCache bool
+	CoreIdle       bool
+	Pause          bool
+	Width          int
+	EverStarted    bool
+	LoadElapsed    time.Duration
+}
+
+// playbackState maps mpv's flags onto player.BackendSnapshot.State. The
+// second return value is a user-facing failure reason when the state is
+// "failed" because the stream never started.
+func playbackState(f playbackFlags) (string, string) {
+	switch {
+	case f.EOF:
+		return "ended", ""
+	case f.IdleActive && f.Stopped:
+		return "idle", ""
+	case f.IdleActive:
+		if !f.EverStarted && f.LoadElapsed < loadTimeout {
+			return "loading", ""
+		}
+		return "failed", loadFailureMessage
+	case f.PausedForCache:
+		return "buffering", ""
+	case f.CoreIdle && f.Width == 0:
+		return "loading", ""
+	case f.Pause:
+		return "paused", ""
+	default:
+		return "playing", ""
+	}
+}
+
+// renderTargetSize caps the software render target while preserving aspect
+// ratio. The UI scales the bitmap; rendering a 4K frame on the CPU would cost
+// far more than the display can show.
+func renderTargetSize(w, h, maxW, maxH int) (int, int) {
+	if w <= 0 || h <= 0 || maxW <= 0 || maxH <= 0 {
+		return 0, 0
+	}
+	if w <= maxW && h <= maxH {
+		return w, h
+	}
+	scale := math.Min(float64(maxW)/float64(w), float64(maxH)/float64(h))
+	nw := int(math.Round(float64(w) * scale))
+	nh := int(math.Round(float64(h) * scale))
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	return nw, nh
+}
+
+// renderTargetForAspect picks the software-render surface size for an aspect
+// mode. Modes 1 (16:9) and 3 (4:3) force a display aspect through
+// video-aspect-override; the render target must use the same aspect or mpv
+// would letterbox inside the bitmap and the UI would then stretch those bars
+// into the picture. Modes 0 (contain) and 2 (cover) keep the source aspect:
+// the UI's Contain/Cover fit does the framing, and panscan becomes a no-op
+// inside a same-aspect target.
+func renderTargetForAspect(videoW, videoH, aspectMode int) (int, int) {
+	if videoW <= 0 || videoH <= 0 {
+		return 0, 0
+	}
+	w, h := videoW, videoH
+	switch aspectMode {
+	case 1:
+		h = int(math.Round(float64(w) * 9 / 16))
+	case 3:
+		h = int(math.Round(float64(w) * 3 / 4))
+	}
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	return renderTargetSize(w, h, maxRenderWidth, maxRenderHeight)
+}
+
+// frameDisplaySize resolves the frame's display dimensions from mpv's video
+// parameters. It prefers video-params/dw and dh, which already apply the pixel
+// aspect ratio (a 720x576 PAR 64:45 SD stream reports 1024x576) and any
+// display crop; video-params/w and h are the coded size, and width/height are
+// the last-resort copies older mpv builds keep for the same values. Rotation
+// is reported separately from the size, so a quarter turn swaps the axes to
+// keep the rendered bitmap upright.
+func frameDisplaySize(displayW, displayH, videoW, videoH, fallbackW, fallbackH, rotate int) (int, int) {
+	w, h := displayW, displayH
+	if w <= 0 || h <= 0 {
+		w, h = videoW, videoH
+	}
+	if w <= 0 || h <= 0 {
+		w, h = fallbackW, fallbackH
+	}
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	if quarterTurn(rotate) {
+		w, h = h, w
+	}
+	return w, h
+}
+
+// quarterTurn reports whether rotate is an odd multiple of 90 degrees once
+// normalized into [0, 360). mpv normalizes most rotation values itself, but a
+// signed or accumulated angle can arrive here, so the modulo is floored.
+func quarterTurn(rotate int) bool {
+	normalized := ((rotate % 360) + 360) % 360
+	return normalized%180 == 90
+}
+
+// pixelFormatBitDepth extracts the sample depth from mpv's pixelformat name
+// (for example "yuv420p10"). Plain 8-bit formats such as "nv12" must not read
+// as 12-bit, so only explicit depth spellings match.
+func pixelFormatBitDepth(pixelFormat string) int {
+	lower := strings.ToLower(strings.TrimSpace(pixelFormat))
+	if lower == "" {
+		return 0
+	}
+	switch {
+	case strings.Contains(lower, "p016"), strings.Contains(lower, "p216"), strings.Contains(lower, "p416"),
+		strings.Contains(lower, "p16"), strings.Contains(lower, "gray16"):
+		return 16
+	case strings.Contains(lower, "p012"), strings.Contains(lower, "p212"), strings.Contains(lower, "p412"),
+		strings.Contains(lower, "p12"), strings.Contains(lower, "gray12"):
+		return 12
+	case strings.Contains(lower, "p010"), strings.Contains(lower, "p210"), strings.Contains(lower, "p410"),
+		strings.Contains(lower, "p10"), strings.Contains(lower, "y210"), strings.Contains(lower, "gray10"),
+		strings.Contains(lower, "rgb10"):
+		return 10
+	case strings.Contains(lower, "p9"):
+		return 9
+	default:
+		return 8
+	}
+}
+
+// dynamicRangeKind maps mpv's color parameters onto the player package's HDR
+// classification. gamma is mpv's transfer function ("pq", "hlg", "bt.1886"),
+// primaries its color space ("bt.2020", "bt.709"), pixelFormat the decoded
+// format whose name carries the bit depth, and codec mpv's video-codec string
+// ("hevc (Main 10)", "Dolby Vision, ..."), which carries the profile markers.
+func dynamicRangeKind(gamma, primaries, codec, pixelFormat string) player.DynamicRangeKind {
+	return player.ClassifyDynamicRange(gamma, primaries, codec, pixelFormatBitDepth(pixelFormat), false)
+}
+
+// parseTrackList decodes mpv's track-list property into the backend's track
+// descriptors. It is deliberately lenient: malformed JSON or entries without
+// a usable id are ignored rather than failing the whole poll.
+func parseTrackList(raw string) (audio, subs []player.BackendTrack) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	for _, item := range ojson.Parse(raw).Array() {
+		kind := item.Get("type").String()
+		if kind != "audio" && kind != "sub" {
+			continue
+		}
+		id := int(item.Get("id").Int())
+		if id <= 0 {
+			continue
+		}
+		track := player.BackendTrack{
+			ID:         id,
+			Name:       trackName(item),
+			Language:   item.Get("lang").String(),
+			Codec:      item.Get("codec").String(),
+			Selected:   item.Get("selected").Bool(),
+			Channels:   int(item.Get("demux-channel-count").Int()),
+			SampleRate: int(item.Get("demux-samplerate").Int()),
+		}
+		if kind == "sub" {
+			subs = append(subs, track)
+			continue
+		}
+		track.ChannelLayout = channelLayoutName(track.Channels, item.Get("demux-channels").String())
+		audio = append(audio, track)
+	}
+	sort.SliceStable(audio, func(i, j int) bool { return audio[i].ID < audio[j].ID })
+	sort.SliceStable(subs, func(i, j int) bool { return subs[i].ID < subs[j].ID })
+	return audio, subs
+}
+
+func trackName(item ojson.Result) string {
+	if title := item.Get("title").String(); title != "" {
+		return title
+	}
+	return item.Get("description").String()
+}
+
+// channelLayoutName prefers mpv's reported layout and otherwise derives a
+// conventional name from the channel count.
+func channelLayoutName(channels int, reported string) string {
+	if reported = strings.TrimSpace(reported); reported != "" {
+		return reported
+	}
+	switch channels {
+	case 0:
+		return ""
+	case 1:
+		return "mono"
+	case 2:
+		return "stereo"
+	case 3:
+		return "2.1"
+	case 6:
+		return "5.1"
+	case 8:
+		return "7.1"
+	default:
+		return strconv.Itoa(channels) + "ch"
+	}
+}

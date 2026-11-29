@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +16,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/MoeForge/moego/base64"
 )
 
 // stripHostBrackets trims surrounding whitespace and a single matching pair of IPv6 literal
@@ -231,6 +232,17 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	req.Close = true
 	stripProxyHeaders(req.Header)
 	proxyBridgeRemoveHopByHop(req.Header)
+	// A client that waits for "100 Continue" before sending its body would otherwise stall
+	// the upstream write below, so answer the expectation locally and keep it off the wire,
+	// mirroring DynamicProxyBridge.
+	if proxyBridgeHasToken(req.Header, "Expect", "100-continue") {
+		req.Header.Del("Expect")
+		if req.Body != nil && req.Body != http.NoBody {
+			if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+				return
+			}
+		}
+	}
 	if req.Body != nil && req.Body != http.NoBody {
 		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: proxyBridgeRequestBodyIdleTimeout}
 		_ = client.SetReadDeadline(time.Now().Add(proxyBridgeRequestBodyIdleTimeout))
@@ -248,7 +260,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	_ = up.SetReadDeadline(time.Now().Add(proxyBridgeResponseBodyIdleTimeout))
 	idleUp := &proxyBridgeIdleBody{ReadCloser: io.NopCloser(up), conn: up, timeout: proxyBridgeResponseBodyIdleTimeout}
 	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: proxyBridgeUpstreamTimeout}
-	_, _ = io.Copy(respWriter, idleUp)
+	_, _ = netxCopyBuffer(respWriter, idleUp)
 	_ = up.SetReadDeadline(time.Time{})
 	_ = client.SetWriteDeadline(time.Time{})
 }
@@ -546,7 +558,9 @@ func TestProxyConnectivity(
 		if _, err := io.WriteString(conn, req.String()); err != nil {
 			return 0, fmt.Errorf("发送 CONNECT 请求失败：%w", err)
 		}
-		br := bufio.NewReader(conn)
+		// Bound the status line so an adversarial proxy cannot make the tester buffer an
+		// unbounded response line (8 KiB is far beyond any legitimate HTTP status line).
+		br := bufio.NewReader(io.LimitReader(conn, 8<<10))
 		statusLine, err := br.ReadString('\n')
 		if err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {

@@ -3,7 +3,6 @@ package epg
 import (
 	"bytes"
 	"compress/flate"
-	"compress/gzip"
 	"compress/zlib"
 	"context"
 	"errors"
@@ -21,6 +20,7 @@ import (
 	"kankan/internal/source"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/klauspost/compress/gzip"
 )
 
 const (
@@ -33,9 +33,10 @@ const (
 )
 
 var (
-	errJSONResponseTooLarge  = errors.New("JSON EPG response exceeds 16 MiB")
-	errXMLTVResponseTooLarge = errors.New("XMLTV feed exceeds 256 MiB")
-	errTooManyProgrammes     = errors.New("EPG response exceeds maximum programme count")
+	errJSONResponseTooLarge   = errors.New("JSON EPG response exceeds 16 MiB")
+	errXMLTVResponseTooLarge  = errors.New("XMLTV feed exceeds 256 MiB")
+	errTooManyProgrammes      = errors.New("EPG response exceeds maximum programme count")
+	errUnexpectedHTMLResponse = errors.New("unexpected HTML response (not XMLTV/DIYP)")
 )
 
 func canonicalOrigin(rawURL string) string {
@@ -898,6 +899,11 @@ func openResponseWithLimits(
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("EPG request returned HTTP %d", resp.StatusCode)
 	}
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	if strings.EqualFold(strings.TrimSpace(mediaType), "text/html") {
+		_ = resp.Body.Close()
+		return nil, errUnexpectedHTMLResponse
+	}
 	encodings, err := parseContentEncodings(resp.Header.Values("Content-Encoding"))
 	if err != nil {
 		_ = resp.Body.Close()
@@ -998,7 +1004,25 @@ func fetchJSON(ctx context.Context, client *http.Client, endpoint *url.URL, head
 	if len(data) > maxJSONBytes {
 		return nil, errJSONResponseTooLarge
 	}
+	if hasHTMLDocumentPrefix(jsonWithoutBOM(data)) {
+		return nil, errUnexpectedHTMLResponse
+	}
 	return data, nil
+}
+
+const htmlResponsePrefixSize = len("<!doctype html") + 1
+
+func hasHTMLDocumentPrefix(data []byte) bool {
+	for _, prefix := range [...]string{"<!doctype html", "<html"} {
+		n := len(prefix)
+		if len(data) < n || !bytes.EqualFold(data[:n], []byte(prefix)) {
+			continue
+		}
+		if len(data) == n || data[n] == '>' || data[n] == '/' || isASCIISpace(data[n]) {
+			return true
+		}
+	}
+	return false
 }
 
 func jsonWithoutBOM(body []byte) []byte {

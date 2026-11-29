@@ -213,6 +213,17 @@ func TestStoreFavoriteCanonicalKeyUpdateAndDeleteSetting(t *testing.T) {
 	}
 }
 
+// markLegacySchema lowers PRAGMA user_version so the next Open runs the startup migrations.
+// Fixtures that insert pre-canonical rows behind the store's back must call it: a database
+// already at storeSchemaVersion is opened with every migration pass (and ToggleFavorite's
+// fallback favorite scan) skipped by design, which only a genuinely upgraded database may do.
+func markLegacySchema(t *testing.T, st *Store) {
+	t.Helper()
+	if _, err := st.db.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatalf("mark legacy schema: %v", err)
+	}
+}
+
 func TestStoreAtomicDeleteArchiveAndLegacyFavoriteMigration(t *testing.T) {
 	dbPath := t.TempDir() + "/atomic.db"
 	st, err := Open(dbPath)
@@ -272,6 +283,7 @@ func TestStoreAtomicDeleteArchiveAndLegacyFavoriteMigration(t *testing.T) {
 	if _, err := st.db.Exec(`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES ('legacy-key', '{"name":"CCTV-9","url":"http://legacy.example/9.m3u8"}', 0, 100)`); err != nil {
 		t.Fatalf("insert legacy favorite: %v", err)
 	}
+	markLegacySchema(t, st)
 	_ = st.Close()
 
 	st2, err := Open(dbPath)
@@ -320,6 +332,7 @@ func TestStoreSwappedLegacyFavoriteKeysAndStaleJSONMigration(t *testing.T) {
 	); err != nil {
 		t.Fatalf("insert swapped fixtures: %v", err)
 	}
+	markLegacySchema(t, st)
 	_ = st.Close()
 
 	st2, err := Open(dbPath)

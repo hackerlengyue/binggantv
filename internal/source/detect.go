@@ -1,7 +1,12 @@
 package source
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -12,6 +17,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/MoeForge/moego/regexp"
@@ -128,33 +135,326 @@ func withDefaultSOCKSPort(u *url.URL) *url.URL {
 }
 
 // NewHTTPClient returns an HTTP client configured with timeout and proxy preferences.
+// Clients sharing a proxy policy share one pooled *http.Transport (see pooledHTTPTransport),
+// so repeated per-channel client construction reuses connection pools and TLS state.
+// The transport is wrapped in retryingRoundTripper, which applies APTV's AFRetrier
+// retry/backoff policy to idempotent requests.
 func NewHTTPClient(timeout time.Duration, proxy ProxyConfig) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	baseTr, ok := http.DefaultTransport.(*http.Transport)
-	var tr *http.Transport
-	if ok && baseTr != nil {
-		tr = baseTr.Clone()
-	} else {
-		tr = &http.Transport{}
+	key, proxyURL, system, err := normalizeProxyConfig(proxy)
+	if err != nil {
+		return nil, err
 	}
-	switch {
-	case proxy.UseCustomProxy:
-		u, err := ParseProxyURL(proxy.CustomProxyType, proxy.CustomProxyAddr)
-		if err != nil {
+	return &http.Client{
+		// Timeout stays per client: two clients may share a transport with different deadlines.
+		Timeout:   timeout,
+		Transport: pooledHTTPTransport(key, proxyURL, system),
+	}, nil
+}
+
+// defaultRetryBackoff matches APTV's AFRetrier: two retries with short
+// exponential backoff for transient connection failures.
+var defaultRetryBackoff = [...]time.Duration{150 * time.Millisecond, 350 * time.Millisecond}
+
+// retryingRoundTripper implements AFRetrier-style retry/backoff on top of a
+// RoundTripper. Only idempotent GET/HEAD requests are retried, and only for
+// transient transport/connection failures (EOF, connection reset, temporary
+// network errors). HTTP error responses, canceled/deadline-exceeded requests,
+// TLS certificate failures and invalid hosts are returned unchanged.
+type retryingRoundTripper struct {
+	base    http.RoundTripper
+	backoff []time.Duration                            // nil means defaultRetryBackoff
+	sleep   func(context.Context, time.Duration) error // nil means a context-aware timer
+}
+
+// RoundTrip retries transient transport failures of idempotent requests. A
+// request whose context is already done is never retried, so client timeouts
+// and explicit cancellation keep their single-shot semantics.
+func (rt *retryingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err == nil || !retryEligibleRequest(req) || !retryableTransportError(err) {
+		return resp, err
+	}
+	if req.Context().Err() != nil {
+		return resp, err
+	}
+	closeResponseBody(resp)
+	lastErr := err
+	for _, delay := range rt.backoffDelays() {
+		if waitErr := rt.wait(req.Context(), delay); waitErr != nil {
+			return nil, waitErr
+		}
+		attempt := req.Clone(req.Context())
+		if req.Body != nil && req.Body != http.NoBody {
+			// GET/HEAD bodies are rare; replay them only when the caller supplied
+			// a rewind function, which http.NewRequest does for common readers.
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return nil, lastErr
+			}
+			attempt.Body = body
+		}
+		resp, err = base.RoundTrip(attempt)
+		if err == nil {
+			return resp, nil
+		}
+		closeResponseBody(resp)
+		lastErr = err
+		if req.Context().Err() != nil || !retryableTransportError(err) {
 			return nil, err
 		}
-		tr.Proxy = http.ProxyURL(u)
+	}
+	return nil, lastErr
+}
+
+// Unwrap exposes the underlying RoundTripper for transport inspection helpers.
+func (rt *retryingRoundTripper) Unwrap() http.RoundTripper { return rt.base }
+
+func (rt *retryingRoundTripper) backoffDelays() []time.Duration {
+	if rt.backoff != nil {
+		return rt.backoff
+	}
+	return defaultRetryBackoff[:]
+}
+
+func (rt *retryingRoundTripper) wait(ctx context.Context, d time.Duration) error {
+	if rt.sleep != nil {
+		return rt.sleep(ctx, d)
+	}
+	if d <= 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// retryEligibleRequest reports whether req may be replayed: only GET/HEAD, and
+// only when its body is absent or rewindable.
+func retryEligibleRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	method := req.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead:
+	default:
+		return false
+	}
+	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+}
+
+// retryableTransportError reports whether err is a transient transport or
+// connection failure worth retrying. Permanent failures (bad host, TLS
+// certificate problems, canceled contexts) are never retried, and HTTP status
+// codes are responses rather than transport errors, so they never reach here.
+func retryableTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	// A nonexistent host or a certificate that cannot verify will not heal on retry.
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		if dnsErr.IsNotFound {
+			return false
+		}
+		return dnsErr.IsTimeout || dnsErr.IsTemporary
+	}
+	var certVerifyErr *tls.CertificateVerificationError
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var invalidCert x509.CertificateInvalidError
+	var systemRootsErr x509.SystemRootsError
+	var insecureAlgorithm x509.InsecureAlgorithmError
+	var recordHeaderErr tls.RecordHeaderError
+	if errors.As(err, &certVerifyErr) || errors.As(err, &unknownAuthority) ||
+		errors.As(err, &hostnameErr) || errors.As(err, &invalidCert) ||
+		errors.As(err, &systemRootsErr) || errors.As(err, &insecureAlgorithm) ||
+		errors.As(err, &recordHeaderErr) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary()) {
+		return true
+	}
+	// Some proxies and portal stacks return bare string errors for dropped
+	// connections; recognize the well-known transient messages.
+	msg := err.Error()
+	for _, transient := range [...]string{
+		"connection reset by peer", "broken pipe", "unexpected EOF",
+		"http2: server sent GOAWAY", "server closed idle connection",
+	} {
+		if strings.Contains(msg, transient) {
+			return true
+		}
+	}
+	return false
+}
+
+func closeResponseBody(resp *http.Response) {
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// BaseHTTPTransport returns the pooled *http.Transport behind rt, unwrapping
+// the retrying transport installed by NewHTTPClient. It reports nil for a
+// foreign or nil RoundTripper.
+func BaseHTTPTransport(rt http.RoundTripper) *http.Transport {
+	for depth := 0; rt != nil && depth < 16; depth++ {
+		switch t := rt.(type) {
+		case *http.Transport:
+			return t
+		case interface{ Unwrap() http.RoundTripper }:
+			rt = t.Unwrap()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// CloneClientWithProxy returns a shallow copy of client whose underlying
+// *http.Transport is cloned with proxyFunc, preserving retryingRoundTripper
+// if installed. The returned cleanup func closes idle connections on the clone.
+func CloneClientWithProxy(client *http.Client, proxyFunc func(*http.Request) (*url.URL, error)) (*http.Client, func()) {
+	noop := func() {}
+	if client == nil {
+		return client, noop
+	}
+	tr := BaseHTTPTransport(client.Transport)
+	if tr == nil {
+		return client, noop
+	}
+	clone := tr.Clone()
+	clone.Proxy = proxyFunc
+	cloned := *client
+	if _, retrying := client.Transport.(*retryingRoundTripper); retrying {
+		// Keep the AFRetrier policy on the cloned connection setup, so a
+		// snapshotted proxy route still retries transient failures.
+		cloned.Transport = &retryingRoundTripper{base: clone}
+	} else {
+		cloned.Transport = clone
+	}
+	return &cloned, clone.CloseIdleConnections
+}
+
+// maxPooledHTTPTransports bounds the transport cache so arbitrary user proxy strings cannot
+// grow it without limit.
+const maxPooledHTTPTransports = 8
+
+// pooledHTTPMaxIdleConnsPerHost keeps parallel HLS segment fetches reusing keep-alive
+// connections instead of dialing a fresh TCP/TLS connection per segment.
+const pooledHTTPMaxIdleConnsPerHost = 32
+
+type pooledHTTPTransportEntry struct {
+	key       string
+	transport *http.Transport
+	retrier   *retryingRoundTripper
+	lastUsed  uint64
+}
+
+var pooledHTTPTransports struct {
+	mu      sync.Mutex
+	clock   uint64
+	entries []pooledHTTPTransportEntry
+}
+
+// normalizeProxyConfig reduces a ProxyConfig to a stable cache key plus its resolver inputs.
+func normalizeProxyConfig(proxy ProxyConfig) (key string, proxyURL *url.URL, system bool, err error) {
+	switch {
+	case proxy.UseCustomProxy:
+		u, perr := ParseProxyURL(proxy.CustomProxyType, proxy.CustomProxyAddr)
+		if perr != nil {
+			return "", nil, false, perr
+		}
+		return "custom\x00" + u.String(), u, false, nil
 	case proxy.UseSystemProxy:
+		return "system", nil, true, nil
+	default:
+		return "direct", nil, false, nil
+	}
+}
+
+// pooledHTTPTransport returns the shared retrying transport for a normalized
+// proxy policy, creating and LRU-evicting one when the cache is full. The
+// wrapper is cached with its transport so clients sharing a policy share one
+// RoundTripper as well as one connection pool.
+func pooledHTTPTransport(key string, proxyURL *url.URL, system bool) *retryingRoundTripper {
+	pooledHTTPTransports.mu.Lock()
+	defer pooledHTTPTransports.mu.Unlock()
+	pooledHTTPTransports.clock++
+	clock := pooledHTTPTransports.clock
+	for i := range pooledHTTPTransports.entries {
+		if pooledHTTPTransports.entries[i].key == key {
+			pooledHTTPTransports.entries[i].lastUsed = clock
+			return pooledHTTPTransports.entries[i].retrier
+		}
+	}
+	tr := newBaseHTTPTransport()
+	switch {
+	case proxyURL != nil:
+		tr.Proxy = http.ProxyURL(proxyURL)
+	case system:
 		tr.Proxy = systemProxyDynamic
 	default:
 		tr.Proxy = nil
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-	}, nil
+	entry := pooledHTTPTransportEntry{
+		key: key, transport: tr,
+		retrier: &retryingRoundTripper{base: tr}, lastUsed: clock,
+	}
+	if len(pooledHTTPTransports.entries) >= maxPooledHTTPTransports {
+		oldest := 0
+		for i := 1; i < len(pooledHTTPTransports.entries); i++ {
+			if pooledHTTPTransports.entries[i].lastUsed < pooledHTTPTransports.entries[oldest].lastUsed {
+				oldest = i
+			}
+		}
+		evicted := pooledHTTPTransports.entries[oldest].transport
+		pooledHTTPTransports.entries = append(pooledHTTPTransports.entries[:oldest], pooledHTTPTransports.entries[oldest+1:]...)
+		evicted.CloseIdleConnections()
+	}
+	pooledHTTPTransports.entries = append(pooledHTTPTransports.entries, entry)
+	return entry.retrier
+}
+
+func newBaseHTTPTransport() *http.Transport {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		return &http.Transport{MaxIdleConnsPerHost: pooledHTTPMaxIdleConnsPerHost}
+	}
+	tr := base.Clone()
+	tr.MaxIdleConnsPerHost = pooledHTTPMaxIdleConnsPerHost
+	return tr
 }
 
 var proxyEnvNames = [...]string{
@@ -162,6 +462,15 @@ var proxyEnvNames = [...]string{
 	"HTTPS_PROXY", "https_proxy",
 	"ALL_PROXY", "all_proxy",
 	"NO_PROXY", "no_proxy",
+}
+
+// noProxyEnvSpellings lists the NO_PROXY spellings the live resolver reads directly, so a
+// proxy decision never allocates a full os.Environ() snapshot. The canonical pair is what
+// the spec and every standard shell/tool exports; the title-case forms are what users
+// commonly type into launch scripts (and are what the round-55 mixed-case test pins down).
+var noProxyEnvSpellings = [...]string{
+	"NO_PROXY", "no_proxy",
+	"No_Proxy", "No_proxy", "no_Proxy",
 }
 
 const httpProxyProbe = "http://proxy-probe.invalid/"
@@ -175,7 +484,7 @@ func hasAnyProxyEnv() bool {
 	if hasStandardProxyEnv() {
 		return true
 	}
-	_, found := systemNoProxyEnv(os.Environ())
+	_, found := systemNoProxyEnvGetenv(os.Getenv)
 	return found
 }
 
@@ -186,6 +495,36 @@ func hasStandardProxyEnv() bool {
 		}
 	}
 	return false
+}
+
+// systemNoProxyEnvGetenv reads the recognized NO_PROXY spellings with os.Getenv, avoiding the
+// per-request os.Environ() allocation the dynamic system proxy resolver used to make.
+func systemNoProxyEnvGetenv(getenv func(string) string) (rules string, found bool) {
+	var values [len(noProxyEnvSpellings)]string
+	n := 0
+	for _, name := range noProxyEnvSpellings {
+		if v := strings.TrimSpace(getenv(name)); v != "" {
+			values[n] = v
+			n++
+			found = true
+		}
+	}
+	if !found {
+		return "", false
+	}
+	return joinNoProxyRules(values[:n]), true
+}
+
+func joinNoProxyRules(values []string) string {
+	var bypass []string
+	for _, value := range values {
+		for rule := range strings.SplitSeq(value, ",") {
+			if rule = strings.TrimSpace(rule); rule != "" && !slices.Contains(bypass, rule) {
+				bypass = append(bypass, rule)
+			}
+		}
+	}
+	return strings.Join(bypass, ",")
 }
 
 // systemNoProxyEnv merges the canonical spellings followed by any other casing.
@@ -206,15 +545,10 @@ func systemNoProxyEnv(env []string) (rules string, found bool) {
 			values = append(values, value)
 		}
 	}
-	var bypass []string
-	for _, value := range values {
-		for rule := range strings.SplitSeq(value, ",") {
-			if rule = strings.TrimSpace(rule); rule != "" && !slices.Contains(bypass, rule) {
-				bypass = append(bypass, rule)
-			}
-		}
+	if !found {
+		return "", false
 	}
-	return strings.Join(bypass, ","), found
+	return joinNoProxyRules(values), true
 }
 
 func isLoopbackHost(host string) bool {
@@ -235,7 +569,8 @@ func isLoopbackHost(host string) bool {
 //  1. Loopback hosts always connect directly.
 //  2. When any proxy environment variable (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY) is set,
 //     evaluate it dynamically (without net/http's process-wide sync.Once cache) so explicit
-//     environment settings win and reflect runtime changes immediately.
+//     environment settings win and reflect runtime changes immediately. The NO_PROXY
+//     spellings are read with os.Getenv, so a decision allocates no environment snapshot.
 //  3. Otherwise delegate to MyGo's native OS proxy resolver (CFNetwork / WinHTTP / GIO).
 func systemProxyDynamic(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
@@ -244,7 +579,7 @@ func systemProxyDynamic(req *http.Request) (*url.URL, error) {
 	if isLoopbackHost(req.URL.Hostname()) {
 		return nil, nil
 	}
-	if noProxy, found := systemNoProxyEnv(os.Environ()); found || hasStandardProxyEnv() {
+	if noProxy, found := systemNoProxyEnvGetenv(os.Getenv); found || hasStandardProxyEnv() {
 		return proxyFromEnvironment(req, os.Getenv, noProxy)
 	}
 	proxy, err := nativeSystemProxy(req)
@@ -529,18 +864,30 @@ func ParseCustomHeaders(raw string) map[string]string {
 
 // ApplyHeaders merges defaults and config-level headers onto an HTTP request.
 // Host overrides are applied via req.Host because net/http ignores req.Header["Host"].
+//
+// Raw map keys are applied in sorted order so that case-insensitive duplicates
+// ("User-Agent" and "user-agent" with different values) always resolve to the
+// same winner: Go's map iteration order is randomized, and without the sort the
+// header actually sent on the wire could differ between identical calls (for
+// example the sniffer's cache-key digest and its outgoing request, which each
+// resolve the same map independently).
 func ApplyHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
 	if strings.TrimSpace(fallbackUA) == "" {
 		fallbackUA = DefaultUserAgent()
 	}
 	req.Header.Set("User-Agent", strings.TrimSpace(fallbackUA))
 	req.Header.Set("Accept", "*/*")
-	for k, v := range headers {
-		k = strings.TrimSpace(k)
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, rawKey := range keys {
+		k := strings.TrimSpace(rawKey)
 		if k == "" {
 			continue
 		}
-		val := strings.TrimSpace(v)
+		val := strings.TrimSpace(headers[rawKey])
 		if strings.EqualFold(k, "Host") {
 			if val != "" {
 				req.Host = val
@@ -583,7 +930,7 @@ func DetectURL(rawURL string) URLDetection {
 
 	schemeLower := strings.ToLower(u.Scheme)
 	// Non-HTTP stream protocols are always single channels.
-	if schemeLower == "rtsp" || schemeLower == "rtmp" || schemeLower == "rtmps" || schemeLower == "rtp" || schemeLower == "udp" {
+	if schemeLower == "rtsp" || schemeLower == "rtsps" || schemeLower == "rtmp" || schemeLower == "rtmps" || schemeLower == "rtp" || schemeLower == "udp" {
 		return URLDetection{
 			Kind:  URLKindSingleChannel,
 			Title: guessTitleFromURL(u),

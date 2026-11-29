@@ -251,13 +251,13 @@ func TestRound45RestartKeepsLoadedBilingualSubtitles(t *testing.T) {
 			t.Fatalf("cues=%v, status=%q, mode=%d, ASR=%t", a.player.subCues, a.player.subStatus, a.player.subtitleMode, a.player.subSession != nil || a.player.subASRCancel != nil)
 		}
 	}
-	choose := func(button, item string) {
+	choose := func(button string, path ...string) {
 		t.Helper()
 		view.Frame()
 		if err := view.Click(button); err != nil {
 			t.Fatal(err)
 		}
-		if err := view.ChooseMenuItem(item); err != nil {
+		if err := view.ChooseMenuItem(path...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -289,7 +289,9 @@ func TestRound45RestartKeepsLoadedBilingualSubtitles(t *testing.T) {
 		assertSidecar()
 	}
 	a.player.metrics = &player.StreamMetrics{AudioTracks: []player.TrackItem{{Title: "demo-a"}, {Title: "demo-b"}}}
-	choose("播放设置", "音频：demo-b")
+	// Round 58 groups the Gear menu into submenus: the Audio entry names the
+	// current track and expands to the full track list.
+	choose("播放设置", "音频：demo-a", "demo-b")
 	if !a.player.audioTrackExplicit || a.player.audioTrackIdx != 1 || a.player.video != nil {
 		t.Fatal("switching audio tracks did not restart playback")
 	}

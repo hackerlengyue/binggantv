@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"kankan/internal/i18n"
 	"kankan/internal/model"
 	"kankan/internal/parser/m3u"
+	"kankan/internal/source"
 	"kankan/internal/store"
 )
 
@@ -28,6 +30,16 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
+	c.OnWindowShortcut(0, ui.KeyEscape, a.closeQuickPlayWindow)
+	// Mod+Enter plays the typed address, Mod+1 / Mod+2 switch the playback tabs. The
+	// shortcuts stay inert on the Local tab, which has no URL to submit.
+	c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, func() {
+		if a.quickPlayTab == 0 {
+			a.submitQuickPlayNetwork()
+		}
+	})
+	c.OnWindowShortcut(ui.Cmd, ui.Key1, func() { a.quickPlayTab = 0 })
+	c.OnWindowShortcut(ui.Cmd, ui.Key2, func() { a.quickPlayTab = 1 })
 
 	layout.ScrollArea(c.Key("qp-win-scroll"), layout.ScrollAreaProps{}, func() {
 		ui.Column(c).FillWidth().Padding(14, 20, 20, 20).Gap(12).Children(func() {
@@ -56,6 +68,13 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	tk := lobeTokens(c)
+	probe := a.quickLinkProbeView()
+	bannerURL := ""
+	if isSubscriptionListURL(strings.TrimSpace(a.quickPlayURL)) {
+		bannerURL = strings.TrimSpace(a.quickPlayURL)
+	} else if probe.kind == source.SniffOutcomePlaylist {
+		bannerURL = probe.url
+	}
 
 	layout.Block(c.Key("qp-net-card"), layout.BlockProps{
 		Variant: layout.BlockOutlined,
@@ -66,6 +85,10 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 					urlIn = lobeInput(c.Key("qp-url"), &a.quickPlayURL, tr("支持 http、rtp、rtsp、rtmp 等直播流地址"), false, a.quickPlayError != "")
 				})
+				clearOnChange(urlIn, &a.quickPlayError)
+				if urlIn.Changed() {
+					a.setQuickLinkProbe(modalLinkProbe{})
+				}
 				if urlIn.Submitted() {
 					a.submitQuickPlayNetwork()
 				}
@@ -75,10 +98,32 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 					if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
 						a.quickPlayURL = clip
 						a.quickPlayError = ""
+						a.setQuickLinkProbe(modalLinkProbe{})
 					}
 				}
 			})
 		}).Error(a.quickPlayError)
+
+		// A playlist cannot be played as one channel: offer to import it as a subscription
+		// config instead of letting the player fail on it.
+		if probe.checking {
+			ui.Text(c, tr("正在检测链接...")).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
+		} else if bannerURL != "" {
+			layout.Block(c, layout.BlockProps{
+				Variant: layout.BlockFilled,
+			}).FillWidth().Padding(8, 10).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Icon(c, lucide.ListVideo()).FontSize(14).TextColor(tk.TextSecondary)
+					ui.Text(c, tr("该地址是订阅播放列表，请导入为配置后播放")).FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+					if action.Button(c.Key("qp-import-playlist"), tr("导入为订阅配置"), action.ButtonProps{
+						Variant: action.Primary,
+						Size:    theme.Small,
+					}).Clicked() {
+						a.importQuickPlayPlaylist(bannerURL)
+					}
+				})
+			})
+		}
 
 		ui.Field(c.Key("qp-name-field"), tr("频道名称"), func() {
 			lobeInput(c.Key("qp-name"), &a.quickPlayName, tr("频道名称（可选）"), false, false)
@@ -138,7 +183,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 					a.quickPlayHistory = nil
 					if err := a.persistQuickPlayHistory(); err != nil {
 						a.quickPlayHistory = prev
-						a.setNotice("清空播放历史失败："+err.Error(), true)
+						a.setNotice(tr("清空播放历史失败：")+err.Error(), true)
 					}
 				}
 			}
@@ -178,7 +223,13 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 			if rowID == "" {
 				rowID = rec.dedupeKey()
 			}
-			row := ui.Row(c.Key("qp-hist-"+rowID)).Padding(10, 14).AlignItems(ui.Center).Gap(8)
+			row := ui.Row(c.Key("qp-hist-"+rowID)).FillWidth().Padding(10, 14).AlignItems(ui.Center).Gap(8)
+			switch {
+			case row.Pressed():
+				row.Background(tk.FillSecondary)
+			case row.Hovered():
+				row.Background(tk.FillQuaternary)
+			}
 			row.Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 					ui.Text(c, rec.Name).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
@@ -216,6 +267,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 }
 
 func (a *app) deleteQuickPlayRecord(target quickPlayRecord) {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	idx := -1
 	for i, existing := range a.quickPlayHistory {
 		if target.ID != "" && existing.ID == target.ID {
@@ -234,15 +286,19 @@ func (a *app) deleteQuickPlayRecord(target quickPlayRecord) {
 	a.quickPlayHistory = slices.Delete(slices.Clone(a.quickPlayHistory), idx, idx+1)
 	if err := a.persistQuickPlayHistory(); err != nil {
 		a.quickPlayHistory = prev
-		a.setNotice("删除播放历史失败："+err.Error(), true)
+		a.setNotice(tr("删除播放历史失败：")+err.Error(), true)
 	}
 }
 
 func (a *app) playQuickRecord(rec quickPlayRecord) {
+	// Any direct playback action supersedes an older pending link probe and
+	// clears its checking banner so the old probe cannot replace this stream.
+	a.nextQuickProbeSeq()
+	a.setQuickLinkProbe(modalLinkProbe{})
 	ch := model.Channel{
 		model.KeyName:          rec.Name,
 		model.KeyURL:           rec.URL,
-		model.KeyGroupTitle:    "快速播放",
+		model.KeyGroupTitle:    i18n.T(a.settings.language, "快速播放"),
 		model.KeyHTTPUserAgent: rec.UA,
 		model.KeyHTTPReferrer:  rec.Referer,
 		model.KeyHTTPHeader:    rec.Headers,
@@ -254,9 +310,34 @@ func (a *app) playQuickRecord(rec quickPlayRecord) {
 	a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
 }
 
+func (a *app) updateLocalVideoPlaybackPosition(localPath string, posSec float64) {
+	cleanPath := normalizeLocalVideoPath(localPath)
+	if cleanPath == "" {
+		return
+	}
+	if posSec < 0 || math.IsNaN(posSec) || math.IsInf(posSec, 0) {
+		posSec = 0
+	}
+	idx := slices.IndexFunc(a.localVideoHistory, func(v localVideoRecord) bool {
+		return normalizeLocalVideoPath(v.Path) == cleanPath
+	})
+	if idx < 0 {
+		return
+	}
+	if a.localVideoHistory[idx].LastPlaybackPosition == posSec {
+		return
+	}
+	a.localVideoHistory[idx].LastPlaybackPosition = posSec
+	_ = a.persistLocalVideoHistory()
+}
+
 func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if rec.ID == "" {
 		rec.ID = store.NewID("qp")
+	}
+	if rec.LastPlayedAt.IsZero() {
+		rec.LastPlayedAt = time.Now()
 	}
 	prev := slices.Clone(a.quickPlayHistory)
 	dk := rec.dedupeKey()
@@ -270,19 +351,45 @@ func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
 	a.quickPlayHistory = next
 	if err := a.persistQuickPlayHistory(); err != nil {
 		a.quickPlayHistory = prev
-		a.setNotice("保存播放历史失败："+err.Error(), true)
+		a.setNotice(tr("保存播放历史失败：")+err.Error(), true)
 	}
 }
 
 func (a *app) submitQuickPlayNetwork() {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	raw := strings.TrimSpace(a.quickPlayURL)
-	if !m3u.IsSupportedStreamURL(raw) {
-		a.quickPlayError = i18n.T(a.settings.language, "请输入以 http、rtp、rtsp、rtmp 等开头的有效直播流地址")
+	// APTV Ch. 14.2 QuickPlayInputError: an empty address and an unsupported protocol
+	// are different user mistakes, so they get different guidance instead of one
+	// generic "enter a valid URL" line.
+	if raw == "" {
+		a.quickPlayError = tr("请输入播放地址")
 		return
 	}
+	if !m3u.IsSupportedStreamURL(raw) {
+		a.quickPlayError = tr("不支持的播放地址协议") + "：" + tr("请输入以 http、rtp、rtsp、rtmp 等开头的有效直播流地址")
+		return
+	}
+	a.quickPlayError = ""
+	// .m3u / .txt can only be a subscription list: offer the import banner instead of
+	// handing a list to the player.
+	if isSubscriptionListURL(raw) {
+		a.setQuickLinkProbe(modalLinkProbe{kind: source.SniffOutcomePlaylist, url: raw})
+		return
+	}
+	// An extensionless HTTP(S) address must be classified before playing: it may just as
+	// well be an M3U subscription as a single live stream.
+	if isExtensionlessHTTPURL(raw) {
+		a.sniffQuickPlayURLAsync(raw)
+		return
+	}
+	a.playQuickPlayURL(raw)
+}
+
+// playQuickPlayURL records and starts one network address in the player.
+func (a *app) playQuickPlayURL(raw string) {
 	name := strings.TrimSpace(a.quickPlayName)
 	if name == "" {
-		name = "快速播放"
+		name = i18n.T(a.settings.language, "快速播放")
 	}
 	rec := quickPlayRecord{
 		ID:          store.NewID("qp"),
@@ -298,15 +405,126 @@ func (a *app) submitQuickPlayNetwork() {
 	a.playQuickRecord(rec)
 }
 
+func (a *app) nextQuickProbeSeq() uint64 {
+	p := a.linkProbes()
+	p.mu.Lock()
+	p.quickSeq++
+	seq := p.quickSeq
+	p.mu.Unlock()
+	return seq
+}
+
+func (a *app) currentQuickProbeSeq() uint64 {
+	p := a.linkProbes()
+	p.mu.Lock()
+	seq := p.quickSeq
+	p.mu.Unlock()
+	return seq
+}
+
+// sniffQuickPlayURLAsync classifies an extensionless address before playback: a playlist
+// raises the import banner, a direct stream plays, and rejected content reports the
+// sniffer's sanitized detail instead of failing silently in the player.
+func (a *app) sniffQuickPlayURLAsync(raw string) {
+	failurePrefix := i18n.T(a.settings.language, "链接检测失败：")
+	qGen := a.currentQuickWinGen()
+	probeSeq := a.nextQuickProbeSeq()
+	name := strings.TrimSpace(a.quickPlayName)
+	if name == "" {
+		name = i18n.T(a.settings.language, "快速播放")
+	}
+	submittedRec := quickPlayRecord{
+		ID:          store.NewID("qp"),
+		Name:        name,
+		URL:         raw,
+		UA:          strings.TrimSpace(a.quickPlayUA),
+		Referer:     strings.TrimSpace(a.quickPlayReferer),
+		Headers:     strings.TrimSpace(a.quickPlayHeaders),
+		HTTPProxy:   strings.TrimSpace(a.quickPlayHTTPProxy),
+		SOCKS5Proxy: strings.TrimSpace(a.quickPlaySOCKS5Proxy),
+	}
+	probeCh := model.Channel{
+		model.KeyURL:         raw,
+		model.KeyHTTPProxy:   submittedRec.HTTPProxy,
+		model.KeySOCKS5Proxy: submittedRec.SOCKS5Proxy,
+	}
+	client, clientErr := a.httpClientForChannel(nil, probeCh)
+	if clientErr != nil {
+		a.setQuickLinkProbe(modalLinkProbe{})
+		a.quickPlayError = failurePrefix + clientErr.Error()
+		return
+	}
+	sniffer := a.playlistSnifferForChannelRequest(probeCh, raw, client)
+	ctx := a.baseContext()
+	headers := combineStandardHeaders(submittedRec.UA, submittedRec.Referer, submittedRec.Headers)
+	a.setQuickLinkProbe(modalLinkProbe{checking: true, url: raw})
+	go func() {
+		out := sniffer.Sniff(ctx, raw, headers, "")
+		a.dispatchTo(winScopeQuick, func() {
+			if a.currentQuickWinGen() != qGen || a.currentQuickProbeSeq() != probeSeq {
+				// Window closed/cancelled or a newer Quick Play submission owns the UI.
+				return
+			}
+			if strings.TrimSpace(a.quickPlayURL) != raw ||
+				strings.TrimSpace(a.quickPlayHTTPProxy) != submittedRec.HTTPProxy ||
+				strings.TrimSpace(a.quickPlaySOCKS5Proxy) != submittedRec.SOCKS5Proxy ||
+				strings.TrimSpace(a.quickPlayUA) != submittedRec.UA ||
+				strings.TrimSpace(a.quickPlayReferer) != submittedRec.Referer ||
+				strings.TrimSpace(a.quickPlayHeaders) != submittedRec.Headers {
+				// Any routing/auth/URL field changed while probing: drop the stale probe.
+				if p := a.quickLinkProbeSnapshot(); p.url == raw {
+					a.setQuickLinkProbe(modalLinkProbe{})
+				}
+				return
+			}
+			switch out.Kind {
+			case source.SniffOutcomePlaylist:
+				a.quickPlayError = ""
+				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw})
+			case source.SniffOutcomeSingleStream:
+				a.setQuickLinkProbe(modalLinkProbe{})
+				a.quickPlayError = ""
+				a.playQuickRecord(submittedRec)
+			default:
+				a.setQuickLinkProbe(modalLinkProbe{})
+				a.quickPlayError = failurePrefix + out.Detail
+			}
+		})
+	}()
+}
+
+// importQuickPlayPlaylist opens the Add Subscription form prefilled with the address Quick
+// Play recognized as a playlist.
+func (a *app) importQuickPlayPlaylist(rawURL string) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return
+	}
+	a.openAddConfigModal(0)
+	a.formURL = rawURL
+	a.quickPlayError = ""
+	if strings.TrimSpace(a.formTitle) == "" {
+		if det := source.DetectURL(rawURL); det.Title != "" {
+			a.formTitle = det.Title
+		}
+	}
+}
+
 func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	tk := lobeTokens(c)
 
-	// Drop size labels for videos no longer in the history (covers removals
-	// from every call site, not just the ones in this file).
-	a.pruneLocalVideoSizeCache()
+	// Prune once when the tab is first built (window open), never on every frame: drops size
+	// labels for videos that left the history from any call site. Delete / clear handlers
+	// evict their own paths immediately; in-flight probes are left to the next open.
+	if first := ui.Local(c.Root(), "qp-local-size-pruned", func() bool { return true }); *first {
+		a.pruneLocalVideoSizeCache()
+		*first = false
+	}
 
-	lobeSectionCard(c.Key("qp-local-card"), "", func() {
+	layout.Block(c.Key("qp-local-card"), layout.BlockProps{
+		Variant: layout.BlockOutlined,
+	}).FillWidth().Radius(tk.BorderRadiusLG).Padding(14, 16).Gap(10).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			ui.Column(c).Grow(1).Gap(4).Children(func() {
 				ui.Text(c, tr("本地视频")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading)
@@ -337,7 +555,7 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 				a.localVideoHistory = nil
 				if err := a.persistLocalVideoHistory(); err != nil {
 					a.localVideoHistory = prev
-					a.setNotice("清空已添加视频失败："+err.Error(), true)
+					a.setNotice(tr("清空已添加视频失败：")+err.Error(), true)
 				} else {
 					cleared := make([]string, len(prev))
 					for i, v := range prev {
@@ -364,7 +582,14 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 				layout.Divider(c, layout.DividerProps{})
 			}
 			sizeLabel := a.localVideoFileSizeLabel(v.Path)
-			ui.Row(c.Key("qp-local-"+v.Path)).Padding(10, 14).AlignItems(ui.Center).Gap(10).Children(func() {
+			row := ui.Row(c.Key("qp-local-"+v.Path)).FillWidth().Padding(10, 14).AlignItems(ui.Center).Gap(10)
+			switch {
+			case row.Pressed():
+				row.Background(tk.FillSecondary)
+			case row.Hovered():
+				row.Background(tk.FillQuaternary)
+			}
+			row.Children(func() {
 				ui.Icon(c, lucide.Film()).FontSize(15).TextColor(tk.TextTertiary)
 				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 					ui.Text(c, v.Name).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
@@ -380,12 +605,14 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 					Variant: action.Filled,
 					Size:    theme.Small,
 				}).Clicked() {
+					a.nextQuickProbeSeq()
+					a.setQuickLinkProbe(modalLinkProbe{})
 					playlist := make([]model.Channel, len(a.localVideoHistory))
 					for j, item := range a.localVideoHistory {
 						ch := model.Channel{
 							model.KeyName:       item.Name,
 							model.KeyURL:        filePathToURL(item.Path),
-							model.KeyGroupTitle: "本地视频",
+							model.KeyGroupTitle: tr("本地视频"),
 						}
 						ch.EnsureKey()
 						playlist[j] = ch
@@ -405,6 +632,7 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 }
 
 func (a *app) deleteLocalVideoRecord(path string) {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	idx := slices.IndexFunc(a.localVideoHistory, func(v localVideoRecord) bool {
 		return v.Path == path
 	})
@@ -415,7 +643,7 @@ func (a *app) deleteLocalVideoRecord(path string) {
 	a.localVideoHistory = slices.Delete(slices.Clone(a.localVideoHistory), idx, idx+1)
 	if err := a.persistLocalVideoHistory(); err != nil {
 		a.localVideoHistory = prev
-		a.setNotice("移除视频失败："+err.Error(), true)
+		a.setNotice(tr("移除视频失败：")+err.Error(), true)
 		return
 	}
 	// Drop the cached size label so a re-added video is re-probed instead of
@@ -464,11 +692,16 @@ type localVideoSizeEntry struct {
 	label    string
 	resolved time.Time
 	inflight bool // a background probe for a network-share path is running
+	// probeGen identifies the probe that owns an in-flight entry. A probe publishes its
+	// result only while the entry still carries the generation it started with, so a slow
+	// probe for a path that was removed and re-added can never overwrite the newer result.
+	probeGen uint64
 }
 
 var (
-	localVideoSizeMu    sync.Mutex
-	localVideoSizeCache = map[string]localVideoSizeEntry{}
+	localVideoSizeMu       sync.Mutex
+	localVideoSizeCache    = map[string]localVideoSizeEntry{}
+	localVideoSizeProbeSeq uint64
 )
 
 // isNetworkSharePath reports whether p points at a UNC / network share
@@ -489,7 +722,7 @@ func statLocalVideoLabel(p string) string {
 // storeLocalVideoSizeLocked adds a resolved entry while keeping the cache
 // bounded: expired entries are dropped first, then arbitrary non-in-flight
 // ones once the hard cap is still exceeded.
-func storeLocalVideoSizeLocked(p, label string, now time.Time) {
+func storeLocalVideoSizeLocked(p, label string, now time.Time, probeGen uint64) {
 	if len(localVideoSizeCache) >= localVideoSizeCacheMaxEntries {
 		for k, e := range localVideoSizeCache {
 			if !e.inflight && now.Sub(e.resolved) >= localVideoSizeCacheTTL {
@@ -506,7 +739,19 @@ func storeLocalVideoSizeLocked(p, label string, now time.Time) {
 			delete(localVideoSizeCache, k)
 		}
 	}
-	localVideoSizeCache[p] = localVideoSizeEntry{label: label, resolved: now}
+	localVideoSizeCache[p] = localVideoSizeEntry{label: label, resolved: now, probeGen: probeGen}
+}
+
+// publishLocalVideoSizeLocked stores a finished probe's label only while the entry still
+// belongs to that probe. A path removed while its probe ran (the entry is gone, or a newer
+// probe for the re-added path replaced it) is left alone.
+func publishLocalVideoSizeLocked(p, label string, now time.Time, probeGen uint64) bool {
+	e, ok := localVideoSizeCache[p]
+	if !ok || !e.inflight || e.probeGen != probeGen {
+		return false
+	}
+	storeLocalVideoSizeLocked(p, label, now, probeGen)
+	return true
 }
 
 // evictLocalVideoSizeCache drops cached size labels for the given paths so a
@@ -554,36 +799,23 @@ func (a *app) pruneLocalVideoSizeCache() {
 }
 
 // localVideoFileSizeLabel returns the memoized human-readable size label for a
-// local video path, or "" while a network-share probe is pending. Local
-// filesystem paths are probed synchronously once per TTL window (a cold miss
-// pays one stat; rebuilds pay zero syscalls); UNC paths are probed only in
-// the background so an offline share never stalls a frame.
+// local video path, or "" while its background probe is pending. Render passes
+// never stat the file: a cold or expired entry schedules exactly one goroutine
+// probe and the finished probe repaints via a.dispatch. Local files and network
+// shares are treated the same way — even a mounted share can take seconds to
+// answer, so no render frame may wait on it.
 func (a *app) localVideoFileSizeLabel(path string) string {
 	p := strings.TrimSpace(path)
 	if p == "" {
 		return ""
 	}
-	now := time.Now()
-	if isNetworkSharePath(p) {
-		return a.networkVideoFileSizeLabel(p, now)
-	}
-	localVideoSizeMu.Lock()
-	if e, ok := localVideoSizeCache[p]; ok && now.Sub(e.resolved) < localVideoSizeCacheTTL {
-		localVideoSizeMu.Unlock()
-		return e.label
-	}
-	localVideoSizeMu.Unlock()
-	label := statLocalVideoLabel(p)
-	localVideoSizeMu.Lock()
-	storeLocalVideoSizeLocked(p, label, now)
-	localVideoSizeMu.Unlock()
-	return label
+	return a.videoFileSizeLabelAsync(p, time.Now())
 }
 
-// networkVideoFileSizeLabel never stats synchronously: a cache miss (or an
+// videoFileSizeLabelAsync never stats synchronously: a cache miss (or an
 // expired entry) schedules exactly one background probe, keeps any stale
 // label visible in the meantime, and repaints via a.dispatch once resolved.
-func (a *app) networkVideoFileSizeLabel(p string, now time.Time) string {
+func (a *app) videoFileSizeLabelAsync(p string, now time.Time) string {
 	localVideoSizeMu.Lock()
 	e, has := localVideoSizeCache[p]
 	if has {
@@ -598,9 +830,12 @@ func (a *app) networkVideoFileSizeLabel(p string, now time.Time) string {
 		// Expired: fall through and schedule one refresh probe below.
 	}
 	// Capture the (test-injectable) stat fn on the UI thread, then mark the
-	// entry in-flight so rebuilds never spawn a second probe.
+	// entry in-flight, with a new probe generation, so rebuilds never spawn a
+	// second probe and a result from an older probe can be recognised as stale.
 	statFn := localVideoStatFn
-	localVideoSizeCache[p] = localVideoSizeEntry{label: e.label, inflight: true}
+	localVideoSizeProbeSeq++
+	myGen := localVideoSizeProbeSeq
+	localVideoSizeCache[p] = localVideoSizeEntry{label: e.label, inflight: true, probeGen: myGen}
 	localVideoSizeMu.Unlock()
 	go func() {
 		label := ""
@@ -609,9 +844,13 @@ func (a *app) networkVideoFileSizeLabel(p string, now time.Time) string {
 		}
 		resolved := time.Now()
 		localVideoSizeMu.Lock()
-		storeLocalVideoSizeLocked(p, label, resolved)
+		published := publishLocalVideoSizeLocked(p, label, resolved, myGen)
 		localVideoSizeMu.Unlock()
-		a.dispatch(func() { a.invalidateOtherWindows() })
+		if published {
+			// Only the Quick Play window shows size labels; scoped invalidation repaints
+			// just that window instead of every open window.
+			a.dispatchTo(winScopeQuick, func() {})
+		}
 	}()
 	// e.label is the stale label while refreshing, "" on a true miss.
 	return e.label

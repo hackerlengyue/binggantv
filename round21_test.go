@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"kankan/internal/epg"
 	"kankan/internal/model"
+	"kankan/internal/source"
 )
 
 func TestRound21DetachedEPGAndReplayDoNotInheritReplacementProxy(t *testing.T) {
@@ -150,7 +151,11 @@ func TestRound21SettingsCustomProxyAddressAndTypeSync(t *testing.T) {
 		t.Fatalf("address edit did not sync managed client: addr=%q err=%v", a.settings.customProxyAddr, err)
 	}
 	req, _ := http.NewRequest("GET", origin.URL, nil)
-	p, err := gotClient.Transport.(*http.Transport).Proxy(req)
+	tr := source.BaseHTTPTransport(gotClient.Transport)
+	if tr == nil {
+		t.Fatalf("expected *http.Transport underlying %T", gotClient.Transport)
+	}
+	p, err := tr.Proxy(req)
 	if err != nil || p == nil || p.String() != proxy.URL {
 		t.Fatalf("managed proxy = %v, %v", p, err)
 	}

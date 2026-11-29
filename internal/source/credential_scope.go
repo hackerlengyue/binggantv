@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -156,6 +157,46 @@ func SameOriginClient(base *http.Client) *http.Client {
 	return &cp
 }
 
+// scrubURLError strips userinfo and query strings from the URL carried by a *url.Error so
+// provider credentials (Xtream username/password, Stalker token=) never reach a
+// SourceError message. Only the URL text is replaced, so the error chain, net.Error
+// classification, and context/timeout detection still work on the returned value.
+func scrubURLError(err error) error {
+	uerr, ok := err.(*url.Error)
+	if !ok || uerr == nil {
+		return err
+	}
+	scrubbed := *uerr
+	scrubbed.URL = redactURLForError(uerr.URL)
+	return &scrubbed
+}
+
+func redactURLForError(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return redactRawURLForError(raw)
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	return u.String()
+}
+
+// redactRawURLForError scrubs a URL that does not parse, without ever returning the
+// credential-bearing parts.
+func redactRawURLForError(raw string) string {
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		raw = raw[:i]
+	}
+	if i := strings.Index(raw, "://"); i >= 0 {
+		rest := raw[i+3:]
+		if at := strings.IndexByte(rest, '@'); at >= 0 {
+			raw = raw[:i+3] + rest[at+1:]
+		}
+	}
+	return raw
+}
+
 func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
 	total := 0
 	for total < minBytes && total < len(buf) {
@@ -166,6 +207,39 @@ func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// proxyCopyBufPool recycles the 32 KiB streaming buffers of the loopback proxy so a busy
+// playlist or segment stream does not allocate one buffer per request.
+var proxyCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
+func getProxyCopyBuf() *[]byte {
+	buf, _ := proxyCopyBufPool.Get().(*[]byte)
+	if buf == nil {
+		b := make([]byte, 32*1024)
+		return &b
+	}
+	return buf
+}
+
+// hlsFlushWriter forwards each write and flushes it immediately, preserving live-stream
+// latency while letting io.CopyBuffer drive the transfer.
+type hlsFlushWriter struct {
+	w       io.Writer
+	flusher http.Flusher
+}
+
+func (fw hlsFlushWriter) Write(p []byte) (int, error) {
+	n, err := fw.w.Write(p)
+	if n > 0 && fw.flusher != nil {
+		fw.flusher.Flush()
+	}
+	return n, err
 }
 
 func canSniffPlaylist(statusCode int, contentRange string) bool {
@@ -192,6 +266,18 @@ type storedProxyCookie struct {
 	expiry time.Time
 }
 
+// Bounds keep an unbounded set of upstream origins from growing the proxy cookie jar without
+// limit: every origin may contribute at most maxProxyJarCookies cookies of at most
+// maxProxyJarValueLen bytes, and only maxProxyJarOrigins origins are tracked at once.
+const (
+	maxProxyJarOrigins  = 32
+	maxProxyJarCookies  = 100
+	maxProxyJarValueLen = 4096
+	// maxProxyCookieMaxAgeSeconds caps Max-Age before it is multiplied by time.Second so a
+	// hostile or broken server cannot overflow time.Duration.
+	maxProxyCookieMaxAgeSeconds = 10 * 365 * 86400
+)
+
 type originScopedProxyJar struct {
 	mu      sync.RWMutex
 	origins map[string][]storedProxyCookie
@@ -199,6 +285,33 @@ type originScopedProxyJar struct {
 
 func newOriginScopedProxyJar() *originScopedProxyJar {
 	return &originScopedProxyJar{origins: make(map[string][]storedProxyCookie)}
+}
+
+// sanitizeProxyCookiePart removes characters that could split a stored cookie pair or a
+// Cookie header when the jar replays it upstream.
+func sanitizeProxyCookiePart(s string) string {
+	if !strings.ContainsAny(s, "\r\n\x00") {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\r', '\n', 0:
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+func truncateProxyCookieValue(s string) string {
+	if len(s) <= maxProxyJarValueLen {
+		return s
+	}
+	return s[:maxProxyJarValueLen]
+}
+
+func proxyCookieExpired(sc storedProxyCookie, now time.Time) bool {
+	return !sc.expiry.IsZero() && !sc.expiry.After(now)
 }
 
 func proxyDefaultCookiePath(reqPath string) string {
@@ -243,9 +356,18 @@ func (j *originScopedProxyJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	cur := j.origins[orig]
+	cur, known := j.origins[orig]
+	if !known && len(j.origins) >= maxProxyJarOrigins {
+		// Bound the number of tracked origins instead of letting every upstream host grow the jar.
+		return
+	}
+	cur = slices.DeleteFunc(cur, func(sc storedProxyCookie) bool { return proxyCookieExpired(sc, now) })
 	for _, ck := range cookies {
-		if ck == nil || strings.TrimSpace(ck.Name) == "" {
+		if ck == nil {
+			continue
+		}
+		name := sanitizeProxyCookiePart(strings.TrimSpace(ck.Name))
+		if name == "" || !httpguts.ValidHeaderFieldName(name) {
 			continue
 		}
 		if d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ck.Domain), ".")); d != "" {
@@ -259,11 +381,14 @@ func (j *originScopedProxyJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		}
 		var expiry time.Time
 		expired := false
-		if ck.MaxAge < 0 {
+		switch {
+		case ck.MaxAge < 0:
 			expired = true
-		} else if ck.MaxAge > 0 {
-			expiry = now.Add(time.Duration(ck.MaxAge) * time.Second)
-		} else if !ck.Expires.IsZero() {
+		case ck.MaxAge > 0:
+			// Clamp before converting so Max-Age cannot overflow time.Duration.
+			seconds := min(ck.MaxAge, maxProxyCookieMaxAgeSeconds)
+			expiry = now.Add(time.Duration(seconds) * time.Second)
+		case !ck.Expires.IsZero():
 			expiry = ck.Expires
 			if !expiry.After(now) {
 				expired = true
@@ -271,7 +396,7 @@ func (j *originScopedProxyJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		}
 		idx := -1
 		for i, existing := range cur {
-			if existing.name == ck.Name && existing.path == path {
+			if existing.name == name && existing.path == path {
 				idx = i
 				break
 			}
@@ -283,17 +408,27 @@ func (j *originScopedProxyJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			continue
 		}
 		sc := storedProxyCookie{
-			name:   ck.Name,
-			value:  ck.Value,
+			name:   name,
+			value:  truncateProxyCookieValue(sanitizeProxyCookiePart(ck.Value)),
 			path:   path,
 			secure: ck.Secure,
 			expiry: expiry,
 		}
-		if idx >= 0 {
+		switch {
+		case idx >= 0:
 			cur[idx] = sc
-		} else {
+		case len(cur) >= maxProxyJarCookies:
+			// Keep the newest session state: drop the oldest pair to stay within the cap.
+			cur = append(cur[:0], cur[1:]...)
+			cur = append(cur, sc)
+		default:
 			cur = append(cur, sc)
 		}
+	}
+	if len(cur) == 0 {
+		// Never hold an origin slot for a jar entry that stores nothing.
+		delete(j.origins, orig)
+		return
 	}
 	j.origins[orig] = cur
 }
@@ -313,13 +448,17 @@ func (j *originScopedProxyJar) Cookies(u *url.URL) []*http.Cookie {
 		reqPath = "/"
 	}
 
-	j.mu.RLock()
+	j.mu.Lock()
 	cur := j.origins[orig]
+	if len(cur) > 0 {
+		pruned := slices.DeleteFunc(cur, func(sc storedProxyCookie) bool { return proxyCookieExpired(sc, now) })
+		if len(pruned) != len(cur) {
+			j.origins[orig] = pruned
+			cur = pruned
+		}
+	}
 	var matched []storedProxyCookie
 	for _, sc := range cur {
-		if !sc.expiry.IsZero() && !sc.expiry.After(now) {
-			continue
-		}
 		if sc.secure && !isHTTPS {
 			continue
 		}
@@ -328,7 +467,7 @@ func (j *originScopedProxyJar) Cookies(u *url.URL) []*http.Cookie {
 		}
 		matched = append(matched, sc)
 	}
-	j.mu.RUnlock()
+	j.mu.Unlock()
 
 	if len(matched) == 0 {
 		return nil
@@ -683,11 +822,28 @@ func StartSameOriginHTTPProxyWithOptions(
 				return
 			}
 			if hasPlaylistHeader {
-				rewritten, rwErr := RewriteProxyHLSPlaylistWithVariablesBounded(text, resp.Request.URL, inherited, MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars HLSVariables) string {
-					return fmt.Sprintf("/p/%s%s", allowed.Register(absURL, vars), ext)
+				// Stage every rewritten URI of this response as one batch: the manifest either
+				// resolves completely or the proxy returns an error, so no segment URL handed
+				// to the player was already evicted by a later segment of the same manifest.
+				batch := allowed.NewBatch()
+				rewritten, rwErr := RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, resp.Request.URL, inherited, MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars HLSVariables) (string, error) {
+					token, regErr := batch.Register(absURL, vars)
+					if regErr != nil {
+						return "", regErr
+					}
+					return fmt.Sprintf("/p/%s%s", token, ext), nil
 				})
 				if rwErr != nil {
+					batch.Abort()
+					if errors.Is(rwErr, ErrHLSProxyBudgetExceeded) {
+						http.Error(w, "upstream HLS playlist references too many segments", http.StatusBadGateway)
+						return
+					}
 					http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
+					return
+				}
+				if cErr := batch.Commit(); cErr != nil {
+					http.Error(w, "upstream HLS playlist references too many segments", http.StatusBadGateway)
 					return
 				}
 				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -726,21 +882,9 @@ func StartSameOriginHTTPProxyWithOptions(
 		if sniffEOF {
 			return
 		}
-		buf := make([]byte, 32*1024)
-		for {
-			n, rErr := resp.Body.Read(buf)
-			if n > 0 {
-				if _, wErr := w.Write(buf[:n]); wErr != nil {
-					return
-				}
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
-			if rErr != nil {
-				return
-			}
-		}
+		buf := getProxyCopyBuf()
+		defer proxyCopyBufPool.Put(buf)
+		_, _ = io.CopyBuffer(hlsFlushWriter{w: w, flusher: flusher}, resp.Body, *buf)
 	})
 
 	srv := &http.Server{

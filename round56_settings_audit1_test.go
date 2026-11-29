@@ -124,7 +124,7 @@ func TestRound56SettingsAudit1_SubBgOpacityZeroPersistsAndLegacyDefaults(t *test
 		t.Fatalf("restarted app subBgOpacity = %v, want 0", a2.settings.subBgOpacity)
 	}
 
-	// 3. Legacy JSON omitting subBgOpacity defaults to 0.74 (both empty DTO and store startup).
+	// 3. Legacy JSON omitting subBgOpacity defaults to 1.0 (APTV Ch. 13.1).
 	var zeroDTO persistedSettingsDTO
 	if err := json.Unmarshal([]byte(`{"appearance":"深色"}`), &zeroDTO); err != nil {
 		t.Fatalf("unmarshal legacy JSON: %v", err)
@@ -132,8 +132,8 @@ func TestRound56SettingsAudit1_SubBgOpacityZeroPersistsAndLegacyDefaults(t *test
 	if zeroDTO.SubBgOpacity != nil {
 		t.Fatalf("expected nil SubBgOpacity for legacy JSON, got %v", *zeroDTO.SubBgOpacity)
 	}
-	if got := zeroDTO.toSettings().subBgOpacity; got != 0.74 {
-		t.Fatalf("legacy zeroDTO.toSettings().subBgOpacity = %v, want 0.74", got)
+	if got := zeroDTO.toSettings().subBgOpacity; got != 1 {
+		t.Fatalf("legacy zeroDTO.toSettings().subBgOpacity = %v, want 1", got)
 	}
 
 	stLegacy := openMemoryStore(t)
@@ -142,8 +142,8 @@ func TestRound56SettingsAudit1_SubBgOpacityZeroPersistsAndLegacyDefaults(t *test
 	}
 	aLegacy := newAppWithStore(stLegacy)
 	defer aLegacy.shutdown()
-	if aLegacy.settings.subBgOpacity != 0.74 {
-		t.Fatalf("legacy startup subBgOpacity = %v, want 0.74", aLegacy.settings.subBgOpacity)
+	if aLegacy.settings.subBgOpacity != 1 {
+		t.Fatalf("legacy startup subBgOpacity = %v, want 1", aLegacy.settings.subBgOpacity)
 	}
 
 	// 4. NaN / Inf / out-of-range pointer values sanitize safely.
@@ -151,11 +151,11 @@ func TestRound56SettingsAudit1_SubBgOpacityZeroPersistsAndLegacyDefaults(t *test
 	infVal := math.Inf(1)
 	negVal := -0.5
 	overVal := 1.8
-	if got := (persistedSettingsDTO{SubBgOpacity: &nanVal}).toSettings().subBgOpacity; got != 0.74 {
-		t.Fatalf("NaN subBgOpacity = %v, want 0.74", got)
+	if got := (persistedSettingsDTO{SubBgOpacity: &nanVal}).toSettings().subBgOpacity; got != 1 {
+		t.Fatalf("NaN subBgOpacity = %v, want 1", got)
 	}
-	if got := (persistedSettingsDTO{SubBgOpacity: &infVal}).toSettings().subBgOpacity; got != 0.74 {
-		t.Fatalf("+Inf subBgOpacity = %v, want 0.74", got)
+	if got := (persistedSettingsDTO{SubBgOpacity: &infVal}).toSettings().subBgOpacity; got != 1 {
+		t.Fatalf("+Inf subBgOpacity = %v, want 1", got)
 	}
 	if got := (persistedSettingsDTO{SubBgOpacity: &negVal}).toSettings().subBgOpacity; got != 0 {
 		t.Fatalf("negative subBgOpacity = %v, want 0", got)
@@ -496,12 +496,27 @@ func TestRound56SettingsAudit1_LiveSyncGaps(t *testing.T) {
 		a.settings.homePodMode = false
 		prevLoadReqID := a.player.loadReqID
 
-		a.settingsCategoryID = "video"
+		a.settingsCategoryID = "lab"
 		v := ui.NewTester(a.settingsWindowView, 840, 1280)
 		v.Frame()
 
 		if err := v.Click("切换 HomePod 模式"); err != nil {
 			t.Fatalf("toggle HomePod mode: %v", err)
+		}
+		// Round 58: a guarded toggle only requests the change while a stream is live;
+		// nothing is applied until the user confirms in the dialog.
+		v.Frame()
+		if a.settings.homePodMode {
+			t.Fatal("homePodMode must stay off until the confirmation is accepted")
+		}
+		if a.player.loadReqID != prevLoadReqID {
+			t.Fatalf("unconfirmed homePodMode must not restart playback: loadReqID=%d prev=%d", a.player.loadReqID, prevLoadReqID)
+		}
+		if !v.HasText("开启 HomePod 模式？") || !v.HasText("确认开启") {
+			t.Fatalf("expected the HomePod confirmation dialog, texts=%q", v.Texts())
+		}
+		if err := v.Click("确认开启"); err != nil {
+			t.Fatalf("confirm HomePod mode: %v", err)
 		}
 		if !a.settings.homePodMode {
 			t.Fatal("expected homePodMode to become true")

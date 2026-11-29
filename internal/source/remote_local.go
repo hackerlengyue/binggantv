@@ -62,7 +62,9 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	// Only a complete 200 OK body may replace the stored playlist: a 206 Partial Content
+	// range response would parse as a valid but truncated M3U and silently drop channels.
+	if resp.StatusCode != http.StatusOK {
 		return nil, &model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: resp.StatusCode}
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {

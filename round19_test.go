@@ -15,6 +15,7 @@ import (
 	"kankan/internal/dlna"
 	"kankan/internal/epg"
 	"kankan/internal/model"
+	"kankan/internal/source"
 )
 
 func TestRound19StalkerSnapshotHeaderIsolation(t *testing.T) {
@@ -71,15 +72,22 @@ func TestRound19StalkerSnapshotHeaderIsolation(t *testing.T) {
 func TestRound19DeepLinkGlobalHeaderIsolation(t *testing.T) {
 	received := make(chan string, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received <- r.Header.Get("Authorization")
+		select {
+		case received <- r.Header.Get("Authorization"):
+		default:
+		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		_, _ = fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n")
 	}))
 	defer upstream.Close()
 
 	a := newAppWithStore(openMemoryStore(t))
-	defer a.relaySrv.Close()
+	defer a.shutdown()
+	defer a.closePlayerSession()
 	a.enableAutoProbes = true
+	// Use System-first ("自动 1") so the fixture tests HLS preflight header isolation
+	// without spawning an FFmpeg transmuxer against the synthetic segment.ts playlist.
+	a.settings.defaultPlayer = "自动 1"
 	a.settings.enableEPG = false
 	a.settings.hlsVariantPreselect = true
 	a.settings.useSystemHTTPProxy = false
@@ -120,21 +128,22 @@ func TestRound19EPGSystemProxyBypassCacheIsolation(t *testing.T) {
 	}
 	t.Setenv("HTTP_PROXY", proxy.URL)
 
-	old := http.DefaultTransport
-	tr := old.(*http.Transport).Clone()
+	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if addr == "guide.test:80" {
 			addr = direct.Listener.Addr().String()
 		}
 		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
-	http.DefaultTransport = tr
-	defer func() {
-		http.DefaultTransport = old
-		tr.CloseIdleConnections()
-	}()
+	tr.Proxy = source.SystemProxyDynamic
+	defer tr.CloseIdleConnections()
 
 	a := newAppWithStore(openMemoryStore(t))
+	defer a.shutdown()
+	// Source clients share a pooled transport cloned once at package init, so a
+	// later http.DefaultTransport swap never reaches them; hand the app this
+	// test's transport directly (same dynamic system-proxy policy, fake dialer).
+	a.httpClient = &http.Client{Transport: tr}
 	a.settings.useSystemHTTPProxy = true
 	a.epgMgr = epg.NewManager(t.TempDir(), time.Hour)
 	ch := model.Channel{model.KeyName: "News", model.KeyTvgID: "c", model.KeyURL: "http://stream.test/live"}

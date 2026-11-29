@@ -1,0 +1,109 @@
+// Package appleplayer provides the macOS native playback engine backed by
+// KSPlayer (in-process FFmpeg + VideoToolbox + Metal) and full AVFoundation
+// AVPlayer (with Picture-in-Picture, AirPlay, AVPlayerItemAccessLog stats, and
+// native track selection), mirroring APTV's macOS VideoPlayer stack.
+//
+// On non-macOS platforms, NewPlayer returns errors.ErrUnsupported so the app
+// compiles cleanly everywhere with CGO_ENABLED=0 and routes Linux/Windows to
+// the unified libmpv backend.
+package appleplayer
+
+import (
+	"io"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/native"
+	"github.com/egoist/mygo/ui"
+)
+
+// OpenRequest configures one media load on the native macOS player.
+type OpenRequest struct {
+	URL                   string
+	Engine                string // "auto1" (KSPlayer->AVPlayer), "auto2" (AVPlayer->KSPlayer), "ksplayer", "avplayer"
+	UserAgent             string
+	Referer               string
+	Headers               map[string]string
+	HardwareDecode        bool
+	SecondOpen            bool
+	MiniBufferSec         float64
+	AutoDeinterlace       bool
+	DeinterlaceDoubleRate bool
+	RTSPOverTCP           bool
+	AudioDelayMs          int
+	QualityEnhance        bool
+	FrameInterp           bool
+	AspectMode            int // 0=contain/auto, 1=16:9, 2=cover/fill, 3=4:3
+	AutoPlay              bool
+	Volume                float64
+	Muted                 bool
+	Rate                  float64
+}
+
+// TrackInfo describes one live audio or embedded subtitle track exposed by the
+// active player engine.
+type TrackInfo struct {
+	ID            int
+	Name          string
+	Language      string
+	Codec         string
+	Channels      int
+	SampleRate    int
+	ChannelLayout string
+	Selected      bool
+}
+
+// PlayerSnapshot is the live state and telemetry pushed from Swift to Go.
+type PlayerSnapshot struct {
+	State             string // "idle", "loading", "buffering", "ready", "playing", "paused", "ended", "failed"
+	ActiveEngine      string // "ksplayer" or "avplayer"
+	Error             string
+	PositionSec       float64
+	DurationSec       float64
+	BufferingProgress float64 // 0..100
+	Width             int
+	Height            int
+	FPS               float64
+	BitrateBps        int64
+	BytesRead         int64
+	DroppedFrames     int
+	VideoCodec        string
+	AudioCodec        string
+	AudioChannels     int
+	AudioSampleRate   int
+	AudioLayout       string
+	HardwareDecode    bool
+	PiPActive         bool
+	PiPSupported      bool
+	AudioTracks       []TrackInfo
+	SubtitleTracks    []TrackInfo
+	DynamicRange      string // "SDR", "HDR10", "HLG", "Dolby Vision", or "" when unknown
+	HTTPStatus        int    // last HTTP status seen opening the stream, 0 when unknown
+}
+
+// Player is a macOS NSView-backed dual-engine video player (KSPlayer + AVPlayer).
+//
+//mygo:native
+type Player interface {
+	native.View
+	io.Closer
+
+	Open(req OpenRequest) error
+	Play()
+	Pause()
+	Stop()
+	Seek(posSec float64)
+	SetVolume(v float64)
+	SetMuted(m bool)
+	SetRate(r float64)
+	SetAspectMode(mode int)
+	SetAudioDelayMs(ms int)
+	SelectAudioTrack(trackID int)
+	SelectSubtitleTrack(trackID int)
+	SetQualityEnhance(enabled bool)
+	SetFrameInterp(enabled bool)
+	TogglePictureInPicture() error
+	ShowAirPlayPicker(win *mygo.Window, rect ui.Rect)
+	SetChromeHidden(hidden bool)
+	Snapshot() PlayerSnapshot
+	OnUpdate(fn func(PlayerSnapshot)) io.Closer
+}

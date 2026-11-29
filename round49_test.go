@@ -255,6 +255,9 @@ func TestRound49LegacySplitFusionHistoryKeepsTheAudioIdentity(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := raw.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
 	st, err = store.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +327,7 @@ func TestRound49SplitFusionAudioFailureStopsBothTracks(t *testing.T) {
 				},
 			}
 			t.Cleanup(a.closePlayerSession)
-			a.settings.defaultPlayer = "自动 1"
+			a.settings.defaultPlayer = "系统播放器"
 			a.settings.playTimeout = 2
 			ch := model.Channel{
 				model.KeyName: "demo-a", model.KeyURL: tc.video,

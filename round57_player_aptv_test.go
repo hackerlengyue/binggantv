@@ -63,7 +63,6 @@ func TestRound57AudioOnlyNoVideoEscalation(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.settings.defaultPlayer = "自动 1"
 	a.disableVideoOpen = true
-	a.dispatchFn = func(fn func()) { fn() }
 
 	ch := model.Channel{model.KeyName: "CCTV1综合", model.KeyURL: "http://8.137.121.66:20241/608807420"}
 	alt := model.Channel{model.KeyName: "CCTV1综合", model.KeyURL: "http://backup.example.test/cctv1.m3u8"}
@@ -160,7 +159,7 @@ func TestRound57AudioOnlyNoVideoEscalation(t *testing.T) {
 		t.Fatalf("expected catchup to exit cleanly to live and clear video without crashing, lookback=%+v video=%v", a.player.lookback, a.player.video)
 	}
 
-	// P2 #6: Auto 2 reverse fallback to system clears triedEnhancedFallback/triedCompatTranscode so it doesn't repeat compat FFmpeg.
+	// P2 #6: Auto 2 (Enhanced→System) fallback to system clears triedEnhancedFallback/triedCompatTranscode so it doesn't repeat compat FFmpeg.
 	a.settings.defaultPlayer = "自动 2"
 	a.resetPlaybackFallbackState()
 	a.player.triedEnhancedFallback = true
@@ -169,11 +168,11 @@ func TestRound57AudioOnlyNoVideoEscalation(t *testing.T) {
 	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls"}
 	a.handlePlaybackFailure(a.player.loadReqID)
 	if !a.player.triedSystemFallback || a.player.triedEnhancedFallback || a.player.triedCompatTranscode || !a.player.compatTranscodeExhausted {
-		t.Fatalf("Auto 2 system fallback flags mismatch: sys=%t enh=%t compat=%t exhausted=%t",
+		t.Fatalf("Auto 1 system fallback flags mismatch: sys=%t enh=%t compat=%t exhausted=%t",
 			a.player.triedSystemFallback, a.player.triedEnhancedFallback, a.player.triedCompatTranscode, a.player.compatTranscodeExhausted)
 	}
 
-	// Follow-up P2: Auto 2 after Step 0b without prior compat escalates to compat H.264 (not system again),
+	// Follow-up P2: Auto 1 after Step 0 without prior compat escalates to compat H.264 (not plain Enhanced again),
 	// and explicit "Retry with Enhanced Engine" button overrides system fallback cleanly.
 	a.resetPlaybackFallbackState()
 	a.player.triedSystemFallback = true
@@ -181,20 +180,23 @@ func TestRound57AudioOnlyNoVideoEscalation(t *testing.T) {
 	a.player.relaySess = &player.Session{RelayMode: "hls-proxy"}
 	a.handleNoVideoFrameEscalation(a.player.loadReqID, "检测到仅音频无画面")
 	if !a.player.triedEnhancedFallback || !a.player.triedCompatTranscode {
-		t.Fatalf("Auto 2 post-system watchdog did not escalate to compat transcode: enh=%t compat=%t",
+		t.Fatalf("Auto 1 post-system watchdog did not escalate to compat transcode: enh=%t compat=%t",
 			a.player.triedEnhancedFallback, a.player.triedCompatTranscode)
 	}
-	// Clicking "用增强引擎重试" after Auto 2 system fallback must NOT stay in system fallback mode.
+	// The minimal error view keeps a single reconnect pill; "用增强引擎重试"
+	// lives in the canvas context menu (APTV Ch. 7.8). Choosing it after Auto 1
+	// system fallback must NOT stay in system fallback mode.
 	a.resetPlaybackFallbackState()
 	a.player.triedSystemFallback = true
 	a.player.loadErr = "播放失败"
 	a.player.video = nil
 	view.Frame()
-	if err := view.Click("用增强引擎重试"); err != nil {
-		t.Fatalf("click retry-enhanced: %v", err)
+	view.RightClickAt(80, 300)
+	if err := view.ChooseMenuItem("用增强引擎重试"); err != nil {
+		t.Fatalf("choose retry-enhanced: %v", err)
 	}
 	if !a.player.triedEnhancedFallback || !a.player.triedCompatTranscode {
-		t.Fatalf("Retry with Enhanced Engine left Auto 2 on system path: enh=%t compat=%t",
+		t.Fatalf("Retry with Enhanced Engine left Auto 1 on system path: enh=%t compat=%t",
 			a.player.triedEnhancedFallback, a.player.triedCompatTranscode)
 	}
 }
@@ -337,7 +339,7 @@ func TestRound57APTVPlayerLayoutAndScreenshots(t *testing.T) {
 	// 2. Companion Windows (Info, EPG, Cast) in Light mode.
 	infoView := ui.NewTester(a.playerInfoWindowView, 380, 580)
 	infoView.Frame()
-	for _, want := range []string{"Audit Alpha", "视频信息 1", "音频信息 1", "H264", "AAC"} {
+	for _, want := range []string{"Audit Alpha", "视频信息 1", "音频信息 1", "H.264", "AAC"} {
 		if !infoView.HasText(want) {
 			t.Fatalf("Info companion window missing %q; texts=%q", want, infoView.Texts())
 		}

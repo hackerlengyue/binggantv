@@ -1,0 +1,986 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"sync/atomic"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"kankan/internal/i18n"
+	"kankan/internal/model"
+	"kankan/internal/player"
+)
+
+// splitNativeTestApp builds an app whose split window is allowed to use the
+// in-process native engine: the headless video-open guard is lifted and auto
+// probes mark the UI as live, as a real window manager does.
+func splitNativeTestApp(t *testing.T) *app {
+	t.Helper()
+	a := newApp()
+	t.Cleanup(a.shutdown)
+	t.Cleanup(a.closeSplitRuntime)
+	a.settings.language = "简体中文"
+	a.settings.splitLayoutMode = "grid"
+	a.disableVideoOpen = false
+	a.enableAutoProbes = true
+	return a
+}
+
+// splitNativeTestChannel builds a uniquely named live channel for slot tests.
+func splitNativeTestChannel(name string, n int) model.Channel {
+	ch := model.Channel{
+		model.KeyName:       name,
+		model.KeyURL:        fmt.Sprintf("http://example.test/split-native/%d.m3u8", n),
+		model.KeyGroupTitle: "原生分屏测试",
+	}
+	ch.EnsureKey()
+	return ch
+}
+
+// installSplitNativeConstructor replaces the platform engine constructor for
+// one test and restores it afterwards.
+func installSplitNativeConstructor(t *testing.T, fn func() (nativePlayerSurface, error)) {
+	t.Helper()
+	prev := newNativePlayerSurface
+	newNativePlayerSurface = fn
+	t.Cleanup(func() { newNativePlayerSurface = prev })
+}
+
+// The fake surface records its state behind mu; these accessors keep the
+// native split tests race-free when they read what the UI thread wrote.
+
+func splitNativeFakeOpen(f *fakeNativePlayerSurface) player.BackendOpenRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.openReq
+}
+
+func splitNativeFakeMuted(f *fakeNativePlayerSurface) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.muted
+}
+
+func splitNativeFakeVolume(f *fakeNativePlayerSurface) float64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.volume
+}
+
+func splitNativeFakeClosed(f *fakeNativePlayerSurface) (closed, stopped bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed, f.stopped
+}
+
+func splitNativeFakeListeners(f *fakeNativePlayerSurface) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.listeners)
+}
+
+func splitNativeFakeRenders(f *fakeNativePlayerSurface) []fakeRenderCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeRenderCall(nil), f.renders...)
+}
+
+// TestSplitNativeTileOpensInProcessSurface covers the happy path: an eligible
+// live tile opens on the platform engine with the channel's HTTP identity and
+// the window's transport/decode switches, renders through the surface, and
+// never starts a relay session. The request itself comes from the shared APTV
+// Ch. 7.1 policy, so HomePod audio advance, the buffer clamp, and the main
+// player's rate all land on the tile exactly as they do in the single player.
+func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
+	a := splitNativeTestApp(t)
+	fake := newFakeNativePlayerSurface("test-native")
+	constructed := 0
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		constructed++
+		return fake, nil
+	})
+
+	a.settings.defaultPlayer = "自动 2"
+	a.settings.hardwareDecode = true
+	a.settings.secondOpen = true
+	a.settings.autoDeinterlace = true
+	a.settings.deinterlaceDoubleRate = true
+	a.settings.rtspOverTCP = true
+	a.settings.defaultAspect = "16:9"
+	a.settings.homePodMode = true
+	a.settings.miniBufferTime = 42 // beyond the policy's 10s ceiling
+	a.player.volume = 0.35
+	a.player.rateIdx = 4 // rateValues[4] = 1.5
+	a.player.audioOffsetM = 260
+	a.player.qualityEnhance = true
+	a.player.frameInterp = true
+
+	ch := splitNativeTestChannel("原生分屏一台", 1)
+	ch[model.KeyHTTPUserAgent] = "KankanNative/9.9"
+	ch[model.KeyHTTPReferrer] = "http://portal.test/"
+	// A cross-origin-safe header rides the direct native open; an origin-scoped
+	// credential would instead keep the tile on the relay (see the eligibility
+	// test), since split tiles have no native loopback proxy.
+	ch[model.KeyHTTPHeader] = "Accept-Language: zh-CN"
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, ch)
+
+	s := a.splitState()
+	slot := &s.slots[0]
+	if constructed != 1 {
+		t.Fatalf("native constructor called %d times, want 1", constructed)
+	}
+	if slot.nativeSurf != fake {
+		t.Fatalf("slot native surface = %#v, want the fake", slot.nativeSurf)
+	}
+	if slot.nativeUnsub == nil {
+		t.Fatal("native surface subscription was not kept")
+	}
+	if slot.vp != nil || slot.relaySess != nil {
+		t.Fatal("a native tile must not open the relay + ui/video pipeline")
+	}
+	if slot.loading || slot.errMsg != "" {
+		t.Fatalf("native tile state = loading:%t err:%q, want a live tile", slot.loading, slot.errMsg)
+	}
+
+	req := splitNativeFakeOpen(fake)
+	if req.URL != ch.URL() {
+		t.Fatalf("Open URL = %q, want %q", req.URL, ch.URL())
+	}
+	// 自动 2 starts on full AVPlayer, which has no audio-delay control; the
+	// shared engine policy upgrades it to KSPlayer whenever the channel carries
+	// a nonzero delay (here HomePod mode's -200ms over the saved 260ms).
+	if req.Engine != player.EngineKSPlayer {
+		t.Fatalf("Open engine = %q, want %q", req.Engine, player.EngineKSPlayer)
+	}
+	if req.UserAgent != "KankanNative/9.9" {
+		t.Fatalf("Open User-Agent = %q, want the channel UA", req.UserAgent)
+	}
+	if req.Referer != "http://portal.test/" {
+		t.Fatalf("Open Referer = %q, want the channel referer", req.Referer)
+	}
+	if req.Headers["Accept-Language"] != "zh-CN" {
+		t.Fatalf("Open headers = %#v, want Accept-Language: zh-CN", req.Headers)
+	}
+	if !req.HardwareDecode || !req.SecondOpen || !req.AutoDeinterlace ||
+		!req.DeinterlaceDoubleRate || !req.RTSPOverTCP {
+		t.Fatalf("transport/decode switches not forwarded: %+v", req)
+	}
+	if !req.AutoPlay {
+		t.Fatal("a native split tile must auto-play on open")
+	}
+	if req.Muted {
+		t.Fatal("the audio-focus tile must open unmuted")
+	}
+	if req.AspectMode != 1 {
+		t.Fatalf("Open AspectMode = %d, want 1 for 16:9", req.AspectMode)
+	}
+	if req.Volume != 0.35 {
+		t.Fatalf("Open volume = %v, want the main player's 0.35", req.Volume)
+	}
+	if req.Rate != 1.5 {
+		t.Fatalf("Open rate = %v, want the main player's 1.5", req.Rate)
+	}
+	if req.AudioDelayMs != 60 {
+		t.Fatalf("Open audio delay = %d, want 60 (saved 260ms with HomePod's -200ms)", req.AudioDelayMs)
+	}
+	if req.MiniBufferSec != 10 {
+		t.Fatalf("Open mini buffer = %v, want the policy's 10s clamp", req.MiniBufferSec)
+	}
+	if !req.QualityEnhance || !req.FrameInterp {
+		t.Fatalf("video filters not forwarded: %+v", req)
+	}
+	if got := splitNativeFakeVolume(fake); got != 0.35 {
+		t.Fatalf("audio focus volume = %v, want 0.35", got)
+	}
+	if splitNativeFakeMuted(fake) {
+		t.Fatal("the audio-focus tile must be unmuted after audio focus is applied")
+	}
+
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view.Frame()
+	rendered := false
+	for _, call := range splitNativeFakeRenders(fake) {
+		if call.key == "sp-native-0" && call.aspectIdx == 1 {
+			rendered = true
+			break
+		}
+	}
+	if !rendered {
+		t.Fatalf("tile did not render through the native surface: %#v", splitNativeFakeRenders(fake))
+	}
+}
+
+// TestSplitNativeAudioFocusMuteAndVolume covers audio focus across several
+// native tiles: exactly the focus slot is audible, global mute silences every
+// tile, and the state follows a swap because the surface travels with its slot.
+func TestSplitNativeAudioFocusMuteAndVolume(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.player.volume = 0.6
+	var fakes []*fakeNativePlayerSurface
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		f := newFakeNativePlayerSurface("test-native")
+		fakes = append(fakes, f)
+		return f, nil
+	})
+
+	cfg := a.activeConfig()
+	for i := 0; i < 3; i++ {
+		a.assignSplitSlotChannel(i, cfg.ID, splitNativeTestChannel(fmt.Sprintf("原生分屏%d", i+1), i+1))
+	}
+	if len(fakes) != 3 {
+		t.Fatalf("native surfaces created = %d, want 3", len(fakes))
+	}
+	s := a.splitState()
+	if s.activeSlot != 2 {
+		t.Fatalf("activeSlot after assigning three tiles = %d, want 2", s.activeSlot)
+	}
+	for i := 0; i < 3; i++ {
+		wantMuted := i != 2
+		if got := splitNativeFakeMuted(fakes[i]); got != wantMuted {
+			t.Fatalf("tile %d muted = %v, want %v", i+1, got, wantMuted)
+		}
+		if got := splitNativeFakeVolume(fakes[i]); got != 0.6 {
+			t.Fatalf("tile %d volume = %v, want 0.6", i+1, got)
+		}
+	}
+
+	// Focusing another tile silences the previous one.
+	a.focusSplitSlot(0)
+	if s.activeSlot != 0 {
+		t.Fatalf("activeSlot after focus = %d, want 0", s.activeSlot)
+	}
+	if splitNativeFakeMuted(fakes[0]) {
+		t.Fatal("the focused tile must be unmuted")
+	}
+	for i := 1; i < 3; i++ {
+		if !splitNativeFakeMuted(fakes[i]) {
+			t.Fatalf("tile %d must be muted while tile 1 has audio focus", i+1)
+		}
+	}
+
+	// Global mute silences every tile; unmuting restores only the focus tile.
+	a.toggleSplitGlobalMute()
+	for i := 0; i < 3; i++ {
+		if !splitNativeFakeMuted(fakes[i]) {
+			t.Fatalf("tile %d must be muted under global mute", i+1)
+		}
+	}
+	a.toggleSplitGlobalMute()
+	if splitNativeFakeMuted(fakes[0]) {
+		t.Fatal("the focus tile must be audible again after global unmute")
+	}
+	for i := 1; i < 3; i++ {
+		if !splitNativeFakeMuted(fakes[i]) {
+			t.Fatalf("tile %d must stay muted after global unmute", i+1)
+		}
+	}
+
+	// Swapping with the primary view moves the surface and its audio focus.
+	a.swapSplitSlotWithMain(1)
+	if s.slots[0].nativeSurf != fakes[1] || s.slots[1].nativeSurf != fakes[0] {
+		t.Fatal("swap must move each native surface with its slot")
+	}
+	if s.activeSlot != 0 {
+		t.Fatalf("activeSlot after swap = %d, want 0", s.activeSlot)
+	}
+	if splitNativeFakeMuted(fakes[1]) {
+		t.Fatal("the swapped-in primary tile must be audible")
+	}
+	if !splitNativeFakeMuted(fakes[0]) || !splitNativeFakeMuted(fakes[2]) {
+		t.Fatal("the other tiles must stay muted after the swap")
+	}
+}
+
+// TestSplitNativeTeardownStopsClosesAndUnsubscribes covers every teardown
+// path: closing one tile and closing the whole window both unsubscribe,
+// stop and close the surface.
+func TestSplitNativeTeardownStopsClosesAndUnsubscribes(t *testing.T) {
+	a := splitNativeTestApp(t)
+	var fakes []*fakeNativePlayerSurface
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		f := newFakeNativePlayerSurface("test-native")
+		fakes = append(fakes, f)
+		return f, nil
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("原生分屏一台", 11))
+	a.assignSplitSlotChannel(1, cfg.ID, splitNativeTestChannel("原生分屏二台", 12))
+	if len(fakes) != 2 {
+		t.Fatalf("native surfaces created = %d, want 2", len(fakes))
+	}
+	for i, f := range fakes {
+		if got := splitNativeFakeListeners(f); got != 1 {
+			t.Fatalf("tile %d listeners = %d, want 1", i+1, got)
+		}
+	}
+
+	// Telemetry pushed by the engine lands on the owning slot.
+	fakes[0].emit(player.BackendSnapshot{State: "playing", PositionSec: 12, Width: 1920, Height: 1080})
+	s := a.splitState()
+	if snap := s.slots[0].nativeSnap; snap.State != "playing" || snap.PositionSec != 12 || snap.Width != 1920 {
+		t.Fatalf("native snapshot not applied: %#v", snap)
+	}
+
+	// Closing one tile releases only that surface.
+	a.closeSplitSlot(0)
+	s = a.splitState()
+	closed, stopped := splitNativeFakeClosed(fakes[0])
+	if !closed || !stopped {
+		t.Fatalf("closed tile surface = closed:%t stopped:%t, want both", closed, stopped)
+	}
+	if got := splitNativeFakeListeners(fakes[0]); got != 0 {
+		t.Fatalf("closed tile listeners = %d, want 0", got)
+	}
+	if s.slots[0].nativeSurf != nil || s.slots[0].nativeUnsub != nil {
+		t.Fatal("closed tile still holds its native surface or subscription")
+	}
+	if !reflect.DeepEqual(s.slots[0].nativeSnap, player.BackendSnapshot{}) {
+		t.Fatalf("closed tile kept stale telemetry: %#v", s.slots[0].nativeSnap)
+	}
+	if closed, _ := splitNativeFakeClosed(fakes[1]); closed {
+		t.Fatal("closing one tile must leave the other surface open")
+	}
+
+	// A late snapshot from the closed surface is ignored rather than panicking.
+	fakes[0].emit(player.BackendSnapshot{State: "failed", Error: "late"})
+
+	// Closing the window releases the remaining surface and drops the runtime.
+	a.closeSplitRuntime()
+	closed, stopped = splitNativeFakeClosed(fakes[1])
+	if !closed || !stopped {
+		t.Fatalf("window teardown surface = closed:%t stopped:%t, want both", closed, stopped)
+	}
+	if got := splitNativeFakeListeners(fakes[1]); got != 0 {
+		t.Fatalf("window teardown listeners = %d, want 0", got)
+	}
+	if a.splitWindowOpen() {
+		t.Fatal("closeSplitRuntime must drop the split runtime")
+	}
+}
+
+// TestSplitNativeFallsBackWhenSurfaceUnavailable covers the graceful fallback:
+// both a constructor error (errors.ErrUnsupported on platforms without an
+// engine) and an Open error leave the tile to the existing relay pipeline, with
+// the failed surface closed and no native state attached.
+func TestSplitNativeFallsBackWhenSurfaceUnavailable(t *testing.T) {
+	t.Run("constructor unsupported", func(t *testing.T) {
+		a := splitNativeTestApp(t)
+		calls := 0
+		installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+			calls++
+			return nil, errors.ErrUnsupported
+		})
+		// A nil relay makes the relay fallback stop before touching the network,
+		// so its own error proves the fallback branch ran.
+		a.relaySrv = nil
+
+		cfg := a.activeConfig()
+		a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("不支持频道", 21))
+
+		s := a.splitState()
+		slot := &s.slots[0]
+		if calls != 1 {
+			t.Fatalf("native constructor calls = %d, want 1", calls)
+		}
+		if slot.nativeSurf != nil || slot.nativeUnsub != nil {
+			t.Fatal("an unsupported surface must not attach to the slot")
+		}
+		if slot.loading {
+			t.Fatal("the failed native attempt must fall through to the relay error path")
+		}
+		if want := i18n.T(a.settings.language, "播放运行时未就绪"); slot.errMsg != want {
+			t.Fatalf("fallback error = %q, want %q", slot.errMsg, want)
+		}
+	})
+
+	t.Run("open error", func(t *testing.T) {
+		a := splitNativeTestApp(t)
+		fake := newFakeNativePlayerSurface("test-native")
+		fake.openErr = errors.New("open boom")
+		installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+			return fake, nil
+		})
+		a.relaySrv = nil
+
+		cfg := a.activeConfig()
+		a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("打开失败频道", 22))
+
+		s := a.splitState()
+		slot := &s.slots[0]
+		if slot.nativeSurf != nil || slot.nativeUnsub != nil {
+			t.Fatal("a surface whose Open failed must not attach to the slot")
+		}
+		if closed, _ := splitNativeFakeClosed(fake); !closed {
+			t.Fatal("a surface whose Open failed must be closed, not leaked")
+		}
+		if want := i18n.T(a.settings.language, "播放运行时未就绪"); slot.errMsg != want {
+			t.Fatalf("fallback error = %q, want %q", slot.errMsg, want)
+		}
+	})
+}
+
+// TestSplitNativeAsyncFailureFallsBackToRelayOnce covers the asynchronous
+// decode failure: a "failed" snapshot releases the native surface and restarts
+// the tile exactly once on the relay + ui/video pipeline. Late failure reports
+// are no-ops, and loading another channel gives the new stream its own native
+// attempt, so a broken engine can never loop playback between engines.
+func TestSplitNativeAsyncFailureFallsBackToRelayOnce(t *testing.T) {
+	a := splitNativeTestApp(t)
+	var fakes []*fakeNativePlayerSurface
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		f := newFakeNativePlayerSurface("test-native")
+		fakes = append(fakes, f)
+		return f, nil
+	})
+	// No relay runtime: the fallback's relay start stops before touching the
+	// network and reports its own error, proving the legacy path ran.
+	a.relaySrv = nil
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("异步失败频道", 71))
+	if len(fakes) != 1 {
+		t.Fatalf("native surfaces created = %d, want 1", len(fakes))
+	}
+	fake := fakes[0]
+
+	s := a.splitState()
+	slot := &s.slots[0]
+	if slot.nativeSurf != fake {
+		t.Fatal("test setup: the tile did not open natively")
+	}
+	nativeStartID, winGen := slot.startID, s.windowGen
+
+	fake.emit(player.BackendSnapshot{State: "failed", Error: "decoder rejected the stream"})
+
+	if !slot.nativeFallbackToRelay {
+		t.Fatal("a failed native snapshot must mark the tile as relay-backed")
+	}
+	if slot.nativeSurf != nil || slot.nativeUnsub != nil {
+		t.Fatal("the failed native surface must be released")
+	}
+	if closed, stopped := splitNativeFakeClosed(fake); !closed || !stopped {
+		t.Fatalf("failed surface = closed:%t stopped:%t, want both", closed, stopped)
+	}
+	if got := splitNativeFakeListeners(fake); got != 0 {
+		t.Fatalf("failed surface listeners = %d, want 0", got)
+	}
+	if len(fakes) != 1 {
+		t.Fatalf("native surfaces created = %d, want 1: the fallback must not reopen the engine", len(fakes))
+	}
+	if want := i18n.T(a.settings.language, "播放运行时未就绪"); slot.errMsg != want {
+		t.Fatalf("fallback result = %q, want the relay path's %q", slot.errMsg, want)
+	}
+	if slot.loading {
+		t.Fatal("the failed tile must not keep loading")
+	}
+
+	// A late duplicate — queued before the release or replayed by the engine —
+	// must not restart anything or overwrite the tile's state.
+	a.applySplitNativeSnapshot(nativeStartID, winGen, fake, player.BackendSnapshot{State: "failed", Error: "late duplicate"})
+	fake.emit(player.BackendSnapshot{State: "failed", Error: "late duplicate"})
+	if len(fakes) != 1 {
+		t.Fatalf("late failure created %d surfaces, want 1", len(fakes))
+	}
+	if slot.errMsg != i18n.T(a.settings.language, "播放运行时未就绪") {
+		t.Fatalf("late failure overwrote the tile state: %q", slot.errMsg)
+	}
+	if slot.nativeSurf != nil {
+		t.Fatal("late failure reopened a native surface")
+	}
+
+	// Assigning another channel is a new load: the fallback state resets and the
+	// new stream gets its own native attempt. The failed surface was closed by
+	// the fallback, so a fresh one is built; a healthy tile instead reuses its
+	// warm surface (see TestSplitNativeWarmSurfaceReuseOnChannelChange).
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("异步失败频道二", 72))
+	if len(fakes) != 2 {
+		t.Fatalf("native surfaces after a channel change = %d, want 2", len(fakes))
+	}
+	slot = &a.splitState().slots[0]
+	if slot.nativeFallbackToRelay {
+		t.Fatal("loading a new channel must clear the native fallback state")
+	}
+	if slot.nativeSurf != fakes[1] {
+		t.Fatal("the new channel must open natively again")
+	}
+	if slot.errMsg != "" || slot.loading {
+		t.Fatalf("new channel state = loading:%t err:%q, want a live tile", slot.loading, slot.errMsg)
+	}
+}
+
+// TestSplitNativeEngineFollowsSurfaceKind pins the APTV Ch. 7.1 engine token
+// through the split tile: a libmpv surface always plans the mpv engine no
+// matter which macOS player preference is set, exactly as the single player.
+func TestSplitNativeEngineFollowsSurfaceKind(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.settings.defaultPlayer = "自动 1"
+	fake := newFakeNativePlayerSurface(backendKindLibmpv)
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		return fake, nil
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("libmpv 分屏频道", 61))
+
+	if got := splitNativeFakeOpen(fake).Engine; got != player.EngineMPV {
+		t.Fatalf("libmpv split Open engine = %q, want %q", got, player.EngineMPV)
+	}
+}
+
+// TestSplitNativeHeadlessSkipsNativeEngine covers the headless-test guard:
+// disableVideoOpen keeps the native engine untouched even when one is available.
+func TestSplitNativeHeadlessSkipsNativeEngine(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.disableVideoOpen = true
+	a.relaySrv = nil
+	calls := 0
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		calls++
+		return newFakeNativePlayerSurface("unexpected"), nil
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("无头频道", 31))
+
+	if calls != 0 {
+		t.Fatalf("native constructor calls = %d, want 0 while disableVideoOpen is set", calls)
+	}
+	s := a.splitState()
+	if s.slots[0].nativeSurf != nil {
+		t.Fatal("headless playback must not attach a native surface")
+	}
+	if want := i18n.T(a.settings.language, "播放运行时未就绪"); s.slots[0].errMsg != want {
+		t.Fatalf("headless fallback error = %q, want %q", s.slots[0].errMsg, want)
+	}
+}
+
+// TestSplitNativeCoalescesSnapshotsOnUIThread covers the OnUpdate bridge: a
+// burst of native telemetry produces one UI dispatch carrying the newest
+// snapshot, and the slot is found by its startup token, not a captured index.
+func TestSplitNativeCoalescesSnapshotsOnUIThread(t *testing.T) {
+	a := splitNativeTestApp(t)
+	fake := newFakeNativePlayerSurface("test-native")
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		return fake, nil
+	})
+	var queued []func()
+	a.dispatchMu.Lock()
+	a.dispatchFn = func(fn func()) { queued = append(queued, fn) }
+	a.dispatchMu.Unlock()
+	t.Cleanup(func() {
+		a.dispatchMu.Lock()
+		a.dispatchFn = nil
+		a.dispatchMu.Unlock()
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("并发分屏频道", 41))
+	if len(queued) != 0 {
+		t.Fatalf("assign queued %d UI updates, want 0", len(queued))
+	}
+
+	fake.emit(player.BackendSnapshot{State: "buffering", BufferingProgress: 10})
+	fake.emit(player.BackendSnapshot{State: "playing", PositionSec: 4})
+	fake.emit(player.BackendSnapshot{State: "playing", PositionSec: 9, Width: 1280, Height: 720})
+
+	if len(queued) != 1 {
+		t.Fatalf("a snapshot burst queued %d UI dispatches, want 1", len(queued))
+	}
+	if snap := a.splitState().slots[0].nativeSnap; snap.State != "" {
+		t.Fatalf("snapshot applied off the UI thread: %#v", snap)
+	}
+
+	queued[0]()
+	snap := a.splitState().slots[0].nativeSnap
+	if snap.State != "playing" || snap.PositionSec != 9 || snap.Width != 1280 || snap.Height != 720 {
+		t.Fatalf("coalesced snapshot = %#v, want the newest one", snap)
+	}
+
+	// A later update dispatches again now that the queue is empty.
+	fake.emit(player.BackendSnapshot{State: "paused"})
+	if len(queued) != 2 {
+		t.Fatalf("UI dispatches after the drain = %d, want 2", len(queued))
+	}
+	queued[1]()
+	if snap := a.splitState().slots[0].nativeSnap; snap.State != "paused" {
+		t.Fatalf("late snapshot = %#v, want paused", snap)
+	}
+}
+
+// TestSplitNativeEligibilityGates pins the conditions that keep a tile on the
+// relay pipeline: headless playback, a non-live UI, a FusionSync pair, a slot
+// that already fell back, and any channel whose HTTP identity the native
+// engines cannot reproduce — a custom proxy, a system-proxy bypass, or
+// origin-scoped credential headers (player.NeedsNativeProxyRelay).
+func TestSplitNativeEligibilityGates(t *testing.T) {
+	a := splitNativeTestApp(t)
+	cfg := a.activeConfig()
+	ch := splitNativeTestChannel("门控频道", 51)
+	eligible := func(candidate model.Channel) bool {
+		return a.splitSlotNativeEligible(&splitSlot{}, cfg, candidate, candidate.URL())
+	}
+	if !eligible(ch) {
+		t.Fatal("a plain live channel must be eligible for the native engine")
+	}
+
+	a.disableVideoOpen = true
+	if eligible(ch) {
+		t.Fatal("disableVideoOpen must keep the native engine out")
+	}
+	a.disableVideoOpen = false
+
+	a.enableAutoProbes = false
+	if eligible(ch) {
+		t.Fatal("a window with no live UI must keep the relay pipeline")
+	}
+	a.enableAutoProbes = true
+
+	fusion := ch.Clone()
+	fusion[model.KeyFusionVideo] = "http://example.test/fusion/video.m3u8"
+	fusion[model.KeyFusionAudio] = "http://example.test/fusion/audio.aac"
+	if !isSplitFusionChannel(fusion) {
+		t.Fatal("test fusion channel is not recognized as FusionSync")
+	}
+	if eligible(fusion) {
+		t.Fatal("a FusionSync pair needs the relay's audio/video fusion")
+	}
+
+	proxied := ch.Clone()
+	proxied[model.KeySOCKS5Proxy] = "127.0.0.1:1080"
+	if eligible(proxied) {
+		t.Fatal("a channel with a custom proxy needs the relay's HTTP client")
+	}
+
+	invalidProxy := ch.Clone()
+	invalidProxy[model.KeySOCKS5Proxy] = "not a valid proxy"
+	if eligible(invalidProxy) {
+		t.Fatal("an invalid proxy configuration must never open natively")
+	}
+
+	// A tile that already left the native engine after an asynchronous failure
+	// stays on the relay: reopening it is how a broken stream would loop.
+	if a.splitSlotNativeEligible(&splitSlot{nativeFallbackToRelay: true}, cfg, ch, ch.URL()) {
+		t.Fatal("a tile that already fell back must not reopen natively")
+	}
+
+	// The default app follows the system proxy; a channel that must bypass it
+	// needs the relay's own HTTP client, which the native engines lack.
+	a.settings.useSystemHTTPProxy = false
+	if eligible(ch) {
+		t.Fatal("a channel that must bypass the system proxy needs the relay")
+	}
+	a.settings.useSystemHTTPProxy = true
+
+	credentialed := ch.Clone()
+	credentialed[model.KeyHTTPHeader] = "Authorization: Bearer secret"
+	if eligible(credentialed) {
+		t.Fatal("origin-scoped credential headers require the relay's scoped HTTP client")
+	}
+
+	safeHeader := ch.Clone()
+	safeHeader[model.KeyHTTPHeader] = "Accept-Language: zh-CN"
+	if !eligible(safeHeader) {
+		t.Fatal("cross-origin-safe headers must not veto direct native playback")
+	}
+
+	// The rawURL is what the engine would open, so its scheme decides too: an
+	// RTSP stream cannot ride the HTTP proxy, but it is still natively eligible
+	// when nothing else vetoes it.
+	rtsp := ch.Clone()
+	rtsp[model.KeyURL] = "rtsp://example.test/live"
+	if !a.splitSlotNativeEligible(&splitSlot{}, cfg, rtsp, rtsp.URL()) {
+		t.Fatal("a plain RTSP stream must stay eligible for the native engine")
+	}
+}
+
+// TestSplitNativeAudibleReadoutAndBuffering covers the native telemetry bridge's UI consumers:
+// a focused native tile counts as the sound source in the toolbar and badge, the tile spinner
+// follows the engine's loading/buffering states, and muting drops both.
+func TestSplitNativeAudibleReadoutAndBuffering(t *testing.T) {
+	a := splitNativeTestApp(t)
+	fake := newFakeNativePlayerSurface("test-native")
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		return fake, nil
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("原生发声频道", 87))
+
+	s := a.splitState()
+	slot := &s.slots[0]
+	if !splitSlotAudible(s, 0) {
+		t.Fatal("a focused native tile must count as audible")
+	}
+	states := map[string]bool{
+		"": true, "loading": true, "buffering": true,
+		"playing": false, "paused": false, "failed": false, "idle": false,
+	}
+	for state, want := range states {
+		slot.nativeSnap.State = state
+		if got := splitNativeBuffering(slot); got != want {
+			t.Fatalf("splitNativeBuffering(%q) = %t, want %t", state, got, want)
+		}
+	}
+
+	slot.nativeSnap.State = "playing"
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view.Frame()
+	if !view.HasText("当前发声：画面 1") {
+		t.Fatalf("native audio readout missing: %q", view.Texts())
+	}
+	if _, ok := view.Find("发声"); !ok {
+		t.Fatalf("the audible native tile must carry its badge: %q", view.Texts())
+	}
+
+	a.toggleSplitGlobalMute()
+	view.Frame()
+	if !view.HasText("当前发声：无") {
+		t.Fatalf("muted native readout = %q, want 当前发声：无", view.Texts())
+	}
+	if _, ok := view.Find("发声"); ok {
+		t.Fatalf("a muted native window must not show the audio badge: %q", view.Texts())
+	}
+}
+
+// splitNativeCountingSurface counts Open calls while delegating to the fake, so
+// the warm-reuse tests can prove a tile reloads its engine instead of building
+// a second one.
+type splitNativeCountingSurface struct {
+	*fakeNativePlayerSurface
+	opens atomic.Int32
+}
+
+func (s *splitNativeCountingSurface) Open(req player.BackendOpenRequest) error {
+	s.opens.Add(1)
+	return s.fakeNativePlayerSurface.Open(req)
+}
+
+// TestSplitNativeWarmSurfaceReuseOnChannelChange covers P1-1: changing the
+// channel inside one tile stops the engine in place and reopens the same warm
+// surface, instead of closing it and paying for a fresh decode pipeline. Only
+// closing the tile or the window closes the engine.
+func TestSplitNativeWarmSurfaceReuseOnChannelChange(t *testing.T) {
+	a := splitNativeTestApp(t)
+	surf := &splitNativeCountingSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface("test-native")}
+	constructed := 0
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		constructed++
+		return surf, nil
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("暖复用一台", 81))
+
+	s := a.splitState()
+	slot := &s.slots[0]
+	if slot.nativeSurf != surf {
+		t.Fatal("the first channel did not open on the native surface")
+	}
+	if got := surf.opens.Load(); got != 1 {
+		t.Fatalf("Open calls = %d, want 1", got)
+	}
+
+	second := splitNativeTestChannel("暖复用二台", 82)
+	a.assignSplitSlotChannel(0, cfg.ID, second)
+
+	if constructed != 1 {
+		t.Fatalf("native constructor calls = %d, want 1: a channel change must reuse the warm surface", constructed)
+	}
+	if got := surf.opens.Load(); got != 2 {
+		t.Fatalf("Open calls after the channel change = %d, want 2 on the same surface", got)
+	}
+	if closed, stopped := splitNativeFakeClosed(surf.fakeNativePlayerSurface); closed || !stopped {
+		t.Fatalf("warm detach = closed:%t stopped:%t, want stopped but not closed", closed, stopped)
+	}
+	if req := splitNativeFakeOpen(surf.fakeNativePlayerSurface); req.URL != second.URL() {
+		t.Fatalf("reopened URL = %q, want %q", req.URL, second.URL())
+	}
+	if got := splitNativeFakeListeners(surf.fakeNativePlayerSurface); got != 1 {
+		t.Fatalf("listeners after the warm reopen = %d, want 1", got)
+	}
+	if slot.nativeSurf != surf || slot.nativeUnsub == nil {
+		t.Fatal("the warm reopen must keep the surface and its fresh subscription")
+	}
+	if slot.loading || slot.errMsg != "" {
+		t.Fatalf("reopened tile state = loading:%t err:%q, want a live tile", slot.loading, slot.errMsg)
+	}
+	if want := splitAspectIndex(a.settings.defaultAspect); slot.aspectIdx != want {
+		t.Fatalf("reopened aspect index = %d, want %d", slot.aspectIdx, want)
+	}
+
+	// A same-tile manual restart reuses the same engine too.
+	a.retrySplitSlotPlayback(0)
+	if constructed != 1 || surf.opens.Load() != 3 {
+		t.Fatalf("retry rebuilt the engine: constructed=%d opens=%d, want 1/3",
+			constructed, surf.opens.Load())
+	}
+
+	// Closing the tile still closes the reused engine for good.
+	a.closeSplitSlot(0)
+	if closed, stopped := splitNativeFakeClosed(surf.fakeNativePlayerSurface); !closed || !stopped {
+		t.Fatalf("closed tile surface = closed:%t stopped:%t, want both", closed, stopped)
+	}
+}
+
+// TestSplitNativeHandoffToSinglePlayerSilencesTiles covers the split → single
+// handoff: the handed-off tile's playback stops while its channel metadata
+// stays (so the tile shows its idle Play card), and every remaining tile is
+// muted so only the single player is heard.
+func TestSplitNativeHandoffToSinglePlayerSilencesTiles(t *testing.T) {
+	a := splitNativeTestApp(t)
+	var fakes []*fakeNativePlayerSurface
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		f := newFakeNativePlayerSurface("test-native")
+		fakes = append(fakes, f)
+		return f, nil
+	})
+
+	cfg := a.activeConfig()
+	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("交接分屏一台", 83))
+	a.assignSplitSlotChannel(1, cfg.ID, splitNativeTestChannel("交接分屏二台", 84))
+	if len(fakes) != 2 {
+		t.Fatalf("native surfaces created = %d, want 2", len(fakes))
+	}
+
+	mainVP, err := ui.NewVideoPlayer(&round58SplitDecoder{})
+	if err != nil {
+		t.Fatalf("NewVideoPlayer: %v", err)
+	}
+	a.player.video = mainVP
+	a.player.videoReqID = a.player.loadReqID
+	a.player.playing = true
+	a.player.muted = false
+
+	a.openSplitSlotInPlayer(1)
+
+	s := a.splitState()
+	slot := &s.slots[1]
+	if slot.nativeSurf != nil || slot.vp != nil || slot.relaySess != nil {
+		t.Fatal("the handed-off tile must stop its own playback")
+	}
+	if slot.channel == nil || slot.title != "交接分屏二台" {
+		t.Fatalf("the handed-off tile lost its channel metadata: %#v", slot.channel)
+	}
+	if slot.loading || slot.errMsg != "" {
+		t.Fatalf("handed-off tile state = loading:%t err:%q, want the idle Play card", slot.loading, slot.errMsg)
+	}
+	if closed, stopped := splitNativeFakeClosed(fakes[1]); !closed || !stopped {
+		t.Fatalf("handed-off surface = closed:%t stopped:%t, want both", closed, stopped)
+	}
+	if !s.globalMuted {
+		t.Fatal("handing a tile to the single player must mute the remaining tiles")
+	}
+	if !splitNativeFakeMuted(fakes[0]) {
+		t.Fatal("the remaining live tile must be muted while the single player plays")
+	}
+	if a.player.muted {
+		t.Fatal("the single player must stay audible after the handoff")
+	}
+
+	// The handed-off tile renders its idle Play card again, never a dead surface.
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view.Frame()
+	if !view.HasText("交接分屏二台") {
+		t.Fatalf("handed-off tile lost its title: %q", view.Texts())
+	}
+	if _, ok := view.Find("播放"); !ok {
+		t.Fatalf("handed-off tile must show its idle Play card: %q", view.Texts())
+	}
+}
+
+// TestSplitNativeHandoffInto_splitMutesMainPlayer covers the single → split
+// direction: handing a channel into the split window mutes the single player
+// when it is audible, so the two players never echo each other.
+func TestSplitNativeHandoffIntoSplitMutesMainPlayer(t *testing.T) {
+	a := splitNativeTestApp(t)
+	fake := newFakeNativePlayerSurface("test-native")
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		return fake, nil
+	})
+
+	mainVP, err := ui.NewVideoPlayer(&round58SplitDecoder{})
+	if err != nil {
+		t.Fatalf("NewVideoPlayer: %v", err)
+	}
+	a.player.video = mainVP
+	a.player.videoReqID = a.player.loadReqID
+	a.player.playing = true
+	a.player.muted = false
+
+	cfg := a.activeConfig()
+	a.openChannelInSplit(splitNativeTestChannel("交接进分屏", 85), cfg.ID)
+
+	s := a.splitState()
+	if !a.player.muted {
+		t.Fatal("handing a channel into split must mute the single player")
+	}
+	if !mainVP.Muted() {
+		t.Fatal("the attached single-player video must actually be muted")
+	}
+	if s.globalMuted {
+		t.Fatal("the split window must not be globally muted by the handoff")
+	}
+	if slot := &s.slots[0]; slot.nativeSurf != fake || slot.channel == nil {
+		t.Fatal("the handed channel must play on the native engine")
+	}
+	if splitNativeFakeMuted(fake) {
+		t.Fatal("the handed channel's tile must be audible")
+	}
+}
+
+// TestSplitNativeIdleTilePlayMutesMainPlayer covers the idle Play card path: a
+// user-started tile also silences the single player, and a stale global mute
+// left by an earlier handoff is cleared.
+func TestSplitNativeIdleTilePlayMutesMainPlayer(t *testing.T) {
+	a := splitNativeTestApp(t)
+	fake := newFakeNativePlayerSurface("test-native")
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		return fake, nil
+	})
+
+	cfg := a.activeConfig()
+	ch := splitNativeTestChannel("空闲分屏频道", 86)
+	a.player.channel = ch.Clone()
+	a.player.configID = cfg.ID
+	a.seedSplitSlotFromCurrentPlayer()
+	a.splitState().globalMuted = true
+
+	mainVP, err := ui.NewVideoPlayer(&round58SplitDecoder{})
+	if err != nil {
+		t.Fatalf("NewVideoPlayer: %v", err)
+	}
+	a.player.video = mainVP
+	a.player.videoReqID = a.player.loadReqID
+	a.player.playing = true
+	a.player.muted = false
+
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view.Frame()
+	if err := view.Click("播放"); err != nil {
+		t.Fatalf("click idle Play: %v (texts=%q)", err, view.Texts())
+	}
+	view.Frame()
+
+	s := a.splitState()
+	if slot := &s.slots[0]; slot.nativeSurf != fake {
+		t.Fatal("the idle tile's Play action did not start its playback")
+	}
+	if !a.player.muted {
+		t.Fatal("starting a split tile must mute the single player")
+	}
+	if !mainVP.Muted() {
+		t.Fatal("the attached single-player video must actually be muted")
+	}
+	if s.globalMuted {
+		t.Fatal("an explicit tile Play must clear a stale global mute")
+	}
+	if splitNativeFakeMuted(fake) {
+		t.Fatal("the played tile must be audible")
+	}
+}

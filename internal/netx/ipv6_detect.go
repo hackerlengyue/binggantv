@@ -1,0 +1,368 @@
+package netx
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// DefaultIPv6CacheTTL is how long a cached AAAA reachability answer stays
+	// fresh before the host is probed again.
+	DefaultIPv6CacheTTL = 10 * time.Minute
+	// DefaultIPv6CacheCapacity bounds the detector cache so scrolling through
+	// thousands of channels cannot grow it without bound.
+	DefaultIPv6CacheCapacity = 512
+	// DefaultIPv6LookupTimeout bounds a single AAAA lookup so a slow resolver
+	// cannot stall a refresh for long.
+	DefaultIPv6LookupTimeout = 2 * time.Second
+)
+
+// ipv6CacheEntry is one cached reachability answer for a hostname.
+type ipv6CacheEntry struct {
+	hasIPv6 bool
+	expires time.Time
+}
+
+// IPv6Detector reports whether a channel URL resolves to a usable IPv6 address
+// (APTV Ch. 6.7). Results, including negative ones and lookup failures, are
+// cached per hostname in a bounded TTL cache so channel lists can be refreshed
+// repeatedly without hammering DNS.
+//
+// A zero value is ready to use. All methods are safe for concurrent use; the
+// mutex is never held while a DNS lookup is in flight, which keeps
+// CachedHasIPv6 safe to call from UI render frames.
+type IPv6Detector struct {
+	mu    sync.Mutex
+	cache map[string]ipv6CacheEntry
+
+	// lookupIPFn resolves host; overridable in tests for deterministic results.
+	lookupIPFn func(ctx context.Context, host string) ([]netip.Addr, error)
+	// now returns the cache clock; overridable in tests for TTL checks.
+	now func() time.Time
+
+	ttl           time.Duration
+	maxEntries    int
+	lookupTimeout time.Duration
+}
+
+// NewIPv6Detector returns a detector with the default TTL, capacity, timeout
+// and system AAAA resolver.
+func NewIPv6Detector() *IPv6Detector {
+	return &IPv6Detector{
+		cache:         make(map[string]ipv6CacheEntry),
+		lookupIPFn:    ipv6DefaultLookup,
+		now:           time.Now,
+		ttl:           DefaultIPv6CacheTTL,
+		maxEntries:    DefaultIPv6CacheCapacity,
+		lookupTimeout: DefaultIPv6LookupTimeout,
+	}
+}
+
+// defaultsLocked fills in configuration for zero-value detectors.
+func (d *IPv6Detector) defaultsLocked() {
+	if d.cache == nil {
+		d.cache = make(map[string]ipv6CacheEntry)
+	}
+	if d.lookupIPFn == nil {
+		d.lookupIPFn = ipv6DefaultLookup
+	}
+	if d.now == nil {
+		d.now = time.Now
+	}
+	if d.ttl <= 0 {
+		d.ttl = DefaultIPv6CacheTTL
+	}
+	if d.maxEntries <= 0 {
+		d.maxEntries = DefaultIPv6CacheCapacity
+	}
+	if d.lookupTimeout <= 0 {
+		d.lookupTimeout = DefaultIPv6LookupTimeout
+	}
+}
+
+// ipv6DefaultLookup performs an AAAA-only lookup with the system resolver.
+func ipv6DefaultLookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip6", host)
+}
+
+// IsIPv6LiteralURL reports whether rawURL's host is an IPv6 literal, without
+// any DNS traffic. Both bracketed authority forms ("http://[2001:db8::1]:8080")
+// and bare literals ("2001:db8::1", "[2001:db8::1]:8080") are recognized.
+// IPv4-mapped forms such as "::ffff:192.0.2.1" are treated as IPv4, not IPv6.
+func IsIPv6LiteralURL(rawURL string) bool {
+	host := ipv6HostFromURL(rawURL)
+	if host == "" {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Is6() && !addr.Is4In6()
+}
+
+// HasIPv6 reports whether the host of rawURL has a usable IPv6 address.
+//
+// IPv6 literals return true immediately and IPv4 literals return false
+// immediately; neither touches the cache or DNS. Other hosts use the bounded
+// TTL cache, falling back to a single lookup with a lookupTimeout deadline.
+// Failed lookups are negatively cached (unless the caller cancelled) so a dead
+// host is not retried on every render.
+func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
+	if d == nil {
+		return false
+	}
+	if IsIPv6LiteralURL(rawURL) {
+		return true
+	}
+
+	host := ipv6NormalizeHost(ipv6HostFromURL(rawURL))
+	if host == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		// IPv4 (plain, mapped, or otherwise unmappable to IPv6) literal.
+		return addr.Is6() && !addr.Is4In6()
+	}
+
+	if has, known := d.cachedValue(host); known {
+		return has
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupFn, timeout := d.lookupSettings()
+	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	addrs, err := lookupFn(lookupCtx, host)
+	has := ipv6ContainsUsableAddr(addrs)
+	// Cache successes and lookup failures, but never poison the cache when the
+	// caller itself gave up (screen dismissed, channel switched, app quitting).
+	if err == nil || ctx.Err() == nil {
+		d.storeResult(host, has)
+	}
+	return has
+}
+
+// CachedHasIPv6 answers from literals and the TTL cache only; it never performs
+// a DNS lookup and never blocks on one. known is false when the host is neither
+// a literal nor a fresh cache entry, letting the UI show a "checking" state and
+// schedule a background HasIPv6 call.
+func (d *IPv6Detector) CachedHasIPv6(rawURL string) (hasIPv6 bool, known bool) {
+	if d == nil {
+		return false, false
+	}
+	if IsIPv6LiteralURL(rawURL) {
+		return true, true
+	}
+
+	host := ipv6NormalizeHost(ipv6HostFromURL(rawURL))
+	if host == "" {
+		return false, false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false, true
+	}
+	return d.cachedValue(host)
+}
+
+// cachedValue returns a fresh cached answer, evicting an expired entry.
+func (d *IPv6Detector) cachedValue(host string) (bool, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.defaultsLocked()
+
+	now := d.now()
+	entry, ok := d.cache[host]
+	if !ok {
+		return false, false
+	}
+	if !now.Before(entry.expires) {
+		delete(d.cache, host)
+		return false, false
+	}
+	return entry.hasIPv6, true
+}
+
+// storeResult inserts an answer, first purging expired entries and then, when
+// still at capacity, evicting the entry closest to expiry.
+func (d *IPv6Detector) storeResult(host string, hasIPv6 bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.defaultsLocked()
+
+	now := d.now()
+	d.evictLocked(now)
+	d.cache[host] = ipv6CacheEntry{hasIPv6: hasIPv6, expires: now.Add(d.ttl)}
+}
+
+// evictLocked drops expired entries and shrinks the cache below maxEntries so
+// the following insert cannot exceed the bound.
+func (d *IPv6Detector) evictLocked(now time.Time) {
+	for host, entry := range d.cache {
+		if !now.Before(entry.expires) {
+			delete(d.cache, host)
+		}
+	}
+	for len(d.cache) >= d.maxEntries {
+		oldestHost := ""
+		var oldestExpiry time.Time
+		for host, entry := range d.cache {
+			if oldestHost == "" || entry.expires.Before(oldestExpiry) {
+				oldestHost, oldestExpiry = host, entry.expires
+			}
+		}
+		if oldestHost == "" {
+			return
+		}
+		delete(d.cache, oldestHost)
+	}
+}
+
+// lookupSettings snapshots the injectable lookup function and timeout.
+func (d *IPv6Detector) lookupSettings() (func(context.Context, string) ([]netip.Addr, error), time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.defaultsLocked()
+	return d.lookupIPFn, d.lookupTimeout
+}
+
+// ipv6ContainsUsableAddr reports whether any resolved address is genuine IPv6.
+// IPv4-mapped entries are unmapped first and therefore do not count.
+func ipv6ContainsUsableAddr(addrs []netip.Addr) bool {
+	for _, addr := range addrs {
+		if addr.Unmap().Is6() {
+			return true
+		}
+	}
+	return false
+}
+
+// ipv6NormalizeHost canonicalizes a hostname for the DNS query and cache key.
+// It lowercases ASCII letters and trims whitespace/brackets, but deliberately
+// preserves a trailing root dot: "example.com." is an absolute FQDN that must
+// be queried with the dot (bypassing OS DNS search suffixes) and must never
+// share a cache entry with the relative name "example.com".
+func ipv6NormalizeHost(host string) string {
+	host = strings.TrimSpace(host)
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = strings.TrimSpace(host[1 : len(host)-1])
+	}
+	if host == "" {
+		return ""
+	}
+	root := ""
+	if strings.HasSuffix(host, ".") {
+		host = strings.TrimSuffix(host, ".")
+		root = "."
+	}
+	host = strings.ToLower(host)
+	if host == "" {
+		return ""
+	}
+	return host + root
+}
+
+// ipv6HostFromURL extracts the hostname from a URL, tolerating bracketed and
+// bare IPv6 literals that net/url rejects or mis-splits. It never resolves DNS.
+func ipv6HostFromURL(rawURL string) string {
+	s := strings.TrimSpace(rawURL)
+	if s == "" {
+		return ""
+	}
+
+	if u, err := url.Parse(s); err == nil && u.Host != "" {
+		// Older net/url modes mis-split unbracketed IPv6 authorities
+		// ("http://2001:db8::1/x" yields Hostname "2001:db8:"), so try a
+		// literal parse of the raw authority before trusting Hostname.
+		if literal := ipv6LiteralHost(u.Host); literal != "" {
+			return literal
+		}
+		if host := u.Hostname(); validIPv6Host(host) {
+			return host
+		}
+	}
+
+	// Strict net/url parsing (GODEBUG urlstrictcolons=1, the default for this
+	// module) rejects unbracketed IPv6 authorities outright. Extract the
+	// authority manually so "http://[2001:db8::1]" and its bare spelling both
+	// get the zero-DNS fast path.
+	if i := strings.Index(s, "://"); i >= 0 {
+		rest := s[i+3:]
+		if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+			rest = rest[:cut]
+		}
+		if literal := ipv6LiteralHost(rest); literal != "" {
+			return literal
+		}
+	}
+
+	// Scheme-less "host:port", bracketed "[::1]" and bare "2001:db8::1" forms.
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		if literal := ipv6LiteralHost(host); literal != "" {
+			return literal
+		}
+		host = strings.Trim(host, "[]")
+		if validIPv6Host(host) {
+			return host
+		}
+	}
+	if literal := ipv6LiteralHost(s); literal != "" {
+		return literal
+	}
+	if strings.ContainsAny(s, "/?#") || strings.Contains(s, "://") {
+		return ""
+	}
+	if validIPv6Host(s) {
+		return s
+	}
+	return ""
+}
+
+// ipv6LiteralHost returns authority's address when it is an IP literal,
+// dropping userinfo, brackets and a port. It returns "" for hostnames.
+func ipv6LiteralHost(authority string) string {
+	host := strings.TrimSpace(authority)
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = host[i+1:]
+	}
+	if strings.HasPrefix(host, "[") {
+		end := strings.IndexByte(host, ']')
+		if end <= 1 {
+			return ""
+		}
+		literal := host[1:end]
+		if _, err := netip.ParseAddr(literal); err != nil {
+			return ""
+		}
+		return literal
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return ""
+	}
+	return addr.String()
+}
+
+// validIPv6Host rejects empty, over-long and URL-delimiter-bearing hostnames.
+func validIPv6Host(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, r := range host {
+		switch {
+		case r <= ' ' || r == 0x7f:
+			return false
+		case r == '/' || r == '\\' || r == '?' || r == '#' || r == '@' || r == ':':
+			return false
+		}
+	}
+	return true
+}

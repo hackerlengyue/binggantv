@@ -2,10 +2,11 @@ package player
 
 import (
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/regexp"
 
 	"kankan/internal/model"
 	"kankan/internal/parser/m3u"
@@ -14,6 +15,15 @@ import (
 var (
 	reCatchupAnyPlaceholder = regexp.MustCompile(`\$\{\(?b\)([^}]+)\}|\$\{\(?e\)([^}]+)\}|\{utc(?::([^}]+))?\}|\{utcend(?::([^}]+))?\}`)
 )
+
+// LookBackProgram is one scheduled programme in a channel's catchup timeline
+// (APTV Ch. 7.7). Sessions carry the programmes that follow the active one so
+// continuous catchup playback can roll forward without going back to the guide.
+type LookBackProgram struct {
+	Title string
+	Start time.Time
+	End   time.Time
+}
 
 // LookBackSession tracks an active catchup/timeshift playback window (APTV Ch. 7.7).
 type LookBackSession struct {
@@ -25,6 +35,182 @@ type LookBackSession struct {
 	ProgressID          string
 	IsShift             bool
 	FollowsLiveTimeline bool
+	// FollowingPrograms lists the programmes scheduled after the active one, in
+	// chronological order. AdvanceToNextProgram consumes them as playback rolls
+	// forward.
+	FollowingPrograms []LookBackProgram
+	// PlaybackBaseline is the offset, in seconds, from ProgramStart that the
+	// current playback position corresponds to.
+	PlaybackBaseline float64
+}
+
+// lookBackLiveTransitionWindow is how close to ProgramEnd a followed
+// programme must be before playback hands over to the live edge, so the
+// switch happens during the last moments instead of mid-programme.
+const lookBackLiveTransitionWindow = 15 * time.Second
+
+// noFutureCatchup reports whether no following programme extends past now, so
+// leaving catchup and joining the live edge would lose nothing. Programmes
+// that duplicate the active programme's start are ignored.
+func (s *LookBackSession) noFutureCatchup(now time.Time) bool {
+	for _, p := range s.FollowingPrograms {
+		if p.Start.Equal(s.ProgramStart) {
+			continue
+		}
+		if p.End.IsZero() || p.End.After(now) {
+			return false
+		}
+	}
+	return true
+}
+
+// ShouldTransitionToLive reports whether catchup playback should hand over to
+// the channel's live stream (APTV Ch. 7.7). It only applies to sessions that
+// follow the live timeline: once now has reached ProgramEnd, or playback
+// signals nearEnd and the programme ends within
+// lookBackLiveTransitionWindow with no following programme left to catch up
+// into, the live edge is the smooth next step.
+func (s *LookBackSession) ShouldTransitionToLive(now time.Time, nearEnd bool) bool {
+	if s == nil || !s.FollowsLiveTimeline {
+		return false
+	}
+	if s.ProgramEnd.IsZero() {
+		// Open-ended programme: there is no scheduled end to reach, so only the
+		// playback near-end signal can start the handover.
+		return nearEnd && s.noFutureCatchup(now)
+	}
+	if !now.Before(s.ProgramEnd) {
+		return true
+	}
+	if !nearEnd {
+		return false
+	}
+	return s.ProgramEnd.Sub(now) <= lookBackLiveTransitionWindow && s.noFutureCatchup(now)
+}
+
+// NextFollowingProgram returns the first programme in FollowingPrograms that
+// has already begun at now and is not the active programme. It does not
+// consume the entry; AdvanceToNextProgram pops it once playback has moved on.
+// A nil session or an empty list reports false.
+func (s *LookBackSession) NextFollowingProgram(now time.Time) (LookBackProgram, bool) {
+	if s == nil {
+		return LookBackProgram{}, false
+	}
+	for _, p := range s.FollowingPrograms {
+		if p.Start.After(now) {
+			continue
+		}
+		if p.Start.Equal(s.ProgramStart) {
+			continue
+		}
+		return p, true
+	}
+	return LookBackProgram{}, false
+}
+
+// sameLookBackProgram compares programmes by schedule identity and title so a
+// programme popped from FollowingPrograms survives time zone differences in
+// the stored instants.
+func sameLookBackProgram(a, b LookBackProgram) bool {
+	return a.Title == b.Title && a.Start.Equal(b.Start) && a.End.Equal(b.End)
+}
+
+// AdvanceToNextProgram rolls continuous catchup playback forward (APTV Ch. 7.7).
+// When the session follows the live timeline and has caught up with live it
+// reports switchedToLive with no next session. Otherwise the next programme
+// that has already begun is expanded through BuildCatchupURL into a fresh
+// session, the consumed entries are popped from FollowingPrograms, and ok is
+// true. Nothing is consumed when no transition is possible.
+func (s *LookBackSession) AdvanceToNextProgram(
+	ch model.Channel,
+	cfgCatchup, cfgCatchupSource string,
+	replacePLTV bool,
+	now time.Time,
+) (next *LookBackSession, switchedToLive bool, ok bool) {
+	if s == nil {
+		return nil, false, false
+	}
+	if s.ShouldTransitionToLive(now, true) {
+		return nil, true, true
+	}
+	prog, found := s.NextFollowingProgram(now)
+	if !found {
+		return nil, false, false
+	}
+	ongoing := prog.End.IsZero() || prog.End.After(now)
+	if ongoing && !s.FollowsLiveTimeline {
+		// A programme that is still airing can only be joined from a session
+		// that is itself tracking the live timeline; otherwise the guide data
+		// is already stale and the caller should re-resolve the programme.
+		return nil, false, false
+	}
+	catchupURL, built := BuildCatchupURL(ch, cfgCatchup, cfgCatchupSource, prog.Start, prog.End, replacePLTV)
+	if !built {
+		return nil, false, false
+	}
+	remaining := make([]LookBackProgram, 0, len(s.FollowingPrograms))
+	popped := false
+	for _, p := range s.FollowingPrograms {
+		if !popped && sameLookBackProgram(p, prog) {
+			popped = true
+			continue
+		}
+		if p.Start.Equal(s.ProgramStart) {
+			// Drop stale copies of the programme playback just left.
+			continue
+		}
+		remaining = append(remaining, p)
+	}
+	s.FollowingPrograms = remaining
+	next = &LookBackSession{
+		ChannelKey:          s.ChannelKey,
+		ProgramTitle:        prog.Title,
+		ProgramStart:        prog.Start,
+		ProgramEnd:          prog.End,
+		CatchupURL:          catchupURL,
+		IsShift:             s.IsShift,
+		FollowsLiveTimeline: prog.End.IsZero() || prog.End.After(now),
+		FollowingPrograms:   append([]LookBackProgram(nil), remaining...),
+	}
+	return next, false, true
+}
+
+// IsFiniteCatchup reports whether a catchup window is a bounded past archive
+// whose HLS output will never grow again. Only completed programmes that ended
+// before now qualify. Live-following catchups and template-less "shift" streams
+// without a bounded past end keep following the live timeline, so they must be
+// treated as live (rolling HLS segments) instead of finite (hls_list_size=0,
+// which retains every segment and would grow the temp directory without bound).
+func IsFiniteCatchup(ch model.Channel, cfgCatchup, cfgCatchupSource string, start, end, now time.Time, followsLive bool) bool {
+	mode, template := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
+	return catchupWindowIsFinite(mode == "shift" && template == "", start, end, now, followsLive)
+}
+
+// catchupWindowIsFinite is the window-shaped core of IsFiniteCatchup.
+func catchupWindowIsFinite(isShift bool, start, end, now time.Time, followsLive bool) bool {
+	if followsLive {
+		return false
+	}
+	if isShift && (end.IsZero() || !end.Before(now)) {
+		// Shift playback starts at the live edge: an open or still-airing end
+		// means the window is still being appended to by the origin.
+		return false
+	}
+	if end.IsZero() || !end.Before(now) {
+		return false
+	}
+	// A malformed window that does not advance cannot be a usable archive.
+	return end.After(start)
+}
+
+// IsFinite reports whether this catchup session is a bounded past archive.
+// Live-following sessions and shift sessions without a bounded past end report
+// false so callers keep rolling segment deletion enabled.
+func (s *LookBackSession) IsFinite(now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	return catchupWindowIsFinite(s.IsShift, s.ProgramStart, s.ProgramEnd, now, s.FollowsLiveTimeline)
 }
 
 // SupportsCatchup reports whether ch or its owning config has catchup playback configured,

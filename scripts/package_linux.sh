@@ -1,0 +1,662 @@
+#!/usr/bin/env bash
+#
+# package_linux.sh — build kankan as a Linux .deb, AppImage and portable tarball.
+#
+# The binary is always built with CGO_ENABLED=0 for static portability. The
+# AppDir follows the freedesktop layout (usr/bin/kankan), with optional
+# ffmpeg/ffprobe under usr/bin/bin so AppRun can put them on PATH, exactly
+# where the app's bundled-binary lookup expects them.
+#
+# Playback on Linux uses the in-process libmpv backend when libmpv can be
+# loaded, and falls back to other engines when it cannot, so libmpv is never a
+# hard dependency: the .deb declares it as "Recommends: libmpv2 | libmpv1",
+# never Depends. LIBMPV_SO bundles a specific libmpv.so.N into the AppImage,
+# the .deb and the tarball for machines without a system copy. The player
+# looks for <exedir>/lib/libmpv.so.{2,1} before the system paths, so bundled
+# copies are staged in a lib directory next to the executable, with
+# libmpv.so.2 and libmpv.so.1 linked to the copy when readelf cannot name its
+# SONAME. After staging, ldd reports any library the package expects from the
+# build machine; it is a warning, never an error.
+#
+# Usage:
+#   ./scripts/package_linux.sh [--dry-run]
+#
+# Environment:
+#   VERSION              override the version read from mygo.json
+#   ARCH                 amd64 | arm64 (default: amd64)
+#   OUTPUT_DIR           output directory (default: dist)
+#   BUNDLE_FFMPEG=1      copy ffmpeg and ffprobe into the package (from PATH)
+#   FFMPEG_BIN           explicit ffmpeg binary to bundle (implies bundling)
+#   FFPROBE_BIN          explicit ffprobe binary to bundle (implies bundling)
+#   LIBMPV_SO            libmpv.so.N to bundle, e.g.
+#                        /usr/lib/x86_64-linux-gnu/libmpv.so.2
+#
+# Output:
+#   dist/kankan-<version>-linux-<arch>.deb          (when dpkg-deb exists)
+#   dist/kankan-<version>-linux-<arch>.AppImage     (when appimagetool exists)
+#   dist/kankan-<version>-linux-<arch>.tar.gz       (always)
+#   dist/kankan-<version>-linux-<arch>.*.sha256
+#
+set -euo pipefail
+shopt -s nullglob
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+APP_NAME="kankan"
+VERSION=""
+ARCH="${ARCH:-amd64}"
+DIST_DIR=""
+WORK_DIR=""
+APPDIR=""
+FFMPEG_SRC=""
+FFPROBE_SRC=""
+LIBMPV_SRC=""
+LIBMPV_SONAME=""
+LIBMPV_SONAME_KNOWN=0
+DRY_RUN=0
+
+log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
+die() {
+	printf '\033[1;31merror:\033[0m %s\n' "$*" >&2
+	exit 1
+}
+
+usage() {
+	awk 'NR > 1 && /^set -euo pipefail$/ { exit } NR > 1 { print }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+parse_args() {
+	while (($# > 0)); do
+		case "$1" in
+		--dry-run) DRY_RUN=1 ;;
+		-h | --help)
+			usage
+			exit 0
+			;;
+		*)
+			die "unknown argument: $1 (try --help)"
+			;;
+		esac
+		shift
+	done
+}
+
+read_json_string() {
+	sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$ROOT/mygo.json" | head -n 1
+}
+
+load_manifest() {
+	[[ -f "$ROOT/mygo.json" ]] || die "mygo.json not found in $ROOT"
+	if [[ -z "$VERSION" ]]; then
+		VERSION="$(read_json_string version)"
+	fi
+	VERSION="${VERSION:-0.0.0}"
+}
+
+normalize_arch() {
+	case "$1" in
+	amd64 | x86_64 | x64) printf 'amd64\n' ;;
+	arm64 | aarch64) printf 'arm64\n' ;;
+	*) die "unsupported ARCH '$1' (use amd64 or arm64)" ;;
+	esac
+}
+
+resolve_arch() {
+	ARCH="$(normalize_arch "$ARCH")"
+}
+
+appimage_arch() {
+	case "$ARCH" in
+	amd64) printf 'x86_64\n' ;;
+	arm64) printf 'aarch64\n' ;;
+	esac
+}
+
+resolve_ffmpeg_sources() {
+	local want="${BUNDLE_FFMPEG:-0}"
+	local ff="${FFMPEG_BIN:-}"
+	local fp="${FFPROBE_BIN:-}"
+	local sibling
+
+	if [[ -n "$ff" ]]; then
+		[[ -f "$ff" ]] || die "FFMPEG_BIN does not exist: $ff"
+	fi
+	if [[ -n "$fp" ]]; then
+		[[ -f "$fp" ]] || die "FFPROBE_BIN does not exist: $fp"
+	fi
+
+	if [[ -z "$ff" && "$want" == "1" ]]; then
+		ff="$(command -v ffmpeg || true)"
+	fi
+	if [[ -z "$fp" && "$want" == "1" ]]; then
+		fp="$(command -v ffprobe || true)"
+	fi
+
+	if [[ -z "$fp" && -n "$ff" ]]; then
+		sibling="$(dirname "$ff")/ffprobe"
+		[[ -f "$sibling" ]] && fp="$sibling"
+	fi
+	if [[ -z "$ff" && -n "$fp" ]]; then
+		sibling="$(dirname "$fp")/ffmpeg"
+		[[ -f "$sibling" ]] && ff="$sibling"
+	fi
+
+	if [[ "$want" == "1" ]]; then
+		[[ -n "$ff" ]] || die "BUNDLE_FFMPEG=1 but ffmpeg was not found; install ffmpeg or set FFMPEG_BIN"
+		[[ -n "$fp" ]] || die "BUNDLE_FFMPEG=1 but ffprobe was not found; install ffprobe or set FFPROBE_BIN"
+	fi
+
+	FFMPEG_SRC="$ff"
+	FFPROBE_SRC="$fp"
+}
+
+# libmpv_soname sets LIBMPV_SONAME to the name the dynamic loader must find
+# for a shared object: its SONAME when the toolchain is available, otherwise
+# the file name, so a libmpv.so.2 keeps working even on a build host without
+# readelf. LIBMPV_SONAME_KNOWN records which of the two it was; a guessed name
+# may not be one of the names libmpv_linux.go looks for, and
+# link_libmpv_aliases adds those next to the bundled file.
+libmpv_soname() {
+	local path="$1" name soname=""
+
+	LIBMPV_SONAME=""
+	LIBMPV_SONAME_KNOWN=0
+	if command -v readelf >/dev/null 2>&1; then
+		soname="$(readelf -d "$path" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n 1)"
+	fi
+	if [[ -n "$soname" ]]; then
+		LIBMPV_SONAME="$soname"
+		LIBMPV_SONAME_KNOWN=1
+		return 0
+	fi
+	name="$(basename "$path")"
+	case "$name" in
+	libmpv.so*) LIBMPV_SONAME="$name" ;;
+	*) LIBMPV_SONAME="libmpv.so.2" ;;
+	esac
+}
+
+# resolve_libmpv_source validates LIBMPV_SO. Bundling is opt-in: without it
+# the package declares libmpv as a recommendation and the app falls back to
+# other engines when the system has none.
+resolve_libmpv_source() {
+	LIBMPV_SRC="${LIBMPV_SO:-}"
+	LIBMPV_SONAME=""
+	LIBMPV_SONAME_KNOWN=0
+	[[ -n "$LIBMPV_SRC" ]] || return 0
+
+	[[ -f "$LIBMPV_SRC" ]] || die "LIBMPV_SO does not exist: $LIBMPV_SRC"
+	if command -v readelf >/dev/null 2>&1 && ! readelf -h "$LIBMPV_SRC" >/dev/null 2>&1; then
+		warn "LIBMPV_SO does not look like an ELF shared library: $LIBMPV_SRC"
+	fi
+	# Catch the common mistake of bundling a library built for another
+	# architecture: the package would install, but the player could not load it.
+	if command -v readelf >/dev/null 2>&1; then
+		local machine expect=""
+		machine="$(readelf -h "$LIBMPV_SRC" 2>/dev/null | sed -n 's/^ *Machine: *//p')"
+		case "$ARCH" in
+		amd64) expect="X86-64" ;;
+		arm64) expect="AArch64" ;;
+		esac
+		if [[ -n "$machine" && -n "$expect" && "$machine" != *"$expect"* ]]; then
+			warn "LIBMPV_SO is '$machine', which does not match ARCH=$ARCH"
+		fi
+	fi
+	libmpv_soname "$LIBMPV_SRC"
+}
+
+# link_libmpv_aliases adds the names libmpv_linux.go looks for (libmpv.so.2 and
+# libmpv.so.1, beside the executable and in its lib directory) to a directory
+# holding a bundled libmpv. When readelf gave the SONAME, the file is already
+# under the loader's name and nothing is needed; without readelf the file
+# keeps its own name, which may be libmpv.so.2.2.1 or anything else the player
+# never asks for, and the package would ship a libmpv it cannot find.
+link_libmpv_aliases() {
+	local dir="$1" alias
+
+	[[ -n "$LIBMPV_SRC" && -n "$LIBMPV_SONAME" ]] || return 0
+	[[ "$LIBMPV_SONAME_KNOWN" == "1" ]] && return 0
+	[[ -d "$dir" ]] || return 0
+	for alias in libmpv.so.2 libmpv.so.1; do
+		[[ "$alias" == "$LIBMPV_SONAME" ]] && continue
+		ln -sfn "$LIBMPV_SONAME" "$dir/$alias"
+		log "Linked $dir/$alias -> $LIBMPV_SONAME (SONAME guessed without readelf)"
+	done
+}
+
+write_desktop_file() {
+	local path="$1"
+	cat >"$path" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=kankan
+Comment=IPTV player with live channels, EPG and casting
+Exec=kankan %U
+Icon=kankan
+Terminal=false
+Categories=AudioVideo;Video;Player;
+MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/kankan;
+StartupWMClass=kankan
+DESKTOP
+}
+
+write_apprun() {
+	local path="$1"
+	cat >"$path" <<'APPRUN'
+#!/bin/sh
+# AppRun for kankan: put the bundled ffmpeg/ffprobe on PATH and the bundled
+# libmpv on the loader's search path, then start the app.
+set -eu
+APPDIR="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$APPDIR/usr/bin/bin:${PATH:-}"
+if [ -d "$APPDIR/usr/lib" ]; then
+	LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+	export LD_LIBRARY_PATH
+fi
+exec "$APPDIR/usr/bin/kankan" "$@"
+APPRUN
+	chmod 0755 "$path"
+}
+
+write_install_script() {
+	local path="$1"
+	cat >"$path" <<'INSTALL'
+#!/bin/sh
+# Install kankan for the current user under ~/.local (override with PREFIX).
+set -eu
+here="$(cd "$(dirname "$0")" && pwd)"
+prefix="${PREFIX:-$HOME/.local}"
+libdir="$prefix/lib/kankan"
+bindir="$prefix/bin"
+
+mkdir -p "$libdir/bin" "$libdir/lib" "$bindir" "$prefix/share/applications" \
+	"$prefix/share/icons/hicolor/256x256/apps"
+cp -f "$here/kankan" "$libdir/kankan"
+chmod 0755 "$libdir/kankan"
+if [ -d "$here/bin" ]; then
+	cp -R "$here/bin/." "$libdir/bin/"
+	chmod 0755 "$libdir/bin/"* 2>/dev/null || true
+fi
+# The player loads <exedir>/lib/libmpv.so.* before the system copy.
+if [ -d "$here/lib" ]; then
+	cp -R "$here/lib/." "$libdir/lib/"
+fi
+if [ -f "$here/kankan.png" ]; then
+	cp -f "$here/kankan.png" "$prefix/share/icons/hicolor/256x256/apps/kankan.png"
+fi
+if [ -f "$here/kankan.desktop" ]; then
+	sed "s|^Exec=kankan|Exec=$libdir/kankan|" "$here/kankan.desktop" \
+		> "$prefix/share/applications/kankan.desktop"
+fi
+
+cat > "$bindir/kankan" <<EOF
+#!/bin/sh
+PATH="$libdir/bin:\${PATH:-}"; export PATH
+if [ -d "$libdir/lib" ]; then
+	LD_LIBRARY_PATH="$libdir/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
+fi
+exec "$libdir/kankan" "\$@"
+EOF
+chmod 0755 "$bindir/kankan"
+
+echo "installed kankan to $libdir"
+echo "run: $bindir/kankan"
+if [ ! -d "$libdir/lib" ]; then
+	echo "note: libmpv is not bundled; install libmpv2 (Debian/Ubuntu: apt install libmpv2)"
+	echo "      for in-app playback, otherwise kankan falls back to other engines."
+fi
+INSTALL
+	chmod 0755 "$path"
+}
+
+build_binary() {
+	local out="$1"
+	mkdir -p "$(dirname "$out")"
+	log "Building kankan $VERSION (linux/$ARCH)"
+	CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build \
+		-trimpath -ldflags="-s -w" -o "$out" .
+}
+
+stage_appdir() {
+	local binary="$1"
+	local icon="$ROOT/resources/icon.png"
+
+	rm -rf "$APPDIR"
+	mkdir -p "$APPDIR/usr/bin" \
+		"$APPDIR/usr/share/applications" \
+		"$APPDIR/usr/share/icons/hicolor/256x256/apps"
+
+	install -m 0755 "$binary" "$APPDIR/usr/bin/kankan"
+
+	if [[ -n "$FFMPEG_SRC" || -n "$FFPROBE_SRC" ]]; then
+		mkdir -p "$APPDIR/usr/bin/bin"
+		if [[ -n "$FFMPEG_SRC" ]]; then
+			install -m 0755 "$FFMPEG_SRC" "$APPDIR/usr/bin/bin/ffmpeg"
+			log "Bundled ffmpeg: $FFMPEG_SRC -> usr/bin/bin/ffmpeg"
+		fi
+		if [[ -n "$FFPROBE_SRC" ]]; then
+			install -m 0755 "$FFPROBE_SRC" "$APPDIR/usr/bin/bin/ffprobe"
+			log "Bundled ffprobe: $FFPROBE_SRC -> usr/bin/bin/ffprobe"
+		fi
+	else
+		log "Not bundling ffmpeg/ffprobe (set BUNDLE_FFMPEG=1 or FFMPEG_BIN/FFPROBE_BIN to bundle)"
+	fi
+
+	# libmpv goes to the freedesktop location (usr/lib) and is linked from
+	# usr/bin/lib, the second place the player looks, so it loads whether it
+	# is started through AppRun or as usr/bin/kankan directly.
+	if [[ -n "$LIBMPV_SRC" ]]; then
+		mkdir -p "$APPDIR/usr/lib"
+		install -m 0644 "$LIBMPV_SRC" "$APPDIR/usr/lib/$LIBMPV_SONAME"
+		link_libmpv_aliases "$APPDIR/usr/lib"
+		ln -sfn ../lib "$APPDIR/usr/bin/lib"
+		log "Bundled libmpv: $LIBMPV_SRC -> usr/lib/$LIBMPV_SONAME"
+	else
+		log "Not bundling libmpv (set LIBMPV_SO to a libmpv.so.N to bundle it)"
+	fi
+
+	if [[ -f "$icon" ]]; then
+		install -m 0644 "$icon" "$APPDIR/kankan.png"
+		install -m 0644 "$icon" "$APPDIR/usr/share/icons/hicolor/256x256/apps/kankan.png"
+		ln -sf kankan.png "$APPDIR/.DirIcon"
+	else
+		warn "resources/icon.png is missing; the AppImage will have no icon"
+	fi
+
+	write_desktop_file "$APPDIR/kankan.desktop"
+	install -m 0644 "$APPDIR/kankan.desktop" "$APPDIR/usr/share/applications/kankan.desktop"
+	write_apprun "$APPDIR/AppRun"
+}
+
+# check_bundle_closure warns about libraries the packaged binaries need but the
+# package neither bundles nor the system provides. Such a package installs and
+# runs on the build machine, where those libraries happen to exist, and fails
+# to load them on a clean system. It only warns: the same package is still
+# right for machines of the same distribution that have those libraries.
+check_bundle_closure() {
+	local root="$1"
+	local libpath="$root/usr/lib:$root/usr/bin/bin"
+	local file line dep target missing=0
+
+	command -v ldd >/dev/null 2>&1 || return 0
+	[[ -d "$root" ]] || return 0
+
+	while IFS= read -r -d '' file; do
+		while IFS= read -r line; do
+			line="${line#"${line%%[![:space:]]*}"}" # ldd indents each line
+			case "$line" in
+			*"=> not found"*)
+				dep="${line%% *}"
+				warn "$(basename "$file") needs $dep, which is neither bundled nor installed on this machine"
+				missing=$((missing + 1))
+				;;
+			*"=> "*)
+				target="${line#*=> }"
+				target="${target%% (*}"
+				case "$target" in
+				/lib/* | /lib64/* | /usr/lib/* | /usr/lib64/* | "$root"/*) ;;
+				*)
+					dep="${line%% *}"
+					warn "$(basename "$file") links to $dep outside the package ($target); it only runs where that library is installed"
+					missing=$((missing + 1))
+					;;
+				esac
+				;;
+			esac
+		done < <(LD_LIBRARY_PATH="$libpath${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$file" 2>/dev/null)
+	done < <(find "$root" -type f -print0 2>/dev/null)
+
+	if ((missing == 1)); then
+		warn "1 library dependency is neither bundled nor part of the system"
+	elif ((missing > 1)); then
+		warn "$missing library dependencies are neither bundled nor part of the system"
+	fi
+}
+
+create_tarball() {
+	local binary="$1"
+	local version="$2"
+	local stage="$WORK_DIR/kankan-$version-linux-$ARCH"
+	local tarball="$DIST_DIR/kankan-$version-linux-$ARCH.tar.gz"
+	local icon="$ROOT/resources/icon.png"
+
+	log "Staging tarball: $tarball"
+	rm -rf "$stage"
+	mkdir -p "$stage"
+	install -m 0755 "$binary" "$stage/kankan"
+
+	if [[ -d "$APPDIR/usr/bin/bin" ]]; then
+		cp -R "$APPDIR/usr/bin/bin" "$stage/bin"
+	fi
+	if [[ -n "$LIBMPV_SRC" ]]; then
+		mkdir -p "$stage/lib"
+		install -m 0644 "$LIBMPV_SRC" "$stage/lib/$LIBMPV_SONAME"
+		link_libmpv_aliases "$stage/lib"
+	fi
+	if [[ -f "$icon" ]]; then
+		install -m 0644 "$icon" "$stage/kankan.png"
+	fi
+	write_desktop_file "$stage/kankan.desktop"
+	write_install_script "$stage/install.sh"
+
+	tar -C "$WORK_DIR" -czf "$tarball" "$(basename "$stage")"
+	printf '%s\n' "$tarball"
+}
+
+create_appimage() {
+	local appimage="$DIST_DIR/kankan-$VERSION-linux-$ARCH.AppImage"
+
+	if ! command -v appimagetool >/dev/null 2>&1; then
+		warn "appimagetool is not installed; skipping the .AppImage (the .tar.gz is still produced)"
+		return 1
+	fi
+
+	log "Creating AppImage: $appimage"
+	if ! ARCH="$(appimage_arch)" APPIMAGE_EXTRACT_AND_RUN=1 VERSION="$VERSION" \
+		appimagetool "$APPDIR" "$appimage"; then
+		warn "appimagetool failed to build the .AppImage"
+		return 1
+	fi
+	printf '%s\n' "$appimage"
+}
+
+# create_deb builds a Debian package when dpkg-deb is available (it is not on
+# macOS, where the tarball and AppImage are still produced). The layout mirrors
+# install.sh, under /usr/lib/kankan, so the player finds a bundled libmpv at
+# <exedir>/lib. libmpv is a Recommends, never a Depends: kankan runs without
+# it and falls back to its other engines, so installing must never fail on a
+# distro whose libmpv is named or packaged differently.
+create_deb() {
+	local deb="$DIST_DIR/kankan-$VERSION-linux-$ARCH.deb"
+	local stage="$WORK_DIR/deb"
+	local size
+
+	if ! command -v dpkg-deb >/dev/null 2>&1; then
+		warn "dpkg-deb is not installed; skipping the .deb (the .tar.gz is still produced)"
+		return 1
+	fi
+
+	log "Creating Debian package: $deb"
+	rm -rf "$stage"
+	mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/lib/kankan" \
+		"$stage/usr/share/applications" \
+		"$stage/usr/share/icons/hicolor/256x256/apps"
+
+	install -m 0755 "$WORK_DIR/kankan" "$stage/usr/lib/kankan/kankan"
+
+	if [[ -n "$LIBMPV_SRC" ]]; then
+		mkdir -p "$stage/usr/lib/kankan/lib"
+		install -m 0644 "$LIBMPV_SRC" "$stage/usr/lib/kankan/lib/$LIBMPV_SONAME"
+		link_libmpv_aliases "$stage/usr/lib/kankan/lib"
+	fi
+	if [[ -n "$FFMPEG_SRC" || -n "$FFPROBE_SRC" ]]; then
+		mkdir -p "$stage/usr/lib/kankan/bin"
+		if [[ -n "$FFMPEG_SRC" ]]; then
+			install -m 0755 "$FFMPEG_SRC" "$stage/usr/lib/kankan/bin/ffmpeg"
+		fi
+		if [[ -n "$FFPROBE_SRC" ]]; then
+			install -m 0755 "$FFPROBE_SRC" "$stage/usr/lib/kankan/bin/ffprobe"
+		fi
+	fi
+
+	cat >"$stage/usr/bin/kankan" <<'WRAPPER'
+#!/bin/sh
+here="/usr/lib/kankan"
+PATH="$here/bin:${PATH:-}"; export PATH
+if [ -d "$here/lib" ]; then
+	LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
+fi
+exec "$here/kankan" "$@"
+WRAPPER
+	chmod 0755 "$stage/usr/bin/kankan"
+
+	if [[ -f "$ROOT/resources/icon.png" ]]; then
+		install -m 0644 "$ROOT/resources/icon.png" \
+			"$stage/usr/share/icons/hicolor/256x256/apps/kankan.png"
+	fi
+	write_desktop_file "$stage/usr/share/applications/kankan.desktop"
+
+	size="$(du -sk "$stage" | awk '{print $1}')"
+	cat >"$stage/DEBIAN/control" <<CONTROL
+Package: kankan
+Version: $VERSION
+Architecture: $ARCH
+Maintainer: kankan <kankan@localhost>
+Installed-Size: $size
+Section: video
+Priority: optional
+Recommends: libmpv2 | libmpv1
+Suggests: ffmpeg
+Description: IPTV player with live channels, EPG and casting
+ kankan plays M3U/M3U8 IPTV playlists with EPG, channel management and
+ casting. The in-process libmpv backend drives playback when libmpv is
+ installed; without it kankan falls back to its other playback engines.
+CONTROL
+
+	if ! dpkg-deb --root-owner-group -Zxz --build "$stage" "$deb" >/dev/null 2>&1; then
+		warn "dpkg-deb --root-owner-group failed; retrying without it"
+		dpkg-deb -Zxz --build "$stage" "$deb" >/dev/null
+	fi
+	rm -rf "$stage"
+	printf '%s\n' "$deb"
+}
+
+write_checksum() {
+	local file="$1" hash
+	if command -v sha256sum >/dev/null 2>&1; then
+		hash="$(sha256sum "$file" | awk '{print $1}')"
+	elif command -v shasum >/dev/null 2>&1; then
+		hash="$(shasum -a 256 "$file" | awk '{print $1}')"
+	else
+		hash="$(openssl dgst -sha256 "$file" | awk '{print $NF}')"
+	fi
+	printf '%s  %s\n' "$hash" "$(basename "$file")" >"$file.sha256"
+	log "SHA256: $(cat "$file.sha256")"
+}
+
+print_plan() {
+	local tarball="$DIST_DIR/kankan-$VERSION-linux-$ARCH.tar.gz"
+	local appimage="$DIST_DIR/kankan-$VERSION-linux-$ARCH.AppImage"
+	local deb="$DIST_DIR/kankan-$VERSION-linux-$ARCH.deb"
+
+	log "Dry run: $APP_NAME $VERSION (Linux $ARCH)"
+	log "Would build with: CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags=\"-s -w\" -o $WORK_DIR/kankan ."
+	log "Would stage AppDir at: $APPDIR"
+	log "  usr/bin/kankan"
+	if [[ -n "$FFMPEG_SRC" ]]; then
+		log "  usr/bin/bin/ffmpeg  (from $FFMPEG_SRC)"
+	else
+		log "  usr/bin/bin/ffmpeg  (skipped: BUNDLE_FFMPEG/FFMPEG_BIN not set)"
+	fi
+	if [[ -n "$FFPROBE_SRC" ]]; then
+		log "  usr/bin/bin/ffprobe (from $FFPROBE_SRC)"
+	fi
+	if [[ -n "$LIBMPV_SRC" ]]; then
+		log "  usr/lib/$LIBMPV_SONAME  (from $LIBMPV_SRC)"
+		log "  usr/bin/lib -> ../lib  (so the player finds the bundled libmpv)"
+		if [[ "$LIBMPV_SONAME_KNOWN" != "1" ]]; then
+			log "  usr/lib/libmpv.so.2, usr/lib/libmpv.so.1 -> $LIBMPV_SONAME  (SONAME guessed without readelf)"
+		fi
+	else
+		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
+	fi
+	log "  kankan.desktop (MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/kankan;)"
+	log "  kankan.png, .DirIcon, AppRun"
+	log "Would check the library closure of the AppDir with ldd (warnings only)"
+	log "Would always create: $tarball (with install.sh)"
+	if command -v appimagetool >/dev/null 2>&1; then
+		log "Would create: $appimage (ARCH=$(appimage_arch), APPIMAGE_EXTRACT_AND_RUN=1)"
+		log "  and print the libfuse2 / --appimage-extract-and-run note"
+	else
+		log "appimagetool is not installed; would skip: $appimage"
+	fi
+	if command -v dpkg-deb >/dev/null 2>&1; then
+		log "Would create: $deb (Recommends: libmpv2 | libmpv1, Suggests: ffmpeg)"
+	else
+		log "dpkg-deb is not installed; would skip: $deb"
+	fi
+}
+
+main() {
+	parse_args "$@"
+	load_manifest
+	resolve_arch
+	resolve_ffmpeg_sources
+	resolve_libmpv_source
+
+	DIST_DIR="${OUTPUT_DIR:-$ROOT/dist}"
+	WORK_DIR="$ROOT/build/package-linux-$ARCH"
+	APPDIR="$WORK_DIR/AppDir"
+	local binary="$WORK_DIR/kankan"
+	local artifacts=()
+
+	if ((DRY_RUN)); then
+		print_plan
+		return 0
+	fi
+
+	mkdir -p "$DIST_DIR" "$WORK_DIR"
+	build_binary "$binary"
+	stage_appdir "$binary"
+	check_bundle_closure "$APPDIR"
+
+	local tarball="$DIST_DIR/kankan-$VERSION-linux-$ARCH.tar.gz"
+	local appimage="$DIST_DIR/kankan-$VERSION-linux-$ARCH.AppImage"
+	create_tarball "$binary" "$VERSION" >/dev/null
+	artifacts+=("$tarball")
+
+	if command -v appimagetool >/dev/null 2>&1; then
+		# The AppImage is the most fragile artifact (it needs FUSE, a working
+		# appimagetool and mksquashfs); its failure must not cost the .deb and
+		# the tarball that were just built.
+		if create_appimage >/dev/null; then
+			artifacts+=("$appimage")
+			# AppImages mount through FUSE, which many distributions no longer
+			# install (libfuse2 is optional from Ubuntu 22.04 on): say how to run
+			# the download without it, rather than leaving one that refuses to
+			# start.
+			log "Note: the .AppImage needs libfuse2 to mount; without it, run it as"
+			log "  ./$(basename "$appimage") --appimage-extract-and-run"
+		else
+			warn "continuing without the .AppImage"
+			rm -f "$appimage"
+		fi
+	fi
+
+	if command -v dpkg-deb >/dev/null 2>&1; then
+		create_deb >/dev/null
+		artifacts+=("$DIST_DIR/kankan-$VERSION-linux-$ARCH.deb")
+	fi
+
+	for artifact in "${artifacts[@]}"; do
+		write_checksum "$artifact"
+	done
+
+	log "Done."
+	ls -lh "${artifacts[@]}" "${artifacts[@]/%/.sha256}"
+}
+
+main "$@"

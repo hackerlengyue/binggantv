@@ -7,20 +7,22 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/MoeForge/moego/regexp"
 )
 
 // ExternalPlayerKind identifies supported external desktop players (APTV Ch. 7.9).
 type ExternalPlayerKind string
 
 const (
-	ExternalIINA ExternalPlayerKind = "IINA"
-	ExternalVLC  ExternalPlayerKind = "VLC"
+	ExternalIINA   ExternalPlayerKind = "IINA"
+	ExternalVLC    ExternalPlayerKind = "VLC"
+	ExternalInfuse ExternalPlayerKind = "Infuse"
 )
 
 var (
@@ -106,6 +108,7 @@ var remoteStreamPrefixes = []string{
 var externalDeepLinkPrefixes = []string{
 	"iina://",
 	"vlc://",
+	"infuse://",
 }
 
 func isRemoteStreamURL(s string) bool {
@@ -183,7 +186,7 @@ var (
 	// externalQuerySecretRe matches query parameters that carry credentials.
 	externalQuerySecretRe = regexp.MustCompile(`(?i)([?&][^&=\s]*(?:token|key|pass|pwd|secret|sig|auth|session|login|cred|hash)[^&=\s]*=)[^&\s]*`)
 	// externalDeepLinkRe matches player deep-link URLs whose query/body can embed encoded credentials.
-	externalDeepLinkRe = regexp.MustCompile(`(?i)\b(?:iina|vlc)://[^\s"']+`)
+	externalDeepLinkRe = regexp.MustCompile(`(?i)\b(?:iina|vlc|infuse)://[^\s"']+`)
 )
 
 func extractDeepLinkInnerURL(raw string) string {
@@ -197,6 +200,13 @@ func extractDeepLinkInnerURL(raw string) string {
 		}
 	}
 	return ""
+}
+
+// infusePlayURL builds Infuse's x-callback-url playback deep link (APTV Ch. 7.9).
+// The stream URL is query-escaped so credentials or signed path segments cannot
+// break out of the `url` parameter.
+func infusePlayURL(target string) string {
+	return "infuse://x-callback-url/play?url=" + url.QueryEscape(target)
 }
 
 // scrubStreamSecrets removes stream credentials from a helper's diagnostic text.
@@ -390,7 +400,7 @@ func launchUnixVLC(target string) error {
 	return errors.New("当前系统未安装 VLC")
 }
 
-// LaunchExternalPlayer opens streamURL in IINA or VLC on desktop platforms.
+// LaunchExternalPlayer opens streamURL in IINA, VLC or Infuse on desktop platforms.
 func LaunchExternalPlayer(kind ExternalPlayerKind, streamURL string) error {
 	target, isLocal, err := prepareExternalTarget(streamURL, externalGOOS)
 	if err != nil {
@@ -407,6 +417,14 @@ func LaunchExternalPlayer(kind ExternalPlayerKind, streamURL string) error {
 			return externalCommandRunner(p, target)
 		}
 		return errors.New("当前系统未安装 IINA")
+	case ExternalInfuse:
+		if externalGOOS == "darwin" {
+			return launchDarwinApp("Infuse", "Infuse.app", target, isLocal, infusePlayURL)
+		}
+		if p, err := externalLookPath("infuse"); err == nil && p != "" {
+			return externalCommandRunner(p, target)
+		}
+		return errors.New("当前系统未安装 Infuse")
 	case ExternalVLC:
 		switch externalGOOS {
 		case "darwin":

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,6 +48,11 @@ var (
 	// ErrRelayRequired indicates enhanced relay startup failed on a proxied/credentialed route
 	// that must not fall back to sending the original URL directly to the TV renderer.
 	ErrRelayRequired = errors.New("增强投屏中继启动失败，当前频道已配置代理或凭据，禁止回退直连")
+	// ErrPreloadQueueFull reports that the renderer cannot report its current
+	// track and the session already retains the maximum number of preloaded
+	// relays. Queuing another entry would force one that may still be playing to
+	// close, so the preload is rejected instead.
+	ErrPreloadQueueFull = errors.New("设备暂不支持查询当前曲目，已达到预加载保留上限")
 
 	claimMu          sync.Mutex
 	claimedDeviceIDs = make(map[string]struct{})
@@ -127,11 +133,152 @@ type inFlightStop struct {
 	err  error
 }
 
+// maxRetainedRelays bounds the queued relays a session keeps alive when the
+// renderer's current track cannot be confirmed. Retention never evicts an
+// older relay: a relay the renderer might still be playing is too expensive to
+// close silently, so once the cap is reached a further preload is rejected
+// with ErrPreloadQueueFull instead.
+const maxRetainedRelays = 3
+
 type sessionResources struct {
 	key         string
-	stopRelay   func()
 	releaseOnce sync.Once
-	relayOnce   sync.Once
+
+	// relayMu guards the session's LAN relays. A relay is closed only once the
+	// renderer is confirmed to have left it (or the session ends): the renderer
+	// can still be playing a SetNext queue entry when the next one is queued.
+	relayMu        sync.Mutex
+	activeRelay    *relayHandle   // relay backing the entry that was cast
+	promotedRelay  *relayHandle   // queued relay the renderer has advanced to
+	nextRelay      *relayHandle   // relay backing the queued SetNextAVTransportURI entry
+	nextURI        string         // renderer URI served by nextRelay
+	retainedRelays []*relayHandle // queued relays whose transition could not be confirmed
+
+	// openHomeEntryID is the playlist entry a cast inserted on an OpenHome
+	// renderer, so teardown removes only that entry instead of clearing the
+	// user's playlist.
+	openHomeEntryID atomic.Uint64
+}
+
+// relayHandle closes a LAN relay exactly once.
+type relayHandle struct {
+	once sync.Once
+	stop func()
+}
+
+func (h *relayHandle) close() {
+	if h == nil || h.stop == nil {
+		return
+	}
+	h.once.Do(h.stop)
+}
+
+func newRelayHandle(stop func()) *relayHandle {
+	if stop == nil {
+		return nil
+	}
+	return &relayHandle{stop: stop}
+}
+
+// queuedRelay returns the relay backing the queued SetNext entry, if any.
+func (r *sessionResources) queuedRelay() (*relayHandle, string) {
+	if r == nil {
+		return nil, ""
+	}
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	return r.nextRelay, r.nextURI
+}
+
+// promoteQueuedRelay records that the renderer advanced to the queued entry.
+// Every relay the renderer has left (the initially cast one and any previously
+// promoted entry) is closed; the promoted relay itself stays open.
+func (r *sessionResources) promoteQueuedRelay() {
+	if r == nil {
+		return
+	}
+	r.relayMu.Lock()
+	if r.nextRelay == nil {
+		r.relayMu.Unlock()
+		return
+	}
+	previous := r.promotedRelay
+	active := r.activeRelay
+	r.promotedRelay = r.nextRelay
+	r.activeRelay = nil
+	r.nextRelay = nil
+	r.nextURI = ""
+	r.relayMu.Unlock()
+	previous.close()
+	active.close()
+}
+
+// retainQueuedRelay keeps a queued relay whose transition could not be
+// confirmed alive until the session ends instead of closing a relay the
+// renderer might still be playing. It reports ErrPreloadQueueFull — leaving
+// the queued relay installed and every retained relay open — once the
+// retention cap has been reached.
+func (r *sessionResources) retainQueuedRelay() error {
+	if r == nil {
+		return nil
+	}
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	handle := r.nextRelay
+	if handle == nil {
+		return nil
+	}
+	if len(r.retainedRelays) >= maxRetainedRelays {
+		return ErrPreloadQueueFull
+	}
+	r.nextRelay = nil
+	r.nextURI = ""
+	r.retainedRelays = append(r.retainedRelays, handle)
+	return nil
+}
+
+// retainedCount reports how many unconfirmed queued relays the session keeps
+// alive. It never exposes the handles, so callers cannot close them early.
+func (r *sessionResources) retainedCount() int {
+	if r == nil {
+		return 0
+	}
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	return len(r.retainedRelays)
+}
+
+// replaceNextRelay installs handle as the queued entry's relay, closing the
+// entry it supersedes. Callers confirm first that the renderer is not playing
+// that entry (see Controller.settleQueuedRelay).
+func (r *sessionResources) replaceNextRelay(handle *relayHandle, uri string) {
+	if r == nil {
+		handle.close()
+		return
+	}
+	r.relayMu.Lock()
+	previous := r.nextRelay
+	r.nextRelay = handle
+	r.nextURI = ""
+	if handle != nil {
+		r.nextURI = uri
+	}
+	r.relayMu.Unlock()
+	previous.close()
+}
+
+func (r *sessionResources) setOpenHomeEntry(id uint64) {
+	if r == nil {
+		return
+	}
+	r.openHomeEntryID.Store(id)
+}
+
+func (r *sessionResources) openHomeEntry() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.openHomeEntryID.Load()
 }
 
 func (r *sessionResources) release() {
@@ -144,10 +291,22 @@ func (r *sessionResources) release() {
 }
 
 func (r *sessionResources) closeRelay() {
-	if r == nil || r.stopRelay == nil {
+	if r == nil {
 		return
 	}
-	r.relayOnce.Do(r.stopRelay)
+	r.relayMu.Lock()
+	active, promoted, next := r.activeRelay, r.promotedRelay, r.nextRelay
+	retained := r.retainedRelays
+	r.activeRelay, r.promotedRelay, r.nextRelay = nil, nil, nil
+	r.nextURI = ""
+	r.retainedRelays = nil
+	r.relayMu.Unlock()
+	active.close()
+	promoted.close()
+	next.close()
+	for _, handle := range retained {
+		handle.close()
+	}
 }
 
 type castSession struct {
@@ -183,6 +342,14 @@ func (s *castSession) closeRelay() {
 	if s.stopRelay != nil {
 		s.stopRelay()
 	}
+}
+
+// openHomeEntry returns the playlist entry this cast inserted, if any.
+func (s *castSession) openHomeEntry() uint64 {
+	if s == nil || s.resources == nil {
+		return 0
+	}
+	return s.resources.openHomeEntry()
 }
 
 func NewController(client *Client) *Controller {
@@ -287,7 +454,13 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 	if err := request.Err(); err != nil {
 		return err
 	}
-	if _, err := parseHTTPURL(dev.AVTransportURL); err != nil {
+	// OpenHome Playlist-only renderers have no AVTransport service; their
+	// playlist control URL is the device address every SOAP call targets.
+	controlURL := dev.AVTransportURL
+	if dev.usesOpenHomePlaylist() {
+		controlURL = dev.OpenHomePlaylistControlURL
+	}
+	if _, err := parseHTTPURL(controlURL); err != nil {
 		return fmt.Errorf("投屏设备控制地址无效: %w", err)
 	}
 
@@ -329,7 +502,7 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 
 	key := strings.TrimSpace(dev.ID)
 	if key == "" {
-		key = dev.AVTransportURL
+		key = controlURL
 	}
 	res, err := c.claimPending(id, key, cleanupRelay)
 	if err != nil {
@@ -337,24 +510,28 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 	}
 	cleanupRelay = res.closeRelay
 	connected := false
+	var openHomeEntry uint64
+	var playbackTouched bool
 	defer func() {
 		if !connected {
 			c.clearPending(res)
 			res.release()
+			// Remove the cast-owned playlist entry when the cast never became
+			// active; a failed renderer start must not leave the entry behind.
+			c.deleteOpenHomeEntry(dev, openHomeEntry)
 		}
 	}()
-	if err := c.client.SetAVTransportURIWithService(request, dev.AVTransportURL, dev.AVTransportService(), address, title); err != nil {
-		if !c.wasClosedAfter(id) {
+	openHomeEntry, playbackTouched, err = c.connectRenderer(request, dev, address, title)
+	if err != nil {
+		// Only stop the device when this cast could have started or modified
+		// playback: a rejected OpenHome Insert must not interrupt the track the
+		// user is already playing.
+		if playbackTouched && !c.wasClosedAfter(id) {
 			c.stopDevice(dev)
 		}
 		return err
 	}
-	if err := c.client.PlayWithService(request, dev.AVTransportURL, dev.AVTransportService()); err != nil {
-		if !c.wasClosedAfter(id) {
-			c.stopDevice(dev)
-		}
-		return err
-	}
+	res.setOpenHomeEntry(openHomeEntry)
 
 	// Detach the live relay from the caller's deadline before publishing it.
 	forwardCancellation()
@@ -370,20 +547,76 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 	return nil
 }
 
+// connectRenderer loads streamURL into the renderer and starts playback. It
+// returns the renderer-owned playlist entry ID for OpenHome devices, or zero
+// when the renderer tracks the URI directly. playbackTouched reports whether the
+// renderer may have started or modified playback, so a failed cast only stops a
+// device it could have disturbed.
+func (c *Controller) connectRenderer(ctx context.Context, dev Device, streamURL, title string) (entryID uint64, playbackTouched bool, err error) {
+	if dev.usesOpenHomePlaylist() {
+		return c.connectOpenHomeRenderer(ctx, dev, streamURL, title)
+	}
+	if err := c.client.SetAVTransportURIWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), streamURL, title); err != nil {
+		// The renderer may have accepted the URI before failing; the existing
+		// recovery stops the device as before.
+		return 0, true, err
+	}
+	return 0, true, c.client.PlayWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+}
+
+// connectOpenHomeRenderer starts a stream on an OpenHome Playlist-only
+// renderer. OpenHome's Play, Pause and Stop actions take no arguments, and
+// DeleteAll would erase the user's own playlist, so the stream is added as a
+// cast-owned entry, selected with SeekId and then played. A failed start
+// removes only the entry this cast inserted. When Insert itself is rejected the
+// renderer's playlist and playback are untouched, so playbackTouched stays false
+// and the caller must not stop the device.
+func (c *Controller) connectOpenHomeRenderer(ctx context.Context, dev Device, streamURL, title string) (uint64, bool, error) {
+	controlURL := dev.OpenHomePlaylistControlURL
+	entryID, err := c.client.OpenHomeInsert(ctx, controlURL, 0, streamURL, BuildDIDLLite(title, streamURL))
+	if err != nil {
+		return 0, false, err
+	}
+	if err := c.client.OpenHomeSeekID(ctx, controlURL, entryID); err != nil {
+		c.deleteOpenHomeEntry(dev, entryID)
+		return 0, true, err
+	}
+	if err := c.client.OpenHomePlay(ctx, controlURL); err != nil {
+		c.deleteOpenHomeEntry(dev, entryID)
+		return 0, true, err
+	}
+	return entryID, true, nil
+}
+
+// deleteOpenHomeEntry removes a cast-owned OpenHome playlist entry best
+// effort. It uses its own bounded cleanup context because the command that
+// created the entry may already be canceled.
+func (c *Controller) deleteOpenHomeEntry(dev Device, entryID uint64) {
+	if entryID == 0 || !dev.usesOpenHomePlaylist() {
+		return
+	}
+	ctx, cancel := c.cleanupContext()
+	defer cancel()
+	_ = c.client.OpenHomeDeleteID(ctx, dev.OpenHomePlaylistControlURL, entryID)
+}
+
 func (c *Controller) Play(ctx context.Context) error {
 	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
-		return c.client.PlayWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+		return c.client.playDevice(ctx, dev)
 	})
 }
 
 func (c *Controller) Pause(ctx context.Context) error {
 	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
-		return c.client.PauseWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+		return c.client.pauseDevice(ctx, dev)
 	})
 }
 
 func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
+		if dev.usesOpenHomePlaylist() {
+			return errors.New("投屏设备不支持进度调整")
+		}
 		return c.client.SeekWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), d)
 	})
 }
@@ -470,6 +703,216 @@ func (c *Controller) Stop(ctx context.Context) (err error) {
 	}
 	c.setStatus(id, status)
 	return err
+}
+
+// SetNext queues the next channel or program on the active renderer through
+// SetNextAVTransportURI, so the device switches to it without a new cast.
+// rawURL is resolved the same way as Cast: enhanced starts a relay that stays
+// alive until the session ends or another next entry replaces it, and headers
+// without a relay are rejected. OpenHome Playlist-only renderers do not expose
+// SetNextAVTransportURI and report an error; cast to them again instead.
+func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers map[string]string, enhanced bool, relay RelayFunc) error {
+	return c.runSessionCommand(ctx, func(ctx context.Context, session *castSession) error {
+		device := session.device
+		if device.AVTransportURL == "" {
+			return errors.New("投屏设备不支持设置下一集")
+		}
+		if _, err := parseHTTPURL(device.AVTransportURL); err != nil {
+			return fmt.Errorf("投屏设备控制地址无效: %w", err)
+		}
+
+		// The relay outlives this command: the renderer may switch to the
+		// queued entry long after SetNext returns. Its startup still follows
+		// the command's cancellation so a blocked relay cannot strand the
+		// command gate; only an installed entry is detached from it.
+		address, handle, detach, err := c.startQueuedRelay(ctx, rawURL, headers, enhanced, relay)
+		if err != nil {
+			return err
+		}
+		// Capture the entry the new one supersedes before anything settles it,
+		// so an advance that happens during SetNextAVTransportURI can still be
+		// attributed to its relay afterwards.
+		previous, previousURI := session.resources.queuedRelay()
+		// The renderer may already have advanced from the cast entry to the
+		// queued one. Confirm that before the queue entry is replaced so its
+		// relay is never closed while it is being played.
+		if err := c.settleQueuedRelay(ctx, session); err != nil {
+			detach()
+			handle.close()
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			detach()
+			handle.close()
+			return err
+		}
+		// When the renderer still cannot report its current track and the
+		// retention cap is already reached, the superseded queued relay could
+		// only be kept by evicting one that may be playing. Reject the preload
+		// before the renderer is told about it.
+		if err := c.checkPreloadCapacity(session, previous); err != nil {
+			detach()
+			handle.close()
+			return err
+		}
+		if err := c.client.SetNextAVTransportURIWithService(ctx, device.AVTransportURL, device.AVTransportService(), address, title); err != nil {
+			detach()
+			handle.close()
+			return err
+		}
+		if !detach() {
+			// The caller's context canceled while the entry was being
+			// installed; the relay is already being torn down with it.
+			handle.close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return context.Canceled
+		}
+		// The renderer can advance from the previously queued entry to the new
+		// one while SetNextAVTransportURI is in flight. Probe once more, after
+		// the call, before the superseded relay is released.
+		if err := c.settleReplacedQueuedRelay(ctx, session, previous, previousURI); err != nil {
+			// The superseded relay could not be retained without evicting one
+			// that may be playing. Leave it queued and abort the preload rather
+			// than closing a relay the renderer might still use.
+			handle.close()
+			return err
+		}
+		session.resources.replaceNextRelay(handle, address)
+		if handle != nil && !c.sessionAlive(session) {
+			// The session was torn down while the SOAP call was in flight and
+			// may have closed the queued relay before it was registered.
+			handle.close()
+		}
+		return nil
+	})
+}
+
+// startQueuedRelay starts the LAN relay for a queued SetNext entry. The
+// caller's command cancellation is forwarded while the relay starts, so a
+// canceled SetNext returns instead of blocking the command gate forever. Once
+// the entry is installed, detach stops forwarding cancellation and reports
+// whether the relay now lives with the session; a false result means the relay
+// must be closed because the caller's context canceled concurrently.
+func (c *Controller) startQueuedRelay(ctx context.Context, rawURL string, headers map[string]string, enhanced bool, relay RelayFunc) (string, *relayHandle, func() bool, error) {
+	relayCtx, cancelRelay := context.WithCancel(context.WithoutCancel(ctx))
+	stopForwarding := context.AfterFunc(ctx, cancelRelay)
+	address, stop, _, err := ResolveCastURL(relayCtx, rawURL, headers, enhanced, relay)
+	if err != nil {
+		stopForwarding()
+		cancelRelay()
+		return "", nil, nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		stopForwarding()
+		cancelRelay()
+		if stop != nil {
+			stop()
+		}
+		return "", nil, nil, ctxErr
+	}
+	var handle *relayHandle
+	if stop != nil {
+		handle = &relayHandle{stop: func() {
+			cancelRelay()
+			stop()
+		}}
+	} else {
+		cancelRelay()
+	}
+	return address, handle, stopForwarding, nil
+}
+
+// settleQueuedRelay compares the renderer's current track with the queued
+// SetNext URI. When it matches, the queued relay is promoted so it survives
+// the next SetNext; when the renderer cannot be probed, the queued relay is
+// retained until the session ends rather than risking a cut-off. A clean
+// report of any other URI proves the queued relay is not playing, so the
+// caller may close it when replacing the queue entry. When retaining would
+// exceed the cap, ErrPreloadQueueFull is returned without closing anything and
+// the caller must abandon the new preload.
+func (c *Controller) settleQueuedRelay(ctx context.Context, session *castSession) error {
+	handle, uri := session.resources.queuedRelay()
+	if handle == nil || uri == "" {
+		return nil
+	}
+	info, err := c.client.GetPositionInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
+	if err != nil {
+		if ctx.Err() == nil {
+			return session.resources.retainQueuedRelay()
+		}
+		return nil
+	}
+	if strings.TrimSpace(info.TrackURI) == strings.TrimSpace(uri) {
+		session.resources.promoteQueuedRelay()
+	}
+	return nil
+}
+
+// checkPreloadCapacity rejects a new SetNext entry whose installation would
+// require retaining the superseded queued relay beyond the retention cap.
+// previous is the relay captured before the pre-call probe; it is still
+// queued exactly when the probe could not prove the renderer left it.
+func (c *Controller) checkPreloadCapacity(session *castSession, previous *relayHandle) error {
+	if previous == nil || session.resources.retainedCount() < maxRetainedRelays {
+		return nil
+	}
+	if current, _ := session.resources.queuedRelay(); current == previous {
+		return ErrPreloadQueueFull
+	}
+	return nil
+}
+
+// settleReplacedQueuedRelay re-checks the renderer after a successful
+// SetNextAVTransportURI call. The renderer can advance from the previously
+// queued entry to the newly queued one while that call is in flight, so a
+// pre-call probe alone can misjudge the superseded relay as idle. When the
+// renderer is now playing the previous entry its relay is promoted; when the
+// post-call probe is inconclusive — it failed, or reported no usable TrackURI
+// (empty or NOT_IMPLEMENTED) — the relay is retained instead of closed. A
+// clean report of any other URI leaves it to replaceNextRelay to release.
+// When retaining would exceed the cap, ErrPreloadQueueFull is returned and the
+// previous relay is left queued and open.
+func (c *Controller) settleReplacedQueuedRelay(ctx context.Context, session *castSession, previous *relayHandle, uri string) error {
+	if previous == nil || uri == "" {
+		return nil
+	}
+	// A pre-call probe may already have promoted or retained this relay, in
+	// which case there is nothing left to settle.
+	current, currentURI := session.resources.queuedRelay()
+	if current != previous || currentURI != uri {
+		return nil
+	}
+	info, err := c.client.GetPositionInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
+	if err != nil || positionProbeInconclusive(info.TrackURI) {
+		// Inconclusive: the renderer may still be playing the superseded entry,
+		// so keep its relay alive (bounded by maxRetainedRelays) rather than
+		// letting replaceNextRelay cut it off.
+		return session.resources.retainQueuedRelay()
+	}
+	if strings.TrimSpace(info.TrackURI) == strings.TrimSpace(uri) {
+		session.resources.promoteQueuedRelay()
+	}
+	return nil
+}
+
+// positionProbeInconclusive reports whether a GetPositionInfo reply cannot
+// identify the track the renderer is playing. Some renderers answer the action
+// with no TrackURI, or report "NOT_IMPLEMENTED" instead of failing the call;
+// neither response proves the renderer has left a queued entry.
+func positionProbeInconclusive(trackURI string) bool {
+	uri := strings.TrimSpace(trackURI)
+	return uri == "" || strings.EqualFold(uri, "NOT_IMPLEMENTED")
+}
+
+// sessionAlive reports whether session still backs the active cast. It runs
+// under c.mu; a canceled Stop rebinds the session to a fresh command context
+// but keeps the same request ID and resources.
+func (c *Controller) sessionAlive(session *castSession) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active != nil && c.active.resources == session.resources && c.castRequestID == session.requestID
 }
 
 func (c *Controller) restoreCanceledStop(id uint64) {
@@ -588,7 +1031,7 @@ func (c *Controller) claimPending(id uint64, key string, stopRelay func()) (*ses
 	if !claimDevice(key) {
 		return nil, ErrDeviceClaimed
 	}
-	res := &sessionResources{key: key, stopRelay: stopRelay}
+	res := &sessionResources{key: key, activeRelay: newRelayHandle(stopRelay)}
 	c.pending = res
 	return res, nil
 }
@@ -692,7 +1135,11 @@ func (c *Controller) stopActive(ctx context.Context) error {
 		}()
 		defer current.release()
 		defer current.closeRelay()
-		return c.client.StopWithService(ctx, current.device.AVTransportURL, current.device.AVTransportService())
+		err := c.client.stopPlayback(ctx, current.device)
+		// The renderer's playlist is not ours to clear: remove only the entry
+		// this cast inserted.
+		c.deleteOpenHomeEntry(current.device, current.openHomeEntry())
+		return err
 	}
 	return nil
 }
@@ -700,7 +1147,7 @@ func (c *Controller) stopActive(ctx context.Context) error {
 func (c *Controller) stopDevice(dev Device) {
 	ctx, cancel := c.cleanupContext()
 	defer cancel()
-	_ = c.client.StopWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+	_ = c.client.stopPlayback(ctx, dev)
 }
 
 // Close ends any active cast session without sending SOAP commands to the
@@ -746,6 +1193,15 @@ func (c *Controller) Close() {
 }
 
 func (c *Controller) runCommand(ctx context.Context, command func(context.Context, Device) error) error {
+	return c.runSessionCommand(ctx, func(ctx context.Context, session *castSession) error {
+		return command(ctx, session.device)
+	})
+}
+
+// runSessionCommand runs command against the active session under the command
+// gate, honoring an optional expected cast ID and canceling the command when
+// the session ends.
+func (c *Controller) runSessionCommand(ctx context.Context, command func(context.Context, *castSession) error) error {
 	expectedID, bound := ctx.Value(expectedCastIDKey{}).(uint64)
 	if bound && expectedID == 0 {
 		return ErrNoActiveCast
@@ -775,7 +1231,7 @@ func (c *Controller) runCommand(ctx context.Context, command func(context.Contex
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return command(ctx, current.device)
+	return command(ctx, current)
 }
 
 // castMonitor snapshots the session the external-stop monitor watches. Fields
@@ -809,11 +1265,11 @@ func (c *Controller) startMonitorLocked() {
 }
 
 // monitorSession polls the renderer's transport state while the session stays
-// current. Two consecutive clean STOPPED or NO_MEDIA_PRESENT reports retire
-// the session locally so relays, device claims and caller sleep locks do not
-// outlive a cast the renderer stopped on its own. A transient stop report
-// followed by playback, a SOAP error or a busy command gate never tears the
-// session down.
+// current. Two consecutive clean stop reports (STOPPED / NO_MEDIA_PRESENT for
+// AVTransport, Stopped for OpenHome) retire the session locally so relays,
+// device claims and caller sleep locks do not outlive a cast the renderer
+// stopped on its own. A transient stop report followed by playback, a SOAP
+// error or a busy command gate never tears the session down.
 func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -848,6 +1304,10 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 				retired, onExternalStop := c.retireExternalStopLocked(monitor)
 				c.unlockCommands()
 				if retired {
+					// Drop the cast-owned OpenHome playlist entry as well: an
+					// external stop must not leave the renderer's playlist
+					// pointing at a local relay that is about to disappear.
+					c.deleteOpenHomeEntry(monitor.session.device, monitor.session.openHomeEntry())
 					monitor.session.closeRelay()
 					if onExternalStop != nil {
 						onExternalStop(monitor.requestID)
@@ -862,8 +1322,10 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 	}
 }
 
-// pollTransportStateLocked performs one GetTransportInfo poll while holding the
-// command gate. The caller must hold c.gate and remains responsible for
+// pollTransportStateLocked performs one transport-state poll while holding the
+// command gate. OpenHome Playlist-only renderers answer through their
+// playlist service's TransportState action; every other renderer through
+// GetTransportInfo. The caller must hold c.gate and remains responsible for
 // releasing it. The poll is capped below the default interval so a hung
 // renderer cannot pin the gate for a full command timeout on every tick.
 func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (state string, clean bool) {
@@ -872,6 +1334,13 @@ func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (state strin
 	}
 	ctx, cancel := context.WithTimeout(monitor.commandsCtx, monitorPollTimeout)
 	defer cancel()
+	if monitor.device.usesOpenHomePlaylist() {
+		value, err := c.client.OpenHomeTransportState(ctx, monitor.device.OpenHomePlaylistControlURL)
+		if err != nil {
+			return "", false
+		}
+		return value, true
+	}
 	info, err := c.client.GetTransportInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService())
 	if err != nil {
 		return "", false

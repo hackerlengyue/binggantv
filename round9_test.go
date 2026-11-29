@@ -360,7 +360,9 @@ func TestRound9StoreOrderCategorySyncCredentialsBoundsAndDLNALayout(t *testing.T
 		t.Fatalf("empty-URL playback did not invalidate prior loadReqID %d", prevID)
 	}
 
-	// 5. P1-4: "自动 1" tries Enhanced Engine fallback first, then autoPlayNext terminates after one playlist pass.
+	// 5. P1-4: "自动 1" (fast System→Enhanced) tries Enhanced Engine fallback first, then autoPlayNext terminates after one playlist pass.
+	a.settings.defaultPlayer = "自动 1"
+	a.settings.enhancedSystemPlayer = true
 	a.settings.autoPlayNext = true
 	a.openChannelInPlayerFromConfig("ord-1", model.Channel{model.KeyName: "F1", model.KeyURL: "http://f1.example/a.m3u8"},
 		[]model.Channel{
@@ -447,6 +449,8 @@ func TestRound9StoreOrderCategorySyncCredentialsBoundsAndDLNALayout(t *testing.T
 	}
 
 	// 10. P1-21: Cache hit on preview/latency does not fire redundant callbacks.
+	// Seed the latency under the same effective probe cache key a card render
+	// computes; a warm entry must short-circuit before any probe or dispatch.
 	var hitCalls atomic.Int32
 	a.dispatchFn = func(fn func()) {
 		hitCalls.Add(1)
@@ -454,10 +458,14 @@ func TestRound9StoreOrderCategorySyncCredentialsBoundsAndDLNALayout(t *testing.T
 	}
 	chLat := model.Channel{model.KeyName: "Lat", model.KeyURL: xtSrv.URL + "/ping"}
 	chLat.EnsureKey()
-	a.previewMgr.RequestLatency(context.Background(), xtSrv.Client(), chLat.Key(), chLat.URL(), "", nil, nil)
+	probeKey := a.channelProbeCacheKey(nil, chLat)
+	if probeKey == "" {
+		t.Fatal("empty probe cache key for latency fixture")
+	}
+	a.previewMgr.RequestLatency(context.Background(), xtSrv.Client(), probeKey, chLat.URL(), "", nil, nil)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, ok := a.previewMgr.GetLatency(chLat.Key()); ok {
+		if _, ok := a.previewMgr.GetLatency(probeKey); ok {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

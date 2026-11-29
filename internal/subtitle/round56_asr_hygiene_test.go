@@ -351,7 +351,8 @@ func TestRound56FailedDeletionPreservesTombstoneAndNeverReappears(t *testing.T) 
 			t.Fatalf("DeleteASRModelIn: %v", err)
 		}
 
-		// Simulate a locked weight file preventing removal during final unpin AND restart sweep.
+		// Simulate a locked weight file preventing removal during final unpin AND restart sweep,
+		// including the rename a sweep performs before removing a tombstoned directory outside the lock.
 		locked := true
 		origRemoveAll := asrRemoveAllFn
 		asrRemoveAllFn = func(p string) error {
@@ -361,6 +362,14 @@ func TestRound56FailedDeletionPreservesTombstoneAndNeverReappears(t *testing.T) 
 			return origRemoveAll(p)
 		}
 		t.Cleanup(func() { asrRemoveAllFn = origRemoveAll })
+		origRename := asrRenameFn
+		asrRenameFn = func(oldPath, newPath string) error {
+			if locked && canonicalPath(oldPath) == canonicalPath(modelPath) {
+				return errors.New("simulated directory lock")
+			}
+			return origRename(oldPath, newPath)
+		}
+		t.Cleanup(func() { asrRenameFn = origRename })
 
 		// Final unpin attempts deletion, fails on lockedWeight, MUST preserve tombstone and deferred state.
 		release()

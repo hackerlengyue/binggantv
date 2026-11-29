@@ -14,11 +14,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"
@@ -26,6 +29,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+	_ "golang.org/x/image/webp"
 
 	"kankan/internal/model"
 	"kankan/internal/parser/m3u"
@@ -274,6 +278,7 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 }
 
 // getCachedBitmap caches GPU ui.Bitmap instances by cacheKey to avoid per-frame pixel re-uploads.
+// Eviction is LRU, so a scroll back to a tile just off screen still finds its bitmap.
 func (a *app) getThumbBitmap(key string, img image.Image) *ui.Bitmap {
 	if img == nil || key == "" {
 		return nil
@@ -281,15 +286,29 @@ func (a *app) getThumbBitmap(key string, img image.Image) *ui.Bitmap {
 	if a.thumbBitmaps == nil {
 		a.thumbBitmaps = make(map[string]*ui.Bitmap)
 	}
+	extra := a.pagesExtra()
 	if bm, ok := a.thumbBitmaps[key]; ok {
+		extra.thumbLRU.touch(key)
 		return bm
 	}
-	if len(a.thumbBitmaps) >= 120 {
-		clear(a.thumbBitmaps)
-	}
+	extra.thumbLRU.evict(a.thumbBitmaps, 120)
 	bm := ui.NewBitmap(img)
 	a.thumbBitmaps[key] = bm
+	extra.thumbLRU.touch(key)
 	return bm
+}
+
+// applyThumbnailCapture stores one finished preview capture unless the bitmap
+// cache was cleared after the capture was queued. bmGen is thumbBitmapGen read
+// on the UI thread before the async request; a mismatch means Settings' Clear
+// Preview Cache or the memory-pressure guard already dropped this generation,
+// so inserting res.Image would recreate a stale bitmap after the clear.
+func (a *app) applyThumbnailCapture(bmGen uint64, key string, img image.Image) bool {
+	if a.thumbBitmapGen != bmGen || key == "" || img == nil {
+		return false
+	}
+	delete(a.thumbBitmaps, key)
+	return a.getThumbBitmap(key, img) != nil
 }
 
 func (a *app) needsCustomLogoClient(cfg *model.Config, ch model.Channel) bool {
@@ -445,7 +464,7 @@ func executeRemoteLogoFetch(job remoteLogoFetchJob) {
 		}
 	}
 	if job.hasDispatcher {
-		a.dispatch(commit)
+		a.dispatchTo(winScopeMain, commit)
 	} else {
 		commit()
 		job.services.Invalidate()
@@ -750,6 +769,97 @@ func (a *app) recordRemoteLogoFailure(cacheKey string, transient bool) {
 	a.remoteLogoRetryAfter[cacheKey] = time.Now().Add(delay)
 }
 
+const (
+	// maxConcurrentLogoDecodes caps background built-in logo decodes/badge generations so a
+	// fast scroll through a large channel list cannot spike CPU or memory.
+	maxConcurrentLogoDecodes = 4
+	// maxPendingLogoDecodes bounds the queue waiting for a decode worker; excess misses retry
+	// on a later repaint instead of growing the queue.
+	maxPendingLogoDecodes = 512
+)
+
+// logoDecodeJob resolves one channel's built-in logo (or generated badge) away from the UI
+// thread, publishing the decoded image for getLogoBitmap to upload.
+type logoDecodeJob struct {
+	app        *app
+	resolver   *preview.LogoResolver
+	cacheKey   string
+	chName     string
+	lightTheme bool
+	epoch      uint64
+	notify     bool
+}
+
+type logoDecodePool struct {
+	mu     sync.Mutex
+	active int
+	queue  []logoDecodeJob
+}
+
+var defaultLogoDecodePool logoDecodePool
+
+func (p *logoDecodePool) enqueue(job logoDecodeJob) bool {
+	p.mu.Lock()
+	if p.active < maxConcurrentLogoDecodes {
+		p.active++
+		p.mu.Unlock()
+		go p.runWorker(job)
+		return true
+	}
+	if len(p.queue) >= maxPendingLogoDecodes {
+		p.mu.Unlock()
+		return false
+	}
+	p.queue = append(p.queue, job)
+	p.mu.Unlock()
+	return true
+}
+
+func (p *logoDecodePool) runWorker(first logoDecodeJob) {
+	job := first
+	for {
+		executeLogoDecode(job)
+		p.mu.Lock()
+		if len(p.queue) == 0 {
+			p.active--
+			p.mu.Unlock()
+			return
+		}
+		job = p.queue[0]
+		p.queue[0] = logoDecodeJob{}
+		p.queue = p.queue[1:]
+		if len(p.queue) == 0 {
+			p.queue = nil
+		}
+		p.mu.Unlock()
+	}
+}
+
+// executeLogoDecode resolves one logo on a worker. ResolveOrGenerateBadge indexes the logo
+// directories on first use (on this worker, never the UI thread), prefers an on-disk asset,
+// and falls back to the generated station badge the settings describe.
+func executeLogoDecode(job logoDecodeJob) {
+	a := job.app
+	resolver := job.resolver
+	if a == nil || resolver == nil || a.isShuttingDown() {
+		return
+	}
+	extra := a.pagesExtra()
+	extra.logoDecodeMu.Lock()
+	stale := extra.logoDecodeEpoch != job.epoch
+	extra.logoDecodeMu.Unlock()
+	if stale {
+		return
+	}
+	img, _ := resolver.ResolveOrGenerateBadge(job.chName, job.lightTheme)
+	extra.finishLogoDecode(job.cacheKey, job.epoch, img)
+	if !job.notify || a.isShuttingDown() {
+		return
+	}
+	// Repaint the main window so getLogoBitmap promotes the decoded image to a bitmap.
+	a.dispatchTo(winScopeMain, func() {})
+}
+
 func (a *app) getLogoBitmapForConfig(cfg *model.Config, chName string, lightTheme bool) *ui.Bitmap {
 	if cfg != nil && cfg.HideBuiltinLogo() {
 		return nil
@@ -757,6 +867,11 @@ func (a *app) getLogoBitmapForConfig(cfg *model.Config, chName string, lightThem
 	return a.getLogoBitmap(chName, lightTheme)
 }
 
+// getLogoBitmap serves a channel's built-in logo without ever reading the filesystem on the UI
+// thread (APTV Ch. 13.5, Perf #7): the per-name bitmap cache first, then the resolver's decoded
+// in-memory cache, and otherwise a bounded background decode/badge generation whose completion
+// repaints the main window. A nil result is cached only once the logo index is published, so a
+// lookup made before the first scan cannot freeze a channel on the fallback icon forever.
 func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 	if !a.settings.useBuiltinLogo || a.logoResolver == nil {
 		return nil
@@ -768,23 +883,246 @@ func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 	if a.logoBitmaps == nil {
 		a.logoBitmaps = make(map[string]*ui.Bitmap)
 	}
+	extra := a.pagesExtra()
 	if bm, ok := a.logoBitmaps[cacheKey]; ok {
+		extra.logoLRU.touch(cacheKey)
 		return bm
 	}
-	img, ok := a.logoResolver.ResolveImage(chName, lightTheme)
-	if len(a.logoBitmaps) >= 256 {
-		clear(a.logoBitmaps)
+	// A worker may have decoded this logo since the last frame.
+	if img := extra.takeLogoDecoded(cacheKey); img != nil {
+		return a.storeLogoBitmap(cacheKey, img)
 	}
-	if !ok {
+	// GetCachedImage is the non-blocking render-path lookup: it answers from the published
+	// index and the decoded cache only, never touching the disk.
+	if img, _, ok := a.logoResolver.GetCachedImage(chName, lightTheme); ok && img != nil {
+		return a.storeLogoBitmap(cacheKey, img)
+	}
+	if extra.logoDecodeMissedAt(cacheKey) && a.logoResolver.IsIndexed() {
+		extra.logoLRU.evict(a.logoBitmaps, 256)
 		a.logoBitmaps[cacheKey] = nil
+		extra.logoLRU.touch(cacheKey)
 		return nil
 	}
+	if a.isShuttingDown() {
+		return nil
+	}
+	extra.logoDecodeMu.Lock()
+	epoch := extra.logoDecodeEpoch
+	extra.logoDecodeMu.Unlock()
+	if extra.beginLogoDecode(cacheKey, epoch) {
+		if !defaultLogoDecodePool.enqueue(logoDecodeJob{
+			app:        a,
+			resolver:   a.logoResolver,
+			cacheKey:   cacheKey,
+			chName:     chName,
+			lightTheme: lightTheme,
+			epoch:      epoch,
+			notify:     a.hasDispatcher(),
+		}) {
+			// The queue is full, so no worker will ever run this job. Release the pending
+			// marker; otherwise beginLogoDecode would suppress this key for the rest of the
+			// epoch and a later repaint could never retry the decode.
+			extra.logoDecodeMu.Lock()
+			if extra.logoDecodeEpoch == epoch {
+				delete(extra.logoDecodePending, cacheKey)
+			}
+			extra.logoDecodeMu.Unlock()
+		}
+	}
+	return nil
+}
+
+// storeLogoBitmap caches a decoded logo image as a GPU bitmap under the bounded per-name LRU.
+func (a *app) storeLogoBitmap(cacheKey string, img image.Image) *ui.Bitmap {
+	extra := a.pagesExtra()
+	extra.logoLRU.evict(a.logoBitmaps, 256)
 	bm := ui.NewBitmap(img)
 	a.logoBitmaps[cacheKey] = bm
+	extra.logoLRU.touch(cacheKey)
 	return bm
 }
 
 const autoRefreshPreviewMaxAge = 30 * time.Minute
+
+// pickLogoFile opens the native image picker of the 导入本地台标 button; tests replace it with a
+// stub so the import flow runs without a window.
+var pickLogoFile = func(opts mygo.OpenDialogOptions) ([]string, error) {
+	return mygo.Dialog.Open(opts)
+}
+
+// userConfigDir resolves the per-user config root that holds the logo folder; tests point it at
+// a temporary directory.
+var userConfigDir = os.UserConfigDir
+
+// customLogosDir returns <UserConfigDir>/kankan/logos, the first folder the built-in logo
+// resolver scans, where an imported channel logo is stored so it also replaces the built-in one.
+func customLogosDir() (string, error) {
+	base, err := userConfigDir()
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(base) == "" {
+		return "", errors.New("无法定位用户配置目录")
+	}
+	return filepath.Join(base, "kankan", "logos"), nil
+}
+
+// applyCustomLogoFile validates path as a channel logo image, stores a copy as
+// <NormalizeLogoKey(channelName)>.png in the built-in logo folder and points chFormLogo at the
+// stored file, so the channel shows the logo at once. The copy is a decoded, downscaled PNG: a
+// huge, corrupt or non-image file is refused before the logo cache ever sees it, and a webp,
+// jpeg or non-PNG png becomes a PNG the logo resolver can decode.
+func (a *app) applyCustomLogoFile(path, channelName string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", errors.New("未选择台标文件")
+	}
+	name := strings.TrimSpace(channelName)
+	if name == "" {
+		name = strings.TrimSpace(a.chFormName)
+	}
+	if name == "" {
+		return "", errors.New("请先填写频道名称，台标将按名称匹配")
+	}
+	dir, err := customLogosDir()
+	if err != nil {
+		return "", err
+	}
+	dest, err := preview.ImportChannelLogo(name, path, dir)
+	if err != nil {
+		return "", err
+	}
+	a.chFormLogo = dest
+	// The logo index and the per-name bitmap cache were built before the new file existed;
+	// results of decodes started against the old index must not paint over the reloaded one.
+	if a.logoResolver != nil {
+		a.logoResolver.Reload()
+	}
+	a.logoBitmaps = make(map[string]*ui.Bitmap)
+	extra := a.pagesExtra()
+	extra.logoLRU.reset()
+	extra.resetLogoDecodes()
+	return dest, nil
+}
+
+// channelLogoImportScope snapshots, on the UI thread, everything the asynchronous logo import
+// needs: the edit form generation and channel identity it was started from, and every localized
+// text the picker and its notices show. The worker never reads a.settings or the live form state,
+// so a language change or a reset while the picker is up cannot race with it.
+type channelLogoImportScope struct {
+	gen      uint64
+	formOpen bool
+	cfgID    string
+	tab      int
+	chName   string
+
+	pickerTitle     string
+	pickerFilter    string
+	pickerErrPrefix string
+	importErrPrefix string
+	successTemplate string
+	staleNotice     string
+	noNameNotice    string
+}
+
+// captureChannelLogoImport records the scope of an import on the UI thread, before the blocking
+// file picker runs on its own goroutine.
+func (a *app) captureChannelLogoImport() channelLogoImportScope {
+	return channelLogoImportScope{
+		gen:             a.channelModalGen,
+		formOpen:        a.channelModalOpen,
+		cfgID:           a.channelModalCfgID,
+		tab:             a.channelModalTab,
+		chName:          strings.TrimSpace(a.chFormName),
+		pickerTitle:     a.locText("选择本地台标图片"),
+		pickerFilter:    a.locText("台标图片"),
+		pickerErrPrefix: a.locText("打开文件对话框失败："),
+		importErrPrefix: a.locText("导入台标失败："),
+		successTemplate: a.locText("已导入台标：%s"),
+		staleNotice:     a.locText("频道编辑窗口已关闭或已切换，已取消台标导入"),
+		noNameNotice:    a.locText("请先填写频道名称，台标将按名称匹配"),
+	}
+}
+
+// sameChannelLogoForm reports whether scope still names the form that started the import: the same
+// form generation and channel name, and, for a form that was open, the same source config and tab.
+// A closed form the import was started outside of (tests, tooling) stays valid only while it stays
+// closed, and a name edited while the picker was up makes the import stale rather than applying to
+// a channel the user did not start it from.
+func (a *app) sameChannelLogoForm(scope channelLogoImportScope) bool {
+	if a.channelModalGen != scope.gen || strings.TrimSpace(a.chFormName) != scope.chName {
+		return false
+	}
+	if !scope.formOpen {
+		return !a.channelModalOpen
+	}
+	return a.channelModalOpen && a.channelModalCfgID == scope.cfgID && a.channelModalTab == scope.tab
+}
+
+// importCustomLogoFromFile opens the image picker and imports the chosen file as the custom logo
+// of the channel being edited, setting chFormLogo to the stored PNG. The native dialog blocks
+// until it is dismissed, so it runs off the UI thread; the form scope and its localized texts are
+// captured first, and the result is dispatched back. Canceled or stale results write nothing.
+func (a *app) importCustomLogoFromFile() {
+	a.runChannelLogoImport(a.captureChannelLogoImport())
+}
+
+// runChannelLogoImport runs the blocking picker for scope and dispatches the chosen file back.
+func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
+	paths, err := pickLogoFile(mygo.OpenDialogOptions{
+		Parent: a.mainWindow(),
+		Title:  scope.pickerTitle,
+		Filters: []mygo.FileFilter{
+			{Name: scope.pickerFilter, Extensions: []string{"png", "jpg", "jpeg", "webp"}},
+		},
+	})
+	if err != nil {
+		a.dispatch(func() {
+			a.setNotice(scope.pickerErrPrefix+err.Error(), true)
+		})
+		return
+	}
+	if len(paths) == 0 {
+		return
+	}
+	a.dispatch(func() {
+		// The picker blocks the window, not the app: the form may have been closed, reopened for
+		// another channel, or had its name edited while it was up. Only the exact form that
+		// started the import may take the logo, and the name captured then is the one it uses.
+		if !a.sameChannelLogoForm(scope) {
+			a.setNotice(scope.staleNotice, true)
+			return
+		}
+		if scope.chName == "" {
+			a.setNotice(scope.noNameNotice, true)
+			return
+		}
+		dest, applyErr := a.applyCustomLogoFile(paths[0], scope.chName)
+		if applyErr != nil {
+			a.setNotice(scope.importErrPrefix+applyErr.Error(), true)
+			return
+		}
+		a.chFormLogo = dest
+		a.setNotice(fmt.Sprintf(scope.successTemplate, filepath.Base(dest)), false)
+		a.invalidateOtherWindows()
+	})
+}
+
+// renderChannelLogoImportButton renders the 导入本地台标... button of the channel edit modal's
+// logo field, so importing a logo never needs a hand-typed path. The dialog opens on its own
+// goroutine because it blocks until dismissed; the form scope and the button's localized texts
+// are captured here, on the UI thread, before it starts.
+func (a *app) renderChannelLogoImportButton(c *ui.Context) {
+	btn := action.Button(c.Key("ch-logo-import"), a.locText("导入本地台标..."), action.ButtonProps{
+		Variant: action.Default,
+		Size:    theme.Small,
+	})
+	btn.Tooltip(a.locText("从本地选择 png、jpg、jpeg 或 webp 图片，复制到内置台标目录"))
+	if btn.Clicked() {
+		scope := a.captureChannelLogoImport()
+		go a.runChannelLogoImport(scope)
+	}
+}
 
 // invalidateConfigThumbnails marks cached thumbnails for cfg's channels as stale when
 // cfg.AutoRefreshPreview is enabled so visible channels refresh in the background
@@ -807,40 +1145,54 @@ func (a *app) invalidateConfigThumbnails(cfg *model.Config) {
 // requestChannelPreviewAndLatency schedules non-blocking preview grab + latency probe for a visible channel.
 // Cache hits are skipped cleanly so render frames never trigger redundant GPU bitmap uploads or redraw loops.
 func (a *app) requestChannelPreviewAndLatency(cfg *model.Config, ch model.Channel, forcePreview bool) {
-	a.requestChannelPreviewAndLatencyWithToast(cfg, ch, forcePreview, forcePreview)
+	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch), forcePreview, forcePreview)
 }
 
-func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch model.Channel, forcePreview, showToast bool) {
+// requestChannelPreviewAndLatencyKeyed is requestChannelPreviewAndLatency with the caller's probe
+// cache key, so a card render never rebuilds the same SHA-256 key twice. Every cache check runs
+// before the header and proxy resolution the request needs: a card whose preview and latency are
+// already known (or whose capture is already queued or cooling down) costs no hashing, no
+// settings scan and no UI-thread disk read (Perf #7).
+func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.Channel, key string, forcePreview, showToast bool) {
 	if a.previewMgr == nil || ch.URL() == "" {
 		return
 	}
-	key := a.channelProbeCacheKey(cfg, ch)
+	if key == "" {
+		key = a.channelProbeCacheKey(cfg, ch)
+	}
 	needThumb := (a.settings.showPreview || forcePreview) && (cfg == nil || !cfg.NoPreview)
 	needRefresh := false
+	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
 	if needThumb && !forcePreview {
-		if _, ok := a.previewMgr.GetThumbnail(key); ok {
+		if _, ok := a.previewMgr.GetMemoryThumbnail(key); ok {
 			needThumb = false
 			if cfg != nil && cfg.AutoRefreshPreview && !a.previewPaused && a.previewMgr.IsThumbnailStale(key, autoRefreshPreviewMaxAge) {
 				needRefresh = true
 			}
+		} else if thumbBusy {
+			// A capture is queued/running or the key is cooling down after a failure; asking
+			// again this frame cannot change the outcome.
+			needThumb = false
 		}
 	}
 	needLatency := a.settings.showDelay && (cfg == nil || !cfg.HideDelay)
-	if needLatency && !forcePreview {
-		if _, ok := a.previewMgr.GetLatency(key); ok {
-			needLatency = false
-		}
+	if needLatency && !forcePreview && latBusy {
+		needLatency = false
 	}
 	if !needThumb && !needRefresh && !needLatency {
 		return
 	}
+	// Captures run off the UI thread. Remember which bitmap generation queued
+	// this request so a Clear Preview Cache / low-memory flush that lands before
+	// the callback cannot be undone by re-inserting the stale capture.
+	bmGen := a.thumbBitmapGen
 
 	ua, ref, hdrs := a.probeHeadersForChannel(cfg, ch)
 	if needThumb {
 		proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 		if proxyErr != nil {
 			if showToast {
-				a.setNotice("刷新预览图失败："+proxyErr.Error(), true)
+				a.setNotice(a.locText("刷新预览图失败：")+proxyErr.Error(), true)
 			}
 		} else {
 			a.previewMgr.RequestThumbnail(a.baseContext(), preview.ThumbnailRequest{
@@ -855,15 +1207,17 @@ func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch mod
 				NoPreview:          cfg != nil && cfg.NoPreview,
 				Force:              forcePreview,
 			}, func(res preview.ThumbnailResult) {
-				a.dispatch(func() {
+				a.dispatchTo(winScopeMain, func() {
+					if a.thumbBitmapGen != bmGen {
+						return
+					}
 					if res.Err == nil && res.Image != nil {
-						delete(a.thumbBitmaps, res.Key)
-						_ = a.getThumbBitmap(res.Key, res.Image)
+						_ = a.applyThumbnailCapture(bmGen, res.Key, res.Image)
 						if showToast {
-							a.setNotice("已刷新频道预览图", false)
+							a.setNotice(a.locText("已刷新频道预览图"), false)
 						}
 					} else if showToast && res.Err != nil {
-						a.setNotice("刷新预览图失败："+res.Err.Error(), true)
+						a.setNotice(a.locText("刷新预览图失败：")+res.Err.Error(), true)
 					}
 				})
 			})
@@ -875,12 +1229,14 @@ func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch mod
 			if clientErr == nil {
 				disableSysProxy := a.disableSystemProxyForChannel(cfg, ch)
 				a.previewMgr.RequestRefresh(key, ch.URL(), ua, hdrs, client, proxyURL, disableSysProxy, a.settings.rtspOverTCP, func(refreshedKey string) {
-					a.dispatch(func() {
+					a.dispatchTo(winScopeMain, func() {
+						if a.thumbBitmapGen != bmGen {
+							return
+						}
 						delete(a.thumbBitmaps, refreshedKey)
-						if img, ok := a.previewMgr.GetThumbnail(refreshedKey); ok && img != nil {
+						if img, ok := a.previewMgr.GetMemoryThumbnail(refreshedKey); ok && img != nil {
 							_ = a.getThumbBitmap(refreshedKey, img)
 						}
-						a.invalidateOtherWindows()
 					})
 				})
 			}
@@ -889,19 +1245,30 @@ func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch mod
 	if needLatency {
 		if client, err := a.httpClientForChannel(cfg, ch); err == nil {
 			a.previewMgr.RequestLatency(a.baseContext(), client, key, ch.URL(), ua, hdrs, func(_ preview.LatencyEntry) {
-				a.dispatch(func() {
-					a.invalidateOtherWindows()
-				})
+				a.dispatchTo(winScopeMain, func() {})
 			})
 		}
 	}
+}
+
+// requestChannelPreviewAndLatencyWithToast is requestChannelPreviewAndLatency with the toast
+// choice of the caller.
+func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch model.Channel, forcePreview, showToast bool) {
+	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch), forcePreview, showToast)
 }
 
 // recordRecentlyPlayed persists a channel visit when showRecently or playback history is active.
 // Playback starts from the Player, Quick Play and Scan windows too, so the Channels page, which
 // lists 最近播放, is asked to repaint.
 func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
-	ch = source.SnapshotChannelWithSource(ch, a.findConfigByID(cfgID))
+	cfg := a.findConfigByID(cfgID)
+	ch = source.SnapshotChannelWithSource(ch, cfg)
+	if cfg != nil && cfgID != "" {
+		cfg.LastPlay = ch.Clone()
+		if a.store != nil {
+			_ = a.store.UpdateConfigLastPlay(cfgID, ch)
+		}
+	}
 	maxCount := int(a.settings.recentlyMax)
 	if maxCount < 1 {
 		maxCount = 10
@@ -965,7 +1332,7 @@ func (a *app) batchDeleteChannelsFromConfig(cfgID string, entryIDs map[string]bo
 			cp.Selected = cur.Selected
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf("已删除 %d 个频道", removed), false)
+			a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
 			a.invalidateOtherWindows()
 			return nil
 		}
@@ -979,7 +1346,7 @@ func (a *app) batchDeleteChannelsFromConfig(cfgID string, entryIDs map[string]bo
 			cp.Rev = newRev
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf("已删除 %d 个频道", removed), false)
+			a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
 			a.invalidateOtherWindows()
 			return nil
 		}
@@ -1035,7 +1402,7 @@ func (a *app) batchMoveChannelsGroup(cfgID string, entryIDs map[string]bool, tar
 			cp.Selected = cur.Selected
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf("已将 %d 个频道移动到「%s」", moved, targetGroup), false)
+			a.setNotice(fmt.Sprintf(a.locText("已将 %d 个频道移动到「%s」"), moved, targetGroup), false)
 			a.invalidateOtherWindows()
 			return nil
 		}
@@ -1049,7 +1416,7 @@ func (a *app) batchMoveChannelsGroup(cfgID string, entryIDs map[string]bool, tar
 			cp.Rev = newRev
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf("已将 %d 个频道移动到「%s」", moved, targetGroup), false)
+			a.setNotice(fmt.Sprintf(a.locText("已将 %d 个频道移动到「%s」"), moved, targetGroup), false)
 			a.invalidateOtherWindows()
 			return nil
 		}
@@ -1159,7 +1526,7 @@ func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
 
 func (a *app) exportSelectedChannelsM3UAsync(cfg *model.Config, channels []model.Channel) {
 	if len(channels) == 0 {
-		a.setNotice("请先选择要导出的频道", false)
+		a.setNotice(a.locText("请先选择要导出的频道"), false)
 		return
 	}
 	clones := make([]model.Channel, len(channels))
@@ -1167,11 +1534,24 @@ func (a *app) exportSelectedChannelsM3UAsync(cfg *model.Config, channels []model
 		clones[i] = ch.Clone()
 	}
 	cpCfg := shallowCloneConfig(cfg)
-	ctx := a.baseContext()
-	requests := a.exportRequestSnapshot()
-	win := a.mainWindow()
+	// Resolve every save dialog string (title, default filename, filter name) on the UI thread:
+	// the worker must not read a.settings while the user can change the language or reset
+	// Settings.
+	dialog := a.captureM3UExportDialog("导出选中频道 M3U", "选中频道.m3u")
+	a.runExportSelectedChannelsM3U(a.baseContext(), a.exportRequestSnapshot(), a.mainWindow(), dialog.title, cpCfg, clones, dialog)
+}
+
+// runExportSelectedChannelsM3U writes clones to the path chosen by a save dialog on its own
+// goroutine. Everything it reads is passed in: the localized dialog scope and the snapshots were
+// taken on the UI thread, so the worker never touches a.settings. dialogs carries the save
+// dialog's strings; a caller that supplies none keeps just the title argument.
+func (a *app) runExportSelectedChannelsM3U(ctx context.Context, requests *app, win *mygo.Window, title string, cpCfg *model.Config, clones []model.Channel, dialogs ...m3uExportDialog) {
+	dialog := m3uExportDialog{title: title}
+	if len(dialogs) > 0 {
+		dialog = dialogs[0]
+	}
 	go func() {
-		outPath := a.saveM3UExportPath(win, "导出选中频道 M3U", "选中频道.m3u")
+		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
 			return
 		}
@@ -1229,7 +1609,7 @@ func (a *app) moveConfigOrder(id string, delta int) {
 	}
 	if a.store != nil {
 		if err := a.store.ReorderConfigs(ids); err != nil {
-			a.setNotice("保存配置排序失败："+err.Error(), true)
+			a.setNotice(a.locText("保存配置排序失败：")+err.Error(), true)
 			return
 		}
 	}
@@ -1262,7 +1642,7 @@ func (a *app) moveFavoriteOrder(key string, delta int) {
 	}
 	if a.store != nil {
 		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice("保存收藏排序失败："+err.Error(), true)
+			a.setNotice(a.locText("保存收藏排序失败：")+err.Error(), true)
 			return
 		}
 	}
@@ -1369,7 +1749,7 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	if a.store != nil {
 		n, err := a.store.DeleteFavorites(cleanKeys)
 		if err != nil {
-			a.setNotice("批量删除收藏失败："+err.Error(), true)
+			a.setNotice(a.locText("批量删除收藏失败：")+err.Error(), true)
 			return err
 		}
 		deleted = n
@@ -1403,7 +1783,7 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	if deleted > removed {
 		removed = deleted
 	}
-	a.setNotice(fmt.Sprintf("已取消收藏 %d 个频道", removed), false)
+	a.setNotice(fmt.Sprintf(a.locText("已取消收藏 %d 个频道"), removed), false)
 	a.invalidateOtherWindows()
 	return nil
 }
@@ -1435,7 +1815,7 @@ func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int)
 	}
 	if a.store != nil {
 		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice("保存收藏排序失败："+err.Error(), true)
+			a.setNotice(a.locText("保存收藏排序失败：")+err.Error(), true)
 			return false
 		}
 	}
@@ -1527,7 +1907,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 		}
 		prep, err := store.PrepareConfigSaveNormalized(cp)
 		if err != nil {
-			a.setNotice("调整频道顺序失败："+err.Error(), true)
+			a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)
 			return false
 		}
 		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
@@ -1541,12 +1921,12 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return true
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
-			a.setNotice("调整频道顺序失败："+err.Error(), true)
+			a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)
 			return false
 		}
 		fresh, getErr := a.store.GetConfig(cur.ID)
 		if getErr != nil {
-			a.setNotice("调整频道顺序失败："+getErr.Error(), true)
+			a.setNotice(a.locText("调整频道顺序失败：")+getErr.Error(), true)
 			return false
 		}
 		fresh.NormalizeDefaults()
@@ -1558,7 +1938,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return false
 		}
 	}
-	a.setNotice("调整频道顺序失败："+store.ErrConfigConflict.Error(), true)
+	a.setNotice(a.locText("调整频道顺序失败：")+store.ErrConfigConflict.Error(), true)
 	return false
 }
 
@@ -1616,7 +1996,7 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 	}
 	if a.store != nil {
 		if err := a.store.ReorderConfigs(ids); err != nil {
-			a.setNotice("保存配置排序失败："+err.Error(), true)
+			a.setNotice(a.locText("保存配置排序失败：")+err.Error(), true)
 			return false
 		}
 	}
@@ -1633,10 +2013,26 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 // Selection set the grid itself handles Cmd-click, Shift-click, Shift with the arrows and Cmd+A;
 // the play buttons and checkboxes of a cell update the same Selection (channelGridToggle), so
 // the two never disagree. It returns nil, leaving the grid without multi-selection, otherwise.
+//
+// The Selection is kept on pagesExtraState while a.batchSelected keeps the same fingerprint, so
+// a 60fps repaint reuses it instead of allocating a map and walking every listed channel again
+// (Perf #7).
 func (a *app) beginChannelGridSelection(gs *ui.GridState, items []model.Channel, isFavList, enabled bool) *ui.Selection[string] {
+	if gs == nil {
+		return nil
+	}
+	extra := a.pagesExtra()
 	if !enabled {
 		gs.Selection = nil
+		if extra.gridSelections != nil {
+			delete(extra.gridSelections, gs)
+		}
 		return nil
+	}
+	sig := a.batchSelectedSignature()
+	if cached, ok := extra.gridSelections[gs]; ok && cached.sel != nil && cached.sig == sig {
+		gs.Selection = cached.sel
+		return cached.sel
 	}
 	sel := &ui.Selection[string]{}
 	for i := range items {
@@ -1648,6 +2044,10 @@ func (a *app) beginChannelGridSelection(gs *ui.GridState, items []model.Channel,
 		}
 	}
 	gs.Selection = sel
+	if extra.gridSelections == nil {
+		extra.gridSelections = make(map[*ui.GridState]pagesGridSelectionCache)
+	}
+	extra.gridSelections[gs] = pagesGridSelectionCache{sel: sel, sig: sig}
 	return sel
 }
 
@@ -1668,6 +2068,13 @@ func (a *app) applyChannelGridSelection(sel *ui.Selection[string], gs *ui.GridSt
 		} else {
 			delete(a.batchSelected, eid)
 		}
+	}
+	// The grid's selection is current now; remember the matching fingerprint so the next
+	// frame can keep reusing this Selection instead of rebuilding it.
+	extra := a.pagesExtra()
+	if cached, ok := extra.gridSelections[gs]; ok && cached.sel == sel {
+		cached.sig = a.batchSelectedSignature()
+		extra.gridSelections[gs] = cached
 	}
 }
 
@@ -1923,6 +2330,13 @@ func (a *app) handleChannelBatchClick(
 	eid string,
 	mods ui.Modifiers,
 ) {
+	if a.pagesExtra().consumeMarqueeClickSuppress() {
+		// A drag-box selection just chose the cards under the pointer; the release click of
+		// the card it started on must not toggle that card back out.
+		*selectedID = eid
+		gs.Focus(c)
+		return
+	}
 	if mods&ui.Shift != 0 {
 		a.applyChannelBatchShiftRange(sel, gs, pivot, items, isFavList, i)
 	} else {
@@ -2009,7 +2423,7 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 	if a.store != nil {
 		newRev, err := a.store.UpdateConfigBanCategories(cfg.ID, next)
 		if err != nil {
-			a.setNotice("更新分类可见性失败："+err.Error(), true)
+			a.setNotice(a.locText("更新分类可见性失败：")+err.Error(), true)
 			return
 		}
 		if newRev != cfg.Rev+1 {
@@ -2018,9 +2432,14 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 				fresh.NormalizeDefaults()
 				fresh.Selected = cfg.Selected
 				*cfg = *fresh
+				a.markConfigChannelsLoaded(cfg.ID)
 			} else {
 				cfg.BanCategoryList = next
 				cfg.Rev = newRev
+				// Never keep stale channels under a current revision: a later channel
+				// mutation would CAS them over the intervening write. Force a reload.
+				cfg.Channels = nil
+				delete(a.channelsLoaded, cfg.ID)
 			}
 		} else {
 			cfg.BanCategoryList = next
@@ -2044,7 +2463,7 @@ func (a *app) refreshMissingPreviewsForActive() {
 	}
 	a.previewPaused = false
 	if cfg.NoPreview {
-		a.setNotice("当前配置已关闭预览图", false)
+		a.setNotice(a.locText("当前配置已关闭预览图"), false)
 		return
 	}
 	queued := 0
@@ -2063,9 +2482,9 @@ func (a *app) refreshMissingPreviewsForActive() {
 		}
 	}
 	if queued == 0 {
-		a.setNotice("当前列表频道均已有预览图", false)
+		a.setNotice(a.locText("当前列表频道均已有预览图"), false)
 	} else {
-		a.setInfoNotice(fmt.Sprintf("已开始刷新 %d 个无预览频道...", queued))
+		a.setInfoNotice(fmt.Sprintf(a.locText("已开始刷新 %d 个无预览频道..."), queued))
 	}
 }
 
@@ -2075,12 +2494,12 @@ func (a *app) stopFetchingPreviews() {
 	if a.previewMgr != nil {
 		a.previewMgr.CancelAll()
 	}
-	a.setNotice("已停止获取预览图", false)
+	a.setNotice(a.locText("已停止获取预览图"), false)
 }
 
 func (a *app) resumeFetchingPreviews() {
 	a.previewPaused = false
-	a.setNotice("已恢复获取预览图", false)
+	a.setNotice(a.locText("已恢复获取预览图"), false)
 }
 
 func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
@@ -2090,7 +2509,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 	if a.store != nil {
 		newRev, next, err := a.store.SetAllCategoriesBanned(cfg.ID, banAll)
 		if err != nil {
-			a.setNotice("更新分类可见性失败："+err.Error(), true)
+			a.setNotice(a.locText("更新分类可见性失败：")+err.Error(), true)
 			return
 		}
 		if newRev != cfg.Rev+1 {
@@ -2098,9 +2517,13 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 				fresh.NormalizeDefaults()
 				fresh.Selected = cfg.Selected
 				*cfg = *fresh
+				a.markConfigChannelsLoaded(cfg.ID)
 			} else {
 				cfg.BanCategoryList = next
 				cfg.Rev = newRev
+				// Same rule as toggleBanCategory: stale channels must not carry a current rev.
+				cfg.Channels = nil
+				delete(a.channelsLoaded, cfg.ID)
 			}
 		} else {
 			cfg.BanCategoryList = next
@@ -2132,6 +2555,26 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 // through all maxAttempts tries.
 // A committed change reaches every window that shows the config, so they are asked to repaint.
 func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.Config) error) error {
+	if cfg == nil {
+		return errors.New("目标配置不存在")
+	}
+	// A config listed as a lazy summary carries no channels in memory. Cloning it would
+	// wipe the persisted playlist, and its summary rev still matches SQLite so the CAS
+	// conflict that would reload the full row never fires. Hydrate before the first
+	// attempt; abort visibly when the row cannot be read instead of erasing channels.
+	if a.store != nil && cfg.ID != "" && !a.channelsLoaded[cfg.ID] {
+		fresh, err := a.store.GetConfig(cfg.ID)
+		if err != nil {
+			return fmt.Errorf("读取配置失败：%w", err)
+		}
+		fresh.NormalizeDefaults()
+		fresh.Selected = cfg.Selected
+		*cfg = *fresh
+		if a.channelsLoaded == nil {
+			a.channelsLoaded = make(map[string]bool)
+		}
+		a.channelsLoaded[cfg.ID] = true
+	}
 	const maxAttempts = 4
 	for range maxAttempts {
 		cp := cloneConfig(cfg)
@@ -2174,17 +2617,115 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 	return store.ErrConfigConflict
 }
 
+// ChannelCategoryMutationErrorKind classifies why a category add/rename/delete was refused
+// (APTV Ch. 14.2). Callers compare with errors.Is against the sentinel values below.
+type ChannelCategoryMutationErrorKind int
+
+const (
+	// CategoryErrEmptyName is a blank category name.
+	CategoryErrEmptyName ChannelCategoryMutationErrorKind = iota + 1
+	// CategoryErrDuplicateName names a category the config already has.
+	CategoryErrDuplicateName
+	// CategoryErrInvalidSeparator names a category containing a list separator or quote, so
+	// the stored group can never be split or exported unambiguously.
+	CategoryErrInvalidSeparator
+	// CategoryErrProtected names one of the built-in categories APTV keeps in place.
+	CategoryErrProtected
+	// CategoryErrNotFound names a category the config does not have.
+	CategoryErrNotFound
+)
+
+// ChannelCategoryMutationError is the typed error every category mutation returns, so a caller
+// can tell a duplicate from a blank name without parsing a localized message.
+type ChannelCategoryMutationError struct {
+	Kind     ChannelCategoryMutationErrorKind
+	Category string
+}
+
+func (e *ChannelCategoryMutationError) Error() string {
+	switch e.Kind {
+	case CategoryErrEmptyName:
+		return "请输入分类名称"
+	case CategoryErrDuplicateName:
+		return "分类已存在"
+	case CategoryErrInvalidSeparator:
+		return "分类名称不能包含逗号、分号、引号或换行"
+	case CategoryErrProtected:
+		return "内置分类不可修改或删除"
+	case CategoryErrNotFound:
+		if e.Category != "" {
+			return "分类不存在：" + e.Category
+		}
+		return "分类不存在"
+	default:
+		return "分类操作失败"
+	}
+}
+
+// Is reports two category errors of the same kind as equal, so errors.Is(err, ErrCategoryX)
+// matches an error that carries the offending category name.
+func (e *ChannelCategoryMutationError) Is(target error) bool {
+	t, ok := target.(*ChannelCategoryMutationError)
+	return ok && t.Kind == e.Kind
+}
+
+var (
+	// ErrCategoryEmptyName is returned for a blank category name.
+	ErrCategoryEmptyName = &ChannelCategoryMutationError{Kind: CategoryErrEmptyName}
+	// ErrCategoryDuplicateName is returned when the config already has the category.
+	ErrCategoryDuplicateName = &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName}
+	// ErrCategoryInvalidSeparator is returned for a name with a separator or quote.
+	ErrCategoryInvalidSeparator = &ChannelCategoryMutationError{Kind: CategoryErrInvalidSeparator}
+	// ErrCategoryProtected is returned for 全部频道 / 未分类.
+	ErrCategoryProtected = &ChannelCategoryMutationError{Kind: CategoryErrProtected}
+	// ErrCategoryNotFound is returned when the named category is absent.
+	ErrCategoryNotFound = &ChannelCategoryMutationError{Kind: CategoryErrNotFound}
+)
+
+// validateNewCategoryName checks a trimmed category name shared by add and rename.
+func validateNewCategoryName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return ErrCategoryEmptyName
+	}
+	if strings.ContainsAny(name, ",;\"\n\r") {
+		return &ChannelCategoryMutationError{Kind: CategoryErrInvalidSeparator, Category: name}
+	}
+	if name == model.FilterAllChannels || name == model.DefaultUncategorizedGroup {
+		return &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: name}
+	}
+	return nil
+}
+
+// categoryConfigHas reports whether cfg already lists cat, in any of the places the category
+// manager shows: the category list, a channel's group, or the banned list.
+func categoryConfigHas(cfg *model.Config, cat string) bool {
+	if cfg == nil || cat == "" {
+		return false
+	}
+	if slices.Contains(cfg.CategoryList, cat) || slices.Contains(cfg.BanCategoryList, cat) {
+		return true
+	}
+	for i := range cfg.Channels {
+		if cfg.Channels[i].Group() == cat {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) addCategoryToConfig(cfg *model.Config, name string) error {
 	name = strings.TrimSpace(name)
 	if cfg == nil {
 		return errors.New("目标配置不存在")
 	}
-	if name == "" {
-		return errors.New("请输入分类名称")
+	if err := validateNewCategoryName(name); err != nil {
+		return err
 	}
 	return a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		// Re-validate on the reloaded row: a concurrent refresh may have added the same
+		// category between the caller's click and this write.
 		if slices.Contains(cp.CategoryList, name) {
-			return errors.New("分类已存在")
+			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: name}
 		}
 		cp.CategoryList = append(cp.CategoryList, name)
 		return nil
@@ -2193,13 +2734,32 @@ func (a *app) addCategoryToConfig(cfg *model.Config, name string) error {
 
 func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string) error {
 	newName = strings.TrimSpace(newName)
-	if cfg == nil || oldName == "" || newName == "" || oldName == newName {
+	if cfg == nil || oldName == "" {
+		// Nothing named: the historical no-op contract the deeplink tests rely on.
 		return nil
+	}
+	if newName == "" {
+		return ErrCategoryEmptyName
+	}
+	if err := validateNewCategoryName(newName); err != nil {
+		return err
+	}
+	if oldName == newName {
+		return nil
+	}
+	if oldName == model.FilterAllChannels || oldName == model.DefaultUncategorizedGroup {
+		return &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: oldName}
 	}
 	if !isConfigWritable(cfg) {
 		return errors.New("仅本地配置和空白配置支持重命名分类")
 	}
 	if err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		if !categoryConfigHas(cp, oldName) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: oldName}
+		}
+		if slices.Contains(cp.CategoryList, newName) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: newName}
+		}
 		for i := range cp.Channels {
 			if cp.Channels[i].Group() == oldName {
 				cp.Channels[i][model.KeyGroupTitle] = newName
@@ -2230,10 +2790,16 @@ func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
 	if cfg == nil || cat == "" {
 		return nil
 	}
+	if cat == model.FilterAllChannels || cat == model.DefaultUncategorizedGroup {
+		return &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: cat}
+	}
 	if !isConfigWritable(cfg) {
 		return errors.New("仅本地配置和空白配置支持删除分类")
 	}
 	if err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		if !categoryConfigHas(cp, cat) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: cat}
+		}
 		for i := range cp.Channels {
 			if cp.Channels[i].Group() == cat {
 				cp.Channels[i][model.KeyGroupTitle] = model.DefaultUncategorizedGroup
@@ -2263,18 +2829,40 @@ func (a *app) openCategoryManageModal(cfg *model.Config) {
 	a.catNewName = ""
 	a.catRenameOrig = ""
 	a.catRenameNew = ""
+	extra := a.pagesExtra()
+	extra.catDeleteConfirmName = ""
+	extra.catSearchSeen = ""
 }
 
 func (a *app) renderCategoryManageModal(c *ui.Context) {
 	tk := lobeTokens(c)
-	lobeModal(c.Key("modal-cat-manage"), &a.catModalOpen, func() {
+	extra := a.pagesExtra()
+	// Keep the modal inside a 720×480 window: its width shrinks with the window, and the list
+	// shortens so the header, search, add row and buttons all stay on screen.
+	winW, winH := c.Size()
+	modalW := float32(480)
+	if winW > 0 {
+		modalW = min(modalW, max(float32(320), winW-48))
+	}
+	maxListH := float32(280)
+	if winH > 0 {
+		maxListH = min(maxListH, max(float32(110), winH-220))
+	}
+	// A new search is a new list: a pending inline delete confirmation belongs to a row the
+	// search has just hidden.
+	if extra.catSearchSeen != a.catSearchQuery {
+		extra.catSearchSeen = a.catSearchQuery
+		extra.catDeleteConfirmName = ""
+	}
+	lobeModalKeyed(c, "modal-cat-manage", &a.catModalOpen, func() {
 		cfg := a.findConfigByID(a.catModalCfgID)
-		ui.Column(c).Width(480).Gap(12).Children(func() {
-			lobeModalHeader(c, "频道分类", false, "cat-close", "完成", func() {
+		ui.Column(c).Width(modalW).Gap(12).Children(func() {
+			lobeModalHeader(c, a.locText("频道分类"), false, "cat-close", a.locText("完成"), func() {
 				a.catModalOpen = false
+				extra.catDeleteConfirmName = ""
 			})
 			if cfg == nil {
-				ui.Text(c, "目标配置不存在").FontSize(13).TextColor(tk.TextDescription)
+				ui.Text(c, a.locText("目标配置不存在")).FontSize(13).TextColor(tk.TextDescription)
 				return
 			}
 			cats := cfg.CategoryList
@@ -2291,18 +2879,18 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 					field.SearchBar(c.Key("cat-search"), &a.catSearchQuery, field.SearchBarProps{
-						Placeholder: "搜索分类",
+						Placeholder: a.locText("搜索分类"),
 						Variant:     field.InputOutlined,
 						Size:        theme.Small,
-					}).Label("搜索分类")
+					}).Label(a.locText("搜索分类"))
 				})
-				if action.Button(c.Key("cat-enable-all"), "全部启用", action.ButtonProps{
+				if action.Button(c.Key("cat-enable-all"), a.locText("全部启用"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Clicked() {
 					a.setAllCategoriesBanned(cfg, false)
 				}
-				if action.Button(c.Key("cat-disable-all"), "全部禁用", action.ButtonProps{
+				if action.Button(c.Key("cat-disable-all"), a.locText("全部禁用"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Clicked() {
@@ -2311,20 +2899,27 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 			})
 
 			if writable {
+				addCategory := func() {
+					if err := a.addCategoryToConfig(cfg, a.catNewName); err != nil {
+						a.catModalError = err.Error()
+					} else {
+						a.catNewName = ""
+						a.catModalError = ""
+					}
+				}
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						lobeInput(c.Key("cat-new-input"), &a.catNewName, "新增频道分类名称", false, a.catModalError != "")
+						in := lobeInput(c.Key("cat-new-input"), &a.catNewName, a.locText("新增频道分类名称"), false, a.catModalError != "")
+						in.AutoFocus()
+						if in.Submitted() {
+							addCategory()
+						}
 					})
-					if action.Button(c.Key("cat-new-add"), "新增分类", action.ButtonProps{
+					if action.Button(c.Key("cat-new-add"), a.locText("新增分类"), action.ButtonProps{
 						Variant: action.Primary,
 						Size:    theme.Small,
 					}).Clicked() {
-						if err := a.addCategoryToConfig(cfg, a.catNewName); err != nil {
-							a.catModalError = err.Error()
-						} else {
-							a.catNewName = ""
-							a.catModalError = ""
-						}
+						addCategory()
 					}
 				})
 			}
@@ -2348,7 +2943,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 					ui.Column(c).FillWidth().Padding(6, 12).Gap(4).Children(func() {
 						if len(filtered) == 0 {
 							ui.Column(c).FillWidth().Padding(24, 8).Center().Children(func() {
-								ui.Text(c, "暂无匹配分类").FontSize(13).TextColor(tk.TextDescription)
+								ui.Text(c, a.locText("暂无匹配分类")).FontSize(13).TextColor(tk.TextDescription)
 							})
 							return
 						}
@@ -2359,22 +2954,33 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 							enabled := !slices.Contains(cfg.BanCategoryList, cat)
 							ui.Row(c.Key("cat-row-"+cat)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
 								if writable && a.catRenameOrig == cat {
-									ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-										lobeInput(c.Key("cat-ren-in-"+cat), &a.catRenameNew, "分类名称", false, false)
-									})
-									if action.Button(c.Key("cat-ren-ok-"+cat), "保存", action.ButtonProps{
-										Variant: action.Primary,
-										Size:    theme.Small,
-									}).Clicked() {
+									saveRename := func() {
 										if err := a.renameCategoryInConfig(cfg, cat, a.catRenameNew); err != nil {
 											a.catModalError = err.Error()
 										} else {
 											a.catRenameOrig = ""
 											a.catRenameNew = ""
 											a.catModalError = ""
+											extra.catDeleteConfirmName = ""
 										}
 									}
-									if action.Button(c.Key("cat-ren-cancel-"+cat), "取消", action.ButtonProps{
+									ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+										in := lobeInput(c.Key("cat-ren-in-"+cat), &a.catRenameNew, a.locText("分类名称"), false, false)
+										in.AutoFocus()
+										if in.Submitted() {
+											saveRename()
+										}
+										if in.Shortcut(0, ui.KeyEscape) {
+											a.catRenameOrig = ""
+										}
+									})
+									if action.Button(c.Key("cat-ren-ok-"+cat), a.locText("保存"), action.ButtonProps{
+										Variant: action.Primary,
+										Size:    theme.Small,
+									}).Clicked() {
+										saveRename()
+									}
+									if action.Button(c.Key("cat-ren-cancel-"+cat), a.locText("取消"), action.ButtonProps{
 										Variant: action.Text,
 										Size:    theme.Small,
 									}).Clicked() {
@@ -2389,17 +2995,45 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 										col = tk.TextDisabled
 									}
 									ui.Text(c, cat).FontSize(13).FontWeight(500).TextColor(col).SingleLine()
-									ui.Text(c, fmt.Sprintf("%d 个频道", counts[cat])).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+									ui.Text(c, fmt.Sprintf(a.locText("%d 个频道"), counts[cat])).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 								})
 								if writable {
-									if lobeActionIcon(c.Key("cat-ren-"+cat), lucide.Pencil(), "重命名分类", false, false) {
-										a.catRenameOrig = cat
-										a.catRenameNew = cat
-										a.catModalError = ""
-									}
-									if lobeActionIcon(c.Key("cat-del-"+cat), lucide.Trash2(), "删除分类", false, false) {
-										if err := a.deleteCategoryInConfig(cfg, cat); err != nil {
-											a.catModalError = err.Error()
+									if extra.catDeleteConfirmName == cat {
+										// Deleting a category reassigns its channels, so it takes a
+										// second, explicit click, with 取消 to back out.
+										if action.Button(c.Key("cat-del-confirm-"+cat), a.locText("确认删除"), action.ButtonProps{
+											Variant: action.Default,
+											Size:    theme.Small,
+										}).TextColor(tk.Error).Clicked() {
+											if err := a.deleteCategoryInConfig(cfg, cat); err != nil {
+												a.catModalError = err.Error()
+											} else {
+												extra.catDeleteConfirmName = ""
+											}
+										}
+										if action.Button(c.Key("cat-del-cancel-"+cat), a.locText("取消"), action.ButtonProps{
+											Variant: action.Text,
+											Size:    theme.Small,
+										}).Clicked() {
+											extra.catDeleteConfirmName = ""
+										}
+									} else {
+										if lobeActionIcon(c.Key("cat-ren-"+cat), lucide.Pencil(), a.locText("重命名分类"), false, false) {
+											a.catRenameOrig = cat
+											a.catRenameNew = cat
+											a.catModalError = ""
+											extra.catDeleteConfirmName = ""
+										}
+										delBtn := action.ActionIcon(c.Key("cat-del-"+cat), lucide.Trash2(), action.ActionIconProps{
+											Variant:   action.ActionIconBorderless,
+											BlockSize: 28,
+											GlyphSize: 15,
+											Danger:    true,
+											Title:     a.locText("删除分类"),
+										})
+										if delBtn.Clicked() {
+											extra.catDeleteConfirmName = cat
+											a.catModalError = ""
 										}
 									}
 								}
@@ -2410,7 +3044,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 							})
 						}
 					})
-				}).FillWidth().MaxHeight(280)
+				}).FillWidth().MaxHeight(maxListH)
 			})
 		})
 	})
@@ -2436,22 +3070,22 @@ func (a *app) renderChannelDetailModal(c *ui.Context) {
 	if winH > 0 {
 		maxBodyH = min(maxBodyH, max(float32(160), winH-140))
 	}
-	lobeModal(c.Key("modal-ch-detail"), &a.detailChModalOpen, func() {
+	lobeModalKeyed(c, "modal-ch-detail", &a.detailChModalOpen, func() {
 		ch := a.detailCh
 		ui.Column(c).Width(modalW).Gap(12).Children(func() {
-			lobeModalHeader(c, "频道详情", false, "ch-detail-close", "关闭", func() {
+			lobeModalHeader(c, a.locText("频道详情"), false, "ch-detail-close", a.locText("关闭"), func() {
 				a.detailChModalOpen = false
 			})
 			if ch == nil {
 				return
 			}
 			rows := [][2]string{
-				{"频道名称", ch.Name()},
-				{"所属分类", ch.Group()},
+				{a.locText("频道名称"), ch.Name()},
+				{a.locText("所属分类"), ch.Group()},
 				{"EPG ID", ch.TvgID()},
-				{"EPG 名称", ch.TvgName()},
-				{"台标链接", ch.TvgLogo()},
-				{"播放地址", ch.URL()},
+				{a.locText("EPG 名称"), ch.TvgName()},
+				{a.locText("台标链接"), ch.TvgLogo()},
+				{a.locText(chDetailURLRowLabel), ch.URL()},
 			}
 			if ua := strings.TrimSpace(ch[model.KeyHTTPUserAgent]); ua != "" {
 				rows = append(rows, [2]string{"User-Agent", ua})
@@ -2460,10 +3094,10 @@ func (a *app) renderChannelDetailModal(c *ui.Context) {
 				rows = append(rows, [2]string{"Referer", ref})
 			}
 			if cs := strings.TrimSpace(ch[model.KeyCatchupSource]); cs != "" {
-				rows = append(rows, [2]string{"回看规则", cs})
+				rows = append(rows, [2]string{a.locText("回看规则"), cs})
 			}
 			if ch.SubChannelCount() > 0 {
-				rows = append(rows, [2]string{"备选线路", fmt.Sprintf("%d 条", ch.SubChannelCount()+1)})
+				rows = append(rows, [2]string{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()+1)})
 			}
 			layout.Block(c, layout.BlockProps{
 				Variant: layout.BlockOutlined,
@@ -2483,7 +3117,7 @@ func (a *app) renderChannelDetailModal(c *ui.Context) {
 							ui.Row(c).FillWidth().Padding(9, 12).Gap(12).AlignItems(ui.Center).Children(func() {
 								ui.Text(c, r[0]).FontSize(12).TextColor(tk.TextDescription).Width(76).Shrink(0)
 								ui.Text(c, val).FontSize(12.5).TextColor(tk.Text).Selectable().Grow(1).MinWidth(0)
-								if r[0] == "播放地址" && ch.URL() != "" {
+								if r[0] == a.locText(chDetailURLRowLabel) && ch.URL() != "" {
 									action.CopyButton(c.Key("ch-detail-copy-url"), ch.URL(), action.CopyButtonProps{Size: theme.Small}).Shrink(0)
 								}
 							})
@@ -2495,6 +3129,10 @@ func (a *app) renderChannelDetailModal(c *ui.Context) {
 	})
 }
 
+// chDetailURLRowLabel names the channel detail row whose value the copy button copies; it is
+// compared untranslated, and only shown translated.
+const chDetailURLRowLabel = "播放地址"
+
 // deepLinkPlayUnsupportedURLNotice is the error shown for a play deep link whose url is not a
 // network stream. It names no url: a toast shows its whole title, and reads it aloud.
 const deepLinkPlayUnsupportedURLNotice = "深链播放已拒绝：仅支持 http、https、rtsp、rtmp、udp、rtp 等网络直播流地址，不能打开本地文件"
@@ -2503,7 +3141,7 @@ const deepLinkPlayUnsupportedURLNotice = "深链播放已拒绝：仅支持 http
 func (a *app) handleDeepLink(rawURL string) {
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
-		a.setNotice("深链解析失败："+err.Error(), true)
+		a.setNotice(a.locText("深链解析失败：")+err.Error(), true)
 		return
 	}
 	if dl.Action == "play" {
@@ -2548,6 +3186,10 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.channelMenuOpenKey = ""
 	a.batchSelectMode = false
 	clear(a.batchSelected)
+	extra := a.pagesExtra()
+	extra.batchDeleteConfirmOpen = false
+	extra.batchDeleteIDs = nil
+	extra.catDeleteConfirmName = ""
 	a.activeTab = "configs"
 	switch dl.Type {
 	case model.ConfigTypeXtream:
@@ -2573,5 +3215,5 @@ func (a *app) handleDeepLink(rawURL string) {
 	if a.formEPGURL != "" || a.formUA != "" || a.formReferer != "" || a.formHeaders != "" {
 		a.formAdvancedOpen = true
 	}
-	a.setNotice("已从深链预填配置表单", false)
+	a.setNotice(a.locText("已从深链预填配置表单"), false)
 }

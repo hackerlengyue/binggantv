@@ -17,6 +17,8 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 		ctx = context.Background()
 	}
 
+	outputFormat := xtreamOutputFormatFromConfig(cfg)
+
 	var (
 		res *model.PlaylistResult
 		err error
@@ -47,11 +49,12 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 		res, err = BuildMergeResult(sources)
 	case model.ConfigTypeXtream:
 		xc := &XtreamClient{
-			ServerURL: cfg.RemoteURL,
-			Username:  cfg.Username,
-			Password:  cfg.Password,
-			Headers:   cfg.Headers,
-			Client:    client,
+			ServerURL:    cfg.RemoteURL,
+			Username:     cfg.Username,
+			Password:     cfg.Password,
+			Headers:      cfg.Headers,
+			Client:       client,
+			OutputFormat: outputFormat,
 		}
 		res, err = xc.FetchLive(ctx)
 	case model.ConfigTypeStalker:
@@ -81,6 +84,14 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 	cfg.ExpDate = res.ExpDate
 	cfg.ExtraInfo = res.ExtraInfo
 	cfg.MetaData = model.PreserveUserMetaData(res.MetaData, cfg.MetaData)
+	// PreserveUserMetaData only keeps a fixed list of user keys; the Xtream
+	// output extension must survive refreshes so the user's choice keeps applying.
+	if cfg.Type == model.ConfigTypeXtream && outputFormat != "" {
+		if cfg.MetaData == nil {
+			cfg.MetaData = make(map[string]string)
+		}
+		cfg.MetaData[XtreamOutputFormatMetaKey] = outputFormat
+	}
 	cfg.Invalid = false
 	cfg.UpdatedAt = time.Now()
 	cfg.NormalizeDefaults()

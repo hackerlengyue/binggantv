@@ -293,7 +293,7 @@ func TestRound56AppWiring_ShutdownDrainsInFlightStoreWrites(t *testing.T) {
 	}
 }
 
-func TestRound56AppWiring_SidebarShortcutsWorkInMainAndSettingsWindows(t *testing.T) {
+func TestRound56AppWiring_SidebarShortcutsOnlyAffectMainWindow(t *testing.T) {
 	a := newApp()
 	defer a.shutdown()
 
@@ -304,7 +304,9 @@ func TestRound56AppWiring_SidebarShortcutsWorkInMainAndSettingsWindows(t *testin
 		},
 	})
 
-	// Settings window: both Cmd+\ and Cmd+Alt+S must toggle sidebar collapse and invalidate other windows.
+	// Round 58 (Agy #2 P2-8): the Settings window has no collapsible main sidebar,
+	// so Cmd+\ and Cmd+Alt+S are intentionally inert there: they must neither
+	// collapse the Main window's sidebar nor repaint other windows.
 	settingsTester := ui.NewTester(a.settingsWindowView, 840, 640)
 	settingsTester.Frame()
 
@@ -313,33 +315,36 @@ func TestRound56AppWiring_SidebarShortcutsWorkInMainAndSettingsWindows(t *testin
 	}
 
 	settingsTester.Key(ui.Cmd, ui.KeyBackslash)
-	if !a.collapsed {
-		t.Fatal("expected Cmd+\\ in Settings window to collapse sidebar")
+	if a.collapsed {
+		t.Fatal("Cmd+\\ in the Settings window must not collapse the main sidebar")
 	}
-	if invalidated.Load() < 1 {
-		t.Fatal("expected invalidateOtherWindows after Cmd+\\ in Settings window")
-	}
-
-	beforeInv := invalidated.Load()
 	settingsTester.Key(ui.Cmd|ui.Alt, ui.KeyS)
 	if a.collapsed {
-		t.Fatal("expected Cmd+Alt+S in Settings window to expand sidebar")
+		t.Fatal("Cmd+Alt+S in the Settings window must not collapse the main sidebar")
 	}
-	if invalidated.Load() <= beforeInv {
-		t.Fatal("expected invalidateOtherWindows after Cmd+Alt+S in Settings window")
+	if invalidated.Load() != 0 {
+		t.Fatalf("Settings-window sidebar chords must not invalidate other windows, got %d", invalidated.Load())
 	}
 
 	// Main window: both Cmd+Alt+S and Cmd+\ must toggle sidebar collapse as advertised by toggleShortcutHint().
 	mainTester := ui.NewTester(a.view, 1080, 680)
 	mainTester.Frame()
 
+	beforeInv := invalidated.Load()
 	mainTester.Key(ui.Cmd|ui.Alt, ui.KeyS)
 	if !a.collapsed {
 		t.Fatal("expected Cmd+Alt+S in Main window to collapse sidebar")
 	}
+	if invalidated.Load() <= beforeInv {
+		t.Fatal("expected invalidateOtherWindows after Cmd+Alt+S in Main window")
+	}
+	beforeInv = invalidated.Load()
 	mainTester.Key(ui.Cmd, ui.KeyBackslash)
 	if a.collapsed {
 		t.Fatal("expected Cmd+\\ in Main window to expand sidebar")
+	}
+	if invalidated.Load() <= beforeInv {
+		t.Fatal("expected invalidateOtherWindows after Cmd+\\ in Main window")
 	}
 }
 

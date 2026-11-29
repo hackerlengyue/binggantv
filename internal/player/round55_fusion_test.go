@@ -407,12 +407,14 @@ func TestRound55FusionHardSeekOnExtremeDrift(t *testing.T) {
 }
 
 func TestRound55FusionIneffectiveCorrectionsEscalateToHardSeek(t *testing.T) {
-	video, audio, engine, _ := round55NewScheduledFusion()
+	video, audio, engine, clock := round55NewScheduledFusion()
 	target := engine.TargetAudioPosition(video.curPos())
 
 	// Constant 300ms drift: the first tick nudges, three ineffective follow-ups escalate to a
-	// hard seek on the fourth consecutive above-threshold tick.
+	// hard seek on the fourth consecutive above-threshold tick. Each attempt completes a full
+	// 2s correction window; ticks inside one window are not failures.
 	for attempt := 1; attempt <= 4; attempt++ {
+		clock.Advance(2 * time.Second)
 		audio.setPos(target + 300*time.Millisecond)
 		drift, corrected := engine.Step()
 		if !corrected || drift != 300 {
@@ -436,10 +438,12 @@ func TestRound55FusionIneffectiveCorrectionsEscalateToHardSeek(t *testing.T) {
 }
 
 func TestRound55FusionFailedHardSeekRetries(t *testing.T) {
-	video, audio, engine, _ := round55NewScheduledFusion()
+	video, audio, engine, clock := round55NewScheduledFusion()
 	target := engine.TargetAudioPosition(video.curPos())
 
-	// A player that ignores seeks must be retried while extreme drift persists.
+	// A player that ignores seeks must be retried while extreme drift persists,
+	// but only after each seek's settling window elapsed: a seek still in
+	// flight must not be stacked on or counted as failed.
 	audio.setSeekFail(true)
 	audio.setPos(target + 1600*time.Millisecond)
 	for want := 1; want <= 3; want++ {
@@ -449,6 +453,7 @@ func TestRound55FusionFailedHardSeekRetries(t *testing.T) {
 		if got := len(audio.seekCalls()); got != want+1 { // +1 for the schedule seek
 			t.Fatalf("after tick %d seeks = %d, want %d", want, got, want+1)
 		}
+		clock.Advance(fusionHardSeekSettleWindow)
 	}
 
 	// Once the player accepts seeks again the engine recovers on the next tick.

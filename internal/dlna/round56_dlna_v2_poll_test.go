@@ -876,9 +876,9 @@ func TestRound56ExternalStopFiresForCurrentCastOnly(t *testing.T) {
 }
 
 // TestRound56SetOnExternalStopLiveUpdateAndImmediateRecast verifies that:
-// 1. Updating or clearing SetOnExternalStop(nil) while a cast is already active takes effect.
-// 2. Observing CastIdle after external teardown or Close immediately allows re-casting
-//    without spurious ErrDeviceClaimed even while stopRelay is still blocked.
+//  1. Updating or clearing SetOnExternalStop(nil) while a cast is already active takes effect.
+//  2. Observing CastIdle after external teardown or Close immediately allows re-casting
+//     without spurious ErrDeviceClaimed even while stopRelay is still blocked.
 func TestRound56SetOnExternalStopLiveUpdateAndImmediateRecast(t *testing.T) {
 	r := round56NewRenderer(t)
 	r.push("PLAYING")
@@ -1079,11 +1079,11 @@ func TestRound56ExternalStopAgainstBuiltInReceiver(t *testing.T) {
 }
 
 type round56BlockingTransport struct {
-	base         http.RoundTripper
-	blockAction  string
-	enteredOnce  sync.Once
-	entered      chan struct{}
-	release      <-chan struct{}
+	base        http.RoundTripper
+	blockAction string
+	enteredOnce sync.Once
+	entered     chan struct{}
+	release     <-chan struct{}
 }
 
 func (rt *round56BlockingTransport) RoundTrip(req *http.Request) (*http.Response, error) {

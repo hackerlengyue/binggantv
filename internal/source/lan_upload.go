@@ -12,14 +12,21 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"kankan/internal/netx"
 )
 
 const lanMaxRequestBodyBytes = maxPlaylistBytes + (1 << 20) // playlist cap + multipart overhead
+
+// maxConcurrentLANUploads bounds how many playlist-sized uploads may be buffered at once
+// (2 × 64 MiB plus multipart overhead) so a burst of LAN peers cannot exhaust memory.
+const maxConcurrentLANUploads = 2
 
 // lanPreAuthFormBytes bounds the urlencoded body that is read while the session token is
 // still unverified. Multipart payload parts are refused up front instead.
@@ -40,11 +47,12 @@ var (
 
 // LANUploadServer serves a zero-CDN local web page for uploading .m3u/.txt playlists from phones or PCs.
 type LANUploadServer struct {
-	mu       sync.Mutex
-	server   *http.Server
-	listener net.Listener
-	addrURL  string
-	token    string
+	mu        sync.Mutex
+	server    *http.Server
+	listener  net.Listener
+	addrURL   string
+	token     string
+	uploadSem chan struct{}
 }
 
 func newLANUploadToken() string {
@@ -139,6 +147,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		return nil, fmt.Errorf("本地配置上传服务启动失败：%w", err)
 	}
 	sessionToken := newLANUploadToken()
+	uploadSem := make(chan struct{}, maxConcurrentLANUploads)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +162,15 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 	mux.HandleFunc("POST /upload", func(w http.ResponseWriter, r *http.Request) {
 		setLANUploadHeaders(w)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		// Bound how many playlist-sized bodies are buffered at once; a saturated server
+		// refuses immediately instead of queuing another 64 MiB in RAM.
+		select {
+		case uploadSem <- struct{}{}:
+			defer func() { <-uploadSem }()
+		default:
+			lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
+			return
+		}
 		// Check query/header token immediately before reading large multipart payloads;
 		// also allow form-field "token" for standard HTML form posts.
 		headerOrQueryTok := strings.TrimSpace(r.Header.Get("X-Upload-Token"))
@@ -378,15 +396,25 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		IdleTimeout:       30 * time.Second,
 	}
 
-	tcpAddr := ln.Addr().(*net.TCPAddr)
-	host := detectLANIPv4()
-	u := fmt.Sprintf("http://%s:%d/?token=%s", host, tcpAddr.Port, sessionToken)
+	tcpAddr, _ := ln.Addr().(*net.TCPAddr)
+	host := ""
+	port := 0
+	if tcpAddr != nil {
+		host = tcpAddr.IP.String()
+		port = tcpAddr.Port
+	}
+	if host == "" || tcpAddr == nil || tcpAddr.IP == nil || tcpAddr.IP.IsUnspecified() {
+		// Wildcard bind (0.0.0.0 / ::): advertise the machine's LAN address so phones can reach it.
+		host = netx.LocalLANIPv4()
+	}
+	u := "http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/?token=" + sessionToken
 
 	s := &LANUploadServer{
-		server:   srv,
-		listener: ln,
-		addrURL:  u,
-		token:    sessionToken,
+		server:    srv,
+		listener:  ln,
+		addrURL:   u,
+		token:     sessionToken,
+		uploadSem: uploadSem,
 	}
 	go func() {
 		_ = srv.Serve(ln)
@@ -442,33 +470,6 @@ func (s *LANUploadServer) Close() error {
 		return err
 	}
 	return nil
-}
-
-func detectLANIPv4() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return "127.0.0.1"
-	}
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP == nil {
-				continue
-			}
-			v4 := ipNet.IP.To4()
-			if v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
-				return v4.String()
-			}
-		}
-	}
-	return "127.0.0.1"
 }
 
 const lanUploadHTML = `<!doctype html>

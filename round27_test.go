@@ -148,7 +148,7 @@ func TestRound27ExplicitExternalHeadersBlocked(t *testing.T) {
 		model.KeyHTTPHeader: "X-Demo: sample-header",
 	}
 	a.launchChannelInExternal("", ch, "IINA")
-	if len(a.pendingToasts) != 1 || !strings.Contains(a.pendingToasts[0].Title, "自定义请求头") {
+	if len(a.pendingToasts) != 1 || !strings.Contains(a.pendingToasts[0].Title, "特定的 header") {
 		t.Fatalf("notices = %+v, want custom-header refusal", a.pendingToasts)
 	}
 	if len(a.recentPlayed) != 0 {
@@ -204,7 +204,7 @@ exec /bin/mv "$ROUND27_HANDOFF.tmp" "$ROUND27_HANDOFF"
 			ch[model.KeyName], ch[model.KeyURL] = "demo-a", round27MediaURL
 			a.openChannelInPlayerFromConfig("demo-a", ch, nil, 0)
 			if !a.player.sessionActive || a.activePlayerURL() != round27MediaURL || len(a.pendingToasts) != 1 ||
-				!strings.Contains(a.pendingToasts[0].Title, "自定义请求头") || len(a.recentPlayed) != 1 {
+				!strings.Contains(a.pendingToasts[0].Title, "特定的 header") || len(a.recentPlayed) != 1 {
 				t.Fatalf("default IINA failed to fall back with a notice: active=%t URL=%q notices=%+v history=%d",
 					a.player.sessionActive, a.activePlayerURL(), a.pendingToasts, len(a.recentPlayed))
 			}

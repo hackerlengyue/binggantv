@@ -304,9 +304,10 @@ func TestRound54QuickPlayLocalVideoSizeStatCache(t *testing.T) {
 		{Name: "movie.mp4", Path: pathUNC},
 	}
 
-	// The fake UNC stat parks until the test releases it, so the label can
-	// only ever arrive via the background goroutine — a synchronous stat on
-	// the UI thread would park the frame itself and surface below.
+	// Round 58 (Agy #3 P1-2) moved every os.Stat off the render thread into a
+	// background probe. Both probes park until the test releases them, so a
+	// label can only ever arrive via the background goroutine — a synchronous
+	// stat on the UI thread would park the frame itself and surface below.
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseProbe := func() { releaseOnce.Do(func() { close(release) }) }
@@ -323,6 +324,10 @@ func TestRound54QuickPlayLocalVideoSizeStatCache(t *testing.T) {
 			return round54FakeFileInfo{size: 12345}, nil
 		}
 		atomic.AddInt32(&localStats, 1)
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second): // unblock even a buggy sync stat
+		}
 		return os.Stat(name)
 	}
 	t.Cleanup(func() {
@@ -332,50 +337,48 @@ func TestRound54QuickPlayLocalVideoSizeStatCache(t *testing.T) {
 	})
 
 	qt := ui.NewTester(a.quickPlayWindowView, 680, 620)
-	qt.Frame()
 
-	// The first frame must stat the local path exactly once (label ready
-	// immediately) while the UNC row stays blank: the background probe is
-	// parked, so a synchronous UNC stat would have rendered "12.1 KB" into
-	// this very frame.
-	if !qt.HasText("2.0 KB") {
-		t.Fatalf("expected local file size 2.0 KB on first frame, texts=%v", qt.Texts())
-	}
-	if qt.HasText("12.1 KB") {
-		t.Fatalf("UNC size label rendered synchronously in the first frame; network shares must never stat on the UI thread")
+	// With both probes parked, no frame may show a size label: the label must
+	// come from the background probe, never from the build pass.
+	if qt.HasText("2.0 KB") || qt.HasText("12.1 KB") {
+		t.Fatalf("size labels must come from a background probe, not the render pass, texts=%v", qt.Texts())
 	}
 
-	// Rebuilds (hover, mouse move, timer ticks) must not stat anything again.
+	releaseProbe()
+
+	waitLabels := func(labels ...string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			missing := ""
+			for _, label := range labels {
+				if !qt.HasText(label) {
+					missing = label
+					break
+				}
+			}
+			if missing == "" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("size label %q never resolved from the background probe, texts=%v", missing, qt.Texts())
+			}
+			qt.Frame()
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	waitLabels("2.0 KB", "12.1 KB")
+
+	// Exactly one stat per path: the probe result is memoized, so every later
+	// rebuild (hover, mouse move, timer ticks) reads the cache instead.
 	for i := 0; i < 4; i++ {
 		qt.Frame()
 	}
 	if got := atomic.LoadInt32(&localStats); got != 1 {
 		t.Fatalf("local path stat calls after 5 frames = %d, want 1", got)
 	}
-
-	// Exactly one background probe started and is parked inside the fake.
-	deadline := time.Now().Add(3 * time.Second)
-	for atomic.LoadInt32(&networkStats) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("background UNC probe never started, networkStats = %d", atomic.LoadInt32(&networkStats))
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
 	if got := atomic.LoadInt32(&networkStats); got != 1 {
-		t.Fatalf("UNC stat calls after 5 frames = %d, want at most 1 in-flight background probe", got)
-	}
-
-	// Releasing the probe resolves the label on a later frame.
-	releaseProbe()
-	for !qt.HasText("12.1 KB") {
-		if time.Now().After(deadline) {
-			t.Fatalf("UNC size label never resolved from the background probe, texts=%v", qt.Texts())
-		}
-		qt.Frame()
-		time.Sleep(2 * time.Millisecond)
-	}
-	if got := atomic.LoadInt32(&networkStats); got != 1 {
-		t.Fatalf("UNC stat calls = %d, want exactly 1", got)
+		t.Fatalf("UNC stat calls after 5 frames = %d, want exactly 1 in-flight background probe", got)
 	}
 
 	// Removing a video evicts its cached label: growing the file and re-adding
@@ -385,8 +388,8 @@ func TestRound54QuickPlayLocalVideoSizeStatCache(t *testing.T) {
 		t.Fatalf("grow round54-local.mp4: %v", err)
 	}
 	a.localVideoHistory = append([]localVideoRecord{{Name: "round54-local.mp4", Path: pathLocal}}, a.localVideoHistory...)
-	qt.Frame()
-	if !qt.HasText("4.0 KB") || qt.HasText("2.0 KB") {
+	waitLabels("4.0 KB")
+	if qt.HasText("2.0 KB") {
 		t.Fatalf("expected re-added video to show fresh size 4.0 KB (not stale 2.0 KB), texts=%v", qt.Texts())
 	}
 	if got := atomic.LoadInt32(&localStats); got != 2 {

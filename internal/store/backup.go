@@ -37,6 +37,7 @@ var allowedBackupKeys = map[string]struct{}{
 	"fusionCalibrations": {},
 	"recentlyPlayed":     {},
 	"playbackProgress":   {},
+	"browserBookmarks":   {},
 }
 
 // BackupRestoreMode controls how ImportBackup reconciles backed-up records with existing store data.
@@ -60,6 +61,7 @@ type BackupPayload struct {
 	FusionCalibrations []model.FusionCalibration `json:"fusionCalibrations"`
 	RecentlyPlayed     []model.RecentlyPlay      `json:"recentlyPlayed"`
 	PlaybackProgress   []model.PlaybackProgress  `json:"playbackProgress"`
+	BrowserBookmarks   []model.BrowserBookmark   `json:"browserBookmarks,omitempty"`
 }
 
 // BackupRestoreSummary reports the number of records restored by ImportBackup.
@@ -70,6 +72,38 @@ type BackupRestoreSummary struct {
 	Settings         int
 	RecentlyPlayed   int
 	PlaybackProgress int
+	BrowserBookmarks int
+}
+
+// MarshalJSON normalizes nil collections to empty ones, so a payload built in memory never
+// serializes a data section as JSON null. ImportBackup rejects null required sections, and
+// in Go a nil slice is the natural "no records" value rather than a request to skip a
+// section; normalizing here keeps the writer and the validator consistent.
+func (p BackupPayload) MarshalJSON() ([]byte, error) {
+	type payloadAlias BackupPayload
+	out := payloadAlias(p)
+	if out.Settings == nil {
+		out.Settings = map[string]string{}
+	}
+	if out.Configs == nil {
+		out.Configs = []*model.Config{}
+	}
+	if out.Favorites == nil {
+		out.Favorites = []model.Favorite{}
+	}
+	if out.UserProxies == nil {
+		out.UserProxies = []model.UserProxy{}
+	}
+	if out.FusionCalibrations == nil {
+		out.FusionCalibrations = []model.FusionCalibration{}
+	}
+	if out.RecentlyPlayed == nil {
+		out.RecentlyPlayed = []model.RecentlyPlay{}
+	}
+	if out.PlaybackProgress == nil {
+		out.PlaybackProgress = []model.PlaybackProgress{}
+	}
+	return json.Marshal(out)
 }
 
 type sqlQueryer interface {
@@ -141,6 +175,10 @@ func (s *Store) ExportBackup() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("export playback progress: %w", err)
 	}
+	bookmarks, err := listBrowserBookmarksQuery(tx)
+	if err != nil {
+		return nil, fmt.Errorf("export browser bookmarks: %w", err)
+	}
 
 	payload := BackupPayload{
 		Version:            currentBackupVersion,
@@ -152,6 +190,7 @@ func (s *Store) ExportBackup() ([]byte, error) {
 		FusionCalibrations: calibrations,
 		RecentlyPlayed:     recentlyPlayed,
 		PlaybackProgress:   playbackProgress,
+		BrowserBookmarks:   bookmarks,
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -184,6 +223,7 @@ type preparedBackup struct {
 	calibrations     []model.FusionCalibration
 	recentlyPlayed   []preparedRecentlyPlay
 	playbackProgress []model.PlaybackProgress
+	bookmarks        []model.BrowserBookmark
 }
 
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
@@ -211,7 +251,6 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 	// receives a rev strictly greater than both its pre-restore rev and any pre-restore max rev.
 	// This guarantees any pre-restore in-flight SavePreparedConfigCAS fails with ErrConfigConflict.
 	existingRevByID := make(map[string]int64)
-	var maxExistingRev int64
 	revRows, err := tx.Query(`SELECT id, rev FROM configs`)
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("read existing config revs: %w", err)
@@ -224,15 +263,19 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 			return BackupRestoreSummary{}, fmt.Errorf("scan existing config rev: %w", err)
 		}
 		existingRevByID[id] = rev
-		if rev > maxExistingRev {
-			maxExistingRev = rev
-		}
 	}
 	if err := revRows.Close(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("close existing config revs: %w", err)
 	}
 	if err := revRows.Err(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("iterate existing config revs: %w", err)
+	}
+	// Read the persistent monotonic sequence before a replace-restore clears kv_settings.
+	// It already accounts for MAX(configs.rev), so every restored config can be allocated a
+	// revision strictly above any revision ever issued for the same ID.
+	revSeq, err := configRevSeqValueTx(tx)
+	if err != nil {
+		return BackupRestoreSummary{}, fmt.Errorf("read config rev sequence: %w", err)
 	}
 
 	if mode == BackupRestoreReplace {
@@ -244,6 +287,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 			"fusion_calibration",
 			"recently_play",
 			"playback_progress",
+			"browser_bookmarks",
 		} {
 			if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("clear %s: %w", table, err)
@@ -284,10 +328,11 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		if mode == BackupRestoreMerge && hasExistingSelected {
 			p.Config.Selected = false
 		}
-		nextRev := max(existingRevByID[p.Config.ID], maxExistingRev, p.Config.Rev, 0) + 1
+		nextRev := max(existingRevByID[p.Config.ID], revSeq, p.Config.Rev, 0) + 1
 		if err := execRestoreConfig(tx, p, updateSelected, nextRev); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("import config %s: %w", p.Config.ID, err)
 		}
+		revSeq = p.Config.Rev
 	}
 	if _, err := reconcileSelectionTx(tx, false); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("reconcile config selection: %w", err)
@@ -313,6 +358,13 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
 		}
+	}
+
+	// A replace restore cleared kv_settings: re-establish the internal revision sequence at
+	// the highest value in play. It must never be reset or lowered by a restore, even one
+	// that carries no configs at all.
+	if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
+		return BackupRestoreSummary{}, err
 	}
 
 	for _, cal := range prep.calibrations {
@@ -359,6 +411,35 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		}
 	}
 
+	for _, b := range prep.bookmarks {
+		var iconUnix int64
+		if !b.IconModifiedAt.IsZero() {
+			iconUnix = b.IconModifiedAt.Unix()
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO browser_bookmarks (record_id, title, url, icon_url, position, is_removed, modified_at, icon_modified_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(record_id) DO UPDATE SET
+				title=excluded.title,
+				url=excluded.url,
+				icon_url=excluded.icon_url,
+				position=excluded.position,
+				is_removed=excluded.is_removed,
+				modified_at=excluded.modified_at,
+				icon_modified_at=excluded.icon_modified_at`,
+			b.RecordID, b.Title, b.URL, b.IconURL, b.Position, boolToInt(b.IsRemoved), b.ModifiedAt.Unix(), iconUnix,
+		); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark %s: %w", b.RecordID, err)
+		}
+	}
+	// A backup may carry the same page twice under different record IDs, or be merged into a
+	// store that already holds it, and several backups together can exceed the active cap.
+	// Re-apply the invariants UpsertBrowserBookmark enforces on every normal write inside the
+	// same transaction, so a restored store never exposes duplicate tiles or >100 bookmarks.
+	if err := reconcileBrowserBookmarksTx(tx); err != nil {
+		return BackupRestoreSummary{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("commit backup import: %w", err)
 	}
@@ -370,7 +451,124 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		Settings:         len(prep.settingKeys),
 		RecentlyPlayed:   len(prep.recentlyPlayed),
 		PlaybackProgress: len(prep.playbackProgress),
+		BrowserBookmarks: len(prep.bookmarks),
 	}, nil
+}
+
+// bookmarkRestoreRow is one browser_bookmarks row read back inside the restore
+// transaction so the active set can be reconciled after a merge.
+type bookmarkRestoreRow struct {
+	recordID string
+	url      string
+	position float64
+	modified int64
+}
+
+// bookmarkRestoreListOrder orders rows the way ListBrowserBookmarks presents
+// them (position ASC, modified_at DESC, record_id ASC), so trimming and tie
+// breaking always agree with what the user sees.
+func bookmarkRestoreListOrder(a, b bookmarkRestoreRow) int {
+	if a.position != b.position {
+		if a.position < b.position {
+			return -1
+		}
+		return 1
+	}
+	if a.modified != b.modified {
+		if a.modified > b.modified {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.recordID, b.recordID)
+}
+
+// bookmarkRestoreWinner reports whether a should represent a shared normalized
+// URL instead of b: the most recently modified row wins, with list order as the
+// deterministic tie break.
+func bookmarkRestoreWinner(a, b bookmarkRestoreRow) bool {
+	if a.modified != b.modified {
+		return a.modified > b.modified
+	}
+	return bookmarkRestoreListOrder(a, b) < 0
+}
+
+// reconcileBrowserBookmarksTx re-applies the invariants UpsertBrowserBookmark
+// maintains on every normal write, after a backup merge may have introduced rows
+// that violate them: at most one active row per normalized URL and at most
+// MaxBrowserBookmarks active rows. Duplicate losers and cap overflow are
+// soft-deleted (tombstoned) in the same transaction, so a later restore of the
+// same backup cannot resurrect them as extra active tiles and the trim stays
+// deterministic.
+func reconcileBrowserBookmarksTx(tx *sql.Tx) error {
+	rows, err := tx.Query(
+		`SELECT record_id, url, position, modified_at FROM browser_bookmarks
+		 WHERE is_removed = 0
+		 ORDER BY position ASC, modified_at DESC, record_id ASC`,
+	)
+	if err != nil {
+		return fmt.Errorf("read active browser bookmarks: %w", err)
+	}
+	active := make([]bookmarkRestoreRow, 0)
+	for rows.Next() {
+		var row bookmarkRestoreRow
+		var posRaw any
+		if err := rows.Scan(&row.recordID, &row.url, &posRaw, &row.modified); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan active browser bookmark: %w", err)
+		}
+		row.position = sanitizeBookmarkPosition(decodeSQLiteFloat(posRaw))
+		active = append(active, row)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate active browser bookmarks: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close active browser bookmarks: %w", err)
+	}
+	if len(active) < 2 {
+		return nil
+	}
+
+	winners := make(map[string]bookmarkRestoreRow, len(active))
+	losers := make([]bookmarkRestoreRow, 0, len(active))
+	for _, row := range active {
+		key := row.url
+		if normalized, normErr := model.ValidateBookmarkURL(row.url); normErr == nil {
+			key = normalized
+		}
+		current, exists := winners[key]
+		if !exists {
+			winners[key] = row
+			continue
+		}
+		if bookmarkRestoreWinner(row, current) {
+			winners[key] = row
+			losers = append(losers, current)
+		} else {
+			losers = append(losers, row)
+		}
+	}
+
+	survivors := make([]bookmarkRestoreRow, 0, len(winners))
+	for _, row := range winners {
+		survivors = append(survivors, row)
+	}
+	slices.SortFunc(survivors, bookmarkRestoreListOrder)
+	if len(survivors) > MaxBrowserBookmarks {
+		losers = append(losers, survivors[MaxBrowserBookmarks:]...)
+	}
+
+	for _, loser := range losers {
+		if _, err := tx.Exec(
+			`UPDATE browser_bookmarks SET is_removed = 1 WHERE record_id = ? AND is_removed = 0`,
+			loser.recordID,
+		); err != nil {
+			return fmt.Errorf("reconcile browser bookmark %s: %w", loser.recordID, err)
+		}
+	}
+	return nil
 }
 
 func execRestoreConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool, targetRev int64) error {
@@ -382,14 +580,14 @@ INSERT INTO configs (
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?
+	?, ?, ?, ?, ?, ?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	title=excluded.title,
 	config_type=excluded.config_type,
@@ -406,6 +604,8 @@ INSERT INTO configs (
 	channels_json=excluded.channels_json,
 	category_list_json=excluded.category_list_json,
 	ban_category_list_json=excluded.ban_category_list_json,
+	last_play_json=excluded.last_play_json,
+	category_map_json=excluded.category_map_json,
 	selected_category=excluded.selected_category,
 	channel_count=excluded.channel_count,
 	seq=excluded.seq,
@@ -430,14 +630,14 @@ INSERT INTO configs (
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?
+	?, ?, ?, ?, ?, ?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	title=excluded.title,
 	config_type=excluded.config_type,
@@ -454,6 +654,8 @@ INSERT INTO configs (
 	channels_json=excluded.channels_json,
 	category_list_json=excluded.category_list_json,
 	ban_category_list_json=excluded.ban_category_list_json,
+	last_play_json=excluded.last_play_json,
+	category_map_json=excluded.category_map_json,
 	selected_category=excluded.selected_category,
 	channel_count=excluded.channel_count,
 	seq=excluded.seq,
@@ -483,7 +685,8 @@ RETURNING rev;
 		p.channelsJSON, p.catsJSON, p.banCatsJSON, cfg.SelectedCategory,
 		cfg.ChannelCount, cfg.Seq, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
 		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
-		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, boolToInt(cfg.Selected), targetRev,
+		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, p.lastPlayJSON, p.categoryMapJSON,
+		boolToInt(cfg.Selected), targetRev,
 		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(),
 	).Scan(&newRev)
 	if err != nil {
@@ -503,7 +706,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}
 
 	var topLevel map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &topLevel); err != nil {
+	if err := json.UnmarshalNoCopy(trimmed, &topLevel); err != nil {
 		return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
 	}
 	if topLevel == nil {
@@ -529,15 +732,74 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
-	var payload *BackupPayload
-	if err := json.Unmarshal(trimmed, &payload); err != nil {
-		return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
+	// A section must carry its declared JSON type and must never be JSON null. JSON null
+	// unmarshals into a nil slice/map, so it used to pass the presence check while carrying no
+	// data: a replace restore would clear the table without restoring anything. Explicitly
+	// empty "[]" and "{}" remain valid and mean "restore no records". Optional sections may
+	// still be omitted entirely (for example a pre-bookmarks backup).
+	for _, section := range []string{
+		"version", "exportedAt", "settings", "configs", "favorites", "userProxies",
+		"fusionCalibrations", "recentlyPlayed", "playbackProgress", "browserBookmarks",
+	} {
+		rawSection, present := topLevel[section]
+		if !present {
+			continue
+		}
+		trimmedSection := bytes.TrimSpace(rawSection)
+		if bytes.Equal(trimmedSection, []byte("null")) {
+			return nil, fmt.Errorf("备份格式无效：字段 %q 不能为 null", section)
+		}
+		switch section {
+		case "settings":
+			if len(trimmedSection) == 0 || trimmedSection[0] != '{' {
+				return nil, fmt.Errorf("备份格式无效：字段 %q 必须是 JSON 对象", section)
+			}
+		case "configs", "favorites", "userProxies", "fusionCalibrations",
+			"recentlyPlayed", "playbackProgress", "browserBookmarks":
+			if len(trimmedSection) == 0 || trimmedSection[0] != '[' {
+				return nil, fmt.Errorf("备份格式无效：字段 %q 必须是 JSON 数组", section)
+			}
+		}
 	}
-	if payload == nil {
-		return nil, errors.New("备份内容不能为空")
+
+	// Decode each section straight from its validated top-level slice instead of unmarshaling
+	// the whole — often multi-megabyte — backup a second time. UnmarshalNoCopy lets the decoded
+	// strings view those slices: topLevel and its section bytes are local, never mutated, and
+	// outlive every use of the prepared payload (they are consumed inside ImportBackup), so the
+	// views stay valid and the second full parse's allocations disappear.
+	payload := &BackupPayload{}
+	for _, section := range []struct {
+		name string
+		dest any
+	}{
+		{"version", &payload.Version},
+		{"exportedAt", &payload.ExportedAt},
+		{"settings", &payload.Settings},
+		{"configs", &payload.Configs},
+		{"favorites", &payload.Favorites},
+		{"userProxies", &payload.UserProxies},
+		{"fusionCalibrations", &payload.FusionCalibrations},
+		{"recentlyPlayed", &payload.RecentlyPlayed},
+		{"playbackProgress", &payload.PlaybackProgress},
+		{"browserBookmarks", &payload.BrowserBookmarks},
+	} {
+		rawSection, present := topLevel[section.name]
+		if !present {
+			// Optional sections may be absent (for example a pre-bookmarks backup); the
+			// required ones were already rejected above when missing.
+			continue
+		}
+		if err := json.UnmarshalNoCopy(rawSection, section.dest); err != nil {
+			return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
+		}
 	}
 	if payload.Version < 1 || payload.Version > currentBackupVersion {
 		return nil, fmt.Errorf("不支持的备份版本：%d（当前支持 1..%d）", payload.Version, currentBackupVersion)
+	}
+	// exportedAt must be a real, non-zero RFC3339 timestamp. A missing/null/invalid value
+	// leaves the zero time, which previously slipped through validation entirely.
+	if payload.ExportedAt.IsZero() {
+		return nil, errors.New("备份格式无效：exportedAt 时间戳缺失或无效")
 	}
 
 	// Validate and prepare user proxies.
@@ -653,10 +915,15 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
-	// Validate settings keys.
+	// Validate settings keys. The internal config revision sequence is never part of a user
+	// backup: importing one must not be able to lower (or otherwise rewrite) the local
+	// monotonic counter and let a stale CAS write match a restored config.
 	settingKeys := make([]string, 0, len(payload.Settings))
 	settings := make(map[string]string, len(payload.Settings))
 	for k, v := range payload.Settings {
+		if k == configRevSeqKey {
+			continue
+		}
 		if strings.TrimSpace(k) == "" {
 			return nil, errors.New("备份设置包含空键名")
 		}
@@ -754,6 +1021,42 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
+	// Validate browser bookmarks (canonicalizing URLs and deduplicating by record ID).
+	bookmarkIndexByID := make(map[string]int, len(payload.BrowserBookmarks))
+	bookmarks := make([]model.BrowserBookmark, 0, len(payload.BrowserBookmarks))
+	for i, b := range payload.BrowserBookmarks {
+		b.RecordID = strings.TrimSpace(b.RecordID)
+		if b.RecordID == "" {
+			b.RecordID = NewID("bmk")
+		}
+		normalizedURL, err := model.ValidateBookmarkURL(b.URL)
+		if err != nil {
+			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 地址无效：%w", i, err)
+		}
+		b.URL = normalizedURL
+		b.Title = strings.TrimSpace(b.Title)
+		if b.Title == "" {
+			b.Title = bookmarkDefaultTitle(normalizedURL)
+		}
+		b.IconURL = normalizeBookmarkIconURL(b.IconURL)
+		if math.IsNaN(b.Position) || math.IsInf(b.Position, 0) {
+			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 位置无效：%v", i, b.Position)
+		}
+		if b.ModifiedAt.IsZero() {
+			b.ModifiedAt = time.Now()
+		}
+		b.ModifiedAt = time.Unix(b.ModifiedAt.Unix(), 0)
+		if !b.IconModifiedAt.IsZero() {
+			b.IconModifiedAt = time.Unix(b.IconModifiedAt.Unix(), 0)
+		}
+		if idx, exists := bookmarkIndexByID[b.RecordID]; exists {
+			bookmarks[idx] = b
+		} else {
+			bookmarkIndexByID[b.RecordID] = len(bookmarks)
+			bookmarks = append(bookmarks, b)
+		}
+	}
+
 	return &preparedBackup{
 		configs:          configs,
 		favorites:        favorites,
@@ -763,6 +1066,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		calibrations:     calibrations,
 		recentlyPlayed:   recentlyPlayed,
 		playbackProgress: playbackProgress,
+		bookmarks:        bookmarks,
 	}, nil
 }
 
@@ -797,7 +1101,7 @@ SELECT
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, selected, rev, created_at, updated_at
+	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
 FROM configs
 ORDER BY seq ASC, created_at ASC, id ASC;
 `
@@ -871,7 +1175,9 @@ func listUserProxiesQuery(q sqlQueryer) ([]model.UserProxy, error) {
 }
 
 func listSettingsQuery(q sqlQueryer) (map[string]string, error) {
-	rows, err := q.Query(`SELECT k, v FROM kv_settings ORDER BY k ASC`)
+	// The internal config revision sequence is store bookkeeping, not a user setting, so it
+	// never appears in ListSettings or an exported backup.
+	rows, err := q.Query(`SELECT k, v FROM kv_settings WHERE k <> ? ORDER BY k ASC`, configRevSeqKey)
 	if err != nil {
 		return nil, err
 	}

@@ -352,6 +352,7 @@ func TestRound54IsThumbnailStaleFreshStaleAndDiskModTime(t *testing.T) {
 	if err := os.Chtimes(oldDiskPath, twoHoursAgo, twoHoursAgo); err != nil {
 		t.Fatal(err)
 	}
+	registerDiskThumbForTest(t, mgr, oldDiskKey)
 
 	// Before GetThumbnail (disk-only): stale for 1h, fresh for 3h.
 	if !mgr.IsThumbnailStale(oldDiskKey, time.Hour) {
@@ -377,6 +378,7 @@ func TestRound54IsThumbnailStaleFreshStaleAndDiskModTime(t *testing.T) {
 	if err := os.WriteFile(mgr.diskPath(freshDiskKey), makeRound54JPEGBytes(t, 16, 16, color.RGBA{R: 30, G: 30, B: 200, A: 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	registerDiskThumbForTest(t, mgr, freshDiskKey)
 	if mgr.IsThumbnailStale(freshDiskKey, time.Minute) {
 		t.Fatal("fresh disk thumbnail should not be stale before load")
 	}
@@ -429,6 +431,7 @@ func TestRound54RequestRefreshKeepsExistingUntilSuccess(t *testing.T) {
 	if err := os.WriteFile(mgr.diskPath(key), redJPEG, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	registerDiskThumbForTest(t, mgr, key)
 	initialImg, ok := mgr.GetThumbnail(key)
 	if !ok || initialImg == nil {
 		t.Fatal("failed to load initial RED thumbnail")
@@ -570,6 +573,7 @@ func TestRound54InvalidateThumbnails(t *testing.T) {
 	if err := os.WriteFile(mgr.diskPath("disk-1"), makeRound54JPEGBytes(t, 12, 12, color.RGBA{R: 200, G: 100, B: 50, A: 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	registerDiskThumbForTest(t, mgr, "disk-1")
 
 	// Simulate an active failure cooldown on mem-1.
 	mgr.mu.Lock()

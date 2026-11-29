@@ -401,3 +401,122 @@ func ebmlVInt(p *mediaPrefix, offset int, stripMarker bool) (uint64, int) {
 	}
 	return value, width
 }
+
+const maxFLVProbeBytes = 64 << 10
+
+type flvMedia struct {
+	recognized     bool
+	hasVideo       bool
+	hasAudio       bool
+	videoCodec     string // "h264" or "hevc" when copy-eligible
+	audioCodec     string // "aac" when copy-eligible
+	h264EightBit   bool   // AVC profile_idc <= 100 (Baseline/Main/High)
+	transcodeVideo bool
+}
+
+// probeFLVMedia inspects the FLV header and initial tags from the already-open
+// probe response so live FLV relays (Huya/Douyu/etc.) can determine H.264/HEVC
+// and AAC codecs directly without spawning a separate ffprobe connection.
+func probeFLVMedia(p *mediaPrefix) flvMedia {
+	var out flvMedia
+	if !p.readTo(9) || string(p.data[:3]) != "FLV" || p.data[3] != 1 {
+		return out
+	}
+	flags := p.data[4]
+	dataOffset := int(binary.BigEndian.Uint32(p.data[5:9]))
+	if dataOffset < 9 || dataOffset > maxFLVProbeBytes {
+		return out
+	}
+	out.recognized = true
+	expectVideo := (flags & 0x01) != 0
+	expectAudio := (flags & 0x04) != 0
+
+	offset := dataOffset
+	for tags := 0; tags < 16 && offset+15 <= maxFLVProbeBytes; tags++ {
+		if !p.readTo(offset + 15) {
+			break
+		}
+		// 4 bytes PreviousTagSize + 11 bytes FLV tag header.
+		tagStart := offset + 4
+		tagType := p.data[tagStart] & 0x1F
+		dataSize := int(p.data[tagStart+1])<<16 | int(p.data[tagStart+2])<<8 | int(p.data[tagStart+3])
+		payloadStart := tagStart + 11
+		next := payloadStart + dataSize
+		if dataSize < 0 || next > maxFLVProbeBytes {
+			// Inspect the first few payload bytes if available even when a large
+			// video keyframe exceeds maxFLVProbeBytes.
+			if tagType == 9 && dataSize >= 5 && p.readTo(min(maxFLVProbeBytes, payloadStart+16)) {
+				inspectFLVVideoPayload(p.data[payloadStart:min(len(p.data), payloadStart+dataSize)], &out)
+			} else if tagType == 8 && dataSize >= 1 && p.readTo(payloadStart+1) {
+				inspectFLVAudioPayload(p.data[payloadStart:payloadStart+1], &out)
+			}
+			break
+		}
+		if !p.readTo(next) {
+			break
+		}
+		payload := p.data[payloadStart:next]
+		switch tagType {
+		case 9:
+			inspectFLVVideoPayload(payload, &out)
+		case 8:
+			inspectFLVAudioPayload(payload, &out)
+		}
+		videoDone := !expectVideo || out.videoCodec != "" || out.transcodeVideo
+		audioDone := !expectAudio || out.audioCodec != ""
+		if videoDone && audioDone && (out.hasVideo || out.hasAudio) {
+			break
+		}
+		offset = next
+	}
+	return out
+}
+
+func inspectFLVVideoPayload(payload []byte, out *flvMedia) {
+	if len(payload) < 1 {
+		return
+	}
+	out.hasVideo = true
+	b0 := payload[0]
+	if (b0 & 0x80) != 0 {
+		// Enhanced FLV/RTMP: 4-byte FourCC follows byte 0.
+		if len(payload) < 5 {
+			return
+		}
+		switch string(payload[1:5]) {
+		case "avc1":
+			out.videoCodec = "h264"
+			out.h264EightBit = true
+		case "hvc1":
+			out.videoCodec = "hevc"
+		default:
+			out.transcodeVideo = true
+		}
+		return
+	}
+	codecID := b0 & 0x0F
+	switch codecID {
+	case 7: // AVC / H.264
+		out.videoCodec = "h264"
+		// AVCPacketType == 0 carries AVCDecoderConfigurationRecord starting at payload[5]:
+		// [0]=configurationVersion(1), [1]=AVCProfileIndication.
+		if len(payload) >= 7 && payload[1] == 0 && payload[5] == 1 {
+			profile := payload[6]
+			out.h264EightBit = profile <= 100
+		}
+	case 12: // Legacy Chinese-CDN HEVC-in-FLV
+		out.videoCodec = "hevc"
+	default:
+		out.transcodeVideo = true
+	}
+}
+
+func inspectFLVAudioPayload(payload []byte, out *flvMedia) {
+	if len(payload) < 1 {
+		return
+	}
+	out.hasAudio = true
+	if (payload[0] >> 4) == 10 {
+		out.audioCodec = "aac"
+	}
+}
