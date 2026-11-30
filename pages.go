@@ -3468,21 +3468,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 							if !cfg.UpdatedAt.IsZero() {
 								meta += " · " + cfg.UpdatedAt.Format("01-02 15:04")
 							}
-							ui.Row(c).FillWidth().Clip().AlignItems(ui.Center).Gap(6).Children(func() {
-								metaText := ui.Text(c, meta).FontSize(12).TextColor(tk.TextDescription).SingleLine().MinWidth(0)
-								if cfg.RemoteURL == "" {
-									metaText.Shrink(1)
-								} else {
-									metaText.Shrink(0)
-								}
-								if cfg.RemoteURL != "" {
-									ui.Text(c, "·").FontSize(12).TextColor(tk.TextQuaternary).SingleLine().Shrink(0)
-									ui.Row(c).AlignItems(ui.Center).Gap(4).Grow(1).Shrink(1).MinWidth(0).Tooltip(cfg.RemoteURL).Children(func() {
-										ui.Icon(c, lucide.Link2()).FontSize(11).TextColor(tk.TextQuaternary).Shrink(0)
-										ui.Text(c, cfg.RemoteURL).FontSize(11.5).TextColor(tk.TextQuaternary).SingleLine().Shrink(1).MinWidth(0)
-									})
-								}
-							})
+							ui.Text(c, meta).FontSize(12).TextColor(tk.TextDescription).SingleLine().MinWidth(0).Shrink(1)
 						})
 					}
 

@@ -4,6 +4,7 @@
   "identifier": "com.example.binggantv",
   "version": "0.1.0",
   "out": "build",
+  "resourcesExclude": ["icon.png", "browser_icons/**"],
   "urlSchemes": ["aptv", "binggantv", "kankan"],
   "fileAssociations": [
     {

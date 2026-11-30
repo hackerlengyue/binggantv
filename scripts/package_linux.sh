@@ -454,7 +454,7 @@ create_tarball() {
 	write_desktop_file "$stage/binggantv.desktop"
 	write_install_script "$stage/install.sh"
 
-	tar -C "$WORK_DIR" -czf "$tarball" "$(basename "$stage")"
+	GZIP=-9 tar -C "$WORK_DIR" -czf "$tarball" "$(basename "$stage")"
 	printf '%s\n' "$tarball"
 }
 
@@ -548,9 +548,9 @@ Description: IPTV player with live channels, EPG and casting
  installed; without it binggantv falls back to its other playback engines.
 CONTROL
 
-	if ! dpkg-deb --root-owner-group -Zxz --build "$stage" "$deb" >/dev/null 2>&1; then
+	if ! dpkg-deb --root-owner-group -Zxz -z9 --build "$stage" "$deb" >/dev/null 2>&1; then
 		warn "dpkg-deb --root-owner-group failed; retrying without it"
-		dpkg-deb -Zxz --build "$stage" "$deb" >/dev/null
+		dpkg-deb -Zxz -z9 --build "$stage" "$deb" >/dev/null
 	fi
 	rm -rf "$stage"
 	printf '%s\n' "$deb"

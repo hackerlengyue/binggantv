@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Builds the binggantv Windows distribution: binggantv.exe, an optional bundled
@@ -437,7 +437,7 @@ $wxs = @'
     <SummaryInformation Description="饼干TV IPTV player" Manufacturer="binggantv" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of 饼干TV is already installed."
                   AllowSameVersionUpgrades="yes" />
-    <MediaTemplate EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsDir" Name="Programs">
@@ -584,7 +584,7 @@ if (-not (Test-Path -LiteralPath $DistDir)) {
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 }
 Write-Step "Creating $ZipPath"
-Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $ZipPath -Force
+Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $ZipPath -CompressionLevel Optimal -Force
 Write-Sha256 $ZipPath
 
 # --- MSI ------------------------------------------------------------------

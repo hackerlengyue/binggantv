@@ -449,6 +449,32 @@ prune_static_frameworks() {
 	fi
 }
 
+# strip_native_binaries strips non-exported local symbols from bundled native
+# dylibs (such as libAppleplayer.dylib) before code signing, shaving several MB
+# while preserving every exported _mygo_* C bridge entry point. Go binaries are
+# never stripped with strip(1), since Go already links with -s -w and strip(1)
+# can damage Go's pclntab metadata on macOS.
+strip_native_binaries() {
+	local root="$1"
+	local frameworks="$root/Contents/Frameworks"
+	local dylib stripped=0
+
+	[[ -d "$frameworks" ]] || return 0
+	find "$frameworks" -maxdepth 2 -type d -name '*.dSYM' -exec rm -rf {} + 2>/dev/null || true
+	command -v strip >/dev/null 2>&1 || return 0
+
+	chmod -R u+w "$frameworks" 2>/dev/null || true
+	for dylib in "$frameworks"/*.dylib; do
+		[[ -f "$dylib" ]] || continue
+		if strip -x "$dylib" 2>/dev/null; then
+			stripped=$((stripped + 1))
+		fi
+	done
+	if ((stripped > 0)); then
+		log "Stripped local symbols from $stripped native dylib(s) in Contents/Frameworks"
+	fi
+}
+
 build_app() {
 	local app="$1"
 	local mygo_out="$WORK_DIR/mygo-out"
@@ -500,6 +526,7 @@ build_app() {
 	# libAppleplayer.dylib) and would make notarization upload them. Prune the
 	# bundle itself too, so a prebuilt app copied by ditto is covered as well.
 	prune_static_frameworks "$app"
+	strip_native_binaries "$app"
 
 	# Report the Swift native player before signing, so a missing module is
 	# visible even when signing is skipped.
@@ -888,7 +915,11 @@ create_dmg() {
 	mkdir -p "$stage"
 	ditto "$app" "$stage/$APP_NAME.app"
 	ln -s /Applications "$stage/Applications"
-	hdiutil create -quiet -volname "$APP_NAME $VERSION" -srcfolder "$stage" -ov -format UDZO "$dmg"
+	# ULMO (LZMA, macOS 10.15+; app minimum is macOS 13.0) produces ~35% smaller
+	# disk images than zlib UDZO. Fall back to UDZO if the host hdiutil lacks it.
+	if ! hdiutil create -quiet -volname "$APP_NAME $VERSION" -srcfolder "$stage" -ov -format ULMO "$dmg" 2>/dev/null; then
+		hdiutil create -quiet -volname "$APP_NAME $VERSION" -srcfolder "$stage" -ov -format UDZO -imagekey zlib-level=9 "$dmg"
+	fi
 	rm -rf "$stage"
 
 	# Sign the distribution image before sending it to the notary service.

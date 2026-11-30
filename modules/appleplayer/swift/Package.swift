@@ -34,6 +34,13 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("Metal"),
+                // Dead-strip unreachable FFmpegKit/KSPlayer code in release builds:
+                // Go only resolves the C bridge symbols (_mygo_appleplayer_*).
+                // Debug builds keep all Swift symbols exported for `swift test`.
+                .unsafeFlags([
+                    "-Xlinker", "-dead_strip",
+                    "-Xlinker", "-exported_symbol", "-Xlinker", "_mygo_appleplayer_*",
+                ], .when(configuration: .release)),
             ]
         ),
         .testTarget(name: "KSPlayerSecurityTests", dependencies: ["KSPlayer"], path: "Tests/Security"),
