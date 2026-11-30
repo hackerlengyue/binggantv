@@ -3312,11 +3312,17 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 		ls.Key = func(i int) any { return visible[i].ID }
 		ls.Label = func(i int) string { return visible[i].DisplayTitle() }
 		selIdx := -1
-		if extra.configsSelectedID != "" {
-			selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == extra.configsSelectedID })
-		}
-		if selIdx < 0 && extra.configsSelectedID != "" {
-			extra.configsSelectedID = ""
+		if a.configsEditMode {
+			if extra.configsSelectedID != "" {
+				selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == extra.configsSelectedID })
+			}
+			if selIdx < 0 && extra.configsSelectedID != "" {
+				extra.configsSelectedID = ""
+			}
+		} else if a.activeConfigID != "" {
+			// In normal mode the list selection mirrors the active config so a single click
+			// on any other config card switches to it immediately.
+			selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == a.activeConfigID && !cfg.Archive })
 		}
 		ls.Selected = &selIdx
 		ls.Reorder = func(from []int, to int) {
@@ -3325,6 +3331,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 			}
 			a.reorderListedConfigs(visible, from, to)
 		}
+		trailingActionHandled := false
 		var lv ui.Element
 		a.withTransparentSelectionTheme(c, false, func(wrapItem func(func())) {
 			lv = ui.List(c.Key("configs-list"), ls, len(visible), func(i int) {
@@ -3338,26 +3345,20 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 
 					card := layout.Block(c.Key("cfg-manage-"+cfg.ID), layout.BlockProps{
 						Variant: layout.BlockOutlined,
-					}).FillWidth().MinHeight(68).Radius(tk.BorderRadiusLG).Padding(13, 16)
+					}).FillWidth().MinHeight(68).Radius(12).Padding(13, 16)
 					switch {
 					case cfgChecked:
-						card.Background(tk.InfoFillTertiary).Border(1.5, tk.Primary)
-					case !a.configsEditMode && i == selIdx:
-						card.Border(1.5, tk.Primary)
+						card.Background(tk.InfoFillTertiary).Border(1, tk.InfoBorder)
 					case active && !a.configsEditMode:
+						card.Border(1, tk.Border).Shadow(0, 1, 2, 0, tk.BorderSecondary)
 						if card.Hovered() {
-							card.Border(1, tk.SuccessBorderHover)
-						} else {
-							card.Border(1, tk.SuccessBorder)
+							card.Background(tk.FillQuaternary)
 						}
 					case card.Hovered():
-						card.Border(1, tk.Border)
+						card.Background(tk.FillQuaternary).Border(1, tk.Border)
 					}
-					// The list owns primary clicks on its rows in normal mode: a single click chooses the row,
-					// and Enter or a double click on the chosen row applies it (lv.Submitted below). The card
-					// must not take DoubleClicked itself, or it would swallow the choosing click.
 					if !a.configsEditMode && !cfg.Archive && !active {
-						card.Cursor(ui.CursorPointer).Tooltip(a.locText("双击应用此配置"))
+						card.Cursor(ui.CursorPointer).Tooltip(a.locText("应用配置"))
 					}
 					buildCfgMenu := func(m *ui.Menu) {
 						if !active && !cfg.Archive && m.Item(a.locText("应用配置")).Chosen() {
@@ -3414,33 +3415,33 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 					card.ContextMenu(buildCfgMenu)
 
 					renderCfgInfo := func() {
-						iconBg := tk.FillQuaternary
-						iconBorder := tk.BorderSecondary
+						iconBg := tk.FillTertiary
 						iconColor := tk.TextSecondary
 						switch {
 						case cfg.Invalid:
 							iconBg = tk.ErrorFillTertiary
-							iconBorder = tk.ErrorBorder
 							iconColor = tk.Error
 						case active:
-							iconBg = tk.SuccessFillTertiary
-							iconBorder = tk.SuccessBorder
-							iconColor = tk.Success
+							iconBg = tk.Primary
+							iconColor = tk.PrimaryForeground
 						}
-						ui.Box(c).Size(38, 38).Radius(10).Center().Shrink(0).
-							Background(iconBg).Border(1, iconBorder).
+						ui.Box(c).Size(36, 36).Radius(9).Center().Shrink(0).
+							Background(iconBg).
 							Children(func() {
-								ui.Icon(c, configTypeIcon(cfg.Type)).FontSize(17).TextColor(iconColor)
+								ui.Icon(c, configTypeIcon(cfg.Type)).FontSize(16).TextColor(iconColor)
 							})
 
-						ui.Column(c).Grow(1).MinWidth(0).Gap(5).Children(func() {
-							ui.Row(c).FillWidth().Clip().AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+							ui.Row(c).FillWidth().Clip().AlignItems(ui.Center).Gap(7).Children(func() {
 								ui.Text(c, cfg.DisplayTitle()).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Shrink(1).MinWidth(0)
 								if a.configsEditMode {
 									ui.Text(c, fmt.Sprintf("#%d", i+1)).FontSize(11).Font("monospace").TextColor(tk.TextQuaternary).SingleLine().Shrink(0)
 								}
 								if active {
-									lobeTag(c, a.locText("使用中"), display.TagSuccess, display.TagFilled).Shrink(0)
+									ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
+										ui.Box(c).Size(6, 6).Radius(3).Background(tk.Success).Shrink(0)
+										ui.Text(c, a.locText("使用中")).FontSize(11.5).FontWeight(500).TextColor(tk.Success).SingleLine()
+									})
 								}
 								if cfg.Invalid {
 									lobeTag(c, a.locText("已失效"), display.TagError, display.TagFilled).Shrink(0)
@@ -3449,7 +3450,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 									lobeTag(c, a.locText("已归档"), display.TagGray, display.TagOutlined).Shrink(0)
 								}
 								if hasEPG {
-									lobeTag(c, "EPG", display.TagInfo, display.TagOutlined).Shrink(0)
+									lobeTag(c, "EPG", "", display.TagFilled).Shrink(0)
 								}
 							})
 
@@ -3468,7 +3469,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 								meta += " · " + cfg.UpdatedAt.Format("01-02 15:04")
 							}
 							ui.Row(c).FillWidth().Clip().AlignItems(ui.Center).Gap(6).Children(func() {
-								metaText := ui.Text(c, meta).FontSize(12).TextColor(tk.TextSecondary).SingleLine().MinWidth(0)
+								metaText := ui.Text(c, meta).FontSize(12).TextColor(tk.TextDescription).SingleLine().MinWidth(0)
 								if cfg.RemoteURL == "" {
 									metaText.Shrink(1)
 								} else {
@@ -3478,7 +3479,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 									ui.Text(c, "·").FontSize(12).TextColor(tk.TextQuaternary).SingleLine().Shrink(0)
 									ui.Row(c).AlignItems(ui.Center).Gap(4).Grow(1).Shrink(1).MinWidth(0).Tooltip(cfg.RemoteURL).Children(func() {
 										ui.Icon(c, lucide.Link2()).FontSize(11).TextColor(tk.TextQuaternary).Shrink(0)
-										ui.Text(c, cfg.RemoteURL).FontSize(11.5).TextColor(tk.TextDescription).SingleLine().Shrink(1).MinWidth(0)
+										ui.Text(c, cfg.RemoteURL).FontSize(11.5).TextColor(tk.TextQuaternary).SingleLine().Shrink(1).MinWidth(0)
 									})
 								}
 							})
@@ -3486,7 +3487,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 					}
 
 					card.Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 							if a.configsEditMode {
 								if a.configsEditSelected == nil {
 									a.configsEditSelected = make(map[string]bool)
@@ -3502,7 +3503,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 									}
 								}
 								toggleBtn := ui.ButtonBase(c.Key("cfg-etoggle-" + cfg.ID)).
-									Row().Grow(1).MinWidth(0).AlignItems(ui.Center).Justify(ui.Start).Gap(14).
+									Row().Grow(1).MinWidth(0).AlignItems(ui.Center).Justify(ui.Start).Gap(12).
 									Padding(0).Cursor(ui.CursorPointer)
 								toggleBtn.Children(renderCfgInfo)
 								if toggleBtn.Clicked() || toggleBtn.Shortcut(0, ui.KeyEnter) || toggleBtn.Shortcut(0, ui.KeySpace) {
@@ -3518,8 +3519,8 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 								renderCfgInfo()
 							}
 
-							// Right-side cohesive actions: edit controls in edit mode, or quick apply /
-							// refresh / edit + overflow menu in normal mode.
+							// Right-side cohesive actions: edit controls in edit mode, or active checkmark +
+							// quiet icon actions in normal mode (clicking the card itself switches configs).
 							ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
 								if a.configsEditMode {
 									if lobeActionIcon(c.Key("up-"+cfg.ID), lucide.ChevronUp(), a.locText("上移"), false, a.configMoveTarget(cfg.ID, -1) < 0) {
@@ -3535,31 +3536,34 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 										a.openEditConfigModal(cfg)
 									}
 								} else {
-									if !cfg.Archive && !active {
-										applyBtn := action.Button(c.Key("use-"+cfg.ID), a.locText("应用"), action.ButtonProps{
-											Variant: action.Filled,
-											Size:    theme.Small,
-										}).Label(a.locText("应用") + " " + cfg.DisplayTitle()).Tooltip(a.locText("应用配置"))
-										if applyBtn.Clicked() {
-											_ = a.selectConfig(cfg.ID)
-										}
+									if active {
+										ui.Icon(c, lucide.Check()).FontSize(15).TextColor(tk.Primary).Shrink(0)
+										ui.Box(c).Width(1).Height(14).Margin(0, 4, 0, 4).Background(tk.BorderSecondary).Shrink(0)
 									}
 									if canRefresh {
-										if action.ActionIcon(c.Key("cfg-refresh-"+cfg.ID), lucide.RefreshCw(), action.ActionIconProps{
+										refreshBtn := action.ActionIcon(c.Key("cfg-refresh-"+cfg.ID), lucide.RefreshCw(), action.ActionIconProps{
 											Variant:   action.ActionIconBorderless,
 											BlockSize: 28,
 											GlyphSize: 14,
 											Title:     a.locText("刷新配置"),
-										}).Clicked() {
+										})
+										if refreshBtn.Pressed() || refreshBtn.Clicked() {
+											trailingActionHandled = true
+										}
+										if refreshBtn.Clicked() {
 											a.refreshConfigAsync(cfg)
 										}
 									}
-									if action.ActionIcon(c.Key("cfg-edit-"+cfg.ID), lucide.Pencil(), action.ActionIconProps{
+									editBtn := action.ActionIcon(c.Key("cfg-edit-"+cfg.ID), lucide.Pencil(), action.ActionIconProps{
 										Variant:   action.ActionIconBorderless,
 										BlockSize: 28,
 										GlyphSize: 14,
 										Title:     a.locText("编辑配置"),
-									}).Clicked() {
+									})
+									if editBtn.Pressed() || editBtn.Clicked() {
+										trailingActionHandled = true
+									}
+									if editBtn.Clicked() {
 										a.openEditConfigModal(cfg)
 									}
 									moreBtn := action.ActionIcon(c.Key("cfg-more-"+cfg.ID), lucide.Ellipsis(), action.ActionIconProps{
@@ -3568,6 +3572,9 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 										GlyphSize: 15,
 										Title:     a.locText("配置操作：") + cfg.DisplayTitle(),
 									})
+									if moreBtn.Pressed() || moreBtn.Clicked() {
+										trailingActionHandled = true
+									}
 									moreBtn.Menu(buildCfgMenu)
 								}
 							})
@@ -3579,7 +3586,11 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 		lv.ObserveInput(dragGuard.observe)
 		if lv.Changed() {
 			if selIdx >= 0 && selIdx < len(visible) {
-				extra.configsSelectedID = visible[selIdx].ID
+				cfg := visible[selIdx]
+				extra.configsSelectedID = cfg.ID
+				if !a.configsEditMode && !trailingActionHandled && !cfg.Archive && cfg.ID != a.activeConfigID {
+					_ = a.selectConfig(cfg.ID)
+				}
 			} else {
 				extra.configsSelectedID = ""
 			}
