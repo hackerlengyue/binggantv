@@ -13,10 +13,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -43,13 +46,13 @@ Strict rules:
 func llmUserMessage(config TranslatorConfig, text string, contextLines []string, media MediaContext) string {
 	var sections []string
 	var tv []string
-	if channel := oneLine(media.ChannelName); channel != "" {
+	if channel := boundedOneLine(media.ChannelName, maxPromptMetadataRunes); channel != "" {
 		tv = append(tv, "Channel: "+channel)
 	}
-	if category := oneLine(media.Category); category != "" {
+	if category := boundedOneLine(media.Category, maxPromptMetadataRunes); category != "" {
 		tv = append(tv, "Channel category: "+category)
 	}
-	if program := oneLine(media.ProgramTitle); program != "" {
+	if program := boundedOneLine(media.ProgramTitle, maxPromptMetadataRunes); program != "" {
 		tv = append(tv, "Current program: "+program)
 	}
 	if len(tv) > 0 {
@@ -60,7 +63,7 @@ func llmUserMessage(config TranslatorConfig, text string, contextLines []string,
 	if config.LLMEnableContext {
 		contextLines = contextLines[max(0, len(contextLines)-config.LLMMaxContextLines):]
 		for _, line := range contextLines {
-			if line = oneLine(line); line != "" {
+			if line = boundedOneLine(line, maxPromptContextRunes); line != "" {
 				lines = append(lines, line)
 			}
 		}
@@ -70,12 +73,36 @@ func llmUserMessage(config TranslatorConfig, text string, contextLines []string,
 			strings.Join(lines, "\n"))
 	}
 
-	sections = append(sections, "Current subtitle to translate:\n"+text)
+	sections = append(sections, "Current subtitle to translate:\n"+truncateRunes(text, maxTranslateTextRunes))
 	return strings.Join(sections, "\n\n")
 }
 
 func oneLine(text string) string {
 	return strings.Join(strings.Fields(text), " ")
+}
+
+// Input bounds keep one pathological caption, context line, or EPG field from
+// ballooning a provider request (and its token bill).
+const (
+	maxTranslateTextRunes  = 2000
+	maxPromptContextRunes  = 300
+	maxPromptMetadataRunes = 200
+)
+
+// truncateRunes returns s cut to at most limit runes without splitting a rune.
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:limit])
+}
+
+func boundedOneLine(text string, limit int) string {
+	return strings.TrimSpace(truncateRunes(oneLine(text), limit))
 }
 
 func isASCIIAlphaOnly(s string) bool {
@@ -248,6 +275,87 @@ func llmUsesThinkingBlock(config TranslatorConfig) bool {
 	return false
 }
 
+// llmMessageText extracts the text of a chat-completion message content, which
+// is either a JSON string or an array of parts such as
+// [{"type":"text","text":"..."}]. Anything else (null, numbers, refusals)
+// yields an empty string so the caller reports an empty translation.
+func llmMessageText(raw json.RawMessage) string {
+	raw = json.RawMessage(bytes.TrimSpace(raw))
+	if len(raw) == 0 {
+		return ""
+	}
+	switch raw[0] {
+	case '"':
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			return text
+		}
+	case '[':
+		var parts []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(raw, &parts) == nil {
+			var b strings.Builder
+			for _, part := range parts {
+				if part.Type == "" || part.Type == "text" || part.Type == "output_text" {
+					b.WriteString(part.Text)
+				}
+			}
+			return b.String()
+		}
+	}
+	return ""
+}
+
+// stripThinkBlocks removes reasoning markup some models leak into the content:
+// complete <think>...</think> blocks, an unterminated trailing <think> (a
+// truncated reasoning pass), and a lone leading "...</think>" whose opening
+// tag the server already consumed.
+func stripThinkBlocks(text string) string {
+	const open, closeTag = "<think>", "</think>"
+	// Scan from one '<' to the next and compare only the fixed-length tags.
+	// Offsets always refer to the original bytes, including outside ASCII.
+	var out strings.Builder
+	depth, keepFrom := 0, 0
+	for offset := 0; offset < len(text); {
+		next := strings.IndexByte(text[offset:], '<')
+		if next < 0 {
+			break
+		}
+		offset += next
+		rest := text[offset:]
+		switch {
+		case len(rest) >= len(open) && strings.EqualFold(rest[:len(open)], open):
+			if depth == 0 {
+				out.WriteString(text[keepFrom:offset])
+			}
+			depth++
+			offset += len(open)
+		case len(rest) >= len(closeTag) && strings.EqualFold(rest[:len(closeTag)], closeTag):
+			if depth == 0 {
+				// The server may have consumed the opening tag.
+				out.Reset()
+			} else {
+				depth--
+			}
+			offset += len(closeTag)
+			if depth == 0 {
+				keepFrom = offset
+			}
+		default:
+			offset++
+		}
+	}
+	if depth == 0 {
+		if keepFrom == 0 {
+			return text
+		}
+		out.WriteString(text[keepFrom:])
+	}
+	return out.String()
+}
+
 func requestLLM(ctx context.Context, config TranslatorConfig, userMessage string) (string, error) {
 	endpoint, err := serviceEndpoint(config.EndpointOverride, config.LLMBaseURL, "/chat/completions", "LLM")
 	if err != nil {
@@ -285,7 +393,11 @@ func requestLLM(ctx context.Context, config TranslatorConfig, userMessage string
 	}
 	var response struct {
 		Choices []struct {
-			Message message `json:"message"`
+			Message struct {
+				// Content is a string for OpenAI-style endpoints and an array of
+				// typed parts for Anthropic- and Responses-style gateways.
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := postJSON(ctx, endpoint, bearerHeaders(config.LLMAPIKey), body, &response); err != nil {
@@ -294,11 +406,17 @@ func requestLLM(ctx context.Context, config TranslatorConfig, userMessage string
 	if len(response.Choices) == 0 {
 		return "", errors.New("missing choices in LLM response")
 	}
-	text := strings.TrimSpace(response.Choices[0].Message.Content)
+	text := strings.TrimSpace(stripThinkBlocks(llmMessageText(response.Choices[0].Message.Content)))
 	for _, pair := range [...][2]string{{`"`, `"`}, {"'", "'"}, {"“", "”"}, {"‘", "’"}, {"「", "」"}, {"『", "』"}, {"«", "»"}} {
 		left, right := pair[0], pair[1]
 		if len(text) >= len(left)+len(right) && strings.HasPrefix(text, left) && strings.HasSuffix(text, right) {
-			text = strings.TrimSpace(text[len(left) : len(text)-len(right)])
+			inner := text[len(left) : len(text)-len(right)]
+			// Strip only a wrapping pair: a quote inside means the outer
+			// characters belong to the translation ("A" and "B").
+			if strings.Contains(inner, left) || strings.Contains(inner, right) {
+				break
+			}
+			text = strings.TrimSpace(inner)
 			break
 		}
 	}
@@ -413,8 +531,7 @@ func requestMicrosoft(ctx context.Context, config TranslatorConfig, edge *edgeTo
 			return "", tokenErr
 		}
 		err = postJSON(ctx, endpoint, bearerHeaders(token), body, &response)
-		var status *providerStatusError
-		if errors.As(err, &status) && status.code == http.StatusUnauthorized {
+		if code, ok := providerStatusCode(err); ok && code == http.StatusUnauthorized {
 			token, tokenErr = edge.get(ctx, authEndpoint, token)
 			if tokenErr != nil {
 				return "", tokenErr
@@ -474,9 +591,10 @@ func requestGoogle(ctx context.Context, config TranslatorConfig, text string) (s
 	}
 	data, err := providerHTTP(ctx, http.MethodGet, endpoint, nil, nil)
 	if err != nil {
-		var status *providerStatusError
-		if errors.As(err, &status) {
-			return "", googleWebRequestError(status.code, nil)
+		if code, ok := providerStatusCode(err); ok {
+			out := googleWebRequestError(code, nil)
+			copyRetryAfter(out, err)
+			return "", out
 		}
 		return "", err
 	}
@@ -512,7 +630,7 @@ func requestGoogle(ctx context.Context, config TranslatorConfig, text string) (s
 // googleWebRequestError classifies a keyless Google web translation failure.
 // HTTP 429 becomes APTV's dedicated googleWebRateLimited branch with concrete
 // guidance; other statuses keep their generic classification.
-func googleWebRequestError(status int, cause error) error {
+func googleWebRequestError(status int, cause error) *TranslationRequestError {
 	if status == http.StatusTooManyRequests {
 		return &TranslationRequestError{
 			Code:       TransErrGoogleWebRateLimited,
@@ -778,17 +896,10 @@ type deeplWebRequest struct {
 	ID      int64          `json:"id"`
 }
 
-// deeplWebEndpoint selects the keyless endpoint. Tests and self-hosted web
-// proxies can override it without a key.
+// deeplWebEndpoint selects the built-in keyless endpoint or a test override.
 func deeplWebEndpoint(config TranslatorConfig) string {
 	if override := strings.TrimSpace(config.deeplWebEndpointOverride); override != "" {
 		return override
-	}
-	if override := strings.TrimSpace(config.EndpointOverride); override != "" {
-		return override
-	}
-	if endpoint := strings.TrimSpace(config.DeepLEndpoint); endpoint != "" {
-		return endpoint
 	}
 	return deeplWebJSONRPCURL
 }
@@ -803,9 +914,7 @@ func deeplWebTimestamp(nowMilli int64, text string) int64 {
 	return nowMilli
 }
 
-// requestDeepLWeb calls DeepL's keyless web JSON-RPC endpoint. It is used only
-// when no authentication key is configured; callers should prefer the
-// documented REST API whenever a key exists.
+// requestDeepLWeb calls DeepL's keyless web JSON-RPC endpoint in built-in mode.
 func requestDeepLWeb(ctx context.Context, config TranslatorConfig, text string) (string, error) {
 	source := deepLLanguage(config.SourceLang, false)
 	if source == "" {
@@ -836,12 +945,13 @@ func requestDeepLWeb(ctx context.Context, config TranslatorConfig, text string) 
 	headers.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	data, err := providerHTTP(ctx, http.MethodPost, deeplWebEndpoint(config), headers, payload)
 	if err != nil {
-		var status *providerStatusError
-		if errors.As(err, &status) && status.code == http.StatusTooManyRequests {
-			return "", &TranslationRequestError{
-				Code: TransErrRateLimited, Provider: ProviderDeepL, StatusCode: status.code,
+		if code, ok := providerStatusCode(err); ok && code == http.StatusTooManyRequests {
+			out := &TranslationRequestError{
+				Code: TransErrRateLimited, Provider: ProviderDeepL, StatusCode: code,
 				Message: "DeepL web translation is rate limited (HTTP 429); set a DeepL authentication key or retry later",
 			}
+			copyRetryAfter(out, err)
+			return "", out
 		}
 		return "", err
 	}
@@ -875,12 +985,10 @@ func requestDeepLWeb(ctx context.Context, config TranslatorConfig, text string) 
 }
 
 func requestDeepL(ctx context.Context, config TranslatorConfig, text string) (string, error) {
-	key := strings.TrimSpace(config.DeepLAuthKey)
-	// APTV defaults to the keyless DeepL web endpoint; a key configured by an
-	// older build keeps the documented REST path even without the custom toggle.
-	if !config.DeepLCustom && key == "" {
+	if !config.DeepLCustom {
 		return requestDeepLWeb(ctx, config, text)
 	}
+	key := strings.TrimSpace(config.DeepLAuthKey)
 	if key == "" {
 		return "", &TranslationRequestError{Code: TransErrMissingAPIKey, Provider: ProviderDeepL, Message: "set the DeepL authentication key"}
 	}
@@ -999,8 +1107,7 @@ func requestTencent(ctx context.Context, config TranslatorConfig, text string) (
 	return response.Response.TargetText, nil
 }
 
-// defaultMTranServerBaseURL is used when the user has not configured a local
-// MTranServer instance. Explicit localhost/LAN URLs are always preserved.
+// defaultMTranServerBaseURL is used in built-in mode.
 const defaultMTranServerBaseURL = "https://mt.aptv.app"
 
 // mtranserverLanguage maps a canonical tag to the language codes accepted by
@@ -1018,12 +1125,12 @@ func mtranserverLanguage(code string) string {
 }
 
 func mtranserverEndpoint(config TranslatorConfig) (string, error) {
+	if !config.MTranCustom {
+		return defaultMTranServerBaseURL + "/translate", nil
+	}
 	base := strings.TrimSpace(config.MTranServerBaseURL)
 	if base == "" {
-		if config.MTranCustom {
-			return "", &TranslationRequestError{Code: TransErrMissingCredentials, Provider: ProviderMTranServer, Message: "set the MTranServer base URL"}
-		}
-		base = defaultMTranServerBaseURL
+		return "", &TranslationRequestError{Code: TransErrMissingCredentials, Provider: ProviderMTranServer, Message: "set the MTranServer base URL"}
 	}
 	return serviceEndpoint(config.EndpointOverride, base, "/translate", "MTranServer")
 }
@@ -1038,8 +1145,9 @@ func requestMTranServer(ctx context.Context, config TranslatorConfig, text strin
 		To   string `json:"to"`
 		Text string `json:"text"`
 	}{mtranserverLanguage(config.SourceLang), mtranserverLanguage(config.TargetLang), text}
-	headers := bearerHeaders(config.MTranServerAPIKey)
-	if config.MTranServerAPIKey != "" {
+	var headers http.Header
+	if config.MTranCustom && config.MTranServerAPIKey != "" {
+		headers = bearerHeaders(config.MTranServerAPIKey)
 		headers.Set("X-API-Key", config.MTranServerAPIKey)
 	}
 	var response struct {
@@ -1126,9 +1234,138 @@ func postJSON(ctx context.Context, endpoint string, headers http.Header, payload
 	return nil
 }
 
-type providerStatusError struct{ code int }
+// providerStatusCode reports the HTTP status carried by a provider failure.
+func providerStatusCode(err error) (int, bool) {
+	var reqErr *TranslationRequestError
+	if errors.As(err, &reqErr) && reqErr.StatusCode > 0 {
+		return reqErr.StatusCode, true
+	}
+	return 0, false
+}
 
-func (e *providerStatusError) Error() string { return fmt.Sprintf("HTTP status %d", e.code) }
+// copyRetryAfter propagates a server-supplied Retry-After hint from the
+// underlying HTTP failure onto a re-classified provider error.
+func copyRetryAfter(dst *TranslationRequestError, from error) {
+	var src *TranslationRequestError
+	if dst != nil && errors.As(from, &src) {
+		dst.RetryAfter = src.RetryAfter
+	}
+}
+
+const (
+	// providerErrorBodyLimit is how much of a non-2xx body is read for
+	// diagnostics; the rest is drained (bounded) so connections can be reused.
+	providerErrorBodyLimit = 2 << 10
+	// providerErrorMessageRunes caps the sanitized detail shown to the user.
+	providerErrorMessageRunes = 512
+	maxRetryAfter             = time.Hour
+)
+
+type translatorRedactCtxKey struct{}
+
+// withRedactions registers request-specific strings (API keys, subtitle text)
+// that must never appear in a provider error message.
+func withRedactions(ctx context.Context, secrets ...string) context.Context {
+	return context.WithValue(ctx, translatorRedactCtxKey{}, secrets)
+}
+
+var (
+	redactBearerRe = regexp.MustCompile(`(?i)\b(bearer|basic|deepl-auth-key)\s+[A-Za-z0-9._~+/=:-]{4,}`)
+	redactSKRe     = regexp.MustCompile(`\b(sk|pk|rk|AIza)[-_]?[A-Za-z0-9_-]{16,}`)
+	redactFieldRe  = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|token|secret|authorization|subscription[_-]?key|password)(["']?\s*[:=]\s*["']?)[^\s"',;}&]{4,}`)
+)
+
+var sensitiveQueryParams = map[string]bool{
+	"key": true, "api_key": true, "apikey": true, "token": true, "access_token": true,
+	"auth": true, "signature": true, "q": true, "text": true,
+}
+
+// sanitizeProviderErrorBody turns a raw upstream error body into a short,
+// single-line diagnostic with credentials and echoed request text removed.
+func sanitizeProviderErrorBody(body []byte, secrets []string) string {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ""
+	}
+	if isHTMLBody(body) {
+		return "(HTML error page)"
+	}
+	text := strings.ToValidUTF8(string(body), "")
+	sorted := make([]string, 0, len(secrets))
+	for _, secret := range secrets {
+		if secret = strings.TrimSpace(secret); len(secret) >= 3 {
+			sorted = append(sorted, secret)
+		}
+	}
+	slices.SortFunc(sorted, func(a, b string) int { return len(b) - len(a) })
+	for _, secret := range sorted {
+		text = strings.ReplaceAll(text, secret, "[redacted]")
+	}
+	text = redactBearerRe.ReplaceAllString(text, "$1 [redacted]")
+	text = redactSKRe.ReplaceAllString(text, "[redacted]")
+	text = redactFieldRe.ReplaceAllString(text, "$1$2[redacted]")
+	text = strings.Map(func(r rune) rune {
+		if r < ' ' && r != '\n' && r != '\r' && r != '\t' {
+			return -1
+		}
+		return r
+	}, text)
+	return truncateRunes(oneLine(text), providerErrorMessageRunes)
+}
+
+// providerRequestSecrets lists values of an outgoing request that an error
+// body could echo back: credential headers, sensitive query parameters, the raw
+// payload, and anything the caller registered with withRedactions.
+func providerRequestSecrets(ctx context.Context, u *url.URL, headers http.Header, body []byte) []string {
+	var secrets []string
+	if registered, ok := ctx.Value(translatorRedactCtxKey{}).([]string); ok {
+		secrets = append(secrets, registered...)
+	}
+	for name, values := range headers {
+		lower := strings.ToLower(name)
+		if !strings.Contains(lower, "key") && !strings.Contains(lower, "token") && !strings.Contains(lower, "auth") &&
+			!strings.Contains(lower, "secret") && !strings.Contains(lower, "signature") {
+			continue
+		}
+		for _, value := range values {
+			secrets = append(secrets, value)
+			for _, field := range strings.Fields(value) {
+				if len(field) >= 6 {
+					secrets = append(secrets, field)
+				}
+			}
+		}
+	}
+	for name, values := range u.Query() {
+		if sensitiveQueryParams[strings.ToLower(name)] {
+			secrets = append(secrets, values...)
+		}
+	}
+	if len(body) > 0 && len(body) <= 8<<10 {
+		secrets = append(secrets, string(body))
+	}
+	return secrets
+}
+
+// parseRetryAfter reads a Retry-After header (delay-seconds or HTTP-date).
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	var delay time.Duration
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		if seconds > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		delay = time.Duration(seconds) * time.Second
+	} else if at, err := http.ParseTime(value); err == nil {
+		delay = at.Sub(now)
+	}
+	return min(max(delay, 0), maxRetryAfter)
+}
 
 func providerHTTP(ctx context.Context, method, endpoint string, headers http.Header, body []byte) ([]byte, error) {
 	u, err := parseEndpoint(endpoint)
@@ -1174,9 +1411,19 @@ func providerHTTP(ctx context.Context, method, endpoint string, headers http.Hea
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, providerErrorBodyLimit))
 		// Drain a bounded amount so keep-alive connections can be reused.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, &providerStatusError{resp.StatusCode}
+		message := fmt.Sprintf("HTTP status %d", resp.StatusCode)
+		if detail := sanitizeProviderErrorBody(snippet, providerRequestSecrets(ctx, u, headers, body)); detail != "" {
+			message += ": " + detail
+		}
+		return nil, &TranslationRequestError{
+			Code:       translationStatusErrorCode(resp.StatusCode),
+			StatusCode: resp.StatusCode,
+			Message:    message,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
 	}
 	return readLimited(resp.Body, 1<<20)
 }

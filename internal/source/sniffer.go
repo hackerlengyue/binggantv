@@ -30,8 +30,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"kankan/internal/netx"
-	"kankan/internal/parser/m3u"
+	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
 )
 
 const (
@@ -442,7 +442,7 @@ var (
 	// htmlLeadMarkers are tags that reveal an HTML document even when the
 	// Content-Type header is missing or wrong.
 	htmlLeadMarkers = [...]string{
-		"<!doctype", "<html", "<head", "<body", "<meta", "<title", "<div", "<script", "<center", "<span", "<table",
+		"<!DOCTYPE", "<HTML", "<HEAD", "<BODY", "<META", "<TITLE", "<DIV", "<SCRIPT", "<CENTER", "<SPAN", "<TABLE",
 	}
 
 	// hlsContentTypes are the registered MIME types for HLS playlists.
@@ -611,6 +611,17 @@ func containsAnyFold(upper string, markers []string) bool {
 		}
 	}
 	return false
+}
+
+// isHLSSingleStreamPlaylist reports whether raw looks like an HLS media or
+// master playlist (a single playable stream, never an IPTV channel subscription).
+func isHLSSingleStreamPlaylist(raw []byte) bool {
+	prefix := raw
+	if len(prefix) > maxSniffPrefixBytes {
+		prefix = prefix[:maxSniffPrefixBytes]
+	}
+	upper := strings.ToUpper(strings.TrimSpace(sniffText(prefix)))
+	return strings.HasPrefix(upper, "#EXTM3U") && containsAnyFold(upper, hlsSingleStreamMarkers[:])
 }
 
 // sniffText decodes a body prefix into UTF-8. BOM-prefixed UTF-8/UTF-16 lists,

@@ -6,8 +6,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
-	"kankan/modules/appleplayer"
+	"binggantv/internal/player"
+	"binggantv/modules/appleplayer"
 )
 
 // Engine names reported by nativePlayerSurface.BackendKind, matching the

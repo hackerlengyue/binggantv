@@ -91,7 +91,7 @@ func DeleteCustomChannelLogo(channelName, destDir string) error {
 		destDir = dir
 	}
 	p := filepath.Join(destDir, customLogoStem(key)+".png")
-	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	if err := retryLogoFileChange(func() error { return os.Remove(p) }); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("删除台标失败：%w", err)
 	}
 	return nil
@@ -321,7 +321,7 @@ func writeLogoFileAtomic(destDir, base string, data []byte) (string, error) {
 		return "", fmt.Errorf("导入台标失败：关闭临时文件出错：%w", err)
 	}
 	dest := filepath.Join(destDir, base)
-	if err := os.Rename(tmpName, dest); err != nil {
+	if err := retryLogoFileChange(func() error { return os.Rename(tmpName, dest) }); err != nil {
 		return "", fmt.Errorf("导入台标失败：保存台标出错：%w", err)
 	}
 	committed = true

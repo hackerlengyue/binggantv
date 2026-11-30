@@ -2,15 +2,21 @@ package netx
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	crand "crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/textproto"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,13 +46,112 @@ type SocksBridge struct {
 	username  string
 	password  string
 	dialFunc  func(ctx context.Context, network, addr string) (net.Conn, error)
+	proxyBridgeTunables
 }
 
 type loopbackProxy struct {
-	mu     sync.Mutex
-	ln     net.Listener
-	cancel context.CancelFunc
-	conns  map[net.Conn]struct{}
+	mu    sync.Mutex
+	run   *loopbackProxyRun
+	conns map[net.Conn]struct{}
+	// mu protects authUser and authToken. A non-empty authUser requires a
+	// matching Proxy-Authorization: Basic header on local requests.
+	authUser  string
+	authToken string
+}
+
+type loopbackProxyRun struct {
+	ln      net.Listener
+	cancel  context.CancelFunc
+	drained chan struct{}
+	// The first Close sets closeDone under the bridge mutex. Closing the channel
+	// publishes closeErr to subsequent callers.
+	closeDone chan struct{}
+	closeErr  error
+}
+
+// localProxyAuthUser names the synthetic principal the loopback bridge accepts.
+const localProxyAuthUser = "kankan"
+
+// localProxyAuthTokenBytes is the entropy of a generated bridge token.
+const localProxyAuthTokenBytes = 16
+
+// EnableLocalAuth requires Proxy-Authorization: Basic and generates a random
+// token on first use. It may be called before or after Start. For a running
+// bridge, call Start again to get the proxy URL with credentials.
+func (b *loopbackProxy) EnableLocalAuth() { b.EnableLocalAuthWithUser(localProxyAuthUser) }
+
+// EnableLocalAuthWithUser is EnableLocalAuth with an explicit username.
+func (b *loopbackProxy) EnableLocalAuthWithUser(user string) {
+	user = strings.TrimSpace(user)
+	if user == "" {
+		user = localProxyAuthUser
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.authUser = user
+	// Generate eagerly (still under b.mu) so authUser != "" always pairs with a
+	// usable token, whether this ran before or after start() bound the listener.
+	if b.authToken == "" {
+		token, err := newLocalAuthToken()
+		if err != nil {
+			// Fail closed: leave the bridge unauthenticated-opaque by keeping the
+			// user set and the token empty; start()/authorizeLocalClient reject.
+			return
+		}
+		b.authToken = token
+	}
+}
+
+// newLocalAuthToken generates the token handed to a subprocess, failing closed.
+func newLocalAuthToken() (string, error) {
+	raw := make([]byte, localProxyAuthTokenBytes)
+	if _, err := crand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate local proxy token: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// proxyURLForAddrLocked builds the proxy URL while the caller holds b.mu.
+func (b *loopbackProxy) proxyURLForAddrLocked(addr string) string {
+	user, token := b.authUser, b.authToken
+	if user == "" || token == "" {
+		return "http://" + addr
+	}
+	return (&url.URL{Scheme: "http", User: url.UserPassword(user, token), Host: addr}).String()
+}
+
+// authorizeLocalClient verifies the local client's Proxy-Authorization header
+// against the generated token. It returns true when the request may proceed.
+func (b *loopbackProxy) authorizeLocalClient(req *http.Request) bool {
+	b.mu.Lock()
+	user, token := b.authUser, b.authToken
+	b.mu.Unlock()
+	if user == "" {
+		return true
+	}
+	if token == "" || req == nil {
+		// Authentication was requested but no usable state exists: fail closed.
+		return false
+	}
+	scheme, encoded, ok := strings.Cut(strings.TrimSpace(req.Header.Get("Proxy-Authorization")), " ")
+	if !ok || !strings.EqualFold(strings.TrimSpace(scheme), "basic") {
+		return false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(decoded, []byte(user+":"+token)) == 1
+}
+
+// denyLocalClient answers an unauthenticated or mis-authenticated local request.
+func denyLocalClient(client net.Conn) {
+	_, _ = io.WriteString(client, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
+		"Proxy-Authenticate: Basic realm=\"kankan\"\r\n"+
+		"Connection: close\r\nContent-Length: 0\r\n\r\n")
+	if half, ok := client.(proxyBridgeHalfCloser); ok {
+		_ = half.CloseWrite()
+	}
 }
 
 // NewSocksBridge creates a local HTTP proxy bridge forwarding to socksHost:socksPort.
@@ -60,65 +165,111 @@ func NewSocksBridge(socksHost string, socksPort uint16, username, password strin
 
 // Start binds 127.0.0.1:0 and starts accepting local HTTP proxy connections.
 func (b *SocksBridge) Start() (string, error) {
-	addr, err := b.start(b.handleClient)
+	addr, err := b.start(b.handleClient, b.snapshotTunables)
 	if err != nil {
 		return "", fmt.Errorf("SocksHttpProxyBridge listener failed: %w", err)
 	}
 	return addr, nil
 }
 
-func (b *loopbackProxy) start(handleClient func(context.Context, net.Conn)) (string, error) {
+// snapshotTunables copies every package-level bridge tunable into this bridge so its
+// handler goroutines never read one of those variables after Start.
+func (b *SocksBridge) snapshotTunables() {
+	b.proxyBridgeTunables = snapshotProxyBridgeTunables()
+}
+
+// start binds the loopback listener and spawns the accept loop. snapshot, when non-nil,
+// pins the package-level tunables into the bridge before the first handler can run.
+func (b *loopbackProxy) start(handleClient func(context.Context, net.Conn), snapshot func()) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.ln != nil {
-		return "http://" + b.ln.Addr().String(), nil
+	if run := b.run; run != nil && run.closeDone != nil {
+		// A timed-out Close can leave a callback unwinding. Keep its tunables and
+		// connection tracking intact until both shutdown and handler drain finish.
+		select {
+		case <-run.closeDone:
+		default:
+			return "", errors.New("proxy bridge is still closing")
+		}
+		select {
+		case <-run.drained:
+			b.run = nil
+		default:
+			return "", errors.New("proxy bridge is still closing")
+		}
+	}
+	// Fallback: EnableLocalAuth normally mints the token itself, but a direct
+	// authUser assignment must still never reach a listener without a token.
+	if b.authUser != "" && b.authToken == "" {
+		token, err := newLocalAuthToken()
+		if err != nil {
+			return "", err
+		}
+		b.authToken = token
+	}
+	if b.run != nil {
+		return b.proxyURLForAddrLocked(b.run.ln.Addr().String()), nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", err
 	}
-	b.ln = ln
+	snapshot()
 	ctx, cancel := context.WithCancel(context.Background())
-	b.cancel = cancel
+	run := &loopbackProxyRun{ln: ln, cancel: cancel, drained: make(chan struct{})}
+	b.run = run
 	b.conns = make(map[net.Conn]struct{})
-	go b.acceptLoop(ctx, ln, handleClient)
-	return "http://" + ln.Addr().String(), nil
+	go b.acceptLoop(ctx, run, handleClient)
+	return b.proxyURLForAddrLocked(ln.Addr().String()), nil
 }
 
 // LocalAddr returns the local host:port of the running bridge, or "".
 func (b *loopbackProxy) LocalAddr() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.ln == nil {
+	if b.run == nil || b.run.closeDone != nil {
 		return ""
 	}
-	return b.ln.Addr().String()
+	return b.run.ln.Addr().String()
 }
 
-// Close stops the listener and tears down all active bridged connections cleanly.
+// Close cancels the listener's context, closes its sockets and waits for its
+// handlers. It returns an error if the handlers exceed the drain deadline.
 func (b *loopbackProxy) Close() error {
 	b.mu.Lock()
-	if b.cancel != nil {
-		b.cancel()
-		b.cancel = nil
+	run := b.run
+	if run == nil {
+		b.mu.Unlock()
+		return nil
 	}
-	ln := b.ln
-	b.ln = nil
-	active := make([]net.Conn, 0, len(b.conns))
-	for c := range b.conns {
-		active = append(active, c)
+	if done := run.closeDone; done != nil {
+		b.mu.Unlock()
+		<-done
+		return run.closeErr
 	}
-	clear(b.conns)
+	run.closeDone = make(chan struct{})
+	run.cancel()
+	active := b.conns
+	b.conns = nil
 	b.mu.Unlock()
 
-	for _, c := range active {
+	// Unblock Accept, then close the client and upstream sockets the handlers are parked on.
+	defer close(run.closeDone)
+	run.closeErr = run.ln.Close()
+	for c := range active {
 		_ = c.Close()
 	}
-	if ln != nil {
-		return ln.Close()
+	timer := time.NewTimer(loopbackProxyCloseDrain)
+	defer timer.Stop()
+	select {
+	case <-run.drained:
+	case <-timer.C:
+		run.closeErr = errors.Join(run.closeErr, fmt.Errorf("proxy bridge handlers did not drain within %s", loopbackProxyCloseDrain))
 	}
-	return nil
+	return run.closeErr
 }
+
+const loopbackProxyCloseDrain = 5 * time.Second
 
 func (b *loopbackProxy) trackConn(ctx context.Context, c net.Conn) error {
 	b.mu.Lock()
@@ -136,9 +287,13 @@ func (b *loopbackProxy) untrackConn(c net.Conn) {
 	b.mu.Unlock()
 }
 
-func (b *loopbackProxy) acceptLoop(ctx context.Context, ln net.Listener, handleClient func(context.Context, net.Conn)) {
+func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, handleClient func(context.Context, net.Conn)) {
+	// Only this goroutine registers handlers and it waits after Accept ends.
+	var handlers sync.WaitGroup
+	defer close(run.drained)
+	defer handlers.Wait()
 	for {
-		conn, err := ln.Accept()
+		conn, err := run.ln.Accept()
 		if err != nil {
 			return
 		}
@@ -146,7 +301,9 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, ln net.Listener, handleC
 			_ = conn.Close()
 			return
 		}
+		handlers.Add(1)
 		go func() {
+			defer handlers.Done()
 			defer func() {
 				b.untrackConn(conn)
 				_ = conn.Close()
@@ -157,8 +314,8 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, ln net.Listener, handleC
 }
 
 func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
-	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
-	limiter := newProxyBridgeHeaderLimiter(client, proxyBridgeMaxHeaderBytes)
+	_ = client.SetReadDeadline(time.Now().Add(b.requestHeaderTimeout))
+	limiter := newProxyBridgeHeaderLimiter(client, b.headerLimit)
 	br := bufio.NewReader(limiter)
 	req, err := http.ReadRequest(br)
 	if err != nil {
@@ -170,7 +327,12 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	limiter.unlimited = true
 	_ = client.SetReadDeadline(time.Time{})
 
-	ctx, cancel := context.WithTimeout(lifetime, 15*time.Second)
+	if !b.authorizeLocalClient(req) {
+		denyLocalClient(client)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
 	defer cancel()
 
 	if req.Method == http.MethodConnect {
@@ -197,7 +359,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
-		proxyBridgeRelayTunnel(client, br, up, up)
+		proxyBridgeRelayTunnelWithDrain(client, br, up, up, b.tunnelDrainTimeout)
 		return
 	}
 
@@ -219,19 +381,30 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"+err.Error())
 		return
 	}
+	var resp *http.Response
 	defer func() {
 		b.untrackConn(up)
+		// A response body can drain unread data on Close. Close the socket first
+		// so cleanup after a downstream write failure cannot wait on the origin.
 		_ = up.Close()
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 	}()
 
 	// Rewrite proxy-form request URI to origin-form before writing upstream.
 	// The bridge serves exactly one request per local connection, so ask the
 	// origin to close its side too: a keep-alive upstream would otherwise leave
-	// this handler blocked in io.Copy after the finite response was delivered.
+	// this handler blocked waiting for more bytes after a finite response.
 	req.RequestURI = ""
 	req.Close = true
 	stripProxyHeaders(req.Header)
 	proxyBridgeRemoveHopByHop(req.Header)
+	// Request.Write would otherwise inject "Go-http-client/1.1" for a client that sent no
+	// User-Agent, which a transparent bridge must not fake. A nil value keeps it absent.
+	if len(req.Header["User-Agent"]) == 0 {
+		req.Header["User-Agent"] = nil
+	}
 	// A client that waits for "100 Continue" before sending its body would otherwise stall
 	// the upstream write below, so answer the expectation locally and keep it off the wire,
 	// mirroring DynamicProxyBridge.
@@ -244,10 +417,10 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		}
 	}
 	if req.Body != nil && req.Body != http.NoBody {
-		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: proxyBridgeRequestBodyIdleTimeout}
-		_ = client.SetReadDeadline(time.Now().Add(proxyBridgeRequestBodyIdleTimeout))
+		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
+		_ = client.SetReadDeadline(time.Now().Add(b.requestBodyIdle))
 	}
-	requestWriter := &proxyBridgeDeadlineWriter{Conn: up, timeout: proxyBridgeUpstreamTimeout}
+	requestWriter := &proxyBridgeDeadlineWriter{Conn: up, timeout: b.upstreamTimeout}
 	err = req.Write(requestWriter)
 	_ = client.SetReadDeadline(time.Time{})
 	_ = up.SetWriteDeadline(time.Time{})
@@ -257,18 +430,91 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	}
 	stopWatching := proxyBridgeWatchClient(client, up)
 	defer stopWatching()
-	_ = up.SetReadDeadline(time.Now().Add(proxyBridgeResponseBodyIdleTimeout))
-	idleUp := &proxyBridgeIdleBody{ReadCloser: io.NopCloser(up), conn: up, timeout: proxyBridgeResponseBodyIdleTimeout}
-	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: proxyBridgeUpstreamTimeout}
-	_, _ = netxCopyBuffer(respWriter, idleUp)
+	// Parse the upstream response instead of relaying raw bytes: the origin may answer with
+	// keep-alive framing and hop-by-hop headers that must not reach the local client, and the
+	// client is waiting for an explicit "Connection: close" on a connection that serves one
+	// request. The body still streams straight through under the same idle deadline.
+	limiterUp := newProxyBridgeHeaderLimiter(up, b.headerLimit)
+	header := socksBridgeResponseHeader{captured: new(bytes.Buffer)}
+	upReader := bufio.NewReader(io.TeeReader(limiterUp, &header))
+	_ = up.SetReadDeadline(time.Now().Add(b.upstreamTimeout))
+	resp, err = readProxyResponse(upReader, req, nil)
 	_ = up.SetReadDeadline(time.Time{})
+	if err != nil {
+		stopWatching()
+		if proxyBridgeIsTimeout(err) {
+			proxyBridgeWriteStatus(client, "504 Gateway Timeout")
+		} else {
+			writeProxyBadGateway(client)
+		}
+		return
+	}
+	// The bridge strips request upgrades, so an upstream 101 has no negotiated
+	// protocol to relay on this connection.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		stopWatching()
+		writeProxyBadGateway(client)
+		return
+	}
+	if err := header.restoreConnection(resp, upReader.Buffered()); err != nil {
+		stopWatching()
+		writeProxyBadGateway(client)
+		return
+	}
+	limiterUp.unlimited = true
+	resp.Close = true
+	proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
+	if resp.Body != nil && resp.Body != http.NoBody {
+		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: up, timeout: b.responseBodyIdle}
+		_ = up.SetReadDeadline(time.Now().Add(b.responseBodyIdle))
+	}
+	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
+	_ = resp.Write(respWriter)
 	_ = client.SetWriteDeadline(time.Time{})
+}
+
+type socksBridgeResponseHeader struct{ captured *bytes.Buffer }
+
+func (h *socksBridgeResponseHeader) Write(p []byte) (int, error) {
+	if h.captured == nil {
+		return len(p), nil
+	}
+	return h.captured.Write(p)
+}
+
+// restoreConnection recovers the nominations that net/http discards with a
+// Connection: close header. The captured bytes may include informational
+// responses and bytes still buffered by upReader beyond the final headers.
+func (h *socksBridgeResponseHeader) restoreConnection(resp *http.Response, buffered int) error {
+	captured := h.captured
+	h.captured = nil
+	if !resp.Close || len(resp.Header["Connection"]) != 0 {
+		return nil
+	}
+	consumed := captured.Len() - buffered
+	reader := bufio.NewReader(bytes.NewReader(captured.Bytes()[:consumed]))
+	head := textproto.NewReader(reader)
+	for {
+		if _, err := head.ReadLine(); err != nil {
+			return err
+		}
+		fields, err := head.ReadMIMEHeader()
+		if err != nil {
+			return err
+		}
+		if _, err := reader.Peek(1); errors.Is(err, io.EOF) {
+			if values := fields["Connection"]; len(values) != 0 {
+				resp.Header["Connection"] = values
+			}
+			return nil
+		}
+	}
 }
 
 func (b *SocksBridge) dialSOCKS5(ctx context.Context, targetAddr string) (net.Conn, error) {
 	dial := b.dialFunc
 	if dial == nil {
-		d := &net.Dialer{Timeout: 10 * time.Second}
+		d := &net.Dialer{Timeout: b.dialTimeout}
 		dial = d.DialContext
 	}
 	var upstream net.Conn

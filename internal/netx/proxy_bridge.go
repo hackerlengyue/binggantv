@@ -29,36 +29,81 @@ type DynamicProxyBridge struct {
 	routeFunc                func(*http.Request) (*url.URL, error)
 	dialer                   net.Dialer
 	proxyTLSConfig           tls.Config
+	upstreamTLSConfig        *tls.Config
+	proxyBridgeTunables
 }
+
+// proxyBridgeTunables is pinned for the lifetime of each listener.
+type proxyBridgeTunables struct {
+	requestHeaderTimeout time.Duration
+	dialTimeout          time.Duration
+	routeTimeout         time.Duration
+	upstreamTimeout      time.Duration
+	requestBodyIdle      time.Duration
+	responseBodyIdle     time.Duration
+	tunnelDrainTimeout   time.Duration
+	headerLimit          int64
+}
+
+const (
+	defaultProxyBridgeRequestHeaderTimeout       = 15 * time.Second
+	defaultProxyBridgeDialTimeout                = 10 * time.Second
+	defaultProxyBridgeRouteTimeout               = 15 * time.Second
+	defaultProxyBridgeUpstreamTimeout            = 15 * time.Second
+	defaultProxyBridgeRequestBodyIdle            = 15 * time.Second
+	defaultProxyBridgeResponseBodyIdle           = 60 * time.Second
+	defaultProxyBridgeTunnelDrainTimeout         = 60 * time.Second
+	defaultProxyBridgeMaxHeaderBytes       int64 = 1 << 20
+)
 
 // Bridge timeouts are variables so tests can exercise expiry without real delays.
 var (
 	// proxyBridgeRequestHeaderTimeout bounds reading the local client's request headers.
-	proxyBridgeRequestHeaderTimeout = 15 * time.Second
+	proxyBridgeRequestHeaderTimeout = defaultProxyBridgeRequestHeaderTimeout
 	// proxyBridgeDialTimeout bounds the TCP connect to a target or an upstream proxy.
-	proxyBridgeDialTimeout = 10 * time.Second
+	proxyBridgeDialTimeout = defaultProxyBridgeDialTimeout
 	// proxyBridgeRouteTimeout bounds routing, dialing, an upstream CONNECT handshake and
 	// reading the upstream response headers. Established tunnels and bodies outlive it.
-	proxyBridgeRouteTimeout = 15 * time.Second
+	proxyBridgeRouteTimeout = defaultProxyBridgeRouteTimeout
 	// proxyBridgeUpstreamTimeout bounds how long one blocked upstream Write may wait for
 	// the upstream to accept the request, and how long the response headers may take.
-	proxyBridgeUpstreamTimeout = 15 * time.Second
+	proxyBridgeUpstreamTimeout = defaultProxyBridgeUpstreamTimeout
 	// proxyBridgeRequestBodyIdleTimeout bounds how long the local client may stall while
 	// sending its request body. A body that keeps making progress is never cut off.
-	proxyBridgeRequestBodyIdleTimeout = 15 * time.Second
+	proxyBridgeRequestBodyIdleTimeout = defaultProxyBridgeRequestBodyIdle
 	// proxyBridgeResponseBodyIdleTimeout bounds how long an upstream HTTP response body
 	// may remain completely silent before the bridge closes it.
-	proxyBridgeResponseBodyIdleTimeout = 60 * time.Second
+	proxyBridgeResponseBodyIdleTimeout = defaultProxyBridgeResponseBodyIdle
 	// proxyBridgeTunnelDrainTimeout bounds how long the surviving direction of a CONNECT
 	// tunnel may keep running after the other direction ended with EOF.
-	proxyBridgeTunnelDrainTimeout = 60 * time.Second
+	proxyBridgeTunnelDrainTimeout = defaultProxyBridgeTunnelDrainTimeout
 	// proxyBridgeMaxHeaderBytes caps the request-line/status-line + header section read
 	// from local clients or upstream servers before body/tunnel streaming begins.
-	proxyBridgeMaxHeaderBytes int64 = 1 << 20
+	proxyBridgeMaxHeaderBytes = defaultProxyBridgeMaxHeaderBytes
 	// proxyBridgeDefaultTLSRootCAs is nil in production (using system root CAs) and may
 	// be overridden in tests to trust an ephemeral local TLS proxy certificate.
 	proxyBridgeDefaultTLSRootCAs *x509.CertPool
 )
+
+func snapshotProxyBridgeTunables() proxyBridgeTunables {
+	return proxyBridgeTunables{
+		requestHeaderTimeout: positiveBridgeTunable(proxyBridgeRequestHeaderTimeout, defaultProxyBridgeRequestHeaderTimeout),
+		dialTimeout:          positiveBridgeTunable(proxyBridgeDialTimeout, defaultProxyBridgeDialTimeout),
+		routeTimeout:         positiveBridgeTunable(proxyBridgeRouteTimeout, defaultProxyBridgeRouteTimeout),
+		upstreamTimeout:      positiveBridgeTunable(proxyBridgeUpstreamTimeout, defaultProxyBridgeUpstreamTimeout),
+		requestBodyIdle:      positiveBridgeTunable(proxyBridgeRequestBodyIdleTimeout, defaultProxyBridgeRequestBodyIdle),
+		responseBodyIdle:     positiveBridgeTunable(proxyBridgeResponseBodyIdleTimeout, defaultProxyBridgeResponseBodyIdle),
+		tunnelDrainTimeout:   positiveBridgeTunable(proxyBridgeTunnelDrainTimeout, defaultProxyBridgeTunnelDrainTimeout),
+		headerLimit:          positiveBridgeTunable(proxyBridgeMaxHeaderBytes, defaultProxyBridgeMaxHeaderBytes),
+	}
+}
+
+func positiveBridgeTunable[T ~int64](value, fallback T) T {
+	if value <= 0 {
+		return fallback
+	}
+	return value
+}
 
 var errProxyBridgeHeaderTooLarge = errors.New("proxy header exceeds limit")
 
@@ -91,22 +136,37 @@ func (l *proxyBridgeHeaderLimiter) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// NewDynamicProxyBridge creates a bridge whose resolver should honor the request context.
 func NewDynamicProxyBridge(routeFunc func(*http.Request) (*url.URL, error)) *DynamicProxyBridge {
-	return &DynamicProxyBridge{
-		routeFunc:      routeFunc,
-		dialer:         net.Dialer{Timeout: proxyBridgeDialTimeout},
-		proxyTLSConfig: tls.Config{MinVersion: tls.VersionTLS12, RootCAs: proxyBridgeDefaultTLSRootCAs},
-	}
+	return &DynamicProxyBridge{routeFunc: routeFunc}
 }
 
 // Start opens the local listener and returns its HTTP proxy URL.
 func (b *DynamicProxyBridge) Start() (string, error) {
-	return b.start(b.handleClient)
+	return b.start(b.handleClient, b.snapshotTunables)
+}
+
+// snapshotTunables copies every package-level bridge tunable into this bridge so its
+// handler goroutines are independent of later changes to those variables.
+func (b *DynamicProxyBridge) snapshotTunables() {
+	b.proxyBridgeTunables = snapshotProxyBridgeTunables()
+	b.dialer.Timeout = b.dialTimeout
+	config := b.proxyTLSConfig.Clone()
+	if config.MinVersion == 0 {
+		config.MinVersion = tls.VersionTLS12
+	}
+	if config.RootCAs == nil {
+		config.RootCAs = proxyBridgeDefaultTLSRootCAs
+	}
+	if config.RootCAs != nil {
+		config.RootCAs = config.RootCAs.Clone()
+	}
+	b.upstreamTLSConfig = config
 }
 
 func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.Conn) {
-	_ = client.SetReadDeadline(time.Now().Add(proxyBridgeRequestHeaderTimeout))
-	clientLimiter := newProxyBridgeHeaderLimiter(client, proxyBridgeMaxHeaderBytes)
+	_ = client.SetReadDeadline(time.Now().Add(b.requestHeaderTimeout))
+	clientLimiter := newProxyBridgeHeaderLimiter(client, b.headerLimit)
 	clientReader := bufio.NewReader(clientLimiter)
 	req, err := http.ReadRequest(clientReader)
 	if err != nil {
@@ -124,6 +184,11 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	}
 	clientLimiter.unlimited = true
 	_ = client.SetReadDeadline(time.Time{})
+
+	if !b.authorizeLocalClient(req) {
+		denyLocalClient(client)
+		return
+	}
 
 	if req.ProtoMajor != 1 || (req.ProtoMinor != 0 && req.ProtoMinor != 1) {
 		proxyBridgeWriteStatus(client, "400 Bad Request")
@@ -153,7 +218,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		return
 	}
 	targetURL.Host = target
-	ctx, cancel := context.WithTimeout(lifetime, proxyBridgeRouteTimeout)
+	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
 	defer cancel()
 	probeReq := &http.Request{Method: req.Method, URL: &targetURL, Host: target}
 	var proxy *url.URL
@@ -180,7 +245,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		}
 		// Bound every handshake performed on this socket (TLS to the proxy, SOCKS5,
 		// upstream CONNECT) even when the helper doing it ignores ctx.
-		_ = conn.SetDeadline(time.Now().Add(proxyBridgeRouteTimeout))
+		_ = conn.SetDeadline(time.Now().Add(b.routeTimeout))
 		if err := b.trackConn(ctx, conn); err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -197,7 +262,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		}
 		return
 	}
-	upstreamLimiter := newProxyBridgeHeaderLimiter(upstream, proxyBridgeMaxHeaderBytes)
+	upstreamLimiter := newProxyBridgeHeaderLimiter(upstream, b.headerLimit)
 	upstreamReader := bufio.NewReader(upstreamLimiter)
 	if connect && viaHTTPProxy {
 		stopWatch := context.AfterFunc(ctx, func() { _ = upstream.Close() })
@@ -214,6 +279,13 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	}
 	// From here the tunnel or the body may live arbitrarily long.
 	_ = raw.SetDeadline(time.Time{})
+	// The dial path arms one route deadline on the socket for the handshakes above. A plain
+	// request still has to upload its body after that, so both halves of the deadline are
+	// cleared explicitly: a slow upload that keeps progressing must not hit the dial budget
+	// as a stray read deadline on the client or a write deadline on the upstream.
+	_ = client.SetReadDeadline(time.Time{})
+	_ = client.SetWriteDeadline(time.Time{})
+	_ = upstream.SetDeadline(time.Time{})
 	if ctx.Err() != nil {
 		// Closing the socket without a status line leaves a CONNECT client waiting for one.
 		proxyBridgeWriteStatus(client, "504 Gateway Timeout")
@@ -222,7 +294,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	if connect {
 		upstreamLimiter.unlimited = true
 		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
-			proxyBridgeRelayTunnel(client, clientReader, upstream, upstreamReader)
+			proxyBridgeRelayTunnelWithDrain(client, clientReader, upstream, upstreamReader, b.tunnelDrainTimeout)
 		}
 		return
 	}
@@ -252,10 +324,10 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		}
 	}
 	if req.Body != nil && req.Body != http.NoBody {
-		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: proxyBridgeRequestBodyIdleTimeout}
-		_ = client.SetReadDeadline(time.Now().Add(proxyBridgeRequestBodyIdleTimeout))
+		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
+		_ = client.SetReadDeadline(time.Now().Add(b.requestBodyIdle))
 	}
-	requestWriter := &proxyBridgeDeadlineWriter{Conn: upstream, timeout: proxyBridgeUpstreamTimeout}
+	requestWriter := &proxyBridgeDeadlineWriter{Conn: upstream, timeout: b.upstreamTimeout}
 	if viaHTTPProxy {
 		err = req.WriteProxy(requestWriter)
 	} else {
@@ -276,7 +348,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	if !b.SuppressInterimResponses {
 		interimWriter = client
 	}
-	_ = upstream.SetReadDeadline(time.Now().Add(proxyBridgeUpstreamTimeout))
+	_ = upstream.SetReadDeadline(time.Now().Add(b.upstreamTimeout))
 	resp, err := readProxyResponse(upstreamReader, req, interimWriter)
 	_ = upstream.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -306,10 +378,10 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		resp.Header.Del("Proxy-Authenticate")
 	}
 	if resp.Body != nil && resp.Body != http.NoBody {
-		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: upstream, timeout: proxyBridgeResponseBodyIdleTimeout}
-		_ = upstream.SetReadDeadline(time.Now().Add(proxyBridgeResponseBodyIdleTimeout))
+		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: upstream, timeout: b.responseBodyIdle}
+		_ = upstream.SetReadDeadline(time.Now().Add(b.responseBodyIdle))
 	}
-	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: proxyBridgeUpstreamTimeout}
+	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
 	_ = resp.Write(respWriter)
 	_ = upstream.SetReadDeadline(time.Time{})
 	_ = client.SetWriteDeadline(time.Time{})
@@ -337,7 +409,7 @@ func (b *DynamicProxyBridge) dialRoute(ctx context.Context, dial func(context.Co
 			return nil, false, err
 		}
 		if strings.EqualFold(proxy.Scheme, "https") {
-			config := b.proxyTLSConfig.Clone()
+			config := b.upstreamTLSConfig.Clone()
 			config.ServerName = proxy.Hostname()
 			secure := tls.Client(conn, config)
 			if err := secure.HandshakeContext(ctx); err != nil {
@@ -566,12 +638,18 @@ type proxyBridgeHalfCloser interface {
 	CloseWrite() error
 }
 
-// proxyBridgeRelayTunnel copies an established CONNECT tunnel in both directions. A copy
-// that ends because its source reached EOF half-closes the far end, so the peer can still
-// finish and reply. Any other end, and a surviving direction that outlives
-// proxyBridgeTunnelDrainTimeout, closes both sockets so that no goroutine or file
-// descriptor outlives the tunnel.
+// proxyBridgeRelayTunnel relays a tunnel with the package-default drain timeout. Bridges must
+// call proxyBridgeRelayTunnelWithDrain with the timeout they snapshotted in Start, so that a
+// running bridge never reads a package variable.
 func proxyBridgeRelayTunnel(client net.Conn, clientReader io.Reader, upstream net.Conn, upstreamReader io.Reader) {
+	proxyBridgeRelayTunnelWithDrain(client, clientReader, upstream, upstreamReader, proxyBridgeTunnelDrainTimeout)
+}
+
+// proxyBridgeRelayTunnelWithDrain copies an established CONNECT tunnel in both directions. A
+// copy that ends because its source reached EOF half-closes the far end, so the peer can still
+// finish and reply. Any other end, and a surviving direction that outlives drainTimeout,
+// closes both sockets so that no goroutine or file descriptor outlives the tunnel.
+func proxyBridgeRelayTunnelWithDrain(client net.Conn, clientReader io.Reader, upstream net.Conn, upstreamReader io.Reader, drainTimeout time.Duration) {
 	done := make(chan struct{}, 2)
 	relay := func(dst net.Conn, src io.Reader) {
 		_, err := netxCopyBuffer(dst, src)
@@ -587,7 +665,7 @@ func proxyBridgeRelayTunnel(client net.Conn, clientReader io.Reader, upstream ne
 	go relay(upstream, clientReader)
 	go relay(client, upstreamReader)
 	<-done
-	timer := time.NewTimer(proxyBridgeTunnelDrainTimeout)
+	timer := time.NewTimer(drainTimeout)
 	defer timer.Stop()
 	select {
 	case <-done:

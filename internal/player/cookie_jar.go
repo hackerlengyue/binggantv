@@ -1,8 +1,10 @@
 package player
 
 import (
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -49,6 +51,18 @@ func newOriginScopedCookieJar() *originScopedCookieJar {
 		origins: make(map[string][]storedCookie),
 		touched: make(map[string]uint64),
 	}
+}
+
+func (j *originScopedCookieJar) clone() *originScopedCookieJar {
+	j.mu.RLock()
+	defer j.mu.RUnlock()
+	clone := newOriginScopedCookieJar()
+	for origin, cookies := range j.origins {
+		clone.origins[origin] = slices.Clone(cookies)
+	}
+	maps.Copy(clone.touched, j.touched)
+	clone.seq = j.seq
+	return clone
 }
 
 func defaultCookiePath(reqPath string) string {
@@ -345,23 +359,28 @@ func (j *originScopedCookieJar) Cookies(u *url.URL) []*http.Cookie {
 	return out
 }
 
-// hopScopedCookieJar wraps an originScopedCookieJar for a single HTTP request/redirect chain.
-// Once a redirect leaves the initial origin (leftOrigin=true), it stops both reading and storing
-// cookies so A -> B -> A redirect bounces can never replay session cookies back onto A.
+// hopScopedCookieJar uses the session's origin buckets for every redirect.
+// Once the request leaves its starting origin, a bounce cannot replay or
+// overwrite that origin's cookies.
 type hopScopedCookieJar struct {
-	base       *originScopedCookieJar
-	leftOrigin *atomic.Bool
+	base        *originScopedCookieJar
+	startOrigin string
+	leftOrigin  atomic.Bool
+}
+
+func (h *hopScopedCookieJar) allows(u *url.URL) bool {
+	return h != nil && h.base != nil && u != nil &&
+		(!h.leftOrigin.Load() || canonicalOrigin(u.String()) != h.startOrigin)
 }
 
 func (h *hopScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
-	if h == nil || h.base == nil || (h.leftOrigin != nil && h.leftOrigin.Load()) {
-		return
+	if h.allows(u) {
+		h.base.SetCookies(u, cookies)
 	}
-	h.base.SetCookies(u, cookies)
 }
 
 func (h *hopScopedCookieJar) Cookies(u *url.URL) []*http.Cookie {
-	if h == nil || h.base == nil || (h.leftOrigin != nil && h.leftOrigin.Load()) {
+	if !h.allows(u) {
 		return nil
 	}
 	return h.base.Cookies(u)

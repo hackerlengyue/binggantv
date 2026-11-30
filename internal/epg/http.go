@@ -16,8 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
-	"kankan/internal/source"
+	"binggantv/internal/source"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/klauspost/compress/gzip"
@@ -242,13 +243,17 @@ func (j *sameOriginJar) Cookies(u *url.URL) []*http.Cookie {
 
 type onceCloseReadCloser struct {
 	io.ReadCloser
-	once sync.Once
-	err  error
+	cleanup func()
+	once    sync.Once
+	err     error
 }
 
 func (c *onceCloseReadCloser) Close() error {
 	c.once.Do(func() {
 		c.err = c.ReadCloser.Close()
+		if c.cleanup != nil {
+			c.cleanup()
+		}
 	})
 	return c.err
 }
@@ -257,12 +262,15 @@ type onceCloseTransport struct {
 	base http.RoundTripper
 }
 
-func (t *onceCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	rt := t.base
-	if rt == nil {
-		rt = http.DefaultTransport
+func (t *onceCloseTransport) baseTransport() http.RoundTripper {
+	if t.base != nil {
+		return t.base
 	}
-	resp, err := rt.RoundTrip(req)
+	return http.DefaultTransport
+}
+
+func (t *onceCloseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.baseTransport().RoundTrip(req)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
@@ -275,7 +283,29 @@ func (t *onceCloseTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, nil
 }
 
+// CloseIdleConnections forwards to the wrapped transport so a pool can be drained through
+// the redirect wrapper instead of the socket pool outliving its owner unclosed.
+func (t *onceCloseTransport) CloseIdleConnections() {
+	if closer, ok := t.baseTransport().(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// Unwrap exposes the wrapped transport so source.BaseHTTPTransport can still reach the
+// underlying *http.Transport through the redirect wrapper.
+func (t *onceCloseTransport) Unwrap() http.RoundTripper { return t.baseTransport() }
+
+var errEPGRestrictedRedirect = errors.New("EPG 禁止重定向到受限地址")
+
 func wrapSameOriginClient(base *http.Client, initialURL *url.URL) *http.Client {
+	return wrapSameOriginRedirects(base, initialURL, false)
+}
+
+// wrapSameOriginRedirects clones base with the same-origin redirect policy. When
+// guardRestricted is set, a redirect that would take the request from a public origin
+// onto a restricted destination (loopback, RFC1918, cloud metadata) is refused before
+// the hop is dialled.
+func wrapSameOriginRedirects(base *http.Client, initialURL *url.URL, guardRestricted bool) *http.Client {
 	if base == nil {
 		base = defaultHTTPClient
 	}
@@ -304,6 +334,9 @@ func wrapSameOriginClient(base *http.Client, initialURL *url.URL) *http.Client {
 		if scheme != "http" && scheme != "https" {
 			return errors.New("unsupported EPG redirect scheme")
 		}
+		if guardRestricted && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			return errEPGRestrictedRedirect
+		}
 		if origCheck != nil {
 			if err := origCheck(req, via); err != nil {
 				return err
@@ -315,6 +348,9 @@ func wrapSameOriginClient(base *http.Client, initialURL *url.URL) *http.Client {
 		scheme = strings.ToLower(req.URL.Scheme)
 		if scheme != "http" && scheme != "https" {
 			return errors.New("unsupported EPG redirect scheme")
+		}
+		if guardRestricted && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			return errEPGRestrictedRedirect
 		}
 		if len(via) > 0 {
 			startOrigin := state.initOrigin(canonicalOrigin(via[0].URL.String()))
@@ -865,7 +901,74 @@ func closeAllReverse(closers []io.Closer) {
 }
 
 func openResponse(ctx context.Context, client *http.Client, endpoint *url.URL, headers map[string]string) (io.ReadCloser, error) {
-	return openResponseWithLimits(ctx, client, endpoint, headers, maxXMLTVBytes+maxCompressedOverheadBytes, maxXMLTVBytes, errXMLTVResponseTooLarge)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxXMLTVBytes+maxCompressedOverheadBytes, maxXMLTVBytes, errXMLTVResponseTooLarge, source.HTTPDownloadIdleTimeout)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &downloadReadCloser{ReadCloser: body, cancel: cancel}, nil
+}
+
+type downloadReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (d *downloadReadCloser) Close() error {
+	defer d.cancel()
+	return d.ReadCloser.Close()
+}
+
+// defaultPublicEPGClient is the one client every public EPG fetch with no caller-supplied
+// client is built on. It carries the restricted-dial guard and its own keep-alive pool for
+// the life of the process, so a feed refresh reuses warm TCP/TLS connections instead of
+// cloning two fresh *http.Transport values (the guarded direct and proxied halves) per
+// request and abandoning their idle sockets and cleanup goroutines.
+var defaultPublicEPGClient = source.WithRestrictedDialGuard(defaultHTTPClient)
+
+// epgFetchClient builds the client used to fetch one feed: the same-origin redirect and
+// cookie policy every feed gets, plus — for a public origin only — the restricted-dial guard
+// and the refusal of redirects to internal destinations. A restricted origin (a user-typed
+// loopback or LAN guide URL) keeps its previous behaviour so local providers still work.
+func epgFetchClient(client *http.Client, endpoint *url.URL) *http.Client {
+	guarded, _ := epgFetchClientWithCleanup(client, endpoint)
+	return guarded
+}
+
+// epgFetchClientWithCleanup is epgFetchClient plus the release for the transport it had to
+// build. The returned cleanup drains the idle connections of a guarded transport that exists
+// only for this call. Shared transports have no cleanup.
+func epgFetchClientWithCleanup(client *http.Client, endpoint *url.URL) (*http.Client, func()) {
+	guardRestricted := endpoint != nil && !source.IsRestrictedMediaHost(endpoint.Hostname())
+	var cleanup func()
+	if client == nil {
+		client = defaultHTTPClient
+		if guardRestricted {
+			client = defaultPublicEPGClient
+		}
+	} else if guardRestricted && !epgHasRestrictedDialGuard(client) {
+		guarded := source.WithRestrictedDialGuard(client)
+		if guarded != client && source.IsRestrictedDialGuarded(guarded) {
+			cleanup = guarded.CloseIdleConnections
+		}
+		client = guarded
+	}
+	return wrapSameOriginRedirects(client, endpoint, guardRestricted), cleanup
+}
+
+func epgHasRestrictedDialGuard(client *http.Client) bool {
+	for {
+		if source.IsRestrictedDialGuarded(client) {
+			return true
+		}
+		// Keep the caller's wrapper and pool if its dialer is already guarded.
+		wrapper, ok := client.Transport.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			return false
+		}
+		client = &http.Client{Transport: wrapper.Unwrap()}
+	}
 }
 
 func openResponseWithLimits(
@@ -875,6 +978,7 @@ func openResponseWithLimits(
 	headers map[string]string,
 	maxCompressed, maxDecompressed int64,
 	tooLargeErr error,
+	idleTimeout time.Duration,
 ) (io.ReadCloser, error) {
 	if endpoint == nil {
 		return nil, errors.New("invalid EPG HTTP URL")
@@ -887,45 +991,70 @@ func openResponseWithLimits(
 	if strings.TrimSpace(req.Header.Get("Accept-Encoding")) == "" {
 		req.Header.Set("Accept-Encoding", "gzip, deflate")
 	}
-	client = wrapSameOriginClient(client, endpoint)
-	resp, err := client.Do(req)
+	// A public EPG origin may not pivot this fetch onto an internal destination, neither
+	// through a redirect nor through a DNS answer that resolves to loopback, RFC1918 or a
+	// cloud metadata address. A restricted origin (a user-typed LAN or loopback guide URL)
+	// keeps its current behaviour, and a custom RoundTripper has no dialer to guard.
+	// The guard is installed first so the redirect wrapper stays the outermost transport
+	// and keeps closing each redirect body exactly once.
+	client, closeIdle := epgFetchClientWithCleanup(client, endpoint)
+	defer func() {
+		if closeIdle != nil {
+			closeIdle()
+		}
+	}()
+	withCleanup := func(body io.ReadCloser) io.ReadCloser {
+		if closeIdle == nil {
+			return body
+		}
+		wrapped := &onceCloseReadCloser{ReadCloser: body, cleanup: closeIdle}
+		closeIdle = nil
+		return wrapped
+	}
+	do := client.Do
+	if idleTimeout > 0 {
+		client.Timeout = 0
+		do = func(req *http.Request) (*http.Response, error) {
+			return source.DoWithBodyIdle(client, req, idleTimeout)
+		}
+	}
+	resp, err := do(req)
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		return nil, fmt.Errorf("request EPG: %w", scrubEPGError(err, endpoint))
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	fail := func(err error) (io.ReadCloser, error) {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("EPG request returned HTTP %d", resp.StatusCode)
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fail(fmt.Errorf("EPG request returned HTTP %d", resp.StatusCode))
 	}
 	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 	if strings.EqualFold(strings.TrimSpace(mediaType), "text/html") {
-		_ = resp.Body.Close()
-		return nil, errUnexpectedHTMLResponse
+		return fail(errUnexpectedHTMLResponse)
 	}
 	encodings, err := parseContentEncodings(resp.Header.Values("Content-Encoding"))
 	if err != nil {
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("EPG response encoding: %w", err)
+		return fail(fmt.Errorf("EPG response encoding: %w", err))
 	}
 	if len(encodings) == 0 {
 		limit := identityLimit(maxCompressed, maxDecompressed)
 		if limit > 0 && resp.ContentLength > limit {
-			_ = resp.Body.Close()
-			return nil, tooLargeErr
+			return fail(tooLargeErr)
 		}
 		if limit > 0 {
-			return &decodingReadCloser{
+			return withCleanup(&decodingReadCloser{
 				reader:  &cappedReader{r: resp.Body, remaining: limit, err: tooLargeErr},
 				closers: []io.Closer{resp.Body},
-			}, nil
+			}), nil
 		}
-		return resp.Body, nil
+		return withCleanup(resp.Body), nil
 	}
 	if maxCompressed > 0 && resp.ContentLength > maxCompressed {
-		_ = resp.Body.Close()
-		return nil, tooLargeErr
+		return fail(tooLargeErr)
 	}
 	var current io.Reader = resp.Body
 	if maxCompressed > 0 {
@@ -975,13 +1104,13 @@ func openResponseWithLimits(
 	for l, r := 0, len(closers)-1; l < r; l, r = l+1, r-1 {
 		closers[l], closers[r] = closers[r], closers[l]
 	}
-	return &decodingReadCloser{reader: current, closers: closers}, nil
+	return withCleanup(&decodingReadCloser{reader: current, closers: closers}), nil
 }
 
 var defaultHTTPClient = source.DefaultHTTPClient(0)
 
 func fetchJSON(ctx context.Context, client *http.Client, endpoint *url.URL, headers map[string]string) ([]byte, error) {
-	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxJSONBytes+maxCompressedOverheadBytes, maxJSONBytes, errJSONResponseTooLarge)
+	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxJSONBytes+maxCompressedOverheadBytes, maxJSONBytes, errJSONResponseTooLarge, 0)
 	if err != nil {
 		return nil, err
 	}

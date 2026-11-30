@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/player"
-	"kankan/internal/subtitle"
+	"binggantv/internal/player"
+	"binggantv/internal/subtitle"
 )
 
 func nativeSubtitleTestCues() []subtitle.Cue {

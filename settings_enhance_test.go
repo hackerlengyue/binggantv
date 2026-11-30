@@ -5,7 +5,7 @@ import (
 
 	"github.com/lobehub/lobe-mygo/pkg/display"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 // TestSettingsEnhanceStatusTag pins the 设备支持 tag wording: only the four

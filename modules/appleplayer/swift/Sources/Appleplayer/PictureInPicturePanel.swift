@@ -66,10 +66,14 @@ final class PictureInPicturePanel: NSPanel {
     }
 
     func dismiss(restore: Bool) {
-        let callback = onDismiss
+        // Clear the callback before it runs so a re-entrant dismiss is a no-op, but
+        // invoke it only *after* `super.close()`: the owner drops its last strong
+        // reference to this panel inside the callback, and deallocating `self` before
+        // `super.close()` returns would leave AppKit tearing down a freed window.
+        guard let callback = onDismiss else { return }
         onDismiss = nil
-        callback?(restore)
         super.close()
+        callback(restore)
     }
 
     private func makeButton(symbol: String, label: String, action: Selector) -> PiPButton {

@@ -22,24 +22,108 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
 }
 
 class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomStringConvertible {
-    var seekTime = 0.0
+    private var _seekTime = 0.0
+    var seekTime: TimeInterval {
+        get { stateLock.withLock { _seekTime } }
+        set { stateLock.withLock { _seekTime = newValue } }
+    }
     fileprivate let options: KSOptions
+    fileprivate let decoderLock = NSRecursiveLock()
     fileprivate var decoderMap = [Int32: DecodeProtocol]()
-    fileprivate var state = MECodecState.idle {
-        didSet {
-            if state == .finished {
-                seekTime = 0
+    /// Guards track state and queue references. The decoder callbacks (VideoToolbox
+    /// threads) read `state` while the decode thread may hold `decoderLock`
+    /// around a session rebuild/invalidate, so scalar reads must not wait on
+    /// `decoderLock`. Compound transitions take `decoderLock` and then this
+    /// lock. Queue operations run outside this lock.
+    fileprivate let stateLock = NSLock()
+    fileprivate var _state = MECodecState.idle
+    fileprivate var _isEndOfFile = false
+
+    // MARK: VideoToolbox mid-stream recovery state
+
+    /// Set once this track gave up on VideoToolbox. It only ever affects this
+    /// track's own decode path: `options` is shared by every track of the item
+    /// and by later playbacks, so flipping `options.hardwareDecode` here would
+    /// force *all* of them to software for the rest of the session.
+    /// Written with `decoderLock` held, read when a decoder is (re)built.
+    private var forceSoftwareDecode = false
+    /// How many consecutive VideoToolbox decoder failures the track has seen.
+    /// Guarded by `stateLock` because VideoToolbox callbacks can reset it.
+    private var vtConsecutiveFailures = 0
+    /// Frames delivered by VideoToolbox since the last failure. A stable stretch
+    /// of hardware playback makes the next hiccup a "first" failure again.
+    /// Guarded by `stateLock`, like `vtConsecutiveFailures`.
+    private var vtFramesSinceRecovery = 0
+
+    fileprivate var state: MECodecState {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _state
+        }
+        set {
+            stateLock.lock()
+            _state = newValue
+            if newValue == .finished {
+                _seekTime = 0
             }
+            stateLock.unlock()
         }
     }
 
-    var isEndOfFile: Bool = false
+    /// Atomically moves to `newState` unless the track is in one of `blocked`
+    /// (by default `.closed`, so a late decode()/seek() can never resurrect a
+    /// shut-down track). Returns whether the transition happened.
+    @discardableResult
+    fileprivate func transition(to newState: MECodecState, unlessIn blocked: [MECodecState] = [.closed]) -> Bool {
+        stateLock.lock()
+        guard !blocked.contains(_state) else {
+            stateLock.unlock()
+            return false
+        }
+        _state = newState
+        if newState == .finished {
+            _seekTime = 0
+        }
+        stateLock.unlock()
+        return true
+    }
+
+    /// Atomically moves `expected` -> `newState`; no-op from any other state.
+    @discardableResult
+    fileprivate func transition(from expected: MECodecState, to newState: MECodecState) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard _state == expected else { return false }
+        _state = newState
+        return true
+    }
+
+    /// The decoder hit an unrecoverable error (e.g. unsupported audio codec).
+    var isDecodeFailed: Bool { state == .failed }
+
+    var isEndOfFile: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _isEndOfFile
+        }
+        set {
+            stateLock.lock()
+            _isEndOfFile = newValue
+            stateLock.unlock()
+        }
+    }
     var packetCount: Int { 0 }
     let description: String
     weak var delegate: CodecCapacityDelegate?
     let mediaType: AVFoundation.AVMediaType
     let outputRenderQueue: CircularBuffer<Frame>
-    var isLoopModel = false
+    fileprivate var _isLoopModel = false
+    var isLoopModel: Bool {
+        get { stateLock.withLock { _isLoopModel } }
+        set { stateLock.withLock { _isLoopModel = newValue } }
+    }
     var frameCount: Int { outputRenderQueue.count }
     var frameMaxCount: Int {
         outputRenderQueue.maxCount
@@ -59,32 +143,37 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         } else if mediaType == .video {
             outputRenderQueue = CircularBuffer(initialCapacity: Int(frameCapacity), sorted: true, expanding: false)
         } else {
-            // 有的图片字幕不按顺序来输出，所以要排序下。
-            outputRenderQueue = CircularBuffer(initialCapacity: Int(frameCapacity), sorted: true)
+            // Image cues can arrive out of order. Subtitle consumers are optional,
+            // so discard the oldest cue at capacity without stalling decoding.
+            outputRenderQueue = CircularBuffer(initialCapacity: Int(frameCapacity), sorted: true, maxCapacity: 256, dropOldestWhenFull: true)
         }
     }
 
     func decode() {
         isEndOfFile = false
-        state = .decoding
+        transition(to: .decoding)
     }
 
     func seek(time: TimeInterval) {
-        if options.isAccurateSeek {
-            seekTime = time
-        } else {
-            seekTime = 0
+        stateLock.lock()
+        guard _state != .closed else {
+            stateLock.unlock()
+            return
         }
-        isEndOfFile = false
-        state = .flush
+        _seekTime = options.isAccurateSeek ? time : 0
+        _isEndOfFile = false
+        _state = .flush
+        stateLock.unlock()
         outputRenderQueue.flush()
         isLoopModel = false
     }
 
     func putPacket(packet: Packet) {
+        decoderLock.lock()
+        defer { decoderLock.unlock() }
         if state == .flush {
             decoderMap.values.forEach { $0.doFlushCodec() }
-            state = .decoding
+            transition(from: .flush, to: .decoding)
         }
         if state == .decoding {
             doDecode(packet: packet)
@@ -101,12 +190,62 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         return outputFecthRender
     }
 
+    /// Tears every decoder down. Callers must not be holding `decoderLock`.
+    ///
+    /// Both decode paths hold `decoderLock` while accessing the codec resources.
+    /// VideoToolbox callbacks can use the frame queue and state lock while teardown
+    /// holds this lock. Retiring a session wakes any callbacks waiting for space.
+    fileprivate func shutdownDecoders() {
+        decoderLock.lock()
+        defer { decoderLock.unlock() }
+        let decoders = Array(decoderMap.values)
+        decoderMap.removeAll()
+        decoders.forEach { $0.shutdown() }
+    }
+
     func shutdown() {
-        if state == .idle {
-            return
-        }
+        // Never skip on `.idle`: shutdown can race the first decode() and a
+        // track left idle would later be started on a torn-down item.
         state = .closed
         outputRenderQueue.shutdown()
+        shutdownDecoders()
+    }
+
+    private func shouldOutput(_ frame: MEFrame, isCurrent: () -> Bool) -> Bool {
+        stateLock.withLock {
+            guard _state != .flush, _state != .closed, isCurrent() else { return false }
+            if _seekTime > 0 {
+                let (timestamp, overflow) = frame.timestamp.addingReportingOverflow(frame.duration)
+                guard !overflow, timestamp > 0, frame.timebase.cmtime(for: timestamp).seconds >= _seekTime else {
+                    return false
+                }
+                _seekTime = 0
+            }
+            return true
+        }
+    }
+
+    /// Records one healthy hardware frame, including on the VT callback thread.
+    private func noteHardwareFrame(isCurrent: () -> Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard _state == .decoding, isCurrent(), vtFramesSinceRecovery < Self.vtFramesForStablePlayback else { return }
+        vtFramesSinceRecovery += 1
+        if vtFramesSinceRecovery == Self.vtFramesForStablePlayback {
+            // Hardware has been fine for a while, so the next failure gets one
+            // more chance at a fresh hardware session before software.
+            vtConsecutiveFailures = 0
+        }
+    }
+
+    /// Records a hardware failure on the decode thread and returns the count.
+    private func noteHardwareFailure() -> Int {
+        stateLock.lock()
+        vtConsecutiveFailures += 1
+        vtFramesSinceRecovery = 0
+        let failures = vtConsecutiveFailures
+        stateLock.unlock()
+        return failures
     }
 
     private var lastPacketBytes = 0
@@ -121,9 +260,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         if packet.assetTrack.mediaType != .subtitle {
             let seconds = packet.seconds
             let diff = seconds - lastPacketSeconds
-            if lastPacketSeconds < 0 || diff < 0 {
-                // First packet after open, or a backwards jump (seek): restart
-                // the window instead of averaging across the discontinuity.
+            if lastPacketSeconds < 0 || diff < -2.0 {
+                // First packet after open, or a real backwards jump (seek):
+                // restart the window. Ignore small negative deltas from HEVC/H.264
+                // B-frame PTS reordering so bitrate does not reset to 0 every GOP.
                 lastPacketBytes = Int(packet.size)
                 lastPacketSeconds = seconds
                 bitrate = 0
@@ -135,9 +275,17 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 lastPacketSeconds = seconds
             }
         }
-        let decoder = decoderMap.value(for: packet.assetTrack.trackID, default: makeDecode(assetTrack: packet.assetTrack))
+        decodePacket(packet)
+    }
+
+    // Called with decoderLock held, including synchronous retries of this packet.
+    private func decodePacket(_ packet: Packet) {
+        guard state == .decoding else { return }
+        let trackID = packet.assetTrack.trackID
+        let decoder = decoderMap.value(for: trackID, default: makeDecode(assetTrack: packet.assetTrack))
+        let nominalFrameRate = packet.assetTrack.nominalFrameRate
 //        var startTime = CACurrentMediaTime()
-        decoder.decodeFrame(from: packet) { [weak self] result in
+        let completion: (Result<MEFrame, Error>, () -> Bool) -> Void = { [weak self] result, isCurrent in
             guard let self else {
                 return
             }
@@ -147,37 +295,64 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 //                    startTime = CACurrentMediaTime()
 //                }
                 let frame = try result.get()
-                if self.state == .flush || self.state == .closed {
-                    return
+                // A hardware frame came out: this is the only place that decides
+                // hardware is healthy again. Runs on the VT callback thread, so
+                // it takes `stateLock` only.
+                if decoder is VideoToolboxDecode {
+                    self.noteHardwareFrame(isCurrent: isCurrent)
                 }
-                if self.seekTime > 0 {
-                    let timestamp = frame.timestamp + frame.duration
-//                    KSLog("seektime \(self.seekTime), frame \(frame.seconds), mediaType \(packet.assetTrack.mediaType)")
-                    if timestamp <= 0 || frame.timebase.cmtime(for: timestamp).seconds < self.seekTime {
-                        return
-                    } else {
-                        self.seekTime = 0.0
-                    }
-                }
+                guard self.shouldOutput(frame, isCurrent: isCurrent) else { return }
                 if let frame = frame as? Frame {
-                    self.outputRenderQueue.push(frame)
+                    self.outputRenderQueue.push(frame) {
+                        let state = self.state
+                        return state != .flush && state != .closed && isCurrent()
+                    }
                     // A container that declares no frame rate (0/0) must not
                     // zero the pacing rate: loadedTime divides by it.
-                    if packet.assetTrack.nominalFrameRate > 0 {
-                        self.outputRenderQueue.fps = packet.assetTrack.nominalFrameRate
+                    if nominalFrameRate > 0 {
+                        self.outputRenderQueue.fps = nominalFrameRate
                     }
                 }
             } catch {
                 KSLog("Decoder did Failed : \(error)")
-                if decoder is VideoToolboxDecode {
-                    decoder.shutdown()
-                    self.decoderMap[packet.assetTrack.trackID] = FFmpegDecode(assetTrack: packet.assetTrack, options: self.options)
-                    KSLog("VideoCodec switch to software decompression")
-                    self.doDecode(packet: packet)
+                guard decoder is VideoToolboxDecode else {
+                    self.transition(from: .decoding, to: .failed)
+                    return
+                }
+                // VideoToolbox callbacks only record failures. The decoder
+                // reports them here on the calling thread under decoderLock.
+                guard self.state == .decoding,
+                      let current = self.decoderMap[trackID] as? VideoToolboxDecode,
+                      current === (decoder as? VideoToolboxDecode) else { return }
+                decoder.shutdown()
+                let failures = self.noteHardwareFailure()
+                guard self.state == .decoding else {
+                    self.decoderMap.removeValue(forKey: trackID)
+                    return
+                }
+                if failures <= 1, packet.assetTrack.mediaType == .video,
+                   let replacement = self.makeHardwareDecode(assetTrack: packet.assetTrack)
+                {
+                    // First failure on this stream (or after stable hardware
+                    // playback): a fresh VT session usually recovers a decoder
+                    // that hit kVTInvalidSessionErr mid-stream.
+                    self.decoderMap[trackID] = replacement
+                    KSLog("VideoCodec rebuilt VideoToolbox session after failure")
+                    self.decodePacket(packet)
                 } else {
-                    self.state = .failed
+                    // Do not touch `self.options.hardwareDecode`: it is shared
+                    // with every other track and later playbacks.
+                    self.forceSoftwareDecode = true
+                    self.decoderMap[trackID] = FFmpegDecode(assetTrack: packet.assetTrack, options: self.options, forceSoftware: true)
+                    KSLog("VideoCodec switch to software decompression")
+                    self.decodePacket(packet)
                 }
             }
+        }
+        if let decoder = decoder as? VideoToolboxDecode {
+            decoder.decodeFrameWithValidity(from: packet, completionHandler: completion)
+        } else {
+            decoder.decodeFrame(from: packet) { completion($0) { true } }
         }
         if options.decodeAudioTime == 0, mediaType == .audio {
             options.decodeAudioTime = CACurrentMediaTime()
@@ -190,25 +365,48 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
 final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private let operationQueue = OperationQueue()
-    private var decodeOperation: BlockOperation!
+    private var decodeOperation: BlockOperation?
     // 无缝播放使用的PacketQueue
     private var loopPacketQueue: CircularBuffer<Packet>?
-    var packetQueue = CircularBuffer<Packet>()
+    private var _packetQueue = CircularBuffer<Packet>(initialCapacity: 256, expanding: true, maxCapacity: 4096)
+    var packetQueue: CircularBuffer<Packet> { stateLock.withLock { _packetQueue } }
     override var packetCount: Int { packetQueue.count }
+    override var isEndOfFile: Bool {
+        get { super.isEndOfFile }
+        set {
+            super.isEndOfFile = newValue
+            if newValue {
+                // Wake a decodeThread sleeping in packetQueue.pop(wait: true)
+                // so it observes EOF and transitions to `.finished`.
+                packetQueue.wake()
+            }
+        }
+    }
+
     override var isLoopModel: Bool {
-        didSet {
-            if isLoopModel {
-                loopPacketQueue = CircularBuffer<Packet>()
-                isEndOfFile = true
+        get { super.isLoopModel }
+        set {
+            stateLock.lock()
+            guard _state != .closed, _isLoopModel != newValue else {
+                stateLock.unlock()
+                return
+            }
+            let queue = _packetQueue
+            _isLoopModel = newValue
+            if newValue {
+                // Same hard packet-memory ceiling as `_packetQueue`.
+                loopPacketQueue = CircularBuffer<Packet>(initialCapacity: 256, expanding: true, maxCapacity: 4096)
+                _isEndOfFile = true
+                stateLock.unlock()
+                queue.wake()
+            } else if let loopPacketQueue {
+                _packetQueue = loopPacketQueue
+                self.loopPacketQueue = nil
+                stateLock.unlock()
+                queue.shutdown()
+                decode()
             } else {
-                if let loopPacketQueue {
-                    packetQueue.shutdown()
-                    packetQueue = loopPacketQueue
-                    self.loopPacketQueue = nil
-                    if decodeOperation.isFinished {
-                        decode()
-                    }
-                }
+                stateLock.unlock()
             }
         }
     }
@@ -221,51 +419,81 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     override func putPacket(packet: Packet) {
-        if isLoopModel {
-            loopPacketQueue?.push(packet)
-        } else {
-            packetQueue.push(packet)
+        let queue: CircularBuffer<Packet>? = stateLock.withLock {
+            guard _state != .closed, _state != .failed else { return nil }
+            return _isLoopModel ? loopPacketQueue : _packetQueue
+        }
+        queue?.push(packet) {
+            let state = self.state
+            return state != .closed && state != .failed
         }
     }
 
     override func decode() {
-        isEndOfFile = false
-        guard operationQueue.operationCount == 0 else { return }
-        decodeOperation = BlockOperation { [weak self] in
-            guard let self else { return }
+        let operation = BlockOperation()
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
             Thread.current.name = self.operationQueue.name
             Thread.current.stackSize = KSOptions.stackSize
-            self.decodeThread()
+            self.decodeThread(operation: operation)
         }
-        decodeOperation.queuePriority = .veryHigh
-        decodeOperation.qualityOfService = .userInteractive
-        operationQueue.addOperation(decodeOperation)
+        operation.queuePriority = .veryHigh
+        operation.qualityOfService = .userInteractive
+        stateLock.lock()
+        let workerIsExiting = (_state == .finished || _state == .failed) && decodeOperation?.isExecuting == true
+        let canStart = _state != .closed && ((decodeOperation?.isFinished ?? true) || workerIsExiting)
+        if _state != .closed {
+            _isEndOfFile = false
+        }
+        if canStart {
+            decodeOperation = operation
+        }
+        stateLock.unlock()
+        guard canStart else { return }
+        operationQueue.addOperation(operation)
     }
 
-    private func decodeThread() {
-        state = .decoding
-        isEndOfFile = false
+    private func decodeThread(operation: BlockOperation) {
+        guard transition(to: .decoding) else {
+            // Shut down before the thread started: nothing to decode.
+            return
+        }
+        decoderLock.lock()
         decoderMap.values.forEach { $0.decode() }
-        outerLoop: while !decodeOperation.isCancelled {
+        decoderLock.unlock()
+        outerLoop: while !operation.isCancelled {
             switch state {
             case .idle:
                 break outerLoop
-            case .finished, .closed, .failed:
-                decoderMap.values.forEach { $0.shutdown() }
-                decoderMap.removeAll()
+            case .failed:
+                // This track will no longer consume packets. Release a demux
+                // producer blocked at its queue ceiling so other tracks can read.
+                let queues = stateLock.withLock { (_packetQueue, loopPacketQueue) }
+                queues.0.wake()
+                queues.1?.wake()
+                shutdownDecoders()
+                break outerLoop
+            case .finished, .closed:
+                shutdownDecoders()
                 break outerLoop
             case .flush:
+                decoderLock.lock()
                 decoderMap.values.forEach { $0.doFlushCodec() }
-                state = .decoding
+                transition(from: .flush, to: .decoding)
+                decoderLock.unlock()
             case .decoding:
                 if isEndOfFile, packetQueue.count == 0 {
-                    state = .finished
+                    transition(to: .finished)
                 } else {
                     guard let packet = packetQueue.pop(wait: true), state != .flush, state != .closed else {
                         continue
                     }
                     autoreleasepool {
-                        doDecode(packet: packet)
+                        decoderLock.lock()
+                        if state == .decoding {
+                            doDecode(packet: packet)
+                        }
+                        decoderLock.unlock()
                     }
                 }
             }
@@ -273,20 +501,28 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     override func seek(time: TimeInterval) {
-        if decodeOperation.isFinished {
-            decode()
-        }
-        packetQueue.flush()
+        decode()
+        let queues = stateLock.withLock { (_packetQueue, loopPacketQueue) }
+        queues.0.flush()
+        queues.1?.flush()
         super.seek(time: time)
-        loopPacketQueue = nil
     }
 
     override func shutdown() {
-        if state == .idle {
-            return
-        }
-        super.shutdown()
-        packetQueue.shutdown()
+        stateLock.lock()
+        _state = .closed
+        let op = decodeOperation
+        let queue = _packetQueue
+        let loopQueue = loopPacketQueue
+        loopPacketQueue = nil
+        stateLock.unlock()
+        op?.cancel()
+        outputRenderQueue.shutdown()
+        queue.shutdown()
+        loopQueue?.shutdown()
+        // Wait for in-flight codec work after waking blocked render producers.
+        // The closed state prevents the worker from submitting another packet.
+        shutdownDecoders()
     }
 }
 
@@ -310,19 +546,39 @@ protocol DecodeProtocol {
 }
 
 extension SyncPlayerItemTrack {
+    /// Consecutive hardware frames that count as "hardware is healthy again".
+    /// (Stored statics are not allowed in this generic class, so it lives here.)
+    fileprivate static var vtFramesForStablePlayback: Int { 5 }
+
     func makeDecode(assetTrack: FFmpegAssetTrack) -> DecodeProtocol {
         autoreleasepool {
             if mediaType == .subtitle {
                 return SubtitleDecode(assetTrack: assetTrack, options: options)
             } else {
-                if mediaType == .video, options.asynchronousDecompression, options.hardwareDecode,
-                   let session = DecompressionSession(assetTrack: assetTrack, options: options)
+                // `forceSoftwareDecode` is per track; `options.hardwareDecode` stays
+                // untouched so other tracks keep their hardware path.
+                if mediaType == .video, options.asynchronousDecompression, options.hardwareDecode, !forceSoftwareDecode,
+                   let decoder = makeHardwareDecode(assetTrack: assetTrack)
                 {
-                    return VideoToolboxDecode(options: options, session: session)
+                    return decoder
                 } else {
-                    return FFmpegDecode(assetTrack: assetTrack, options: options)
+                    return FFmpegDecode(assetTrack: assetTrack, options: options, forceSoftware: forceSoftwareDecode)
                 }
             }
+        }
+    }
+
+    /// Builds a fresh hardware decoder for `assetTrack`, or nil when
+    /// VideoToolbox is off, shutting down, or cannot open a session.
+    func makeHardwareDecode(assetTrack: FFmpegAssetTrack) -> VideoToolboxDecode? {
+        guard mediaType == .video, options.asynchronousDecompression, options.hardwareDecode else {
+            return nil
+        }
+        guard let session = DecompressionSession(assetTrack: assetTrack, options: options) else {
+            return nil
+        }
+        return VideoToolboxDecode(session: session) { [weak outputRenderQueue] in
+            outputRenderQueue?.wake()
         }
     }
 }

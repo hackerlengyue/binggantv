@@ -56,17 +56,25 @@ open class KSOptions {
     public var disableFallbackPlayer: Bool = false
     public var referer: String? {
         didSet {
-            if let referer {
-                formatContextOptions["referer"] = "Referer: \(referer)"
-            } else {
-                formatContextOptions["referer"] = nil
+            // `referer` reaches FFmpeg's `http` context as a raw request header,
+            // so an interior CRLF would let the caller append headers of their
+            // choosing to every request. Sanitize the whole value, not just its
+            // ends. Assigning here does not re-enter didSet, so this converges.
+            let sanitized = referer.flatMap { KSHTTPHeaderSanitizer.sanitizedValue($0) }
+            if referer != sanitized {
+                referer = sanitized
             }
+            formatContextOptions["referer"] = sanitized
         }
     }
 
     public var userAgent: String? = "KSPlayer" {
         didSet {
-            formatContextOptions["user_agent"] = userAgent
+            let sanitized = userAgent.flatMap { KSHTTPHeaderSanitizer.sanitizedValue($0) }
+            if userAgent != sanitized {
+                userAgent = sanitized
+            }
+            formatContextOptions["user_agent"] = sanitized
         }
     }
 
@@ -79,11 +87,28 @@ open class KSOptions {
     // video
     public var display = DisplayEnum.plane
     public var videoDelay = 0.0 // s
-    public var autoDeInterlace = false
+    private let videoFilterLock = NSLock()
+    private var detectsInterlacing = false
+    public var autoDeInterlace: Bool {
+        get { videoFilterLock.withLock { detectsInterlacing } }
+        set { videoFilterLock.withLock { detectsInterlacing = newValue } }
+    }
+    public var deinterlaceMode: Int?
+    public var forceAVSync = false
+    public var preferredPeakBitRate: Double?
     public var autoRotate = true
     public var destinationDynamicRange: DynamicRange?
     public var videoAdaptable = true
-    public var videoFilters = [String]()
+    private var storedVideoFilters = [String]()
+    public var videoFilters: [String] {
+        get { videoFilterLock.withLock { storedVideoFilters } }
+        set { videoFilterLock.withLock { storedVideoFilters = newValue } }
+        _modify {
+            videoFilterLock.lock()
+            defer { videoFilterLock.unlock() }
+            yield &storedVideoFilters
+        }
+    }
     public var syncDecodeVideo = false
     public var hardwareDecode = KSOptions.hardwareDecode
     public var asynchronousDecompression = KSOptions.asynchronousDecompression
@@ -95,6 +120,7 @@ open class KSOptions {
     private var videoClockDelayCount = 0
 
     public internal(set) var formatName = ""
+    public internal(set) var isLiveStream = false
     public internal(set) var prepareTime = 0.0
     public internal(set) var dnsStartTime = 0.0
     public internal(set) var tcpStartTime = 0.0
@@ -122,8 +148,6 @@ open class KSOptions {
 //        formatContextOptions["fps_probe_size"] = 3
 //        formatContextOptions["rw_timeout"] = 10_000_000
 //        formatContextOptions["max_analyze_duration"] = 300 * 1000
-        // 默认情况下允许所有协议，只有嵌套协议才需要指定这个协议子集，例如m3u8里面有http。
-//        formatContextOptions["protocol_whitelist"] = "file,http,https,tcp,tls,crypto,async,cache,data,httpproxy"
         // 开启这个，纯ipv6地址会无法播放。并且有些视频结束了，但还会一直尝试重连。所以这个值默认不设置
 //        formatContextOptions["reconnect_at_eof"] = 1
         // 开启这个，会导致tcp Failed to resolve hostname 还会一直重试
@@ -144,22 +168,57 @@ open class KSOptions {
      ```
      */
     public func appendHeader(_ header: [String: String]) {
+        // Every header reaches two sinks that both treat it as raw HTTP text:
+        // FFmpeg's `headers` option (joined with CRLF into the request head) and
+        // AVFoundation's AVURLAssetHTTPHeaderFieldsKey. A header name carrying a
+        // space, colon or control byte, a value carrying CR/LF/NUL, or a framing
+        // /hop-by-hop field name each lets the caller smuggle a request. Drop
+        // those entries instead of passing them on.
+        var accepted = [String: String]()
+        for (name, value) in header {
+            if let value = KSHTTPHeaderSanitizer.sanitizedValue(value, for: name) {
+                accepted[name] = value
+            }
+        }
+        guard !accepted.isEmpty else { return }
         var oldValue = avOptions["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String] ?? [
             String: String
         ]()
-        oldValue.merge(header) { _, new in new }
+        oldValue.merge(accepted) { _, new in new }
         avOptions["AVURLAssetHTTPHeaderFieldsKey"] = oldValue
         var str = formatContextOptions["headers"] as? String ?? ""
-        for (key, value) in header {
-            str.append("\(key):\(value)\r\n")
+        for (key, value) in accepted {
+            str.append("\(key): \(value)\r\n")
         }
         formatContextOptions["headers"] = str
     }
 
     public func setCookie(_ cookies: [HTTPCookie]) {
-        avOptions[AVURLAssetHTTPCookiesKey] = cookies
-        let cookieStr = cookies.map { cookie in "\(cookie.name)=\(cookie.value)" }.joined(separator: "; ")
+        let accepted = cookies.filter { Self.sanitizedCookieValue(name: $0.name, value: $0.value) != nil }
+        avOptions[AVURLAssetHTTPCookiesKey] = accepted
+        guard let cookieStr = Self.cookieHeaderValue(accepted.map { (name: $0.name, value: $0.value) }) else { return }
         appendHeader(["Cookie": cookieStr])
+    }
+
+    private static func sanitizedCookieValue(name: String, value: String) -> String? {
+        // The HTTP token check excludes separators and controls from names.
+        guard KSHTTPHeaderSanitizer.isValidName(name), !value.contains(";") else { return nil }
+        return value.isEmpty ? "" : KSHTTPHeaderSanitizer.sanitizedValue(value)
+    }
+
+    static func cookieHeaderValue(_ pairs: [(name: String, value: String)]) -> String? {
+        let sanitized = pairs.compactMap { pair -> String? in
+            guard let value = sanitizedCookieValue(name: pair.name, value: pair.value) else { return nil }
+            return "\(pair.name)=\(value)"
+        }
+        guard !sanitized.isEmpty else { return nil }
+        return sanitized.joined(separator: "; ")
+    }
+
+    func inputFormatOptions(for url: URL) -> [String: Any] {
+        var options = formatContextOptions
+        options["protocol_whitelist"] = KSHTTPHeaderSanitizer.protocolWhitelist(for: url)
+        return options
     }
 
     // 缓冲算法函数
@@ -168,7 +227,44 @@ open class KSOptions {
         let frameCount = capacitys.map(\.frameCount).min() ?? 0
         let isEndOfFile = capacitys.allSatisfy(\.isEndOfFile)
         let loadedTime = capacitys.map(\.loadedTime).min() ?? 0
-        let progress = preferredForwardBufferDuration == 0 ? 100 : loadedTime * 100.0 / preferredForwardBufferDuration
+        let hasVideoTrack = capacitys.contains { $0.mediaType == .video }
+        // On live multicast/IPTV streams with video, minor audio packet drops can
+        // briefly drain the audio queue by 10-20 ms while video still has frames.
+        // AudioEnginePlayer pads those few milliseconds with silence while
+        // KSClock extrapolates smoothly, so only treat a live stream as starved
+        // when the video track itself (or every track on audio-only streams) runs dry.
+        let isStarved: Bool
+        if isLiveStream && hasVideoTrack {
+            isStarved = capacitys.contains { $0.mediaType == .video && !$0.isEndOfFile && $0.packetCount == 0 && $0.frameCount == 0 }
+        } else {
+            isStarved = capacitys.contains { !$0.isEndOfFile && $0.packetCount == 0 && $0.frameCount == 0 }
+        }
+        let targetDuration: TimeInterval
+        if isLiveStream {
+            if isFirst {
+                // Hold ~0.65 s initial cushion on 1.0x real-time live streams so
+                // startup stays fast (~1.5-2 s) while holding enough decoded
+                // frames for B-frame sorting and live A/V PTS alignment.
+                targetDuration = isSecondOpen
+                    ? min(preferredForwardBufferDuration, 0.65)
+                    : preferredForwardBufferDuration
+            } else if isSeek {
+                targetDuration = preferredForwardBufferDuration / 2
+            } else {
+                // Mid-playback live rebuffer: cap wait time so a 1.0x broadcast does
+                // not freeze for 3-5 seconds waiting for a VOD-sized buffer.
+                targetDuration = min(preferredForwardBufferDuration, isSecondOpen ? 1.0 : 1.5)
+            }
+        } else {
+            if isFirst, isSecondOpen {
+                targetDuration = 0
+            } else if isSeek {
+                targetDuration = preferredForwardBufferDuration / 2
+            } else {
+                targetDuration = preferredForwardBufferDuration
+            }
+        }
+        let progress = targetDuration == 0 ? 100 : loadedTime * 100.0 / targetDuration
         let isPlayable = capacitys.allSatisfy { capacity in
             if capacity.isEndOfFile && capacity.packetCount == 0 {
                 return true
@@ -184,19 +280,26 @@ open class KSOptions {
             }
             if isFirst || isSeek {
                 // 让纯音频能更快的打开
-                if capacity.mediaType == .audio || isSecondOpen {
+                if capacity.mediaType == .audio {
                     if isFirst {
                         return true
                     } else {
                         return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
                     }
                 }
+                if isSecondOpen {
+                    if isFirst {
+                        return isLiveStream ? capacity.loadedTime >= targetDuration : true
+                    } else {
+                        return capacity.loadedTime >= self.preferredForwardBufferDuration / 2
+                    }
+                }
             }
-            return capacity.loadedTime >= self.preferredForwardBufferDuration
+            return capacity.loadedTime >= targetDuration
         }
         return LoadingState(loadedTime: loadedTime, progress: progress, packetCount: packetCount,
                             frameCount: frameCount, isEndOfFile: isEndOfFile, isPlayable: isPlayable,
-                            isFirst: isFirst, isSeek: isSeek)
+                            isFirst: isFirst, isSeek: isSeek, isStarved: isStarved)
     }
 
     open func adaptable(state: VideoAdaptationState?) -> (Int64, Int64)? {
@@ -270,34 +373,52 @@ open class KSOptions {
         }
     }
 
-    private var idetTypeMap = [VideoInterlacingType: UInt]()
+    private var idetTypeMap = [VideoInterlacingType: Int]()
+
+    func videoFilterChain(softwareFrame: Bool) -> String {
+        videoFilterLock.withLock {
+            if detectsInterlacing, softwareFrame,
+               !storedVideoFilters.contains(where: { $0.hasPrefix("idet") || $0.hasPrefix("yadif") })
+            {
+                storedVideoFilters.append("idet")
+            }
+            return storedVideoFilters.joined(separator: ",")
+        }
+    }
+
     open func filter(log: String) {
-        if log.starts(with: "Repeated Field:"), autoDeInterlace {
-            for str in log.split(separator: ",") {
-                let map = str.split(separator: ":")
-                if map.count >= 2 {
-                    if String(map[0].trimmingCharacters(in: .whitespaces)) == "Multi frame" {
-                        if let type = VideoInterlacingType(rawValue: map[1].trimmingCharacters(in: .whitespacesAndNewlines)) {
-                            idetTypeMap[type] = (idetTypeMap[type] ?? 0) + 1
-                            let tff = idetTypeMap[.tff] ?? 0
-                            let bff = idetTypeMap[.bff] ?? 0
-                            let progressive = idetTypeMap[.progressive] ?? 0
-                            let undetermined = idetTypeMap[.undetermined] ?? 0
-                            if progressive - tff - bff > 100 {
-                                videoInterlacingType = .progressive
-                                autoDeInterlace = false
-                            } else if bff - progressive > 100 {
-                                videoInterlacingType = .bff
-                                autoDeInterlace = false
-                            } else if tff - progressive > 100 {
-                                videoInterlacingType = .tff
-                                autoDeInterlace = false
-                            } else if undetermined - progressive - tff - bff > 100 {
-                                videoInterlacingType = .undetermined
-                                autoDeInterlace = false
-                            }
-                        }
-                    }
+        guard log.hasPrefix("Repeated Field:") else { return }
+        for field in log.split(separator: ",") {
+            let parts = field.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "Multi frame",
+                  let type = VideoInterlacingType(rawValue: parts[1].trimmingCharacters(in: .whitespacesAndNewlines))
+            else { continue }
+
+            let detected = videoFilterLock.withLock { () -> VideoInterlacingType? in
+                guard detectsInterlacing else { return nil }
+                idetTypeMap[type, default: 0] += 1
+                let tff = idetTypeMap[.tff, default: 0]
+                let bff = idetTypeMap[.bff, default: 0]
+                let progressive = idetTypeMap[.progressive, default: 0]
+                let undetermined = idetTypeMap[.undetermined, default: 0]
+                let result: VideoInterlacingType
+                if progressive - tff - bff > 100 {
+                    result = .progressive
+                } else if bff - progressive > 100 {
+                    result = .bff
+                } else if tff - progressive > 100 {
+                    result = .tff
+                } else if undetermined - progressive - tff - bff > 100 {
+                    result = .undetermined
+                } else {
+                    return nil
+                }
+                detectsInterlacing = false
+                return result
+            }
+            if let detected {
+                runOnMainThread { [weak self] in
+                    self?.videoInterlacingType = detected
                 }
             }
         }
@@ -319,23 +440,18 @@ open class KSOptions {
                 // todo 先不要用yadif_videotoolbox，不然会crash。这个后续在看下要怎么解决
                 hardwareDecode = false
                 asynchronousDecompression = false
-                let yadif = hardwareDecode ? "yadif_videotoolbox" : "yadif"
-                var yadifMode = KSOptions.yadifMode
-//                if let assetTrack = assetTrack as? FFmpegAssetTrack {
-//                    if assetTrack.realFrameRate.num == 2 * assetTrack.avgFrameRate.num, assetTrack.realFrameRate.den == assetTrack.avgFrameRate.den {
-//                        if yadifMode == 1 {
-//                            yadifMode = 0
-//                        } else if yadifMode == 3 {
-//                            yadifMode = 2
-//                        }
-//                    }
-//                }
-                if KSOptions.deInterlaceAddIdet {
-                    videoFilters.append("idet")
+                let yadifMode = deinterlaceMode ?? KSOptions.yadifMode
+                let addedYadif = videoFilterLock.withLock {
+                    guard !storedVideoFilters.contains(where: { $0.hasPrefix("yadif") }) else { return false }
+                    if KSOptions.deInterlaceAddIdet, !storedVideoFilters.contains(where: { $0.hasPrefix("idet") }) {
+                        storedVideoFilters.append("idet")
+                    }
+                    storedVideoFilters.append("yadif=mode=\(yadifMode):parity=-1:deint=1")
+                    return true
                 }
-                videoFilters.append("\(yadif)=mode=\(yadifMode):parity=-1:deint=1")
-                if yadifMode == 1 || yadifMode == 3 {
-                    assetTrack.nominalFrameRate = assetTrack.nominalFrameRate * 2
+                if addedYadif, yadifMode == 1 || yadifMode == 3 {
+                    (assetTrack as? FFmpegAssetTrack)?.sourceFrameRate = assetTrack.nominalFrameRate
+                    assetTrack.nominalFrameRate *= 2
                 }
             }
         }
@@ -363,11 +479,12 @@ open class KSOptions {
         let desire = main.getTime() - videoDelay
         let diff = nextVideoTime - desire
 //        print("[video] video diff \(diff) nextVideoTime \(nextVideoTime) main \(main.time.seconds)")
+        let lateFrameTolerance = (forceAVSync ? 2.0 : 4.0) / fps
         if diff >= 1 / fps / 2 {
             videoClockDelayCount = 0
             return (diff, .remain)
         } else {
-            if diff < -4 / fps {
+            if diff < -lateFrameTolerance {
                 videoClockDelayCount += 1
                 let log = "[video] video delay=\(diff), clock=\(desire), delay count=\(videoClockDelayCount), frameCount=\(frameCount)"
                 if frameCount == 1 {
@@ -450,6 +567,102 @@ open class KSOptions {
 
     open func process(url _: URL) -> AbstractAVIOContext? {
         nil
+    }
+}
+
+/// One place for the header hygiene every request path needs.
+///
+/// `referer`, `user_agent` and `headers` each end up in FFmpeg's `http`
+/// options as raw request text, and the same values reach
+/// AVURLAssetHTTPHeaderFieldsKey, where AVFoundation writes them into the
+/// request head itself. Neither sink validates anything, so a caller who
+/// controls a header value — a playlist URL's query string, an EPG-supplied
+/// referer — could otherwise terminate the header block with a CRLF and append
+/// fields of their choosing (request smuggling against the CDN, or against
+/// whatever proxy sits between). This type is the single choke point: every
+/// value that reaches either sink passes `sanitizedValue`, every pair passes
+/// `isAllowed`.
+public enum KSHTTPHeaderSanitizer {
+    /// Accept printable ASCII and Latin-1 text. Validate before trimming so
+    /// Unicode whitespace handling cannot hide a control or line separator.
+    public static func sanitizedValue(_ value: String) -> String? {
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x20 ... 0x7E, 0xA0 ... 0xFF:
+                continue
+            default:
+                return nil
+            }
+        }
+        let trimmed = value.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Merges the dedicated request fields with caller headers. Prefer a valid
+    /// canonical spelling, then other spellings in a deterministic order.
+    public static func playbackHeaders(_ headers: [String: String], userAgent: String, referer: String) -> [String: String] {
+        var result = headers
+        for (name, fallback) in [("User-Agent", userAgent), ("Referer", referer)] {
+            let matches = headers.keys.filter { $0.lowercased() == name.lowercased() && isValidName($0) }.sorted()
+            var value = headers[name].flatMap { sanitizedValue($0) }
+            for key in matches {
+                if let candidate = result.removeValue(forKey: key), value == nil {
+                    value = sanitizedValue(candidate)
+                }
+            }
+            result[name] = value ?? sanitizedValue(fallback)
+        }
+        return result
+    }
+
+    /// RFC 9110 §5.6.2 field names are tokens: no space, no `:`, no CTL. A
+    /// name containing `:` or CRLF would let a caller build a second header
+    /// line out of one dictionary entry.
+    public static func isValidName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x30 ... 0x39, 0x41 ... 0x5A, 0x61 ... 0x7A:
+                return true // DIGIT / ALPHA
+            default:
+                // tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-"
+                //       / "." / "^" / "_" / "`" / "|" / "~"
+                return tcharScalars.contains(scalar.value)
+            }
+        }
+    }
+
+    private static let tcharScalars: Set<UInt32> = Set(
+        "!#$%&'*+-.^_`|~".unicodeScalars.map(\.value)
+    )
+
+    /// Headers that carry the framing of the HTTP message itself, or that
+    /// manage the connection rather than the resource. A caller who can set
+    /// these can make the player's request mean something other than what the
+    /// bytes on the wire say it means (a forged `Content-Length` desynchronizes
+    /// the stream, `Host` retargets the request), so they are refused even with
+    /// a well-formed name and value.
+    public static let blockedNames: Set<String> = [
+        "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+        "proxy-connection", "proxy-authorization", "proxy-authenticate", "te",
+        "trailer", "upgrade", "expect",
+    ]
+
+    static func sanitizedValue(_ value: String, for name: String) -> String? {
+        guard isValidName(name), !blockedNames.contains(name.lowercased()) else { return nil }
+        return sanitizedValue(value)
+    }
+
+    /// Streaming transports and the protocols that serve their nested resources.
+    public static let remoteProtocols = "http,https,tcp,tls,udp,rtp,rtsp,rtsps,rtmp,rtmps,srt,mms,mmsh,mmst,crypto,httpproxy,data"
+
+    /// Local media and the protocols for encrypted and inline resources.
+    public static let localProtocols = "file,crypto,data"
+
+    /// The strict list for a URL: a `file:` URL is local playback, anything
+    /// else is treated as remote even when its scheme is unknown.
+    public static func protocolWhitelist(for url: URL) -> String {
+        url.isFileURL ? localProtocols : remoteProtocols
     }
 }
 

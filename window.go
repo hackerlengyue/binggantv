@@ -3,7 +3,6 @@ package main
 import (
 	"log"
 	"math"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -12,8 +11,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/i18n"
-	"kankan/internal/subtitle"
+	"binggantv/internal/i18n"
+	"binggantv/internal/subtitle"
 )
 
 const (
@@ -266,8 +265,9 @@ const (
 // dirty. The worker drains a whole batch into one main-thread hop and one
 // coalesced invalidation of the union of these scopes.
 type dispatchEntry struct {
-	fn    func()
-	scope windowScope
+	fn      func()
+	quietFn func() windowScope
+	scope   windowScope
 }
 
 // mergeDispatchScopes unions the scopes of one batch. An empty batch has no
@@ -316,7 +316,7 @@ func playerMiniToggleAction(miniMode, pendingAfterFullScreenExit, fullScreen boo
 // localized app-player name when callers pass a blank channel title.
 func playerWindowTitle(lang, title string) string {
 	if strings.TrimSpace(title) == "" {
-		return i18n.T(lang, "kankan 播放器")
+		return i18n.T(lang, "饼干TV 播放器")
 	}
 	return title
 }
@@ -325,6 +325,35 @@ func playerWindowTitle(lang, title string) string {
 // when the caller opens the form without a specific title.
 func defaultConfigFormTitle(lang string) string {
 	return i18n.T(lang, "配置")
+}
+
+// configFormTitleKeyForApp returns the canonical i18n key for the active
+// add/edit config form mode so retitleOpenWindows can re-translate the window
+// title whenever the UI language changes.
+func configFormTitleKeyForApp(a *app, explicitTitle string) string {
+	if a != nil {
+		if a.editCfgModalOpen {
+			return "修改配置"
+		}
+		if a.addModalOpen {
+			keys := []string{
+				"添加订阅配置",
+				"粘贴导入本地配置",
+				"添加空白配置",
+				"添加聚合配置",
+				"添加 Xtream Codes",
+				"添加 Stalker Portal",
+			}
+			if a.addTabIndex >= 0 && a.addTabIndex < len(keys) {
+				return keys[a.addTabIndex]
+			}
+			return keys[0]
+		}
+	}
+	if strings.TrimSpace(explicitTitle) == "" {
+		return "配置"
+	}
+	return ""
 }
 
 type windowManager struct {
@@ -338,6 +367,7 @@ type windowManager struct {
 	settingsWin           *mygo.Window
 	scanWin               *mygo.Window
 	configFormWin         *mygo.Window
+	configFormTitleKey    string
 	browserWin            *mygo.Window
 	splitWin              *mygo.Window
 	mainWinGen            uint64
@@ -360,11 +390,16 @@ type windowManager struct {
 	dispatchMu     sync.Mutex
 	dispatchQueue  []dispatchEntry
 	dispatchWake   chan struct{}
-	dispatchDone   chan struct{}
 	dispatchClosed bool
 	// dispatchRunner runs a batch on the UI thread; tests inject a synchronous
 	// runner, production leaves it nil and uses mygo.RunOnMain.
 	dispatchRunner func(func())
+
+	dirtyWindows map[*mygo.Window]bool
+
+	// lastForegroundFocus starts the cooldown that throttles the app-foreground
+	// pass a window focus can trigger (see handleWindowFocus).
+	lastForegroundFocus time.Time
 
 	// scopeInvalidateObserver observes invalidation scopes in tests.
 	scopeInvalidateObserver func(windowScope)
@@ -391,14 +426,9 @@ func (m *windowManager) closeDispatch() {
 	if m.dispatchWake != nil {
 		close(m.dispatchWake)
 	}
-	done := m.dispatchDone
+	// The worker may be waiting in RunOnMain, including when quit runs on
+	// that same thread. It exits after the main loop drains its last batch.
 	m.dispatchMu.Unlock()
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-		}
-	}
 }
 
 // setDispatchRunner installs the main-thread runner used by the dispatch
@@ -433,6 +463,20 @@ func (m *windowManager) enqueueDispatchScoped(scope windowScope, fn func()) {
 	if scope == winScopeNone {
 		scope = winScopeAll
 	}
+	m.enqueueDispatchEntry(dispatchEntry{fn: fn, scope: scope})
+}
+
+// dispatchQuiet schedules fn on the UI thread in the same FIFO queue as
+// enqueueDispatchScoped, but only invalidates the windowScope fn returns.
+// Returning winScopeNone runs fn without repainting any window.
+func (m *windowManager) dispatchQuiet(fn func() windowScope) {
+	if fn == nil {
+		return
+	}
+	m.enqueueDispatchEntry(dispatchEntry{quietFn: fn, scope: winScopeNone})
+}
+
+func (m *windowManager) enqueueDispatchEntry(entry dispatchEntry) {
 	m.dispatchMu.Lock()
 	if m.dispatchClosed {
 		m.dispatchMu.Unlock()
@@ -440,11 +484,8 @@ func (m *windowManager) enqueueDispatchScoped(scope windowScope, fn func()) {
 	}
 	if m.dispatchWake == nil {
 		m.dispatchWake = make(chan struct{}, 1)
-		m.dispatchDone = make(chan struct{})
 		wake := m.dispatchWake
-		done := m.dispatchDone
 		go func() {
-			defer close(done)
 			for range wake {
 				for {
 					batch, batchScope := m.takeDispatchBatch()
@@ -456,7 +497,7 @@ func (m *windowManager) enqueueDispatchScoped(scope windowScope, fn func()) {
 			}
 		}()
 	}
-	m.dispatchQueue = append(m.dispatchQueue, dispatchEntry{fn: fn, scope: scope})
+	m.dispatchQueue = append(m.dispatchQueue, entry)
 	select {
 	case m.dispatchWake <- struct{}{}:
 	default:
@@ -478,29 +519,41 @@ func (m *windowManager) takeDispatchBatch() ([]dispatchEntry, windowScope) {
 }
 
 // runDispatchBatch executes one batch in a single main-thread hop and then
-// invalidates the coalesced scope once. A panicking callback is logged and the
-// rest of the batch still runs.
+// invalidates the coalesced scope once. Quiet entries only contribute the
+// windowScope they return; if the whole batch stays winScopeNone no window is
+// invalidated. A panicking callback is logged and the rest of the batch still runs.
 func (m *windowManager) runDispatchBatch(batch []dispatchEntry, scope windowScope) {
 	if len(batch) == 0 {
 		return
 	}
-	if scope == winScopeNone {
+	hasRegular := false
+	for _, entry := range batch {
+		if entry.fn != nil {
+			hasRegular = true
+			break
+		}
+	}
+	if scope == winScopeNone && hasRegular {
 		scope = winScopeAll
 	}
 	m.runDispatchOnMain(func() {
+		dirtyScope := scope
 		for _, entry := range batch {
-			if entry.fn == nil {
-				continue
-			}
 			if m.isDispatchClosed() {
 				return
 			}
-			runDispatchCallback(entry.fn)
+			if entry.quietFn != nil {
+				dirtyScope |= runQuietDispatchCallback(entry.quietFn)
+			} else if entry.fn != nil {
+				runDispatchCallback(entry.fn)
+			}
 		}
 		if m.isDispatchClosed() {
 			return
 		}
-		m.invalidateScope(scope)
+		if dirtyScope != winScopeNone {
+			m.invalidateScope(dirtyScope)
+		}
 	})
 }
 
@@ -519,13 +572,26 @@ func (m *windowManager) runDispatchOnMain(fn func()) {
 
 // runDispatchCallback isolates one callback panic so a single bad UI update
 // cannot stall every later dispatch in the batch.
-func runDispatchCallback(fn func()) {
+func runDispatchCallback(fn func()) (ran bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("kankan: UI dispatch callback panicked: %v", r)
 		}
 	}()
 	fn()
+	return true
+}
+
+// runQuietDispatchCallback isolates one quiet callback panic and returns the
+// windowScope it dirtied (winScopeNone on panic).
+func runQuietDispatchCallback(fn func() windowScope) (scope windowScope) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("kankan: UI quiet dispatch callback panicked: %v", r)
+			scope = winScopeNone
+		}
+	}()
+	return fn()
 }
 
 // bindAppHooks installs app-lifetime hooks so Settings, Quick Play, Player, and async workers
@@ -539,17 +605,23 @@ func (m *windowManager) bindAppHooks() {
 		dispatchScoped: func(scope windowScope, fn func()) {
 			m.enqueueDispatchScoped(scope, fn)
 		},
-		dispatchSync: func(fn func()) {
+		dispatchQuiet: func(fn func() windowScope) {
+			m.dispatchQuiet(fn)
+		},
+		dispatchSync: func(fn func()) (ran bool) {
 			if fn == nil || m.isDispatchClosed() {
-				return
+				return false
 			}
-			mygo.RunOnMain(func() {
+			m.runDispatchOnMain(func() {
 				if m.isDispatchClosed() {
 					return
 				}
-				fn()
-				m.invalidateAllWindows()
+				ran = runDispatchCallback(fn)
+				if ran {
+					m.invalidateAllWindows()
+				}
 			})
+			return ran
 		},
 		mainWin: func() *mygo.Window {
 			m.mu.Lock()
@@ -622,8 +694,8 @@ func registerWindowManager(a *app, m *windowManager) {
 	windowManagers.Store(a, m)
 }
 
-// unregisterWindowManager drops an app's manager. Production never calls it (the
-// app lives as long as the process); tests use it to leave no entry behind.
+// unregisterWindowManager drops an app's manager. Called by shutdown() and tests
+// so no *app reference lingers in windowManagers after teardown.
 func unregisterWindowManager(a *app) {
 	if a == nil {
 		return
@@ -631,14 +703,21 @@ func unregisterWindowManager(a *app) {
 	windowManagers.Delete(a)
 }
 
-// notifyLanguageChanged rebuilds the localized OS chrome (menu bar and native
-// window titles) of a's window manager in the language just chosen.
+// notifyLanguageChanged synchronizes MyGo's native locale override and rebuilds
+// the localized OS chrome (menu bar and native window titles) of a's window
+// manager in the language just chosen.
 func notifyLanguageChanged(a *app) {
 	if a == nil {
 		return
 	}
+	a.applyNativeLocale(false)
 	if v, ok := windowManagers.Load(a); ok {
 		if m, _ := v.(*windowManager); m != nil {
+			// Choosing 跟随系统 must re-read the OS locale: the setting alone
+			// resolves to the locale seeded at startup (or the one the last
+			// OnLocaleChanged set), which goes stale when the OS language
+			// changed while an explicit language was selected (BUG-105).
+			m.seedRuntimeSystemLocale()
 			m.refreshLocalizedChrome()
 		}
 	}
@@ -664,6 +743,22 @@ func rebuildMenuBar(m *windowManager) {
 // without native windows; nil means SetTitle on a live window.
 var windowTitleApplier func(w *mygo.Window, title string)
 
+// windowButtonsThemeApplier applies a per-window caption button theme. Tests
+// set it to observe theme chrome updates without native windows.
+var windowButtonsThemeApplier func(w *mygo.Window, theme mygo.ThemeSource)
+
+// windowCloseApplier closes a window from menu commands. Tests set it to
+// observe Close Window routing without a native backend.
+var windowCloseApplier func(w *mygo.Window)
+
+// focusedWindowProvider returns the currently focused window. Tests may
+// override it; nil uses mygo.FocusedWindow when the native app is ready.
+var focusedWindowProvider func() *mygo.Window
+
+// quickPlayWindowOpener opens the Quick Play window from menu actions. Tests
+// set it to observe Quick Play routing without creating native windows.
+var quickPlayWindowOpener func(m *windowManager)
+
 // applyWindowTitle applies a title to a live window through the test hook or,
 // in production, Window.SetTitle.
 func applyWindowTitle(w *mygo.Window, title string) {
@@ -675,6 +770,66 @@ func applyWindowTitle(w *mygo.Window, title string) {
 		return
 	}
 	w.SetTitle(title)
+}
+
+func applyWindowButtonsTheme(w *mygo.Window, theme mygo.ThemeSource) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	if windowButtonsThemeApplier != nil {
+		windowButtonsThemeApplier(w, theme)
+		return
+	}
+	w.SetWindowButtonsTheme(theme)
+}
+
+func applyWindowClose(w *mygo.Window) {
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	if windowCloseApplier != nil {
+		windowCloseApplier(w)
+		return
+	}
+	w.Close()
+}
+
+// applyThemeChrome keeps all 5 always-dark windows' native caption buttons on
+// ThemeDark (light glyphs on dark backgrounds) even when the app or OS switches
+// to Light mode.
+func (m *windowManager) applyThemeChrome() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	darkWins := []*mygo.Window{
+		m.playerWin,
+		m.playerInfoWin,
+		m.playerEPGWin,
+		m.playerCastWin,
+		m.splitWin,
+	}
+	m.mu.Unlock()
+	for _, w := range darkWins {
+		applyWindowButtonsTheme(w, mygo.ThemeDark)
+	}
+}
+
+func (a *app) currentSplitWindow() *mygo.Window {
+	if a == nil {
+		return nil
+	}
+	v, ok := windowManagers.Load(a)
+	if !ok {
+		return nil
+	}
+	m, _ := v.(*windowManager)
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.splitWin
 }
 
 // refreshLocalizedChrome rebuilds the OS menu bar and retitles every open window
@@ -702,11 +857,26 @@ func (m *windowManager) retitleOpenWindows() {
 	}
 	lang := m.app.settings.language
 	m.mu.Lock()
+	mainWin := m.mainWin
 	quickWin, scanWin, settingsWin := m.quickWin, m.scanWin, m.settingsWin
+	configFormWin, configFormTitleKey := m.configFormWin, m.configFormTitleKey
 	browserWin, splitWin := m.browserWin, m.splitWin
 	infoWin, epgWin, castWin := m.playerInfoWin, m.playerEPGWin, m.playerCastWin
 	playerWin := m.playerWin
 	m.mu.Unlock()
+
+	if mainWin != nil {
+		applyWindowTitle(mainWin, i18n.T(lang, "饼干TV"))
+	}
+
+	if configFormWin != nil {
+		if liveKey := configFormTitleKeyForApp(m.app, ""); m.app.editCfgModalOpen || m.app.addModalOpen {
+			configFormTitleKey = liveKey
+		} else if configFormTitleKey == "" {
+			configFormTitleKey = "配置"
+		}
+		applyWindowTitle(configFormWin, i18n.T(lang, configFormTitleKey))
+	}
 
 	for _, w := range []struct {
 		win   *mygo.Window
@@ -777,8 +947,23 @@ func (m *windowManager) windowsForScope(scope windowScope) []*mygo.Window {
 	return wins
 }
 
+// shouldInvalidateWindow reports whether w is a live, visible, non-minimized
+// window that actually needs a repaint. In headless tests where mygo.App has
+// not started, native visibility queries are skipped so fake windows never
+// block on an absent main event loop.
+func shouldInvalidateWindow(w *mygo.Window) bool {
+	if w == nil || w.IsDestroyed() {
+		return false
+	}
+	if mygo.App.IsReady() && (!w.IsVisible() || w.IsMinimized()) {
+		return false
+	}
+	return true
+}
+
 // invalidateScope repaints only the windows named by scope, so a player-only
-// dispatch does not redraw the settings, scan and quick-play windows.
+// dispatch does not redraw the settings, scan and quick-play windows. Hidden
+// and minimized windows are skipped to avoid background GPU repaints.
 func (m *windowManager) invalidateScope(scope windowScope) {
 	if scope == winScopeNone {
 		return
@@ -790,9 +975,99 @@ func (m *windowManager) invalidateScope(scope windowScope) {
 		observer(scope)
 	}
 	for _, w := range m.windowsForScope(scope) {
-		if w != nil && !w.IsDestroyed() {
-			w.Invalidate()
+		if w == nil || w.IsDestroyed() {
+			continue
 		}
+		if shouldInvalidateWindow(w) {
+			m.mu.Lock()
+			delete(m.dirtyWindows, w)
+			m.mu.Unlock()
+			w.Invalidate()
+			continue
+		}
+		m.mu.Lock()
+		if !w.IsDestroyed() {
+			if m.dirtyWindows == nil {
+				m.dirtyWindows = make(map[*mygo.Window]bool)
+			}
+			m.dirtyWindows[w] = true
+		}
+		m.mu.Unlock()
+		// A restore can run on the UI thread between the visibility query
+		// and recording the dirty flag when invalidation comes from a worker.
+		m.repaintDirtyWindow(w)
+	}
+}
+
+func (m *windowManager) trackWindowVisibility(w *mygo.Window) {
+	w.OnRestore(func() { m.repaintDirtyWindow(w) })
+	w.OnShow(func() { m.repaintDirtyWindow(w) })
+	w.OnFocus(func() { m.handleWindowFocus(w, time.Now()) })
+	w.OnClosed(func() {
+		m.mu.Lock()
+		delete(m.dirtyWindows, w)
+		m.mu.Unlock()
+	})
+}
+
+// foregroundFocusCooldown throttles the app-foreground pass a window focus can
+// trigger. Alt+Tab or a taskbar click onto the app must re-validate the guide
+// and kick due auto-refreshes, but moving between two kankan windows (the main
+// window and the player, the settings window and a config form) must not probe
+// the guide on every hop (BUG-101).
+const foregroundFocusCooldown = 5 * time.Second
+
+// handleWindowFocus runs on the main thread when w gains keyboard focus. The
+// window repaints first: a dirty flag recorded while it was hidden is what left
+// stale content on screen. On Windows and Linux, focus also runs the
+// app-foreground coordinator with a cooldown.
+func (m *windowManager) handleWindowFocus(w *mygo.Window, now time.Time) {
+	if m == nil || w == nil {
+		return
+	}
+	m.repaintDirtyWindow(w)
+	if runtime.GOOS == "darwin" || m.app == nil {
+		return
+	}
+	if !m.claimForegroundFocus(now) {
+		return
+	}
+	m.app.handleAppForeground(now)
+}
+
+// claimForegroundFocus reports whether a focus event at now may run the
+// app-foreground pass, and starts the cooldown when it may.
+//
+// It is a pure cooldown rather than an edge (from no focus to focus) because
+// the old window's blur arrives before the new window's focus on Windows and
+// Linux: an edge would re-arm on every hop between two of the app's own
+// windows, which is exactly the repeated guide probe the cooldown prevents.
+func (m *windowManager) claimForegroundFocus(now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.lastForegroundFocus.IsZero() && now.Sub(m.lastForegroundFocus) < foregroundFocusCooldown {
+		return false
+	}
+	m.lastForegroundFocus = now
+	return true
+}
+
+func (m *windowManager) repaintDirtyWindow(w *mygo.Window) {
+	if !shouldInvalidateWindow(w) {
+		return
+	}
+	m.mu.Lock()
+	dirty := m.dirtyWindows[w]
+	delete(m.dirtyWindows, w)
+	m.mu.Unlock()
+	if dirty {
+		w.Invalidate()
+	}
+}
+
+func (m *windowManager) repaintDirtyWindows() {
+	for _, w := range m.windowsForScope(winScopeAll) {
+		m.repaintDirtyWindow(w)
 	}
 }
 
@@ -815,16 +1090,120 @@ func (m *windowManager) setPlayerWindowTitle(title string) {
 	}
 }
 
-func (m *windowManager) setupMenu() {
-	lang := m.app.settings.language
+func (m *windowManager) resolveMenuTargetWindow(win *mygo.Window) *mygo.Window {
+	if win != nil {
+		return win
+	}
+	if focusedWindowProvider != nil {
+		return focusedWindowProvider()
+	}
+	if mygo.App.IsReady() {
+		return mygo.FocusedWindow()
+	}
+	return nil
+}
+
+func (m *windowManager) isBrowserWindowTarget(win *mygo.Window) (*mygo.Window, bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	bw := m.browserWin
+	m.mu.Unlock()
+	if bw == nil || bw.IsDestroyed() {
+		return nil, false
+	}
+	target := m.resolveMenuTargetWindow(win)
+	if target != nil {
+		return bw, target == bw
+	}
+	if mygo.App.IsReady() && bw.IsFocused() {
+		return bw, true
+	}
+	return nil, false
+}
+
+// handleQuickPlayMenuClick routes CmdOrCtrl+L to the built-in browser address
+// bar when the browser window is focused (preventing the global menu
+// accelerator from hijacking Ctrl+L away from the browser), and opens Quick
+// Play from every other window.
+func (m *windowManager) handleQuickPlayMenuClick(win *mygo.Window) {
+	if m == nil || m.app == nil {
+		return
+	}
+	if bw, isBrowser := m.isBrowserWindowTarget(win); isBrowser {
+		st := m.app.browserState()
+		if tab := st.activeTab(); tab != nil {
+			st.addressFocus = tab.id
+		}
+		st.addressHandle.SelectAll()
+		if mygo.App.IsReady() && bw != nil && !bw.IsDestroyed() {
+			bw.Focus()
+		}
+		m.invalidateScope(winScopeBrowser)
+		return
+	}
+	m.app.quickPlayError = ""
+	if quickPlayWindowOpener != nil {
+		quickPlayWindowOpener(m)
+		return
+	}
+	m.openQuickPlayWindow()
+}
+
+// handleCloseWindowMenuClick routes CmdOrCtrl+W: when the browser window is
+// focused (even with focus inside WebView2) and has multiple open tabs, close
+// only the active tab; otherwise close the focused window.
+func (m *windowManager) handleCloseWindowMenuClick(win *mygo.Window) {
+	if m == nil {
+		return
+	}
+	target := m.resolveMenuTargetWindow(win)
+	if m.app != nil {
+		if bw, isBrowser := m.isBrowserWindowTarget(target); isBrowser {
+			st := m.app.browserState()
+			st.mu.Lock()
+			tabCount := len(st.tabs)
+			activeID := st.activeTabID
+			if activeID == "" && tabCount > 0 {
+				activeID = st.tabs[0].id
+			}
+			st.mu.Unlock()
+			if tabCount > 1 && activeID != "" {
+				m.app.browserCloseTab(st, activeID)
+				m.invalidateScope(winScopeBrowser)
+				return
+			}
+			if target == nil {
+				target = bw
+			}
+		}
+	}
+	applyWindowClose(target)
+}
+
+func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.MenuItem {
+	m.mu.Lock()
+	hasMainWin := m.mainWin != nil
+	m.mu.Unlock()
 	m.sidebarItem = &mygo.MenuItem{
 		ID:          "toggle-sidebar",
 		Label:       i18n.T(lang, "显示侧边栏"),
 		Type:        mygo.MenuItemCheckbox,
 		Checked:     !m.app.collapsed,
+		Disabled:    !hasMainWin,
 		Accelerator: "CmdOrCtrl+Alt+S",
 		Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			m.toggleSidebarFromMenu(item)
+		},
+	}
+	m.sidebarItem.SetEnabled(hasMainWin)
+
+	aboutItem := &mygo.MenuItem{
+		ID:    "about-binggantv",
+		Label: i18n.T(lang, "关于 饼干TV"),
+		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+			m.showAboutPanel()
 		},
 	}
 
@@ -841,9 +1220,8 @@ func (m *windowManager) setupMenu() {
 		ID:          "open-quick-play",
 		Label:       i18n.T(lang, "打开播放地址…"),
 		Accelerator: "CmdOrCtrl+L",
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.app.quickPlayError = ""
-			m.openQuickPlayWindow()
+		Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+			m.handleQuickPlayMenuClick(win)
 		},
 	}
 
@@ -852,7 +1230,7 @@ func (m *windowManager) setupMenu() {
 		Label:       i18n.T(lang, "网页嗅探浏览器"),
 		Accelerator: "CmdOrCtrl+B",
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.openBrowserWindow()
+			m.openBrowserFromMenu()
 		},
 	}
 
@@ -861,16 +1239,25 @@ func (m *windowManager) setupMenu() {
 		Label:       i18n.T(lang, "多画面分屏"),
 		Accelerator: "CmdOrCtrl+Shift+M",
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-			m.openSplitWindow()
+			m.openSplitFromMenu()
+		},
+	}
+
+	closeWindowItem := &mygo.MenuItem{
+		ID:          "close-window",
+		Label:       i18n.T(lang, "关闭窗口"),
+		Accelerator: "CmdOrCtrl+W",
+		Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+			m.handleCloseWindowMenuClick(win)
 		},
 	}
 
 	var topMenus []*mygo.MenuItem
-	if runtime.GOOS == "darwin" {
+	if goos == "darwin" {
 		topMenus = append(topMenus, &mygo.MenuItem{
-			Label: "kankan",
+			Label: i18n.T(lang, "饼干TV"),
 			Submenu: []*mygo.MenuItem{
-				{Role: mygo.RoleAbout},
+				aboutItem,
 				mygo.Separator(),
 				settingsItem,
 				mygo.Separator(),
@@ -891,10 +1278,13 @@ func (m *windowManager) setupMenu() {
 		browserItem,
 		splitItem,
 	}
-	if runtime.GOOS != "darwin" {
+	if goos != "darwin" {
 		fileSub = append(fileSub, mygo.Separator(), settingsItem)
 	}
-	fileSub = append(fileSub, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleClose})
+	fileSub = append(fileSub, mygo.Separator(), closeWindowItem)
+	if goos != "darwin" {
+		fileSub = append(fileSub, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+	}
 
 	topMenus = append(topMenus,
 		&mygo.MenuItem{
@@ -912,14 +1302,31 @@ func (m *windowManager) setupMenu() {
 		},
 		&mygo.MenuItem{Role: mygo.RoleWindowMenu},
 	)
+	if goos != "darwin" {
+		topMenus = append(topMenus, &mygo.MenuItem{
+			ID:      "help-menu",
+			Label:   i18n.T(lang, "帮助"),
+			Submenu: []*mygo.MenuItem{aboutItem},
+		})
+	}
+	return topMenus
+}
+
+func (m *windowManager) setupMenu() {
+	lang := m.app.settings.language
+	topMenus := m.buildApplicationMenuItems(lang, runtime.GOOS)
 
 	menu := mygo.NewMenu(topMenus)
 	mygo.App.SetMenu(menu)
+	if m.app != nil && (m.app.isLiveUI() || mygo.App.IsReady()) {
+		m.setupDockMenu()
+		m.setupJumpList()
+	}
 }
 
 // toggleSidebarFromMenu applies the 显示侧边栏 menu choice: the sidebar hides when
-// the item is unchecked. Only Main renders the sidebar, so only Main repaints
-// (Perf #11) instead of every open window.
+// the item is unchecked. Repaints Main and Settings so any open Settings window
+// reflects the live sidebar state without redrawing player/scan/quick windows.
 func (m *windowManager) toggleSidebarFromMenu(item *mygo.MenuItem) {
 	m.mu.Lock()
 	win := m.mainWin
@@ -932,13 +1339,27 @@ func (m *windowManager) toggleSidebarFromMenu(item *mygo.MenuItem) {
 	}
 	checked := item != nil && item.Checked
 	m.app.setCollapsed(!checked)
-	m.invalidateScope(winScopeMain)
+	m.invalidateScope(winScopeMain | winScopeSettings)
 }
 
 func (m *windowManager) syncSidebarMenu(collapsed bool) {
 	if m.sidebarItem != nil {
 		m.sidebarItem.SetChecked(!collapsed)
 	}
+}
+
+func (m *windowManager) openBrowserFromMenu() {
+	if m == nil || m.app == nil || m.app.pageModalOpen() {
+		return
+	}
+	m.openBrowserWindow()
+}
+
+func (m *windowManager) openSplitFromMenu() {
+	if m == nil || m.app == nil || m.app.pageModalOpen() {
+		return
+	}
+	m.openSplitWindow()
 }
 
 func (m *windowManager) openQuickPlayWindow() *mygo.Window {
@@ -950,6 +1371,7 @@ func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
@@ -957,19 +1379,27 @@ func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 	m.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           640,
-		Height:          700,
-		MinWidth:        480,
-		MinHeight:       520,
-		StateKey:        "quick-play-window",
-		BackgroundColor: "light-dark(#f8f8f8, #000000)",
-		Content:         ui.View(m.app.localizedWindowView(m.app.quickPlayWindowView)),
+		Title:                title,
+		Width:                640,
+		Height:               700,
+		MinWidth:             480,
+		MinHeight:            520,
+		StateKey:             "quick-play-window",
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
+		Content:              ui.View(m.app.localizedWindowView(m.app.quickPlayWindowView)),
 	})
 
 	m.mu.Lock()
 	m.quickWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
+
+	win.OnFileDrop(func(e *mygo.FileDropEvent) {
+		m.handleQuickPlayWindowFileDrop(e)
+	})
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -995,6 +1425,20 @@ func (m *windowManager) closeQuickPlayWindow() {
 	}
 }
 
+func scanWindowOptions(title string, content mygo.Content) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title:           title,
+		Width:           900,
+		Height:          600,
+		MinWidth:        680,
+		MinHeight:       440,
+		StateKey:        "scan-window",
+		AutoHideMenuBar: true,
+		BackgroundColor: "light-dark(#f8f8f8, #000000)",
+		Content:         content,
+	}
+}
+
 func (m *windowManager) openScanWindow() *mygo.Window {
 	title := i18n.T(m.app.settings.language, "扫源工具")
 	m.mu.Lock()
@@ -1004,25 +1448,18 @@ func (m *windowManager) openScanWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
-	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           900,
-		Height:          600,
-		MinWidth:        680,
-		MinHeight:       440,
-		StateKey:        "scan-window",
-		BackgroundColor: "light-dark(#f8f8f8, #000000)",
-		Content:         ui.View(m.app.localizedWindowView(m.app.scanWindowView)),
-	})
+	win := mygo.NewWindow(scanWindowOptions(title, ui.View(m.app.localizedWindowView(m.app.scanWindowView))))
 
 	m.mu.Lock()
 	m.scanWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1032,7 +1469,6 @@ func (m *windowManager) openScanWindow() *mygo.Window {
 		}
 		m.mu.Unlock()
 		if closedScan {
-			m.app.scanWinGen++
 			m.app.stopScanTool()
 			m.app.scanModalOpen = false
 		}
@@ -1061,26 +1497,31 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           1120,
-		Height:          740,
-		MinWidth:        780,
-		MinHeight:       520,
-		StateKey:        "browser-window",
-		BackgroundColor: "light-dark(#f8f8f8, #000000)",
-		Content:         ui.View(m.app.localizedWindowView(m.app.browserWindowView)),
+		Title:                title,
+		Width:                1120,
+		Height:               740,
+		MinWidth:             780,
+		MinHeight:            520,
+		StateKey:             "browser-window",
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
+		Content:              ui.View(m.app.localizedWindowView(m.app.browserWindowView)),
 	})
 	m.app.attachBrowserWindow(win)
 
 	m.mu.Lock()
 	m.browserWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1117,6 +1558,7 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
@@ -1124,19 +1566,30 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 
 	m.app.seedSplitSlotFromCurrentPlayer()
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           1160,
-		Height:          700,
-		MinWidth:        760,
-		MinHeight:       460,
-		StateKey:        "split-window",
-		BackgroundColor: "#000000",
-		Content:         ui.View(m.app.localizedWindowView(m.app.splitWindowView)),
+		Title:                title,
+		Width:                1160,
+		Height:               700,
+		MinWidth:             760,
+		MinHeight:            460,
+		StateKey:             "split-window",
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "#0B0C0E",
+		Content:              ui.View(m.app.localizedWindowView(m.app.splitWindowView)),
 	})
-
+	// Store the window and register every listener before the first native
+	// call: MyGo's settleShow shows a NewWindow window on the first method
+	// that reaches the platform, and the resulting OnShow/first frame would
+	// otherwise run while m.splitWin is still nil.
 	m.mu.Lock()
 	m.splitWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
+	win.OnMinimize(func() { m.app.notifyDesktopSplitWindowHidden(true) })
+	win.OnHide(func() { m.app.notifyDesktopSplitWindowHidden(true) })
+	win.OnRestore(func() { m.app.notifyDesktopSplitWindowHidden(false) })
+	win.OnShow(func() { m.app.notifyDesktopSplitWindowHidden(false) })
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1146,9 +1599,12 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 		}
 		m.mu.Unlock()
 		if closedSplit {
+			m.app.notifyDesktopSplitWindowHidden(false)
 			m.app.closeSplitRuntime()
 		}
 	})
+	m.app.notifyDesktopSplitWindowHidden(false)
+	applyWindowButtonsTheme(win, mygo.ThemeDark)
 	return win
 }
 
@@ -1162,51 +1618,71 @@ func (m *windowManager) closeSplitWindow() {
 }
 
 func (m *windowManager) openConfigFormWindow(title string) *mygo.Window {
+	titleKey := configFormTitleKeyForApp(m.app, title)
 	if strings.TrimSpace(title) == "" {
 		title = defaultConfigFormTitle(m.app.settings.language)
 	}
 	m.mu.Lock()
 	if m.configFormWin != nil {
 		win := m.configFormWin
+		m.configFormTitleKey = titleKey
 		m.mu.Unlock()
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           configFormWidth,
-		Height:          configFormHeight,
-		MinWidth:        configFormMinWidth,
-		MinHeight:       configFormMinHeight,
-		StateKey:        "config-form-window",
-		BackgroundColor: "light-dark(#f8f8f8, #000000)",
-		Content:         ui.View(m.app.localizedWindowView(m.app.configFormWindowView)),
+		Title:                title,
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		Width:                configFormWidth,
+		Height:               configFormHeight,
+		MinWidth:             configFormMinWidth,
+		MinHeight:            configFormMinHeight,
+		StateKey:             "config-form-window",
+		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
+		Content:              ui.View(m.app.localizedWindowView(m.app.configFormWindowView)),
 	})
 
 	m.mu.Lock()
 	m.configFormWin = win
+	m.configFormTitleKey = titleKey
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
 		closedForm := m.configFormWin == win
 		if closedForm {
 			m.configFormWin = nil
+			m.configFormTitleKey = ""
 		}
 		m.mu.Unlock()
 		if closedForm {
-			m.app.addModalOpen = false
-			m.app.addModalBusy = false
-			m.app.addModalGen++
-			m.app.editCfgModalOpen = false
+			m.clearConfigFormWindowTransientState()
 		}
 	})
 	return win
+}
+
+// clearConfigFormWindowTransientState clears add/edit form flags, link probes, and any
+// armed duplicate-config confirmation so closing the form window never leaks stale alerts.
+func (m *windowManager) clearConfigFormWindowTransientState() {
+	if m == nil || m.app == nil {
+		return
+	}
+	a := m.app
+	a.addModalOpen = false
+	a.addModalBusy = false
+	a.addModalGen++
+	a.editCfgModalOpen = false
+	a.resetConfigFormTransientState()
 }
 
 func (m *windowManager) closeConfigFormWindow() {
@@ -1227,6 +1703,7 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
@@ -1250,6 +1727,7 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 	m.mu.Lock()
 	m.settingsWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1275,6 +1753,7 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 		return
 	}
 	a := m.app
+	a.flushUIStatePersist(false)
 	a.resetConfirmOpen = false
 	// Replace-mode restore captures no path up front — the file dialog opens only
 	// from the confirm action — so disarming the flag fully cancels it.
@@ -1298,26 +1777,31 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           380,
-		Height:          580,
-		MinWidth:        320,
-		MinHeight:       400,
-		StateKey:        "player-info-window",
-		TitleBarStyle:   mygo.TitleBarHidden,
-		BackgroundColor: "#000000",
-		Content:         ui.View(m.app.localizedWindowView(m.app.playerInfoWindowView)),
+		Title:                title,
+		Width:                380,
+		Height:               580,
+		MinWidth:             320,
+		MinHeight:            400,
+		StateKey:             "player-info-window",
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "#000000",
+		Content:              ui.View(m.app.localizedWindowView(m.app.playerInfoWindowView)),
 	})
-
+	// Field + listeners first: a native call here would settleShow the window
+	// and fire OnShow/first frame while m.playerInfoWin is still nil.
 	m.mu.Lock()
 	m.playerInfoWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1326,6 +1810,7 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 		}
 		m.mu.Unlock()
 	})
+	applyWindowButtonsTheme(win, mygo.ThemeDark)
 	return win
 }
 
@@ -1338,26 +1823,31 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           380,
-		Height:          640,
-		MinWidth:        320,
-		MinHeight:       420,
-		StateKey:        "player-epg-window",
-		TitleBarStyle:   mygo.TitleBarHidden,
-		BackgroundColor: "#000000",
-		Content:         ui.View(m.app.localizedWindowView(m.app.playerEPGWindowView)),
+		Title:                title,
+		Width:                380,
+		Height:               640,
+		MinWidth:             320,
+		MinHeight:            420,
+		StateKey:             "player-epg-window",
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "#000000",
+		Content:              ui.View(m.app.localizedWindowView(m.app.playerEPGWindowView)),
 	})
-
+	// Field + listeners first: a native call here would settleShow the window
+	// and fire OnShow/first frame while m.playerEPGWin is still nil.
 	m.mu.Lock()
 	m.playerEPGWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1366,6 +1856,7 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 		}
 		m.mu.Unlock()
 	})
+	applyWindowButtonsTheme(win, mygo.ThemeDark)
 	return win
 }
 
@@ -1378,26 +1869,31 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 		win.SetTitle(title)
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           title,
-		Width:           420,
-		Height:          540,
-		MinWidth:        360,
-		MinHeight:       400,
-		StateKey:        "player-cast-window",
-		TitleBarStyle:   mygo.TitleBarHidden,
-		BackgroundColor: "#000000",
-		Content:         ui.View(m.app.localizedWindowView(m.app.playerCastWindowView)),
+		Title:                title,
+		Width:                420,
+		Height:               540,
+		MinWidth:             360,
+		MinHeight:            400,
+		StateKey:             "player-cast-window",
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TitleBarHeight:       platformTitleBarHeight(),
+		TrafficLightPosition: platformTrafficLightPosition(),
+		BackgroundColor:      "#000000",
+		Content:              ui.View(m.app.localizedWindowView(m.app.playerCastWindowView)),
 	})
-
+	// Field + listeners first: a native call here would settleShow the window
+	// and fire OnShow/first frame while m.playerCastWin is still nil.
 	m.mu.Lock()
 	m.playerCastWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1411,6 +1907,7 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 			m.app.player.dlnaModalOpen = false
 		}
 	})
+	applyWindowButtonsTheme(win, mygo.ThemeDark)
 	return win
 }
 
@@ -1425,6 +1922,21 @@ func (m *windowManager) closePlayerCompanionWindows() {
 	}
 }
 
+func playerWindowOptions(title string, content mygo.Content) mygo.WindowOptions {
+	return mygo.WindowOptions{
+		Title:           title,
+		Width:           playerWindowWidth,
+		Height:          playerWindowHeight,
+		MinWidth:        playerWindowMinWidth,
+		MinHeight:       playerWindowMinHeight,
+		StateKey:        "player-window",
+		TitleBarStyle:   mygo.TitleBarHidden,
+		TitleBarHeight:  platformTitleBarHeight(),
+		BackgroundColor: "#000000",
+		Content:         content,
+	}
+}
+
 func (m *windowManager) openPlayerWindow() *mygo.Window {
 	m.mu.Lock()
 	if m.playerWin != nil {
@@ -1434,21 +1946,15 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 		win.Invalidate()
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
 	m.mu.Unlock()
 
-	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           i18n.T(m.app.settings.language, "kankan 播放器"),
-		Width:           playerWindowWidth,
-		Height:          playerWindowHeight,
-		MinWidth:        playerWindowMinWidth,
-		MinHeight:       playerWindowMinHeight,
-		StateKey:        "player-window",
-		TitleBarStyle:   mygo.TitleBarHidden,
-		BackgroundColor: "#000000",
-		Content: ui.View(m.app.localizedWindowView(func(c *ui.Context) {
+	win := mygo.NewWindow(playerWindowOptions(
+		i18n.T(m.app.settings.language, "饼干TV 播放器"),
+		ui.View(m.app.localizedWindowView(func(c *ui.Context) {
 			m.app.playerView(c, func(pinned bool) {
 				m.mu.Lock()
 				pw := m.playerWin
@@ -1458,31 +1964,123 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 				}
 			})
 		})),
-	})
-	if m.app.player.pinned {
-		win.SetAlwaysOnTop(true)
+	))
+	// On macOS and Linux, fullscreen exit is asynchronous. MyGo keeps the
+	// previous windowed bounds if it captures StateKey while still fullscreen.
+	// Defer a cancellable close or quit so the leave callback can restore the
+	// normal bounds first. All closure state below is accessed on the UI thread.
+	var closeDeadline *time.Timer
+	var quitAfterExit, closing, sessionEnding bool
+	finishClose := func() {
+		if closeDeadline == nil {
+			return
+		}
+		closeDeadline.Stop()
+		closeDeadline = nil
+		closing = true
+		if quitAfterExit {
+			quitAfterExit = false
+			mygo.App.Quit()
+		} else if !win.IsDestroyed() {
+			win.Close()
+		}
+	}
+	deferClose := func(quit bool, prevent func()) bool {
+		if runtime.GOOS == "windows" || closing || sessionEnding || win.IsDestroyed() {
+			return false
+		}
+		m.mu.Lock()
+		fromMini := m.playerWin == win && m.playerFullScreenFromMini
+		exitRequested := m.pendingMiniAfterFullScreenExit
+		m.mu.Unlock()
+		if !fromMini || !win.IsFullScreen() {
+			return false
+		}
+		prevent()
+		quitAfterExit = quitAfterExit || quit
+		if closeDeadline == nil {
+			// Keep close available if the window manager never signals exit.
+			closeDeadline = time.AfterFunc(3*time.Second, func() {
+				mygo.App.WhenReady(finishClose)
+			})
+			if !exitRequested {
+				win.SetFullScreen(false)
+			}
+		}
+		return true
 	}
 	win.OnEnterFullScreen(func() {
+		if closeDeadline == nil {
+			closing = false
+		}
 		m.handlePlayerEnterFullScreen(win)
 	})
 	win.OnLeaveFullScreen(func() {
+		if closeDeadline != nil {
+			m.mu.Lock()
+			if m.playerWin == win {
+				m.pendingMiniAfterFullScreenExit = false
+			}
+			m.mu.Unlock()
+		}
 		m.handlePlayerLeaveFullScreen(win)
+		if closeDeadline != nil {
+			mygo.App.WhenReady(finishClose)
+		}
 	})
 	// MyGo captures the StateKey bounds from OnClose onwards, so leaving Mini
 	// mode must happen here (before closeState) rather than in OnClosed: a quit
 	// straight from the mini window must not remember 480x270 as the normal
 	// player-window size.
 	win.OnClose(func(e *mygo.CloseEvent) {
-		m.handlePlayerWindowClosing(win)
+		if !deferClose(false, e.PreventDefault) {
+			m.handlePlayerWindowClosing(win)
+		}
+	})
+	offBeforeQuit := mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		sessionEnding = e.SessionEnding
+		deferClose(true, e.PreventDefault)
+	})
+	win.OnFileDrop(func(e *mygo.FileDropEvent) {
+		m.handlePlayerWindowFileDrop(e)
 	})
 
+	// Assign the field and register every listener before the first native
+	// call. MyGo shows a NewWindow window on the first method that reaches the
+	// platform (settleShow), so calling SetWindowButtonsTheme or SetAlwaysOnTop
+	// any earlier would drop the initial OnShow and paint the first frame while
+	// m.playerWin was still nil.
 	m.mu.Lock()
 	m.playerWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
+	win.OnMinimize(func() { m.app.notifyDesktopPlayerWindowHidden(true) })
+	win.OnHide(func() { m.app.notifyDesktopPlayerWindowHidden(true) })
+	win.OnRestore(func() { m.app.notifyDesktopPlayerWindowHidden(false) })
+	win.OnShow(func() { m.app.notifyDesktopPlayerWindowHidden(false) })
 
 	win.OnClosed(func() {
+		offBeforeQuit()
+		if closeDeadline != nil {
+			closeDeadline.Stop()
+			closeDeadline = nil
+		}
+		m.app.notifyDesktopPlayerWindowHidden(false)
 		m.handlePlayerWindowClosed(win)
 	})
+
+	m.app.notifyDesktopPlayerWindowHidden(false)
+	applyWindowButtonsTheme(win, mygo.ThemeDark)
+	if m.app.player.pinned {
+		win.SetAlwaysOnTop(true)
+	}
+	// Windows restores a StateKey fullscreen window synchronously during
+	// creation, before that initial state can be observed through
+	// OnEnterFullScreen; syncing it here keeps m.app.player.fullScreen from
+	// staying false behind a natively fullscreen player window.
+	if win.IsFullScreen() {
+		m.handlePlayerEnterFullScreen(win)
+	}
 	return win
 }
 
@@ -1494,7 +2092,7 @@ func (m *windowManager) handlePlayerEnterFullScreen(win *mygo.Window) {
 	m.mu.Lock()
 	// A late callback from a replaced player window must not disturb the
 	// current window's fullscreen or Mini-mode state.
-	stale := win != nil && m.playerWin != nil && m.playerWin != win
+	stale := win != nil && m.playerWin != win
 	wasMini := false
 	prevPinned := false
 	if !stale {
@@ -1514,22 +2112,55 @@ func (m *windowManager) handlePlayerEnterFullScreen(win *mygo.Window) {
 	if wasMini {
 		m.app.player.miniMode = false
 		m.app.player.pinned = prevPinned
+		// The native window still carries the always-on-top flag Mini mode set;
+		// mirror the restored app pin state so a Pin toggle inside fullscreen
+		// starts from the truth. Outside m.mu: Windows delivers native window
+		// calls synchronously and those may re-enter this manager.
+		if win != nil && !win.IsDestroyed() && mygo.App.IsReady() {
+			win.SetAlwaysOnTop(prevPinned)
+		}
 	}
 	m.invalidateScope(winScopePlayer | winScopeMain)
 }
 
 // handlePlayerWindowClosing restores the normal (pre-mini) bounds while the
 // window is still closable but before MyGo captures its StateKey, so closing
-// or quitting from Mini mode does not overwrite the remembered window size.
+// or quitting from Mini mode — or from a fullscreen entered out of Mini mode —
+// does not overwrite the remembered window size with 480x270 compact bounds.
 func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 	m.mu.Lock()
 	current := m.playerWin == win
 	mini := m.app.player.miniMode
+	// Closing straight from a fullscreen that started in Mini mode: the system
+	// is about to capture the compact frame as the StateKey, so restore the
+	// saved normal bounds while the window is still alive.
+	restoreFromMini := current && !mini && m.playerFullScreenFromMini
+	var savedBounds mygo.Rectangle
+	if restoreFromMini {
+		if m.playerMiniHasBounds {
+			savedBounds = m.playerMiniSavedBounds
+		}
+		m.playerFullScreenFromMini = false
+		m.playerMiniHasBounds = false
+		m.pendingMiniAfterFullScreenExit = false
+	}
 	m.mu.Unlock()
-	if !current || !mini {
+	if !current {
 		return
 	}
-	m.exitPlayerMiniMode(win)
+	if mini {
+		m.exitPlayerMiniMode(win)
+		return
+	}
+	if restoreFromMini {
+		// MyGo keeps the last windowed bounds when capturing a fullscreen
+		// window. Windows exits fullscreen synchronously, so the restored
+		// frame is available for the close-time capture.
+		if runtime.GOOS == "windows" && mygo.App.IsReady() && win != nil && !win.IsDestroyed() && win.IsFullScreen() {
+			win.SetFullScreen(false)
+		}
+		m.restorePlayerBoundsAfterFullScreen(win, savedBounds, m.app.player.pinned)
+	}
 }
 
 func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
@@ -1589,19 +2220,24 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 	m.mu.Lock()
 	// A late callback from a replaced player window must not consume the new
 	// window's pending mini transition or clear its fullscreen state.
-	stale := win != nil && m.playerWin != nil && m.playerWin != win
+	stale := win != nil && m.playerWin != win
 	applyMini := false
 	restoreFromMini := false
 	var restoreBounds mygo.Rectangle
-	prevPinned := false
+	pinned := false
 	if !stale {
 		m.app.player.fullScreen = false
 		applyMini = m.pendingMiniAfterFullScreenExit
 		m.pendingMiniAfterFullScreenExit = false
 		if !applyMini && m.playerFullScreenFromMini {
 			restoreFromMini = true
-			restoreBounds = m.playerMiniSavedBounds
-			prevPinned = m.playerMiniPrevPinned
+			if m.playerMiniHasBounds {
+				restoreBounds = m.playerMiniSavedBounds
+			}
+			// The current pin state, not the pre-mini one: Pin (T) may have been
+			// toggled while the window was fullscreen, and that choice must survive
+			// the return to the pre-mini geometry.
+			pinned = m.app.player.pinned
 			m.playerFullScreenFromMini = false
 			m.playerMiniHasBounds = false
 		}
@@ -1611,7 +2247,7 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 		return
 	}
 	if restoreFromMini {
-		m.restorePlayerBoundsAfterFullScreen(win, restoreBounds, prevPinned)
+		m.restorePlayerBoundsAfterFullScreen(win, restoreBounds, pinned)
 	}
 	if applyMini {
 		m.applyPlayerMiniMode(win)
@@ -1620,11 +2256,23 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 	m.invalidateScope(winScopePlayer | winScopeMain)
 }
 
+// playerWindowBoundsApplier applies the normal-size geometry and pin state to a
+// player window. Tests set it to record the restore without native windows; nil
+// means the real SetMinimumSize/SetBounds/SetAlwaysOnTop calls.
+var playerWindowBoundsApplier func(w *mygo.Window, bounds mygo.Rectangle, pinned bool)
+
 // restorePlayerBoundsAfterFullScreen returns a window that entered fullscreen
 // from Mini mode to its pre-mini geometry and pin state now that the
 // fullscreen exit animation finished.
 func (m *windowManager) restorePlayerBoundsAfterFullScreen(win *mygo.Window, bounds mygo.Rectangle, pinned bool) {
 	if win == nil || win.IsDestroyed() {
+		return
+	}
+	if playerWindowBoundsApplier != nil {
+		playerWindowBoundsApplier(win, bounds, pinned)
+		return
+	}
+	if !mygo.App.IsReady() {
 		return
 	}
 	win.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
@@ -1748,6 +2396,7 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		m.mu.Unlock()
 		win.Restore()
 		win.Show()
+		m.repaintDirtyWindow(win)
 		win.Focus()
 		return win
 	}
@@ -1760,7 +2409,7 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 	defaultSide := initialSidebarWidth(w)
 	if !m.app.sidebarSized {
 		m.app.defaultSidebarWidth = defaultSide
-		if m.app.sidebarWidth <= 0 {
+		if !m.app.sidebarWidthLoaded || m.app.sidebarWidth <= 0 {
 			m.app.sidebarWidth = defaultSide
 		}
 		m.app.sidebarWidth = clampSidebarWidth(m.app.sidebarWidth)
@@ -1768,7 +2417,7 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 	}
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:                "kankan",
+		Title:                i18n.T(m.app.settings.language, "饼干TV"),
 		Width:                w,
 		Height:               h,
 		MinWidth:             minWindowWidth,
@@ -1783,23 +2432,22 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 	})
 
 	win.OnFileDrop(func(e *mygo.FileDropEvent) {
-		for _, p := range e.Paths {
-			ext := strings.ToLower(filepath.Ext(p))
-			if ext != ".m3u" && ext != ".m3u8" && ext != ".txt" {
-				continue
-			}
-			m.app.importDroppedFileAsync(p, winGen)
-		}
+		m.handleMainWindowFileDrop(e, winGen)
 	})
 
 	m.mu.Lock()
 	m.mainWin = win
 	m.mu.Unlock()
+	m.trackWindowVisibility(win)
 
 	if m.sidebarItem != nil {
 		m.sidebarItem.SetEnabled(true)
 		m.sidebarItem.SetChecked(!m.app.collapsed)
 	}
+
+	win.OnClose(func(*mygo.CloseEvent) {
+		m.handleMainWindowClose()
+	})
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1823,6 +2471,19 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		}
 	})
 	return win
+}
+
+// handleMainWindowClose clears any active Main-window taskbar/Dock progress
+// while the window is still alive so closing Main mid-refresh never leaves an
+// app-wide Dock/launcher progress bar stuck.
+func (m *windowManager) handleMainWindowClose() {
+	if m == nil || m.app == nil {
+		return
+	}
+	m.app.flushUIStatePersist(false)
+	if m.app.busyMessage != "" {
+		m.setWindowProgress(winScopeMain, 0, mygo.ProgressNone)
+	}
 }
 
 // clearMainWindowTransientState closes every modal the Main window owns and drops
@@ -1853,7 +2514,6 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	a.guideModalOpen = false
 	a.channelMenuOpenKey = ""
 	if !hasScanWin {
-		a.scanWinGen++
 		a.stopScanTool()
 		a.scanModalOpen = false
 	}

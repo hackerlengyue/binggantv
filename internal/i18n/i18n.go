@@ -3,6 +3,7 @@ package i18n
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 )
@@ -72,6 +73,49 @@ func IsRTL(lang Lang) bool { return lang == LangAr }
 
 // detectSystemLocale returns the desktop platform locale (overridable in unit tests).
 var detectSystemLocale = platformSystemLocale
+
+// preferPlatformLocaleBeforeEnv reports whether platformSystemLocale should be
+// consulted before POSIX LC_ALL/LC_MESSAGES/LANGUAGE/LANG variables. On Windows,
+// Git Bash / MSYS2 / Cygwin shells frequently export LANG=C or LANG=en_US.UTF-8
+// that disagree with the Windows Display Language. Overridable in unit tests.
+var preferPlatformLocaleBeforeEnv = func() bool {
+	return runtime.GOOS == "windows"
+}
+
+type runtimeLocaleOverride struct {
+	tag  string
+	lang Lang
+	ok   bool
+}
+
+// runtimeSystemLocale holds the latest live OS locale delivered by the native app
+// runtime (for example MyGo's App.OnLocaleChanged), taking precedence over the
+// startup-cached platformSystemLocale() when non-empty.
+var runtimeSystemLocale atomic.Pointer[runtimeLocaleOverride]
+
+// SetRuntimeSystemLocale updates the live OS locale override used when the UI
+// language setting is "跟随系统". Pass an empty string to clear the override.
+func SetRuntimeSystemLocale(tag string) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		runtimeSystemLocale.Store(nil)
+		return
+	}
+	lang, ok := parseLocaleLang(tag)
+	runtimeSystemLocale.Store(&runtimeLocaleOverride{
+		tag:  tag,
+		lang: lang,
+		ok:   ok,
+	})
+}
+
+// RuntimeSystemLocale returns the active live OS locale override tag, or "".
+func RuntimeSystemLocale() string {
+	if ov := runtimeSystemLocale.Load(); ov != nil {
+		return ov.tag
+	}
+	return ""
+}
 
 // langFromLocaleToken maps one normalized POSIX/BCP-47 token ("zh_hant_tw", "ja_jp", ...) to a Lang.
 func langFromLocaleToken(norm string) (Lang, bool) {
@@ -231,6 +275,7 @@ type envLocaleMemoEntry struct {
 	lcAll, lcMsg, language, langEnv string
 	system                          string
 	consultedSystem                 bool
+	preferPlatform                  bool
 	lang                            Lang
 }
 
@@ -240,16 +285,52 @@ type envLocaleMemoEntry struct {
 var envLocaleMemo atomic.Pointer[envLocaleMemoEntry]
 
 // resolveEnvironmentLanguage resolves the Lang used when the setting is not a concrete
-// language ("跟随系统" or unrecognized). It honors explicit POSIX/CLI environment locales
-// first, then the desktop OS locale (macOS defaults / Windows Win32 / Linux locale.conf),
-// and memoizes the result lock-free.
+// language ("跟随系统" or unrecognized). It honors live runtime OS locale overrides first.
+// On Windows, the OS display language API is checked before POSIX environment variables
+// (falling back to env vars only when the platform locale is empty/unknown); on POSIX
+// platforms, explicit LC_ALL/LC_MESSAGES/LANGUAGE/LANG overrides precede platformSystemLocale.
 func resolveEnvironmentLanguage() Lang {
+	if ov := runtimeSystemLocale.Load(); ov != nil && ov.ok {
+		return ov.lang
+	}
+
 	lcAll := strings.TrimSpace(os.Getenv("LC_ALL"))
 	lcMsg := strings.TrimSpace(os.Getenv("LC_MESSAGES"))
 	language := strings.TrimSpace(os.Getenv("LANGUAGE"))
 	langEnv := strings.TrimSpace(os.Getenv("LANG"))
 
-	if cached := envLocaleMemo.Load(); cached != nil && !cached.consultedSystem &&
+	if preferPlatformLocaleBeforeEnv != nil && preferPlatformLocaleBeforeEnv() {
+		system := ""
+		if detectSystemLocale != nil {
+			system = detectSystemLocale()
+		}
+		if cached := envLocaleMemo.Load(); cached != nil && cached.preferPlatform && cached.consultedSystem &&
+			cached.system == system && cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
+			cached.language == language && cached.langEnv == langEnv {
+			return cached.lang
+		}
+		lang := LangZhHans
+		if resolved, ok := parseLocaleLang(system); ok {
+			lang = resolved
+		} else {
+			for _, val := range [...]string{lcAll, lcMsg, language, langEnv} {
+				if val == "" {
+					continue
+				}
+				if resolved, ok := parseLocaleLang(val); ok {
+					lang = resolved
+					break
+				}
+			}
+		}
+		envLocaleMemo.Store(&envLocaleMemoEntry{
+			lcAll: lcAll, lcMsg: lcMsg, language: language, langEnv: langEnv,
+			system: system, consultedSystem: true, preferPlatform: true, lang: lang,
+		})
+		return lang
+	}
+
+	if cached := envLocaleMemo.Load(); cached != nil && !cached.preferPlatform && !cached.consultedSystem &&
 		cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
 		cached.language == language && cached.langEnv == langEnv {
 		return cached.lang
@@ -270,7 +351,7 @@ func resolveEnvironmentLanguage() Lang {
 	if detectSystemLocale != nil {
 		system = detectSystemLocale()
 	}
-	if cached := envLocaleMemo.Load(); cached != nil && cached.consultedSystem &&
+	if cached := envLocaleMemo.Load(); cached != nil && !cached.preferPlatform && cached.consultedSystem &&
 		cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
 		cached.language == language && cached.langEnv == langEnv && cached.system == system {
 		return cached.lang
@@ -390,6 +471,8 @@ var dictEn = map[string]string{
 	"删除":              "Delete",
 	"取消":              "Cancel",
 	"关闭":              "Close",
+	"关闭窗口":            "Close Window",
+	"帮助":              "Help",
 	"完成":              "Done",
 	"保存修改":            "Save Changes",
 	"通用":              "General",
@@ -438,7 +521,7 @@ var dictEn = map[string]string{
 	"实时字幕与样式":         "Live Subtitles & Style",
 	"实时字幕翻译（6 大引擎）":   "Live Subtitle Translation",
 	"实验性功能":           "Experimental Features",
-	"关于 kankan":       "About kankan",
+	"关于 饼干TV":         "About Cookie TV",
 	"危险操作":            "Danger Zone",
 	"开始扫描":            "Start Scan",
 	"停止扫描":            "Stop Scan",
@@ -681,6 +764,8 @@ var dictZhHant = map[string]string{
 	"删除":              "刪除",
 	"取消":              "取消",
 	"关闭":              "關閉",
+	"关闭窗口":            "關閉視窗",
+	"帮助":              "說明",
 	"完成":              "完成",
 	"保存修改":            "儲存變更",
 	"通用":              "一般",
@@ -729,7 +814,7 @@ var dictZhHant = map[string]string{
 	"实时字幕与样式":         "即時字幕與樣式",
 	"实时字幕翻译（6 大引擎）":   "即時字幕翻譯（6 大引擎）",
 	"实验性功能":           "實驗性功能",
-	"关于 kankan":       "關於 kankan",
+	"关于 饼干TV":         "關於 餅乾TV",
 	"危险操作":            "危險操作",
 	"开始扫描":            "開始掃描",
 	"停止扫描":            "停止掃描",

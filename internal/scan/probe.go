@@ -11,13 +11,16 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	"kankan/internal/netx"
-	"kankan/internal/source"
+	"binggantv/internal/netx"
+	"binggantv/internal/source"
+	"binggantv/internal/winproc"
 )
 
 // Mode selects the type of stream probe.
@@ -41,6 +44,30 @@ var (
 	errUnsupportedContent = errors.New("HTTP response does not look like playable media")
 	errFFprobeOutputLimit = errors.New("ffprobe exceeded the metadata output limit")
 )
+
+// probeProtocolWhitelist is the -protocol_whitelist handed to FFprobe. Scans
+// only ever receive a validated remote URL (validateStreamURL rejects every
+// scheme outside the network set), so the demuxer is limited to the network
+// protocols IPTV playback needs. file, concat, subfile, data and cache are
+// absent, so a scanned host cannot answer with a playlist that makes FFprobe
+// open a local file or splice unrelated data into the probe.
+const probeProtocolWhitelist = "http,https,tls,tcp,udp,rtp,rtsp,rtsps,rtmp,rtmps,srt,mms,mmsh,mmst,httpproxy,crypto"
+
+// probeForbiddenHeaders are hop-by-hop and message-framing headers that must
+// never be forwarded from scan configuration into FFprobe's -headers argument.
+var probeForbiddenHeaders = map[string]struct{}{
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"proxy-authorization": {},
+	"proxy-authenticate":  {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+	"host":                {},
+}
 
 // ProbeMetadata contains the media and transport details available from a probe.
 type ProbeMetadata struct {
@@ -100,10 +127,42 @@ func withProbeDeadline(ctx context.Context) (context.Context, context.CancelFunc
 	return context.WithTimeout(ctx, defaultProbeTimeout)
 }
 
+// errProbeRestrictedRedirect refuses a redirect that would take a probe launched at a
+// public origin onto loopback, RFC1918, link-local or cloud metadata.
+var errProbeRestrictedRedirect = errors.New("探测禁止重定向到受限地址")
+
+// probeClient clones base with the same-origin credential policy. A probe launched at a
+// public origin additionally refuses redirects to restricted destinations and dials only
+// verified public addresses, so neither a 302 nor a DNS answer can pivot the scan onto an
+// internal service. A restricted origin (a user-scanned LAN address) keeps its behaviour,
+// and a custom RoundTripper has no dialer to guard.
+func probeClient(base *http.Client, initialRestricted bool) *http.Client {
+	client := source.SameOriginClient(base)
+	if initialRestricted {
+		return client
+	}
+	cp := *client
+	origCheck := client.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			return errProbeRestrictedRedirect
+		}
+		if err := origCheck(req, via); err != nil {
+			return err
+		}
+		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			return errProbeRestrictedRedirect
+		}
+		return nil
+	}
+	return source.WithRestrictedDialGuard(&cp)
+}
+
 // HTTPProbe checks whether an HTTP response looks like a supported media stream.
 // It closes the response after recognizing media or reading at most 64 KiB.
 func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent string, headers map[string]string) (meta ProbeMetadata, err error) {
-	if _, err := validateStreamURL(rawURL, ModeHTTP); err != nil {
+	streamURL, err := validateStreamURL(rawURL, ModeHTTP)
+	if err != nil {
 		return meta, &ConfigurationError{Reason: ConfigurationReasonInvalidURL, Detail: err.Error(), Err: err}
 	}
 	ctx, cancel := withProbeDeadline(ctx)
@@ -120,7 +179,17 @@ func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent strin
 	if client == nil {
 		client = http.DefaultClient
 	}
-	client = source.SameOriginClient(client)
+	base := client
+	initialRestricted := source.IsRestrictedMediaHost(streamURL.Hostname())
+	client = probeClient(base, initialRestricted)
+	// The guarded clone owns its own connection pools. A standalone probe must
+	// hand them back when it finishes, or every probe leaves idle sockets (and
+	// their read/write-loop goroutines) parked until GC. Run shares one guarded
+	// client across all its workers and closes it after the pool drains, so it
+	// passes an already-guarded client and skips this.
+	if !source.IsRestrictedDialGuarded(base) && source.IsRestrictedDialGuarded(client) {
+		defer client.CloseIdleConnections()
+	}
 	started := time.Now()
 	defer func() { meta.Latency = time.Since(started) }()
 	for {
@@ -292,10 +361,22 @@ func MediaProbe(ctx context.Context, ffprobePath, rawURL, userAgent string, head
 var lookPathFFprobe = exec.LookPath
 
 func locateFFprobe(path string) (string, error) {
-	for _, candidate := range []string{strings.TrimSpace(path), "ffprobe", "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"} {
-		if candidate != "" {
-			if resolved, err := lookPathFFprobe(candidate); err == nil {
-				return resolved, nil
+	var bundled []string
+	if exe, err := os.Executable(); err == nil {
+		bundled = bundledFFprobePaths(filepath.Dir(exe), runtime.GOOS)
+	}
+	if runtime.GOOS == "windows" {
+		if resolved := winproc.FindMediaTool("ffprobe", path, bundled...); resolved != "" {
+			return resolved, nil
+		}
+	} else {
+		candidates := append([]string{strings.TrimSpace(path)}, bundled...)
+		candidates = append(candidates, "ffprobe", "/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe")
+		for _, candidate := range candidates {
+			if candidate != "" {
+				if resolved, err := lookPathFFprobe(candidate); err == nil {
+					return resolved, nil
+				}
 			}
 		}
 	}
@@ -305,6 +386,20 @@ func locateFFprobe(path string) (string, error) {
 	}
 	detail := "ffprobe is unavailable. Install it or configure its executable path"
 	return "", &MediaProbeError{Reason: MediaProbeReasonFFprobeUnavailable, Detail: detail}
+}
+
+// Match the packaging layout used by player.FindBundledBinary.
+func bundledFFprobePaths(exeDir, goos string) []string {
+	name := "ffprobe"
+	if goos == "windows" {
+		name += ".exe"
+	}
+	paths := []string{filepath.Join(exeDir, "bin", name), filepath.Join(exeDir, name)}
+	if goos == "darwin" {
+		resources := filepath.Join(exeDir, "..", "Resources")
+		paths = append(paths, filepath.Join(resources, "bin", name), filepath.Join(resources, name))
+	}
+	return paths
 }
 
 func probeMedia(ctx context.Context, ffprobe string, streamURL *url.URL, userAgent string, headers map[string]string, rtspOverTCP bool) (ProbeMetadata, error) {
@@ -411,7 +506,7 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 	var output ffprobeOutput
 	cmd.Stdout = &output
 	started := time.Now()
-	err := cmd.Run()
+	err := winproc.RunInKillOnCloseJob(cmd)
 	meta := ProbeMetadata{Latency: time.Since(started)}
 	if output.truncated {
 		return meta, errFFprobeOutputLimit
@@ -440,7 +535,7 @@ func mediaProbeArgs(scheme, inputTarget string, httpArgs []string, rtspOverTCP, 
 			args = append(args, "-rtsp_transport", "tcp")
 		}
 	}
-	return append(args, "-i", inputTarget)
+	return append(args, "-protocol_whitelist", probeProtocolWhitelist, "-i", inputTarget)
 }
 
 func mediaHTTPArgs(userAgent string, headers map[string]string) ([]string, error) {
@@ -460,11 +555,13 @@ func mediaHTTPArgs(userAgent string, headers map[string]string) ([]string, error
 	}
 	req := &http.Request{Header: make(http.Header)}
 	source.ApplyHeaders(req, headers, userAgent)
-	if req.Host != "" {
-		req.Header.Set("Host", req.Host)
-	}
 	args := []string{"-user_agent", req.Header.Get("User-Agent")}
 	req.Header.Del("User-Agent")
+	for name := range req.Header {
+		if _, forbidden := probeForbiddenHeaders[strings.ToLower(strings.TrimSpace(name))]; forbidden {
+			req.Header.Del(name)
+		}
+	}
 	var lines strings.Builder
 	if err := req.Header.Write(&lines); err != nil {
 		return nil, fmt.Errorf("encoding media probe headers: %w", err)

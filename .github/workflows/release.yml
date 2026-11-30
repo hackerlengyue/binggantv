@@ -19,8 +19,11 @@ on:
         type: boolean
         default: false
 
+# Least privilege by default: the build jobs only read the repository. The
+# write scope is granted per job below (release:) instead of workflow-wide, so a
+# compromised build step cannot push to the repository or publish a release.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -36,6 +39,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # The job never pushes; keeping the token out of .git/config stops a
+          # build step from reusing it through the git credential helper.
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -58,17 +65,18 @@ jobs:
     name: Package macOS
     needs: test
     runs-on: macos-latest
+    # The Apple signing/notarization secrets are NOT job-level env: they are
+    # handed only to the two steps that actually consume them, so earlier steps
+    # (checkout, setup-go, brew install ffmpeg) never see them in their
+    # environment. All that stays here is a boolean derived from a secret, for
+    # the certificate-import step's `if` condition.
     env:
-      CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
-      NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      HAS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -80,10 +88,18 @@ jobs:
         if: env.BUNDLE_FFMPEG == '1'
         run: brew install ffmpeg
 
+      - name: Test macOS and Swift security suites
+        run: |
+          swift test --package-path modules/appleplayer/swift
+          CGO_ENABLED=0 go test -count=1 ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
+          CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin' .
+
       - name: Import signing certificate
-        if: env.MACOS_CERTIFICATE != ''
+        if: env.HAS_SIGNING_CERTIFICATE == 'true'
         env:
           KEYCHAIN_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
           echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
@@ -95,7 +111,16 @@ jobs:
             -k "$KEYCHAIN_PASSWORD" build.keychain
           security list-keychains -d user -s build.keychain
 
+      # package_macos.sh needs CODESIGN_IDENTITY while it builds and signs, and
+      # the notarization credentials when it submits the finished artifact.
       - name: Build package
+        env:
+          REQUIRE_NATIVE_MODULE: "1"
+          CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
+          NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           if [ "$BUNDLE_FFMPEG" = "1" ]; then
             export FFMPEG_BIN="$(command -v ffmpeg)"
@@ -106,7 +131,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kankan-macos
+          name: binggantv-macos
           path: |
             dist/*.dmg
             dist/*.zip
@@ -121,6 +146,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -135,11 +162,31 @@ jobs:
           sudo apt-get install -y ffmpeg
 
       - name: Install appimagetool
+        shell: bash
+        env:
+          # Optional SHA-256 of the downloaded AppImage, set as the repository
+          # variable APPIMAGETOOL_SHA256. Unset is allowed so releases keep
+          # working out of the box, but pinning is strongly recommended: the
+          # `continuous` tag below moves, so without a checksum the build runs
+          # whatever AppImage that URL serves at build time. Pinning also means
+          # pinning a release tag URL instead of `continuous`.
+          APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+          tools="$RUNNER_TEMP/tools"
+          install -d -m 0700 "$tools"
+          curl -fsSL -o "$tools/appimagetool" \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x "$RUNNER_TEMP/appimagetool"
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          if [[ -n "${APPIMAGETOOL_SHA256:-}" ]]; then
+            if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] ||
+              ! printf '%s  appimagetool\n' "$APPIMAGETOOL_SHA256" | (cd "$tools" && sha256sum --check --status); then
+              echo '::error::appimagetool SHA-256 verification failed' >&2
+              rm -f "$tools/appimagetool"
+              exit 1
+            fi
+            echo "appimagetool checksum verified"
+          fi
+          chmod +x "$tools/appimagetool"
+          echo "$tools" >> "$GITHUB_PATH"
 
       - name: Build package
         run: |
@@ -152,10 +199,11 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kankan-linux
+          name: binggantv-linux
           path: |
             dist/*.AppImage
             dist/*.tar.gz
+            dist/*.deb
             dist/*.sha256
           if-no-files-found: error
           retention-days: 7
@@ -167,6 +215,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -177,29 +227,64 @@ jobs:
       - name: Install ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
         shell: pwsh
+        env:
+          # Optional pin, set as the repository variable FFMPEG_WIN_SHA256: when
+          # present the download must hash to this value or the job fails rather
+          # than executing an unverified binary. Unset is allowed so releases
+          # keep working out of the box, but pin it, and pin the URL to a fixed
+          # release build instead of `ffmpeg-release-essentials.zip`, which is
+          # rebuilt in place over time.
+          FFMPEG_WIN_SHA256: ${{ vars.FFMPEG_WIN_SHA256 }}
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
           $dest = Join-Path $env:RUNNER_TEMP 'ffmpeg'
           Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $archive
-          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
-          $ffmpeg = Get-ChildItem -Path $dest -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          $ffprobe = Get-ChildItem -Path $dest -Recurse -Filter ffprobe.exe | Select-Object -First 1
-          if (-not $ffmpeg -or -not $ffprobe) {
-            throw 'The ffmpeg archive did not contain ffmpeg.exe and ffprobe.exe'
+          if ($env:FFMPEG_WIN_SHA256) {
+            $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+            if ($env:FFMPEG_WIN_SHA256 -notmatch '\A[0-9a-fA-F]{64}\z' -or $actual -ne $env:FFMPEG_WIN_SHA256) {
+              Remove-Item -LiteralPath $archive -Force
+              throw 'ffmpeg archive SHA-256 verification failed'
+            }
+            Write-Host 'ffmpeg archive checksum verified'
           }
-          "FFMPEG_BIN=$($ffmpeg.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "FFPROBE_BIN=$($ffprobe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+          $roots = @(Get-ChildItem -LiteralPath $dest -Directory -Filter 'ffmpeg-*-essentials_build')
+          if ($roots.Count -ne 1) {
+            throw 'Expected one ffmpeg-<version>-essentials_build directory in the archive'
+          }
+          $binDir = Join-Path $roots[0].FullName 'bin'
+          $ffmpeg = Join-Path $binDir 'ffmpeg.exe'
+          $ffprobe = Join-Path $binDir 'ffprobe.exe'
+          if (-not (Test-Path -LiteralPath $ffmpeg -PathType Leaf) -or -not (Test-Path -LiteralPath $ffprobe -PathType Leaf)) {
+            throw 'The ffmpeg archive did not contain bin\ffmpeg.exe and bin\ffprobe.exe'
+          }
+          "FFMPEG_BIN=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "FFPROBE_BIN=$ffprobe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Test Windows-specific packages
+        # The workflow-level `test` job runs on ubuntu-latest, so every
+        # `//go:build windows` security test (EPG calendar/open, DLNA receiver
+        # delete, winproc proc handling, store perms, mpv backend) is compiled
+        # out there. Run those packages natively before packaging so a
+        # Windows-only regression fails the release instead of shipping.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -count=1 ./internal/epg/... ./internal/dlna/... ./internal/subtitle/... ./internal/winproc/... ./internal/store/... ./internal/player/mpvbackend/...
+        env:
+          CGO_ENABLED: '0'
 
       - name: Install WiX
         shell: pwsh
         run: |
-          dotnet tool install --global wix
+          dotnet tool install --global wix --version 4.0.6 --allow-roll-forward
+          if ($LASTEXITCODE -ne 0) { throw "WiX installation failed with exit code $LASTEXITCODE" }
           "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Build package
         shell: pwsh
         run: |
-          $params = @{ Arch = 'amd64' }
+          $params = @{ Arch = 'amd64'; RequireMsi = $true }
           if ($env:FFMPEG_BIN) { $params.FFmpegBin = $env:FFMPEG_BIN }
           if ($env:FFPROBE_BIN) { $params.FFprobeBin = $env:FFPROBE_BIN }
           ./scripts/package_windows.ps1 @params
@@ -207,7 +292,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: kankan-windows
+          name: binggantv-windows
           path: |
             dist/*.msi
             dist/*.zip
@@ -222,22 +307,29 @@ jobs:
       - package-linux
       - package-windows
     runs-on: ubuntu-latest
+    # The only job that needs to write: it publishes the GitHub Release. The
+    # workflow-level permission stays read-only.
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: kankan-*
+          pattern: binggantv-*
           merge-multiple: true
 
       - name: Generate SHA256SUMS
+        shell: bash
         working-directory: dist
         run: |
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' ! -name '*.sha256' -print0 \
-            | sort -z | xargs -0 -r sha256sum > SHA256SUMS
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' ! -name '*.sha256' -printf '%f\0' \
+            | sort -z | xargs -0 -r sha256sum -- > SHA256SUMS
           cat SHA256SUMS
 
       - name: Resolve release tag
@@ -247,14 +339,19 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          version="$(python3 -c "import json; print(json.load(open('mygo.json'))['version'])")"
           tag="$INPUT_TAG"
           if [ -z "$tag" ]; then
             if [ "$REF_TYPE" = "tag" ]; then
               tag="$REF_NAME"
             else
-              version="$(python3 -c "import json; print(json.load(open('mygo.json'))['version'])")"
               tag="v$version"
             fi
+          fi
+          tag_version="${tag#v}"
+          if [ "$tag_version" != "$version" ]; then
+            echo "::error::Release tag '$tag' does not match mygo.json version '$version'. Update mygo.json or pass a matching tag." >&2
+            exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Publishing as $tag"

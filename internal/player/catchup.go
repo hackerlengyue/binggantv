@@ -2,18 +2,13 @@ package player
 
 import (
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/MoeForge/moego/regexp"
-
-	"kankan/internal/model"
-	"kankan/internal/parser/m3u"
-)
-
-var (
-	reCatchupAnyPlaceholder = regexp.MustCompile(`\$\{\(?b\)([^}]+)\}|\$\{\(?e\)([^}]+)\}|\{utc(?::([^}]+))?\}|\{utcend(?::([^}]+))?\}`)
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
 )
 
 // LookBackProgram is one scheduled programme in a channel's catchup timeline
@@ -216,15 +211,9 @@ func (s *LookBackSession) IsFinite(now time.Time) bool {
 // SupportsCatchup reports whether ch or its owning config has catchup playback configured,
 // including APTV's default /PLTV/ catchup stream heuristic.
 func SupportsCatchup(ch model.Channel, cfgCatchup, cfgCatchupSource string) bool {
-	mode, src := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
-	if src != "" {
-		return true
-	}
-	switch mode {
-	case "flussonic", "flussonic-hls", "flussonic-ts", "fs", "shift":
-		return ch.URL() != ""
-	}
-	return hasPLTVPath(ch.URL())
+	start := time.Now()
+	_, ok := BuildCatchupURL(ch, cfgCatchup, cfgCatchupSource, start, start.Add(time.Hour), false)
+	return ok
 }
 
 // BuildCatchupURL expands APTV catchup-source placeholders (${(b)X}, ${(e)X}, {utc:X}, {utcend:X},
@@ -236,26 +225,29 @@ func BuildCatchupURL(
 	start, end time.Time,
 	replacePLTVWithTVOD bool,
 ) (string, bool) {
-	baseURL := strings.TrimSpace(ch.URL())
+	baseURL := ch.URL()
 	mode, tpl := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
+	switch mode {
+	case "none", "disabled", "off":
+		return "", false
+	}
 
 	if end.IsZero() || !end.After(start) {
 		end = start.Add(time.Hour)
 	}
-	durationSec := int64(end.Sub(start).Seconds())
-	if durationSec < 60 {
-		durationSec = 60
-	}
+	end = end.In(start.Location())
+	durationSec := max(60, int64(end.Sub(start).Seconds()))
 
 	var raw string
 	switch {
 	case tpl != "":
-		expanded := expandCatchupTemplate(tpl, start, end, durationSec)
+		expanded := m3u.ExpandCatchupURL(tpl, start, end)
 		target, _, _ := strings.Cut(expanded, "#")
 		target, _, _ = strings.Cut(target, "?")
 		// A protocol-relative template (//host/path) is absolute once it inherits
 		// the stream URL's scheme.
-		if mode == "append" && !strings.Contains(target, "://") && !strings.HasPrefix(target, "//") && baseURL != "" {
+		if baseURL != "" && ((mode == "append" && !strings.Contains(target, "://") && !strings.HasPrefix(target, "//")) ||
+			((mode == "" || mode == "default") && isCatchupQuerySuffix(expanded))) {
 			raw = appendCatchupTemplate(baseURL, expanded)
 		} else {
 			raw = expanded
@@ -265,6 +257,8 @@ func BuildCatchupURL(
 				}
 			}
 		}
+	case mode == "xc" || mode == "xtream":
+		raw = buildXtreamCatchup(ch, start, durationSec/60)
 	case (mode == "flussonic" || mode == "flussonic-hls" || mode == "flussonic-ts" || mode == "fs") && baseURL != "":
 		raw = buildFlussonicCatchup(baseURL, start, durationSec)
 	case mode == "shift" && baseURL != "":
@@ -284,6 +278,14 @@ func BuildCatchupURL(
 		return "", false
 	}
 	return raw, true
+}
+
+// isCatchupQuerySuffix reports whether a template is a bare query suffix that
+// has to be appended to the channel URL instead of replacing it. Both "?" and
+// "&" introduce one: APTV playlists write `&utc={utc}` as readily as
+// `?utc={utc}`, and neither can stand alone as a stream URL.
+func isCatchupQuerySuffix(expanded string) bool {
+	return strings.HasPrefix(expanded, "?") || strings.HasPrefix(expanded, "&")
 }
 
 func appendCatchupQuery(baseURL, query string) string {
@@ -324,250 +326,77 @@ func withCatchupFragment(base, fragment string, hasFragment bool) string {
 	return base
 }
 
-func expandCatchupTemplate(tpl string, start, end time.Time, durationSec int64) string {
-	out := expandCatchupTimePlaceholders(tpl, start, end)
-	durStr := strconv.FormatInt(durationSec, 10)
-	durMinStr := strconv.FormatInt(max(1, durationSec/60), 10)
-	out = strings.NewReplacer(
-		"${duration}", durStr,
-		"{duration}", durStr,
-		"${duration_min}", durMinStr,
-		"{duration_min}", durMinStr,
-		"${start}", start.Format("2006-01-02:15-04"),
-		"{start}", start.Format("2006-01-02:15-04"),
-	).Replace(out)
-	return out
-}
-
-// expandCatchupTimePlaceholders expands all time placeholders in a single
-// left-to-right pass while tracking URL path/query/fragment context strictly
-// from literal template bytes outside placeholders. That way a quoted '?' or
-// '#' inside an earlier placeholder can never corrupt the context of a later one.
-func expandCatchupTimePlaceholders(tpl string, start, end time.Time) string {
-	locs := reCatchupAnyPlaceholder.FindAllStringSubmatchIndex(tpl, -1)
-	if len(locs) == 0 {
-		return tpl
-	}
-	inQuery := strings.HasPrefix(strings.TrimSpace(tpl), "&")
-	inFragment := false
-	var b strings.Builder
-	b.Grow(len(tpl) + 32)
-	prev := 0
-	for _, loc := range locs {
-		startIdx, endIdx := loc[0], loc[1]
-		literal := tpl[prev:startIdx]
-		b.WriteString(literal)
-		for i := 0; i < len(literal); i++ {
-			switch literal[i] {
-			case '#':
-				inFragment = true
-				inQuery = false
-			case '?':
-				if !inFragment {
-					inQuery = true
+func buildXtreamCatchup(ch model.Channel, start time.Time, durationMin int64) string {
+	window := "/" + strconv.FormatInt(durationMin, 10) + "/" + start.Format("2006-01-02:15-04") + "/"
+	base := ch.URL()
+	ext := ".ts"
+	if m3u.IsValidHTTPURL(base) {
+		u, _ := url.Parse(base)
+		escaped := u.EscapedPath()
+		segments := strings.Split(strings.TrimPrefix(escaped, "/"), "/")
+		n := len(segments)
+		if n == 3 || (n > 3 && segments[n-4] == "live") {
+			user, pass, stream := segments[n-3], segments[n-2], segments[n-1]
+			streamExt := path.Ext(stream)
+			if user != "" && pass != "" && streamExt != "" && stream != streamExt {
+				root := ""
+				if n > 4 {
+					root = "/" + strings.Join(segments[:n-4], "/")
 				}
+				setCatchupEscapedPath(u, root+"/timeshift/"+user+"/"+pass+window+stream)
+				return u.String()
 			}
 		}
-		var expanded string
-		switch {
-		case loc[2] >= 0 && loc[3] >= 0: // ${(b)...}
-			expanded = formatCatchupTimeTokenInContext(tpl[loc[2]:loc[3]], start, inQuery)
-		case loc[4] >= 0 && loc[5] >= 0: // ${(e)...}
-			expanded = formatCatchupTimeTokenInContext(tpl[loc[4]:loc[5]], end, inQuery)
-		case strings.HasPrefix(tpl[startIdx:endIdx], "{utcend"):
-			token := "timestamp"
-			if loc[8] >= 0 && loc[9] >= 0 && strings.TrimSpace(tpl[loc[8]:loc[9]]) != "" {
-				token = tpl[loc[8]:loc[9]]
-			}
-			expanded = formatCatchupTimeTokenInContext(token, end.UTC(), inQuery)
-		default: // {utc...}
-			token := "timestamp"
-			if loc[6] >= 0 && loc[7] >= 0 && strings.TrimSpace(tpl[loc[6]:loc[7]]) != "" {
-				token = tpl[loc[6]:loc[7]]
-			}
-			expanded = formatCatchupTimeTokenInContext(token, start.UTC(), inQuery)
-		}
-		b.WriteString(expanded)
-		prev = endIdx
-	}
-	b.WriteString(tpl[prev:])
-	return b.String()
-}
-
-func formatCatchupTimeToken(spec string, t time.Time) string {
-	return formatCatchupTimeTokenInContext(spec, t, false)
-}
-
-func formatCatchupTimeTokenInContext(spec string, t time.Time, inQuery bool) string {
-	s := strings.TrimSpace(spec)
-	// Parse optional timezone qualifier suffix (:utc / |utc / :gmt / :local) per APTV docs.
-	for _, sep := range []string{":", "|"} {
-		if idx := strings.LastIndex(s, sep); idx >= 0 {
-			tail := strings.ToLower(strings.TrimSpace(s[idx+1:]))
-			switch tail {
-			case "utc", "gmt", "z":
-				t = t.UTC()
-				s = strings.TrimSpace(s[:idx])
-			case "local":
-				t = t.Local()
-				s = strings.TrimSpace(s[:idx])
-			}
+		if suffix := path.Ext(u.Path); suffix == ".m3u8" || suffix == ".ts" {
+			ext = suffix
 		}
 	}
-	switch strings.ToLower(s) {
-	case "", "timestamp", "unix", "utc", "s":
-		return strconv.FormatInt(t.Unix(), 10)
-	case "ms", "timestamp_ms":
-		return strconv.FormatInt(t.UnixMilli(), 10)
-	case "iso", "iso8601":
-		return t.UTC().Format(time.RFC3339)
+	server := strings.TrimSpace(ch[model.KeyXtreamServer])
+	user, pass := strings.TrimSpace(ch[model.KeyXtreamUser]), strings.TrimSpace(ch[model.KeyXtreamPass])
+	stream := strings.TrimSpace(ch[model.KeyStreamID])
+	if !m3u.IsValidHTTPURL(server) || user == "" || pass == "" || stream == "" {
+		return ""
 	}
-	// Format the mixed Java SimpleDateFormat / strftime / Go reference layout
-	// pattern in a single pass. Quoted literals are copied verbatim instead of
-	// being handed to t.Format, while unquoted non-token runs still support Go
-	// reference layouts (such as "20060102150405" or ".000"). '' is a literal
-	// apostrophe both inside and outside quotes.
-	out := formatCatchupSpec(s, t)
-	return escapeCatchupToken(out, inQuery)
+	u, _ := url.Parse(server)
+	// The endpoint's own query and fragment address the portal script, never
+	// the timeshift stream the path below describes. Carrying them over would
+	// paste `?username=u&password=p#frag` onto a URL whose path
+	// already names the user and password.
+	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
+	root := xtreamPortalRoot(u.EscapedPath())
+	setCatchupEscapedPath(u, root+"/timeshift/"+url.PathEscape(user)+"/"+url.PathEscape(pass)+window+url.PathEscape(stream)+ext)
+	return u.String()
 }
 
-func escapeCatchupToken(s string, inQuery bool) string {
-	// Percent-encode literal '%' first so subsequent %XX escapes are never double-encoded.
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, " ", "%20")
-	s = strings.ReplaceAll(s, "#", "%23")
-	if inQuery {
-		s = strings.ReplaceAll(s, "&", "%26")
-		s = strings.ReplaceAll(s, "+", "%2B")
-		s = strings.ReplaceAll(s, "=", "%3D")
-		s = strings.ReplaceAll(s, ";", "%3B")
-	} else {
-		s = strings.ReplaceAll(s, "?", "%3F")
-	}
-	return s
+// xtreamPortalAPIEndpoints are the endpoint scripts an Xtream portal address is
+// normally spelled with, along with the directory each one may sit in. Matching
+// is case-insensitive, because a portal answers the same way whether the
+// playlist spells its endpoint `player_api.php` or `PLAYER_API.PHP`.
+var xtreamPortalAPIEndpoints = []struct {
+	suffix, dir string
+}{
+	{"/player_api.php", "/player"},
+	{"/get.php", ""},
+	{"/xmltv.php", ""},
 }
 
-var catchupStrftimeLayouts = map[string]string{
-	"%Y": "2006",
-	"%y": "06",
-	"%m": "01",
-	"%d": "02",
-	"%H": "15",
-	"%I": "03",
-	"%M": "04",
-	"%S": "05",
-	"%z": "-0700",
-}
-
-// catchupJavaLayouts lists Java/Unicode and Go Z07 timezone tokens longest first
-// so "yyyy" wins over "yy" and Go's "Z07:00" wins over Java's single-letter "Z".
-var catchupJavaLayouts = []struct{ token, layout string }{
-	{"Z07:00:00", "Z07:00:00"},
-	{"Z07:00", "Z07:00"},
-	{"Z070000", "Z070000"},
-	{"Z0700", "Z0700"},
-	{"Z07", "Z07"},
-	{"yyyy", "2006"},
-	{"YYYY", "2006"},
-	{"yy", "06"},
-	{"MM", "01"},
-	{"dd", "02"},
-	{"DD", "02"},
-	{"HH", "15"},
-	{"hh", "03"},
-	{"mm", "04"},
-	{"ss", "05"},
-	{"Y", "2006"},
-	{"m", "01"},
-	{"d", "02"},
-	{"H", "15"},
-	{"M", "04"},
-	{"S", "05"},
-	{"Z", "-0700"},
-}
-
-// formatCatchupSpec expands Java, strftime, and unquoted Go reference layout
-// tokens while copying Java-quoted literals verbatim. Strftime tokens and %%
-// expand only outside quotes, and %s is the epoch-second value only when
-// unquoted, so "%%s" and "'%s'" both produce literal "%s".
-func formatCatchupSpec(spec string, t time.Time) string {
-	var out strings.Builder
-	var unquoted strings.Builder
-	out.Grow(len(spec) + 16)
-	flushUnquoted := func() {
-		if unquoted.Len() == 0 {
-			return
-		}
-		out.WriteString(t.Format(unquoted.String()))
-		unquoted.Reset()
-	}
-	for i := 0; i < len(spec); {
-		switch c := spec[i]; {
-		case c == '\'':
-			flushUnquoted()
-			// Java quoting: a doubled quote is a literal apostrophe; a lone
-			// quote opens a literal run (possibly unterminated at the end).
-			if i+1 < len(spec) && spec[i+1] == '\'' {
-				out.WriteByte('\'')
-				i += 2
-				continue
+// xtreamPortalRoot turns a portal endpoint address into the portal root that
+// timeshift paths are built under.
+func xtreamPortalRoot(escapedPath string) string {
+	root := strings.TrimRight(escapedPath, "/")
+	for _, endpoint := range xtreamPortalAPIEndpoints {
+		n := len(endpoint.suffix)
+		if len(root) >= n && strings.EqualFold(root[len(root)-n:], endpoint.suffix) {
+			root = root[:len(root)-n]
+			// The endpoint can advertise itself through its panel directory, and
+			// the timeshift stream lives one level above that directory.
+			if d := len(endpoint.dir); d > 0 && len(root) >= d && strings.EqualFold(root[len(root)-d:], endpoint.dir) {
+				root = root[:len(root)-d]
 			}
-			i++
-			for i < len(spec) {
-				if spec[i] == '\'' {
-					if i+1 < len(spec) && spec[i+1] == '\'' {
-						out.WriteByte('\'')
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				out.WriteByte(spec[i])
-				i++
-			}
-		case c == '%':
-			flushUnquoted()
-			if i+1 >= len(spec) {
-				out.WriteByte('%')
-				i++
-				continue
-			}
-			token := spec[i : i+2]
-			switch token {
-			case "%%":
-				out.WriteByte('%')
-			case "%s":
-				out.WriteString(strconv.FormatInt(t.Unix(), 10))
-			default:
-				layout, ok := catchupStrftimeLayouts[token]
-				if !ok {
-					out.WriteString(token)
-					i += 2
-					continue
-				}
-				out.WriteString(t.Format(layout))
-			}
-			i += 2
-		default:
-			matched := false
-			for _, tok := range catchupJavaLayouts {
-				if strings.HasPrefix(spec[i:], tok.token) {
-					flushUnquoted()
-					out.WriteString(t.Format(tok.layout))
-					i += len(tok.token)
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				unquoted.WriteByte(c)
-				i++
-			}
+			return root
 		}
 	}
-	flushUnquoted()
-	return out.String()
+	return root
 }
 
 func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64) string {

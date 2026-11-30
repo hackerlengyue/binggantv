@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -16,10 +17,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 const (
@@ -31,6 +33,11 @@ const (
 	urlSuffix        = ".url"
 	cacheTempPrefix  = ".epg-"
 	maxGuideBytes    = maxXMLTVBytes + (1 << 20)
+	// maxEPGSidecarBytes bounds the sidecars read back from the cache directory.
+	// A .hops sidecar is a small JSON policy map and a .url sidecar is one
+	// redacted URL, so anything approaching a megabyte is not ours and is
+	// refused before it is read into memory.
+	maxEPGSidecarBytes = 1 << 20
 
 	// maxMemoryGuides and maxMemoryProgrammes cap the in-memory guide cache.
 	// Disk entries are never evicted by these limits.
@@ -46,30 +53,43 @@ const (
 	maxDiskCacheBytes = 200 << 20
 	maxDiskCacheAge   = 30 * 24 * time.Hour
 
-	// maxDIYPCacheEntries bounds the per-(URL, channel, date) DIYP schedule
-	// cache. Today's schedule stays fresh for diypTodayTTL; past dates are
-	// immutable and are kept for diypPastTTL.
+	// Bound the DIYP cache by schedule count and estimated retained bytes.
 	maxDIYPCacheEntries = 128
+	maxDIYPCacheBytes   = 16 << 20
 	diypTodayTTL        = 15 * time.Minute
 	diypPastTTL         = 24 * time.Hour
 
-	// maxConcurrentWarmParses bounds how many disk warmups may build an in-memory
-	// index at the same time. Concurrent lookups for the same key share one parse
-	// (see warmFromDisk); this cap covers simultaneous misses on different keys so
-	// many large guides cannot each allocate a full copy of themselves at once.
+	// Disk warmups and network loads share this limit through parsing and
+	// index construction, including simultaneous misses on different keys.
 	maxConcurrentWarmParses = 2
+	// Cold downloads spool to disk before parsing. Bound those scratch files
+	// independently so a network stall cannot consume a disk warmup slot.
+	maxConcurrentGuideDownloads = 4
+
+	// maxEPGKeyGenEntries bounds the per-key publication counter map. Long
+	// 24h EPG/Xtream zapping touches an unbounded number of distinct cache keys
+	// (URL, headers, credentials, stream id) and every delete/invalidation adds
+	// one, so the map would otherwise grow for the life of the process. The
+	// manager prunes counters for keys it no longer tracks and, failing that,
+	// resets the map and bumps keyGenEpoch so in-flight work cannot publish.
+	maxEPGKeyGenEntries = 4096
 )
+
+// maxEPGKeyGen is the effective cap for Manager.keyGen. It is a variable so
+// tests can shrink it instead of inserting thousands of keys.
+var maxEPGKeyGen = maxEPGKeyGenEntries
 
 var errDIYPResponse = errors.New("XMLTV endpoint returned JSON")
 
 // Manager shares loaded XMLTV guides across lookups.
 type Manager struct {
-	cacheDir string
-	ttl      time.Duration
-	mu       sync.Mutex
-	diskMu   sync.RWMutex
-	entries  map[string]*guideEntry
-	flights  map[string]*guideFlight
+	cacheDir      string
+	ttl           time.Duration
+	mu            sync.Mutex
+	diskMu        sync.RWMutex
+	entries       map[string]*guideEntry
+	flights       map[string]*guideFlight
+	forcedFlights map[string]*guideFlight
 	// maxDiskBytes and maxDiskAge bound the on-disk guide cache. A nonpositive
 	// value disables that budget. They are read while diskMu is held and are
 	// only changed before the Manager is shared, so tests can inject small
@@ -78,24 +98,30 @@ type Manager struct {
 	maxDiskAge   time.Duration
 	// warmups coalesces concurrent disk warmups by cache key, and warmSem bounds
 	// how many different keys parse their guide at once.
-	warmups map[string]*guideWarm
-	warmSem chan struct{}
+	warmups     map[string]*guideWarm
+	warmSem     chan struct{}
+	downloadSem chan struct{}
 	// diyp caches parsed DIYP schedules per (URL, channel, date) under mu.
-	diyp map[string]*diypEntry
+	diyp         map[string]*diypEntry
+	diypBytes    int64
+	maxDIYPBytes int64 // Immutable after construction.
 	// cacheGen is advanced by ClearCache while mu is held. A DIYP fetch records
 	// it before its request starts and only publishes its parsed schedule if the
 	// generation is still current, so a fetch that was in flight across a clear
 	// cannot repopulate the cache the user just emptied.
 	cacheGen uint64
-	// gen is advanced whenever a cache key is invalidated. keyGen tracks per-key
-	// download publication order under mu so a slower concurrent forced refresh
-	// for the same key cannot overwrite a newer commit on disk without
-	// suppressing unrelated keys' disk commits.
-	gen    atomic.Uint64
-	keyGen map[string]uint64
+	// gen is advanced by a full cache clear. keyGen tracks updates and
+	// invalidations per key under mu so an older warmup or normal load cannot
+	// overwrite a newer result. keyGenEpoch is advanced whenever the whole map is
+	// reset (a clear, or the size cap being hit); an in-flight warmup or load
+	// records both before it parses, so versions restarting from zero can never
+	// alias an older observer's snapshot.
+	gen         atomic.Uint64
+	keyGenEpoch uint64
+	keyGen      map[string]uint64
 	// warmDiskHook runs after a disk warmup has parsed its guide and before the
 	// result is published, while a warmSem slot is held. warmIndexHook runs after
-	// the in-memory index has been built, immediately before that slot is
+	// an in-memory index has been built, immediately before that slot is
 	// released. mutationHook runs while the cache mutation lock (diskMu) is held,
 	// after a delete/clear invalidated memory and before disk files are removed.
 	// testRemoveSidecar overrides sidecar removal while diskMu is held so a test
@@ -112,7 +138,8 @@ type guideFlight struct {
 	done         chan struct{}
 	cancel       context.CancelFunc
 	waiters      int
-	forceRefresh bool
+	keyGen       uint64
+	keyGenEpoch  uint64
 	nativeHopsFn func() map[string]string
 	// Results are published by closing done.
 	entry        *guideEntry
@@ -134,13 +161,15 @@ type guideWarm struct {
 // diypEntry is one parsed DIYP schedule for a single channel and civil date.
 // specKey records the endpoint, credentials and proxy route the schedule was
 // fetched through; nativeHops records the native proxy decisions that route
-// made so a later lookup can reject a schedule from a changed route.
+// made so a later lookup can reject a schedule from a changed route. Entries
+// are immutable after publication.
 type diypEntry struct {
-	programs   []Programme
-	date       time.Time
-	fetchedAt  time.Time
-	specKey    string
-	nativeHops map[string]string
+	programs      []Programme
+	date          time.Time
+	fetchedAt     time.Time
+	specKey       string
+	nativeHops    map[string]string
+	retainedBytes int64
 }
 
 // cachedDIYPSchedule returns a copy of the cached DIYP schedule for key when it
@@ -160,22 +189,20 @@ func (m *Manager) cachedDIYPSchedule(spec SourceSpec, key string, now time.Time)
 	}
 	ttl := diypScheduleTTL(entry.date, now)
 	if now.Sub(entry.fetchedAt) >= ttl {
-		delete(m.diyp, key)
+		m.deleteDIYPScheduleLocked(key)
 		m.mu.Unlock()
 		return nil, false
 	}
-	programs := slices.Clone(entry.programs)
-	hops := maps.Clone(entry.nativeHops)
 	m.mu.Unlock()
-	if !warmHopsAllowed(spec, hops) {
+	if !warmHopsAllowed(spec, entry.nativeHops) {
 		m.mu.Lock()
 		if m.diyp[key] == entry {
-			delete(m.diyp, key)
+			m.deleteDIYPScheduleLocked(key)
 		}
 		m.mu.Unlock()
 		return nil, false
 	}
-	return programs, true
+	return slices.Clone(entry.programs), true
 }
 
 // storeDIYPSchedule caches a parsed DIYP schedule keyed by (URL, channel, date),
@@ -192,7 +219,14 @@ func (m *Manager) storeDIYPSchedule(key string, spec SourceSpec, date time.Time,
 		hops = spec.NativeHops()
 	}
 	specKey := diypSpecKey(spec)
-	now := time.Now()
+	size := estimateDIYPBytes(key, specKey, programs, hops)
+	if size > m.maxDIYPBytes {
+		return
+	}
+	entry := &diypEntry{
+		programs: cloneDIYPCacheProgrammes(programs), date: date, fetchedAt: time.Now(),
+		specKey: specKey, nativeHops: maps.Clone(hops), retainedBytes: size,
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.cacheGen != gen {
@@ -201,28 +235,63 @@ func (m *Manager) storeDIYPSchedule(key string, spec SourceSpec, date time.Time,
 	if m.diyp == nil {
 		m.diyp = make(map[string]*diypEntry)
 	}
-	m.diyp[key] = &diypEntry{
-		programs: slices.Clone(programs), date: date, fetchedAt: now,
-		specKey: specKey, nativeHops: maps.Clone(hops),
-	}
-	for len(m.diyp) > maxDIYPCacheEntries {
-		oldestKey := ""
-		var oldest time.Time
+	m.deleteDIYPScheduleLocked(key)
+	m.diyp[key] = entry
+	m.diypBytes += size
+	for len(m.diyp) > maxDIYPCacheEntries || m.diypBytes > m.maxDIYPBytes {
+		var oldestKey string
+		var oldest *diypEntry
 		for candidate, entry := range m.diyp {
-			if oldestKey == "" || entry.fetchedAt.Before(oldest) {
-				oldestKey, oldest = candidate, entry.fetchedAt
+			if oldest == nil || entry.fetchedAt.Before(oldest.fetchedAt) ||
+				(entry.fetchedAt.Equal(oldest.fetchedAt) && candidate < oldestKey) {
+				oldestKey, oldest = candidate, entry
 			}
 		}
-		if oldestKey == "" {
-			return
-		}
-		delete(m.diyp, oldestKey)
+		m.deleteDIYPScheduleLocked(oldestKey)
 	}
+}
+
+func (m *Manager) deleteDIYPScheduleLocked(key string) {
+	if entry := m.diyp[key]; entry != nil {
+		m.diypBytes -= entry.retainedBytes
+		delete(m.diyp, key)
+	}
+}
+
+// cloneDIYPCacheProgrammes detaches cached text from the JSON response that
+// the decoder may have sliced it from, so the byte estimate counts what the
+// cache keeps alive.
+func cloneDIYPCacheProgrammes(programs []Programme) []Programme {
+	copied := slices.Clone(programs)
+	for i := range copied {
+		p := &copied[i]
+		p.StartRaw = strings.Clone(p.StartRaw)
+		p.StopRaw = strings.Clone(p.StopRaw)
+		p.ChannelID = strings.Clone(p.ChannelID)
+		p.ChannelName = strings.Clone(p.ChannelName)
+		p.Title = strings.Clone(p.Title)
+		p.Desc = strings.Clone(p.Desc)
+	}
+	return copied
+}
+
+// estimateDIYPBytes counts programme structs and string payloads, excluding
+// allocator overhead and map buckets.
+func estimateDIYPBytes(key, specKey string, programs []Programme, hops map[string]string) int64 {
+	size := int64(unsafe.Sizeof(diypEntry{})) + int64(len(key)+len(specKey))
+	size += int64(len(programs)) * int64(unsafe.Sizeof(Programme{}))
+	for _, p := range programs {
+		size += int64(len(p.StartRaw) + len(p.StopRaw) + len(p.ChannelID) + len(p.ChannelName) + len(p.Title) + len(p.Desc))
+	}
+	for host, hop := range hops {
+		size += int64(2*unsafe.Sizeof(host)) + int64(len(host)+len(hop))
+	}
+	return size
 }
 
 func sameCivilDay(a, b time.Time) bool {
 	ay, am, ad := a.Date()
-	by, bm, bd := b.Date()
+	by, bm, bd := b.In(a.Location()).Date()
 	return ay == by && am == bm && ad == bd
 }
 
@@ -289,9 +358,12 @@ func NewManager(cacheDir string, ttl time.Duration) *Manager {
 		cacheDir: cacheDir, ttl: ttl,
 		maxDiskBytes: maxDiskCacheBytes, maxDiskAge: maxDiskCacheAge,
 		entries: make(map[string]*guideEntry), flights: make(map[string]*guideFlight),
-		warmups: make(map[string]*guideWarm),
-		diyp:    make(map[string]*diypEntry),
-		warmSem: make(chan struct{}, maxConcurrentWarmParses),
+		forcedFlights: make(map[string]*guideFlight),
+		keyGen:        make(map[string]uint64),
+		warmups:       make(map[string]*guideWarm),
+		diyp:          make(map[string]*diypEntry), maxDIYPBytes: maxDIYPCacheBytes,
+		warmSem:     make(chan struct{}, maxConcurrentWarmParses),
+		downloadSem: make(chan struct{}, maxConcurrentGuideDownloads),
 	}
 }
 
@@ -319,6 +391,9 @@ func (m *Manager) currentTTL() time.Duration {
 // on disk. It answers extensionless endpoints from cache without any network
 // work, so probing DIYP can no longer starve a warm guide.
 func (m *Manager) warmGuide(ctx context.Context, spec SourceSpec) (*guideEntry, bool) {
+	if !cacheRouteValid(spec) {
+		return nil, false
+	}
 	key := guideCacheKey(spec)
 	m.mu.Lock()
 	entry := m.entries[key]
@@ -339,13 +414,15 @@ func (m *Manager) warmGuide(ctx context.Context, spec SourceSpec) (*guideEntry, 
 		return m.warmFromDisk(ctx, spec, key)
 	}
 	m.mu.Unlock()
-	if !spec.ValidateHops(maps.Clone(entry.nativeHops)) {
+	if !spec.ValidateHops(maps.Clone(entry.nativeHops)) || !cacheRouteValid(spec) {
 		return nil, false
 	}
 	m.mu.Lock()
-	if m.entries[key] == entry {
-		entry.lastUsed = time.Now()
+	if m.entries[key] != entry {
+		m.mu.Unlock()
+		return nil, false
 	}
+	entry.lastUsed = time.Now()
 	m.mu.Unlock()
 	return entry, true
 }
@@ -360,6 +437,9 @@ func (m *Manager) warmGuide(ctx context.Context, spec SourceSpec) (*guideEntry, 
 // DeleteCacheEntry that ran while the file was being parsed must not be undone
 // by re-inserting the cleared guide.
 func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string) (*guideEntry, bool) {
+	if m.cacheDir == "" || ctx.Err() != nil || !cacheRouteValid(spec) {
+		return nil, false
+	}
 	m.mu.Lock()
 	if warm := m.warmups[key]; warm != nil {
 		warm.waiters++
@@ -369,7 +449,7 @@ func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string)
 			// Joining another lookup's warmup must not bypass this caller's proxy
 			// policy: the owner validated the recorded hops against its own policy,
 			// which may be more permissive than this caller's.
-			if warm.entry == nil || !warmHopsAllowed(spec, warm.entry.nativeHops) {
+			if warm.entry == nil || !warmHopsAllowed(spec, warm.entry.nativeHops) || !cacheRouteValid(spec) {
 				return nil, false
 			}
 			return warm.entry, true
@@ -378,19 +458,13 @@ func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string)
 		}
 	}
 	gen := m.gen.Load()
-	keyGen := m.keyGen[key]
+	keyGen, keyGenEpoch := m.keyGen[key], m.keyGenEpoch
 	warm := &guideWarm{done: make(chan struct{}), waiters: 1}
 	m.warmups[key] = warm
 	m.mu.Unlock()
 
-	acquired := false
-	select {
-	case m.warmSem <- struct{}{}:
-		acquired = true
-	case <-ctx.Done():
-	}
 	var loaded *guideEntry
-	if acquired {
+	if m.acquireParseSlot(ctx) == nil {
 		guide, hops := m.readDisk(ctx, spec, key)
 		if m.warmDiskHook != nil {
 			m.warmDiskHook()
@@ -412,26 +486,28 @@ func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string)
 		<-m.warmSem
 	}
 
+	cacheValid := loaded != nil && cacheRouteValid(spec)
 	m.mu.Lock()
 	// Only detach this warmup if it is still the registered one. A cache clear or
 	// delete detaches it so lookups that start afterwards cannot join it, and a
 	// newer warmup may already be registered under the same key.
-	if m.warmups[key] == warm {
+	registered := m.warmups[key] == warm
+	if registered {
 		delete(m.warmups, key)
 	}
 	// Publish only under both the manager-wide clear generation and this key's
 	// publication sequence observed before parsing, so a newer forced refresh
 	// or invalidation for key cannot be undone even if its entry was evicted
-	// from memory while this warmup was still running. Discard loaded when
+	// from memory while this warmup was still running. The epoch is checked too:
+	// a full keyGen reset restarts counters at zero, so a matching counter alone
+	// would let this pre-reset warmup publish after a clear. Discard loaded when
 	// superseded so callers (e.g. runLoad) do not republish it either.
 	if loaded != nil {
-		if gen != m.gen.Load() || keyGen != m.keyGen[key] {
+		if !registered || !cacheValid || gen != m.gen.Load() || keyGenEpoch != m.keyGenEpoch || keyGen != m.keyGen[key] {
 			loaded = nil
-		} else if spec.CacheValid == nil || spec.CacheValid() {
-			if m.entries[key] == nil {
-				m.entries[key] = loaded
-				m.enforceMemoryCapLocked(key)
-			}
+		} else if m.entries[key] == nil {
+			m.entries[key] = loaded
+			m.enforceMemoryCapLocked(key)
 		}
 	}
 	m.mu.Unlock()
@@ -441,12 +517,31 @@ func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string)
 	return loaded, loaded != nil
 }
 
+// acquireParseSlot reserves a shared XMLTV parse slot. The caller releases it
+// after parsing and building the index.
+func (m *Manager) acquireParseSlot(ctx context.Context) error {
+	select {
+	case m.warmSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-m.warmSem
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // warmHopsAllowed reports whether spec's proxy policy still accepts the hop
 // metadata recorded for a disk-warmed guide. A guide without hop metadata, or a
 // caller without a policy, has nothing to validate. Validators may mutate the
 // map they receive, so they always get a clone.
 func warmHopsAllowed(spec SourceSpec, hops map[string]string) bool {
 	return len(hops) == 0 || spec.ValidateHops == nil || spec.ValidateHops(maps.Clone(hops))
+}
+
+func cacheRouteValid(spec SourceSpec) bool {
+	return spec.CacheValid == nil || spec.CacheValid()
 }
 
 // HasFreshCache reports whether any of specs has a fresh (non-expired)
@@ -529,11 +624,6 @@ func (m *Manager) hasFreshMemoryGuide(spec SourceSpec, ch model.Channel, key str
 	}
 	age := now.Sub(entry.guide.LoadedAt)
 	hops := maps.Clone(entry.nativeHops)
-	matches := true
-	if ch != nil {
-		programs, _, _ := entry.match(ch)
-		matches = hasProgrammeOnDay(programs, civilDayStart(day, day.Location()))
-	}
 	m.mu.Unlock()
 	if age >= maxAge || age >= ttl {
 		return false, false
@@ -541,7 +631,12 @@ func (m *Manager) hasFreshMemoryGuide(spec SourceSpec, ch model.Channel, key str
 	if !warmHopsAllowed(spec, hops) {
 		return false, false
 	}
-	return true, matches
+	if ch == nil {
+		return true, true
+	}
+	programs, _, _ := entry.match(ch)
+	programs = ApplyTVGShift(programs, ch[model.KeyTvgShift])
+	return true, hasProgrammeOnDay(programs, civilDayStart(day, day.Location()))
 }
 
 // hasFreshDiskGuide checks one spec's on-disk guide without parsing it. The
@@ -570,7 +665,7 @@ func (m *Manager) hasFreshDiskGuide(spec SourceSpec, key string, now time.Time, 
 		return false
 	}
 	var hops map[string]string
-	if data, err := os.ReadFile(name + hopsSuffix); err == nil {
+	if data, err := readEPGSidecar(name + hopsSuffix); err == nil {
 		if json.Unmarshal(data, &hops) != nil {
 			m.diskMu.RUnlock()
 			return false
@@ -597,7 +692,7 @@ func (m *Manager) hasFreshDIYPSchedule(spec SourceSpec, now time.Time, maxAge ti
 		if age >= maxAge || age >= diypTodayTTL {
 			continue
 		}
-		candidates = append(candidates, maps.Clone(entry.nativeHops))
+		candidates = append(candidates, entry.nativeHops)
 	}
 	m.mu.Unlock()
 	for _, hops := range candidates {
@@ -617,29 +712,23 @@ func (m *Manager) hasFreshDIYPSchedule(spec SourceSpec, now time.Time, maxAge ti
 // the foreground interval and diypTodayTTL. A past-day entry reported stale
 // while LookupForDate would still serve it from cache is a needless refetch.
 func (m *Manager) hasFreshDIYPScheduleForChannel(spec SourceSpec, ch model.Channel, day, now time.Time, maxAge time.Duration) bool {
+	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
+	day = day.Add(-shift)
 	dateStr := day.Format(time.DateOnly)
 	specKey := diypSpecKey(spec)
 	window := diypScheduleTTL(day, now)
 	if sameCivilDay(day, now) && (maxAge <= 0 || maxAge < window) {
 		window = maxAge
 	}
-	tvgName, name := ch.TvgName(), ch.Name()
-	candidates := make([]string, 0, 2)
-	if tvgName != "" {
-		candidates = append(candidates, tvgName)
-	}
-	if name != "" && name != tvgName {
-		candidates = append(candidates, name)
-	}
-	for _, candidate := range candidates {
-		key := diypCacheKey(spec, candidate, dateStr)
+	for _, candidate := range diypChannelNames(ch) {
+		key := diypCacheKey(spec, candidate.value, dateStr)
 		m.mu.Lock()
 		entry := m.diyp[key]
 		var hops map[string]string
 		fresh := false
 		if entry != nil && entry.specKey == specKey && sameCivilDay(entry.date, day) {
 			if now.Sub(entry.fetchedAt) < window {
-				hops = maps.Clone(entry.nativeHops)
+				hops = entry.nativeHops
 				fresh = true
 			}
 		}
@@ -667,12 +756,12 @@ func diypScheduleTTL(scheduleDay, now time.Time) time.Duration {
 // beginning at day, using the same rule as programmesOnDay without allocating
 // the filtered slice.
 func hasProgrammeOnDay(programs []Programme, day time.Time) bool {
-	start, end := day, day.AddDate(0, 0, 1)
-	for _, p := range programs {
+	start, end := day, addCivilDays(day, 1)
+	for i, p := range programs {
 		if p.Start.IsZero() || !p.Start.Before(end) {
 			continue
 		}
-		if !p.Stop.IsZero() && !p.Stop.After(start) {
+		if stop := EffectiveStopSorted(programs, i); !stop.IsZero() && !stop.After(start) {
 			continue
 		}
 		return true
@@ -682,17 +771,19 @@ func hasProgrammeOnDay(programs []Programme, day time.Time) bool {
 
 func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*guideEntry, bool, error) {
 	key := guideCacheKey(spec)
+	flights := m.guideFlights(spec.ForceRefresh)
 	for retried := false; ; {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
+		cacheAllowed := !spec.ForceRefresh && cacheRouteValid(spec)
 		m.mu.Lock()
 		entry := m.entries[key]
 		if entry != nil && time.Since(entry.guide.LoadedAt) >= m.ttl {
 			delete(m.entries, key)
 			entry = nil
 		}
-		if !spec.ForceRefresh && entry != nil {
+		if cacheAllowed && entry != nil {
 			if len(entry.nativeHops) == 0 || spec.ValidateHops == nil {
 				entry.lastUsed = time.Now()
 				m.mu.Unlock()
@@ -700,12 +791,13 @@ func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec Sourc
 			}
 			m.mu.Unlock()
 			valid := spec.ValidateHops(maps.Clone(entry.nativeHops))
+			cacheAllowed = cacheRouteValid(spec)
 			m.mu.Lock()
 			if m.entries[key] != entry {
 				m.mu.Unlock()
 				continue
 			}
-			if valid {
+			if valid && cacheAllowed {
 				entry.lastUsed = time.Now()
 				m.mu.Unlock()
 				return entry, true, nil
@@ -715,24 +807,20 @@ func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec Sourc
 			// use it. The serialized invalidation that follows bumps the
 			// generation again while holding diskMu, so a lookup starting in
 			// between cannot reload the file before it is removed.
-			m.deleteEntryLocked(key)
-			m.mu.Unlock()
-			m.invalidateEntry(key)
-			m.mu.Lock()
+			if !valid {
+				m.deleteEntryLocked(key)
+				m.mu.Unlock()
+				m.invalidateEntry(key)
+				m.mu.Lock()
+			}
 		}
-		flight := m.flights[key]
-		if spec.ForceRefresh && flight != nil && !flight.forceRefresh {
-			// A forced refresh must not coalesce onto an in-flight cache warmup
-			// or non-forced fetch; launch a dedicated forced network fetch while
-			// preserving the existing cached entry if the network request fails.
-			flight = nil
-		}
+		flight := flights[key]
 		if flight != nil && flight.nativeHopsFn != nil && spec.ValidateHops != nil {
 			m.mu.Unlock()
 			liveHops := flight.nativeHopsFn()
 			valid := len(liveHops) == 0 || spec.ValidateHops(maps.Clone(liveHops))
 			m.mu.Lock()
-			if m.flights[key] != flight {
+			if flights[key] != flight {
 				m.mu.Unlock()
 				continue
 			}
@@ -744,8 +832,8 @@ func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec Sourc
 		owner := flight == nil
 		if owner {
 			loadCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-			flight = &guideFlight{done: make(chan struct{}), cancel: cancel, forceRefresh: spec.ForceRefresh, nativeHopsFn: spec.NativeHops}
-			m.flights[key] = flight
+			flight = &guideFlight{done: make(chan struct{}), cancel: cancel, keyGen: m.keyGen[key], keyGenEpoch: m.keyGenEpoch, nativeHopsFn: spec.NativeHops}
+			flights[key] = flight
 			spec.Headers = maps.Clone(spec.Headers)
 			go m.runLoad(loadCtx, client, spec, key, flight)
 		}
@@ -754,6 +842,9 @@ func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec Sourc
 
 		select {
 		case <-flight.done:
+			if flight.cached && !cacheRouteValid(spec) {
+				continue
+			}
 			if !owner && spec.ValidateHops != nil {
 				drifted := (flight.err == nil && !flight.cacheValid) ||
 					(len(flight.observedHops) > 0 && !spec.ValidateHops(maps.Clone(flight.observedHops)))
@@ -772,8 +863,8 @@ func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec Sourc
 			m.mu.Lock()
 			flight.waiters--
 			if flight.waiters == 0 {
-				if m.flights[key] == flight {
-					delete(m.flights, key)
+				if flights[key] == flight {
+					delete(flights, key)
 				}
 				flight.cancel()
 			}
@@ -781,6 +872,13 @@ func (m *Manager) loadGuide(ctx context.Context, client *http.Client, spec Sourc
 			return nil, false, ctx.Err()
 		}
 	}
+}
+
+func (m *Manager) guideFlights(forceRefresh bool) map[string]*guideFlight {
+	if forceRefresh {
+		return m.forcedFlights
+	}
+	return m.flights
 }
 
 func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceSpec, key string, flight *guideFlight) {
@@ -798,14 +896,9 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 		flight.cached = true
 		hops = entry.nativeHops
 	} else {
-		var guide *Guide
-		guide, pending, flight.err = m.downloadGuide(ctx, client, spec)
+		entry, pending, flight.err = m.loadNetworkGuide(ctx, client, spec)
 		if pending != "" {
 			defer os.Remove(pending)
-		}
-		if guide != nil {
-			guide.SourceURL = spec.URL
-			entry = indexGuide(guide)
 		}
 		if flight.nativeHopsFn != nil {
 			// Failed requests can also have reached a hop whose proxy has changed.
@@ -814,19 +907,28 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 	}
 	flight.entry = entry
 	flight.observedHops = hops
-	flight.cacheValid = entry != nil && (spec.CacheValid == nil || spec.CacheValid())
-	if flight.cacheValid && !flight.cached {
+	flight.cacheValid = entry != nil && cacheRouteValid(spec)
+	fetched := flight.cacheValid && !flight.cached
+	if fetched {
 		entry.nativeHops = hops
 	}
 
-	var commit bool
-	var commitGen uint64
-	var commitKeyGen uint64
+	// Serialize memory publication with the disk replacement (or removal).
+	// A disk warmup that starts after keyGen advances must see the new file.
+	updateDisk := fetched && m.cacheDir != ""
+	if updateDisk {
+		m.diskMu.Lock()
+	}
+	flights := m.guideFlights(spec.ForceRefresh)
+	var publish bool
 	m.mu.Lock()
 	// A clear or cancellation may have invalidated this flight while it was loading.
-	if m.flights[key] == flight {
-		delete(m.flights, key)
-		if flight.cacheValid {
+	if flights[key] == flight {
+		delete(flights, key)
+		// The epoch check catches a keyGen map reset: counters restart at zero,
+		// so a pre-reset flight could otherwise match a newer counter value.
+		publish = fetched && flight.keyGenEpoch == m.keyGenEpoch && flight.keyGen == m.keyGen[key]
+		if publish {
 			now := time.Now()
 			for expiredKey, entry := range m.entries {
 				if now.Sub(entry.guide.LoadedAt) >= m.ttl {
@@ -836,22 +938,69 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 			flight.entry.lastUsed = now
 			m.entries[key] = flight.entry
 			m.enforceMemoryCapLocked(key)
-			if pending != "" {
-				commit = true
-				commitGen = m.gen.Load()
-				if m.keyGen == nil {
-					m.keyGen = make(map[string]uint64)
-				}
-				m.keyGen[key]++
-				commitKeyGen = m.keyGen[key]
+			m.bumpKeyGenLocked(key)
+			// A forced refresh can supersede a concurrent normal load that
+			// finished first. Keep its counter current only if it was valid
+			// before this publication and the bump did not reset the map.
+			if forced := m.forcedFlights[key]; forced != nil &&
+				forced.keyGenEpoch == m.keyGenEpoch && forced.keyGenEpoch == flight.keyGenEpoch && forced.keyGen == flight.keyGen {
+				forced.keyGen = m.keyGen[key]
 			}
 		}
 	}
 	m.mu.Unlock()
-	if commit {
-		m.commitDisk(key, pending, spec.URL, hops, commitGen, commitKeyGen)
+	if updateDisk {
+		if publish {
+			if pending == "" {
+				_ = m.removeCacheFilesLocked(key)
+			} else {
+				m.publishCacheFilesLocked(key, pending, spec.URL, hops)
+			}
+		}
+		m.diskMu.Unlock()
 	}
 	close(flight.done)
+}
+
+// loadNetworkGuide stages the download before taking a slot for parsing and indexing.
+func (m *Manager) loadNetworkGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*guideEntry, string, error) {
+	select {
+	case m.downloadSem <- struct{}{}:
+		defer func() { <-m.downloadSem }()
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	started := time.Now()
+	file, err := downloadGuide(ctx, client, spec)
+	if err != nil {
+		return nil, "", err
+	}
+	defer os.Remove(file.Name())
+	defer file.Close()
+
+	if err := m.acquireParseSlot(ctx); err != nil {
+		return nil, "", err
+	}
+	entry, err := func() (*guideEntry, error) {
+		defer func() { <-m.warmSem }()
+		guide, err := readGuideResponse(file, started)
+		if guide == nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		guide.SourceURL = spec.URL
+		entry := indexGuide(guide)
+		if m.warmIndexHook != nil {
+			m.warmIndexHook()
+		}
+		return entry, err
+	}()
+	if err != nil || entry == nil {
+		return entry, "", err
+	}
+	return entry, m.stageGuideCacheFile(file, spec), nil
 }
 
 // enforceMemoryCapLocked evicts the least recently used in-memory guides past
@@ -912,7 +1061,7 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 	name := filepath.Join(m.cacheDir, key)
 
 	// Hold diskMu.RLock only across opening the guide file and snapshotting its
-	// paired hop sidecar so a concurrent commitDisk on this Manager cannot
+	// paired hop sidecar so a concurrent disk commit on this Manager cannot
 	// tear (guide, hops), while XMLTV parsing proceeds unlocked.
 	m.diskMu.RLock()
 	info, err := os.Lstat(name)
@@ -941,7 +1090,7 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 	hopsPath := name + hopsSuffix
 	hopsInfoBefore, hopsStatBeforeErr := os.Lstat(hopsPath)
 	var hops map[string]string
-	if data, err := os.ReadFile(hopsPath); err == nil {
+	if data, err := readEPGSidecar(hopsPath); err == nil {
 		if json.Unmarshal(data, &hops) != nil {
 			m.diskMu.RUnlock()
 			file.Close()
@@ -981,24 +1130,6 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 	}
 	guide.LoadedAt = info.ModTime()
 	return guide, hops
-}
-
-// commitDisk publishes a completed download when both the manager-wide
-// invalidation generation and this key's publication sequence are still current.
-// Disk I/O runs under diskMu, never m.mu.
-func (m *Manager) commitDisk(key, pending, sourceURL string, hops map[string]string, gen, keyGen uint64) {
-	m.diskMu.Lock()
-	defer m.diskMu.Unlock()
-	if m.gen.Load() != gen {
-		return
-	}
-	m.mu.Lock()
-	curKeyGen := m.keyGen[key]
-	m.mu.Unlock()
-	if curKeyGen != keyGen {
-		return
-	}
-	m.publishCacheFilesLocked(key, pending, sourceURL, hops)
 }
 
 // commitDiskLocked publishes a completed download. The caller serializes the
@@ -1085,7 +1216,7 @@ func (m *Manager) publishCacheFilesLocked(key, pending, sourceURL string, hops m
 			return
 		}
 		if oldInfo, err := os.Lstat(hopsPath); err == nil && oldInfo.Mode().IsRegular() && oldInfo.Size() <= 1<<20 {
-			if oldData, readErr := os.ReadFile(hopsPath); readErr == nil {
+			if oldData, readErr := readEPGSidecar(hopsPath); readErr == nil {
 				prevHopsData = oldData
 				hadPrevHops = true
 			}
@@ -1200,6 +1331,7 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 	}
 	guideSizes := make(map[string]int64, len(entries))
 	sidecarSizes := make(map[string]int64, len(entries))
+	var hopsBackups []string
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
@@ -1215,10 +1347,19 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 		}
 		// Any file named after a guide key (".url", ".hops", or a future
 		// sidecar extension) counts against that guide's disk footprint.
-		if base, found := strings.CutSuffix(name, filepath.Ext(name)); found && isValidGuideCacheName(base) {
+		if base, found := guideSidecarKey(name); found {
 			sidecarSizes[base] += info.Size()
+			if strings.HasSuffix(name, hopsBackupSuffix) {
+				hopsBackups = append(hopsBackups, base)
+			}
 		}
 	}
+	for _, key := range hopsBackups {
+		if _, hasGuide := guideSizes[key]; !hasGuide {
+			_ = os.Remove(filepath.Join(m.cacheDir, key+hopsBackupSuffix))
+		}
+	}
+
 	var guides []diskGuide
 	var keptSize int64
 	for _, entry := range entries {
@@ -1269,6 +1410,15 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 	}
 }
 
+// guideSidecarKey strips the complete suffix of a guide sidecar.
+func guideSidecarKey(name string) (string, bool) {
+	if base, ok := strings.CutSuffix(name, hopsBackupSuffix); ok {
+		return base, isValidGuideCacheName(base)
+	}
+	base, ok := strings.CutSuffix(name, filepath.Ext(name))
+	return base, ok && base != name && isValidGuideCacheName(base)
+}
+
 // evictDiskCacheEntryLocked removes one guide's files together with its in-memory
 // index. The caller holds diskMu; m.mu is acquired second, matching
 // DeleteCacheEntry and invalidateEntry, so an in-flight commit cannot restore an
@@ -1295,51 +1445,58 @@ func rollbackHopsSidecar(hopsPath, pending string, prevData []byte, hadPrev bool
 	}
 }
 
-// replaceFile publishes src at dst using a single atomic os.Rename (rename(2)
-// on POSIX, MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows). It never
-// deletes dst before renaming, so a rename failure leaves any existing entry
-// untouched on disk.
-func replaceFile(src, dst string) error {
-	return os.Rename(src, dst)
-}
-
-func (m *Manager) downloadGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*Guide, string, error) {
-	started := time.Now()
+func downloadGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*os.File, error) {
 	endpoint, err := parseEndpoint(spec.URL)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	body, err := openResponse(ctx, client, endpoint, spec.Headers)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	defer body.Close()
-	raw := &io.LimitedReader{R: body, N: maxGuideBytes + 1}
-	var reader io.Reader = raw
-	// Reserve the bytes the sidecars will add at commit time so a guide that
-	// cannot fit the disk budget is never written to a scratch file in full.
-	// The hop sidecar is only finalized once the response arrives, so it is
-	// reserved from the route's current hops and publishCacheFilesLocked
-	// re-checks the exact sidecar bytes before publishing anything.
+
+	// Use scratch outside the cache so ClearCache can run during downloads and
+	// guides larger than the configured cache budget can still be parsed.
+	file, err := os.CreateTemp("", "kankan-xmltv-*")
+	if err != nil {
+		return nil, err
+	}
+	written, err := io.Copy(file, io.LimitReader(body, maxGuideBytes+1))
+	if err == nil && written > maxGuideBytes {
+		err = errXMLTVResponseTooLarge
+	}
+	if err == nil {
+		_, err = file.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		file.Close()
+		_ = os.Remove(file.Name())
+		return nil, err
+	}
+	return file, nil
+}
+
+func (m *Manager) stageGuideCacheFile(file *os.File, spec SourceSpec) string {
 	reserve := int64(len(RedactURL(spec.URL))) + hopsSidecarBytes(spec)
-	file := m.newCacheFile(reserve)
-	if file != nil {
-		reader = io.TeeReader(reader, file)
+	info, err := file.Stat()
+	if err != nil || (m.maxDiskBytes > 0 && info.Size() > m.maxDiskBytes-reserve) {
+		return ""
 	}
-	guide, err := readGuideResponse(reader, started)
-	if raw.N == 0 {
-		guide, err = nil, errors.New("XMLTV download exceeds size limit")
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return ""
 	}
-	pending := ""
-	if file != nil {
-		closeErr := file.Close()
-		if err == nil && !file.failed && closeErr == nil {
-			pending = file.Name()
-		} else {
-			_ = os.Remove(file.Name())
-		}
+	pending := m.newCacheFile(reserve)
+	if pending == nil {
+		return ""
 	}
-	return guide, pending, err
+	_, copyErr := io.Copy(struct{ io.Writer }{pending}, file)
+	closeErr := pending.Close()
+	if copyErr != nil || closeErr != nil || pending.failed {
+		_ = os.Remove(pending.Name())
+		return ""
+	}
+	return pending.Name()
 }
 
 // hopsSidecarBytes projects the size of the hop sidecar a commit for spec will
@@ -1363,6 +1520,13 @@ func hopsSidecarBytes(spec SourceSpec) int64 {
 }
 
 func readGuideResponse(body io.Reader, started time.Time) (*Guide, error) {
+	var seekable io.ReadSeeker
+	var startPos int64
+	if rs, ok := body.(io.ReadSeeker); ok {
+		if pos, err := rs.Seek(0, io.SeekCurrent); err == nil {
+			seekable, startPos = rs, pos
+		}
+	}
 	reader, closeReader, err := openEPGReader(body)
 	if err != nil {
 		return nil, err
@@ -1383,6 +1547,12 @@ func readGuideResponse(body io.Reader, started time.Time) (*Guide, error) {
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
+	}
+	if seekable != nil {
+		if _, err := seekable.Seek(startPos, io.SeekStart); err != nil {
+			return nil, err
+		}
+		return parseXMLTVSeekable(seekable, startPos, maxXMLTVBytes, started)
 	}
 	return parseXMLTVWithLimit(reader, maxXMLTVBytes-skipped, started)
 }
@@ -1432,6 +1602,52 @@ func (m *Manager) newCacheFile(reserve int64) *cacheFile {
 		limit = max(0, m.maxDiskBytes-reserve)
 	}
 	return &cacheFile{File: file, limit: limit}
+}
+
+// readEPGSidecar reads one guide sidecar (.hops or .url). Sidecar names live in
+// the cache directory next to entries the application enumerates, so the read is
+// hardened against a hostile file placed there: symlinks and every non-regular
+// entry are rejected by an initial Lstat, the size is bounded before any
+// allocation, and the opened file is confirmed to be the same inode that was
+// statted so the path cannot be swapped between the check and the read.
+func readEPGSidecar(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("epg: sidecar %q is not a regular file", path)
+	}
+	if info.Size() > maxEPGSidecarBytes {
+		return nil, fmt.Errorf("epg: sidecar %q exceeds %d bytes", path, maxEPGSidecarBytes)
+	}
+	file, err := openEPGSidecarFile(path)
+	if err != nil {
+		// A sidecar observed by Lstat is not optional if it vanishes during open.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("epg: sidecar %q disappeared while opening", path)
+		}
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, opened) || !opened.Mode().IsRegular() {
+		return nil, fmt.Errorf("epg: sidecar %q changed while opening", path)
+	}
+	if opened.Size() > maxEPGSidecarBytes {
+		return nil, fmt.Errorf("epg: sidecar %q exceeds %d bytes", path, maxEPGSidecarBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxEPGSidecarBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxEPGSidecarBytes {
+		return nil, fmt.Errorf("epg: sidecar %q exceeds %d bytes", path, maxEPGSidecarBytes)
+	}
+	return data, nil
 }
 
 // CacheEntry describes one cached EPG XMLTV guide on disk or in memory.
@@ -1496,7 +1712,7 @@ func (m *Manager) ListCacheEntries() []CacheEntry {
 			}
 			name := entry.Name()
 			srcURL := ""
-			if raw, rErr := os.ReadFile(filepath.Join(cacheDir, name+urlSuffix)); rErr == nil {
+			if raw, rErr := readEPGSidecar(filepath.Join(cacheDir, name+urlSuffix)); rErr == nil {
 				srcURL = strings.TrimSpace(string(raw))
 			}
 			if srcURL == "" {
@@ -1587,6 +1803,7 @@ func (m *Manager) deleteEntryLocked(key string) {
 	// Dropping the flight keeps its result out of the cache while its waiters
 	// still finish, instead of failing them with context.Canceled.
 	delete(m.flights, key)
+	delete(m.forcedFlights, key)
 	// Detach an in-flight disk warmup too: a lookup that starts after this
 	// invalidation must not join the pre-clear parse and receive the deleted
 	// guide. The detached warmup still finishes for the waiters already on it.
@@ -1594,10 +1811,59 @@ func (m *Manager) deleteEntryLocked(key string) {
 	// Advance only this key's sequence (never the manager-wide generation) so
 	// evicting or deleting one guide cannot suppress another key's pending disk
 	// commit.
+	m.bumpKeyGenLocked(key)
+}
+
+// keyGenLiveLocked reports whether key still has state the manager tracks, so
+// its publication counter must survive pruning. A counter is only ever compared
+// by a warmup (m.warmups) or a load (m.flights / m.forcedFlights), so those are
+// the keys whose sequences still matter; a counter for any other key is dead
+// weight left behind by zapping. The caller holds m.mu.
+func (m *Manager) keyGenLiveLocked(key string) bool {
+	if _, ok := m.entries[key]; ok {
+		return true
+	}
+	if _, ok := m.flights[key]; ok {
+		return true
+	}
+	if _, ok := m.forcedFlights[key]; ok {
+		return true
+	}
+	_, ok := m.warmups[key]
+	return ok
+}
+
+// bumpKeyGenLocked advances the per-key publication sequence while bounding
+// keyGen by entry count. It mirrors preview.Manager.bumpThumbVerLocked: when the
+// map is full it first drops counters for keys the manager no longer tracks, and
+// if it is still full it resets the whole map and advances keyGenEpoch. Without
+// the epoch, a counter restarting at zero could alias the snapshot an in-flight
+// warmup or load took before it started working, letting that stale result be
+// published. The caller holds m.mu.
+func (m *Manager) bumpKeyGenLocked(key string) {
 	if m.keyGen == nil {
 		m.keyGen = make(map[string]uint64)
 	}
+	if _, tracked := m.keyGen[key]; !tracked && m.keyGenCapExceededLocked() {
+		for k := range m.keyGen {
+			if m.keyGenLiveLocked(k) {
+				continue
+			}
+			delete(m.keyGen, k)
+		}
+		if m.keyGenCapExceededLocked() {
+			clear(m.keyGen)
+			m.keyGenEpoch++
+		}
+	}
 	m.keyGen[key]++
+}
+
+// keyGenCapExceededLocked reports whether keyGen holds at least the configured
+// number of counters. A nonpositive cap disables the bound.
+func (m *Manager) keyGenCapExceededLocked() bool {
+	limit := maxEPGKeyGen
+	return limit > 0 && len(m.keyGen) >= limit
 }
 
 // removeCacheFilesLocked deletes the guide file and every sidecar named after
@@ -1655,13 +1921,21 @@ func (m *Manager) ClearCache() error {
 	m.mu.Lock()
 	clear(m.entries)
 	clear(m.flights)
+	clear(m.forcedFlights)
 	// Detach in-flight disk warmups so a lookup that starts after this clear
 	// cannot join a pre-clear parse and receive the deleted guide.
 	clear(m.warmups)
+	// The per-key sequences are meaningless once nothing is cached, and keeping
+	// them would leak one map entry per cache key the user ever looked at. The
+	// epoch bump keeps a warmup or load that is still in flight (it captured the
+	// old epoch before parsing) from republishing into the emptied cache.
+	clear(m.keyGen)
+	m.keyGenEpoch++
 	// DIYP schedules live only in memory, but a user clearing the EPG cache
 	// expects the drawer to refetch them too. Advance the DIYP generation so a
 	// fetch already in flight cannot repopulate the cache after this clear.
 	clear(m.diyp)
+	m.diypBytes = 0
 	m.cacheGen++
 	m.gen.Add(1)
 	m.mu.Unlock()
@@ -1696,12 +1970,14 @@ func (m *Manager) ClearCache() error {
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		base, found := strings.CutSuffix(name, filepath.Ext(name))
-		if !found || base == name || !isValidGuideCacheName(base) {
+		base, found := guideSidecarKey(name)
+		if !found {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(m.cacheDir, base)); errors.Is(err, os.ErrNotExist) {
-			_ = os.Remove(filepath.Join(m.cacheDir, name))
+			if err := os.Remove(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failures = append(failures, err)
+			}
 		}
 	}
 	return errors.Join(failures...)

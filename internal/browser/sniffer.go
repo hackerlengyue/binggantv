@@ -1,12 +1,18 @@
 package browser
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	stdjson "encoding/json"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"golang.org/x/net/idna"
 )
 
 // MaxTabs is the number of simultaneously open sniffer browser tabs (APTV Ch. 9.4.3).
@@ -15,6 +21,9 @@ const MaxTabs = 8
 // MaxStreamsPerTab bounds how many candidate streams one tab keeps, so a long-running player
 // page that rotates segment URLs cannot grow the collector without limit.
 const MaxStreamsPerTab = 64
+
+// SnifferDrainPayloadLimit is the largest raw drain response Go will parse.
+const SnifferDrainPayloadLimit = 512 << 10
 
 // StreamKind tells the UI how a detected stream should be offered to the user (APTV Ch. 9.4.3).
 type StreamKind string
@@ -38,6 +47,9 @@ type SniffedStream struct {
 	Format     string     `json:"format"`
 	Kind       StreamKind `json:"kind"`
 	DetectedAt time.Time  `json:"detectedAt"`
+	frame      string
+	frameEpoch uint64
+	hint       bool
 }
 
 // mediaMIMEFormat maps media response MIME types to the stream format they carry.
@@ -46,8 +58,11 @@ var mediaMIMEFormat = map[string]string{
 	"application/x-mpegurl":         "hls",
 	"application/mpegurl":           "hls",
 	"audio/mpegurl":                 "hls",
+	"audio/x-mpegurl":               "hls",
 	"application/dash+xml":          "dash",
 	"video/x-flv":                   "flv",
+	"video/flv":                     "flv",
+	"flv-application/octet-stream":  "flv",
 	"video/mp2t":                    "ts",
 	"video/mp4":                     "mp4",
 	"video/webm":                    "webm",
@@ -66,21 +81,6 @@ var streamExtFormat = map[string]string{
 	".mov":  "mov",
 }
 
-// adSubstrings are matched anywhere in host, path or query. "stat." and "log." are only
-// matched as host prefixes so an innocent "catalog." path or "statnews.com" never counts.
-var adSubstrings = []string{
-	"doubleclick",
-	"googlesyndication",
-	"adservice",
-	"adsystem",
-	"/ads/",
-	"preroll",
-	"tracking",
-	"beacon",
-	"vast",
-	"vmap",
-}
-
 // ClassifyStreamURL inspects a URL (and optional response MIME type) and reports the stream
 // format, its kind, and whether it is a playable media stream at all. Ad and tracker traffic
 // is classified as StreamAd; when it is also a media stream the third result is still true so
@@ -89,6 +89,12 @@ var adSubstrings = []string{
 func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 	trimmed := strings.TrimSpace(stripControlBytes(rawURL))
 	if trimmed == "" {
+		return "", "", false
+	}
+	if strings.ContainsRune(trimmed, '\\') {
+		// A browser reads a backslash in the authority as a slash while net/url keeps it there,
+		// so "http://127.0.0.1\@evil.example/live.m3u8" names two different hosts depending on
+		// who parses it. No reading of such a URL is safe, so it is never a stream.
 		return "", "", false
 	}
 	mime := strings.ToLower(strings.TrimSpace(mimeType))
@@ -103,7 +109,7 @@ func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
-	case "http", "https", "rtmp", "rtsp":
+	case "http", "https", "rtmp", "rtmps", "rtsp", "rtsps":
 	default:
 		return "", "", false
 	}
@@ -114,20 +120,19 @@ func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 
 	isAd := isAdURL(u, host)
 
-	if scheme == "rtmp" || scheme == "rtsp" {
+	if scheme != "http" && scheme != "https" {
 		if isAd {
 			return scheme, StreamAd, true
 		}
 		return scheme, StreamPrimary, true
 	}
 
-	format := ""
-	extension := strings.ToLower(pathExtension(u.Path))
-	if f, ok := streamExtFormat[extension]; ok {
-		format = f
-	}
+	format := streamExtFormat[pathExtension(u.Path)]
 	if format == "" && mimeIsMedia {
 		format = mimeFormat
+	}
+	if format == "" {
+		format = queryStreamFormat(u.RawQuery, mime == "binary/octet-stream")
 	}
 	if format == "" {
 		if isAd {
@@ -142,26 +147,76 @@ func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 	return format, kind, true
 }
 
-// pathExtension returns the extension of the final path element, ignoring a trailing slash.
+// pathExtension reads the final decoded path element, ignoring trailing slashes and matrix parameters.
 func pathExtension(p string) string {
-	return strings.ToLower(extOf(strings.TrimRight(p, "/")))
+	p = strings.TrimRight(p, "/")
+	p = p[strings.LastIndexByte(p, '/')+1:]
+	p, _, _ = strings.Cut(p, ";")
+	if idx := strings.LastIndexByte(p, '.'); idx > 0 {
+		return strings.ToLower(p[idx:])
+	}
+	return ""
 }
 
-// extOf mirrors path.Ext without importing path (URL paths use '/' only).
-func extOf(p string) string {
-	if idx := strings.LastIndexByte(p, '/'); idx >= 0 {
-		p = p[idx+1:]
-	}
-	if idx := strings.LastIndexByte(p, '.'); idx > 0 {
-		return p[idx:]
+func queryStreamFormat(query string, binary bool) string {
+	for pair := range strings.SplitSeq(query, "&") {
+		key, value, hasValue := strings.Cut(pair, "=")
+		if !hasValue {
+			// Some endpoints encode the entire key=value pair.
+			decoded, err := url.QueryUnescape(key)
+			if err != nil {
+				continue
+			}
+			key, value, hasValue = strings.Cut(decoded, "=")
+			if !hasValue {
+				continue
+			}
+		} else {
+			decoded, err := url.QueryUnescape(value)
+			if err != nil {
+				continue
+			}
+			value = decoded
+		}
+		value = strings.TrimSpace(value)
+		if embedded, err := url.Parse(value); err == nil {
+			if format := streamExtFormat[pathExtension(embedded.Path)]; format != "" {
+				return format
+			}
+		}
+		if binary {
+			key, _ = url.QueryUnescape(key)
+			switch strings.ToLower(key) {
+			case "format", "type", "mime":
+				hint := strings.ToLower(value)
+				if format := mediaMIMEFormat[hint]; format != "" {
+					return format
+				}
+				if hint == "hls" || hint == "dash" {
+					return hint
+				}
+				if format := streamExtFormat["."+hint]; format != "" {
+					return format
+				}
+			}
+		}
 	}
 	return ""
 }
 
 func isAdURL(u *url.URL, host string) bool {
-	lower := host + strings.ToLower(u.EscapedPath()) + "?" + strings.ToLower(u.RawQuery)
-	for _, marker := range adSubstrings {
-		if strings.Contains(lower, marker) {
+	for label := range strings.SplitSeq(host, ".") {
+		switch label {
+		case "doubleclick", "googlesyndication", "adservice", "adsystem", "ads",
+			"tracking", "beacon", "preroll", "vast", "vmap":
+			return true
+		}
+	}
+	for segment := range strings.SplitSeq(strings.ToLower(u.Path), "/") {
+		segment, _, _ = strings.Cut(segment, ";")
+		stem := strings.TrimSuffix(segment, pathExtension(segment))
+		switch stem {
+		case "ads", "preroll", "beacon", "vast", "vmap":
 			return true
 		}
 	}
@@ -172,7 +227,7 @@ func isAdURL(u *url.URL, host string) bool {
 // secondary containers as backup lines.
 func streamKindForFormat(format string) StreamKind {
 	switch format {
-	case "hls", "dash", "flv", "mp4", "rtmp", "rtsp":
+	case "hls", "dash", "flv", "mp4", "rtmp", "rtmps", "rtsp", "rtsps":
 		return StreamPrimary
 	default:
 		return StreamBackup
@@ -181,9 +236,15 @@ func streamKindForFormat(format string) StreamKind {
 
 // StreamCollector gathers sniffed streams across tabs of one page: thread-safe, deduplicated
 // by normalized URL, insertion-ordered, and bounded by MaxStreamsPerTab.
+//
+// keys is parallel to streams and holds the normalized dedup key each entry was stored under, so
+// eviction and reindexing never re-parse a URL: normalizeStreamKey runs once per capture, and one
+// more time only for the single entry that had to be normalized from a URL the collector had not
+// yet seen.
 type StreamCollector struct {
 	mu      sync.Mutex
 	streams []SniffedStream
+	keys    []string
 	index   map[string]int
 }
 
@@ -215,6 +276,10 @@ func streamPriority(s SniffedStream) int {
 // collected stream. It drops the oldest entry of the lowest priority (ads first, then
 // backup segments) so a primary manifest discovered after a flood of `.ts` or ad traffic
 // is still offered as a channel.
+//
+// The victim's dedup key is read from the parallel keys slice instead of re-normalizing its URL,
+// and only the indices after the victim shift down, so eviction stays O(n) in the shift instead
+// of O(n) URL parses on every capture of a full collector.
 func (c *StreamCollector) evictLowerPriority(incoming SniffedStream) bool {
 	victim := -1
 	victimPriority := streamPriority(incoming)
@@ -227,12 +292,11 @@ func (c *StreamCollector) evictLowerPriority(incoming SniffedStream) bool {
 	if victim < 0 {
 		return false
 	}
-	delete(c.index, normalizeStreamKey(c.streams[victim].URL))
+	delete(c.index, c.keys[victim])
 	c.streams = append(c.streams[:victim], c.streams[victim+1:]...)
-	for key, idx := range c.index {
-		if idx > victim {
-			c.index[key] = idx - 1
-		}
+	c.keys = append(c.keys[:victim], c.keys[victim+1:]...)
+	for i := victim; i < len(c.keys); i++ {
+		c.index[c.keys[i]] = i
 	}
 	return true
 }
@@ -248,7 +312,9 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 		return false
 	}
 	rawURL := strings.TrimSpace(stripControlBytes(s.URL))
-	if rawURL == "" {
+	// The same backslash differential ClassifyStreamURL refuses: a stored URL is later replayed as a
+	// request, so a URL the browser and net/url read as two different hosts must never be collected.
+	if rawURL == "" || strings.ContainsRune(rawURL, '\\') {
 		return false
 	}
 	s.URL = rawURL
@@ -265,36 +331,50 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 		c.index = make(map[string]int)
 	}
 	if idx, exists := c.index[key]; exists {
-		existing := &c.streams[idx]
-		changed := false
-		if existing.Kind != StreamPrimary && s.Kind == StreamPrimary {
-			existing.Kind = StreamPrimary
-			changed = true
-		}
-		if existing.Format == "" && s.Format != "" {
-			existing.Format = s.Format
-			changed = true
-		}
-		if existing.Referer == "" && s.Referer != "" {
-			existing.Referer = s.Referer
-			changed = true
-		}
-		if existing.UserAgent == "" && s.UserAgent != "" && s.UserAgent != existing.UserAgent {
-			existing.UserAgent = s.UserAgent
-			changed = true
-		}
-		if existing.PageTitle == "" && s.PageTitle != "" {
-			existing.PageTitle = s.PageTitle
-			changed = true
-		}
-		return changed
+		return mergeSniffedStream(&c.streams[idx], s)
 	}
 	if len(c.streams) >= MaxStreamsPerTab && !c.evictLowerPriority(s) {
 		return false
 	}
 	c.index[key] = len(c.streams)
 	c.streams = append(c.streams, s)
+	c.keys = append(c.keys, key)
 	return true
+}
+
+// mergeSniffedStream keeps the best classification and the observation that owns the URL.
+// Confirmed top-frame ownership persists until the page changes. A markup hint can be superseded
+// by a confirmed capture. Iframe ownership follows the frame epoch.
+func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
+	before := *existing
+	stronger := streamPriority(incoming) > streamPriority(before)
+	if incoming.Format != "" && (before.Format == "" || stronger) {
+		existing.Format = incoming.Format
+	}
+	if incoming.Kind == StreamPrimary {
+		existing.Kind = StreamPrimary
+	}
+	sameFrame := before.frame == incoming.frame
+	topPromotion := before.frame != "" && incoming.frame == "" && (!incoming.hint || before.hint)
+	frameChange := !sameFrame && stronger && (before.frame != "" || before.hint)
+	newerEpoch := sameFrame && incoming.frame != "" && incoming.frameEpoch > before.frameEpoch
+	if topPromotion || frameChange || newerEpoch {
+		existing.frame, existing.frameEpoch, existing.hint = incoming.frame, incoming.frameEpoch, incoming.hint
+	}
+	if sameFrame && incoming.frameEpoch >= before.frameEpoch && !incoming.hint {
+		existing.hint = false
+	}
+	if incoming.Referer != "" && (before.Referer == "" || topPromotion || frameChange ||
+		newerEpoch || stronger && sameFrame && incoming.frameEpoch >= before.frameEpoch) {
+		existing.Referer = incoming.Referer
+	}
+	if before.UserAgent == "" {
+		existing.UserAgent = incoming.UserAgent
+	}
+	if before.PageTitle == "" {
+		existing.PageTitle = incoming.PageTitle
+	}
+	return *existing != before
 }
 
 // List returns a copy of the collected streams in insertion order.
@@ -327,78 +407,274 @@ func (c *StreamCollector) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.streams = nil
+	c.keys = nil
 	c.index = make(map[string]int)
+}
+
+// RetireFrameEpochs drops captures from iframe routes that have since changed.
+func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
+	if c == nil || len(epochs) == 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := len(c.streams)
+	keptStreams := c.streams[:0]
+	keptKeys := c.keys[:0]
+	for i, stream := range c.streams {
+		if stream.frame != "" && epochs[stream.frame] > stream.frameEpoch {
+			continue
+		}
+		keptStreams = append(keptStreams, stream)
+		keptKeys = append(keptKeys, c.keys[i])
+	}
+	if len(keptStreams) == before {
+		return false
+	}
+	c.streams, c.keys = keptStreams, keptKeys
+	// Stream order survives, so the index rebuilds in one pass over the stored keys: no URL is
+	// re-normalized and keys, streams and index stay aligned.
+	clear(c.index)
+	for i, key := range c.keys {
+		c.index[key] = i
+	}
+	return true
 }
 
 // normalizeStreamKey canonicalizes a URL for deduplication: scheme, host and default port
 // casing are normalized while the path and query are preserved (they can be case-sensitive
-// or carry signed tokens).
+// or carry signed tokens). A port that is the scheme's default carries no information, so
+// "https://cdn.example:443/live.m3u8" and "https://cdn.example/live.m3u8" are one stream.
 func normalizeStreamKey(raw string) string {
-	u, err := url.Parse(strings.TrimSpace(stripControlBytes(raw)))
+	trimmed := strings.TrimSpace(stripControlBytes(raw))
+	if strings.ContainsRune(trimmed, '\\') {
+		// Callers that normalize before classifying would otherwise fold an undecidable URL into a
+		// key; keep it verbatim so the classifier can refuse it.
+		return trimmed
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
-		return strings.TrimSpace(raw)
+		return trimmed
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
+	host := strings.ToLower(u.Host)
+	switch {
+	case u.Scheme == "http" && strings.HasSuffix(host, ":80"):
+		host = strings.TrimSuffix(host, ":80")
+	case u.Scheme == "https" && strings.HasSuffix(host, ":443"):
+		host = strings.TrimSuffix(host, ":443")
+	}
+	u.Host = host
 	return u.String()
 }
 
-// SnifferPreloadScript returns the JavaScript injected through MyGo's
-// PageOptions.PreloadScript with PreloadAllFrames enabled. It wraps fetch, XHR, the
-// HTMLMediaElement src setter, setAttribute and a MutationObserver, appends every discovered
-// URL to a bounded window.__kankanSniffed array (max 128), and forwards iframe discoveries to
-// the top frame with postMessage. Every discovered URL is resolved against the observing
-// frame's document.baseURI, and fetch/XHR also report the final response URL plus its
-// Content-Type so extensionless HLS/DASH endpoints can be classified in Go. Every hook is
+// SnifferBridge authenticates the host to a tab's preload. The public property name and the
+// closure-held authentication secret are generated independently.
+type SnifferBridge struct {
+	propertyID string
+	secret     string
+}
+
+// Template placeholders substituted by PreloadScript.
+var (
+	snifferNonceMarker        = "{{NONCE}}"
+	snifferBridgeSecretMarker = "{{BRIDGE_SECRET}}"
+	snifferBridgeKeyMarker    = "{{BRIDGE_KEY}}"
+)
+
+const snifferBridgePropertyPrefix = "kb-bridge-"
+
+// Each bridge value uses 128 bits of entropy encoded as 32 lowercase hex characters.
+const bridgeSecretBytes = 16
+
+// NewSnifferBridge returns a fresh bridge with an independent property ID and secret.
+func NewSnifferBridge() *SnifferBridge {
+	var buf [2 * bridgeSecretBytes]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		// A predictable secret would hand the bridge to the page, so a failing entropy source is
+		// not something to paper over with a timestamp or counter.
+		panic("browser: crypto/rand failed for the sniffer bridge secret: " + err.Error())
+	}
+	return &SnifferBridge{
+		propertyID: hex.EncodeToString(buf[:bridgeSecretBytes]),
+		secret:     hex.EncodeToString(buf[bridgeSecretBytes:]),
+	}
+}
+
+// Secret returns the bridge secret. Tests inspect it to build a page-side caller; production code
+// only needs the scripts below.
+func (b *SnifferBridge) Secret() string {
+	if b == nil {
+		return ""
+	}
+	return b.secret
+}
+
+// PropertyName is the window property the preload installs for this bridge.
+func (b *SnifferBridge) PropertyName() string {
+	if b == nil {
+		return ""
+	}
+	return snifferBridgePropertyPrefix + b.propertyID
+}
+
+// PreloadScript returns the JavaScript injected through MyGo's PageOptions.PreloadScript with
+// PreloadAllFrames enabled. It wraps fetch, XHR, the HTMLMediaElement src setter, setAttribute and
+// a MutationObserver, appends every discovered URL to a private queue (max 128), and forwards
+// iframe discoveries to the top frame with postMessage. Every discovered URL is resolved against
+// the observing frame's document.baseURI, and fetch/XHR also report the final response URL plus
+// its Content-Type so extensionless HLS/DASH endpoints can be classified in Go. Every hook is
 // wrapped in try/catch and the script never throws, so it cannot break a page it is injected
-// into.
+// into. The queue is reachable only through this bridge's authenticated entry point.
+func (b *SnifferBridge) PreloadScript() string {
+	if !b.Validate() {
+		return ""
+	}
+	return strings.NewReplacer(
+		snifferNonceMarker, rand.Text(),
+		snifferBridgeSecretMarker, b.secret,
+		snifferBridgeKeyMarker, b.PropertyName(),
+	).Replace(snifferPreloadScript)
+}
+
+// DrainScript applies a pending Clear and acknowledges the previous batch. Until it is
+// acknowledged, a batch is returned again with the same trailing __kankanBatch marker.
+func (b *SnifferBridge) DrainScript(manual bool, ackID, resetID string) string {
+	return drainSniffedScript(b, manual, true, ackID, resetID)
+}
+
+// ManualDrainScript forces a DOM and resource scan while retaining the delivery handshake.
+func (b *SnifferBridge) ManualDrainScript(ackID, resetID string) string {
+	return b.DrainScript(true, ackID, resetID)
+}
+
+// PendingScript re-reads the batch that is waiting for acknowledgement, if any.
+func (b *SnifferBridge) PendingScript() string {
+	return snifferBridgeCallScript(b, "pending")
+}
+
+// AckScript acknowledges one batch by ID without draining anything.
+func (b *SnifferBridge) AckScript(ackID string) string {
+	return snifferBridgeCallScript(b, "ack", jsStringLiteral(ackID))
+}
+
+// ScanNowScript rescans the DOM and resource entries without touching the delivery handshake.
+func (b *SnifferBridge) ScanNowScript() string {
+	return snifferBridgeCallScript(b, "scan", "true")
+}
+
+// ResetScript discards queued, delivered and retained captures when the user clears results.
+func (b *SnifferBridge) ResetScript(resetID string) string {
+	return snifferBridgeCallScript(b, "reset", jsStringLiteral(resetID))
+}
+
+// Validate reports whether the bridge has a usable property ID and authentication secret.
+func (b *SnifferBridge) Validate() bool {
+	return b != nil && b.propertyID != b.secret && validBridgeValue(b.propertyID) && validBridgeValue(b.secret)
+}
+
+func validBridgeValue(value string) bool {
+	if len(value) != 2*bridgeSecretBytes {
+		return false
+	}
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// SnifferPreloadScript returns the preload of a fresh bridge. Callers that drain a page must keep
+// the bridge they injected and use its methods, so the scripts share one secret; these
+// package-level helpers exist for tests and for the one-shot convenience paths.
 func SnifferPreloadScript() string {
-	return snifferPreloadScript
+	return NewSnifferBridge().PreloadScript()
 }
 
-// DrainSniffedJS returns a JavaScript expression for Page.Eval that returns the newly captured
-// items as a JSON string and empties window.__kankanSniffed. It relies only on the page's own
-// globals, so it works with PageOptions.Untrusted set and needs no trusted Go binding.
-// The page controls the buffer, so the expression caps both the item count (128) and the
-// serialized size (~256 KiB) before handing anything back to the Go backend.
+// DrainSniffedJS returns a bounded JSON array string and marks the returned items delivered.
 func DrainSniffedJS() string {
-	return drainSniffedJS
+	return NewSnifferBridge().DrainScript(false, "", "")
 }
 
-const drainSniffedJS = `(function () {
-  try {
-    var items = [];
-    if (Object.prototype.toString.call(window.__kankanSniffed) === "[object Array]") {
-      items = window.__kankanSniffed.slice(0, 128);
-    }
-    window.__kankanSniffed = [];
-    var MAX_CHARS = 262144;
-    var total = 0;
-    var parts = [];
-    for (var i = 0; i < items.length; i++) {
-      var encoded;
-      try {
-        encoded = JSON.stringify(items[i]);
-      } catch (e) {
-        continue;
-      }
-      if (typeof encoded !== "string") { continue; }
-      if (total + encoded.length > MAX_CHARS) { break; }
-      total += encoded.length + 1;
-      parts.push(encoded);
-    }
-    return "[" + parts.join(",") + "]";
-  } catch (e) {
-    return "[]";
-  }
-})()`
+// DrainSniffedJSWithAck acknowledges the last batch Go applied and returns the next JSON array.
+func DrainSniffedJSWithAck(ackID string) string {
+	return NewSnifferBridge().DrainScript(false, ackID, "")
+}
 
-// sniffedItem is one raw entry drained from window.__kankanSniffed.
+// DrainSniffedManualJS rescans DOM and resource entries and replays captures retained for this route.
+func DrainSniffedManualJS() string {
+	return NewSnifferBridge().DrainScript(true, "", "")
+}
+
+// DrainSniffedManualJSWithAck forces a scan while retaining the delivery handshake.
+func DrainSniffedManualJSWithAck(ackID string) string {
+	return NewSnifferBridge().DrainScript(true, ackID, "")
+}
+
+// DrainSniffedPageJS applies a pending Clear before scanning.
+func DrainSniffedPageJS(manual bool, ackID, resetID string) string {
+	return NewSnifferBridge().DrainScript(manual, ackID, resetID)
+}
+
+// ResetSnifferEmittedJS discards queued, delivered and retained captures when the user clears results.
+func ResetSnifferEmittedJS() string {
+	return NewSnifferBridge().ResetScript("")
+}
+
+// snifferBridgeCallScript wraps one authenticated bridge call: the secret is passed as the first
+// argument and the closure returns "[]" or "" to a caller that cannot present it.
+func snifferBridgeCallScript(b *SnifferBridge, op string, args ...string) string {
+	if !b.Validate() {
+		return `"[]"`
+	}
+	var call strings.Builder
+	call.WriteString("(function (page) {\n  try {\n    var bridge = page[")
+	call.WriteString(jsStringLiteral(b.PropertyName()))
+	call.WriteString("];\n    if (typeof bridge === \"function\") {\n      var out = bridge(")
+	call.WriteString(jsStringLiteral(b.Secret()))
+	call.WriteString(", ")
+	call.WriteString(jsStringLiteral(op))
+	for _, arg := range args {
+		call.WriteString(", ")
+		call.WriteString(arg)
+	}
+	call.WriteString(");\n      if (typeof out === \"string\" && out.length <= ")
+	call.WriteString(strconv.Itoa(262144 + 4096))
+	call.WriteString(") { return out; }\n    }\n  } catch (e) {}\n  return \"[]\";\n})(this)")
+	return call.String()
+}
+
+// drainSniffedScript renders the internal drain call for one bridge.
+func drainSniffedScript(b *SnifferBridge, force, ackMode bool, ackID, resetID string) string {
+	return snifferBridgeCallScript(b, "drain",
+		strconv.FormatBool(force), strconv.FormatBool(ackMode),
+		jsStringLiteral(ackID), jsStringLiteral(resetID))
+}
+
+// jsStringLiteral uses the standard JSON encoder's escaping for inline scripts, including HTML
+// delimiters and U+2028/U+2029. Its string literals also preserve supplementary Unicode.
+func jsStringLiteral(s string) string {
+	encoded, _ := stdjson.Marshal(s) // Marshaling a string cannot fail.
+	return string(encoded)
+}
+
+// sniffedItem is one raw entry from the preload's drain response.
 type sniffedItem struct {
-	URL      string `json:"url"`
-	Mime     string `json:"mime"`
-	MimeType string `json:"mimeType"`
-	Source   string `json:"source"`
+	URL         string            `json:"url"`
+	Mime        string            `json:"mime"`
+	MimeType    string            `json:"mimeType"`
+	Source      string            `json:"source"`
+	Href        string            `json:"href"`
+	Epoch       uint64            `json:"epoch"`
+	TopFrame    bool              `json:"top"`
+	Frame       string            `json:"frame"`
+	Page        *SnifferPage      `json:"__kankanPage"`
+	FrameEpochs map[string]uint64 `json:"__kankanFrameEpochs"`
+	// FrameOrigins carries, per posting frame, the origin the browser reported for its message.
+	// It is written by the preload into the page state, never by an individual item.
+	FrameOrigins map[string]string `json:"__kankanFrameOrigins"`
+	Batch        any               `json:"__kankanBatch"`
 }
 
 func (it sniffedItem) mime() string {
@@ -408,63 +684,443 @@ func (it sniffedItem) mime() string {
 	return it.MimeType
 }
 
-// ParseSniffedJSON takes the JSON string returned by DrainSniffedJS and turns it into
-// classified SniffedStream values. Relative URLs are resolved against pageURL, every candidate
-// goes through ClassifyStreamURL, non-media and tracking-only entries are dropped, and
-// duplicate URLs are emitted once (a primary classification wins over a backup one).
-func ParseSniffedJSON(rawJSON, pageURL, pageTitle, userAgent string) []SniffedStream {
-	out := make([]SniffedStream, 0)
+// SnifferPage identifies the top frame's current route, even when no streams were found.
+// Epoch is monotonic within Document and starts at zero on a new document or reload.
+type SnifferPage struct {
+	Href          string `json:"href"`
+	Epoch         uint64 `json:"epoch"`
+	Document      string `json:"document"`
+	FrameRevision uint64 `json:"frameRevision"`
+}
+
+// SnifferPageKey compares the route-owning parts of a web address, ignoring ordinary anchors.
+func SnifferPageKey(raw string) string {
+	u, err := url.Parse(normalizeStreamKey(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	key := u.Scheme + "://" + u.Host + path
+	if u.RawQuery != "" {
+		key += "?" + u.RawQuery
+	}
+	if hash := u.EscapedFragment(); strings.HasPrefix(hash, "!") || strings.ContainsAny(hash, "/?") {
+		key += "#" + hash
+	}
+	return key
+}
+
+// SnifferDrain contains the current page, its pending delivery ID and its raw captures.
+type SnifferDrain struct {
+	Page        SnifferPage
+	BatchID     string
+	FrameEpochs map[string]uint64
+	// VerifiedFrameOrigins holds, per iframe capture key, the origin the browser itself reported
+	// for a postMessage from that frame (event.origin). Only an origin recorded here may replace
+	// the page Referer with a frame address.
+	VerifiedFrameOrigins map[string]string
+	items                []sniffedItem
+}
+
+// ParseSnifferDrain decodes a bounded payload before the caller applies it to a tab.
+func ParseSnifferDrain(rawJSON string) SnifferDrain {
+	var drain SnifferDrain
+	if len(rawJSON) > SnifferDrainPayloadLimit {
+		return drain
+	}
 	trimmed := strings.TrimSpace(rawJSON)
 	if trimmed == "" || trimmed == "[]" {
-		return out
+		return drain
 	}
-	// Reject oversized captures before json.Unmarshal: an untrusted page otherwise decides
-	// how much memory the Go backend must allocate to decode its sniffed buffer.
-	if len(trimmed) > 512<<10 {
-		return out
+	if err := json.Unmarshal([]byte(trimmed), &drain.items); err != nil {
+		return SnifferDrain{}
 	}
-	var items []sniffedItem
-	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
-		return out
+	for _, item := range drain.items {
+		if item.Page != nil && len(item.Page.Document) <= 96 {
+			if href := webFrameURL(item.Page.Href); href != "" {
+				drain.Page = *item.Page
+				drain.Page.Href = href
+				drain.FrameEpochs = nil
+				if len(item.FrameEpochs) <= 128 {
+					drain.FrameEpochs = item.FrameEpochs
+				}
+				drain.VerifiedFrameOrigins = sanitizeFrameOrigins(item.FrameOrigins)
+			}
+		}
+		// A batch ID may only come from a bare marker object. A capture carries page-controlled
+		// fields, so a page that puts __kankanBatch on its own item must not be able to
+		// acknowledge -- and thereby hide -- a batch it never received.
+		if drain.BatchID == "" && strings.TrimSpace(item.URL) == "" {
+			switch batch := item.Batch.(type) {
+			case float64:
+				if batch > 0 {
+					drain.BatchID = strconv.FormatInt(int64(batch), 10)
+				}
+			case string:
+				if trimmed := strings.TrimSpace(batch); len(trimmed) <= 96 {
+					drain.BatchID = trimmed
+				}
+			}
+		}
 	}
-	if len(items) == 0 {
-		return out
-	}
+	return drain
+}
 
+// ParseDrainBatchID returns the batch ID carried by a DrainSniffedJSWithAck answer.
+func ParseDrainBatchID(rawJSON string) string {
+	return ParseSnifferDrain(rawJSON).BatchID
+}
+
+// sanitizeFrameOrigins keeps the frame origins a drain reports, dropping anything that is not a
+// plain web origin and capping the map size so a page cannot grow it without bound.
+func sanitizeFrameOrigins(raw map[string]string) map[string]string {
+	if len(raw) == 0 || len(raw) > 128 {
+		return nil
+	}
+	out := make(map[string]string, len(raw))
+	for frame, origin := range raw {
+		if frame == "" || len(frame) > 96 || frame != strings.TrimSpace(stripControlBytes(frame)) {
+			continue
+		}
+		if !bareWebOrigin(origin) {
+			continue
+		}
+		out[frame] = origin
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func bareWebOrigin(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https") &&
+		raw == u.Scheme+"://"+u.Host
+}
+
+func webFrameURL(raw string) string {
+	raw = strings.TrimSpace(stripControlBytes(raw))
+	if strings.ContainsRune(raw, '\\') {
+		// Browsers fold "\" into "/" before parsing, net/url does not: the same text names two
+		// different hosts, so it can never be trusted as a frame address.
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return raw
+}
+
+// SameOrigin reports whether two web addresses share scheme, host and port. It is the guard that
+// keeps a page script or iframe postMessage from claiming another site's address: an address bar
+// or Referer may only be inherited from an address Go's own WebView already observed, or from a
+// frame whose postMessage origin the browser itself verified. Unparsable or non-web addresses are
+// never the same origin as anything, so they can only fall back to Go's observation.
+func SameOrigin(a, b string) bool {
+	left, ok := webOrigin(a)
+	if !ok {
+		return false
+	}
+	right, ok := webOrigin(b)
+	if !ok {
+		return false
+	}
+	return left == right
+}
+
+// webOrigin returns the scheme://host:port origin of a web address, with the scheme and host
+// lowercased and a scheme-default port dropped so ":443" and the bare host agree. The host goes
+// through canonicalHost, the same IDNA/lowercase/trailing-dot pipeline hostTierOf classifies with,
+// so a name the browser would resolve to localhost cannot be spelled past an origin comparison.
+func webOrigin(raw string) (string, bool) {
+	if strings.ContainsRune(raw, '\\') {
+		// Same parser differential as webFrameURL: a backslash in the authority makes the
+		// browser and net/url disagree about which host a URL names, so it is never an origin.
+		return "", false
+	}
+	u, err := url.Parse(normalizeStreamKey(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	host, ok := canonicalHost(u.Hostname())
+	if !ok {
+		return "", false
+	}
+	if strings.Contains(host, ":") {
+		// Hostname() drops the brackets an IPv6 literal needs to stay parseable.
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" {
+		host += ":" + port
+	}
+	return u.Scheme + "://" + host, true
+}
+
+// canonicalHost puts a URL host in the form a browser's own IDNA processing and the DNS resolver
+// would use: lowercase ASCII, mapped label separators folded, and no trailing root dot.
+func canonicalHost(host string) (string, bool) {
+	host = strings.ToLower(host)
+	if strings.IndexFunc(host, func(r rune) bool { return r >= 0x80 }) >= 0 {
+		// Match the DNS labels produced by browser IDNA processing, including mapped dots.
+		if ascii, err := idna.Lookup.ToASCII(host); err == nil && ascii != "" {
+			host = strings.ToLower(ascii)
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	return host, host != ""
+}
+
+// hostTier classifies where a URL's host lives: loopback, link-local, unspecified, multicast,
+// private (RFC1918/ULA), or the public internet. It only reads the literal address, so a public
+// name that resolves to a LAN address is still public as far as the sniffer is concerned; the
+// point is to stop a public page from steering the user at their own router, cloud metadata
+// endpoint, or a machine on the same LAN.
+type hostTier int
+
+const (
+	tierPublic hostTier = iota
+	tierPrivate
+	tierLoopback
+	tierLinkLocal
+)
+
+var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+var (
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
+	teredo         = netip.MustParsePrefix("2001::/32")
+	ipv4Compatible = netip.MustParsePrefix("::/96")
+)
+
+// cloudMetadataHosts are the well-known instance-metadata names. They resolve to a link-local
+// address on the platform that defines them, so a public page must never point playback at one.
+// The list matches the app's other metadata guards, including the bare "metadata" name and the
+// AWS internal name that only resolves inside EC2.
+var cloudMetadataHosts = map[string]struct{}{
+	"metadata":                   {},
+	"metadata.google.internal":   {},
+	"metadata.goog":              {},
+	"metadata.azure.internal":    {},
+	"instance-data":              {},
+	"instance-data.ec2.internal": {},
+}
+
+// hostTierOf classifies the literal host of a parsed URL.
+func hostTierOf(u *url.URL) hostTier {
+	if u == nil {
+		return tierPublic
+	}
+	host, ok := canonicalHost(u.Hostname())
+	if !ok {
+		return tierPublic
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return tierLoopback
+	}
+	if _, metadata := cloudMetadataHosts[host]; metadata {
+		return tierLinkLocal
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		addr = parseLegacyIPv4(host)
+	}
+	if !addr.IsValid() {
+		return tierPublic
+	}
+	// An IPv4-mapped IPv6 address (::ffff:127.0.0.1) is the same host as its IPv4 form.
+	addr = addr.Unmap().WithZone("")
+	if nat64Local.Contains(addr) {
+		// RFC 8215 reserves this block for local translators with operator-defined mappings.
+		return tierPrivate
+	}
+	if addr.Is6() {
+		// A transition address reaches an IPv4 host: classify that host, never the wrapper.
+		if embedded, found := embeddedIPv4(addr); found {
+			addr = embedded
+		}
+	}
+	switch {
+	case addr.IsLoopback():
+		return tierLoopback
+	case addr.IsUnspecified():
+		// 0.0.0.0 and :: reach the local host on every platform's resolver rules.
+		return tierLoopback
+	case addr.IsLinkLocalUnicast():
+		return tierLinkLocal
+	case addr.IsMulticast():
+		return tierLinkLocal
+	case addr.IsPrivate() || carrierGradeNAT.Contains(addr):
+		return tierPrivate
+	}
+	return tierPublic
+}
+
+// embeddedIPv4 extracts the IPv4 host carried by a transition address.
+func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	b := addr.As16()
+	switch {
+	case nat64WellKnown.Contains(addr), ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFour.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	case teredo.Contains(addr):
+		// The client's IPv4 is stored inverted in the last four bytes.
+		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}), true
+	}
+	return netip.Addr{}, false
+}
+
+// parseLegacyIPv4 handles the short, integer, octal and hexadecimal forms recognized by the
+// browser's URL parser. netip.ParseAddr intentionally accepts only canonical dotted decimal.
+func parseLegacyIPv4(host string) netip.Addr {
+	parts := strings.SplitN(host, ".", 5)
+	if len(parts) > 4 {
+		return netip.Addr{}
+	}
+	var address uint64
+	for i, part := range parts {
+		if part == "" {
+			return netip.Addr{}
+		}
+		base := 10
+		if strings.HasPrefix(part, "0x") {
+			base, part = 16, part[2:]
+		} else if len(part) > 1 && part[0] == '0' {
+			base, part = 8, part[1:]
+		}
+		if part == "" {
+			part = "0"
+		}
+		value, err := strconv.ParseUint(part, base, 32)
+		if err != nil {
+			return netip.Addr{}
+		}
+		if i == len(parts)-1 {
+			if value >= 1<<(8*(5-len(parts))) {
+				return netip.Addr{}
+			}
+			address += value
+		} else {
+			if value > 255 {
+				return netip.Addr{}
+			}
+			address += value << (8 * (3 - i))
+		}
+	}
+	return netip.AddrFrom4([4]byte{byte(address >> 24), byte(address >> 16), byte(address >> 8), byte(address)})
+}
+
+// tierRank orders how local a tier is, so a page and a capture can be compared.
+func tierRank(t hostTier) int {
+	switch t {
+	case tierLoopback:
+		return 3
+	case tierLinkLocal:
+		return 2
+	case tierPrivate:
+		return 1
+	}
+	return 0
+}
+
+// SniffTargetAllowed reports whether a stream discovered on pageURL may be collected. A public
+// page must not steer the user at loopback, link-local (including the cloud metadata endpoints),
+// multicast, unspecified or RFC1918/ULA addresses: that is the classic SSRF pivot from an
+// untrusted page into the viewer's own machine and LAN. A page the user opened on a local, LAN or
+// loopback address keeps working, including LAN IPTV, because a capture may then reach anything no
+// more local than the page itself.
+func SniffTargetAllowed(pageURL, streamURL string) bool {
+	trimmedStream := strings.TrimSpace(stripControlBytes(streamURL))
+	if strings.ContainsRune(trimmedStream, '\\') || strings.ContainsRune(pageURL, '\\') {
+		// net/url sees the backslash as part of the authority while the browser folds it into a
+		// slash, so a target like "http://127.0.0.1\@evil.example/live.m3u8" would be checked as
+		// one host and fetched as another. Refuse to reason about it at all.
+		return false
+	}
+	stream, err := url.Parse(normalizeStreamKey(trimmedStream))
+	if err != nil || stream.Hostname() == "" {
+		return false
+	}
+	target := hostTierOf(stream)
+	if target == tierPublic {
+		return true
+	}
+	page, err := url.Parse(normalizeStreamKey(pageURL))
+	if err != nil || (page.Scheme != "http" && page.Scheme != "https") {
+		// Without a usable page address nothing local may be reached.
+		return false
+	}
+	return tierRank(target) <= tierRank(hostTierOf(page))
+}
+
+// ParseSniffedJSON takes the JSON string returned by DrainSniffedJS and turns it into
+// classified SniffedStream values. Relative URLs are resolved against the requesting frame,
+// with pageURL as a fallback. Non-media and tracking-only entries are dropped, and
+// duplicate URLs are emitted once (a primary classification wins over a backup one).
+func ParseSniffedJSON(rawJSON, pageURL, pageTitle, userAgent string) []SniffedStream {
+	return ParseSnifferDrain(rawJSON).Streams(pageURL, pageTitle, userAgent)
+}
+
+// Streams classifies the drain's media captures using the given fallback request context.
+func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []SniffedStream {
+	out := make([]SniffedStream, 0, len(drain.items))
 	pageURL = strings.TrimSpace(stripControlBytes(pageURL))
 	pageTitle = strings.TrimSpace(stripControlBytes(pageTitle))
 	userAgent = strings.TrimSpace(stripControlBytes(userAgent))
 	base, baseErr := url.Parse(pageURL)
 	now := time.Now()
-	seen := make(map[string]int, len(items))
-	for _, item := range items {
-		rawURL := strings.TrimSpace(stripControlBytes(item.URL))
-		if rawURL == "" {
+	seen := make(map[string]int, len(drain.items))
+	for _, item := range drain.items {
+		if (item.TopFrame && drain.Page.Href != "" && item.Epoch != drain.Page.Epoch) ||
+			(item.Frame != "" && drain.FrameEpochs[item.Frame] > item.Epoch) {
 			continue
 		}
-		if baseErr == nil && base != nil {
+		rawURL := strings.TrimSpace(stripControlBytes(item.URL))
+		// A backslash URL names one host to the browser and another to net/url, so it is never a
+		// capture, whatever the item's other fields claim.
+		if rawURL == "" || strings.ContainsRune(rawURL, '\\') {
+			continue
+		}
+		referer, itemBase, itemBaseErr := drain.itemContext(item, pageURL, base, baseErr)
+		if itemBaseErr == nil && itemBase != nil {
 			if ref, err := url.Parse(rawURL); err == nil {
-				rawURL = base.ResolveReference(ref).String()
+				rawURL = itemBase.ResolveReference(ref).String()
 			}
 		}
 		format, kind, ok := ClassifyStreamURL(rawURL, item.mime())
 		if !ok {
 			continue
 		}
+		// A public page must not be able to steer playback at the viewer's own machine or LAN.
+		if !SniffTargetAllowed(pageURL, rawURL) {
+			continue
+		}
+		hint := item.Source == "media.hint"
+		if hint && kind == StreamPrimary {
+			kind = StreamBackup
+		}
 		stream := SniffedStream{
 			URL:        rawURL,
-			Referer:    pageURL,
+			Referer:    referer,
 			UserAgent:  userAgent,
 			PageTitle:  pageTitle,
 			Format:     format,
 			Kind:       kind,
 			DetectedAt: now,
+			frame:      item.Frame,
+			frameEpoch: item.Epoch,
+			hint:       hint,
 		}
 		key := normalizeStreamKey(rawURL)
 		if idx, dup := seen[key]; dup {
-			if out[idx].Kind != StreamPrimary && kind == StreamPrimary {
-				out[idx].Kind = StreamPrimary
-			}
+			mergeSniffedStream(&out[idx], stream)
 			continue
 		}
 		seen[key] = len(out)
@@ -473,26 +1129,60 @@ func ParseSniffedJSON(rawJSON, pageURL, pageTitle, userAgent string) []SniffedSt
 	return out
 }
 
-// stripControlBytes removes C0 control bytes (0x00–0x1F) and DEL (0x7F) while leaving bytes
-// >= 0x80 untouched, so URLs from page scripts and iframe messages cannot carry header or
-// log-injection bytes into stored values.
-func stripControlBytes(s string) string {
-	i := 0
-	for i < len(s) && s[i] >= 0x20 && s[i] != 0x7f {
-		i++
+// itemContext resolves the Referer and URL base for one capture. The Referer and the base a
+// capture inherits are attacker-controlled whenever a page script writes an arbitrary "href", so a
+// top-frame item may only claim the address Go's own WebView already observed; an iframe capture
+// may claim its own frame address, but only the one the browser reported for its message, and a
+// claim that disagrees with that reported origin falls back to the observed page URL. This is what
+// stops an iframe (or a script) from forging another site as the Referer of a stream kankan plays.
+func (drain SnifferDrain) itemContext(item sniffedItem, pageURL string, base *url.URL, baseErr error) (string, *url.URL, error) {
+	href := webFrameURL(item.Href)
+	if href == "" {
+		return pageURL, base, baseErr
 	}
-	if i == len(s) {
-		return s
+	if !drain.frameHrefVouched(item, href, pageURL) {
+		return pageURL, base, baseErr
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	b.WriteString(s[:i])
-	for ; i < len(s); i++ {
-		if c := s[i]; c >= 0x20 && c != 0x7f {
-			b.WriteByte(c)
+	parsed, err := url.Parse(href)
+	if err != nil {
+		return pageURL, base, baseErr
+	}
+	return href, parsed, nil
+}
+
+// frameHrefVouched requires a browser-reported frame origin for a cross-origin claim.
+func (drain SnifferDrain) frameHrefVouched(item sniffedItem, href, pageURL string) bool {
+	if !item.TopFrame && item.Frame != "" {
+		if origin, recorded := drain.VerifiedFrameOrigins[item.Frame]; recorded {
+			return SameOriginOriginString(origin, href)
 		}
 	}
-	return b.String()
+	return SameOrigin(href, pageURL)
+}
+
+// SameOriginOriginString compares a bare origin (scheme://host[:port], as event.origin reports
+// it) with a full address.
+func SameOriginOriginString(origin, href string) bool {
+	return bareWebOrigin(origin) && SameOrigin(origin, href)
+}
+
+// stripControlBytes removes header and log control characters and Unicode bidi controls
+// from page-provided URLs, titles and request context.
+func stripControlBytes(s string) string {
+	control := func(r rune) bool {
+		return r < 0x20 || r >= 0x7f && r <= 0x9f || r == 0x061c ||
+			r == 0x200e || r == 0x200f || r >= 0x202a && r <= 0x202e ||
+			r >= 0x2066 && r <= 0x206f
+	}
+	if strings.IndexFunc(s, control) < 0 {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if control(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // snifferPreloadScript is injected before every page script (and every frame when
@@ -500,36 +1190,142 @@ func stripControlBytes(s string) string {
 const snifferPreloadScript = `(function () {
   "use strict";
   try {
-    if (window.__kankanSnifferInstalled) { return; }
-    window.__kankanSnifferInstalled = true;
+    var pageWindow = window;
+    if (pageWindow.__kankanSnifferInstalled) { return; }
     var MAX_ITEMS = 128;
     var MAX_URL_LEN = 8192;
+    var MAX_CHARS = 262144;
+    var MAX_HARD_CHARS = MAX_CHARS + 4096;
+    var nonce = "{{NONCE}}";
+    // Keep the secret in this outer closure. The public bridge function's source can be inspected.
+    var bridgeSecret = "{{BRIDGE_SECRET}}";
+    var topFrame = pageWindow.top === pageWindow;
+    var sendToTop = !topFrame && typeof window.postMessage === "function" ?
+      window.postMessage.bind(window.top) : null;
+    // Keep the data path independent of page overrides of built-in methods.
+    var defineProperty = Object.defineProperty;
+    var getDescriptor = Object.getOwnPropertyDescriptor;
+    var create = Object.create;
+    var freeze = Object.freeze;
+    var setPrototypeOf = Object.setPrototypeOf;
+    var objectKeys = Object.keys;
+    var arrayPush = bindCall(Array.prototype.push);
+    var arrayShift = bindCall(Array.prototype.shift);
+    var arraySlice = bindCall(Array.prototype.slice);
+    var arraySplice = bindCall(Array.prototype.splice);
+    var arrayJoin = bindCall(Array.prototype.join);
+    var weakAdd = bindCall(WeakSet.prototype.add);
+    var weakHas = bindCall(WeakSet.prototype.has);
+    var hasOwn = bindCall(Object.prototype.hasOwnProperty);
+    var charCodeAt = bindCall(String.prototype.charCodeAt);
+    var stringSlice = bindCall(String.prototype.slice);
+    var stringTrim = bindCall(String.prototype.trim);
+    var stringLower = bindCall(String.prototype.toLowerCase);
+    var stringIndex = bindCall(String.prototype.indexOf);
+    var stringLastIndex = bindCall(String.prototype.lastIndexOf);
+    var decodeURLComponent = decodeURIComponent;
+    var max = Math.max;
+    var stringify = JSON.stringify;
+    var parseJSON = JSON.parse;
+    var isSafeInteger = Number.isSafeInteger;
+    var isFiniteNumber = Number.isFinite;
+    // URL and its prototype getters are snapshotted here, before any page script runs: a page
+    // that later replaces window.URL must not be able to steer route tracking or URL resolution.
+    var nativeURL = URL;
+    var urlProtocol = nativeGetter(nativeURL.prototype, "protocol");
+    var urlOrigin = nativeGetter(nativeURL.prototype, "origin");
+    var urlHref = nativeGetter(nativeURL.prototype, "href");
+    var urlPathname = nativeGetter(nativeURL.prototype, "pathname");
+    var urlSearch = nativeGetter(nativeURL.prototype, "search");
+    var urlHash = nativeGetter(nativeURL.prototype, "hash");
+    var messageProto = window.MessageEvent && window.MessageEvent.prototype;
+    var messageOrigin = nativeGetter(messageProto, "origin");
+    var messageData = nativeGetter(messageProto, "data");
+    var messageSource = nativeGetter(messageProto, "source");
+    var stopMessage = window.Event && bindCall(window.Event.prototype.stopImmediatePropagation);
+    var wallNow = Date.now.bind(Date);
+    var performance = window.performance;
+    var perfNow = performance && typeof performance.now === "function" ?
+      performance.now.bind(performance) : function () { return 0; };
+    var timeOrigin = performance && performance.timeOrigin;
 
-    function getBuffer() {
-      try {
-        if (Object.prototype.toString.call(window.__kankanSniffed) !== "[object Array]") {
-          window.__kankanSniffed = [];
-        }
-        return window.__kankanSniffed;
-      } catch (e) {
-        return [];
-      }
+    function bindCall(method) {
+      return Function.call.bind(method);
     }
 
-    // absoluteURL resolves value against this frame's document.baseURI. Child
-    // frames post discoveries to the top frame, so a relative URL must be made
-    // absolute here, in the frame that observed it, before it leaves the frame;
-    // otherwise the top frame's URL would be used and the stream would point at
-    // the wrong origin. Non-string, empty and unparsable values are returned
-    // unchanged so the Go-side fallback still applies.
-    function absoluteURL(value) {
+    function nativeGetter(proto, name) {
+      var descriptor = proto && getDescriptor(proto, name);
+      return descriptor && descriptor.get && bindCall(descriptor.get);
+    }
+
+    function defineBridge(name, value) {
+      defineProperty(pageWindow, name, {
+        __proto__: null, value: value, writable: false, configurable: false, enumerable: false
+      });
+    }
+
+    function privateList() {
+      // Inherited indexed setters and Array species must never observe private entries.
+      return setPrototypeOf([], null);
+    }
+
+    defineBridge("__kankanSnifferInstalled", true);
+
+    function captureTime() {
+      return typeof timeOrigin === "number" ? timeOrigin + perfNow() : wallNow();
+    }
+
+    function frameHref() {
+      var href = pageWindow.location && pageWindow.location.href;
+      return typeof href === "string" && href.length <= MAX_URL_LEN ? href : "";
+    }
+
+    function pageKey(href) {
       try {
-        if (typeof value !== "string") { return value; }
-        var raw = value.trim();
-        if (!raw) { return raw; }
-        // Fragment-only references (seek hints such as "#t=10") are not stream
-        // candidates; leave them untouched so the existing filter drops them.
-        if (raw.charAt(0) === "#") { return raw; }
+        // nativeURL, not the global URL: the page may have replaced window.URL to make its own
+        // route look like another one.
+        var u = new nativeURL(href);
+        var hash = stringSlice(urlHash(u), 1);
+        return urlOrigin(u) + urlPathname(u) + urlSearch(u) +
+          (hash[0] === "!" || stringIndex(hash, "/") >= 0 || stringIndex(hash, "?") >= 0 ? urlHash(u) : "");
+      } catch (e) { return href; }
+    }
+
+    // webOriginOf returns the scheme://host[:port] origin of a web address, or "" when the value
+    // is not http(s). It is the JS twin of the Go-side webOrigin, used to compare a claim against
+    // the origin the browser reported.
+    function webOriginOf(href) {
+      try {
+        if (typeof href !== "string" || !href) { return ""; }
+        var u = new nativeURL(href);
+        var protocol = urlProtocol(u);
+        return protocol === "http:" || protocol === "https:" ? urlOrigin(u) : "";
+      } catch (e) { return ""; }
+    }
+
+    function verifiedFrameOrigin(event) {
+      if (!messageOrigin) { return ""; }
+      var origin = messageOrigin(event);
+      return typeof origin === "string" && origin.length <= 512 ? webOriginOf(origin) : "";
+    }
+
+    var lastHref = frameHref();
+    var routeKey = pageKey(lastHref);
+    var epoch = 0;
+    var captureGeneration = 0;
+    var routePerfStart = 0;
+    var perfSince = 0;
+    var perfScanIdx = 0;
+    var acceptFrameSince = 0;
+
+    // Resolve relative URLs against the observing frame before forwarding them.
+    function absoluteURL(value) {
+      if (typeof value !== "string") { return ""; }
+      var raw = stringTrim(value);
+      // URL construction normalizes backslashes, so reject them before resolution.
+      if (stringIndex(raw, "\\") >= 0) { return ""; }
+      if (!raw || raw[0] === "#") { return raw; }
+      try {
         var base = "";
         try {
           if (typeof document !== "undefined" && document && typeof document.baseURI === "string") {
@@ -542,10 +1338,8 @@ const snifferPreloadScript = `(function () {
           } catch (e2) { base = ""; }
         }
         if (!base) { return raw; }
-        return new URL(raw, base).href;
-      } catch (e) {
-        return typeof value === "string" ? value.trim() : value;
-      }
+        return urlHref(new nativeURL(raw, base));
+      } catch (e) { return raw; }
     }
 
     // isMediaMime reports whether a Content-Type names a playable stream. An
@@ -558,91 +1352,640 @@ const snifferPreloadScript = `(function () {
     // media here either: audio/mpeg (or any other audio/* or video/* the Go
     // classifier does not map) would otherwise lock the entry and hide a later
     // HLS/DASH/MP4/FLV/TS response that the collector would accept.
-    function isMediaMime(value) {
-      if (typeof value !== "string") { return false; }
-      var v = value.toLowerCase();
-      // Content-Type parameters ("; charset=utf-8") are not part of the type.
-      var semi = v.indexOf(";");
-      if (semi >= 0) { v = v.slice(0, semi); }
-      v = v.replace(/^\s+|\s+$/g, "");
-      switch (v) {
+    function mimePriority(value, url) {
+      if (typeof value !== "string") { return 0; }
+      var semicolon = stringIndex(value, ";");
+      switch (stringLower(stringTrim(semicolon < 0 ? value : stringSlice(value, 0, semicolon)))) {
         case "application/vnd.apple.mpegurl":
         case "application/x-mpegurl":
         case "application/mpegurl":
         case "audio/mpegurl":
+        case "audio/x-mpegurl":
         case "application/dash+xml":
+          return 3;
         case "video/x-flv":
-        case "video/mp2t":
+        case "video/flv":
+        case "flv-application/octet-stream":
         case "video/mp4":
         case "video/webm":
+          return 2;
+        case "video/mp2t":
+          return 1;
+        case "binary/octet-stream":
+          return url ? queryPriority(url, true) : 0;
+        default:
+          return 0;
+      }
+    }
+
+    function isMediaMime(value) {
+      return mimePriority(value) > 0;
+    }
+
+    function urlPath(value) {
+      var path = value;
+      var hash = stringIndex(path, "#");
+      if (hash >= 0) { path = stringSlice(path, 0, hash); }
+      var query = stringIndex(path, "?");
+      if (query >= 0) { path = stringSlice(path, 0, query); }
+      var scheme = stringIndex(path, "://");
+      if (scheme >= 0) {
+        var slash = stringIndex(path, "/", scheme + 3);
+        path = slash < 0 ? "" : stringSlice(path, slash);
+      }
+      if (stringIndex(path, "%") >= 0) {
+        try { path = decodeURLComponent(path); } catch (e) {}
+      }
+      var end = path.length;
+      while (end > 0 && path[end - 1] === "/") { end--; }
+      if (end !== path.length) { path = stringSlice(path, 0, end); }
+      var start = stringLastIndex(path, "/") + 1;
+      var semicolon = stringIndex(path, ";", start);
+      return stringLower(stringSlice(path, start, semicolon < 0 ? path.length : semicolon));
+    }
+
+    function pathPriority(path) {
+      switch (pathExtension(path)) {
+        case "m3u8": case "mpd": return 3;
+        case "flv": case "mp4": case "webm": case "mkv": case "mov": return 2;
+        case "ts": case "m4s": return 1;
+        default: return 0;
+      }
+    }
+
+    function pathExtension(path) {
+      var dot = stringLastIndex(path, ".");
+      return dot < 0 ? "" : stringSlice(path, dot + 1);
+    }
+
+    function queryPriority(value, binary) {
+      var start = stringIndex(value, "?");
+      var end = stringIndex(value, "#");
+      if (start < 0 || (end >= 0 && end < start)) { return 0; }
+      if (end < 0) { end = value.length; }
+      for (var i = start + 1; i < end;) {
+        var next = stringIndex(value, "&", i);
+        if (next < 0 || next > end) { next = end; }
+        var pair = stringSlice(value, i, next);
+        i = next + 1;
+        var separator = stringIndex(pair, "=");
+        var decoded;
+        try {
+          if (separator < 0) {
+            pair = decodeQueryComponent(pair);
+            separator = stringIndex(pair, "=");
+            if (separator < 0) { continue; }
+            decoded = stringSlice(pair, separator + 1);
+          } else {
+            decoded = decodeQueryComponent(stringSlice(pair, separator + 1));
+          }
+        } catch (e) { continue; }
+        decoded = stringTrim(decoded);
+        var priority = pathPriority(urlPath(decoded));
+        if (priority) { return priority; }
+        if (!binary) { continue; }
+        var key = stringLower(decodeQueryKey(stringSlice(pair, 0, separator)));
+        if (key === "format" || key === "type" || key === "mime") {
+          var typed = mimePriority(decoded);
+          if (typed) { return typed; }
+          var lower = stringLower(decoded);
+          if (lower === "hls" || lower === "dash") { return 3; }
+          var ext = pathPriority("." + lower);
+          if (ext) { return ext; }
+        }
+      }
+      return 0;
+    }
+
+    function decodeQueryKey(value) {
+      try { return decodeQueryComponent(value); } catch (e) { return ""; }
+    }
+
+    function decodeQueryComponent(value) {
+      var plus = stringIndex(value, "+");
+      var start = 0;
+      var out = "";
+      while (plus >= 0) {
+        out += stringSlice(value, start, plus) + " ";
+        start = plus + 1;
+        plus = stringIndex(value, "+", start);
+      }
+      return decodeURLComponent(start ? out + stringSlice(value, start) : value);
+    }
+
+    // Match only the supported URL schemes without exposing the input via RegExp statics.
+    function streamScheme(value) {
+      var colon = stringIndex(value, "://");
+      if (colon < 4 || colon > 5) { return ""; }
+      var scheme = stringLower(stringSlice(value, 0, colon));
+      switch (scheme) {
+        case "http": case "https": case "rtmp": case "rtmps": case "rtsp": case "rtsps": return scheme;
+        default: return "";
+      }
+    }
+
+    function urlPriority(value) {
+      if (typeof value !== "string" || !value) { return 0; }
+      var scheme = streamScheme(value);
+      if (scheme && scheme[0] === "r") { return 2; }
+      return pathPriority(urlPath(value)) || queryPriority(value, false);
+    }
+
+    function looksLikeMediaURL(value) {
+      return urlPriority(value) > 0;
+    }
+
+    function isStaticAssetURL(value) {
+      if (typeof value !== "string" || !value) { return false; }
+      switch (pathExtension(urlPath(value))) {
+        case "js": case "mjs": case "css": case "png": case "jpg": case "jpeg":
+        case "gif": case "webp": case "avif": case "svg": case "ico": case "woff":
+        case "woff2": case "ttf": case "otf": case "eot": case "map": case "wasm": case "json":
           return true;
         default:
           return false;
       }
     }
 
-    function remember(url, mime, source) {
-      try {
-        if (typeof url !== "string") { return; }
-        var value = url.trim();
-        if (!value || value.length > MAX_URL_LEN) { return; }
-        value = absoluteURL(value);
-        if (typeof value !== "string" || !value || value.length > MAX_URL_LEN) { return; }
-        var lower = value.toLowerCase();
-        if (lower.indexOf("javascript:") === 0 || lower.indexOf("data:") === 0 || lower.indexOf("blob:") === 0) { return; }
-        if (value.charAt(0) === "#") { return; }
-        var buffer = getBuffer();
-        for (var i = 0; i < buffer.length; i++) {
-          if (buffer[i] && buffer[i].url === value) {
-            // A response-header report may be the first one that knows the MIME
-            // type; upgrade the existing entry instead of discarding the hint.
-            // A recognized media type always replaces an empty or non-media
-            // guess (text/plain, application/octet-stream, text/html, ...) so an
-            // earlier non-media response cannot hide an extensionless
-            // HLS/DASH stream; a media type already recorded is never
-            // downgraded by later HTML/error responses.
-            if (typeof mime === "string" && mime) {
-              if (!buffer[i].mime || (isMediaMime(mime) && !isMediaMime(buffer[i].mime))) {
-                buffer[i].mime = mime;
-              }
-            }
-            return;
-          }
-        }
-        buffer.push({
-          url: value,
-          mime: typeof mime === "string" ? mime : "",
-          source: typeof source === "string" ? source : "",
-          at: Date.now()
-        });
-        while (buffer.length > MAX_ITEMS) { buffer.shift(); }
-      } catch (e) {}
+    function isMediaCandidate(url, mime) {
+      return mimePriority(mime, url) > 0 || looksLikeMediaURL(url);
     }
 
-    function report(url, mime, source) {
-      var resolved = absoluteURL(url);
-      remember(resolved, mime, source);
-      try {
-        if (window.top && window.top !== window && window.top.postMessage) {
-          window.top.postMessage({
-            __kankanSniff: {
-              url: typeof resolved === "string" ? resolved : String(resolved == null ? "" : resolved),
-              mime: String(mime || ""),
-              source: String(source || "")
-            }
-          }, "*");
+    function evidence(url, mime, source) {
+      var priority = mimePriority(mime, url);
+      if (!priority && !looksLikeMediaURL(url)) { return 0; }
+      return (source === "media.hint" ? 1 : 5) + priority;
+    }
+
+    function entryPriority(item) {
+      return item.source === "media.hint" ? 1 :
+        max(urlPriority(item.url), mimePriority(item.mime, item.url));
+    }
+
+    var ownEntries = new WeakSet();
+    var captures = privateList();
+    var seenMap = create(null);
+    var MAX_MEDIA_HISTORY = 64;
+    var mediaHistory = privateList();
+    var mediaHistoryMap = create(null);
+    var emittedMedia = create(null);
+    var emittedURLs = privateList();
+    var lastBatch = null;
+    var frames = create(null);
+    var frameKeys = privateList();
+    var frameRevision = 0;
+
+    // The queue is deliberately not published on window. It holds captures that arrived from
+    // cross-origin iframes through verified postMessage events, and a page script that could read
+    // it would learn those frames' stream URLs and their Referers. The only reader of the private
+    // state is the authenticated bridge entry point this IIFE installs at its end.
+    // A retained page (including one in BFCache) must never acknowledge a different
+    // document's batch. Keep a distinct prefix for each preload instance, spelled with a
+    // fixed "kb-" head so a batch ID is recognizable as the preload's own.
+    var batchPrefix = "kb-" + wallNow().toString(36) + "-" + Math.random().toString(36).slice(2) + "-";
+    var batchSequence = 0;
+
+    function captureKey(item) {
+      // Acknowledging a capture from an old frame route must not hide the same URL on a new one.
+      return item.frame ? item.frame + ":" + item.epoch + ":" + item.url : item.url;
+    }
+
+    function currentFrame(item) {
+      var frame = frames[item.frame];
+      return !frame || item.epoch >= frame.epoch;
+    }
+
+    function retainCurrent(items, index) {
+      var retained = privateList();
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (!currentFrame(item)) { continue; }
+        index[captureKey(item)] = retained.length;
+        arrayPush(retained, item);
+      }
+      return retained;
+    }
+
+    function advanceFrame(frame, source, origin, epoch) {
+      var old = frames[frame];
+      if (old && (old.source !== source || old.origin !== origin)) { return false; }
+      if (old && epoch < old.epoch) { return false; }
+      if (!old) {
+        arrayPush(frameKeys, frame);
+        if (frameKeys.length > MAX_ITEMS) { delete frames[arrayShift(frameKeys)]; }
+      }
+      frames[frame] = { __proto__: null, source: source, origin: origin, epoch: epoch };
+      if (epoch > (old ? old.epoch : 0)) {
+        frameRevision++;
+        seenMap = create(null);
+        captures = retainCurrent(captures, seenMap);
+        mediaHistoryMap = create(null);
+        mediaHistory = retainCurrent(mediaHistory, mediaHistoryMap);
+      }
+      return true;
+    }
+
+    function storeEntry(items, index, limit, entry) {
+      var key = captureKey(entry);
+      var idx = index[key];
+      var existing = items[idx];
+      if (existing && existing.url === entry.url) {
+        if (evidence(entry.url, entry.mime, entry.source) > evidence(existing.url, existing.mime, existing.source) ||
+            (!existing.mime && entry.mime && entry.source === existing.source)) {
+          items[idx] = entry;
         }
-      } catch (e) {}
+        return;
+      }
+      if (items.length >= limit) {
+        var lowest = entryPriority(entry);
+        var victim = -1;
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i];
+          var priority = item ? entryPriority(item) : 0;
+          if (priority < lowest || (priority === lowest && victim < 0)) {
+            lowest = priority;
+            victim = i;
+            if (lowest === 0) { break; }
+          }
+        }
+        if (victim < 0) { return; }
+        if (items[victim]) { delete index[captureKey(items[victim])]; }
+        arraySplice(items, victim, 1);
+        for (var j = victim; j < items.length; j++) {
+          if (items[j]) { index[captureKey(items[j])] = j; }
+        }
+      }
+      index[key] = items.length;
+      arrayPush(items, entry);
+    }
+
+    function isOwn(item) {
+      return weakHas(ownEntries, item);
+    }
+
+    function shouldEmit(item) {
+      if (!isOwn(item) || !currentFrame(item) || !isMediaCandidate(item.url, item.mime)) { return false; }
+      var prev = emittedMedia[captureKey(item)];
+      return prev === undefined || evidence(item.url, item.mime, item.source) > prev;
+    }
+
+    function markEmitted(item) {
+      if (!isOwn(item) || !currentFrame(item)) { return; }
+      var key = captureKey(item);
+      var prev = emittedMedia[key];
+      if (prev === undefined) {
+        arrayPush(emittedURLs, key);
+        if (emittedURLs.length > 512) { delete emittedMedia[arrayShift(emittedURLs)]; }
+      }
+      emittedMedia[key] = max(prev || 0, evidence(item.url, item.mime, item.source));
+    }
+
+    function utf8Size(encoded) {
+      // Counting each UTF-16 surrogate separately gives an upper bound on UTF-8.
+      var size = encoded.length;
+      for (var i = 0; i < encoded.length; i++) {
+        var ch = charCodeAt(encoded, i);
+        if (ch >= 0x80) { size += ch < 0x800 ? 1 : 2; }
+      }
+      return size;
+    }
+
+    function boundedJSON(out) {
+      return utf8Size(out) <= MAX_HARD_CHARS ? out : "[]";
+    }
+
+    function keepDrain(body, items, page) {
+      var id = batchPrefix + (++batchSequence);
+      var marker = stringify({ __proto__: null, __kankanBatch: id });
+      lastBatch = {
+        __proto__: null,
+        id: id, body: body, items: items, page: page, marker: marker,
+        envelopeBytes: utf8Size(body) + marker.length + 3
+      };
+    }
+
+    // pageState re-reads a serialized page record so trimFrames can rebuild it without the
+    // metadata that overflows. Anything unparsable is reported as an empty record.
+    function pageState(encoded) {
+      try {
+        var parsed = parseJSON(encoded);
+        setPrototypeOf(parsed, null);
+        setPrototypeOf(parsed.__kankanPage, null);
+        return parsed;
+      } catch (e) { return create(null); }
+    }
+
+    // trimFrames sheds frame metadata from a serialized page record until it fits its budget,
+    // returning the record as encoded text. A page can open up to MAX_ITEMS frames whose epochs
+    // and origins outweigh a retained batch, so the frame bookkeeping gives way before the
+    // captures and the ack marker do.
+    function trimFrames(state, budget) {
+      var epochs = state.__kankanFrameEpochs;
+      var origins = state.__kankanFrameOrigins;
+      // Drop the browser-reported origins first: they are the only part whose bytes grow with
+      // the page's own choice of origin length, and a frame without one still reaches Go as a
+      // capture that falls back to the page's own address.
+      for (var round = 0; round < 4; round++) {
+        if (round === 1) { origins = null; }
+        else if (round === 2) { epochs = create(null); }
+        else if (round === 3) { epochs = null; }
+        var shed = create(null);
+        shed.__kankanPage = state.__kankanPage;
+        if (epochs) {
+          shed.__kankanFrameEpochs = create(null);
+          var keys = objectKeys(epochs);
+          for (var i = 0; i < keys.length; i++) {
+            shed.__kankanFrameEpochs[keys[i]] = epochs[keys[i]];
+          }
+        }
+        if (origins) {
+          shed.__kankanFrameOrigins = create(null);
+          var names = objectKeys(origins);
+          for (var j = 0; j < names.length; j++) {
+            shed.__kankanFrameOrigins[names[j]] = origins[names[j]];
+          }
+        }
+        var encoded = stringify(shed);
+        if (utf8Size(encoded) <= budget) { return encoded; }
+      }
+      return "";
+    }
+
+    function pendingDrain(page) {
+      if (!lastBatch) { return ""; }
+      var budget = MAX_HARD_CHARS - lastBatch.envelopeBytes - 1;
+      if (page && utf8Size(page) > budget) {
+        // The frames opened since the batch was kept, not the captures, are what overflows here.
+        // Shed their metadata so the newer epochs still reach the host; only a page record that
+        // is oversized on its own is dropped, leaving the captures and the ack marker intact.
+        page = trimFrames(pageState(page), budget);
+      }
+      return "[" + lastBatch.body + "," + (page ? page + "," : "") + lastBatch.marker + "]";
+    }
+
+    function ackDrain(id) {
+      if (!lastBatch || lastBatch.id !== id) { return; }
+      for (var i = 0; i < lastBatch.items.length; i++) {
+        markEmitted(lastBatch.items[i]);
+      }
+      lastBatch = null;
+    }
+
+    // drainCaptures answers one host drain: it acknowledges the previous batch, applies a pending
+    // clear, rescans, and returns the next bounded envelope. Only the authenticated bridge entry
+    // point reaches it, so only the host can acknowledge or drop captures.
+    //
+    // A page record (its href plus up to MAX_ITEMS frame epochs and origins) can nearly fill the
+    // soft cap on its own, and a batch that could never fit a single capture used to leave the
+    // queue unacknowledgeable: every later drain rebuilt the same envelope over the same unread
+    // queue. The record now yields to the captures that need its room, and a capture too large to
+    // ever fit is retired instead of blocking everything behind it.
+    function drainCaptures(force, acknowledged, ackID, resetID) {
+      if (typeof resetID === "string" && resetID) { resetEmittedByID(resetID); }
+      if (acknowledged === true) { ackDrain(ackID); }
+      try { scanNow(force === true); } catch (e) {}
+      var page = acknowledged === true ? drainPage() : "";
+      if (acknowledged === true && lastBatch) { return pendingDrain(page); }
+      var total = 2 + (page ? utf8Size(page) + 1 : 0);
+      var parts = privateList();
+      var delivered = privateList();
+      var unshippable = privateList();
+      var i = 0;
+      for (; i < captures.length; i++) {
+        var item = captures[i];
+        if (!shouldEmit(item)) { continue; }
+        var encoded = stringify(item);
+        var size = utf8Size(encoded) + 1;
+        if (!parts.length && page && total + size > MAX_CHARS) {
+          // Nothing was taken yet, so the page record is what squeezes the head capture out. A
+          // frame's epoch reaches Go only through that record, so it yields its frame metadata
+          // first and its own href only if the capture still does not fit.
+          page = trimFrames(pageState(page), MAX_CHARS - size - 3);
+          total = 2 + (page ? utf8Size(page) + 1 : 0);
+        }
+        if (total + size > MAX_CHARS) {
+          if (parts.length) { break; }
+          // This one capture cannot fit an envelope by itself. Retiring it is the only way the
+          // queue behind it can ever be delivered.
+          arrayPush(unshippable, item);
+          continue;
+        }
+        total += size;
+        arrayPush(parts, encoded);
+        arrayPush(delivered, item);
+      }
+      for (var k = 0; k < unshippable.length; k++) { markEmitted(unshippable[k]); }
+      seenMap = create(null);
+      captures = setPrototypeOf(arraySlice(captures, i), null);
+      for (var j = 0; j < captures.length; j++) { seenMap[captureKey(captures[j])] = j; }
+      if (parts.length && acknowledged === true) {
+        keepDrain(arrayJoin(parts, ","), delivered, page);
+        return pendingDrain(page);
+      }
+      for (var n = 0; n < delivered.length; n++) { markEmitted(delivered[n]); }
+      if (page) { arrayPush(parts, page); }
+      return boundedJSON("[" + arrayJoin(parts, ",") + "]");
+    }
+
+    function replayMediaHistory() {
+      for (var i = 0; i < mediaHistory.length; i++) {
+        var item = mediaHistory[i];
+        remember(item);
+      }
+    }
+
+    function resetEmitted() {
+      emittedMedia = create(null);
+      emittedURLs = privateList();
+    }
+
+    function resetCaptures() {
+      captureGeneration++;
+      resetEmitted();
+      captures = privateList();
+      seenMap = create(null);
+      mediaHistory = privateList();
+      mediaHistoryMap = create(null);
+      lastBatch = null;
+      acceptFrameSince = captureTime();
+      perfSince = perfNow();
+      perfScanIdx = resourceEntries().length;
+      discardSubtreeScans();
+    }
+
+    var lastResetID = "";
+    function resetEmittedByID(id) {
+      if (id !== undefined && (typeof id !== "string" || id.length > 96)) { return; }
+      if (id) {
+        if (id.length < lastResetID.length || (id.length === lastResetID.length && id <= lastResetID)) { return; }
+        lastResetID = id;
+      }
+      resetCaptures();
+    }
+
+    function updateRoute() {
+      var href = frameHref();
+      if (lastHref === href) { return; }
+      lastHref = href;
+      var key = pageKey(href);
+      if (key === routeKey) { return; }
+      routeKey = key;
+      epoch++;
+      routePerfStart = perfNow();
+      resetCaptures();
+      frames = create(null);
+      frameKeys = privateList();
+      if (sendToTop) {
+        postToTop({ __proto__: null, href: href, epoch: epoch, frame: batchPrefix, at: captureTime() });
+      }
+    }
+
+    function drainPage() {
+      var href = frameHref();
+      if (!href) { return ""; }
+      var state = {
+        __proto__: null,
+        __kankanPage: { __proto__: null, href: href, epoch: epoch, document: batchPrefix, frameRevision: frameRevision }
+      };
+      if (frameKeys.length) {
+        state.__kankanFrameEpochs = create(null);
+        state.__kankanFrameOrigins = create(null);
+        for (var i = 0; i < frameKeys.length; i++) {
+          var frame = frameKeys[i];
+          var info = frames[frame];
+          state.__kankanFrameEpochs[frame] = info.epoch;
+          if (info.origin) { state.__kankanFrameOrigins[frame] = info.origin; }
+        }
+      }
+      return stringify(state);
     }
 
     try {
-      window.addEventListener("message", function (event) {
+      var history = window.history;
+      ["pushState", "replaceState"].forEach(function (name) {
+        var original = history && history[name];
+        if (typeof original !== "function") { return; }
+        history[name] = function () {
+          var result = original.apply(this, arguments);
+          try { updateRoute(); } catch (e) {}
+          return result;
+        };
+      });
+      window.addEventListener("popstate", updateRoute, false);
+      window.addEventListener("hashchange", updateRoute, false);
+    } catch (e) {}
+
+    function remember(item) {
+      try {
+        var url = item.url;
+        if (typeof url !== "string") { return; }
+        var value = stringTrim(url);
+        if (!value || value.length > MAX_URL_LEN || stringIndex(value, "\\") >= 0) { return; }
+        value = absoluteURL(value);
+        if (!value || value.length > MAX_URL_LEN || !streamScheme(value)) { return; }
+
+        var entry = freeze({
+          __proto__: null,
+          url: value,
+          mime: typeof item.mime === "string" ? stringSlice(item.mime, 0, 512) : "",
+          source: typeof item.source === "string" ? stringSlice(item.source, 0, 64) : "",
+          href: typeof item.href === "string" ? stringSlice(item.href, 0, MAX_URL_LEN) : "",
+          epoch: isSafeInteger(item.epoch) && item.epoch >= 0 ? item.epoch : 0,
+          top: item.top === true,
+          frame: typeof item.frame === "string" ? item.frame : "",
+          at: item.at
+        });
+        weakAdd(ownEntries, entry);
+        if (isStaticAssetURL(value) && !isMediaCandidate(value, entry.mime)) { return; }
+        if (isMediaCandidate(value, entry.mime)) {
+          storeEntry(mediaHistory, mediaHistoryMap, MAX_MEDIA_HISTORY, entry);
+          if (!shouldEmit(entry)) { return; }
+        }
+        storeEntry(captures, seenMap, MAX_ITEMS, entry);
+      } catch (e) {}
+    }
+
+    function postToTop(item) {
+      try { sendToTop({ __proto__: null, __kankanSniff: item, nonce: nonce }, "*"); } catch (e) {}
+    }
+
+    // controlFree removes the C0/C1 control bytes (and DEL) a frame message may carry, matching
+    // Go's sanitizeFrameOrigins. Frame IDs and hrefs from a cross-origin iframe are page text: they
+    // must never carry a line break into a log, a header, or a JSON key Go rejects.
+    function controlFree(value) {
+      if (typeof value !== "string") { return ""; }
+      var start = 0;
+      var out = "";
+      for (var i = 0; i < value.length; i++) {
+        var code = charCodeAt(value, i);
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+          out += stringSlice(value, start, i);
+          start = i + 1;
+        }
+      }
+      return start ? out + stringSlice(value, start) : value;
+    }
+
+    function report(url, mime, source, startedAt) {
+      updateRoute();
+      var resolved = absoluteURL(url);
+      if (!resolved) { return; }
+      var item = {
+        __proto__: null,
+        url: resolved, mime: mime, source: source, href: frameHref(),
+        epoch: epoch, top: topFrame, frame: topFrame ? "" : batchPrefix,
+        at: startedAt === undefined ? captureTime() : startedAt
+      };
+      remember(item);
+      if (sendToTop && isMediaCandidate(resolved, mime)) { postToTop(item); }
+    }
+
+    try {
+      if (topFrame) { window.addEventListener("message", function (event) {
         try {
-          var data = event && event.data;
-          if (!data || typeof data !== "object" || !data.__kankanSniff) { return; }
+          if (!event || !event.isTrusted) { return; }
+          var source = messageSource ? messageSource(event) : event.source;
+          if (!source || source === pageWindow) { return; }
+          var data = messageData ? messageData(event) : event.data;
+          if (!data || !hasOwn(data, "nonce") || data.nonce !== nonce || !hasOwn(data, "__kankanSniff")) { return; }
+          if (stopMessage) { stopMessage(event); }
           var item = data.__kankanSniff;
-          remember(item.url, item.mime, item.source || "frame");
+          if (!item || !hasOwn(item, "at") || !hasOwn(item, "frame") || !hasOwn(item, "epoch") ||
+              !isFiniteNumber(item.at) || item.at < acceptFrameSince ||
+              typeof item.frame !== "string" || !item.frame || item.frame.length > 96 ||
+              !isSafeInteger(item.epoch) || item.epoch < 0) { return; }
+          var origin = verifiedFrameOrigin(event);
+          // A frame ID becomes a JSON object key in Go and the page's own script chooses it, so
+          // strip the header/log control bytes Go's sanitizeFrameOrigins strips: both sides must
+          // agree on the key, and neither may carry a line break into a log or a header.
+          var frameID = controlFree(item.frame);
+          if (!frameID) { return; }
+          var href = hasOwn(item, "href") && typeof item.href === "string" && item.href.length <= MAX_URL_LEN ?
+            controlFree(item.href) : "";
+          if (origin && webOriginOf(href) !== origin) { href = origin + "/"; }
+          updateRoute();
+          if (item.at < acceptFrameSince || !advanceFrame(frameID, source, origin, item.epoch)) { return; }
+          if (!hasOwn(item, "url")) { return; }
+          remember({
+            __proto__: null,
+            url: item.url,
+            mime: hasOwn(item, "mime") ? item.mime : "",
+            source: hasOwn(item, "source") ? item.source : "",
+            href: href, epoch: item.epoch, frame: frameID, at: item.at, top: false
+          });
         } catch (e) {}
+      }, true); }
+    } catch (e) {}
+
+    try {
+      window.addEventListener("pageshow", function (ev) {
+        if (ev && ev.persisted) {
+          updateRoute();
+          resetEmitted();
+          // A BFCache restore retains same-route media but must reject old acks.
+          if (lastBatch) { keepDrain(lastBatch.body, lastBatch.items, lastBatch.page); }
+          replayMediaHistory();
+        }
       }, false);
     } catch (e) {}
 
@@ -651,11 +1994,16 @@ const snifferPreloadScript = `(function () {
       if (typeof originalFetch === "function") {
         window.fetch = function (input) {
           var requestURL = "";
+          updateRoute();
+          var generation = captureGeneration;
+          var startedAt = captureTime();
           try {
-            var target = typeof input === "string" ? input : (input && input.url);
+            var target = typeof input === "string" ? input : (input && (input.url || input.href));
             if (target) {
               requestURL = absoluteURL(target);
-              report(requestURL, "", "fetch");
+              if (looksLikeMediaURL(requestURL)) {
+                report(requestURL, "", "fetch");
+              }
             }
           } catch (e) {}
           var result = originalFetch.apply(this, arguments);
@@ -666,7 +2014,8 @@ const snifferPreloadScript = `(function () {
             if (result && typeof result.then === "function") {
               result.then(function (response) {
                 try {
-                  if (!response) { return; }
+                  updateRoute();
+                  if (!response || generation !== captureGeneration) { return; }
                   var finalURL = response.url || requestURL;
                   var contentType = "";
                   try {
@@ -674,7 +2023,9 @@ const snifferPreloadScript = `(function () {
                       contentType = response.headers.get("content-type") || "";
                     }
                   } catch (e1) {}
-                  if (finalURL || contentType) { report(finalURL, contentType, "fetch.response"); }
+                  if (finalURL) {
+                    report(finalURL, contentType, "fetch.response", startedAt);
+                  }
                 } catch (e2) {}
               }, function () {});
             }
@@ -690,9 +2041,12 @@ const snifferPreloadScript = `(function () {
         var originalOpen = xhrProto.open;
         xhrProto.open = function (method, url) {
           try {
+            updateRoute();
             var target = typeof url === "string" ? url : (url == null ? "" : String(url));
             var resolved = absoluteURL(target);
-            report(resolved, "", "xhr");
+            if (looksLikeMediaURL(resolved)) {
+              report(resolved, "", "xhr");
+            }
             var xhr = this;
             if (xhr && !xhr.__kankanXhrHooked) {
               xhr.__kankanXhrHooked = true;
@@ -701,8 +2055,9 @@ const snifferPreloadScript = `(function () {
                 // Content-Type header even for URLs without a media extension.
                 xhr.addEventListener("readystatechange", function () {
                   try {
+                    updateRoute();
                     var state = xhr.__kankanXhrState;
-                    if (!state || state.reported || xhr.readyState < 2) { return; }
+                    if (!state || state.generation !== captureGeneration || state.reported || xhr.readyState < 2) { return; }
                     state.reported = true;
                     var finalURL = "";
                     try { finalURL = xhr.responseURL || state.url || ""; } catch (e1) {}
@@ -712,82 +2067,182 @@ const snifferPreloadScript = `(function () {
                         contentType = xhr.getResponseHeader("content-type") || "";
                       }
                     } catch (e2) {}
-                    if (finalURL || contentType) { report(finalURL, contentType, "xhr.response"); }
+                    if (finalURL) {
+                      report(finalURL, contentType, "xhr.response", state.startedAt);
+                    }
                   } catch (e3) {}
                 }, false);
               }
             }
-            if (xhr) { xhr.__kankanXhrState = { url: resolved, reported: false }; }
+            if (xhr) {
+              xhr.__kankanXhrState = {
+                url: resolved, generation: captureGeneration, startedAt: captureTime(), reported: false
+              };
+            }
           } catch (e) {}
           return originalOpen.apply(this, arguments);
         };
       }
     } catch (e) {}
 
-    try {
-      var mediaProto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
-      if (mediaProto) {
-        var srcDescriptor = Object.getOwnPropertyDescriptor(mediaProto, "src");
-        if (srcDescriptor && typeof srcDescriptor.get === "function" && typeof srcDescriptor.set === "function") {
-          Object.defineProperty(mediaProto, "src", {
-            configurable: true,
-            enumerable: srcDescriptor.enumerable,
-            get: function () { return srcDescriptor.get.call(this); },
-            set: function (value) {
-              try { if (typeof value === "string") { report(value, "", "media.src"); } } catch (e) {}
-              return srcDescriptor.set.call(this, value);
-            }
-          });
-        }
+    var mediaSources = new WeakMap();
+
+    function reportMediaSource(node, value, fresh, verified, manual) {
+      if (typeof value !== "string" || !value.trim()) { return; }
+      updateRoute();
+      var mime = typeof node.type === "string" ? node.type : "";
+      var tag = String(node.tagName || "").toLowerCase();
+      var inVideo = tag === "video" || (tag === "source" && node.parentElement &&
+        String(node.parentElement.tagName || "").toLowerCase() === "video");
+      var resolved = absoluteURL(value);
+      // A player can leave the previous video's source in the DOM during an SPA
+      // transition. Rediscover it only after a new assignment or media event.
+      var prior = mediaSources.get(node);
+      if (prior && prior.url === resolved && !fresh &&
+          (prior.epoch !== epoch || (!manual && prior.generation !== captureGeneration))) { return; }
+      mediaSources.set(node, { url: resolved, epoch: epoch, generation: captureGeneration });
+      if (inVideo && (!mime || /^(application|binary)\/octet-stream\b/i.test(mime.trim())) &&
+          !mimePriority(mime, resolved) && /^https?:\/\//i.test(resolved) &&
+          !looksLikeMediaURL(resolved) && !isStaticAssetURL(resolved)) {
+        mime = "video/mp4";
       }
-    } catch (e) {}
+      report(resolved, mime, verified ? "media.active" : "media.hint");
+    }
+
+    function hookSourceSetter(proto) {
+      try {
+        if (!proto) { return; }
+        var srcDescriptor = Object.getOwnPropertyDescriptor(proto, "src");
+        if (!srcDescriptor || !srcDescriptor.get || !srcDescriptor.set) { return; }
+        Object.defineProperty(proto, "src", {
+          configurable: true,
+          enumerable: srcDescriptor.enumerable,
+          get: srcDescriptor.get,
+          set: function (value) {
+            srcDescriptor.set.call(this, value);
+            try { reportMediaSource(this, srcDescriptor.get.call(this), true, false, false); } catch (e) {}
+          }
+        });
+      } catch (e) {}
+    }
+
+    hookSourceSetter(window.HTMLMediaElement && window.HTMLMediaElement.prototype);
+    hookSourceSetter(window.HTMLSourceElement && window.HTMLSourceElement.prototype);
 
     try {
       var elementProto = window.Element && window.Element.prototype;
       if (elementProto && typeof elementProto.setAttribute === "function") {
         var originalSetAttribute = elementProto.setAttribute;
         elementProto.setAttribute = function (name, value) {
+          var result = originalSetAttribute.apply(this, arguments);
           try {
-            if (typeof name === "string" && name.toLowerCase() === "src" && this && this.tagName) {
-              var tag = String(this.tagName).toLowerCase();
-              if (tag === "video" || tag === "audio" || tag === "source") {
-                report(value, this.type || "", "setAttribute");
-              }
+            if (typeof name === "string" && name.toLowerCase() === "src" && isMediaTag(this)) {
+              reportMediaSource(this, this.getAttribute("src"), true, false, false);
             }
           } catch (e) {}
-          return originalSetAttribute.apply(this, arguments);
+          return result;
         };
       }
     } catch (e) {}
 
-    function reportMediaElement(node) {
+    function isMediaTag(node) {
+      if (!node || !node.tagName) { return false; }
+      var tag = String(node.tagName).toLowerCase();
+      return tag === "video" || tag === "audio" || tag === "source";
+    }
+
+    function reportMediaElement(node, eventType, manual) {
       try {
         if (!node || node.nodeType !== 1) { return; }
-        var tag = String(node.tagName || "").toLowerCase();
-        if (tag !== "video" && tag !== "audio" && tag !== "source") { return; }
-        var src = node.currentSrc || node.src || node.getAttribute("src");
-        if (src) { report(src, node.type || "", "dom"); }
+        if (!isMediaTag(node)) { return; }
+        var assigned = node.src || (typeof node.getAttribute === "function" ? node.getAttribute("src") : "");
+        var verified = eventType === "loadedmetadata" || eventType === "playing" ||
+          (node.readyState >= 1 && node.currentSrc && (!assigned || absoluteURL(assigned) === node.currentSrc));
+        var src = eventType || verified ? node.currentSrc || assigned : assigned || node.currentSrc;
+        if (src) { reportMediaSource(node, src, !!eventType, verified, manual); }
       } catch (e) {}
     }
 
-    function scanMedia(root) {
+    function scanMedia(root, manual) {
       try {
         if (!root) { return; }
-        reportMediaElement(root);
+        reportMediaElement(root, "", manual);
         if (typeof root.querySelectorAll !== "function") { return; }
         var nodes = root.querySelectorAll("video, audio, source");
-        for (var i = 0; i < nodes.length; i++) { reportMediaElement(nodes[i]); }
+        for (var i = 0; i < nodes.length; i++) { reportMediaElement(nodes[i], "", manual); }
       } catch (e) {}
     }
 
+    var pendingScanRoots = [];
+    var pendingScanTrees = null;
+    var pendingScanTimer = null;
+
+    function discardSubtreeScans() {
+      if (pendingScanTimer != null && typeof clearTimeout === "function") { clearTimeout(pendingScanTimer); }
+      pendingScanTimer = null;
+      pendingScanRoots = [];
+      pendingScanTrees = null;
+      if (observer && typeof observer.takeRecords === "function") { observer.takeRecords(); }
+    }
+
+    function flushPendingSubtreeScans() {
+      pendingScanTimer = null;
+      var roots = pendingScanTrees || pendingScanRoots;
+      pendingScanTrees = null;
+      pendingScanRoots = [];
+      roots.forEach(function (root) { scanMedia(root, false); });
+    }
+
+    function mediaTreeOf(node) {
+      return typeof node.getRootNode === "function" ? node.getRootNode() : document;
+    }
+
+    function enqueueSubtreeScan(node) {
+      if (pendingScanTrees) {
+        pendingScanTrees.add(mediaTreeOf(node));
+      } else if (pendingScanRoots.length >= 16) {
+        // Coalesce bursts into one scan per tree. An open shadow root is
+        // separate from the document's querySelectorAll results.
+        pendingScanTrees = new Set(pendingScanRoots.map(mediaTreeOf));
+        pendingScanTrees.add(mediaTreeOf(node));
+        pendingScanRoots = [];
+      } else {
+        pendingScanRoots.push(node);
+      }
+      if (!pendingScanTimer && typeof setTimeout === "function") {
+        pendingScanTimer = setTimeout(flushPendingSubtreeScans, 150);
+      }
+    }
+
+    function onMediaEvent(ev) {
+      if (ev && ev.isTrusted !== false && ev.target) {
+        reportMediaElement(ev.target, ev.type || "loadstart", false);
+      }
+    }
+
+    function observeMediaRoot(root, observer) {
+      if (root && typeof root.addEventListener === "function") {
+        root.addEventListener("loadstart", onMediaEvent, true);
+        root.addEventListener("loadedmetadata", onMediaEvent, true);
+        root.addEventListener("playing", onMediaEvent, true);
+      }
+      if (!observer || !root) { return false; }
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["src", "type"]
+      });
+      return true;
+    }
+
+    var observer = null;
     try {
-      if (window.MutationObserver && document && document.documentElement) {
-        var observer = new MutationObserver(function (mutations) {
+      if (window.MutationObserver) {
+        observer = new MutationObserver(function (mutations) {
           for (var i = 0; i < mutations.length; i++) {
             var mutation = mutations[i];
             if (mutation.type === "attributes") {
-              // The target is the element whose src attribute changed; inspect it directly
-              // instead of running querySelectorAll over the whole document per mutation.
               reportMediaElement(mutation.target);
               continue;
             }
@@ -795,24 +2250,115 @@ const snifferPreloadScript = `(function () {
             if (!added) { continue; }
             for (var j = 0; j < added.length; j++) {
               var node = added[j];
-              // Text and comment nodes have no tagName and no querySelectorAll.
               if (!node || node.nodeType !== 1) { continue; }
-              scanMedia(node);
+              if (isMediaTag(node)) {
+                reportMediaElement(node);
+              } else if (node.firstElementChild) {
+                enqueueSubtreeScan(node);
+              }
             }
           }
         });
-        observer.observe(document.documentElement, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ["src"]
-        });
       }
+    } catch (e) {}
+
+    var observingDocument = false;
+    try { observingDocument = observeMediaRoot(document, observer); } catch (e) {}
+
+    try {
+      var originalAttachShadow = elementProto && elementProto.attachShadow;
+      if (typeof originalAttachShadow === "function") {
+        elementProto.attachShadow = function () {
+          var root = originalAttachShadow.apply(this, arguments);
+          try {
+            if (root && root.mode === "open") { observeMediaRoot(root, observer); }
+          } catch (e) {}
+          return root;
+        };
+      }
+    } catch (e) {}
+
+    function resourceEntries() {
+      try {
+        if (performance && typeof performance.getEntriesByType === "function") {
+          return performance.getEntriesByType("resource") || [];
+        }
+      } catch (e) {}
+      return [];
+    }
+
+    function reportResource(entry, since) {
+      if (!entry || !entry.name) { return; }
+      if (typeof entry.startTime === "number" && entry.startTime < since) { return; }
+      var mime = entry.contentType || "";
+      if (isMediaCandidate(entry.name, mime)) {
+        var unverified = /^(video|audio)$/.test(entry.initiatorType) && !isMediaMime(mime);
+        var startedAt = Number.isFinite(timeOrigin) && Number.isFinite(entry.startTime) ?
+          timeOrigin + entry.startTime : undefined;
+        report(entry.name, mime, unverified ? "media.hint" : "resource", startedAt);
+      }
+    }
+
+    try {
+      if (typeof window.PerformanceObserver === "function") {
+        var perfObs = new window.PerformanceObserver(function (list) {
+          try {
+            updateRoute();
+            var entries = list.getEntries();
+            for (var i = 0; i < entries.length; i++) { reportResource(entries[i], perfSince); }
+          } catch (e) {}
+        });
+        try { perfObs.observe({ type: "resource", buffered: true }); }
+        catch (e) { perfObs.observe({ entryTypes: ["resource"] }); }
+      }
+    } catch (e) {}
+
+    try {
       if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", function () { scanMedia(document); }, false);
+        document.addEventListener("DOMContentLoaded", function () {
+          if (captureGeneration === 0) { scanMedia(document, false); }
+        }, false);
       } else {
         scanMedia(document);
       }
     } catch (e) {}
+
+    function scanNow(force) {
+      updateRoute();
+      if (force) {
+        resetEmitted();
+        replayMediaHistory();
+      }
+      if (force || !observingDocument) { scanMedia(document, force); }
+      var entries = resourceEntries();
+      var start = force || entries.length < perfScanIdx ? 0 : perfScanIdx;
+      for (var i = start; i < entries.length; i++) {
+        reportResource(entries[i], force ? routePerfStart : perfSince);
+      }
+      perfScanIdx = entries.length;
+    }
+
+    // The property is visible to reflection. The operation is gated by the separate secret
+    // in the outer closure.
+    defineProperty(pageWindow, "{{BRIDGE_KEY}}", {
+      __proto__: null,
+      value: function (secret, op, a, b, c, d) {
+        if (secret !== bridgeSecret) { return "[]"; }
+        switch (op) {
+          case "drain": return drainCaptures(a === true, b === true, c, d);
+          case "pending": return pendingDrain(drainPage());
+          case "ack": ackDrain(a); return "";
+          // "queue" is a read-only host diagnostic: it shows the private capture list without
+          // touching the delivery handshake, and like every other op it needs the secret.
+          case "queue": return boundedJSON(stringify(setPrototypeOf(arraySlice(captures, 0, MAX_ITEMS), null)));
+          case "reset": resetEmittedByID(a); return "";
+          case "scan": try { scanNow(a === true); } catch (e) {} return "";
+          default: return "[]";
+        }
+      },
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
   } catch (e) {}
 })();`

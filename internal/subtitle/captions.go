@@ -21,11 +21,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/regexp"
+	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
+	"golang.org/x/text/encoding/simplifiedchinese"
 
-	"kankan/internal/source"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/source"
 )
 
 // Cue is a subtitle active from Start up to, but excluding, End.
@@ -34,6 +40,77 @@ type Cue struct {
 	End        time.Duration
 	Text       string
 	Translated string
+}
+
+// subtitleFFmpegForbiddenHeaders are the routing, framing and hop-by-hop headers that must
+// never reach an FFmpeg -headers block. Forwarding them lets playlist metadata or a saved
+// header string reconfigure how FFmpeg frames and routes its own request: Host would name
+// another virtual host, Content-Length/Transfer-Encoding a different body, Connection and
+// its friends a different hop. They are dropped case-insensitively.
+var subtitleFFmpegForbiddenHeaders = map[string]struct{}{
+	"host":                {},
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"proxy-authorization": {},
+	"proxy-authenticate":  {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+	"expect":              {},
+}
+
+// isForbiddenSubtitleFFmpegHeader reports whether name must be dropped from an FFmpeg
+// -headers block regardless of its value. The comparison is case-insensitive, and the
+// playlist parser's own block list is honored as well so the two never drift apart.
+func isForbiddenSubtitleFFmpegHeader(name string) bool {
+	if _, forbidden := subtitleFFmpegForbiddenHeaders[strings.ToLower(strings.TrimSpace(name))]; forbidden {
+		return true
+	}
+	return m3u.IsBlockedRequestHeader(name)
+}
+
+// sanitizeSubtitleFFmpegHeader validates one header for an FFmpeg -headers block. It reports
+// false when the name is forbidden or either half fails RFC 7230's field grammar or carries a
+// line break or NUL, which is how a CRLF injection would append a second header line and how a
+// NUL truncates FFmpeg's own C string. Otherwise it returns the trimmed name and value.
+func sanitizeSubtitleFFmpegHeader(name, value string) (string, string, bool) {
+	trimmed := strings.Trim(name, " \t")
+	if trimmed == "" || !httpguts.ValidHeaderFieldName(trimmed) {
+		return "", "", false
+	}
+	if isForbiddenSubtitleFFmpegHeader(trimmed) {
+		return "", "", false
+	}
+	if !httpguts.ValidHeaderFieldValue(value) || strings.ContainsAny(name+value, "\r\n\x00") {
+		return "", "", false
+	}
+	return trimmed, strings.Trim(value, " \t"), true
+}
+
+// writeSubtitleFFmpegHeaderBlock appends sanitized "Name: value\r\n" lines for FFmpeg's
+// -headers argument, skipping the User-Agent line when FFmpeg already sends it through
+// -user_agent. Every input header is filtered, so a caller cannot hand FFmpeg a block that
+// carries a forbidden, malformed or injected field.
+func writeSubtitleFFmpegHeaderBlock(b *strings.Builder, headers map[string]string, userAgent string) {
+	skipUserAgent := strings.TrimSpace(userAgent) != ""
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		name, value, ok := sanitizeSubtitleFFmpegHeader(key, headers[key])
+		if !ok {
+			continue
+		}
+		// FFmpeg sends -user_agent as its own header; forwarding a second
+		// User-Agent line from Headers would duplicate it.
+		if skipUserAgent && strings.EqualFold(name, "user-agent") {
+			continue
+		}
+		b.WriteString(name)
+		b.WriteString(": ")
+		b.WriteString(value)
+		b.WriteString("\r\n")
+	}
 }
 
 var (
@@ -171,7 +248,12 @@ func parseASSLines(lines []string) []Cue {
 		}
 		switch strings.ToLower(strings.TrimSpace(kind)) {
 		case "format":
-			names := strings.Split(fields, ",")
+			names, ok := splitASSFormat(fields)
+			if !ok {
+				// An absurdly wide Format line is rejected as a whole so the
+				// previous (or default) layout keeps parsing the events.
+				continue
+			}
 			count, startIndex, endIndex, textIndex = len(names), -1, -1, -1
 			for i, name := range names {
 				switch strings.ToLower(strings.TrimSpace(name)) {
@@ -197,6 +279,23 @@ func parseASSLines(lines []string) []Cue {
 		}
 	}
 	return sortCues(cues)
+}
+
+// maxASSFormatFields bounds a [Events] Format line. Real ASS/SSA files declare at
+// most ten columns; an untrusted sidecar could otherwise advertise millions of
+// columns and make the fixed-width field split allocate far past any legitimate
+// layout.
+const maxASSFormatFields = 64
+
+// splitASSFormat splits a Format line into field names, refusing a line wider
+// than maxASSFormatFields. SplitN stops at the cap, so a hostile column list
+// costs a bounded number of allocations instead of one per column.
+func splitASSFormat(fields string) ([]string, bool) {
+	names := strings.SplitN(fields, ",", maxASSFormatFields+1)
+	if len(names) > maxASSFormatFields {
+		return nil, false
+	}
+	return names, true
 }
 
 // The Text field can contain commas. Preserve it while reading the fixed-width
@@ -278,23 +377,145 @@ func captionTimestamp(raw string) (time.Duration, bool) {
 	return time.Duration(seconds*uint64(time.Second) + fraction), true
 }
 
-// DecodeCaptionBytes decodes UTF-16 sidecars with a BOM and strips a UTF-8 BOM.
+// DecodeCaptionBytes strips a UTF-8 BOM and decodes UTF-16 or likely GB18030
+// (including GBK). It preserves the input bytes when no encoding fits.
 func DecodeCaptionBytes(raw []byte) string {
-	var order binary.ByteOrder
 	switch {
 	case bytes.HasPrefix(raw, []byte{0xff, 0xfe}):
-		order = binary.LittleEndian
+		return strings.TrimPrefix(decodeUTF16Caption(raw[2:], binary.LittleEndian), "\ufeff")
 	case bytes.HasPrefix(raw, []byte{0xfe, 0xff}):
-		order = binary.BigEndian
-	default:
-		return string(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
+		return strings.TrimPrefix(decodeUTF16Caption(raw[2:], binary.BigEndian), "\ufeff")
+	case bytes.HasPrefix(raw, []byte("\xef\xbb\xbf")):
+		return string(raw[3:])
 	}
-	raw = raw[2:]
-	units := make([]uint16, len(raw)/2)
-	for i := range units {
-		units[i] = order.Uint16(raw[i*2:])
+	if order, ok := detectBOMlessCaptionUTF16(raw); ok {
+		text := decodeUTF16Caption(raw, order)
+		return strings.TrimRight(text, "\x00")
 	}
-	return string(utf16.Decode(units))
+	if !utf8.Valid(raw) && hasGB18030CaptionEvidence(raw) {
+		if decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
+			return strings.TrimPrefix(string(decoded), "\ufeff")
+		}
+	}
+	return string(raw)
+}
+
+func decodeUTF16Caption(raw []byte, order binary.ByteOrder) string {
+	var text strings.Builder
+	// Two output bytes per code unit leave room for mixed ASCII and CJK text.
+	text.Grow(len(raw))
+	for len(raw) >= 2 {
+		r := rune(order.Uint16(raw))
+		raw = raw[2:]
+		if utf16.IsSurrogate(r) {
+			if len(raw) >= 2 {
+				r = utf16.DecodeRune(r, rune(order.Uint16(raw)))
+				if r != utf8.RuneError {
+					raw = raw[2:]
+				}
+			} else {
+				r = utf8.RuneError
+			}
+		}
+		text.WriteRune(r)
+	}
+	return text.String()
+}
+
+// maxCaptionEncodingSample bounds the prefix inspected for BOM-less UTF-16.
+const maxCaptionEncodingSample = 512
+
+// detectBOMlessCaptionUTF16 recognizes UTF-16LE/UTF-16BE text that carries no
+// BOM. ASCII code units put a NUL on the odd index for little endian and the
+// even index for big endian. A caption marker identifies the byte order even
+// when non-ASCII dialogue dominates the sample.
+func detectBOMlessCaptionUTF16(raw []byte) (binary.ByteOrder, bool) {
+	sample := raw[:min(len(raw)&^1, maxCaptionEncodingSample)]
+	if len(raw)&^1 == len(sample) {
+		for len(sample) >= 2 && sample[len(sample)-2] == 0 && sample[len(sample)-1] == 0 {
+			sample = sample[:len(sample)-2]
+		}
+	}
+	if len(sample) < 4 {
+		return nil, false
+	}
+	pairs := len(sample) / 2
+	var oddNul, evenNul int
+	for i := 0; i < len(sample); i += 2 {
+		if sample[i] == 0 && sample[i+1] == 0 {
+			return nil, false
+		}
+		if sample[i+1] == 0 {
+			oddNul++
+		} else if sample[i] == 0 {
+			evenNul++
+		}
+	}
+	var likely binary.ByteOrder
+	for _, candidate := range []struct {
+		order      binary.ByteOrder
+		nul, other int
+	}{{binary.LittleEndian, oddNul, evenNul}, {binary.BigEndian, evenNul, oddNul}} {
+		if candidate.nul < 2 {
+			continue
+		}
+		probe := sample
+		last := candidate.order.Uint16(sample[len(sample)-2:])
+		if last >= 0xd800 && last <= 0xdbff {
+			// Keep a surrogate pair together when the sample ends between its units.
+			if len(raw) >= len(sample)+2 && len(sample) == maxCaptionEncodingSample {
+				probe = raw[:len(sample)+2]
+			} else if len(raw)&^1 == len(sample) {
+				probe = sample[:len(sample)-2]
+			}
+		}
+		decoded := decodeUTF16Caption(probe, candidate.order)
+		if strings.ContainsRune(decoded, utf8.RuneError) || strings.ContainsFunc(decoded, isCaptionControl) {
+			continue
+		}
+		if strings.Contains(decoded, "-->") || strings.HasPrefix(decoded, "WEBVTT") || strings.Contains(decoded, "[Events]") {
+			return candidate.order, true
+		}
+		if 4*candidate.nul >= pairs && 4*candidate.other <= candidate.nul {
+			likely = candidate.order
+		}
+	}
+	return likely, likely != nil
+}
+
+// A GBK lead byte paired with an ASCII letter can also be a Windows-1252
+// accent or quote followed by an ordinary letter. Look for stronger evidence
+// or a standalone pair before replacing the original bytes with a legacy decode.
+func hasGB18030CaptionEvidence(raw []byte) bool {
+	for i, lead := range raw {
+		switch lead {
+		case 0x80, 0x81, 0x8d, 0x8f, 0x90, 0x9d:
+			// The euro sign is shared. The other bytes are undefined in Windows-1252.
+			return true
+		}
+		if lead >= 0x81 && lead < 0xff && i+1 < len(raw) {
+			trail := raw[i+1]
+			if trail >= 0x80 || (trail >= '0' && trail <= '9') {
+				return true
+			}
+			if trail >= 0x40 && trail < 0x7f && (i == 0 || raw[i-1] <= ' ') && (i+2 == len(raw) || raw[i+2] <= ' ') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCaptionControl(r rune) bool {
+	return r != '\r' && r != '\n' && r != '\t' && unicode.IsControl(r)
+}
+
+// isLegibleCaptionText reports whether decoded text looks like real UTF-8 text
+// rather than the output of decoding a different encoding with GB18030.
+func isLegibleCaptionText(decoded []byte) bool {
+	return len(decoded) > 0 && !bytes.ContainsFunc(decoded, func(r rune) bool {
+		return r == utf8.RuneError || isCaptionControl(r) || unicode.Is(unicode.Co, r)
+	})
 }
 
 // ParseAutoBytes decodes and parses a SubRip, WebVTT, or ASS/SSA sidecar.
@@ -302,9 +523,10 @@ func ParseAutoBytes(raw []byte) []Cue {
 	return parseCaptionText(DecodeCaptionBytes(raw))
 }
 
-// ParseAuto detects WebVTT and ASS/SSA and otherwise tries SubRip.
+// ParseAuto detects WebVTT and ASS/SSA and otherwise tries SubRip. Strings
+// with NUL bytes or invalid UTF-8 use the same decoding as ParseAutoBytes.
 func ParseAuto(raw string) []Cue {
-	if strings.HasPrefix(raw, "\xff\xfe") || strings.HasPrefix(raw, "\xfe\xff") {
+	if strings.IndexByte(raw, 0) >= 0 || !utf8.ValidString(raw) {
 		return ParseAutoBytes([]byte(raw))
 	}
 	return parseCaptionText(strings.TrimPrefix(raw, "\ufeff"))
@@ -336,13 +558,181 @@ func parseCaptionText(raw string) []Cue {
 // or misbehaving URL can never exhaust memory.
 const maxURLSubtitleBytes = 8 << 20
 
-// urlSubtitleHTTPClient is used when FetchSubtitleFromURL receives a nil client.
+// urlSubtitleHTTPClient is used when FetchSubtitleFromURL receives a nil client
+// and the subtitle URL points at a restricted origin (a LAN or loopback
+// provider). It is deliberately unguarded: the user asked for that exact
+// internal address, so the restricted-dial guard would refuse every connection
+// the download is supposed to make.
 var urlSubtitleHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
+// defaultPublicSubtitleHTTPClient is the shared fallback for a nil client and a
+// public subtitle origin. It carries the restricted-dial guard, installed once
+// at construction so the pool stays warm across downloads instead of cloning
+// (and abandoning) two transports per call. The redirect policy is layered on a
+// per-call shallow copy, which is free.
+var defaultPublicSubtitleHTTPClient = source.WithRestrictedDialGuard(source.SameOriginClient(urlSubtitleHTTPClient))
+
+// errSubtitleRestrictedRedirect refuses a redirect that would take a subtitle
+// download launched at a public origin onto loopback, RFC1918, link-local or a
+// cloud metadata endpoint.
+var errSubtitleRestrictedRedirect = errors.New("字幕下载禁止重定向到受限地址")
+
+// subtitleURLHeaderAllowed validates the on-wire name and value and filters
+// routing, framing and hop-by-hop fields. Subtitle metadata cannot supply tabs
+// in values, which HTTP field syntax otherwise permits.
+func subtitleURLHeaderAllowed(key, value string) bool {
+	if !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) ||
+		strings.ContainsRune(value, '\t') || isForbiddenSubtitleFFmpegHeader(key) {
+		return false
+	}
+	name := strings.ToLower(key)
+	switch name {
+	case "proxy", "forwarded", "x-real-ip", "x-original-host", "x-original-url", "x-rewrite-url":
+		return false
+	}
+	return !strings.HasPrefix(name, "x-forwarded-") &&
+		!strings.HasPrefix(name, "proxy-") && !strings.HasPrefix(name, "sec-")
+}
+
+// subtitleConnectionHeaders returns the fields the metadata marks hop-by-hop.
+func subtitleConnectionHeaders(headers map[string]string) map[string]struct{} {
+	var nominated map[string]struct{}
+	for key, value := range headers {
+		if !strings.EqualFold(key, "Connection") && !strings.EqualFold(key, "Proxy-Connection") {
+			continue
+		}
+		if !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		for token := range strings.SplitSeq(value, ",") {
+			name := strings.Trim(token, " \t")
+			if httpguts.ValidHeaderFieldName(name) {
+				if nominated == nil {
+					nominated = make(map[string]struct{})
+				}
+				nominated[strings.ToLower(name)] = struct{}{}
+			}
+		}
+	}
+	return nominated
+}
+
+func isRestrictedSubtitleHost(host string) bool {
+	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+		host = ascii
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return source.IsRestrictedMediaHost(host) || strings.HasSuffix(host, ".local") ||
+		!strings.ContainsAny(host, ".:")
+}
+
+// subtitleOriginJar keeps net/http from reattaching a domain cookie after the
+// redirect hook has stripped the request headers. Each fetch owns its wrapper.
+type subtitleOriginJar struct {
+	base   http.CookieJar
+	origin string
+	left   bool
+}
+
+func (j *subtitleOriginJar) Cookies(u *url.URL) []*http.Cookie {
+	if !j.left && source.CanonicalOrigin(u.String()) == j.origin {
+		return j.base.Cookies(u)
+	}
+	return nil
+}
+
+func (j *subtitleOriginJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if !j.left && source.CanonicalOrigin(u.String()) == j.origin {
+		j.base.SetCookies(u, cookies)
+	}
+}
+
+func subtitleSameOriginClient(client *http.Client, endpoint *url.URL) *http.Client {
+	scoped := source.SameOriginClient(client)
+	if scoped.Jar != nil && endpoint != nil {
+		jar := &subtitleOriginJar{base: scoped.Jar, origin: source.CanonicalOrigin(endpoint.String())}
+		scoped.Jar = jar
+		check := scoped.CheckRedirect
+		scoped.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := check(req, via); err != nil {
+				return err
+			}
+			jar.left = jar.left || source.CanonicalOrigin(req.URL.String()) != jar.origin
+			return nil
+		}
+	}
+	return scoped
+}
+
+// subtitleURLGuardRedirects layers the restricted redirect policy onto client,
+// which already carries source.SameOriginClient's credential-stripping policy.
+// It refuses a redirect from a public origin onto a restricted destination both
+// before and after the wrapped policy runs, so neither the order of the two
+// hooks nor a custom caller CheckRedirect can let one through.
+func subtitleURLGuardRedirects(client *http.Client) *http.Client {
+	cp := *client
+	origCheck := client.CheckRedirect
+	allowed := func(u *url.URL) bool {
+		return u != nil && (u.Scheme == "http" || u.Scheme == "https") &&
+			u.Hostname() != "" && !isRestrictedSubtitleHost(u.Hostname())
+	}
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !allowed(req.URL) {
+			return errSubtitleRestrictedRedirect
+		}
+		if origCheck != nil {
+			if err := origCheck(req, via); err != nil {
+				return err
+			}
+		}
+		if !allowed(req.URL) {
+			return errSubtitleRestrictedRedirect
+		}
+		return nil
+	}
+	return &cp
+}
+
+// subtitleURLClient prepares the client for one subtitle download.
+//
+// A restricted origin (a LAN or loopback provider, or a loopback test server)
+// keeps its previous behaviour: same-origin credential stripping only, with no
+// dial or redirect guard, so local providers still work. A public origin gets
+// both halves of the SSRF fix — the restricted-dial guard, which refuses a DNS
+// answer pointing at loopback / RFC1918 / link-local / cloud-metadata before the
+// socket opens, and the redirect guard, which refuses a 302 towards one of them.
+//
+// A nil client uses a shared, pre-guarded (or deliberately unguarded local)
+// client so the connection pool survives across downloads. A caller-supplied
+// client is cloned for this call; when that clone owns a private guarded pool the
+// returned cleanup closes its idle connections, since they would otherwise sit
+// parked until GC. A caller client that already carries the guard keeps its pool.
+func subtitleURLClient(client *http.Client, endpoint *url.URL) (*http.Client, func()) {
+	noop := func() {}
+	restricted := endpoint != nil && isRestrictedSubtitleHost(endpoint.Hostname())
+	if restricted {
+		if client == nil {
+			return source.SameOriginClient(urlSubtitleHTTPClient), noop
+		}
+		return subtitleSameOriginClient(client, endpoint), noop
+	}
+	if client == nil {
+		return subtitleURLGuardRedirects(defaultPublicSubtitleHTTPClient), noop
+	}
+	guarded := subtitleURLGuardRedirects(source.WithRestrictedDialGuard(subtitleSameOriginClient(client, endpoint)))
+	if source.IsRestrictedDialGuarded(client) || !source.IsRestrictedDialGuarded(guarded) {
+		// Either the caller already shares a guarded pool, or its transport is a
+		// custom RoundTripper with no dialer to guard (a fake transport in tests).
+		return guarded, noop
+	}
+	return guarded, guarded.CloseIdleConnections
+}
 
 // FetchSubtitleFromURL downloads an online subtitle (APTV's
 // URLSubtitleDataSource) and parses it as SubRip, WebVTT, or ASS/SSA.
 // headers carry the channel's request headers (User-Agent, Referer, cookies)
-// when the source requires them; invalid header names or values are skipped.
+// when the source requires them; invalid names, hop-by-hop/framing headers and
+// invalid values are skipped.
 func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) ([]Cue, error) {
 	endpoint, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
@@ -351,19 +741,26 @@ func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL strin
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if client == nil {
-		client = urlSubtitleHTTPClient
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return nil, errors.New("无法创建字幕下载请求")
 	}
+	nominated := subtitleConnectionHeaders(headers)
 	for key, value := range headers {
-		if validSubtitleURLHeader(key, value) {
+		_, hopByHop := nominated[strings.ToLower(key)]
+		if !hopByHop && subtitleURLHeaderAllowed(key, value) {
 			req.Header.Set(key, value)
 		}
 	}
-	resp, err := client.Do(req)
+	// The request carries the channel's headers, which may include credentials.
+	// A cross-origin redirect must not forward them to whatever host a signed
+	// subtitle URL points at, so the client carries a same-origin redirect policy
+	// that strips anything outside source.IsCrossOriginSafeHeader. A public
+	// origin additionally refuses redirects onto restricted destinations and
+	// dials only verified public addresses.
+	doClient, cleanup := subtitleURLClient(client, endpoint)
+	defer cleanup()
+	resp, err := doClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("下载字幕失败：%w", err)
 	}
@@ -383,15 +780,6 @@ func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL strin
 		return nil, errors.New("未在字幕文件中解析到有效字幕条")
 	}
 	return cues, nil
-}
-
-// validSubtitleURLHeader rejects header names or values that would corrupt the
-// HTTP request or inject additional header lines.
-func validSubtitleURLHeader(key, value string) bool {
-	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, " \t\r\n:") {
-		return false
-	}
-	return !strings.ContainsAny(value, "\r\n")
 }
 
 // CueAt returns the most recently started active cue, or nil. The returned
@@ -506,14 +894,8 @@ func isLocalMediaInput(raw string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if isWindowsDrivePath(trimmed) || strings.HasPrefix(trimmed, `\\`) {
-		return true
-	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "file://") {
-		return true
-	}
-	return !strings.Contains(lower, "://")
+	scheme, hasScheme := ffmpegProtocolScheme(trimmed)
+	return !hasScheme || scheme == "file"
 }
 
 func parseWindowsExtendedFileURL(rest, goos string) (string, bool) {
@@ -642,6 +1024,138 @@ func normalizeMediaInput(raw string) string {
 	return normalizeMediaInputForOS(raw, runtime.GOOS)
 }
 
+func isHTTPMediaInput(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+// ffmpegNetworkProtocols limits top-level and nested remote input protocols.
+// HTTPS needs TLS and TCP, and encrypted HLS needs crypto. File access stays
+// disabled for remote playlists and their segments.
+const ffmpegNetworkProtocols = "http,https,tls,tcp,udp,rtp,rtsp,rtsps,rtmp,rtmps,srt,mms,mmsh,mmst,httpproxy,crypto,pipe"
+
+// ffmpegLocalProtocols disables network protocols for local files.
+const ffmpegLocalProtocols = "file,pipe"
+
+// ffmpegNetworkSchemes lists the supported top-level remote stream schemes.
+// The protocol whitelist also includes their transports and wrappers. A scheme
+// outside the top-level list (other than file) is rejected outright so a
+// hostile channel URL cannot reach an FFmpeg pseudo-protocol ("lavfi:", "fd:",
+// "concat:", "data:", "cache:", "crypto:", "gopher:", ...).
+var ffmpegNetworkSchemes = map[string]struct{}{
+	"http": {}, "https": {}, "rtsp": {}, "rtsps": {}, "rtmp": {}, "rtmps": {},
+	"rtp": {}, "udp": {}, "mms": {}, "mmsh": {}, "mmst": {}, "srt": {},
+}
+
+// ffmpegInputOptionsAfterPacing takes a fully built argument tail and inserts
+// the protocol guard directly before its -i. Inserting instead of appending
+// keeps every existing "option immediately before -i" relationship (notably -re
+// and -ss) intact and keeps the guard from reaching the output arguments.
+func ffmpegInputOptionsAfterPacing(prefix, tail []string) []string {
+	idx := slices.Index(tail, "-i")
+	if idx < 0 {
+		return tail
+	}
+	out := make([]string, 0, len(tail)+len(prefix))
+	out = append(out, tail[:idx]...)
+	out = append(out, prefix...)
+	return append(out, tail[idx:]...)
+}
+
+// ffmpegInputOptionsFor returns the guard options to insert before -i. A local
+// path only ever needs file access, while a remote input is limited to the
+// network protocols IPTV playback needs (pipe stays available because it is
+// FFmpeg's internal recycling protocol for nested inputs).
+func ffmpegInputOptionsFor(input string) []string {
+	if isLocalMediaInput(input) {
+		return []string{"-protocol_whitelist", ffmpegLocalProtocols}
+	}
+	return []string{"-protocol_whitelist", ffmpegNetworkProtocols}
+}
+
+// ffmpegProtocolScheme returns the token FFmpeg would look up as a protocol:
+// everything before the first colon, provided that colon comes before any path
+// separator and the token is not a Windows drive letter. FFmpeg matches the
+// whole prefix, so "concat:" and a decorated form such as
+// "subfile,,start,0,end,99,,:" are both reported as the protocol they name.
+func ffmpegProtocolScheme(input string) (scheme string, ok bool) {
+	colon := strings.IndexByte(input, ':')
+	if colon <= 0 {
+		return "", false
+	}
+	if sep := strings.IndexAny(input, `/\`); sep >= 0 && sep < colon {
+		// A path separator before the colon: this is a relative or absolute
+		// path (or a UNC path), not a protocol URL.
+		return "", false
+	}
+	if colon == 1 && isASCIIAlpha(input[0]) && !strings.HasPrefix(input[2:], "//") {
+		// "C:" followed by a path separator or a plain path is a drive letter;
+		// "c://host" is a one-letter URL scheme and stays a protocol token.
+		return "", false
+	}
+	return strings.ToLower(input[:colon]), true
+}
+
+// validateFFmpegMediaInput guards the argument passed to FFmpeg's -i option.
+// Bare paths can contain control characters that are invalid in protocol URLs.
+// A "scheme:payload" input is only accepted for a Windows drive path or one of
+// the remote stream schemes; every other colon prefix is an FFmpeg
+// pseudo-protocol (subfile:, concat:, data:, cache:, lavfi:, fd:, pipe:, ...)
+// and is rejected before FFmpeg can interpret it.
+func validateFFmpegMediaInput(input string) error {
+	if strings.TrimSpace(input) == "" {
+		return errors.New("media input is empty")
+	}
+	if strings.HasPrefix(input, "-") {
+		return errors.New("media input starts with an FFmpeg option prefix (-)")
+	}
+	if strings.ContainsRune(input, 0) {
+		return errors.New("media input contains a NUL character")
+	}
+	if strings.Contains(input, "://") {
+		for i := range len(input) {
+			if input[i] < ' ' || input[i] == 0x7f {
+				return errors.New("media URL contains an ASCII control character")
+			}
+		}
+	}
+	if isHTTPMediaInput(input) {
+		if _, err := url.Parse(strings.TrimSpace(input)); err != nil {
+			return errors.New("malformed HTTP(S) media URL")
+		}
+	}
+	if scheme, hasScheme := ffmpegProtocolScheme(input); hasScheme {
+		if scheme == "file" {
+			return nil
+		}
+		if _, remote := ffmpegNetworkSchemes[scheme]; !remote {
+			return fmt.Errorf("media input uses the unsupported FFmpeg protocol %q", scheme+":")
+		}
+	}
+	return nil
+}
+
+func validatedFFmpegMediaInput(raw string) (string, error) {
+	if err := validateFFmpegMediaInput(raw); err != nil {
+		return "", err
+	}
+	input := normalizeMediaInput(raw)
+	if input != raw {
+		// Decoding a file URL can introduce bytes that were escaped in raw.
+		if err := validateFFmpegMediaInput(input); err != nil {
+			return "", err
+		}
+	}
+	if scheme, ok := ffmpegProtocolScheme(input); ok {
+		prefix, rest, _ := strings.Cut(input, ":")
+		if prefix != scheme {
+			// FFmpeg's protocol lookup expects lowercase scheme names.
+			input = scheme + ":" + rest
+		}
+	}
+	return input, nil
+}
+
 // ExtractEmbeddedSubtitles reads one zero-indexed subtitle track via FFmpeg.
 // The track must be text based so FFmpeg can transcode it into WebVTT.
 func ExtractEmbeddedSubtitles(ctx context.Context, ffmpegPath, mediaURL string, trackIdx int) ([]Cue, error) {
@@ -678,8 +1192,12 @@ func StreamEmbeddedSubtitlesWithOptions(
 	trackIdx int,
 	onCue func(Cue),
 ) error {
-	if trackIdx < 0 || strings.TrimSpace(mediaURL) == "" {
-		return errors.New("provide a media URL and a non-negative subtitle track index")
+	if trackIdx < 0 {
+		return errors.New("provide a non-negative subtitle track index")
+	}
+	inputTarget, err := validatedFFmpegMediaInput(mediaURL)
+	if err != nil {
+		return fmt.Errorf("invalid subtitle media input: %w", err)
 	}
 	ffmpegPath = strings.TrimSpace(ffmpegPath)
 	if ffmpegPath == "" {
@@ -689,8 +1207,7 @@ func StreamEmbeddedSubtitlesWithOptions(
 	if err != nil {
 		return fmt.Errorf("install FFmpeg or set its executable path: %w", err)
 	}
-	lower := strings.ToLower(strings.TrimSpace(mediaURL))
-	isHTTP := strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	isHTTP := isHTTPMediaInput(mediaURL)
 	isLocal := isLocalMediaInput(mediaURL)
 	if p := strings.TrimSpace(proxyURL); p != "" && !isHTTP && !isLocal {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
@@ -714,17 +1231,16 @@ func StreamEmbeddedSubtitlesWithOptions(
 			onCue(cue)
 		}
 	}
-	err = streamEmbeddedSubtitles(ctx, bin, mediaURL, opts, trackIdx, isHTTP, useProxyUpstream, emit)
+	err = streamEmbeddedSubtitles(ctx, bin, mediaURL, inputTarget, opts, trackIdx, isHTTP, useProxyUpstream, emit)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && !emitted && ctx.Err() == nil && errors.As(err, &exitErr) {
-		return streamEmbeddedSubtitles(ctx, bin, mediaURL, opts, trackIdx, true, true, emit)
+		return streamEmbeddedSubtitles(ctx, bin, mediaURL, inputTarget, opts, trackIdx, true, true, emit)
 	}
 	return err
 }
 
-func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts source.SameOriginProxyOptions, trackIdx int, isHTTP, useProxyUpstream bool, emit func(Cue)) error {
+func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL, inputTarget string, opts source.SameOriginProxyOptions, trackIdx int, isHTTP, useProxyUpstream bool, emit func(Cue)) error {
 	args := []string{"-nostdin", "-v", "error"}
-	inputTarget := normalizeMediaInput(mediaURL)
 	if useProxyUpstream {
 		localURL, stopProxy, pErr := source.StartSameOriginHTTPProxyWithOptions(ctx, mediaURL, opts)
 		if pErr != nil {
@@ -737,16 +1253,16 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 			args = append(args, "-user_agent", ua)
 		}
 		var hdrBuf strings.Builder
-		for _, key := range slices.Sorted(maps.Keys(opts.Headers)) {
-			if !strings.EqualFold(key, "user-agent") {
-				fmt.Fprintf(&hdrBuf, "%s: %s\r\n", key, opts.Headers[key])
-			}
-		}
+		writeSubtitleFFmpegHeaderBlock(&hdrBuf, opts.Headers, opts.UserAgent)
 		if hdrBuf.Len() > 0 {
 			args = append(args, "-headers", hdrBuf.String())
 		}
 	}
-	args = append(args, "-i", inputTarget, "-map", fmt.Sprintf("0:s:%d", trackIdx), "-c:s", "webvtt", "-f", "webvtt", "pipe:1")
+	// The protocol guard is inserted directly before -i (see
+	// ffmpegInputOptionsAfterPacing) so it applies to this input and to nothing
+	// after it - in particular not to the webvtt pipe:1 output.
+	tail := []string{"-i", inputTarget, "-map", fmt.Sprintf("0:s:%d", trackIdx), "-c:s", "webvtt", "-f", "webvtt", "pipe:1"}
+	args = append(args, ffmpegInputOptionsAfterPacing(ffmpegInputOptionsFor(inputTarget), tail)...)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -763,18 +1279,18 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 	if err != nil {
 		return fmt.Errorf("start FFmpeg subtitle extraction: %w", err)
 	}
-	stopClose := context.AfterFunc(runCtx, func() { _ = capture.read.Close() })
+	stopClose := context.AfterFunc(runCtx, func() { _ = capture.Close() })
 	defer stopClose()
 
 	const maxBytes = 32 << 20
 	limitedStdout := &rawByteLimitReader{
-		r:     capture.read,
+		r:     capture,
 		limit: maxBytes,
 		onExceed: func() {
 			// Terminate FFmpeg and drop the read end before finish waits for it
 			// so a producer writing past 32 MiB never deadlocks.
 			cancelRun()
-			_ = capture.read.Close()
+			_ = capture.Close()
 		},
 	}
 	scanner := bufio.NewScanner(limitedStdout)
@@ -786,6 +1302,9 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 		}
 		parsed := parseArrowCues(block, true)
 		block = block[:0]
+		// The 32 MiB cap guards one cue block, not the whole stream: a live
+		// subtitle track can legitimately run for days.
+		limitedStdout.read = 0
 		for _, cue := range parsed {
 			emit(cue)
 		}
@@ -802,7 +1321,7 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 	overflow := limitedStdout.overflow
 	if scanErr != nil && !overflow {
 		cancelRun()
-		_ = capture.read.Close()
+		_ = capture.Close()
 	}
 	flushBlock()
 	// The helper is reaped concurrently; finish returns as soon as it exited and
@@ -814,10 +1333,7 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL string, opts sou
 	if overflow || errors.Is(scanErr, errSubtitleSizeLimit) {
 		return errors.New("embedded subtitle track exceeds the 32 MiB extraction limit")
 	}
-	// The drain deadline only fires when a descendant escaped the process-tree
-	// guard after FFmpeg exited, so the cues already emitted are the complete
-	// output and the closed pipe is not a capture failure.
-	if scanErr != nil && !capture.drainExpired() {
+	if scanErr != nil {
 		return fmt.Errorf("read FFmpeg subtitle output: %w", scanErr)
 	}
 	if waitErr != nil {

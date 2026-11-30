@@ -21,7 +21,15 @@ type mediaPrefix struct {
 }
 
 func (p *mediaPrefix) readTo(size int) bool {
-	if size > maxContainerProbeBytes {
+	return p.readToLimit(size, maxContainerProbeBytes)
+}
+
+// readToLimit grows the buffered prefix up to size bytes, refusing to buffer
+// more than limit. Containers with a larger probe window (FLV inspects up to
+// maxFLVProbeBytes) pass their own limit; every other caller keeps the default
+// maxContainerProbeBytes ceiling through readTo.
+func (p *mediaPrefix) readToLimit(size, limit int) bool {
+	if size < 0 || size > limit {
 		return false
 	}
 	if size <= len(p.data) {
@@ -423,7 +431,7 @@ func probeFLVMedia(p *mediaPrefix) flvMedia {
 		return out
 	}
 	flags := p.data[4]
-	dataOffset := int(binary.BigEndian.Uint32(p.data[5:9]))
+	dataOffset := binary.BigEndian.Uint32(p.data[5:9])
 	if dataOffset < 9 || dataOffset > maxFLVProbeBytes {
 		return out
 	}
@@ -431,9 +439,9 @@ func probeFLVMedia(p *mediaPrefix) flvMedia {
 	expectVideo := (flags & 0x01) != 0
 	expectAudio := (flags & 0x04) != 0
 
-	offset := dataOffset
+	offset := int(dataOffset)
 	for tags := 0; tags < 16 && offset+15 <= maxFLVProbeBytes; tags++ {
-		if !p.readTo(offset + 15) {
+		if !p.readToLimit(offset+15, maxFLVProbeBytes) {
 			break
 		}
 		// 4 bytes PreviousTagSize + 11 bytes FLV tag header.
@@ -442,17 +450,25 @@ func probeFLVMedia(p *mediaPrefix) flvMedia {
 		dataSize := int(p.data[tagStart+1])<<16 | int(p.data[tagStart+2])<<8 | int(p.data[tagStart+3])
 		payloadStart := tagStart + 11
 		next := payloadStart + dataSize
-		if dataSize < 0 || next > maxFLVProbeBytes {
+		if next > maxFLVProbeBytes {
 			// Inspect the first few payload bytes if available even when a large
 			// video keyframe exceeds maxFLVProbeBytes.
-			if tagType == 9 && dataSize >= 5 && p.readTo(min(maxFLVProbeBytes, payloadStart+16)) {
-				inspectFLVVideoPayload(p.data[payloadStart:min(len(p.data), payloadStart+dataSize)], &out)
-			} else if tagType == 8 && dataSize >= 1 && p.readTo(payloadStart+1) {
-				inspectFLVAudioPayload(p.data[payloadStart:payloadStart+1], &out)
+			switch tagType {
+			case 9:
+				peekEnd := min(maxFLVProbeBytes, payloadStart+16)
+				p.readToLimit(peekEnd, maxFLVProbeBytes)
+				inspectFLVVideoPayload(p.data[payloadStart:min(len(p.data), peekEnd)], &out)
+			case 8:
+				if p.readToLimit(payloadStart+1, maxFLVProbeBytes) {
+					inspectFLVAudioPayload(p.data[payloadStart:payloadStart+1], &out)
+				}
 			}
 			break
 		}
-		if !p.readTo(next) {
+		// FLV tags between the container probe cap and maxFLVProbeBytes (e.g. a
+		// 24 KiB onMetaData script tag) must be streamed through here, not
+		// silently truncated at maxContainerProbeBytes.
+		if !p.readToLimit(next, maxFLVProbeBytes) {
 			break
 		}
 		payload := p.data[payloadStart:next]

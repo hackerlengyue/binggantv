@@ -1,0 +1,141 @@
+package winproc
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLookPathEXESkipsWorkingDirectoryAndScripts(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	shims := t.TempDir()
+	install := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(cwd, "ffmpeg.exe"),
+		filepath.Join(cwd, "relative", "ffmpeg.exe"),
+		filepath.Join(shims, "ffmpeg.cmd"),
+		filepath.Join(shims, "ffmpeg.bat"),
+		filepath.Join(install, "ffmpeg.exe"),
+	} {
+		writeTestEXE(t, path)
+	}
+	t.Setenv("PATH", strings.Join([]string{"", ".", "relative", cwd, shims, install}, string(os.PathListSeparator)))
+	t.Setenv("PATHEXT", ".CMD;.BAT")
+	if got, err := LookPathEXE("ffmpeg.exe"); err != nil || got != filepath.Join(install, "ffmpeg.exe") {
+		t.Fatalf("LookPathEXE = %q, %v", got, err)
+	}
+}
+
+func TestFindMediaToolWindowsPriority(t *testing.T) {
+	base := t.TempDir()
+	pathDir := filepath.Join(base, "path")
+	local := filepath.Join(base, "local")
+	t.Setenv("PATH", pathDir)
+	t.Setenv("LOCALAPPDATA", local)
+	bundled := filepath.Join(base, "bin", "ffprobe.exe")
+	onPath := filepath.Join(pathDir, "ffprobe.exe")
+	winget := filepath.Join(local, "Microsoft", "WinGet", "Links", "ffprobe.exe")
+	override := filepath.Join(base, "override", "probe.exe")
+	for _, path := range []string{override, bundled, onPath, winget} {
+		writeTestEXE(t, path)
+	}
+	if got := FindMediaTool("ffprobe", strings.TrimSuffix(override, ".exe"), bundled); got != override {
+		t.Fatalf("extensionless override resolved to %q, want %q", got, override)
+	}
+	for _, want := range []string{bundled, onPath, winget} {
+		if got := FindMediaTool("ffprobe", "", bundled); got != want {
+			t.Fatalf("FindMediaTool = %q, want %q", got, want)
+		}
+		if err := os.Remove(want); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func writeTestEXE(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestResolveEXEOverrideRejectsRelativePaths covers SecFix-10: a configured
+// executable path that names a directory must already be absolute. Resolving
+// "sub\ffmpeg.exe" or "..\ffmpeg.exe" against the working directory would let
+// whatever directory the process happened to start in win the lookup.
+func TestResolveEXEOverrideRejectsRelativePaths(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	// Plant matching executables next to the working directory so a relative
+	// resolution would otherwise succeed and the test would prove nothing.
+	for _, rel := range []string{
+		filepath.Join("sub", "ffmpeg.exe"),
+		filepath.Join("..", "ffmpeg.exe"),
+		"ffmpeg.exe",
+	} {
+		writeTestEXE(t, filepath.Join(cwd, rel))
+	}
+	for _, rel := range []string{`sub\ffmpeg.exe`, `..\ffmpeg.exe`, "sub/ffmpeg.exe", "../ffmpeg.exe"} {
+		if got := resolveEXEOverride(rel); got != "" {
+			t.Errorf("resolveEXEOverride(%q) = %q, want \"\" (relative override must be rejected)", rel, got)
+		}
+	}
+
+	// An absolute override still resolves.
+	abs := filepath.Join(cwd, "abs", "ffmpeg.exe")
+	writeTestEXE(t, abs)
+	if got := resolveEXEOverride(abs); got != filepath.Clean(abs) {
+		t.Errorf("resolveEXEOverride(abs) = %q, want %q", got, abs)
+	}
+	// A bare name still goes through PATH lookup, never the working directory.
+	t.Setenv("PATH", filepath.Join(cwd, "pathdir"))
+	onPath := filepath.Join(cwd, "pathdir", "probe.exe")
+	writeTestEXE(t, onPath)
+	if got := resolveEXEOverride("probe"); got != onPath {
+		t.Errorf("resolveEXEOverride(\"probe\") = %q, want %q", got, onPath)
+	}
+	// A bare name that only exists in the CWD is not resolvable.
+	if got := resolveEXEOverride("ffmpeg"); got != "" {
+		t.Errorf("resolveEXEOverride(\"ffmpeg\") = %q, want \"\" (PATH only, never CWD)", got)
+	}
+}
+
+// TestMediaToolInstallPathsIgnoreRelativeRoots covers the same hardening for
+// install roots read from the environment (SCOOP, USERPROFILE, LOCALAPPDATA...).
+func TestMediaToolInstallPathsIgnoreRelativeRoots(t *testing.T) {
+	base := t.TempDir()
+	for _, env := range []string{"LOCALAPPDATA", "SCOOP", "USERPROFILE", "ChocolateyInstall", "ProgramData"} {
+		t.Setenv(env, `relative-root`)
+	}
+	for _, path := range mediaToolInstallPaths("ffmpeg.exe") {
+		if strings.Contains(path, "relative-root") {
+			t.Errorf("relative environment root leaked into a candidate: %q", path)
+		}
+	}
+	// An absolute environment root is still used, and its candidate is built
+	// from that root rather than from the working directory.
+	t.Setenv("LOCALAPPDATA", base)
+	want := filepath.Join(base, "Microsoft", "WinGet", "Links", "ffmpeg.exe")
+	if paths := mediaToolInstallPaths("ffmpeg.exe"); !slices.Contains(paths, want) {
+		t.Errorf("absolute LOCALAPPDATA root missing from %q, want %q", paths, want)
+	}
+}
+
+func TestIsAbsoluteWindowsDrivePath(t *testing.T) {
+	for _, invalid := range []string{`tool\bin`, `C:tool\bin`, `\tool\bin`, `\\host\share`, `//host/share`, `\\?\C:\tool`} {
+		if IsAbsoluteWindowsDrivePath(invalid) {
+			t.Errorf("accepted invalid Windows discovery root %q", invalid)
+		}
+	}
+	for _, valid := range []string{`C:\`, `c:\tools`, `D:/tools`} {
+		if !IsAbsoluteWindowsDrivePath(valid) {
+			t.Errorf("rejected Windows discovery root %q", valid)
+		}
+	}
+}

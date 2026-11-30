@@ -13,5 +13,8 @@ func runSubprocess(cmd *exec.Cmd) error {
 	}
 	waitErr := cmd.Wait()
 	release()
+	// Wait only reaps the direct child. Terminate whatever it left behind in
+	// its process group (a no-op on Windows, where the job object covers it).
+	killSubprocessDescendants(cmd)
 	return waitErr
 }

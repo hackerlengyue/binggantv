@@ -37,20 +37,175 @@ var ErrHLSProxyBudgetExceeded = errors.New("HLS playlist references more targets
 // ErrHLSProxyBatchClosed is returned when a staged batch is reused after commit or abort.
 var ErrHLSProxyBatchClosed = errors.New("HLS proxy batch is already closed")
 
+// ErrHLSDisallowedURI is returned when a playlist references a URI that the proxy must
+// never hand to the player: a local-file or protocol-demultiplexing scheme (file:,
+// concat:, subfile:, pipe:, fd:, lavfi:, cache:, crypto:, ...) or any other scheme
+// outside the HTTP(S) and opaque-metadata allowlists. Failing the whole manifest keeps
+// such a reference out of the rewritten loopback playlist entirely.
+var ErrHLSDisallowedURI = errors.New("HLS playlist references a disallowed URI scheme")
+
 var (
-	hlsQuotedAttribute = regexp.MustCompile(`(^|[, \t]+)[A-Z0-9-]+[ \t]*=[ \t]*"[^"]*"`)
+	// The attribute anchor matches any byte that cannot continue an HLS attribute name
+	// instead of only a comma or blank, so no other separator byte can keep
+	// "URI=" / "SERVER-URI=" out of the checks below. The captured leading byte is part
+	// of the match, so the rewrite loops below pass it through unchanged.
+	hlsQuotedAttribute = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9-]+[ \t]*=[ \t]*"[^"]*")`)
 	hlsVariableName    = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 	hlsVariableRef     = regexp.MustCompile(`\{\$[a-zA-Z0-9_-]+\}`)
+	hlsUnquotedURI     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])(URI|SERVER-URI)[ \t]*=`)
 )
+
+// hlsVerticalSeparator and hlsNULSeparator hold the C0 bytes a valid HLS manifest never
+// carries: NUL, VT and FF. Several parsers end a line or an attribute list on one of them,
+// which would hide an attribute (URI="file:///etc/passwd") from this package while a player
+// still acted on it. A lone CR is different: it is a real line break, so it is normalized
+// before this check runs.
+var (
+	hlsVerticalSeparator = regexp.MustCompile("[\v\f]")
+	hlsNULSeparator      = regexp.MustCompile("\x00")
+)
+
+// hlsForbiddenSeparator reports whether s carries a control byte this package refuses to
+// treat as attribute syntax. It runs after CR normalization, so only NUL, VT and FF remain.
+func hlsForbiddenSeparator(s string) bool {
+	return hlsVerticalSeparator.MatchString(s) || hlsNULSeparator.MatchString(s)
+}
+
+// hlsIsNameSeparator reports whether the byte s[i], sitting at an attribute boundary,
+// may legally separate it from what follows: a comma, a blank, or the "=" that closes
+// the attribute name.
+func hlsIsNameSeparator(s string, i int) bool {
+	switch s[i] {
+	case ',', '\t', ' ', '=':
+		return true
+	}
+	return false
+}
+
+// hlsAnchorSeparator reports whether the byte the attribute anchor absorbed in front of an
+// attribute name is one this package itself accepts as a separator, and returns it so the
+// caller can write it back out.
+//
+// This is the second half of the attribute-anchor fix. The anchor deliberately matches any
+// non-name byte so that a stray control character can never hide the attribute behind it; a
+// byte that is not a separator this package parses is therefore reason enough to reject the
+// whole playlist instead of publishing it to a player that reads the line differently.
+func hlsAnchorSeparator(attrs string, m []int) (string, bool) {
+	if len(m) < 4 || m[2] <= m[0] {
+		return "", true
+	}
+	if m[2] > m[0]+1 || !hlsIsNameSeparator(attrs, m[0]) {
+		return "", false
+	}
+	return attrs[m[0]:m[2]], true
+}
+
+// hlsOpaqueURISchemes lists the non-HTTP URI schemes that a playlist may keep verbatim.
+// Players consume them as DRM licence, inline data or identity references; none of them
+// can open a local file, spawn a process or reach a protocol demultiplexer.
+var hlsOpaqueURISchemes = map[string]struct{}{
+	"skd":  {},
+	"urn":  {},
+	"blob": {},
+	"data": {},
+}
 
 // HLSVariables is an immutable snapshot of a playlist's resolved EXT-X-DEFINE values.
 type HLSVariables struct {
 	values      map[string]string
 	definitions string
+	// staticDefinitions holds only origin-independent NAME/VALUE entries.
+	staticDefinitions string
+	// queryOrigins records the canonical origin each QUERYPARAM-derived value was
+	// captured from. Those values are credentials and may only be substituted into a
+	// URI that resolves to the same origin.
+	queryOrigins map[string]string
 }
 
-// Definitions serializes the resolved values as EXT-X-DEFINE tags for a synthetic master.
-func (v HLSVariables) Definitions() string { return v.definitions }
+// Definitions serializes the definitions for a synthetic master. Query
+// declarations resolve against the original upstream URL during proxy rewriting.
+func (v HLSVariables) Definitions() string {
+	if len(v.queryOrigins) == 0 {
+		return v.staticDefinitions
+	}
+	var out strings.Builder
+	out.WriteString(v.staticDefinitions)
+	for _, name := range slices.Sorted(maps.Keys(v.queryOrigins)) {
+		out.WriteString(hlsDefineTag + `QUERYPARAM="` + name + "\"\n")
+	}
+	return out.String()
+}
+
+// withoutQuerySecrets drops every QUERYPARAM-derived value, leaving only the static
+// definitions. It is applied when inheriting into a child playlist of another origin.
+func (v HLSVariables) withoutQuerySecrets() HLSVariables {
+	if len(v.queryOrigins) == 0 {
+		return v
+	}
+	values := make(map[string]string, len(v.values))
+	for name, value := range v.values {
+		if _, secret := v.queryOrigins[name]; !secret {
+			values[name] = value
+		}
+	}
+	if len(values) == 0 {
+		values = nil
+	}
+	return HLSVariables{values: values, definitions: v.staticDefinitions, staticDefinitions: v.staticDefinitions}
+}
+
+// hlsURIReferenceScheme reports the lowercase scheme prefix of a playlist URI reference
+// and whether the reference carries scheme syntax at all. FFmpeg demultiplexes on that
+// first ':' (for example "subfile,,:/etc/passwd"), so anything appearing before the first
+// path, query or fragment separator is treated as a protocol selector instead of a
+// relative path.
+func hlsURIReferenceScheme(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case c == ':':
+			if i == 0 {
+				return "", false
+			}
+			return strings.ToLower(raw[:i]), true
+		case c == '/' || c == '?' || c == '#':
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// hlsMetadataURITag reports whether tag may carry an opaque (non-HTTP) URI. Key, map and
+// rendition metadata are the only places a player expects a licence or inline reference;
+// segment lines and variant/rendition playlist references must always be HTTP(S).
+func hlsMetadataURITag(tag string) bool {
+	switch tag {
+	case "#EXT-X-KEY", "#EXT-X-SESSION-KEY", "#EXT-X-MAP", "#EXT-X-MEDIA":
+		return true
+	}
+	return false
+}
+
+// hlsURIAttribute reports whether a quoted HLS attribute carries a URI reference.
+func hlsURIAttribute(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "URI", "SERVER-URI":
+		return true
+	}
+	return false
+}
+
+// hlsReferenceOrigin returns the canonical origin a playlist URI reference resolves to,
+// or "" when the reference is opaque or cannot be resolved.
+func hlsReferenceOrigin(baseURL *url.URL, raw string) string {
+	if scheme, ok := hlsURIReferenceScheme(raw); ok && scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if u, ok := resolveHLSHTTPReference(baseURL, raw); ok {
+		return CanonicalOrigin(u.String())
+	}
+	return ""
+}
 
 type hlsProxyTarget struct {
 	url       string
@@ -59,8 +214,13 @@ type hlsProxyTarget struct {
 }
 
 type hlsProxyTargetKey struct {
-	url         string
-	definitions string
+	url               string
+	definitions       string
+	staticDefinitions string
+}
+
+func hlsTargetKey(rawURL string, vars HLSVariables) hlsProxyTargetKey {
+	return hlsProxyTargetKey{rawURL, vars.definitions, vars.staticDefinitions}
 }
 
 // HLSProxyTargets maps opaque capabilities to upstream URLs and their inherited variables.
@@ -84,7 +244,7 @@ func (a *HLSProxyTargets) RegisterRoot(rawURL string, inherited HLSVariables) st
 }
 
 func (a *HLSProxyTargets) register(rawURL string, inherited HLSVariables, root bool) string {
-	key := hlsProxyTargetKey{url: rawURL, definitions: inherited.definitions}
+	key := hlsTargetKey(rawURL, inherited)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if token, ok := a.tokens[key]; ok {
@@ -122,7 +282,7 @@ func (a *HLSProxyTargets) register(rawURL string, inherited HLSVariables, root b
 		oldTarget := a.targets[oldToken]
 		a.recent.Remove(oldest)
 		delete(a.targets, oldToken)
-		delete(a.tokens, hlsProxyTargetKey{url: oldTarget.url, definitions: oldTarget.inherited.definitions})
+		delete(a.tokens, hlsTargetKey(oldTarget.url, oldTarget.inherited))
 		a.totalBytes -= len(oldTarget.url) + len(oldTarget.inherited.definitions)
 	}
 	return token
@@ -224,15 +384,14 @@ func (b *HLSProxyBatch) Register(rawURL string, inherited HLSVariables) (string,
 	if b == nil || b.registry == nil || b.closed {
 		return "", ErrHLSProxyBatchClosed
 	}
-	key := hlsProxyTargetKey{url: rawURL, definitions: inherited.definitions}
+	key := hlsTargetKey(rawURL, inherited)
 	if i, ok := b.index[key]; ok {
 		return b.entries[i].token, nil
 	}
-	if len(b.entries) >= b.countCap {
-		return "", ErrHLSProxyBudgetExceeded
-	}
+	// Reject before doing any bookkeeping: a crafted manifest must not be able to stage
+	// 16+ MiB of duplicate or oversized URLs ahead of the failure.
 	size := len(rawURL) + len(inherited.definitions)
-	if b.usedBytes+size > b.bytesCap {
+	if len(b.entries) >= b.countCap || b.usedBytes+size > b.bytesCap {
 		return "", ErrHLSProxyBudgetExceeded
 	}
 
@@ -242,8 +401,7 @@ func (b *HLSProxyBatch) Register(rawURL string, inherited HLSVariables) (string,
 		if target, live := reg.targets[token]; live {
 			reg.recent.MoveToFront(target.recent)
 			reg.mu.Unlock()
-			b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
-			return token, nil
+			return token, b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
 		}
 	}
 	reg.mu.Unlock()
@@ -251,14 +409,23 @@ func (b *HLSProxyBatch) Register(rawURL string, inherited HLSVariables) (string,
 	var raw [16]byte
 	_, _ = rand.Read(raw[:])
 	token := hex.EncodeToString(raw[:])
-	b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
-	return token, nil
+	return token, b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
 }
 
-func (b *HLSProxyBatch) stage(entry hlsBatchEntry) {
+// stage appends one entry, re-checking the batch budget immediately before the append so
+// an oversized EXT-X-DEFINE payload (a definitions block counts against the registry byte
+// budget exactly like the URL does) can never be half-committed.
+func (b *HLSProxyBatch) stage(entry hlsBatchEntry) error {
+	if b.closed {
+		return ErrHLSProxyBatchClosed
+	}
+	if len(b.entries) >= b.countCap || b.usedBytes+entry.size > b.bytesCap {
+		return ErrHLSProxyBudgetExceeded
+	}
 	b.index[entry.key] = len(b.entries)
 	b.entries = append(b.entries, entry)
 	b.usedBytes += entry.size
+	return nil
 }
 
 // Abort discards every staged target. Nothing was published, so the registry is unchanged.
@@ -340,7 +507,7 @@ func (b *HLSProxyBatch) Commit() error {
 		evicted := reg.targets[evictedToken]
 		reg.recent.Remove(oldest)
 		delete(reg.targets, evictedToken)
-		evictedKey := hlsProxyTargetKey{url: evicted.url, definitions: evicted.inherited.definitions}
+		evictedKey := hlsTargetKey(evicted.url, evicted.inherited)
 		if mapped, ok := reg.tokens[evictedKey]; ok && mapped == evictedToken {
 			delete(reg.tokens, evictedKey)
 		}
@@ -440,6 +607,15 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 	}
 	text = strings.TrimPrefix(text, "\uFEFF")
 	text = strings.ReplaceAll(text, "\r\n", "\n")
+	// A lone CR is a line break to every HLS parser. Normalizing it here keeps a bare
+	// "\r" from fusing two lines into one, where the second half would ride along inside
+	// the first as an attribute the rewrite never inspects on its own line.
+	text = strings.ReplaceAll(text, "\r", "\n")
+	// A NUL, VT or FF is never part of a valid manifest, but several parsers end an
+	// attribute list on one, so they would read an attribute this package never saw.
+	if hlsForbiddenSeparator(text) {
+		return "", HLSVariables{}, ErrHLSDisallowedURI
+	}
 	if len(text) > maxBytes {
 		return "", HLSVariables{}, ErrHLSPlaylistTooLarge
 	}
@@ -448,6 +624,14 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 	}
 	lines := strings.Split(text, "\n")
 	values := make(map[string]string)
+	// queryOrigins records which values are query-string credentials and the origin they
+	// were captured from. The query string of this request is the source of both the
+	// secret and its scope: a master's own parameters belong to the master's origin.
+	var queryOrigins map[string]string
+	queryOrigin := ""
+	if baseURL != nil {
+		queryOrigin = CanonicalOrigin(baseURL.String())
+	}
 	for _, line := range lines {
 		definition, ok := strings.CutPrefix(strings.TrimSpace(line), hlsDefineTag)
 		if !ok {
@@ -456,25 +640,48 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 		attrs := ParseHLSAttrList(definition)
 		name := attrs["NAME"]
 		value, found := attrs["VALUE"]
+		secret := false
+		// secretOrigin is the origin a query credential was captured from. An IMPORT
+		// must preserve its parent scope rather than re-scoping the value to this
+		// playlist's own origin, otherwise a child on another origin would launder
+		// the parent's credential into that origin.
+		secretOrigin := ""
 		if param := attrs["QUERYPARAM"]; param != "" {
 			name = param
 			value, found = hlsQueryParam(baseURL, param)
+			secret = true
+			secretOrigin = queryOrigin
 		} else if imported := attrs["IMPORT"]; imported != "" {
 			name = imported
 			value, found = inherited.values[name]
+			if orig, ok := inherited.queryOrigins[name]; ok {
+				secret = true
+				secretOrigin = orig
+				found = found && secretOrigin != "" && secretOrigin == queryOrigin
+			}
 		}
-		if found && hlsVariableName.MatchString(name) && !strings.ContainsAny(value, "\"\r\n") {
-			values[name] = value
+		if !found || !hlsVariableName.MatchString(name) || strings.ContainsAny(value, "\"\r\n\x00") {
+			continue
 		}
+		values[name] = value
+		if secret {
+			queryOrigins = ensureHLSOriginMap(queryOrigins)
+			queryOrigins[name] = secretOrigin
+			continue
+		}
+		delete(queryOrigins, name)
 	}
 
-	var definitions strings.Builder
+	var definitions, staticDefinitions strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(values)) {
 		entry := hlsDefineTag + `NAME="` + name + `",VALUE="` + values[name] + "\"\n"
 		if definitions.Len()+len(entry) > maxBytes {
 			return "", HLSVariables{}, ErrHLSPlaylistTooLarge
 		}
 		definitions.WriteString(entry)
+		if _, secret := queryOrigins[name]; !secret {
+			staticDefinitions.WriteString(entry)
+		}
 	}
 
 	usedBytes := 0
@@ -486,7 +693,10 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 		return nil
 	}
 
-	expand := func(raw string) (string, error) {
+	// expand substitutes variables for a reference that resolved to targetOrigin. Values
+	// captured from another origin's query string are credentials: they are left
+	// unexpanded, and the caller drops the whole reference (see expandURI).
+	expandFor := func(raw, targetOrigin string) (string, error) {
 		matches := hlsVariableRef.FindAllStringIndex(raw, -1)
 		if len(matches) == 0 {
 			if err := account(len(raw)); err != nil {
@@ -498,7 +708,8 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 		outLen := len(raw)
 		for _, m := range matches {
 			ref := raw[m[0]:m[1]]
-			if val, ok := values[ref[2:len(ref)-1]]; ok {
+			name := ref[2 : len(ref)-1]
+			if val, ok := values[name]; ok && hlsValueScopedTo(queryOrigins, name, targetOrigin) {
 				outLen += len(val) - len(ref)
 				if usedBytes+outLen > maxBytes {
 					return "", ErrHLSPlaylistTooLarge
@@ -514,7 +725,8 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 		for _, m := range matches {
 			b.WriteString(raw[last:m[0]])
 			ref := raw[m[0]:m[1]]
-			if val, ok := values[ref[2:len(ref)-1]]; ok {
+			name := ref[2 : len(ref)-1]
+			if val, ok := values[name]; ok && hlsValueScopedTo(queryOrigins, name, targetOrigin) {
 				b.WriteString(val)
 			} else {
 				b.WriteString(ref)
@@ -523,6 +735,101 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 		}
 		b.WriteString(raw[last:])
 		return b.String(), nil
+	}
+	// expandSelective substitutes only the references accepted by allow. It runs before
+	// the origin of a reference is known, so it is used to compute that origin from the
+	// harmless (non-credential) substitutions alone.
+	expandSelective := func(raw string, allow func(name string) bool) (string, error) {
+		matches := hlsVariableRef.FindAllStringIndex(raw, -1)
+		if len(matches) == 0 {
+			if err := account(len(raw)); err != nil {
+				return "", err
+			}
+			return raw, nil
+		}
+		outLen := len(raw)
+		for _, m := range matches {
+			ref := raw[m[0]:m[1]]
+			name := ref[2 : len(ref)-1]
+			if val, ok := values[name]; ok && allow(name) {
+				outLen += len(val) - len(ref)
+				if usedBytes+outLen > maxBytes {
+					return "", ErrHLSPlaylistTooLarge
+				}
+			}
+		}
+		if err := account(outLen); err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		b.Grow(outLen)
+		last := 0
+		for _, m := range matches {
+			b.WriteString(raw[last:m[0]])
+			ref := raw[m[0]:m[1]]
+			name := ref[2 : len(ref)-1]
+			if val, ok := values[name]; ok && allow(name) {
+				b.WriteString(val)
+			} else {
+				b.WriteString(ref)
+			}
+			last = m[1]
+		}
+		b.WriteString(raw[last:])
+		return b.String(), nil
+	}
+	expandStatic := func(raw string) (string, error) {
+		return expandSelective(raw, func(name string) bool {
+			_, secret := queryOrigins[name]
+			return !secret
+		})
+	}
+	// expandURI expands one URI reference in two passes so a credential can never steer
+	// the request at a different origin than the one it was captured from.
+	//
+	// A single pass is exploitable: a reference such as "{$evilBase}?tok={$secret}"
+	// resolves to the origin of the (harmless) static value, which then licenses the
+	// credential, and the concatenated result retargets the request to evil.example
+	// while carrying the token. The first pass therefore expands ONLY non-credential
+	// values, the origin is computed from that result, and only then are credentials
+	// scoped to it substituted.
+	expandURI := func(raw string) (string, error) {
+		staticExpanded, err := expandStatic(raw)
+		if err != nil {
+			return "", err
+		}
+		origin := hlsReferenceOrigin(baseURL, staticExpanded)
+		if hlsUnscopedQuerySecret(queryOrigins, staticExpanded, origin) {
+			// The static expansion itself smuggled a credential reference into a
+			// scope it does not belong to. Drop the reference.
+			if err := account(len(staticExpanded)); err != nil {
+				return "", err
+			}
+			return "", nil
+		}
+		if !hlsVariableRef.MatchString(staticExpanded) {
+			return staticExpanded, nil
+		}
+		finalExpanded, err := expandFor(staticExpanded, origin)
+		if err != nil {
+			return "", err
+		}
+		// A credential may not move the target: if substituting it changed the origin
+		// (for example "ok.example/{$secret}" with a value of "//evil.example/x"),
+		// the reference is dropped rather than handed to the player.
+		if hlsReferenceOrigin(baseURL, finalExpanded) != origin {
+			if err := account(len(finalExpanded)); err != nil {
+				return "", err
+			}
+			return "", nil
+		}
+		if hlsUnscopedQuerySecret(queryOrigins, finalExpanded, origin) {
+			if err := account(len(finalExpanded)); err != nil {
+				return "", err
+			}
+			return "", nil
+		}
+		return finalExpanded, nil
 	}
 
 	for i, line := range lines {
@@ -539,17 +846,25 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 			continue
 		}
 		if !strings.HasPrefix(trimmed, "#") {
-			exp, err := expand(trimmed)
+			exp, err := expandURI(trimmed)
 			if err != nil {
 				return "", HLSVariables{}, err
 			}
 			lines[i] = exp
-		} else if tag, attrs, ok := strings.Cut(trimmed, ":"); ok && strings.HasPrefix(tag, "#EXT") && tag != "#EXTINF" {
+			continue
+		}
+		tag, attrs, isTag := strings.Cut(trimmed, ":")
+		if isTag && strings.HasPrefix(tag, "#EXT") && tag != "#EXTINF" {
 			if err := account(len(tag) + 1); err != nil {
 				return "", HLSVariables{}, err
 			}
-			expAttrs, err := rewriteHLSQuotedAttributesErr(attrs, func(_, value string) (string, error) {
-				return expand(value)
+			// URI attributes are expanded for the origin they resolve to; every other
+			// attribute is never published, so it only needs the static values.
+			expAttrs, err := rewriteHLSQuotedAttributesErr(attrs, func(name, value string) (string, error) {
+				if hlsURIAttribute(name) {
+					return expandURI(value)
+				}
+				return expandStatic(value)
 			}, account)
 			if err != nil {
 				return "", HLSVariables{}, err
@@ -561,12 +876,58 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 			}
 		}
 	}
-	return strings.Join(lines, "\n"), HLSVariables{values: values, definitions: definitions.String()}, nil
+	return strings.Join(lines, "\n"), HLSVariables{
+		values:            values,
+		definitions:       definitions.String(),
+		staticDefinitions: staticDefinitions.String(),
+		queryOrigins:      queryOrigins,
+	}, nil
+}
+
+// ensureHLSOriginMap allocates the QUERYPARAM provenance map on first use.
+func ensureHLSOriginMap(m map[string]string) map[string]string {
+	if m == nil {
+		return make(map[string]string, 2)
+	}
+	return m
+}
+
+// hlsValueScopedTo reports whether a resolved variable may be substituted into a reference
+// that resolves to targetOrigin. A QUERYPARAM-derived value is a credential captured from
+// one origin's query string and is only ever sent back to that same origin. An empty
+// targetOrigin means the reference is opaque or unresolvable, which is never a licence to
+// publish a credential.
+func hlsValueScopedTo(queryOrigins map[string]string, name, targetOrigin string) bool {
+	origin, secret := queryOrigins[name]
+	if !secret {
+		return true
+	}
+	return origin != "" && origin == targetOrigin
+}
+
+// hlsUnscopedQuerySecret reports whether raw references a QUERYPARAM-derived value that may
+// not be sent to targetOrigin, i.e. whether the reference has to be dropped entirely.
+func hlsUnscopedQuerySecret(queryOrigins map[string]string, raw, targetOrigin string) bool {
+	if len(queryOrigins) == 0 {
+		return false
+	}
+	for _, m := range hlsVariableRef.FindAllString(raw, -1) {
+		name := m[2 : len(m)-1]
+		if _, secret := queryOrigins[name]; secret && !hlsValueScopedTo(queryOrigins, name, targetOrigin) {
+			return true
+		}
+	}
+	return false
 }
 
 func rewriteHLSQuotedAttributesErr(attrs string, rewrite func(name, value string) (string, error), account func(int) error) (string, error) {
-	matches := hlsQuotedAttribute.FindAllStringIndex(attrs, -1)
+	matches := hlsQuotedAttribute.FindAllStringSubmatchIndex(attrs, -1)
 	if len(matches) == 0 {
+		// A lone separator byte in front of the leading attribute fails the anchor too, so
+		// a matchless attribute list must not carry one.
+		if hlsForbiddenSeparator(attrs) {
+			return "", ErrHLSDisallowedURI
+		}
 		if err := account(len(attrs)); err != nil {
 			return "", err
 		}
@@ -579,8 +940,16 @@ func rewriteHLSQuotedAttributesErr(attrs string, rewrite func(name, value string
 		if err := account(len(gap)); err != nil {
 			return "", err
 		}
+		lead, ok := hlsAnchorSeparator(attrs, m)
+		if !ok {
+			return "", ErrHLSDisallowedURI
+		}
+		if err := account(len(lead)); err != nil {
+			return "", err
+		}
 		b.WriteString(gap)
-		attr := attrs[m[0]:m[1]]
+		b.WriteString(lead)
+		attr := attrs[m[2]:m[3]]
 		name, _, _ := strings.Cut(strings.TrimLeft(attr, ", \t"), "=")
 		quote := strings.IndexByte(attr, '"')
 		prefix := attr[:quote+1]
@@ -621,20 +990,28 @@ func hlsQueryParam(baseURL *url.URL, name string) (string, bool) {
 }
 
 func rewriteHLSURIAttributesErr(attrs string, rewrite func(string) (string, error)) (string, error) {
-	matches := hlsQuotedAttribute.FindAllStringIndex(attrs, -1)
+	matches := hlsQuotedAttribute.FindAllStringSubmatchIndex(attrs, -1)
 	if len(matches) == 0 {
+		if hlsUnquotedURI.MatchString(attrs) || hlsForbiddenSeparator(attrs) {
+			return "", ErrHLSDisallowedURI
+		}
 		return attrs, nil
 	}
 	var b strings.Builder
 	last := 0
 	for _, m := range matches {
-		b.WriteString(attrs[last:m[0]])
-		attr := attrs[m[0]:m[1]]
+		gap := attrs[last:m[0]]
+		lead, ok := hlsAnchorSeparator(attrs, m)
+		if !ok || hlsUnquotedURI.MatchString(gap) {
+			return "", ErrHLSDisallowedURI
+		}
+		b.WriteString(gap)
+		b.WriteString(lead)
+		attr := attrs[m[2]:m[3]]
 		name, _, _ := strings.Cut(strings.TrimLeft(attr, ", \t"), "=")
 		quote := strings.IndexByte(attr, '"')
 		val := attr[quote+1 : len(attr)-1]
-		trimmedName := strings.TrimSpace(name)
-		if val != "" && (trimmedName == "URI" || trimmedName == "SERVER-URI") {
+		if val != "" && hlsURIAttribute(name) {
 			rewritten, err := rewrite(val)
 			if err != nil {
 				return "", err
@@ -646,7 +1023,11 @@ func rewriteHLSURIAttributesErr(attrs string, rewrite func(string) (string, erro
 		b.WriteByte('"')
 		last = m[1]
 	}
-	b.WriteString(attrs[last:])
+	tail := attrs[last:]
+	if hlsUnquotedURI.MatchString(tail) {
+		return "", ErrHLSDisallowedURI
+	}
+	b.WriteString(tail)
 	return b.String(), nil
 }
 
@@ -739,11 +1120,25 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 	if maxBytes <= 0 {
 		maxBytes = MaxExpandedHLSPlaylistBytes
 	}
+	// Same line-break normalization and control-byte guard as the expander: this function
+	// splits the playlist on its own, so a manifest that reaches it must not carry a lone
+	// CR or a C0 separator that could hide an attribute from the checks below.
+	text = strings.TrimPrefix(text, "\uFEFF")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if hlsForbiddenSeparator(text) {
+		return "", ErrHLSDisallowedURI
+	}
 	resolvedBytes := 0
 	rewrite := func(raw string, playlist bool, defaultExt string, vars HLSVariables) (string, error) {
+		if scheme, hasScheme := hlsURIReferenceScheme(raw); hasScheme && scheme != "http" && scheme != "https" {
+			return "", ErrHLSDisallowedURI
+		}
 		u, ok := resolveHLSHTTPReference(baseURL, raw)
 		if !ok {
-			return raw, nil
+			// Opacity is rejected here: it stays allowed only on the key, map and
+			// rendition metadata tags that passHLSURI checks explicitly.
+			return "", ErrHLSDisallowedURI
 		}
 		abs := u.String()
 		if len(abs) > MaxHLSResolvedURILen || resolvedBytes+len(abs) > maxBytes {
@@ -769,13 +1164,15 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		segmentExt = ".m4s"
 	}
 	// Native players may still need definitions for reference types handled
-	// downstream, such as variables in hexadecimal attributes.
+	// downstream, such as variables in hexadecimal attributes. Only definitions that
+	// are safe for any origin are published; a QUERYPARAM credential stays out of the
+	// loopback manifest.
 	var downstreamDefinitions string
-	if variables.definitions != "" && slices.ContainsFunc(lines, func(line string) bool {
+	if variables.staticDefinitions != "" && slices.ContainsFunc(lines, func(line string) bool {
 		line = strings.TrimSpace(line)
 		return !strings.HasPrefix(line, hlsDefineTag) && hlsVariableRef.MatchString(line)
 	}) {
-		downstreamDefinitions = strings.TrimSuffix(variables.definitions, "\n")
+		downstreamDefinitions = strings.TrimSuffix(variables.staticDefinitions, "\n")
 	}
 	var out strings.Builder
 	out.Grow(min(len(expanded)+128, maxBytes))
@@ -801,7 +1198,9 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		if !strings.HasPrefix(line, "#") {
 			var vars HLSVariables
 			if nextIsVariant {
-				vars = variables
+				// Only static definitions (and same-origin credentials, see
+				// inheritForOrigin) may be carried into the child playlist.
+				vars = inheritForOrigin(baseURL, line, variables)
 			}
 			rewritten, err := rewrite(line, nextIsVariant, segmentExt, vars)
 			if err != nil {
@@ -832,9 +1231,17 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 			defaultExt := ".ts"
 			switch tag {
 			case "#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF":
-				playlist, vars = true, variables
+				vars = variables
+				if uri := ParseHLSAttrList(rawAttrs)["URI"]; uri != "" {
+					vars = inheritForOrigin(baseURL, uri, variables)
+				}
+				playlist = true
 			case "#EXT-X-RENDITION-REPORT":
-				playlist, vars = true, inherited
+				vars = inherited
+				if uri := ParseHLSAttrList(rawAttrs)["URI"]; uri != "" {
+					vars = inheritForOrigin(baseURL, uri, inherited)
+				}
+				playlist = true
 			case "#EXT-X-MAP":
 				defaultExt = ".mp4"
 			case "#EXT-X-PART":
@@ -848,6 +1255,16 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 				}
 			}
 			rewrittenAttrs, err := rewriteHLSURIAttributesErr(rawAttrs, func(value string) (string, error) {
+				// Key, map and rendition tags may keep an opaque DRM/inline reference;
+				// every other URI attribute must resolve to HTTP(S).
+				if hlsMetadataURITag(tag) {
+					if scheme, hasScheme := hlsURIReferenceScheme(value); hasScheme && scheme != "http" && scheme != "https" {
+						if _, opaque := hlsOpaqueURISchemes[scheme]; opaque {
+							return value, nil
+						}
+						return "", ErrHLSDisallowedURI
+					}
+				}
 				return rewrite(value, playlist, defaultExt, vars)
 			})
 			if err != nil {
@@ -860,6 +1277,28 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		}
 	}
 	return out.String(), nil
+}
+
+// inheritForOrigin decides which definitions a child playlist may inherit from the
+// playlist that references it. Static NAME/VALUE definitions are harmless and always
+// travel with the reference; a QUERYPARAM-derived value is a credential and only travels
+// to a child playlist on the origin that credential was captured from.
+func inheritForOrigin(baseURL *url.URL, raw string, vars HLSVariables) HLSVariables {
+	if len(vars.queryOrigins) == 0 {
+		return vars
+	}
+	if hlsReferenceOrigin(baseURL, raw) == "" {
+		return vars.withoutQuerySecrets()
+	}
+	for name := range vars.queryOrigins {
+		if _, carried := vars.values[name]; !carried {
+			continue
+		}
+		if hlsValueScopedTo(vars.queryOrigins, name, hlsReferenceOrigin(baseURL, raw)) {
+			return vars
+		}
+	}
+	return vars.withoutQuerySecrets()
 }
 
 func proxyHLSExtension(ext, defaultExt string) string {

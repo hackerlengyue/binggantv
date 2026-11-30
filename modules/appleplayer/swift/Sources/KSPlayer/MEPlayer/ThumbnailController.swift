@@ -24,8 +24,13 @@ public protocol ThumbnailControllerDelegate: AnyObject {
 public class ThumbnailController {
     public weak var delegate: ThumbnailControllerDelegate?
     private let thumbnailCount: Int
-    public init(thumbnailCount: Int = 100) {
+    /// Options for `avformat_open_input`. Defaults to a bare `KSOptions()`, whose
+    /// `inputFormatOptions(for:)` still pins `protocol_whitelist`, so no caller
+    /// can open a URL through `concat:`/`pipe:`/`subfile:` by omitting this.
+    private let options: KSOptions
+    public init(thumbnailCount: Int = 100, options: KSOptions = KSOptions()) {
         self.thumbnailCount = thumbnailCount
+        self.options = options
     }
 
     public func generateThumbnail(for url: URL, thumbWidth: Int32 = 240) async throws -> [FFThumbnail] {
@@ -46,7 +51,16 @@ public class ThumbnailController {
         defer {
             avformat_close_input(&formatCtx)
         }
-        var result = avformat_open_input(&formatCtx, urlString, nil, nil)
+        // The demuxer must not pick a protocol of its own: `nil` here left the
+        // whitelist to FFmpeg's defaults, which admit the nested/file-reading
+        // protocols (`concat:`, `subfile:`, `pipe:`) a remote playlist could
+        // name. `inputFormatOptions(for:)` is the same choke point MEPlayerItem
+        // uses, so a thumbnail can never open more than playback could.
+        var avOptions = options.inputFormatOptions(for: url).avOptions
+        defer {
+            av_dict_free(&avOptions)
+        }
+        var result = avformat_open_input(&formatCtx, urlString, nil, &avOptions)
         guard result == 0, let formatCtx else {
             throw NSError(errorCode: .formatOpenInput, avErrorCode: result)
         }
@@ -69,7 +83,7 @@ public class ThumbnailController {
         if videoAvgFrameRate.den == 0 || av_q2d(videoAvgFrameRate) == 0 {
             throw NSError(description: "Avg frame rate = 0, ignore")
         }
-        var codecContext = try videoStream.pointee.codecpar.pointee.createContext(options: nil)
+        let codecContext = try videoStream.pointee.codecpar.pointee.createContext(options: nil)
         defer {
             avcodec_close(codecContext)
             var codecContext: UnsafeMutablePointer<AVCodecContext>? = codecContext
@@ -77,6 +91,7 @@ public class ThumbnailController {
         }
         let thumbHeight = thumbWidth * codecContext.pointee.height / codecContext.pointee.width
         let reScale = VideoSwresample(dstWidth: thumbWidth, dstHeight: thumbHeight, isDovi: false)
+        defer { reScale.shutdown() }
 //        let duration = formatCtx.pointee.duration
         // 因为是针对视频流来进行seek。所以不能直接取formatCtx的duration
         let duration = av_rescale_q(formatCtx.pointee.duration,
@@ -100,6 +115,7 @@ public class ThumbnailController {
             }
             avcodec_flush_buffers(codecContext)
             while av_read_frame(formatCtx, &packet) >= 0 {
+                defer { av_packet_unref(&packet) }
                 if packet.stream_index == Int32(videoStreamIndex) {
                     if avcodec_send_packet(codecContext, &packet) < 0 {
                         break
@@ -125,8 +141,6 @@ public class ThumbnailController {
                 }
             }
         }
-        av_packet_unref(&packet)
-        reScale.shutdown()
         return thumbnails
     }
 }

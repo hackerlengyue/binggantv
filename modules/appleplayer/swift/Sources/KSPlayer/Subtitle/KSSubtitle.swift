@@ -190,7 +190,14 @@ public extension KSSubtitle {
         }
         let scanner = Scanner(string: subtitle)
         _ = scanner.scanCharacters(from: .controlCharacters)
-        let parse = KSOptions.subtitleParses.first { $0.canParse(scanner: scanner) }
+        let parse = KSOptions.subtitleParses.first {
+            let start = scanner.currentIndex
+            let skipped = scanner.charactersToBeSkipped
+            if $0.canParse(scanner: scanner) { return true }
+            scanner.currentIndex = start
+            scanner.charactersToBeSkipped = skipped
+            return false
+        }
         if let parse {
             parts = parse.parse(scanner: scanner)
             if parts.count == 0 {

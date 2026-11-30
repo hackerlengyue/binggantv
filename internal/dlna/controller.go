@@ -76,8 +76,14 @@ func ResolveCastURL(ctx context.Context, rawURL string, headers map[string]strin
 		warning = "增强投屏启动失败，已尝试使用原频道地址。"
 		if relay != nil {
 			lanURL, cleanup, relayErr := relay(ctx, rawURL, maps.Clone(headers))
-			_, urlErr := parseHTTPURL(lanURL)
+			relayURL, urlErr := parseHTTPURL(lanURL)
 			if relayErr == nil && urlErr == nil && ctx.Err() == nil {
+				if !dlnaHostAllowed(relayURL.Hostname(), false) {
+					if cleanup != nil {
+						cleanup()
+					}
+					return "", nil, "", errors.New("增强投屏中继未提供电视可访问的局域网地址")
+				}
 				if cleanup == nil {
 					cleanup = func() {}
 				}
@@ -448,7 +454,7 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 		return err
 	}
 	if c.isCurrent(id) && request.Err() == nil {
-		c.retire()
+		c.retire(id)
 	}
 	c.unlockCommands()
 	if err := request.Err(); err != nil {
@@ -518,16 +524,16 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 			res.release()
 			// Remove the cast-owned playlist entry when the cast never became
 			// active; a failed renderer start must not leave the entry behind.
-			c.deleteOpenHomeEntry(dev, openHomeEntry)
+			c.deleteOpenHomeEntry(id, dev, openHomeEntry)
 		}
 	}()
-	openHomeEntry, playbackTouched, err = c.connectRenderer(request, dev, address, title)
+	openHomeEntry, playbackTouched, err = c.connectRenderer(id, request, dev, address, title)
 	if err != nil {
 		// Only stop the device when this cast could have started or modified
 		// playback: a rejected OpenHome Insert must not interrupt the track the
 		// user is already playing.
-		if playbackTouched && !c.wasClosedAfter(id) {
-			c.stopDevice(dev)
+		if playbackTouched {
+			c.stopDevice(id, dev)
 		}
 		return err
 	}
@@ -537,9 +543,7 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 	forwardCancellation()
 	status.State = CastCasting
 	if err := c.activate(request, id, status, dev, res); err != nil {
-		if !c.wasClosedAfter(id) {
-			c.stopDevice(dev)
-		}
+		c.stopDevice(id, dev)
 		return err
 	}
 	cleanupRelay = nil
@@ -552,9 +556,9 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 // when the renderer tracks the URI directly. playbackTouched reports whether the
 // renderer may have started or modified playback, so a failed cast only stops a
 // device it could have disturbed.
-func (c *Controller) connectRenderer(ctx context.Context, dev Device, streamURL, title string) (entryID uint64, playbackTouched bool, err error) {
+func (c *Controller) connectRenderer(requestID uint64, ctx context.Context, dev Device, streamURL, title string) (entryID uint64, playbackTouched bool, err error) {
 	if dev.usesOpenHomePlaylist() {
-		return c.connectOpenHomeRenderer(ctx, dev, streamURL, title)
+		return c.connectOpenHomeRenderer(requestID, ctx, dev, streamURL, title)
 	}
 	if err := c.client.SetAVTransportURIWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), streamURL, title); err != nil {
 		// The renderer may have accepted the URI before failing; the existing
@@ -571,18 +575,18 @@ func (c *Controller) connectRenderer(ctx context.Context, dev Device, streamURL,
 // removes only the entry this cast inserted. When Insert itself is rejected the
 // renderer's playlist and playback are untouched, so playbackTouched stays false
 // and the caller must not stop the device.
-func (c *Controller) connectOpenHomeRenderer(ctx context.Context, dev Device, streamURL, title string) (uint64, bool, error) {
+func (c *Controller) connectOpenHomeRenderer(requestID uint64, ctx context.Context, dev Device, streamURL, title string) (uint64, bool, error) {
 	controlURL := dev.OpenHomePlaylistControlURL
 	entryID, err := c.client.OpenHomeInsert(ctx, controlURL, 0, streamURL, BuildDIDLLite(title, streamURL))
 	if err != nil {
 		return 0, false, err
 	}
 	if err := c.client.OpenHomeSeekID(ctx, controlURL, entryID); err != nil {
-		c.deleteOpenHomeEntry(dev, entryID)
+		c.deleteOpenHomeEntry(requestID, dev, entryID)
 		return 0, true, err
 	}
 	if err := c.client.OpenHomePlay(ctx, controlURL); err != nil {
-		c.deleteOpenHomeEntry(dev, entryID)
+		c.deleteOpenHomeEntry(requestID, dev, entryID)
 		return 0, true, err
 	}
 	return entryID, true, nil
@@ -590,12 +594,18 @@ func (c *Controller) connectOpenHomeRenderer(ctx context.Context, dev Device, st
 
 // deleteOpenHomeEntry removes a cast-owned OpenHome playlist entry best
 // effort. It uses its own bounded cleanup context because the command that
-// created the entry may already be canceled.
-func (c *Controller) deleteOpenHomeEntry(dev Device, entryID uint64) {
+// created the entry may already be canceled. requestID names the cast session
+// that owns the entry: once Close has ended that session the entry is left
+// alone, so shutdown never resurrects closeCtx or sends a late DeleteId SOAP
+// command to a renderer that is already being torn down locally.
+func (c *Controller) deleteOpenHomeEntry(requestID uint64, dev Device, entryID uint64) {
 	if entryID == 0 || !dev.usesOpenHomePlaylist() {
 		return
 	}
-	ctx, cancel := c.cleanupContext()
+	ctx, cancel, ok := c.cleanupContextFor(requestID)
+	if !ok {
+		return
+	}
 	defer cancel()
 	_ = c.client.OpenHomeDeleteID(ctx, dev.OpenHomePlaylistControlURL, entryID)
 }
@@ -644,6 +654,11 @@ func (c *Controller) Stop(ctx context.Context) (err error) {
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
 		return err
+	}
+	if c.closedAtID != 0 && c.castRequestID == c.closedAtID {
+		// Close already detached all sessions for this lifecycle.
+		c.mu.Unlock()
+		return nil
 	}
 	if stopping := c.stopping; stopping != nil {
 		c.mu.Unlock()
@@ -1009,17 +1024,18 @@ func (c *Controller) lifecycleCtxLocked() context.Context {
 	return c.closeCtx
 }
 
-func (c *Controller) cleanupContext() (context.Context, context.CancelFunc) {
-	c.mu.Lock()
-	lifecycleCtx := c.lifecycleCtxLocked()
-	c.mu.Unlock()
-	return context.WithTimeout(lifecycleCtx, cleanupTimeout)
-}
-
-func (c *Controller) wasClosedAfter(id uint64) bool {
+// cleanupContextFor returns a bounded cleanup context for work owned by
+// requestID. Close clears the lifecycle context and cancels admitted cleanup.
+// Rejecting earlier requests under the same lock prevents late cleanup from
+// recreating the context.
+func (c *Controller) cleanupContextFor(requestID uint64) (context.Context, context.CancelFunc, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.closedAtID >= id
+	if c.closedAtID >= requestID {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(c.lifecycleCtxLocked(), cleanupTimeout)
+	return ctx, cancel, true
 }
 
 func (c *Controller) claimPending(id uint64, key string, stopRelay func()) (*sessionResources, error) {
@@ -1086,8 +1102,11 @@ func (c *Controller) lockCommands(ctx context.Context) error {
 
 func (c *Controller) unlockCommands() { <-c.gate }
 
-func (c *Controller) retire() {
-	ctx, cancel := c.cleanupContext()
+func (c *Controller) retire(id uint64) {
+	ctx, cancel, ok := c.cleanupContextFor(id)
+	if !ok {
+		return
+	}
 	defer cancel()
 	_ = c.stopActive(ctx)
 }
@@ -1099,7 +1118,10 @@ func (c *Controller) retireStaleSession(id uint64) {
 	if !c.hasStaleSession(id) {
 		return
 	}
-	ctx, cancel := c.cleanupContext()
+	ctx, cancel, ok := c.cleanupContextFor(id)
+	if !ok {
+		return
+	}
 	defer cancel()
 	if err := c.lockCommands(ctx); err != nil {
 		return
@@ -1137,15 +1159,19 @@ func (c *Controller) stopActive(ctx context.Context) error {
 		defer current.closeRelay()
 		err := c.client.stopPlayback(ctx, current.device)
 		// The renderer's playlist is not ours to clear: remove only the entry
-		// this cast inserted.
-		c.deleteOpenHomeEntry(current.device, current.openHomeEntry())
+		// this cast inserted. Close() ends the session first and never sends a
+		// late DeleteId for it.
+		c.deleteOpenHomeEntry(current.requestID, current.device, current.openHomeEntry())
 		return err
 	}
 	return nil
 }
 
-func (c *Controller) stopDevice(dev Device) {
-	ctx, cancel := c.cleanupContext()
+func (c *Controller) stopDevice(id uint64, dev Device) {
+	ctx, cancel, ok := c.cleanupContextFor(id)
+	if !ok {
+		return
+	}
 	defer cancel()
 	_ = c.client.stopPlayback(ctx, dev)
 }
@@ -1304,11 +1330,14 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 				retired, onExternalStop := c.retireExternalStopLocked(monitor)
 				c.unlockCommands()
 				if retired {
-					// Drop the cast-owned OpenHome playlist entry as well: an
-					// external stop must not leave the renderer's playlist
-					// pointing at a local relay that is about to disappear.
-					c.deleteOpenHomeEntry(monitor.session.device, monitor.session.openHomeEntry())
+					// Close the local relay before the best-effort OpenHome
+					// cleanup: the entry removal talks to a renderer that may be
+					// unreachable, and the relay must not stay alive for the
+					// whole cleanup timeout. Dropping the cast-owned playlist
+					// entry afterwards keeps an external stop from leaving the
+					// renderer's playlist pointing at a relay that is gone.
 					monitor.session.closeRelay()
+					c.deleteOpenHomeEntry(monitor.requestID, monitor.session.device, monitor.session.openHomeEntry())
 					if onExternalStop != nil {
 						onExternalStop(monitor.requestID)
 					}

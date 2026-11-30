@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# package_linux.sh — build kankan as a Linux .deb, AppImage and portable tarball.
+# package_linux.sh — build binggantv as a Linux .deb, AppImage and portable tarball.
 #
 # The binary is always built with CGO_ENABLED=0 for static portability. The
-# AppDir follows the freedesktop layout (usr/bin/kankan), with optional
+# AppDir follows the freedesktop layout (usr/bin/binggantv), with optional
 # ffmpeg/ffprobe under usr/bin/bin so AppRun can put them on PATH, exactly
 # where the app's bundled-binary lookup expects them.
 #
@@ -32,10 +32,10 @@
 #                        /usr/lib/x86_64-linux-gnu/libmpv.so.2
 #
 # Output:
-#   dist/kankan-<version>-linux-<arch>.deb          (when dpkg-deb exists)
-#   dist/kankan-<version>-linux-<arch>.AppImage     (when appimagetool exists)
-#   dist/kankan-<version>-linux-<arch>.tar.gz       (always)
-#   dist/kankan-<version>-linux-<arch>.*.sha256
+#   dist/binggantv-<version>-linux-<arch>.deb          (when dpkg-deb exists)
+#   dist/binggantv-<version>-linux-<arch>.AppImage     (when appimagetool exists)
+#   dist/binggantv-<version>-linux-<arch>.tar.gz       (always)
+#   dist/binggantv-<version>-linux-<arch>.*.sha256
 #
 set -euo pipefail
 shopt -s nullglob
@@ -43,8 +43,8 @@ shopt -s nullglob
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-APP_NAME="kankan"
-VERSION=""
+APP_NAME="binggantv"
+VERSION="${VERSION:-}"
 ARCH="${ARCH:-amd64}"
 DIST_DIR=""
 WORK_DIR=""
@@ -93,6 +93,14 @@ load_manifest() {
 		VERSION="$(read_json_string version)"
 	fi
 	VERSION="${VERSION:-0.0.0}"
+	validate_version
+}
+
+# The version becomes part of artifact paths and the Debian control file.
+validate_version() {
+	local LC_ALL=C
+	[[ "$VERSION" =~ ^[0-9A-Za-z._+-]{1,32}$ ]] ||
+		die "VERSION '$VERSION' is invalid: use 1-32 characters of [0-9A-Za-z._+-]"
 }
 
 normalize_arch() {
@@ -232,14 +240,14 @@ write_desktop_file() {
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=kankan
+Name=饼干TV
 Comment=IPTV player with live channels, EPG and casting
-Exec=kankan %U
-Icon=kankan
+Exec=binggantv %U
+Icon=binggantv
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/kankan;
-StartupWMClass=kankan
+MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/binggantv;
+StartupWMClass=binggantv
 DESKTOP
 }
 
@@ -247,7 +255,7 @@ write_apprun() {
 	local path="$1"
 	cat >"$path" <<'APPRUN'
 #!/bin/sh
-# AppRun for kankan: put the bundled ffmpeg/ffprobe on PATH and the bundled
+# AppRun for binggantv: put the bundled ffmpeg/ffprobe on PATH and the bundled
 # libmpv on the loader's search path, then start the app.
 set -eu
 APPDIR="$(cd "$(dirname "$0")" && pwd)"
@@ -256,7 +264,7 @@ if [ -d "$APPDIR/usr/lib" ]; then
 	LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 	export LD_LIBRARY_PATH
 fi
-exec "$APPDIR/usr/bin/kankan" "$@"
+exec "$APPDIR/usr/bin/binggantv" "$@"
 APPRUN
 	chmod 0755 "$path"
 }
@@ -265,48 +273,52 @@ write_install_script() {
 	local path="$1"
 	cat >"$path" <<'INSTALL'
 #!/bin/sh
-# Install kankan for the current user under ~/.local (override with PREFIX).
+# Install binggantv for the current user under ~/.local (override with PREFIX).
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
-libdir="$prefix/lib/kankan"
+libdir="$prefix/lib/binggantv"
 bindir="$prefix/bin"
 
-mkdir -p "$libdir/bin" "$libdir/lib" "$bindir" "$prefix/share/applications" \
+mkdir -p "$libdir/bin" "$bindir" "$prefix/share/applications" \
 	"$prefix/share/icons/hicolor/256x256/apps"
-cp -f "$here/kankan" "$libdir/kankan"
-chmod 0755 "$libdir/kankan"
+cp -f "$here/binggantv" "$libdir/binggantv"
+chmod 0755 "$libdir/binggantv"
 if [ -d "$here/bin" ]; then
 	cp -R "$here/bin/." "$libdir/bin/"
 	chmod 0755 "$libdir/bin/"* 2>/dev/null || true
 fi
 # The player loads <exedir>/lib/libmpv.so.* before the system copy.
 if [ -d "$here/lib" ]; then
+	mkdir -p "$libdir/lib"
 	cp -R "$here/lib/." "$libdir/lib/"
+elif [ -d "$libdir/lib" ]; then
+	# Older installers created this directory even without a bundle.
+	rmdir "$libdir/lib" 2>/dev/null || true
 fi
-if [ -f "$here/kankan.png" ]; then
-	cp -f "$here/kankan.png" "$prefix/share/icons/hicolor/256x256/apps/kankan.png"
+if [ -f "$here/binggantv.png" ]; then
+	cp -f "$here/binggantv.png" "$prefix/share/icons/hicolor/256x256/apps/binggantv.png"
 fi
-if [ -f "$here/kankan.desktop" ]; then
-	sed "s|^Exec=kankan|Exec=$libdir/kankan|" "$here/kankan.desktop" \
-		> "$prefix/share/applications/kankan.desktop"
+if [ -f "$here/binggantv.desktop" ]; then
+	sed "s|^Exec=binggantv|Exec=$libdir/binggantv|" "$here/binggantv.desktop" \
+		> "$prefix/share/applications/binggantv.desktop"
 fi
 
-cat > "$bindir/kankan" <<EOF
+cat > "$bindir/binggantv" <<EOF
 #!/bin/sh
 PATH="$libdir/bin:\${PATH:-}"; export PATH
 if [ -d "$libdir/lib" ]; then
 	LD_LIBRARY_PATH="$libdir/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
 fi
-exec "$libdir/kankan" "\$@"
+exec "$libdir/binggantv" "\$@"
 EOF
-chmod 0755 "$bindir/kankan"
+chmod 0755 "$bindir/binggantv"
 
-echo "installed kankan to $libdir"
-echo "run: $bindir/kankan"
-if [ ! -d "$libdir/lib" ]; then
+echo "installed binggantv to $libdir"
+echo "run: $bindir/binggantv"
+if [ ! -d "$here/lib" ]; then
 	echo "note: libmpv is not bundled; install libmpv2 (Debian/Ubuntu: apt install libmpv2)"
-	echo "      for in-app playback, otherwise kankan falls back to other engines."
+	echo "      for in-app playback, otherwise binggantv falls back to other engines."
 fi
 INSTALL
 	chmod 0755 "$path"
@@ -315,7 +327,7 @@ INSTALL
 build_binary() {
 	local out="$1"
 	mkdir -p "$(dirname "$out")"
-	log "Building kankan $VERSION (linux/$ARCH)"
+	log "Building binggantv $VERSION (linux/$ARCH)"
 	CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build \
 		-trimpath -ldflags="-s -w" -o "$out" .
 }
@@ -329,7 +341,7 @@ stage_appdir() {
 		"$APPDIR/usr/share/applications" \
 		"$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
-	install -m 0755 "$binary" "$APPDIR/usr/bin/kankan"
+	install -m 0755 "$binary" "$APPDIR/usr/bin/binggantv"
 
 	if [[ -n "$FFMPEG_SRC" || -n "$FFPROBE_SRC" ]]; then
 		mkdir -p "$APPDIR/usr/bin/bin"
@@ -347,7 +359,7 @@ stage_appdir() {
 
 	# libmpv goes to the freedesktop location (usr/lib) and is linked from
 	# usr/bin/lib, the second place the player looks, so it loads whether it
-	# is started through AppRun or as usr/bin/kankan directly.
+	# is started through AppRun or as usr/bin/binggantv directly.
 	if [[ -n "$LIBMPV_SRC" ]]; then
 		mkdir -p "$APPDIR/usr/lib"
 		install -m 0644 "$LIBMPV_SRC" "$APPDIR/usr/lib/$LIBMPV_SONAME"
@@ -359,15 +371,15 @@ stage_appdir() {
 	fi
 
 	if [[ -f "$icon" ]]; then
-		install -m 0644 "$icon" "$APPDIR/kankan.png"
-		install -m 0644 "$icon" "$APPDIR/usr/share/icons/hicolor/256x256/apps/kankan.png"
-		ln -sf kankan.png "$APPDIR/.DirIcon"
+		install -m 0644 "$icon" "$APPDIR/binggantv.png"
+		install -m 0644 "$icon" "$APPDIR/usr/share/icons/hicolor/256x256/apps/binggantv.png"
+		ln -sf binggantv.png "$APPDIR/.DirIcon"
 	else
 		warn "resources/icon.png is missing; the AppImage will have no icon"
 	fi
 
-	write_desktop_file "$APPDIR/kankan.desktop"
-	install -m 0644 "$APPDIR/kankan.desktop" "$APPDIR/usr/share/applications/kankan.desktop"
+	write_desktop_file "$APPDIR/binggantv.desktop"
+	install -m 0644 "$APPDIR/binggantv.desktop" "$APPDIR/usr/share/applications/binggantv.desktop"
 	write_apprun "$APPDIR/AppRun"
 }
 
@@ -419,14 +431,14 @@ check_bundle_closure() {
 create_tarball() {
 	local binary="$1"
 	local version="$2"
-	local stage="$WORK_DIR/kankan-$version-linux-$ARCH"
-	local tarball="$DIST_DIR/kankan-$version-linux-$ARCH.tar.gz"
+	local stage="$WORK_DIR/binggantv-$version-linux-$ARCH"
+	local tarball="$DIST_DIR/binggantv-$version-linux-$ARCH.tar.gz"
 	local icon="$ROOT/resources/icon.png"
 
 	log "Staging tarball: $tarball"
 	rm -rf "$stage"
 	mkdir -p "$stage"
-	install -m 0755 "$binary" "$stage/kankan"
+	install -m 0755 "$binary" "$stage/binggantv"
 
 	if [[ -d "$APPDIR/usr/bin/bin" ]]; then
 		cp -R "$APPDIR/usr/bin/bin" "$stage/bin"
@@ -437,9 +449,9 @@ create_tarball() {
 		link_libmpv_aliases "$stage/lib"
 	fi
 	if [[ -f "$icon" ]]; then
-		install -m 0644 "$icon" "$stage/kankan.png"
+		install -m 0644 "$icon" "$stage/binggantv.png"
 	fi
-	write_desktop_file "$stage/kankan.desktop"
+	write_desktop_file "$stage/binggantv.desktop"
 	write_install_script "$stage/install.sh"
 
 	tar -C "$WORK_DIR" -czf "$tarball" "$(basename "$stage")"
@@ -447,7 +459,7 @@ create_tarball() {
 }
 
 create_appimage() {
-	local appimage="$DIST_DIR/kankan-$VERSION-linux-$ARCH.AppImage"
+	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
 
 	if ! command -v appimagetool >/dev/null 2>&1; then
 		warn "appimagetool is not installed; skipping the .AppImage (the .tar.gz is still produced)"
@@ -465,12 +477,12 @@ create_appimage() {
 
 # create_deb builds a Debian package when dpkg-deb is available (it is not on
 # macOS, where the tarball and AppImage are still produced). The layout mirrors
-# install.sh, under /usr/lib/kankan, so the player finds a bundled libmpv at
-# <exedir>/lib. libmpv is a Recommends, never a Depends: kankan runs without
+# install.sh, under /usr/lib/binggantv, so the player finds a bundled libmpv at
+# <exedir>/lib. libmpv is a Recommends, never a Depends: binggantv runs without
 # it and falls back to its other engines, so installing must never fail on a
 # distro whose libmpv is named or packaged differently.
 create_deb() {
-	local deb="$DIST_DIR/kankan-$VERSION-linux-$ARCH.deb"
+	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
 	local stage="$WORK_DIR/deb"
 	local size
 
@@ -481,59 +493,59 @@ create_deb() {
 
 	log "Creating Debian package: $deb"
 	rm -rf "$stage"
-	mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/lib/kankan" \
+	mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/lib/binggantv" \
 		"$stage/usr/share/applications" \
 		"$stage/usr/share/icons/hicolor/256x256/apps"
 
-	install -m 0755 "$WORK_DIR/kankan" "$stage/usr/lib/kankan/kankan"
+	install -m 0755 "$WORK_DIR/binggantv" "$stage/usr/lib/binggantv/binggantv"
 
 	if [[ -n "$LIBMPV_SRC" ]]; then
-		mkdir -p "$stage/usr/lib/kankan/lib"
-		install -m 0644 "$LIBMPV_SRC" "$stage/usr/lib/kankan/lib/$LIBMPV_SONAME"
-		link_libmpv_aliases "$stage/usr/lib/kankan/lib"
+		mkdir -p "$stage/usr/lib/binggantv/lib"
+		install -m 0644 "$LIBMPV_SRC" "$stage/usr/lib/binggantv/lib/$LIBMPV_SONAME"
+		link_libmpv_aliases "$stage/usr/lib/binggantv/lib"
 	fi
 	if [[ -n "$FFMPEG_SRC" || -n "$FFPROBE_SRC" ]]; then
-		mkdir -p "$stage/usr/lib/kankan/bin"
+		mkdir -p "$stage/usr/lib/binggantv/bin"
 		if [[ -n "$FFMPEG_SRC" ]]; then
-			install -m 0755 "$FFMPEG_SRC" "$stage/usr/lib/kankan/bin/ffmpeg"
+			install -m 0755 "$FFMPEG_SRC" "$stage/usr/lib/binggantv/bin/ffmpeg"
 		fi
 		if [[ -n "$FFPROBE_SRC" ]]; then
-			install -m 0755 "$FFPROBE_SRC" "$stage/usr/lib/kankan/bin/ffprobe"
+			install -m 0755 "$FFPROBE_SRC" "$stage/usr/lib/binggantv/bin/ffprobe"
 		fi
 	fi
 
-	cat >"$stage/usr/bin/kankan" <<'WRAPPER'
+	cat >"$stage/usr/bin/binggantv" <<'WRAPPER'
 #!/bin/sh
-here="/usr/lib/kankan"
+here="/usr/lib/binggantv"
 PATH="$here/bin:${PATH:-}"; export PATH
 if [ -d "$here/lib" ]; then
 	LD_LIBRARY_PATH="$here/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
 fi
-exec "$here/kankan" "$@"
+exec "$here/binggantv" "$@"
 WRAPPER
-	chmod 0755 "$stage/usr/bin/kankan"
+	chmod 0755 "$stage/usr/bin/binggantv"
 
 	if [[ -f "$ROOT/resources/icon.png" ]]; then
 		install -m 0644 "$ROOT/resources/icon.png" \
-			"$stage/usr/share/icons/hicolor/256x256/apps/kankan.png"
+			"$stage/usr/share/icons/hicolor/256x256/apps/binggantv.png"
 	fi
-	write_desktop_file "$stage/usr/share/applications/kankan.desktop"
+	write_desktop_file "$stage/usr/share/applications/binggantv.desktop"
 
 	size="$(du -sk "$stage" | awk '{print $1}')"
 	cat >"$stage/DEBIAN/control" <<CONTROL
-Package: kankan
+Package: binggantv
 Version: $VERSION
 Architecture: $ARCH
-Maintainer: kankan <kankan@localhost>
+Maintainer: binggantv <binggantv@localhost>
 Installed-Size: $size
 Section: video
 Priority: optional
 Recommends: libmpv2 | libmpv1
 Suggests: ffmpeg
 Description: IPTV player with live channels, EPG and casting
- kankan plays M3U/M3U8 IPTV playlists with EPG, channel management and
+ binggantv plays M3U/M3U8 IPTV playlists with EPG, channel management and
  casting. The in-process libmpv backend drives playback when libmpv is
- installed; without it kankan falls back to its other playback engines.
+ installed; without it binggantv falls back to its other playback engines.
 CONTROL
 
 	if ! dpkg-deb --root-owner-group -Zxz --build "$stage" "$deb" >/dev/null 2>&1; then
@@ -558,14 +570,14 @@ write_checksum() {
 }
 
 print_plan() {
-	local tarball="$DIST_DIR/kankan-$VERSION-linux-$ARCH.tar.gz"
-	local appimage="$DIST_DIR/kankan-$VERSION-linux-$ARCH.AppImage"
-	local deb="$DIST_DIR/kankan-$VERSION-linux-$ARCH.deb"
+	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
+	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
+	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
 
 	log "Dry run: $APP_NAME $VERSION (Linux $ARCH)"
-	log "Would build with: CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags=\"-s -w\" -o $WORK_DIR/kankan ."
+	log "Would build with: CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags=\"-s -w\" -o $WORK_DIR/binggantv ."
 	log "Would stage AppDir at: $APPDIR"
-	log "  usr/bin/kankan"
+	log "  usr/bin/binggantv"
 	if [[ -n "$FFMPEG_SRC" ]]; then
 		log "  usr/bin/bin/ffmpeg  (from $FFMPEG_SRC)"
 	else
@@ -583,8 +595,8 @@ print_plan() {
 	else
 		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
 	fi
-	log "  kankan.desktop (MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/kankan;)"
-	log "  kankan.png, .DirIcon, AppRun"
+	log "  binggantv.desktop (MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/binggantv;)"
+	log "  binggantv.png, .DirIcon, AppRun"
 	log "Would check the library closure of the AppDir with ldd (warnings only)"
 	log "Would always create: $tarball (with install.sh)"
 	if command -v appimagetool >/dev/null 2>&1; then
@@ -610,7 +622,7 @@ main() {
 	DIST_DIR="${OUTPUT_DIR:-$ROOT/dist}"
 	WORK_DIR="$ROOT/build/package-linux-$ARCH"
 	APPDIR="$WORK_DIR/AppDir"
-	local binary="$WORK_DIR/kankan"
+	local binary="$WORK_DIR/binggantv"
 	local artifacts=()
 
 	if ((DRY_RUN)); then
@@ -618,13 +630,19 @@ main() {
 		return 0
 	fi
 
-	mkdir -p "$DIST_DIR" "$WORK_DIR"
+	mkdir -p "$DIST_DIR"
+	# Keep the staging root private without changing modes inside the packages.
+	(umask 077; mkdir -p "$WORK_DIR")
+	[[ ! -L "$WORK_DIR" && -O "$WORK_DIR" ]] || die "unsafe staging directory: $WORK_DIR"
+	chmod 0700 "$WORK_DIR"
+	umask 022
+
 	build_binary "$binary"
 	stage_appdir "$binary"
 	check_bundle_closure "$APPDIR"
 
-	local tarball="$DIST_DIR/kankan-$VERSION-linux-$ARCH.tar.gz"
-	local appimage="$DIST_DIR/kankan-$VERSION-linux-$ARCH.AppImage"
+	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
+	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
 	create_tarball "$binary" "$VERSION" >/dev/null
 	artifacts+=("$tarball")
 
@@ -648,7 +666,7 @@ main() {
 
 	if command -v dpkg-deb >/dev/null 2>&1; then
 		create_deb >/dev/null
-		artifacts+=("$DIST_DIR/kankan-$VERSION-linux-$ARCH.deb")
+		artifacts+=("$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb")
 	fi
 
 	for artifact in "${artifacts[@]}"; do

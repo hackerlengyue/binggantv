@@ -74,7 +74,7 @@ func startLinuxDesktopIdleHolder(cat string) sleepHolder {
 	if bin, err := externalLookPath("gnome-session-inhibit"); err == nil && bin != "" {
 		if h, err := startLinuxStdinPipeHolder(bin,
 			"--inhibit", "idle",
-			"--app-id", "kankan",
+			"--app-id", "binggantv",
 			"--reason", "Playing media",
 			cat,
 		); err == nil && h != nil {
@@ -115,7 +115,7 @@ func startLinuxSleepHolder() (sleepHolder, error) {
 		h, err := startLinuxStdinPipeHolder(bin,
 			"--what=idle:sleep",
 			"--mode=block",
-			"--who=kankan",
+			"--who=binggantv",
 			"--why=Playing media",
 			cat,
 		)

@@ -120,6 +120,7 @@ public protocol MediaPlayerTrack: AnyObject, CustomStringConvertible {
     var languageCode: String? { get }
     var mediaType: AVFoundation.AVMediaType { get }
     var nominalFrameRate: Float { get set }
+    var naturalSize: CGSize { get }
     var bitRate: Int64 { get }
     var bitDepth: Int32 { get }
     var isEnabled: Bool { get set }
@@ -208,7 +209,7 @@ public extension MediaPlayerTrack {
     }
 
     var colorSpace: CGColorSpace? {
-        KSOptions.colorSpace(ycbcrMatrix: yCbCrMatrix as CFString?, transferFunction: transferFunction as CFString?)
+        KSOptions.colorSpace(ycbcrMatrix: yCbCrMatrix as CFString?, transferFunction: transferFunction as CFString?, colorPrimaries: colorPrimaries as CFString?)
     }
 
     var mediaSubType: CMFormatDescription.MediaSubType {

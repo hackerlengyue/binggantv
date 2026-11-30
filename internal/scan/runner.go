@@ -16,9 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kankan/internal/model"
-	"kankan/internal/netx"
-	"kankan/internal/source"
+	"binggantv/internal/model"
+	"binggantv/internal/netx"
+	"binggantv/internal/source"
 )
 
 // Config defines the candidates, worker limits, and connection options for a scan.
@@ -153,16 +153,20 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 			Detail: fmt.Sprintf("unsupported scan mode %q", cfg.Mode),
 		}
 	}
-	// Reject invalid User-Agent expressions before any worker launches (APTV
-	// Ch. 9.2 & 14.2). A header-supplied User-Agent overrides Config.UserAgent at
-	// request time, so the effective UA is what must be valid.
-	effectiveUA := effectiveScanUserAgent(cfg.UserAgent, cfg.Headers)
-	if err := netx.ValidateUAExpr(effectiveUA); err != nil {
-		return nil, PhaseIdle, &ConfigurationError{
-			Reason: ConfigurationReasonInvalidUserAgent,
-			Detail: fmt.Sprintf("invalid scan user agent: %v", err),
-			Err:    err,
+	// Evaluate the effective User-Agent once for the scan. Keep its template in
+	// results so channels can resolve their own UA when opened.
+	effectiveUA, uaHeader := effectiveScanUserAgent(cfg.UserAgent, cfg.Headers)
+	wireUA := effectiveUA
+	if netx.HasUAExpressionSyntax(effectiveUA) {
+		resolved, err := netx.EvaluateUAExpr(effectiveUA, nil, netx.DefaultMaxUAOutputLen)
+		if err != nil {
+			return nil, PhaseIdle, &ConfigurationError{
+				Reason: ConfigurationReasonInvalidUserAgent,
+				Detail: fmt.Sprintf("invalid scan user agent: %v", err),
+				Err:    err,
+			}
 		}
+		wireUA = resolved
 	}
 	candidates, err := ExpandTemplate(cfg.Template, cfg.MaxCandidates)
 	if err != nil {
@@ -190,6 +194,9 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		}
 	}
 	cfg.Headers = maps.Clone(cfg.Headers)
+	if uaHeader != "" && wireUA != effectiveUA {
+		cfg.Headers[uaHeader] = wireUA
+	}
 
 	// Resolve the proxy policy before any worker starts. A caller-supplied client owns its
 	// own policy, but a nil client must never reach the origin directly via http.DefaultClient
@@ -201,6 +208,17 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		}
 		cfg.Client = client
 		defer client.CloseIdleConnections()
+	}
+	// Share one guarded transport across public probes. HTTPProbe applies the
+	// per-request redirect policy. Local/LAN probes keep the original transport.
+	var publicProbeClient *http.Client
+	if cfg.Mode == ModeHTTP && slices.ContainsFunc(streamURLs, func(u *url.URL) bool {
+		return !source.IsRestrictedMediaHost(u.Hostname())
+	}) {
+		publicProbeClient = source.WithRestrictedDialGuard(cfg.Client)
+		if !source.IsRestrictedDialGuarded(cfg.Client) && source.IsRestrictedDialGuarded(publicProbeClient) {
+			defer publicProbeClient.CloseIdleConnections()
+		}
 	}
 	probeProxy := cfg.ProxyURL
 	if cfg.Mode == ModeEnhanced && strings.TrimSpace(cfg.ProxyURL) != "" {
@@ -232,9 +250,13 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 				var meta ProbeMetadata
 				var err error
 				if cfg.Mode == ModeHTTP {
-					meta, err = HTTPProbe(probeCtx, cfg.Client, candidates[i].URL, cfg.UserAgent, cfg.Headers)
+					probeOn := cfg.Client
+					if !source.IsRestrictedMediaHost(streamURLs[i].Hostname()) {
+						probeOn = publicProbeClient
+					}
+					meta, err = HTTPProbe(probeCtx, probeOn, candidates[i].URL, wireUA, cfg.Headers)
 				} else {
-					meta, err = probeMediaWithScanOptions(probeCtx, ffprobe, streamURLs[i], cfg.UserAgent, cfg.Headers, scanProbeOptions{
+					meta, err = probeMediaWithScanOptions(probeCtx, ffprobe, streamURLs[i], wireUA, cfg.Headers, scanProbeOptions{
 						proxyURL:           probeProxy,
 						disableSystemProxy: cfg.DisableSystemProxy,
 						rtspOverTCP:        cfg.RTSPOverTCP,
@@ -389,14 +411,14 @@ func ResultsToChannels(results []Result, groupTitle string, minHeight int) []mod
 	return channels
 }
 
-func effectiveScanUserAgent(userAgent string, headers map[string]string) string {
-	ua := strings.TrimSpace(userAgent)
+func effectiveScanUserAgent(userAgent string, headers map[string]string) (ua, header string) {
+	ua = strings.TrimSpace(userAgent)
+	// ApplyHeaders sorts raw header keys, so the last matching key wins.
 	for k, v := range headers {
-		if strings.EqualFold(strings.TrimSpace(k), "User-Agent") {
-			if hv := strings.TrimSpace(v); hv != "" {
-				ua = hv
-			}
+		if k > header && strings.EqualFold(strings.TrimSpace(k), "User-Agent") {
+			header = k
+			ua = strings.TrimSpace(v)
 		}
 	}
-	return ua
+	return ua, header
 }

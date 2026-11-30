@@ -18,7 +18,9 @@ const (
 	ErrUAEmptyCharacterClass   UAExprErrorKind = "emptyCharacterClass"
 	ErrUAInvalidCharacterRange UAExprErrorKind = "invalidCharacterRange"
 	ErrUAInvalidRepetition     UAExprErrorKind = "invalidRepetition"
+	ErrUAInputTooLong          UAExprErrorKind = "inputTooLong"
 	ErrUAOutputTooLong         UAExprErrorKind = "outputTooLong"
+	ErrUAEvalBudgetExceeded    UAExprErrorKind = "evalBudgetExceeded"
 )
 
 // UAExprError is a typed error returned when parsing or evaluating a UA random expression.
@@ -40,9 +42,36 @@ func (e *UAExprError) Error() string {
 // DefaultMaxUAOutputLen bounds catastrophic expansion in User-Agent expressions.
 const DefaultMaxUAOutputLen = 512
 
+// maxUAExprInputBytes bounds parser work and allocations before building the AST.
+const maxUAExprInputBytes = 4096
+
+const maxUACharClassRunes = 64
+
+// DefaultMaxUAEvalSteps bounds total AST evaluation steps across a single UA expression
+// so nested repetitions of empty or low-output subexpressions cannot hang the caller.
+const DefaultMaxUAEvalSteps = 4096
+
+type uaEvalState struct {
+	rng       *rand.Rand
+	maxLen    int
+	stepsLeft *int
+}
+
+func (st *uaEvalState) step() error {
+	if st.stepsLeft == nil {
+		return nil
+	}
+	if *st.stepsLeft <= 0 {
+		return &UAExprError{Kind: ErrUAEvalBudgetExceeded, Detail: "UA 表达式求值步数超过上限"}
+	}
+	*st.stepsLeft--
+	return nil
+}
+
 // UAExprNode is an AST node of APTV's User-Agent random expression language.
 type UAExprNode interface {
-	eval(rng *rand.Rand, out *strings.Builder, maxLen int) error
+	eval(st *uaEvalState, out *strings.Builder) error
+	alwaysEmpty() bool
 }
 
 type literalNode struct{ text string }
@@ -57,51 +86,101 @@ type repNode struct {
 type randomTokenNode struct{ length int }
 type shuffleNode struct{ inner UAExprNode }
 
-func (n literalNode) eval(_ *rand.Rand, out *strings.Builder, maxLen int) error {
-	if out.Len()+len(n.text) > maxLen {
-		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", maxLen)}
+func (n literalNode) alwaysEmpty() bool { return len(n.text) == 0 }
+
+func (n literalNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
+	if out.Len()+len(n.text) > st.maxLen {
+		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", st.maxLen)}
 	}
 	out.WriteString(n.text)
 	return nil
 }
 
-func (n charClassNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
+func (n charClassNode) alwaysEmpty() bool { return false }
+
+func (n charClassNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
 	if len(n.chars) == 0 {
 		return &UAExprError{Kind: ErrUAEmptyCharacterClass, Detail: "空字符类 []"}
 	}
-	r := n.chars[rng.IntN(len(n.chars))]
+	r := n.chars[st.rng.IntN(len(n.chars))]
 	s := string(r)
-	if out.Len()+len(s) > maxLen {
-		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", maxLen)}
+	if out.Len()+len(s) > st.maxLen {
+		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", st.maxLen)}
 	}
 	out.WriteString(s)
 	return nil
 }
 
-func (n seqNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
+func (n seqNode) alwaysEmpty() bool {
 	for _, it := range n.items {
-		if err := it.eval(rng, out, maxLen); err != nil {
+		if !it.alwaysEmpty() {
+			return false
+		}
+	}
+	return true
+}
+
+func (n seqNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
+	for _, it := range n.items {
+		if err := it.eval(st, out); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (n altNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
+func (n altNode) alwaysEmpty() bool {
+	if len(n.branches) == 0 {
+		return false
+	}
+	for _, b := range n.branches {
+		if !b.alwaysEmpty() {
+			return false
+		}
+	}
+	return true
+}
+
+func (n altNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
 	if len(n.branches) == 0 {
 		return &UAExprError{Kind: ErrUAEmptyAlternative, Detail: "空候选分支"}
 	}
-	pick := n.branches[rng.IntN(len(n.branches))]
-	return pick.eval(rng, out, maxLen)
+	pick := n.branches[st.rng.IntN(len(n.branches))]
+	return pick.eval(st, out)
 }
 
-func (n repNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
+func (n repNode) alwaysEmpty() bool {
+	return n.max <= 0 || n.inner.alwaysEmpty()
+}
+
+func (n repNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
 	count := n.min
 	if n.max > n.min {
-		count += rng.IntN(n.max - n.min + 1)
+		count += st.rng.IntN(n.max - n.min + 1)
+	}
+	if count <= 0 || n.inner.alwaysEmpty() {
+		return nil
 	}
 	for range count {
-		if err := n.inner.eval(rng, out, maxLen); err != nil {
+		if err := st.step(); err != nil {
+			return err
+		}
+		if err := n.inner.eval(st, out); err != nil {
 			return err
 		}
 	}
@@ -112,29 +191,48 @@ func (n repNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
 // produces a field of random digits, not hexadecimal characters.
 const randomTokenAlphabet = "0123456789"
 
-func (n randomTokenNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
-	if out.Len()+n.length > maxLen {
-		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", maxLen)}
+func (n randomTokenNode) alwaysEmpty() bool { return n.length <= 0 }
+
+func (n randomTokenNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
+	if out.Len()+n.length > st.maxLen {
+		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", st.maxLen)}
 	}
 	for range n.length {
-		out.WriteByte(randomTokenAlphabet[rng.IntN(len(randomTokenAlphabet))])
+		out.WriteByte(randomTokenAlphabet[st.rng.IntN(len(randomTokenAlphabet))])
 	}
 	return nil
 }
 
-func (n shuffleNode) eval(rng *rand.Rand, out *strings.Builder, maxLen int) error {
+func (n shuffleNode) alwaysEmpty() bool { return n.inner.alwaysEmpty() }
+
+func (n shuffleNode) eval(st *uaEvalState, out *strings.Builder) error {
+	if err := st.step(); err != nil {
+		return err
+	}
+	remaining := st.maxLen - out.Len()
+	if remaining < 0 {
+		remaining = 0
+	}
+	subState := uaEvalState{
+		rng:       st.rng,
+		maxLen:    remaining,
+		stepsLeft: st.stepsLeft,
+	}
 	var tmp strings.Builder
-	if err := n.inner.eval(rng, &tmp, maxLen); err != nil {
+	if err := n.inner.eval(&subState, &tmp); err != nil {
 		return err
 	}
 	runes := []rune(tmp.String())
 	for i := len(runes) - 1; i > 0; i-- {
-		j := rng.IntN(i + 1)
+		j := st.rng.IntN(i + 1)
 		runes[i], runes[j] = runes[j], runes[i]
 	}
 	s := string(runes)
-	if out.Len()+len(s) > maxLen {
-		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", maxLen)}
+	if out.Len()+len(s) > st.maxLen {
+		return &UAExprError{Kind: ErrUAOutputTooLong, Detail: fmt.Sprintf("展开结果超过上限 %d 字节", st.maxLen)}
 	}
 	out.WriteString(s)
 	return nil
@@ -162,10 +260,20 @@ func HasUAExpressionSyntax(raw string) bool {
 	if strings.Contains(raw, "RANDOM") || strings.Contains(raw, "SHUFFLE") {
 		return true
 	}
-	runes := []rune(raw)
-	escaped := false
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
+	escaped, inBracket := false, false
+	var bodyLen int
+	var metadata, operatorInBracket bool
+	for _, r := range raw {
+		if inBracket && !escaped && r == ']' {
+			if !metadata && bodyLen <= maxUACharClassRunes {
+				return true
+			}
+			inBracket = false
+			continue
+		}
+		if inBracket {
+			bodyLen++
+		}
 		if escaped {
 			escaped = false
 			continue
@@ -174,18 +282,26 @@ func HasUAExpressionSyntax(raw string) bool {
 			escaped = true
 			continue
 		}
-		switch r {
-		case '{', '|':
+		switch {
+		case inBracket:
+			metadata = metadata || uaMetadataSeparator(r)
+			operatorInBracket = operatorInBracket || r == '{' || r == '|'
+		case r == '[':
+			inBracket = true
+			bodyLen, metadata, operatorInBracket = 0, false, false
+		case r == '{' || r == '|':
 			return true
-		case '[':
-			isClass, closeIdx := looksLikeUACharClass(runes, i)
-			if isClass {
-				return true
-			}
-			if closeIdx > i {
-				i = closeIdx
-			}
 		}
+	}
+	// Without a closing bracket, '[' is literal and the remaining operators
+	// still count. Closed metadata brackets hide their contents.
+	return inBracket && operatorInBracket
+}
+
+func uaMetadataSeparator(r rune) bool {
+	switch r {
+	case '/', ';', ':', '=', ',', ' ', '\t', '\r', '\n', '[', '(', ')':
+		return true
 	}
 	return false
 }
@@ -211,22 +327,13 @@ func looksLikeUACharClass(runes []rune, openIdx int) (bool, int) {
 			closeIdx = j
 			break
 		}
-		switch r {
-		case '/', ';', ':', '=', ',', ' ', '\t', '\r', '\n', '[', '(', ')':
-			hasMetadataSep = true
-		}
+		hasMetadataSep = hasMetadataSep || uaMetadataSeparator(r)
 	}
 	if closeIdx < 0 {
 		return false, openIdx
 	}
 	bodyLen := closeIdx - openIdx - 1
-	if bodyLen == 0 {
-		return true, closeIdx
-	}
-	if hasMetadataSep || bodyLen > 64 {
-		return false, closeIdx
-	}
-	return true, closeIdx
+	return !hasMetadataSep && bodyLen <= maxUACharClassRunes, closeIdx
 }
 
 type uaParser struct {
@@ -236,12 +343,16 @@ type uaParser struct {
 	// literalParenDepth counts '(' characters preserved as UA text (rather than
 	// parsed as expression groups) whose matching ')' has not been emitted yet.
 	literalParenDepth int
+	noClosingBracket  bool
 }
 
 const maxUAParseDepth = 32
 
 // ParseUAExpr parses an APTV User-Agent random expression into an AST.
 func ParseUAExpr(expr string) (UAExprNode, error) {
+	if len(expr) > maxUAExprInputBytes {
+		return nil, &UAExprError{Kind: ErrUAInputTooLong, Detail: fmt.Sprintf("输入超过上限 %d 字节", maxUAExprInputBytes)}
+	}
 	p := &uaParser{runes: []rune(expr)}
 	node, err := p.parseAlternation(false)
 	if err != nil {
@@ -320,18 +431,47 @@ func (p *uaParser) parseSequence(inGroup bool) (UAExprNode, error) {
 	return seqNode{items: items}, nil
 }
 
+// parseGroupBody parses the alternation inside a grouping '(' or 'SHUFFLE('.
+//
+// Literal parentheses belong to the enclosing literal span only: an expression
+// group opened before that span was closed must not let its own ')' be consumed
+// as literal UA text. For example "Mozilla/5.0 (iPhone; CPU iPhone OS
+// (16_0|17_0) like Mac OS X)" preserves the outer span as text and still reads
+// the inner "(16_0|17_0)" as an expression group, so the counter is parked for
+// the duration of the nested parse and restored on both the success and error
+// paths. Without the reset the inner ')' is emitted as a character and the
+// generated User-Agent is truncated mid-token.
+func (p *uaParser) parseGroupBody() (UAExprNode, error) {
+	savedLit := p.literalParenDepth
+	if p.depth+savedLit >= maxUAParseDepth {
+		return nil, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
+	}
+	// Keep the enclosing literal spans in the nesting budget while their
+	// closing parentheses belong to the outer parse.
+	p.depth += savedLit + 1
+	p.literalParenDepth = 0
+	inner, err := p.parseAlternation(true)
+	p.literalParenDepth = savedLit
+	p.depth -= savedLit + 1
+	return inner, err
+}
+
 // literalParenSpan reports whether the parenthesised span starting at openIdx
 // ('(') must be preserved as literal UA text instead of parsed as an expression
 // group. APTV Ch. 6.3 treats "(...)" as grouping only when the span carries a
-// top-level '|' alternative or is immediately followed by a quantifier
-// ({n,m}, '?', '+' or '*'); otherwise a browser UA such as
+// top-level '|' alternative or is immediately followed by a repetition
+// ({n,m}); otherwise a browser UA such as
 // "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome" keeps its literal
-// parentheses. A span without a matching ')' is never literal, so an unbalanced
-// '(' keeps reporting the historical missing-')' syntax error.
+// parentheses. '?', '+' and '*' are never parsed as quantifiers, so a span
+// followed by one of them (e.g. "App (beta)? [0-9]") is literal text too and
+// those characters are emitted as themselves. A span without a matching ')' is
+// never literal, so an unbalanced '(' keeps reporting the historical
+// missing-')' syntax error.
 func literalParenSpan(runes []rune, openIdx int) bool {
 	depth := 0
 	escaped := false
 	hasTopLevelPipe := false
+	noClosingBracket := false
 	closeIdx := -1
 	for i := openIdx; i < len(runes) && closeIdx < 0; i++ {
 		r := runes[i]
@@ -344,6 +484,15 @@ func literalParenSpan(runes []rune, openIdx int) bool {
 			continue
 		}
 		switch r {
+		case '[':
+			if !noClosingBracket {
+				// The parser consumes a closed bracket span as a single atom.
+				if _, end := looksLikeUACharClass(runes, i); end > i {
+					i = end
+				} else {
+					noClosingBracket = true
+				}
+			}
 		case '(':
 			depth++
 		case ')':
@@ -360,11 +509,9 @@ func literalParenSpan(runes []rune, openIdx int) bool {
 	if closeIdx < 0 || hasTopLevelPipe {
 		return false
 	}
-	if closeIdx+1 < len(runes) {
-		switch runes[closeIdx+1] {
-		case '{', '?', '+', '*':
-			return false
-		}
+	if closeIdx+1 < len(runes) && runes[closeIdx+1] == '{' {
+		// '{' is the only repetition syntax parseSequence attaches to an atom.
+		return false
 	}
 	return true
 }
@@ -381,27 +528,20 @@ func (p *uaParser) parseAtom() (UAExprNode, error) {
 		p.pos++
 		return literalNode{text: lit}, nil
 	case '(':
+		if p.depth+p.literalParenDepth >= maxUAParseDepth {
+			return nil, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
+		}
 		if literalParenSpan(p.runes, p.pos) {
 			// Standard browser UAs are full of literal parentheses, for example
 			// "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)". APTV only gives
 			// "(...)" grouping semantics to spans with a top-level alternative or
 			// a trailing quantifier, so every other span is copied through as text.
-			// Literal nesting shares the parser depth cap so deeply nested spans
-			// cannot make the matching-paren scan quadratic.
-			if p.literalParenDepth >= maxUAParseDepth {
-				return nil, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
-			}
 			p.pos++
 			p.literalParenDepth++
 			return literalNode{text: "("}, nil
 		}
-		p.depth++
-		if p.depth > maxUAParseDepth {
-			return nil, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
-		}
 		p.pos++
-		inner, err := p.parseAlternation(true)
-		p.depth--
+		inner, err := p.parseGroupBody()
 		if err != nil {
 			return nil, err
 		}
@@ -411,17 +551,20 @@ func (p *uaParser) parseAtom() (UAExprNode, error) {
 		p.pos++
 		return inner, nil
 	case '[':
-		isClass, closeIdx := looksLikeUACharClass(p.runes, p.pos)
-		if !isClass {
+		if !p.noClosingBracket {
+			isClass, closeIdx := looksLikeUACharClass(p.runes, p.pos)
+			if isClass {
+				return p.parseCharClass()
+			}
 			if closeIdx > p.pos {
 				lit := string(p.runes[p.pos : closeIdx+1])
 				p.pos = closeIdx + 1
 				return literalNode{text: lit}, nil
 			}
-			p.pos++
-			return literalNode{text: "["}, nil
+			p.noClosingBracket = true
 		}
-		return p.parseCharClass()
+		p.pos++
+		return literalNode{text: "["}, nil
 	case '{':
 		return nil, &UAExprError{Kind: ErrUAInvalidRepetition, Detail: "重复量词缺少前置元素"}
 	default:
@@ -474,13 +617,8 @@ func (p *uaParser) tryParseKeyword() (UAExprNode, bool, error) {
 		}
 	}
 	if p.matchKeyword("SHUFFLE(") {
-		p.depth++
-		if p.depth > maxUAParseDepth {
-			return nil, true, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "括号嵌套层级过深"}
-		}
 		p.pos += len("SHUFFLE(")
-		inner, err := p.parseAlternation(true)
-		p.depth--
+		inner, err := p.parseGroupBody()
 		if err != nil {
 			return nil, true, err
 		}
@@ -601,7 +739,13 @@ func EvaluateUAExpr(expr string, rng *rand.Rand, maxLen int) (string, error) {
 		rng = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
 	}
 	var out strings.Builder
-	if err := node.eval(rng, &out, maxLen); err != nil {
+	stepsLeft := DefaultMaxUAEvalSteps
+	st := &uaEvalState{
+		rng:       rng,
+		maxLen:    maxLen,
+		stepsLeft: &stepsLeft,
+	}
+	if err := node.eval(st, &out); err != nil {
 		return "", err
 	}
 	return out.String(), nil

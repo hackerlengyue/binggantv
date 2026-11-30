@@ -25,31 +25,16 @@ extension UnsafeMutablePointer where Pointee == AVCodecContext {
             var i = 0
             while fmt[i] != AV_PIX_FMT_NONE {
                 if fmt[i] == AV_PIX_FMT_VIDEOTOOLBOX {
-                    let deviceCtx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VIDEOTOOLBOX)
-                    if deviceCtx == nil {
+                    guard ctx.pointee.hw_device_ctx != nil ||
+                        av_hwdevice_ctx_create(&ctx.pointee.hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nil, nil, 0) == 0
+                    else {
                         break
                     }
-                    // 只要有hw_device_ctx就可以了。不需要hw_frames_ctx
-                    ctx.pointee.hw_device_ctx = deviceCtx
-//                    var framesCtx = av_hwframe_ctx_alloc(deviceCtx)
-//                    if let framesCtx {
-//                        let framesCtxData = UnsafeMutableRawPointer(framesCtx.pointee.data)
-//                            .bindMemory(to: AVHWFramesContext.self, capacity: 1)
-//                        framesCtxData.pointee.format = AV_PIX_FMT_VIDEOTOOLBOX
-//                        framesCtxData.pointee.sw_format = ctx.pointee.pix_fmt.bestPixelFormat
-//                        framesCtxData.pointee.width = ctx.pointee.width
-//                        framesCtxData.pointee.height = ctx.pointee.height
-//                    }
-//                    if av_hwframe_ctx_init(framesCtx) != 0 {
-//                        av_buffer_unref(&framesCtx)
-//                        break
-//                    }
-//                    ctx.pointee.hw_frames_ctx = framesCtx
                     return fmt[i]
                 }
                 i += 1
             }
-            return fmt[0]
+            return avcodec_default_get_format(ctx, fmt)
         }
     }
 }
@@ -77,7 +62,7 @@ extension AVCodecContext {
 }
 
 extension AVCodecParameters {
-    mutating func createContext(options: KSOptions?) throws -> UnsafeMutablePointer<AVCodecContext> {
+    mutating func createContext(options: KSOptions?, hardwareDecode: Bool? = nil) throws -> UnsafeMutablePointer<AVCodecContext> {
         var codecContextOption = avcodec_alloc_context3(nil)
         guard let codecContext = codecContextOption else {
             throw NSError(errorCode: .codecContextCreate)
@@ -87,7 +72,8 @@ extension AVCodecParameters {
             avcodec_free_context(&codecContextOption)
             throw NSError(errorCode: .codecContextSetParam, avErrorCode: result)
         }
-        if codec_type == AVMEDIA_TYPE_VIDEO, options?.hardwareDecode ?? false {
+        let useHardwareDecode = hardwareDecode ?? options?.hardwareDecode ?? false
+        if codec_type == AVMEDIA_TYPE_VIDEO, useHardwareDecode {
             codecContext.getFormat()
         }
         guard let codec = avcodec_find_decoder(codecContext.pointee.codec_id) else {
@@ -100,6 +86,26 @@ extension AVCodecParameters {
             codecContext.pointee.flags |= AV_CODEC_FLAG_LOW_DELAY
         }
         var avOptions = options?.decoderOptions.avOptions
+        if codec_type == AVMEDIA_TYPE_VIDEO, useHardwareDecode {
+            switch codec.pointee.id {
+            case AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_VP9, AV_CODEC_ID_AV1,
+                 AV_CODEC_ID_MPEG4, AV_CODEC_ID_MPEG2VIDEO, AV_CODEC_ID_PRORES:
+                // VideoToolbox already decodes asynchronously in hardware. Leaving
+                // FFmpeg's CPU frame-threading on (threads > 1) spawns worker
+                // frame-queues that cascade reference-picture errors across all
+                // slots whenever a live multicast/UDP stream drops a packet (and
+                // bloat 4K CVPixelBuffer memory). Match mpv by using thread_count=1
+                // for VideoToolbox hardware decode so packet-loss recovery is instant.
+                codecContext.pointee.thread_count = 1
+                av_dict_set(&avOptions, "threads", "1", 0)
+            default:
+                break
+            }
+        }
+        if codec_type == AVMEDIA_TYPE_VIDEO, hardwareDecode == false {
+            codecContext.pointee.thread_count = 0
+            av_dict_set(&avOptions, "threads", "auto", 0)
+        }
         if let options {
             var lowres = options.lowres
             if lowres > codec.pointee.max_lowres {
@@ -164,6 +170,22 @@ extension AVColorPrimaries {
 }
 
 extension AVColorTransferCharacteristic {
+    func resolvedTransferFunction(primaries: AVColorPrimaries, space: AVColorSpace, bitDepth: Int32, hasHDRVivid: Bool = false) -> CFString? {
+        switch self {
+        case AVCOL_TRC_SMPTE2084, AVCOL_TRC_ARIB_STD_B67:
+            return transferFunction
+        default:
+            break
+        }
+
+        let isBT2020 = primaries == AVCOL_PRI_BT2020 || space == AVCOL_SPC_BT2020_NCL || space == AVCOL_SPC_BT2020_CL
+        let hasUnknownTransfer = self == AVCOL_TRC_RESERVED0 || self == AVCOL_TRC_RESERVED || self == AVCOL_TRC_UNSPECIFIED
+        if bitDepth >= 10, isBT2020 || hasHDRVivid, hasUnknownTransfer || hasHDRVivid {
+            return kCVImageBufferTransferFunction_ITU_R_2100_HLG
+        }
+        return transferFunction
+    }
+
     var transferFunction: CFString? {
         switch self {
         case AVCOL_TRC_SMPTE2084:
@@ -227,6 +249,11 @@ extension AVChromaLocation {
 }
 
 extension AVPixelFormat {
+    func isFullRange(_ range: AVColorRange) -> Bool {
+        range == AVCOL_RANGE_JPEG ||
+            (range == AVCOL_RANGE_UNSPECIFIED && [AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P, AV_PIX_FMT_YUVJ440P, AV_PIX_FMT_YUVJ411P].contains(self))
+    }
+
     var bitDepth: Int32 {
         let descriptor = av_pix_fmt_desc_get(self)
         return descriptor?.pointee.comp.0.depth ?? 8
@@ -248,11 +275,32 @@ extension AVPixelFormat {
     }
 
     var leftShift: UInt8 {
-        if [AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE].contains(self) {
-            return 6
-        } else {
-            return 0
+        guard let descriptor = av_pix_fmt_desc_get(self)?.pointee,
+              supportsMetalPlanes, (9 ... 16).contains(descriptor.comp.0.depth)
+        else { return 0 }
+        return UInt8(clamping: 16 - descriptor.comp.0.depth - descriptor.comp.0.shift)
+    }
+
+    var isBigEndianYCbCr: Bool {
+        guard let descriptor = av_pix_fmt_desc_get(self)?.pointee else { return false }
+        return descriptor.comp.0.depth > 8 &&
+            descriptor.flags & UInt64(AV_PIX_FMT_FLAG_RGB) == 0 && descriptor.flags & UInt64(AV_PIX_FMT_FLAG_BE) != 0
+    }
+
+    var supportsMetalPlanes: Bool {
+        guard let descriptor = av_pix_fmt_desc_get(self)?.pointee else { return false }
+        return (2 ... 3).contains(planeCount) && descriptor.nb_components == 3 &&
+            descriptor.flags & UInt64(AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_BE) == 0
+    }
+
+    func planeDimensions(width: Int, height: Int, plane: Int) -> (width: Int, height: Int) {
+        guard plane == 1 || plane == 2, let descriptor = av_pix_fmt_desc_get(self)?.pointee else {
+            return (max(1, width), max(1, height))
         }
+        let chromaWidth = 1 << descriptor.log2_chroma_w
+        let chromaHeight = 1 << descriptor.log2_chroma_h
+        return (max(1, (width + chromaWidth - 1) >> descriptor.log2_chroma_w),
+                max(1, (height + chromaHeight - 1) >> descriptor.log2_chroma_h))
     }
 
     // videotoolbox_best_pixel_format
@@ -340,6 +388,8 @@ extension AVCodecID {
             return .mpeg4Video
         case AV_CODEC_ID_VP9:
             return CMFormatDescription.MediaSubType(rawValue: kCMVideoCodecType_VP9)
+        case AV_CODEC_ID_AV1:
+            return CMFormatDescription.MediaSubType(rawValue: kCMVideoCodecType_AV1)
         case AV_CODEC_ID_AAC:
             return .mpeg4AAC
         case AV_CODEC_ID_AC3:
@@ -430,7 +480,7 @@ extension AVChannelLayout: CustomStringConvertible {
 
 extension AVRational: Equatable {
     public static func == (lhs: AVRational, rhs: AVRational) -> Bool {
-        lhs.num == rhs.num && rhs.den == rhs.den
+        lhs.num == rhs.num && lhs.den == rhs.den
     }
 }
 

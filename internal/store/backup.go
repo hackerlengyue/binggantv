@@ -2,21 +2,66 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	stdjson "encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
 )
 
-const currentBackupVersion = 1
+const (
+	currentBackupVersion = 1
+
+	// MaxBackupBytes bounds both the on-disk read and the store's input.
+	MaxBackupBytes   = 128 << 20
+	maxBackupRecords = 100_000
+	maxBackupConfigs = 4096
+
+	// maxBackupTotalChannels bounds the channels a restore may materialize across every
+	// config, last-play snapshot, favorite, history row and alternate route. A backup can stay
+	// under MaxBackupBytes while decoding into enough records to exhaust the SQLite WASM heap.
+	maxBackupTotalChannels = 200_000
+	maxBackupChannels      = maxBackupTotalChannels
+
+	// maxBackupChannelPayloadBytes bounds the estimated size of decoded channel data.
+	maxBackupChannelPayloadBytes = 64 << 20
+
+	maxBackupJSONDepth = 32
+	maxBackupStringLen = 64 << 10
+	maxBackupSubRoutes = 1024
+	maxBackupRouteKeys = 128
+	maxBackupEPGURLs   = 256
+
+	// maxBackupJSONTokens bounds the total number of JSON tokens the validator walks, so a
+	// tiny-but-pathological payload (an array of millions of empty objects, or deeply nested
+	// empty arrays) is rejected in the pre-scan instead of materializing hundreds of MiB of
+	// interface values in json.Unmarshal. MaxBackupBytes alone does not bound that: a 128 MiB
+	// payload of "{}," holds ~32M objects.
+	maxBackupJSONTokens = 4_000_000
+
+	maxBackupSettings        = 256
+	maxBackupSettingKeyLen   = 128
+	maxBackupSettingValueLen = 1 << 20
+)
+
+var ErrBackupTooLarge = fmt.Errorf("备份内容超过上限（最大 %d MiB）", MaxBackupBytes>>20)
 
 var requiredBackupKeys = []string{
 	"version",
@@ -134,10 +179,19 @@ func (s *Store) ListPlaybackProgress() ([]model.PlaybackProgress, error) {
 	return listPlaybackProgressQuery(s.db)
 }
 
+// recoverBackupPanic converts a recoverable Go panic, including SQLite's NOMEM panic, into
+// an operation error. Register it before transaction cleanup so cleanup runs first.
+func recoverBackupPanic(op string, err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("backup %s aborted: %v", op, r)
+	}
+}
+
 // ExportBackup reads all configs, favorites, user_proxies, kv_settings, fusion_calibration,
 // recently_play, and playback_progress rows inside a single read snapshot transaction and
 // returns an indented JSON backup payload.
-func (s *Store) ExportBackup() ([]byte, error) {
+func (s *Store) ExportBackup() (data []byte, err error) {
+	defer recoverBackupPanic("export", &err)
 	if s == nil || s.db == nil {
 		return nil, errors.New("store is closed")
 	}
@@ -163,6 +217,11 @@ func (s *Store) ExportBackup() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("export settings: %w", err)
 	}
+	for key := range settings {
+		if !isBackupSettingKey(key) {
+			delete(settings, key)
+		}
+	}
 	calibrations, err := listFusionCalibrationsQuery(tx)
 	if err != nil {
 		return nil, fmt.Errorf("export fusion calibrations: %w", err)
@@ -179,6 +238,9 @@ func (s *Store) ExportBackup() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("export browser bookmarks: %w", err)
 	}
+	if err := tx.Rollback(); err != nil {
+		return nil, fmt.Errorf("close backup export snapshot: %w", err)
+	}
 
 	payload := BackupPayload{
 		Version:            currentBackupVersion,
@@ -192,7 +254,7 @@ func (s *Store) ExportBackup() ([]byte, error) {
 		PlaybackProgress:   playbackProgress,
 		BrowserBookmarks:   bookmarks,
 	}
-	data, err := json.MarshalIndent(payload, "", "  ")
+	data, err = json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal backup payload: %w", err)
 	}
@@ -200,10 +262,11 @@ func (s *Store) ExportBackup() ([]byte, error) {
 }
 
 type preparedFavorite struct {
-	key       string
-	chJSON    string
-	seq       int
-	createdAt int64
+	canonicalKey string
+	key          string
+	chJSON       string
+	seq          int
+	createdAt    int64
 }
 
 type preparedRecentlyPlay struct {
@@ -226,9 +289,28 @@ type preparedBackup struct {
 	bookmarks        []model.BrowserBookmark
 }
 
+// backupChannelBudget tracks decoded channel data during validation, before opening the restore transaction.
+type backupChannelBudget struct {
+	count int
+	bytes int
+}
+
+func (b *backupChannelBudget) charge(bytesPerRecord int) error {
+	b.count++
+	if b.count > maxBackupTotalChannels {
+		return fmt.Errorf("备份频道数量超过上限（最大 %d）", maxBackupTotalChannels)
+	}
+	b.bytes += bytesPerRecord
+	if b.bytes > maxBackupChannelPayloadBytes {
+		return fmt.Errorf("备份频道数据超过上限（最大 %d MiB）", maxBackupChannelPayloadBytes>>20)
+	}
+	return nil
+}
+
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
 // transaction according to mode (BackupRestoreMerge or BackupRestoreReplace).
-func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreSummary, error) {
+func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary BackupRestoreSummary, err error) {
+	defer recoverBackupPanic("import", &err)
 	if s == nil || s.db == nil {
 		return BackupRestoreSummary{}, errors.New("store is closed")
 	}
@@ -240,7 +322,6 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 	if err != nil {
 		return BackupRestoreSummary{}, err
 	}
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("begin backup import tx: %w", err)
@@ -255,11 +336,11 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("read existing config revs: %w", err)
 	}
+	defer revRows.Close()
 	for revRows.Next() {
 		var id string
 		var rev int64
 		if err := revRows.Scan(&id, &rev); err != nil {
-			_ = revRows.Close()
 			return BackupRestoreSummary{}, fmt.Errorf("scan existing config rev: %w", err)
 		}
 		existingRevByID[id] = rev
@@ -309,9 +390,23 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 				seq=excluded.seq`,
 			p.ID, p.Name, p.Type, p.Host, p.Port, p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
 		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import user proxy %s: %w", p.ID, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import user proxy: %w", err)
 		}
 	}
+
+	// Resolve proxy references after the upserts so Merge recognizes target-only proxies.
+	validProxyIDs, err := userProxyIDsTx(tx)
+	if err != nil {
+		return BackupRestoreSummary{}, err
+	}
+	keepProxyID := func(id string) bool {
+		if id == "" || id == directProxyChoice {
+			return true
+		}
+		_, ok := validProxyIDs[id]
+		return ok
+	}
+	prep.scrubDanglingProxyReferences(keepProxyID)
 
 	hasExistingSelected := false
 	if mode == BackupRestoreMerge {
@@ -328,9 +423,13 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		if mode == BackupRestoreMerge && hasExistingSelected {
 			p.Config.Selected = false
 		}
-		nextRev := max(existingRevByID[p.Config.ID], revSeq, p.Config.Rev, 0) + 1
+		baseRev := max(existingRevByID[p.Config.ID], revSeq, 0)
+		if baseRev == math.MaxInt64 {
+			return BackupRestoreSummary{}, errors.New("config revision exhausted")
+		}
+		nextRev := baseRev + 1
 		if err := execRestoreConfig(tx, p, updateSelected, nextRev); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import config %s: %w", p.Config.ID, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import config: %w", err)
 		}
 		revSeq = p.Config.Rev
 	}
@@ -338,7 +437,9 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		return BackupRestoreSummary{}, fmt.Errorf("reconcile config selection: %w", err)
 	}
 
+	legacyFavorites := false
 	for _, fav := range prep.favorites {
+		legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
 		if _, err := tx.Exec(
 			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
 			 ON CONFLICT(key) DO UPDATE SET
@@ -347,10 +448,25 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 				created_at=excluded.created_at`,
 			fav.key, fav.chJSON, fav.seq, fav.createdAt,
 		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import favorite %s: %w", fav.key, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
 		}
 	}
 
+	if legacyFavorites {
+		// Older opens also read this marker. A store containing legacy keys
+		// must rerun the existing migration rather than assume every key is canonical.
+		var version int
+		if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+			return BackupRestoreSummary{}, err
+		}
+		if version == storeSchemaVersion {
+			if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", storeSchemaVersion-1)); err != nil {
+				return BackupRestoreSummary{}, err
+			}
+		}
+		// Enable the fallback before making the new keys visible.
+		s.restoredLegacyFavorites.Store(true)
+	}
 	for _, k := range prep.settingKeys {
 		if _, err := tx.Exec(
 			`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
@@ -358,13 +474,6 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
 		}
-	}
-
-	// A replace restore cleared kv_settings: re-establish the internal revision sequence at
-	// the highest value in play. It must never be reset or lowered by a restore, even one
-	// that carries no configs at all.
-	if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
-		return BackupRestoreSummary{}, err
 	}
 
 	for _, cal := range prep.calibrations {
@@ -377,7 +486,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 				updated_at=excluded.updated_at`,
 			cal.ChannelKey, cal.VideoDelayMs, cal.AudioDelayMs, cal.UpdatedAt.Unix(),
 		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import fusion calibration %s: %w", cal.ChannelKey, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import fusion calibration: %w", err)
 		}
 	}
 
@@ -392,8 +501,20 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 				played_at=excluded.played_at`,
 			rec.key, rec.configID, rec.chJSON, rec.seq, rec.playedAt,
 		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import recently played %s: %w", rec.key, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import recently played: %w", err)
 		}
+	}
+
+	if mode == BackupRestoreMerge {
+		// Ordinary snapshot writes and older releases can leave dangling bindings in target rows.
+		// Check after the upserts so a replaced row is only written once.
+		if err := scrubExistingBackupProxyReferences(tx, keepProxyID, &revSeq); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("scrub existing proxy references: %w", err)
+		}
+	}
+	// Preserve the revision sequence even after Replace clears kv_settings.
+	if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
+		return BackupRestoreSummary{}, err
 	}
 
 	for _, prog := range prep.playbackProgress {
@@ -407,7 +528,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 				updated_at=excluded.updated_at`,
 			prog.ID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
 		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import playback progress %s: %w", prog.ID, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
 		}
 	}
 
@@ -426,10 +547,11 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 				position=excluded.position,
 				is_removed=excluded.is_removed,
 				modified_at=excluded.modified_at,
-				icon_modified_at=excluded.icon_modified_at`,
+				icon_modified_at=excluded.icon_modified_at
+			 WHERE (excluded.modified_at, excluded.is_removed) >= (browser_bookmarks.modified_at, browser_bookmarks.is_removed)`,
 			b.RecordID, b.Title, b.URL, b.IconURL, b.Position, boolToInt(b.IsRemoved), b.ModifiedAt.Unix(), iconUnix,
 		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark %s: %w", b.RecordID, err)
+			return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark: %w", err)
 		}
 	}
 	// A backup may carry the same page twice under different record IDs, or be merged into a
@@ -443,6 +565,9 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 	if err := tx.Commit(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("commit backup import: %w", err)
 	}
+	// A restore writes proxies, configs and the settings blob straight into the WAL, so the
+	// sidecars must be re-restricted immediately rather than at the next Open.
+	s.tightenSidecarPermissions()
 
 	return BackupRestoreSummary{
 		Configs:          len(prep.configs),
@@ -453,6 +578,210 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (BackupRestoreS
 		PlaybackProgress: len(prep.playbackProgress),
 		BrowserBookmarks: len(prep.bookmarks),
 	}, nil
+}
+
+// userProxyIDsTx returns the set of user_proxies IDs that exist inside the caller's transaction.
+func userProxyIDsTx(ex sqlQueryer) (map[string]struct{}, error) {
+	rows, err := ex.Query(`SELECT id FROM user_proxies`)
+	if err != nil {
+		return nil, fmt.Errorf("read user proxy ids: %w", err)
+	}
+	defer rows.Close()
+	ids := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan user proxy id: %w", err)
+		}
+		ids[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate user proxy ids: %w", err)
+	}
+	return ids, nil
+}
+
+// scrubDanglingProxyReferences updates the prepared columns before they are written.
+func (p *preparedBackup) scrubDanglingProxyReferences(keep func(string) bool) {
+	for _, prepped := range p.configs {
+		cfg := prepped.Config
+		if !keep(strings.TrimSpace(cfg.ProxyID)) {
+			cfg.ProxyID = ""
+		}
+		// channelsJSON and lastPlayJSON are the marshaled columns execRestoreConfig writes, so
+		// they — not cfg.Channels/cfg.LastPlay — are what a scrub has to fix. Re-marshaling only a
+		// value that actually lost a reference keeps an untouched playlist byte-identical.
+		if next, changed := scrubChannelListProxyIDs(cfg.Channels, keep); changed {
+			cfg.Channels = next
+			prepped.channelsJSON = mustMarshalJSON(next, "[]")
+		}
+		if next, changed := scrubChannelProxyID(cfg.LastPlay, keep); changed {
+			cfg.LastPlay = next
+			prepped.lastPlayJSON = mustMarshalJSON(next, "{}")
+		}
+	}
+	for i := range p.favorites {
+		fav := &p.favorites[i]
+		fav.chJSON, _ = scrubBackupChannelJSON(fav.chJSON, keep)
+	}
+	for i := range p.recentlyPlayed {
+		rec := &p.recentlyPlayed[i]
+		rec.chJSON, _ = scrubBackupChannelJSON(rec.chJSON, keep)
+	}
+}
+
+// scrubExistingBackupProxyReferences repairs target rows left by earlier writes. Only copy
+// candidate keys from SQLite so a large target playlist can be processed one config at a time.
+func scrubExistingBackupProxyReferences(tx *sql.Tx, keep func(string) bool, revSeq *int64) error {
+	const matchChannels = "(instr(channels_json, ?) > 0 OR instr(channels_json, ?) > 0)"
+	const matchLastPlay = "(instr(last_play_json, ?) > 0 OR instr(last_play_json, ?) > 0)"
+	ids, err := backupProxyCandidateKeys(tx, `SELECT id FROM configs AS c
+		WHERE (proxy_id NOT IN ('', ?) AND NOT EXISTS (SELECT 1 FROM user_proxies WHERE id = c.proxy_id))
+		OR `+matchChannels+` OR `+matchLastPlay, directProxyChoice,
+		model.KeySourceProxyID, model.KeySubChannels, model.KeySourceProxyID, model.KeySubChannels)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		var proxyID, channelsJSON, lastPlayJSON string
+		if err := tx.QueryRow(`SELECT proxy_id, channels_json, last_play_json FROM configs WHERE id = ?`, id).
+			Scan(&proxyID, &channelsJSON, &lastPlayJSON); err != nil {
+			return err
+		}
+		proxyChanged := !keep(strings.TrimSpace(proxyID))
+		if proxyChanged {
+			proxyID = ""
+		}
+		var channelsChanged bool
+		if strings.Contains(channelsJSON, model.KeySourceProxyID) || strings.Contains(channelsJSON, model.KeySubChannels) {
+			var channels []model.Channel
+			if err := json.Unmarshal([]byte(channelsJSON), &channels); err == nil {
+				if next, changed := scrubChannelListProxyIDs(channels, keep); changed {
+					channelsJSON = mustMarshalJSON(next, "[]")
+					channelsChanged = true
+				}
+			}
+		}
+		lastPlayJSON, lastPlayChanged := scrubBackupChannelJSON(lastPlayJSON, keep)
+		if !proxyChanged && !channelsChanged && !lastPlayChanged {
+			continue
+		}
+		if *revSeq == math.MaxInt64 {
+			return errors.New("config revision exhausted")
+		}
+		nextRev := *revSeq + 1
+		if _, err := tx.Exec(`UPDATE configs SET proxy_id = ?, channels_json = ?, last_play_json = ?, rev = ? WHERE id = ?`,
+			proxyID, channelsJSON, lastPlayJSON, nextRev, id); err != nil {
+			return err
+		}
+		*revSeq = nextRev
+	}
+
+	for _, table := range []string{"favorites", "recently_play"} {
+		keys, err := backupProxyCandidateKeys(tx,
+			`SELECT key FROM `+table+` WHERE instr(channel_json, ?) > 0 OR instr(channel_json, ?) > 0`,
+			model.KeySourceProxyID, model.KeySubChannels)
+		if err != nil {
+			return err
+		}
+		for _, key := range keys {
+			var raw string
+			if err := tx.QueryRow(`SELECT channel_json FROM `+table+` WHERE key = ?`, key).Scan(&raw); err != nil {
+				return err
+			}
+			if next, changed := scrubBackupChannelJSON(raw, keep); changed {
+				if _, err := tx.Exec(`UPDATE `+table+` SET channel_json = ? WHERE key = ?`, next, key); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func backupProxyCandidateKeys(tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+func scrubBackupChannelJSON(raw string, keep func(string) bool) (string, bool) {
+	if !strings.Contains(raw, model.KeySourceProxyID) && !strings.Contains(raw, model.KeySubChannels) {
+		return raw, false
+	}
+	var ch model.Channel
+	if err := json.Unmarshal([]byte(raw), &ch); err != nil {
+		return raw, false
+	}
+	if next, changed := scrubChannelProxyID(ch, keep); changed {
+		if data, err := marshalScrubbedChannel(ch, next); err == nil {
+			return string(data), true
+		}
+	}
+	return raw, false
+}
+
+// marshalScrubbedChannel retains the original channel key when writing a repaired snapshot.
+func marshalScrubbedChannel(original, scrubbed model.Channel) ([]byte, error) {
+	if key, hadKey := original[model.KeyChannelKey]; hadKey {
+		scrubbed[model.KeyChannelKey] = key
+	}
+	return json.Marshal(scrubbed)
+}
+
+// scrubChannelListProxyIDs scrubs every channel in chs and reports whether any of them changed.
+// The input slice is only replaced lazily, so an unaffected playlist is returned untouched.
+func scrubChannelListProxyIDs(chs []model.Channel, keep func(string) bool) ([]model.Channel, bool) {
+	next := chs
+	changed := false
+	for i := range chs {
+		scrubbed, chChanged := scrubChannelProxyID(chs[i], keep)
+		if !chChanged {
+			continue
+		}
+		if !changed {
+			next = make([]model.Channel, len(chs))
+			copy(next, chs)
+			changed = true
+		}
+		next[i] = scrubbed
+	}
+	return next, changed
+}
+
+// scrubChannelProxyID checks each route independently and preserves its other fields.
+func scrubChannelProxyID(ch model.Channel, keep func(string) bool) (model.Channel, bool) {
+	next := ch
+	changed := !keep(strings.TrimSpace(ch[model.KeySourceProxyID]))
+	if changed {
+		next = ch.Clone()
+		delete(next, model.KeySourceProxyID)
+	}
+	// Decode the stored route list directly to preserve deeper routes and their keys.
+	if raw := ch[model.KeySubChannels]; raw != "" {
+		var subs []model.Channel
+		if err := json.Unmarshal([]byte(raw), &subs); err == nil {
+			if scrubbed, subChanged := scrubChannelListProxyIDs(subs, keep); subChanged {
+				if !changed {
+					next = ch.Clone()
+				}
+				next[model.KeySubChannels] = mustMarshalJSON(scrubbed, "[]")
+				changed = true
+			}
+		}
+	}
+	return next, changed
 }
 
 // bookmarkRestoreRow is one browser_bookmarks row read back inside the restore
@@ -509,19 +838,18 @@ func reconcileBrowserBookmarksTx(tx *sql.Tx) error {
 	if err != nil {
 		return fmt.Errorf("read active browser bookmarks: %w", err)
 	}
+	defer rows.Close()
 	active := make([]bookmarkRestoreRow, 0)
 	for rows.Next() {
 		var row bookmarkRestoreRow
 		var posRaw any
 		if err := rows.Scan(&row.recordID, &row.url, &posRaw, &row.modified); err != nil {
-			_ = rows.Close()
 			return fmt.Errorf("scan active browser bookmark: %w", err)
 		}
 		row.position = sanitizeBookmarkPosition(decodeSQLiteFloat(posRaw))
 		active = append(active, row)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return fmt.Errorf("iterate active browser bookmarks: %w", err)
 	}
 	if err := rows.Close(); err != nil {
@@ -565,7 +893,7 @@ func reconcileBrowserBookmarksTx(tx *sql.Tx) error {
 			`UPDATE browser_bookmarks SET is_removed = 1 WHERE record_id = ? AND is_removed = 0`,
 			loser.recordID,
 		); err != nil {
-			return fmt.Errorf("reconcile browser bookmark %s: %w", loser.recordID, err)
+			return fmt.Errorf("reconcile browser bookmark: %w", err)
 		}
 	}
 	return nil
@@ -690,13 +1018,620 @@ RETURNING rev;
 		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(),
 	).Scan(&newRev)
 	if err != nil {
-		return fmt.Errorf("save config %s: %w", cfg.ID, err)
+		return fmt.Errorf("save config: %w", err)
 	}
 	cfg.Rev = newRev
 	return nil
 }
 
+// validateBackupJSON checks object names and collection sizes before materializing
+// application records. jsontext rejects duplicate names, including escaped equivalents.
+//
+// It also enforces a total token budget and the settings egress bounds (key/value lengths and
+// member count), so a crafted backup fails here — before json.UnmarshalNoCopy allocates a
+// decoded value per element — rather than after.
+func validateBackupJSON(raw []byte) error {
+	// A bytes.Buffer lets jsontext scan the existing bytes without buffering a second copy.
+	dec := jsontext.NewDecoder(bytes.NewBuffer(raw))
+	var section, configField, member string
+	var records, channels, epgURLs, tokens int
+	for {
+		depth := dec.StackDepth()
+		parent, count := dec.StackIndex(depth)
+		start := dec.InputOffset()
+		token, err := dec.ReadToken()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			if errors.Is(err, jsontext.ErrDuplicateName) {
+				return jsontext.ErrDuplicateName
+			}
+			return fmt.Errorf("无效的 JSON（字节 %d）", start)
+		}
+		tokens++
+		if tokens > maxBackupJSONTokens || (parent == jsontext.KindBeginObject && count/2 > maxBackupRecords) {
+			return fmt.Errorf("备份 JSON 元素数量超过上限（最大 %d 个标记或每对象 %d 个成员）", maxBackupJSONTokens, maxBackupRecords)
+		}
+		if dec.StackDepth() > maxBackupJSONDepth {
+			return errors.New("备份 JSON 嵌套超出上限")
+		}
+		if depth == 0 && count != 0 {
+			return errors.New("备份必须包含单个 JSON 对象")
+		}
+		kind := token.Kind()
+		if kind == jsontext.KindEndObject || kind == jsontext.KindEndArray {
+			continue
+		}
+		name := parent == jsontext.KindBeginObject && count%2 == 0
+		channelObject := parent == jsontext.KindBeginObject &&
+			((section == "configs" && ((depth == 5 && strings.EqualFold(configField, "channels")) ||
+				(depth == 4 && strings.EqualFold(configField, "lastPlay")))) ||
+				(depth == 4 && (section == "favorites" || section == "recentlyPlayed")))
+		if channelObject && name && count/2 >= maxBackupRouteKeys {
+			return errors.New("备份频道字段数量超过上限")
+		}
+		if depth == 2 && (parent == jsontext.KindBeginArray || name) {
+			records++
+			if records > maxBackupRecords {
+				return fmt.Errorf("备份记录数量超过上限（最大 %d）", maxBackupRecords)
+			}
+		}
+		if depth == 2 && parent == jsontext.KindBeginArray && section == "configs" && count >= maxBackupConfigs {
+			return fmt.Errorf("备份配置数量超过上限（最大 %d）", maxBackupConfigs)
+		}
+		if depth == 4 && parent == jsontext.KindBeginArray && section == "configs" {
+			switch {
+			case strings.EqualFold(configField, "channels"):
+				channels++
+				if channels > maxBackupChannels {
+					return fmt.Errorf("备份频道数量超过上限（最大 %d）", maxBackupChannels)
+				}
+			case strings.EqualFold(configField, "urlTvgs"):
+				epgURLs++
+				if count >= maxBackupEPGURLs || epgURLs > maxBackupRecords {
+					return fmt.Errorf("备份 EPG 地址数量超过上限（每个配置最多 %d，总计最多 %d）", maxBackupEPGURLs, maxBackupRecords)
+				}
+			}
+		}
+		if depth == 2 && section == "settings" {
+			switch {
+			case name && count/2 >= maxBackupSettings:
+				return fmt.Errorf("备份设置数量超过上限（最大 %d）", maxBackupSettings)
+			case !name && kind != jsontext.KindString:
+				return errors.New("备份设置的值必须是字符串")
+			}
+		}
+		if kind == jsontext.KindNumber && dec.InputOffset()-start > 128 &&
+			len(bytes.TrimLeft(raw[start:dec.InputOffset()], " \t\r\n,:")) > 128 {
+			return errors.New("备份数字过长")
+		}
+		if kind == jsontext.KindString {
+			limit, label := maxBackupStringLen, "备份字符串过长"
+			switch {
+			case depth == 2 && section == "settings" && name:
+				limit, label = maxBackupSettingKeyLen, "备份设置的键名过长"
+			case depth == 2 && section == "settings":
+				limit, label = maxBackupSettingValueLen, "备份设置的值过大"
+			case !name && channelObject && member == model.KeySubChannels:
+				limit = maxBackupSettingValueLen
+			}
+			// Unescaped UTF-8 never expands. A JSON-escaped string can use up to
+			// six encoded bytes per decoded byte. Only decode to measure when needed.
+			if dec.InputOffset()-start > int64(limit+2) {
+				encoded := bytes.TrimLeft(raw[start:dec.InputOffset()], " \t\r\n,:")
+				if len(encoded) > limit*6+2 || (len(encoded) > limit+2 && len(token.String()) > limit) {
+					return fmt.Errorf("%s（最大 %d 字节）", label, limit)
+				}
+			}
+			if name {
+				member = ""
+				switch {
+				case depth == 1:
+					section = token.String()
+				case depth == 3 && section == "configs":
+					configField = token.String()
+				case channelObject:
+					// Alternate routes are the only embedded JSON field in a channel.
+					if len(bytes.TrimLeft(raw[start:dec.InputOffset()], " \t\r\n,")) <= 6*len(model.KeySubChannels)+2 && token.String() == model.KeySubChannels {
+						member = model.KeySubChannels
+					}
+				}
+			}
+		}
+	}
+}
+
+const (
+	uiStateSettingKey      = "ui_state_v1"
+	quickPlaySettingKey    = "quick_play_history_v1"
+	localVideoSettingKey   = "local_video_history_v1"
+	channelASRSettingKey   = "channel_asr_models_v1"
+	channelAudioSettingKey = "channel_audio_tracks_v1"
+)
+
+func isBackupSettingKey(key string) bool {
+	switch key {
+	case uiStateSettingKey, quickPlaySettingKey, localVideoSettingKey,
+		channelASRSettingKey, channelAudioSettingKey, "theme", "player.engine", "epg.autoUpdate":
+		return true
+	default:
+		return false
+	}
+}
+
+type backupSettingField uint8
+
+const (
+	backupText backupSettingField = iota
+	backupBool
+	backupNumber
+	backupEndpoint
+	backupProxy
+	backupHeaders
+	backupSecret
+	backupMediaURL
+	backupLocalPath
+	backupFingerprint
+)
+
+func backupSettingFields(groups map[backupSettingField][]string) map[string]backupSettingField {
+	fields := make(map[string]backupSettingField)
+	for kind, names := range groups {
+		for _, name := range names {
+			fields[name] = kind
+		}
+	}
+	return fields
+}
+
+// These names mirror persistedSettingsDTO. Match exact JSON names: the application
+// decoder matches struct fields case-insensitively, which a second spelling could bypass.
+var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
+	backupText: strings.Fields(`
+		appearance defaultTab language defaultPlayer preferredDPI defaultAspect subtitleSelection
+		listStyle customUserAgent customProxyType asrModelName subTargetLang subTranslationMode
+		subProvider subTextColor castUserAgent subMSRegion subTencentID subTencentRegion subLLMModel
+		launchPlaySource splitLayoutMode subDisplayMode subBgMode subBgColor subOutlineColor
+		subOrigTextColor subOrigBgColor subOrigOutlineColor selectProxyID themeColor
+	`),
+	backupBool: strings.Fields(`
+		showChannelTab showFavoriteTab showConfigTab showSearchTab videoEnhanceEnabled videoEnhanceKeep
+		secondOpen clearVideoOnSwitch autoPlayNext showChannelInfo recordPlaybackProgress showGroup
+		showIPv6Icon showDelay showResolution showPreview useBuiltinLogo showRecently switchReversal
+		enableEPG hardwareDecode autoDeinterlace deinterlaceDoubleRate useSystemHTTPProxy
+		useCustomProxy hlsVariantPreselect rtspRedirect rtspOverTCP optimizeMulticast
+		autoRealtimeSubtitle enableSubTranslation validateTranslation subLLMDisableThink homePodMode
+		floatPlayer enhancedSystemPlayer lookBackReplacePLTV subMSCustom subGoogleCustom
+		subLLMEnableCtx subBilingualSwap subFloating playOnLaunch enableSubPunctuation subMainBold
+		subOrigBold videoQualityEnhancement videoFrameInterpolation forceAVSync subDeepLCustom
+		subMTranCustom showBlankConfigTip addConfigAdvancedExpanded sidebarCollapsed
+	`),
+	backupNumber: strings.Fields(`
+		playTimeout miniBufferTime recentlyMax refreshInterval previewConcurrency previewTimeout
+		subMainFontSize subOrigFontSize subOutlineWidth subBgOpacity subLLMMaxCtx
+		subMainFontSizeFullscreen subOrigFontSizeFullscreen subFloatCenterX subFloatCenterY
+		subFloatFullCenterX subFloatFullCenterY subOrigBgOpacity subOrigOutlineWidth playbackVolume
+		sidebarWidth
+	`),
+	backupEndpoint: strings.Fields(`
+		epgDefaultURL epgBackupURL1 epgBackupURL2 epgBackupURL3 subDeepLEndpoint subMTranURL
+		subLLMBaseURL
+	`),
+	backupHeaders: strings.Fields(`
+		customHTTPHeaders
+	`),
+	backupProxy: strings.Fields(`
+		customProxyAddr
+	`),
+	backupSecret: strings.Fields(`
+		subMSKey subGoogleKey subDeepLKey subTencentKey subMTranKey subLLMKey
+	`),
+})
+
+var backupUIStateEnums = map[string][]string{
+	"defaultPlayer":   {"自动", "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"},
+	"asrModelName":    {"未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语"},
+	"customProxyType": {"HTTP", "HTTPS", "SOCKS5", "SOCKS5H"},
+}
+
+var backupQuickPlayFields = backupSettingFields(map[backupSettingField][]string{
+	backupText:        {"id", "name", "ua", "referer", "lastPlayedAt"},
+	backupMediaURL:    {"url"},
+	backupHeaders:     {"headers"},
+	backupProxy:       {"httpProxy", "socks5Proxy"},
+	backupFingerprint: {"fingerprint"},
+})
+
+var backupLocalVideoFields = map[string]backupSettingField{
+	"name": backupText, "path": backupLocalPath,
+	"fileSizeBytes": backupNumber, "lastPlaybackPosition": backupNumber,
+}
+
+// forbiddenURLPrefixes are URL schemes that must never reach a stored egress field: a
+// file:// endpoint makes the app read a local path on every fetch, and javascript: is only
+// meaningful in a renderer that evaluates it.
+var forbiddenURLPrefixes = []string{"file:", "javascript:", "vbscript:", "data:", "blob:"}
+
+// hasControlChars reports whether s carries an ASCII control byte or a Unicode control rune.
+// Trimmed blank space is not enough: an inner "\r\n" splits a header, and a NUL truncates a
+// path for C string consumers.
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasForbiddenURLScheme reports whether raw starts with a scheme no egress field may use.
+func hasForbiddenURLScheme(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	for _, prefix := range forbiddenURLPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateBackupEgressURL checks one ui_state_v1 URL member. An empty value is legal (the
+// user cleared it); a non-empty one must be an absolute http(s) URL with a hostname, no
+// embedded credentials, and no control characters. Credentials are rejected because a restored
+// backup would otherwise persist a username:password@ pair that the UI never shows.
+func validateBackupEgressURL(field, raw string) error {
+	if hasControlChars(raw) {
+		return fmt.Errorf("备份设置 %s 包含控制字符", field)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	if hasForbiddenURLScheme(raw) {
+		return fmt.Errorf("备份设置 %s 使用了不支持的 URL 协议", field)
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("备份设置 %s 不是有效的 URL", field)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("备份设置 %s 必须是 http:// 或 https:// 地址", field)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("备份设置 %s 缺少主机名", field)
+	}
+	if u.User != nil {
+		return fmt.Errorf("备份设置 %s 不能包含用户名或口令", field)
+	}
+	if strings.ContainsRune(raw, '\\') || hasControlChars(u.Path) || hasPathTraversal(u.Path) || !m3u.IsValidHTTPURL(raw) {
+		return fmt.Errorf("备份设置 %s 不是有效的 URL", field)
+	}
+	return nil
+}
+
+// validateBackupProxyAddr checks ui_state_v1.customProxyAddr, which source.ParseProxyURL
+// accepts either as a bare "host:port" or as a full proxy URL. Only http/https/socks5 are
+// allowed, the port must be a valid decimal, and no control character may appear.
+func validateBackupProxyAddr(raw string) error {
+	addr := strings.TrimSpace(raw)
+	if hasControlChars(raw) {
+		return errors.New("备份设置 customProxyAddr 包含控制字符")
+	}
+	if addr == "" {
+		return nil
+	}
+	if strings.ContainsAny(addr, " \t\r\n") {
+		return errors.New("备份设置 customProxyAddr 不能包含空白字符")
+	}
+	if hasForbiddenURLScheme(addr) {
+		return errors.New("备份设置 customProxyAddr 使用了不支持的 URL 协议")
+	}
+	scheme := "http"
+	hostPort := addr
+	if idx := strings.Index(addr, "://"); idx >= 0 {
+		scheme = strings.ToLower(addr[:idx])
+		hostPort = addr[idx+3:]
+	}
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return errors.New("备份设置 customProxyAddr 使用了不支持的代理协议")
+	}
+	// Reject anything past the authority: a path, query or fragment would be silently
+	// dropped by the proxy dialer and can hide an unintended target.
+	if strings.ContainsAny(hostPort, "/?#") {
+		return errors.New("备份设置 customProxyAddr 只能包含主机与端口")
+	}
+	if at := strings.LastIndex(hostPort, "@"); at >= 0 {
+		// Credentials in the address are legal for a proxy URL, but the UI stores them in the
+		// named-proxy table instead; an embedded pair would reach the dialer unseen.
+		return errors.New("备份设置 customProxyAddr 不能包含用户名或口令")
+	}
+	host, port := hostPort, ""
+	if h, p, err := net.SplitHostPort(hostPort); err == nil {
+		if p == "" {
+			return errors.New("备份设置 customProxyAddr 端口无效")
+		}
+		host, port = h, p
+	} else if strings.HasPrefix(hostPort, "[") && strings.HasSuffix(hostPort, "]") {
+		// A bracketed IPv6 literal with no port.
+		host = strings.Trim(hostPort, "[]")
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) == nil {
+		if _, err := validateCanonicalUserProxyHost(host); err != nil {
+			return errors.New("备份设置 customProxyAddr 主机无效")
+		}
+	}
+	if port != "" {
+		if _, err := validateUserProxyPort(port); err != nil {
+			return errors.New("备份设置 customProxyAddr 端口无效")
+		}
+	}
+	return nil
+}
+
+// Keep errors tied to schema names and positions. A malformed backup may contain
+// credentials in any string, including object names and invalid type values.
+func validateBackupSetting(key, raw string) error {
+	blank := strings.TrimSpace(raw) == ""
+	if hasControlChars(raw) && blank {
+		return errors.New("备份设置包含控制字符")
+	}
+	switch key {
+	case "theme":
+		if raw == "light" || raw == "dark" || raw == "system" {
+			return nil
+		}
+	case "player.engine":
+		if raw == "mpv" || raw == "auto" || raw == "native" {
+			return nil
+		}
+	case "epg.autoUpdate":
+		if raw == "true" || raw == "false" {
+			return nil
+		}
+	case uiStateSettingKey:
+		if blank {
+			return nil
+		}
+		return validateBackupSettingObject([]byte(raw), backupUIStateFields, key)
+	case quickPlaySettingKey:
+		return validateBackupSettingHistory(raw, backupQuickPlayFields, key, 30)
+	case localVideoSettingKey:
+		return validateBackupSettingHistory(raw, backupLocalVideoFields, key, 50)
+	case channelASRSettingKey, channelAudioSettingKey:
+		return validateBackupChannelPrefs(raw, key)
+	default:
+		return errors.New("备份包含不支持的设置键")
+	}
+	return fmt.Errorf("备份设置 %s 的值无效", key)
+}
+
+func validateBackupSettingObject(raw []byte, fields map[string]backupSettingField, section string) error {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(raw))
+	if dec.PeekKind() != jsontext.KindBeginObject {
+		return fmt.Errorf("备份设置 %s 必须是 JSON 对象", section)
+	}
+	_, _ = dec.ReadToken()
+	for dec.PeekKind() != jsontext.KindEndObject {
+		name, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("备份设置 %s 不是有效的 JSON 对象", section)
+		}
+		field := name.String()
+		rule, ok := fields[field]
+		if !ok {
+			return fmt.Errorf("备份设置 %s 包含不支持的字段", section)
+		}
+		value, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("备份设置 %s 不是有效的 JSON 对象", section)
+		}
+		if err := validateBackupSettingField(value, rule, field); err != nil {
+			return err
+		}
+	}
+	if !finishBackupJSON(dec) {
+		return fmt.Errorf("备份设置 %s 不是有效的 JSON 对象", section)
+	}
+	return nil
+}
+
+func finishBackupJSON(dec *jsontext.Decoder) bool {
+	if _, err := dec.ReadToken(); err != nil {
+		return false
+	}
+	_, err := dec.ReadToken()
+	return errors.Is(err, io.EOF)
+}
+
+func validateBackupSettingField(token jsontext.Token, rule backupSettingField, field string) error {
+	switch rule {
+	case backupBool:
+		if token.Kind() == jsontext.KindTrue || token.Kind() == jsontext.KindFalse || token.Kind() == jsontext.KindNull {
+			return nil
+		}
+		return fmt.Errorf("备份设置 %s 必须是布尔值", field)
+	case backupNumber:
+		if token.Kind() == jsontext.KindNull {
+			return nil
+		}
+		if token.Kind() == jsontext.KindNumber {
+			if number, err := strconv.ParseFloat(token.String(), 64); err == nil && !math.IsInf(number, 0) {
+				return nil
+			}
+		}
+		return fmt.Errorf("备份设置 %s 必须是有效数字", field)
+	}
+	if token.Kind() == jsontext.KindNull {
+		return nil
+	}
+	if token.Kind() != jsontext.KindString {
+		return fmt.Errorf("备份设置 %s 必须是字符串", field)
+	}
+	value := token.String()
+	if len(value) > maxBackupStringLen {
+		return fmt.Errorf("备份设置 %s 的字符串过长", field)
+	}
+	switch rule {
+	case backupEndpoint:
+		return validateBackupEgressURL(field, value)
+	case backupProxy:
+		return validateBackupProxyAddr(value)
+	case backupHeaders:
+		value = strings.NewReplacer("\r\n", "", "\n", "", "\t", "").Replace(value)
+	case backupFingerprint:
+		// Quick-play fingerprints deliberately use NUL separators.
+		value = strings.NewReplacer("\x00", "", "\r\n", "", "\n", "", "\t", "").Replace(value)
+	case backupMediaURL:
+		if strings.ContainsRune(value, '\\') || !m3u.IsSupportedStreamURL(value) {
+			return fmt.Errorf("备份设置 %s 必须是网络流地址", field)
+		}
+	case backupLocalPath:
+		if !isBackupLocalPath(value) {
+			return fmt.Errorf("备份设置 %s 必须是有效的本地文件路径", field)
+		}
+	case backupText:
+		if hasPathTraversal(value) || isBackupLocalPath(value) || hasForbiddenURLScheme(value) {
+			return fmt.Errorf("备份设置 %s 包含不支持的路径", field)
+		}
+	}
+	if hasControlChars(value) {
+		return fmt.Errorf("备份设置 %s 包含控制字符", field)
+	}
+	if choices, ok := backupUIStateEnums[field]; ok && value != "" && !slices.Contains(choices, value) {
+		return fmt.Errorf("备份设置 %s 的值无效", field)
+	}
+	return nil
+}
+
+func validateBackupSettingHistory(raw string, fields map[string]backupSettingField, key string, limit int64) error {
+	dec := jsontext.NewDecoder(strings.NewReader(raw))
+	switch strings.TrimSpace(raw) {
+	case "", "null":
+		return nil
+	}
+	if dec.PeekKind() != jsontext.KindBeginArray {
+		return fmt.Errorf("备份设置 %s 必须是 JSON 数组", key)
+	}
+	_, _ = dec.ReadToken()
+	for dec.PeekKind() != jsontext.KindEndArray {
+		_, count := dec.StackIndex(1)
+		if count >= limit {
+			return fmt.Errorf("备份设置 %s 记录数量超过上限", key)
+		}
+		item, err := dec.ReadValue()
+		if err != nil {
+			return fmt.Errorf("备份设置 %s 包含无效记录", key)
+		}
+		if err := validateBackupSettingObject(item, fields, key); err != nil {
+			return err
+		}
+	}
+	if !finishBackupJSON(dec) {
+		return fmt.Errorf("备份设置 %s 包含无效记录", key)
+	}
+	return nil
+}
+
+func validateBackupChannelPrefs(raw, key string) error {
+	switch strings.TrimSpace(raw) {
+	case "", "null":
+		return nil
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(raw))
+	if dec.PeekKind() != jsontext.KindBeginObject {
+		return fmt.Errorf("备份设置 %s 必须是 JSON 对象", key)
+	}
+	_, _ = dec.ReadToken()
+	for dec.PeekKind() != jsontext.KindEndObject {
+		_, count := dec.StackIndex(1)
+		if count/2 >= maxBackupRecords {
+			return fmt.Errorf("备份设置 %s 记录数量超过上限", key)
+		}
+		name, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("备份设置 %s 包含无效的频道键", key)
+		}
+		channelKey := name.String()
+		if len(channelKey) == 0 || len(channelKey) > maxBackupSettingKeyLen || hasControlChars(channelKey) || hasPathTraversal(channelKey) {
+			return fmt.Errorf("备份设置 %s 包含无效的频道键", key)
+		}
+		value, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("备份设置 %s 包含无效的频道偏好", key)
+		}
+		if key == channelASRSettingKey && value.Kind() == jsontext.KindString {
+			switch value.String() {
+			case "english", "mandarin", "cantonese", "japanese", "korean", "spanish", "german", "french":
+				continue
+			}
+		} else if key == channelAudioSettingKey && value.Kind() == jsontext.KindNumber {
+			if _, err := strconv.ParseUint(value.String(), 10, 31); err == nil {
+				continue
+			}
+		}
+		return fmt.Errorf("备份设置 %s 包含无效的频道偏好", key)
+	}
+	if !finishBackupJSON(dec) {
+		return fmt.Errorf("备份设置 %s 包含无效的频道偏好", key)
+	}
+	return nil
+}
+
+func hasPathTraversal(path string) bool {
+	for part := range strings.FieldsFuncSeq(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isBackupLocalPath(raw string) bool {
+	if raw == "" || hasControlChars(raw) || hasPathTraversal(raw) {
+		return false
+	}
+	path := strings.ReplaceAll(raw, `\`, "/")
+	if strings.HasPrefix(path, "//") {
+		host, share, ok := strings.Cut(path[2:], "/")
+		return ok && host != "" && host != "." && host != "?" && share != ""
+	}
+	if strings.HasPrefix(path, "/") {
+		return true
+	}
+	return len(path) >= 3 && path[1:3] == ":/" &&
+		((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))
+}
+
+func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {
+	var settings map[string]string
+	if err := json.UnmarshalNoCopy(raw, &settings); err != nil {
+		return nil, nil, errors.New("备份设置解析失败")
+	}
+	// Older backups may include the internal revision sequence. The local sequence
+	// always wins, including during a replace restore.
+	delete(settings, configRevSeqKey)
+	keys := make([]string, 0, len(settings))
+	for key := range settings {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	for _, key := range keys {
+		if hasControlChars(key) {
+			return nil, nil, errors.New("备份设置的键名包含控制字符")
+		}
+		if err := validateBackupSetting(key, settings[key]); err != nil {
+			return nil, nil, err
+		}
+	}
+	return settings, keys, nil
+}
+
 func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
+	if len(raw) > MaxBackupBytes {
+		return nil, ErrBackupTooLarge
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, errors.New("备份内容为空")
@@ -705,24 +1640,22 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		return nil, errors.New("备份格式无效：根节点必须是 JSON 对象")
 	}
 
+	if err := validateBackupJSON(trimmed); err != nil {
+		return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
+	}
+
 	var topLevel map[string]json.RawMessage
 	if err := json.UnmarshalNoCopy(trimmed, &topLevel); err != nil {
-		return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
+		return nil, errors.New("备份 JSON 解析失败")
 	}
 	if topLevel == nil {
 		return nil, errors.New("备份内容不能为空")
 	}
 
-	// Reject any unknown top-level keys outside the allowed backup schema.
-	var unknownKeys []string
-	for k := range topLevel {
-		if _, ok := allowedBackupKeys[k]; !ok {
-			unknownKeys = append(unknownKeys, k)
+	for key := range topLevel {
+		if _, ok := allowedBackupKeys[key]; !ok {
+			return nil, errors.New("备份格式无效：包含未知顶层字段")
 		}
-	}
-	if len(unknownKeys) > 0 {
-		slices.Sort(unknownKeys)
-		return nil, fmt.Errorf("备份格式无效：包含未知顶层字段 %q", unknownKeys[0])
 	}
 
 	// Require all core exported sections to be explicitly present in the JSON object.
@@ -762,6 +1695,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
+	settings, settingKeys, err := prepareBackupSettings(topLevel["settings"])
+	if err != nil {
+		return nil, err
+	}
+
 	// Decode each section straight from its validated top-level slice instead of unmarshaling
 	// the whole — often multi-megabyte — backup a second time. UnmarshalNoCopy lets the decoded
 	// strings view those slices: topLevel and its section bytes are local, never mutated, and
@@ -774,7 +1712,6 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}{
 		{"version", &payload.Version},
 		{"exportedAt", &payload.ExportedAt},
-		{"settings", &payload.Settings},
 		{"configs", &payload.Configs},
 		{"favorites", &payload.Favorites},
 		{"userProxies", &payload.UserProxies},
@@ -790,7 +1727,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			continue
 		}
 		if err := json.UnmarshalNoCopy(rawSection, section.dest); err != nil {
-			return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
+			return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", section.name)
 		}
 	}
 	if payload.Version < 1 || payload.Version > currentBackupVersion {
@@ -809,7 +1746,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		p.ID = strings.TrimSpace(p.ID)
 		if p.ID != "" {
 			if _, dup := seenProxyIDs[p.ID]; dup {
-				return nil, fmt.Errorf("备份代理 userProxies[%d] 存在重复 ID：%s", i, p.ID)
+				return nil, fmt.Errorf("备份代理 userProxies[%d] 存在重复 ID", i)
 			}
 			seenProxyIDs[p.ID] = struct{}{}
 		} else {
@@ -817,7 +1754,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 		p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
 		if p.Type != "HTTP" && p.Type != "SOCKS5" {
-			return nil, fmt.Errorf("备份代理 userProxies[%d] 类型无效：%q", i, p.Type)
+			return nil, fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
 		}
 		host, err := validateCanonicalUserProxyHost(p.Host)
 		if err != nil {
@@ -826,7 +1763,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		p.Host = host
 		port, err := validateUserProxyPort(p.Port)
 		if err != nil {
-			return nil, fmt.Errorf("备份代理 userProxies[%d] 端口无效：%q", i, strings.TrimSpace(p.Port))
+			return nil, fmt.Errorf("备份代理 userProxies[%d] 端口无效", i)
 		}
 		p.Port = port
 		if err := validateUserProxyURL(p); err != nil {
@@ -840,8 +1777,9 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}
 
 	// Validate and prepare configs (normalizing channel keys and EntryIDs).
-	seenConfigIDs := make(map[string]struct{}, len(payload.Configs))
+	configAllowsLocal := make(map[string]bool, len(payload.Configs))
 	configs := make([]*PreparedConfigSave, 0, len(payload.Configs))
+	budget := &backupChannelBudget{}
 	for i, cfg := range payload.Configs {
 		if cfg == nil {
 			return nil, fmt.Errorf("备份配置 configs[%d] 不能为空", i)
@@ -850,25 +1788,43 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			return nil, fmt.Errorf("备份配置 configs[%d] 缺少标题", i)
 		}
 		if !isValidConfigType(cfg.Type) {
-			return nil, fmt.Errorf("备份配置 configs[%d] 类型无效：%q", i, cfg.Type)
+			return nil, fmt.Errorf("备份配置 configs[%d] 类型无效", i)
 		}
+		remoteURL := strings.TrimSpace(cfg.RemoteURL)
+		allowLocal := isBackupLocalConfig(cfg.Type) && (remoteURL == "" || isBackupLocalMediaURL(remoteURL))
 		cfg.ID = strings.TrimSpace(cfg.ID)
 		if cfg.ID != "" {
-			if _, dup := seenConfigIDs[cfg.ID]; dup {
-				return nil, fmt.Errorf("备份配置 configs[%d] 存在重复 ID：%s", i, cfg.ID)
+			if _, dup := configAllowsLocal[cfg.ID]; dup {
+				return nil, fmt.Errorf("备份配置 configs[%d] 存在重复 ID", i)
 			}
-			seenConfigIDs[cfg.ID] = struct{}{}
+			configAllowsLocal[cfg.ID] = allowLocal
 		}
 		cfg.Title = strings.TrimSpace(cfg.Title)
 		cfg.ProxyID = strings.TrimSpace(cfg.ProxyID)
 
 		origCreatedAt := cfg.CreatedAt
 		origUpdatedAt := cfg.UpdatedAt
+		switch cfg.Type {
+		case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker:
+			if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
+			}
+		}
+		for _, rawURL := range append([]string{cfg.EPGURL}, cfg.URLTvgs...) {
+			if !isOptionalBackupHTTPURL(rawURL) {
+				return nil, fmt.Errorf("备份配置 configs[%d] 的 EPG 地址无效", i)
+			}
+		}
 		for j := range cfg.Channels {
-			if cfg.Channels[j] == nil {
-				cfg.Channels[j] = model.Channel{}
+			if err := validateBackupChannel(cfg.Channels[j], allowLocal, budget, 0); err != nil {
+				return nil, fmt.Errorf("备份配置 configs[%d].channels[%d] 无效：%w", i, j, err)
 			}
 			cfg.Channels[j].EnsureKey()
+		}
+		if len(cfg.LastPlay) != 0 {
+			if err := validateBackupChannel(cfg.LastPlay, allowLocal, budget, 0); err != nil {
+				return nil, fmt.Errorf("备份配置 configs[%d].lastPlay 无效：%w", i, err)
+			}
 		}
 		p, err := PrepareConfigSave(cfg)
 		if err != nil {
@@ -883,54 +1839,10 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		configs = append(configs, p)
 	}
 
-	// Validate and canonicalize favorites (deduplicating by canonical key).
-	favIndexByKey := make(map[string]int, len(payload.Favorites))
-	favorites := make([]preparedFavorite, 0, len(payload.Favorites))
-	for i, fav := range payload.Favorites {
-		if len(fav.Channel) == 0 || !hasValidChannelIdentity(fav.Channel) {
-			return nil, fmt.Errorf("备份收藏 favorites[%d] 缺少有效的频道流地址或标识", i)
-		}
-		cp := fav.Channel.Clone()
-		canonicalKey := cp.RecomputeKey()
-		cp[model.KeyEntryID] = canonicalKey
-		data, err := json.Marshal(cp)
-		if err != nil {
-			return nil, fmt.Errorf("序列化备份收藏 favorites[%d] 失败：%w", i, err)
-		}
-		created := fav.CreatedAt.Unix()
-		if fav.CreatedAt.IsZero() {
-			created = time.Now().Unix()
-		}
-		pf := preparedFavorite{
-			key:       canonicalKey,
-			chJSON:    string(data),
-			seq:       fav.Seq,
-			createdAt: created,
-		}
-		if idx, exists := favIndexByKey[canonicalKey]; exists {
-			favorites[idx] = pf
-		} else {
-			favIndexByKey[canonicalKey] = len(favorites)
-			favorites = append(favorites, pf)
-		}
+	favorites, err := prepareBackupFavorites(payload.Favorites, budget)
+	if err != nil {
+		return nil, err
 	}
-
-	// Validate settings keys. The internal config revision sequence is never part of a user
-	// backup: importing one must not be able to lower (or otherwise rewrite) the local
-	// monotonic counter and let a stale CAS write match a restored config.
-	settingKeys := make([]string, 0, len(payload.Settings))
-	settings := make(map[string]string, len(payload.Settings))
-	for k, v := range payload.Settings {
-		if k == configRevSeqKey {
-			continue
-		}
-		if strings.TrimSpace(k) == "" {
-			return nil, errors.New("备份设置包含空键名")
-		}
-		settingKeys = append(settingKeys, k)
-		settings[k] = v
-	}
-	slices.Sort(settingKeys)
 
 	// Validate fusion calibrations (deduplicating by trimmed channel key).
 	calIndexByKey := make(map[string]int, len(payload.FusionCalibrations))
@@ -961,8 +1873,10 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	recentIndexByKey := make(map[string]int, len(payload.RecentlyPlayed))
 	recentlyPlayed := make([]preparedRecentlyPlay, 0, len(payload.RecentlyPlayed))
 	for i, rec := range payload.RecentlyPlayed {
-		if len(rec.Channel) == 0 || !hasValidChannelIdentity(rec.Channel) {
-			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 缺少有效的频道流地址或标识", i)
+		configID := strings.TrimSpace(rec.ConfigID)
+		allowLocal := configID == "" || configAllowsLocal[configID]
+		if err := validateBackupChannel(rec.Channel, allowLocal, budget, 0); err != nil {
+			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
 		}
 		cp := rec.Channel.Clone()
 		canonicalKey := cp.RecomputeKey()
@@ -976,7 +1890,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 		pr := preparedRecentlyPlay{
 			key:      canonicalKey,
-			configID: strings.TrimSpace(rec.ConfigID),
+			configID: configID,
 			chJSON:   string(data),
 			seq:      rec.Seq,
 			playedAt: playedAt,
@@ -1031,7 +1945,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 		normalizedURL, err := model.ValidateBookmarkURL(b.URL)
 		if err != nil {
-			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 地址无效：%w", i, err)
+			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 地址无效", i)
 		}
 		b.URL = normalizedURL
 		b.Title = strings.TrimSpace(b.Title)
@@ -1043,18 +1957,43 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 位置无效：%v", i, b.Position)
 		}
 		if b.ModifiedAt.IsZero() {
-			b.ModifiedAt = time.Now()
+			b.ModifiedAt = payload.ExportedAt
 		}
 		b.ModifiedAt = time.Unix(b.ModifiedAt.Unix(), 0)
 		if !b.IconModifiedAt.IsZero() {
 			b.IconModifiedAt = time.Unix(b.IconModifiedAt.Unix(), 0)
 		}
 		if idx, exists := bookmarkIndexByID[b.RecordID]; exists {
-			bookmarks[idx] = b
+			prior := bookmarks[idx]
+			if b.ModifiedAt.After(prior.ModifiedAt) ||
+				(b.ModifiedAt.Equal(prior.ModifiedAt) && (b.IsRemoved || !prior.IsRemoved)) {
+				bookmarks[idx] = b
+			}
 		} else {
 			bookmarkIndexByID[b.RecordID] = len(bookmarks)
 			bookmarks = append(bookmarks, b)
 		}
+	}
+
+	// Ranks are relative ordering, so compact imported ranks without trusting an
+	// external value as the next append position. History seq is a timestamp tie-breaker.
+	slices.SortStableFunc(configs, func(a, b *PreparedConfigSave) int {
+		return cmp.Or(cmp.Compare(a.Config.Seq, b.Config.Seq), a.Config.CreatedAt.Compare(b.Config.CreatedAt), cmp.Compare(a.Config.ID, b.Config.ID))
+	})
+	for i, p := range configs {
+		p.Config.Seq = i
+	}
+	slices.SortStableFunc(proxies, func(a, b model.UserProxy) int {
+		return cmp.Or(cmp.Compare(a.Seq, b.Seq), a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	for i := range proxies {
+		proxies[i].Seq = int64(i)
+	}
+	slices.SortStableFunc(favorites, func(a, b preparedFavorite) int {
+		return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(b.createdAt, a.createdAt), cmp.Compare(a.key, b.key))
+	})
+	for i := range favorites {
+		favorites[i].seq = i
 	}
 
 	return &preparedBackup{
@@ -1068,6 +2007,76 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		playbackProgress: playbackProgress,
 		bookmarks:        bookmarks,
 	}, nil
+}
+
+func prepareBackupFavorites(input []model.Favorite, budget *backupChannelBudget) ([]preparedFavorite, error) {
+	type candidate struct {
+		preparedFavorite
+		fingerprint [sha256.Size]byte
+	}
+	favorites := make([]candidate, 0, len(input))
+	bySnapshot := make(map[[sha256.Size]byte]int, len(input))
+	canonicalOwner := make(map[string]int, len(input))
+	for i, fav := range input {
+		if err := validateBackupChannel(fav.Channel, true, budget, 0); err != nil {
+			return nil, fmt.Errorf("备份收藏 favorites[%d] 无效：%w", i, err)
+		}
+		ch := fav.Channel.Clone()
+		canonicalKey := ch.RecomputeKey()
+		ch[model.KeyEntryID] = canonicalKey
+		// Stable map ordering gives identical snapshots the same fingerprint.
+		data, err := stdjson.Marshal(ch)
+		if err != nil {
+			return nil, fmt.Errorf("序列化备份收藏 favorites[%d] 失败：%w", i, err)
+		}
+		createdAt := fav.CreatedAt.Unix()
+		if fav.CreatedAt.IsZero() {
+			createdAt = time.Now().Unix()
+		}
+		item := candidate{
+			preparedFavorite: preparedFavorite{
+				key: fav.Key, canonicalKey: canonicalKey, chJSON: string(data),
+				seq: fav.Seq, createdAt: createdAt,
+			},
+			fingerprint: sha256.Sum256(data),
+		}
+		if idx, exists := bySnapshot[item.fingerprint]; exists {
+			if favorites[idx].key == canonicalKey {
+				item.key = canonicalKey
+			}
+			favorites[idx] = item
+			continue
+		}
+		bySnapshot[item.fingerprint] = len(favorites)
+		favorites = append(favorites, item)
+	}
+	for i, item := range favorites {
+		if _, exists := canonicalOwner[item.canonicalKey]; !exists || item.key == item.canonicalKey {
+			canonicalOwner[item.canonicalKey] = i
+		}
+	}
+	keys := make(map[string]struct{}, len(favorites))
+	for key := range canonicalOwner {
+		keys[key] = struct{}{}
+	}
+	out := make([]preparedFavorite, 0, len(favorites))
+	for i, item := range favorites {
+		if canonicalOwner[item.canonicalKey] == i {
+			item.key = item.canonicalKey
+		} else if _, occupied := keys[item.key]; item.key == "" || occupied {
+			// Old exports sometimes supplied the canonical key for every row.
+			// Derive a persistent fallback for those distinct snapshots.
+			for n := 0; ; n++ {
+				item.key = fmt.Sprintf("legacy-favorite:%x:%d", item.fingerprint, n)
+				if _, occupied := keys[item.key]; !occupied {
+					break
+				}
+			}
+		}
+		keys[item.key] = struct{}{}
+		out = append(out, item.preparedFavorite)
+	}
+	return out, nil
 }
 
 func isValidConfigType(t model.ConfigType) bool {
@@ -1091,6 +2100,333 @@ func hasValidChannelIdentity(ch model.Channel) bool {
 		ch.FusionIdentity() != "" ||
 		strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" ||
 		strings.TrimSpace(ch[model.KeyStreamID]) != ""
+}
+
+func isBackupLocalConfig(kind model.ConfigType) bool {
+	return kind == model.ConfigTypeLocal || kind == model.ConfigTypeBlank
+}
+
+func isOptionalBackupHTTPURL(raw string) bool {
+	return !hasControlChars(raw) && !strings.ContainsRune(raw, '\\') &&
+		(strings.TrimSpace(raw) == "" || m3u.IsValidHTTPURL(raw))
+}
+
+func isBackupLocalMediaURL(raw string) bool {
+	if isBackupLocalPath(raw) {
+		return true
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "file" && u.User == nil &&
+		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
+		strings.HasPrefix(u.Path, "/") && isBackupLocalPath(u.Path)
+}
+
+func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChannelBudget, depth int) error {
+	if err := budget.charge(channelSnapshotBytes(ch)); err != nil {
+		return err
+	}
+	if !hasValidChannelIdentity(ch) {
+		return errors.New("缺少有效的频道流地址或标识")
+	}
+	// Provider snapshots remain remote even when detached or displayed by a local config.
+	for _, key := range []string{model.KeyStalkerCmd, model.KeyStalkerPortal, model.KeyStalkerMAC,
+		model.KeyStalkerEndpt, model.KeyXtreamServer, model.KeyStreamID, model.KeyMergeSourceID} {
+		if strings.TrimSpace(ch[key]) != "" {
+			allowLocal = false
+		}
+	}
+	for _, key := range []string{model.KeyURL, model.KeyFusionVideo, model.KeyFusionAudio} {
+		raw := ch[key]
+		if hasControlChars(raw) {
+			return fmt.Errorf("频道 %s 包含控制字符", key)
+		}
+		addr := strings.TrimSpace(raw)
+		if addr != "" && !(m3u.IsSupportedStreamURL(addr) && !strings.ContainsRune(addr, '\\')) &&
+			!(allowLocal && isBackupLocalMediaURL(addr)) {
+			return fmt.Errorf("频道 %s 的流地址无效", key)
+		}
+	}
+	for _, key := range []string{model.KeyStalkerPortal, model.KeyStalkerEndpt, model.KeyXtreamServer} {
+		if !isOptionalBackupHTTPURL(ch[key]) {
+			return fmt.Errorf("频道 %s 的服务器地址无效", key)
+		}
+	}
+	// These fields steer a fetch rather than only describe a channel: a local path or an
+	// unsupported scheme restored here would silently become an outbound read target.
+	if err := validateBackupChannelCatchupSource(ch[model.KeyCatchupSource], allowLocal); err != nil {
+		return err
+	}
+	if err := validateBackupChannelLogo(ch[model.KeyTvgLogo], allowLocal); err != nil {
+		return err
+	}
+	for _, key := range []string{model.KeyHTTPProxy, model.KeySOCKS5Proxy} {
+		if err := validateBackupChannelProxy(key, ch[key]); err != nil {
+			return err
+		}
+	}
+	routes := strings.TrimSpace(ch[model.KeySubChannels])
+	if routes == "" {
+		return nil
+	}
+	if depth >= 4 || len(routes) > maxBackupSettingValueLen {
+		return errors.New("备份备用线路嵌套或长度超过上限")
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(routes))
+	if dec.PeekKind() != jsontext.KindBeginArray {
+		return errors.New("备份备用线路必须是 JSON 数组")
+	}
+	_, _ = dec.ReadToken()
+	for dec.PeekKind() != jsontext.KindEndArray {
+		_, count := dec.StackIndex(1)
+		if count >= maxBackupSubRoutes {
+			return errors.New("备份备用线路数量超过上限")
+		}
+		route, err := readBackupRoute(dec)
+		if err != nil {
+			return err
+		}
+		if err := validateBackupChannel(route, allowLocal, budget, depth+1); err != nil {
+			return err
+		}
+	}
+	if !finishBackupJSON(dec) {
+		return errors.New("备份备用线路格式无效")
+	}
+	return nil
+}
+
+// channelSnapshotBytes estimates the encoded size a channel record occupies once it is written
+// to channels_json / channel_json, so a restore can budget the decoded payload before it starts.
+func channelSnapshotBytes(ch model.Channel) int {
+	n := 2 // enclosing braces
+	for k, v := range ch {
+		// "key":"value",  — quoting and the separating colon/comma, plus a per-member margin.
+		n += len(k) + len(v) + 8
+	}
+	return n
+}
+
+// forbiddenCatchupSourcePrefixes are scheme-ish prefixes a catchup template may never carry: the
+// expanded URL is handed to the player, where file: reads a local path and subfile:/concat: are
+// FFmpeg pseudo-protocols that read local files or splice them into a stream. A legitimate
+// IPTV catchup-source is a suffix appended to the channel's own stream URL ("?playseek=...",
+// "/timeshift/...") or a full stream URL, never a file target.
+var forbiddenCatchupSourcePrefixes = []string{"file:", "subfile:", "subfile,", "concat:", "concat,"}
+
+// validateBackupChannelCatchupSource checks model.KeyCatchupSource. A legitimate template is
+// either a relative suffix (?query, &query, /path, ${...} expansion) or a full stream URL; it is
+// never a local filesystem path and never a file-reading pseudo-protocol. A config whose own
+// source is local (allowLocal) may still point catchup at a local file.
+func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
+	const key = model.KeyCatchupSource
+	if hasControlChars(raw) {
+		return fmt.Errorf("频道 %s 包含控制字符", key)
+	}
+	template := strings.TrimSpace(raw)
+	if template == "" {
+		return nil
+	}
+	if strings.ContainsRune(template, '\\') {
+		return fmt.Errorf("频道 %s 的地址无效", key)
+	}
+	lower := strings.ToLower(template)
+	// A full stream URL: an absolute archive stream is fine even for a remote config, because it
+	// names a network host rather than a local file. A local config may name a local media file,
+	// which is what its own channels already do.
+	fullURL := strings.Contains(template, "://")
+	if fullURL && allowLocal && isBackupLocalMediaURL(template) {
+		return nil
+	}
+	for _, prefix := range forbiddenCatchupSourcePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
+		}
+	}
+	if hasForbiddenURLScheme(template) {
+		return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
+	}
+	if fullURL {
+		if !m3u.IsSupportedStreamURL(template) {
+			return fmt.Errorf("频道 %s 的地址无效", key)
+		}
+		return nil
+	}
+	// Everything else is appended to the channel's own stream URL, so it can never resolve to a
+	// local file on its own. Reject only what some consumer could still interpret as one.
+	if hasPathTraversal(template) {
+		return fmt.Errorf("频道 %s 的地址无效", key)
+	}
+	if isBackupUnixAbsolutePath(template) && !allowLocal {
+		return fmt.Errorf("频道 %s 不能指向本地路径", key)
+	}
+	return nil
+}
+
+// isBackupUnixAbsolutePath reports whether raw is an absolute POSIX or Windows filesystem path
+// (or a UNC share) rather than a path suffix appended to a stream URL. A catchup template like
+// "/timeshift/play.ts" is a legitimate suffix; "/etc/passwd" is not, but the two are only
+// distinguishable by intent, so both are rejected for a remote config and allowed for a local one.
+func isBackupUnixAbsolutePath(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	path := strings.ReplaceAll(raw, `\`, "/")
+	if strings.HasPrefix(path, "//") {
+		host, share, ok := strings.Cut(path[2:], "/")
+		return ok && host != "" && share != ""
+	}
+	if len(path) >= 3 && path[1:3] == ":/" {
+		c := path[0]
+		return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	}
+	// A bare "/x" is ambiguous: it is a URL path suffix far more often than a filesystem path.
+	// Only the well-known local credential/system roots are treated as filesystem paths.
+	if !strings.HasPrefix(path, "/") {
+		return false
+	}
+	root, _, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	switch strings.ToLower(root) {
+	case "etc", "users", "home", "root", "private", "var", "tmp", "proc", "sys", "dev", "mnt", "media", "volumes", "windows", "program files":
+		return true
+	}
+	return false
+}
+
+// validateBackupChannelLogo checks model.KeyTvgLogo. A remote config may only reference a
+// network image: a restored file:// or local path would make the UI read a local file.
+func validateBackupChannelLogo(raw string, allowLocal bool) error {
+	const key = model.KeyTvgLogo
+	if hasControlChars(raw) {
+		return fmt.Errorf("频道 %s 包含控制字符", key)
+	}
+	logo := strings.TrimSpace(raw)
+	if logo == "" {
+		return nil
+	}
+	if strings.ContainsRune(logo, '\\') {
+		return fmt.Errorf("频道 %s 的地址无效", key)
+	}
+	// A local config may point at local artwork, exactly as its channels point at local media.
+	// That check runs first so a config whose own source is local is not blocked by the generic
+	// scheme ban below.
+	if allowLocal && isBackupLocalMediaURL(logo) {
+		return nil
+	}
+	if hasForbiddenURLScheme(logo) {
+		return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
+	}
+	if !m3u.IsValidHTTPURL(logo) {
+		return fmt.Errorf("频道 %s 必须是 http:// 或 https:// 地址", key)
+	}
+	return nil
+}
+
+// validateBackupChannelProxy checks model.KeyHTTPProxy and model.KeySOCKS5Proxy. The value is
+// handed to the dialer, so it must be a proxy authority (host:port or a proxy URL) and never a
+// local path or a file-reading scheme.
+func validateBackupChannelProxy(key, raw string) error {
+	if hasControlChars(raw) {
+		return fmt.Errorf("频道 %s 包含控制字符", key)
+	}
+	addr := strings.TrimSpace(raw)
+	if addr == "" {
+		return nil
+	}
+	// The dialer accepts "host:port" and a proxy URL; nothing else, and never a file target.
+	if strings.ContainsRune(addr, '\\') || hasForbiddenURLScheme(addr) {
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
+	}
+	scheme := "http"
+	hostPort := addr
+	if idx := strings.Index(addr, "://"); idx >= 0 {
+		scheme = strings.ToLower(addr[:idx])
+		hostPort = addr[idx+3:]
+	} else if isBackupUnixAbsolutePath(addr) {
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
+	}
+	if strings.ContainsAny(hostPort, "/?#") {
+		return fmt.Errorf("频道 %s 只能包含主机与端口", key)
+	}
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("频道 %s 使用了不支持的代理协议", key)
+	}
+	if hostPort == "" || strings.ContainsAny(hostPort, " \t\r\n") {
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
+	}
+	if strings.ContainsRune(hostPort, '@') {
+		// Channel proxy overrides can carry credentials. Validate the URL and check the
+		// authority separately so malformed userinfo never appears in the returned error.
+		u, err := url.Parse(scheme + "://" + hostPort)
+		if err != nil || u.User == nil || u.Hostname() == "" {
+			return fmt.Errorf("频道 %s 的代理地址无效", key)
+		}
+		credential, _ := u.User.Password()
+		if hasControlChars(u.User.Username()) || hasControlChars(credential) {
+			return fmt.Errorf("频道 %s 包含控制字符", key)
+		}
+		hostPort = u.Host
+	}
+	host, port := hostPort, ""
+	if h, p, err := net.SplitHostPort(hostPort); err == nil {
+		if p == "" {
+			return fmt.Errorf("频道 %s 的代理端口无效", key)
+		}
+		host, port = h, p
+	} else if strings.HasPrefix(hostPort, "[") && strings.HasSuffix(hostPort, "]") {
+		host = strings.Trim(hostPort, "[]")
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) == nil {
+		if _, err := validateCanonicalUserProxyHost(host); err != nil {
+			return fmt.Errorf("频道 %s 的主机地址无效", key)
+		}
+	}
+	if port != "" {
+		if _, err := validateUserProxyPort(port); err != nil {
+			return fmt.Errorf("频道 %s 的代理端口无效", key)
+		}
+	}
+	return nil
+}
+
+func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
+	if dec.PeekKind() != jsontext.KindBeginObject {
+		return nil, errors.New("备份备用线路必须是 JSON 对象")
+	}
+	_, _ = dec.ReadToken()
+	route := make(model.Channel)
+	for dec.PeekKind() != jsontext.KindEndObject {
+		if len(route) >= maxBackupRouteKeys {
+			return nil, errors.New("备份备用线路字段数量超过上限")
+		}
+		name, err := dec.ReadToken()
+		if err != nil {
+			return nil, errors.New("备份备用线路字段无效")
+		}
+		key := name.String()
+		if len(key) > maxBackupSettingKeyLen {
+			return nil, errors.New("备份备用线路字段名过长")
+		}
+		token, err := dec.ReadToken()
+		if err != nil || token.Kind() != jsontext.KindString {
+			return nil, errors.New("备份备用线路字段必须是字符串")
+		}
+		value := token.String()
+		limit := maxBackupStringLen
+		if key == model.KeySubChannels {
+			limit = maxBackupSettingValueLen
+		}
+		if len(value) > limit {
+			return nil, errors.New("备份备用线路字段值过长")
+		}
+		route[key] = value
+	}
+	_, err := dec.ReadToken()
+	if err != nil {
+		return nil, errors.New("备份备用线路格式无效")
+	}
+	return route, nil
 }
 
 func listConfigsQuery(q sqlQueryer) ([]*model.Config, error) {
@@ -1142,7 +2478,6 @@ func listFavoritesQuery(q sqlQueryer) ([]model.Favorite, error) {
 			fav.Channel = model.Channel{}
 		}
 		canonicalKey := fav.Channel.RecomputeKey()
-		fav.Key = canonicalKey
 		fav.Channel[model.KeyEntryID] = canonicalKey
 		fav.CreatedAt = time.Unix(created, 0)
 		out = append(out, fav)

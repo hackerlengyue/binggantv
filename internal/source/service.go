@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 // RefreshConfig refreshes a Config in-place according to its ConfigType (1-5).

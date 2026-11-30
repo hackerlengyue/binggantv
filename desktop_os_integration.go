@@ -1,0 +1,861 @@
+package main
+
+import (
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/egoist/mygo"
+
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+)
+
+const (
+	desktopAppName      = "饼干TV"
+	desktopAppVersion   = "0.1.0"
+	desktopAppCopyright = "© binggantv"
+)
+
+// Injectable native OS hooks for headless unit tests; nil in production.
+var (
+	nativeSetThemeSource        func(mygo.ThemeSource)
+	nativeSetLanguages          func([]string)
+	nativeSetLocale             func(string)
+	nativeAppLocale             func() string
+	nativeIsURLSchemeRegistered func(string) bool
+	nativeRegisterURLScheme     func(string) error
+	nativeSetDockMenu           func(*mygo.Menu)
+	nativeSetJumpListTasks      func([]mygo.JumpListTask)
+	nativeAddRecentDocument     func(string)
+	nativeShowAboutPanel        func(mygo.AboutPanelOptions)
+	windowProgressApplier       func(*mygo.Window, mygo.ProgressBar)
+
+	// appWideProgressPlatform reports whether OS progress bars belong to the
+	// application icon (macOS Dock, Linux launcher) rather than per-window
+	// taskbar buttons (Windows). Overridable in tests.
+	appWideProgressPlatform = func() bool {
+		return runtime.GOOS == "darwin" || runtime.GOOS == "linux"
+	}
+
+	// urlSchemeAutoRegisterOS reports whether startup should ensure URL scheme
+	// registrations for portable/dev launches (Windows HKCU). Overridable in tests.
+	urlSchemeAutoRegisterOS = func() bool {
+		return runtime.GOOS == "windows"
+	}
+
+	droppedPlaylistImporter func(a *app, path string, winGen uint64)
+	droppedLocalVideoOpener func(a *app, ch model.Channel, playlist []model.Channel, idx int)
+	droppedSubtitleLoader   func(a *app, path string, reqID uint64)
+	droppedMainWindowOpener func(m *windowManager)
+)
+
+var desktopURLSchemes = []string{"aptv", "binggantv", "kankan"}
+
+type appProgressEntry struct {
+	token uint64
+	fn    func(windowScope, float64, mygo.ProgressState)
+}
+
+var (
+	appProgressMu       sync.RWMutex
+	appProgressNextTok  uint64
+	appProgressHandlers = map[*app]appProgressEntry{}
+
+	desktopReadyMu       sync.Mutex
+	pendingAppearanceApp = map[*app]bool{}
+	pendingLanguagesApp  = map[*app]bool{}
+	pendingLocaleApp     = map[*app]bool{}
+	pendingDockMgr       = map[*windowManager]bool{}
+	pendingJumpListMgr   = map[*windowManager]bool{}
+)
+
+// themeSourceForAppearance maps the persisted Chinese appearance preference to
+// MyGo's native ThemeSource.
+func themeSourceForAppearance(appearance string) mygo.ThemeSource {
+	switch strings.TrimSpace(appearance) {
+	case "浅色":
+		return mygo.ThemeLight
+	case "深色":
+		return mygo.ThemeDark
+	default:
+		return mygo.ThemeSystem
+	}
+}
+
+func (a *app) reapplyThemeChrome() {
+	if a == nil {
+		return
+	}
+	if v, ok := windowManagers.Load(a); ok {
+		if m, _ := v.(*windowManager); m != nil {
+			m.applyThemeChrome()
+		}
+	}
+}
+
+// applyNativeAppearance synchronizes the app's appearance setting with MyGo's
+// native OS theme source. In headless tests without an injected hook it is a
+// no-op so unit tests never mutate OS theme state.
+func (a *app) applyNativeAppearance() {
+	if a == nil {
+		return
+	}
+	src := themeSourceForAppearance(a.settings.appearance)
+	if nativeSetThemeSource != nil {
+		nativeSetThemeSource(src)
+		a.reapplyThemeChrome()
+		return
+	}
+	if mygo.App.IsReady() {
+		mygo.Theme.SetSource(src)
+		a.reapplyThemeChrome()
+		return
+	}
+	if !a.isLiveUI() {
+		return
+	}
+	desktopReadyMu.Lock()
+	if pendingAppearanceApp[a] {
+		desktopReadyMu.Unlock()
+		return
+	}
+	pendingAppearanceApp[a] = true
+	desktopReadyMu.Unlock()
+
+	mygo.App.WhenReady(func() {
+		desktopReadyMu.Lock()
+		delete(pendingAppearanceApp, a)
+		desktopReadyMu.Unlock()
+		mygo.Theme.SetSource(themeSourceForAppearance(a.settings.appearance))
+		a.reapplyThemeChrome()
+	})
+}
+
+// clampProgress01 clamps a progress fraction into [0, 1], mapping NaN and
+// negative values to 0 and +Inf or values above 1 to 1.
+func clampProgress01(v float64) float64 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if math.IsInf(v, 1) || v >= 1 {
+		return 1
+	}
+	return v
+}
+
+// supportedNativeLanguageTags returns kankan's supported BCP-47 language tags
+// in priority order, with the fallback language first.
+func supportedNativeLanguageTags() []string {
+	supported := i18n.SupportedLanguages()
+	tags := make([]string, 0, len(supported))
+	for _, opt := range supported {
+		if code := strings.TrimSpace(string(opt.Code)); code != "" {
+			tags = append(tags, code)
+		}
+	}
+	return tags
+}
+
+// nativeLocaleTagForSetting maps kankan's persisted language setting to the
+// BCP-47 tag expected by mygo.App.SetLocale ("" for follow-system).
+func nativeLocaleTagForSetting(setting string) string {
+	lang := strings.TrimSpace(setting)
+	if lang == "" || lang == i18n.FollowSystem {
+		return ""
+	}
+	return string(i18n.ResolveLanguage(lang))
+}
+
+// registerNativeLanguages registers kankan's supported BCP-47 language tags
+// with MyGo so OS locale changes resolve across all supported languages and
+// fire App.OnLocaleChanged.
+func (a *app) registerNativeLanguages() {
+	if a == nil {
+		return
+	}
+	tags := supportedNativeLanguageTags()
+	if len(tags) == 0 {
+		return
+	}
+	if nativeSetLanguages != nil {
+		nativeSetLanguages(tags)
+		return
+	}
+	if mygo.App.IsReady() {
+		mygo.App.SetLanguages(tags...)
+		return
+	}
+	if !a.isLiveUI() {
+		return
+	}
+	desktopReadyMu.Lock()
+	if pendingLanguagesApp[a] {
+		desktopReadyMu.Unlock()
+		return
+	}
+	pendingLanguagesApp[a] = true
+	desktopReadyMu.Unlock()
+
+	mygo.App.WhenReady(func() {
+		desktopReadyMu.Lock()
+		delete(pendingLanguagesApp, a)
+		desktopReadyMu.Unlock()
+		mygo.App.SetLanguages(supportedNativeLanguageTags()...)
+	})
+}
+
+// applyNativeLocale synchronizes kankan's language preference with MyGo's
+// native locale override ("" follows the OS preferred languages). On startup,
+// follow-system skips calling SetLocale("") when MYGO_LOCALE is active so
+// `mygo dev -lang` overrides are preserved.
+func (a *app) applyNativeLocale(isStartup bool) {
+	if a == nil {
+		return
+	}
+	tag := nativeLocaleTagForSetting(a.settings.language)
+	if nativeSetLocale != nil {
+		nativeSetLocale(tag)
+		return
+	}
+	if isStartup && tag == "" && strings.TrimSpace(os.Getenv("MYGO_LOCALE")) != "" {
+		return
+	}
+	if mygo.App.IsReady() {
+		mygo.App.SetLocale(tag)
+		return
+	}
+	if !a.isLiveUI() {
+		return
+	}
+	desktopReadyMu.Lock()
+	if pendingLocaleApp[a] {
+		desktopReadyMu.Unlock()
+		return
+	}
+	pendingLocaleApp[a] = true
+	desktopReadyMu.Unlock()
+
+	mygo.App.WhenReady(func() {
+		desktopReadyMu.Lock()
+		delete(pendingLocaleApp, a)
+		desktopReadyMu.Unlock()
+		cur := nativeLocaleTagForSetting(a.settings.language)
+		if isStartup && cur == "" && strings.TrimSpace(os.Getenv("MYGO_LOCALE")) != "" {
+			return
+		}
+		mygo.App.SetLocale(cur)
+	})
+}
+
+func applyWindowProgress(w *mygo.Window, pb mygo.ProgressBar) bool {
+	if w == nil || w.IsDestroyed() {
+		return false
+	}
+	if windowProgressApplier != nil {
+		windowProgressApplier(w, pb)
+		return true
+	}
+	if !mygo.App.IsReady() {
+		return false
+	}
+	w.SetProgressBar(pb)
+	return true
+}
+
+// setWindowProgress updates the native taskbar/Dock progress bar on every live
+// window matched by scope. On platforms where progress is app-wide (macOS Dock,
+// Linux launcher), clearing progress after the scoped window closed falls back
+// to any remaining live managed window so the indicator never stays stuck.
+func (m *windowManager) setWindowProgress(scope windowScope, value float64, state mygo.ProgressState) {
+	if m == nil || scope == winScopeNone {
+		return
+	}
+	clamped := clampProgress01(value)
+	if state == mygo.ProgressNone {
+		clamped = 0
+	}
+	pb := mygo.ProgressBar{
+		State: state,
+		Value: clamped,
+	}
+	applied := false
+	for _, w := range m.windowsForScope(scope) {
+		if applyWindowProgress(w, pb) {
+			applied = true
+		}
+	}
+	if !applied && state == mygo.ProgressNone && appWideProgressPlatform() {
+		for _, w := range m.windowsForScope(winScopeAll) {
+			if applyWindowProgress(w, pb) {
+				break
+			}
+		}
+	}
+}
+
+// setWindowProgress forwards an app-level progress update to the windowManager
+// registered by initDesktopOSIntegration. It is a safe no-op when headless or
+// after desktop OS integration cleanup has run.
+func (a *app) setWindowProgress(scope windowScope, value float64, state mygo.ProgressState) {
+	if a == nil {
+		return
+	}
+	appProgressMu.RLock()
+	entry, ok := appProgressHandlers[a]
+	appProgressMu.RUnlock()
+	if !ok || entry.fn == nil {
+		return
+	}
+	entry.fn(scope, value, state)
+}
+
+// initDesktopOSIntegration installs MyGo v0.10.0 desktop OS integrations:
+// app version metadata, initial theme sync, Dock menu, Windows JumpList,
+// per-app window progress routing, and OS theme/locale/memory-warning
+// subscriptions. The returned cleanup function is idempotent.
+func (m *windowManager) initDesktopOSIntegration() func() {
+	if m == nil || m.app == nil {
+		return func() {}
+	}
+	a := m.app
+
+	mygo.App.SetVersion(desktopAppVersion)
+
+	appProgressMu.Lock()
+	appProgressNextTok++
+	tok := appProgressNextTok
+	appProgressHandlers[a] = appProgressEntry{
+		token: tok,
+		fn:    m.setWindowProgress,
+	}
+	appProgressMu.Unlock()
+
+	a.registerNativeLanguages()
+	a.applyNativeLocale(true)
+	// The menu bar built before this point resolved 跟随系统 against the
+	// process environment; seeding the runtime locale can change that language,
+	// so rebuild it to keep the OS menu bar in the language the app now shows.
+	if m.seedRuntimeSystemLocale() {
+		rebuildMenuBar(m)
+	}
+	m.ensureWindowsURLSchemes()
+	a.applyNativeAppearance()
+	m.setupDockMenu()
+	m.setupJumpList()
+
+	offTheme := mygo.Theme.OnUpdated(func() {
+		m.handleNativeThemeUpdated()
+	})
+	offLocale := mygo.App.OnLocaleChanged(func(locale string) {
+		m.handleNativeLocaleChanged(locale)
+	})
+	offMemory := mygo.App.OnMemoryWarning(func() {
+		m.handleNativeMemoryWarning()
+	})
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if offTheme != nil {
+				offTheme()
+			}
+			if offLocale != nil {
+				offLocale()
+			}
+			if offMemory != nil {
+				offMemory()
+			}
+			appProgressMu.Lock()
+			if cur, ok := appProgressHandlers[a]; ok && cur.token == tok {
+				delete(appProgressHandlers, a)
+			}
+			appProgressMu.Unlock()
+		})
+	}
+}
+
+// seedRuntimeSystemLocale seeds i18n's live runtime OS locale from MyGo's
+// resolved App.Locale() at startup when the user is following the system
+// language, matching OnLocaleChanged updates. It reports whether that seeding
+// changed the resolved UI language, so the caller can rebuild the OS menu bar
+// that setupMenu built before the runtime locale existed.
+func (m *windowManager) seedRuntimeSystemLocale() bool {
+	if m == nil || m.app == nil {
+		return false
+	}
+	lang := strings.TrimSpace(m.app.settings.language)
+	if lang != "" && lang != i18n.FollowSystem {
+		return false
+	}
+	var tag string
+	if nativeAppLocale != nil {
+		tag = strings.TrimSpace(nativeAppLocale())
+	} else if mygo.App.IsReady() {
+		tag = strings.TrimSpace(mygo.App.Locale())
+	}
+	if tag == "" {
+		return false
+	}
+	before := i18n.ResolveLanguage(m.app.settings.language)
+	i18n.SetRuntimeSystemLocale(tag)
+	return i18n.ResolveLanguage(m.app.settings.language) != before
+}
+
+// ensureWindowsURLSchemes registers aptv:// and kankan:// under HKCU on
+// Windows portable/dev launches when not already pointing at this executable.
+// In headless unit tests without injected hooks it is a no-op.
+func (m *windowManager) ensureWindowsURLSchemes() {
+	if m == nil || m.app == nil || !urlSchemeAutoRegisterOS() {
+		return
+	}
+	isReg := nativeIsURLSchemeRegistered
+	reg := nativeRegisterURLScheme
+	if isReg == nil && reg == nil {
+		if !mygo.App.IsReady() || !m.app.isLiveUI() {
+			return
+		}
+		isReg = mygo.App.IsURLSchemeRegistered
+		reg = mygo.App.RegisterURLScheme
+	}
+	if isReg == nil {
+		isReg = func(string) bool { return false }
+	}
+	if reg == nil {
+		return
+	}
+	for _, scheme := range desktopURLSchemes {
+		if isReg(scheme) {
+			continue
+		}
+		if err := reg(scheme); err != nil {
+			log.Printf("kankan: register URL scheme %q: %v", scheme, err)
+		}
+	}
+}
+
+func (m *windowManager) handleNativeThemeUpdated() {
+	if m == nil || m.app == nil {
+		return
+	}
+	m.applyThemeChrome()
+	m.invalidateScope(winScopeAll)
+}
+
+func (m *windowManager) handleNativeLocaleChanged(locale string) {
+	if m == nil || m.app == nil {
+		return
+	}
+	m.runDispatchOnMain(func() {
+		if m.app == nil {
+			return
+		}
+		lang := strings.TrimSpace(m.app.settings.language)
+		if lang != "" && lang != i18n.FollowSystem {
+			return
+		}
+		if tag := strings.TrimSpace(locale); tag != "" {
+			i18n.SetRuntimeSystemLocale(tag)
+		}
+		m.refreshLocalizedChrome()
+	})
+}
+
+func (m *windowManager) handleNativeMemoryWarning() {
+	if m == nil || m.app == nil {
+		return
+	}
+	m.runDispatchOnMain(func() {
+		if m.app == nil {
+			return
+		}
+		m.app.trimDesktopMemoryCaches()
+		m.invalidateScope(winScopeMain | winScopePlayer)
+	})
+}
+
+// trimDesktopMemoryCaches releases decoded preview thumbnails and in-memory
+// logo bitmaps without touching disk caches or interrupting active playback.
+// Must run on the UI thread.
+func (a *app) trimDesktopMemoryCaches() {
+	if a == nil {
+		return
+	}
+	a.clearThumbBitmaps()
+	clear(a.logoBitmaps)
+	extra := a.pagesExtra()
+	extra.logoLRU.reset()
+	extra.resetLogoDecodes()
+
+	a.remoteLogoMu.Lock()
+	a.remoteLogoEpoch++
+	clear(a.remoteLogoBitmaps)
+	clear(a.remoteLogoLastUsed)
+	a.remoteLogoAccessSeq = 0
+	clear(a.remoteLogoInFlight)
+	a.remoteLogoMu.Unlock()
+	clearLogoAdaptedBitmaps()
+}
+
+func desktopAboutPanelOptions(lang string) mygo.AboutPanelOptions {
+	return mygo.AboutPanelOptions{
+		ApplicationName:    i18n.T(lang, desktopAppName),
+		ApplicationVersion: desktopAppVersion,
+		Copyright:          desktopAppCopyright,
+	}
+}
+
+func (m *windowManager) showAboutPanel() {
+	lang := ""
+	if m != nil && m.app != nil {
+		lang = m.app.settings.language
+	}
+	opts := desktopAboutPanelOptions(lang)
+	if nativeShowAboutPanel != nil {
+		nativeShowAboutPanel(opts)
+		return
+	}
+	if !mygo.App.IsReady() {
+		return
+	}
+	mygo.App.ShowAboutPanel(opts)
+}
+
+func (m *windowManager) buildDockMenu() *mygo.Menu {
+	lang := m.app.settings.language
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{
+			ID:    "dock-main-window",
+			Label: i18n.T(lang, "主窗口"),
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				m.openMainWindow()
+			},
+		},
+		{
+			ID:    "dock-quick-play",
+			Label: i18n.T(lang, "快速播放"),
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				m.app.quickPlayError = ""
+				m.openQuickPlayWindow()
+			},
+		},
+		{
+			ID:    "dock-browser",
+			Label: i18n.T(lang, "网页嗅探浏览器"),
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				m.openBrowserFromMenu()
+			},
+		},
+		{
+			ID:    "dock-split",
+			Label: i18n.T(lang, "多画面分屏"),
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				m.openSplitFromMenu()
+			},
+		},
+		mygo.Separator(),
+		{
+			ID:    "dock-settings",
+			Label: i18n.T(lang, "设置…"),
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				m.openSettingsWindow()
+			},
+		},
+	})
+}
+
+// setupDockMenu installs the localized macOS Dock menu. It is a no-op on
+// non-macOS platforms (unless a test hook is installed).
+func (m *windowManager) setupDockMenu() {
+	if m == nil || m.app == nil {
+		return
+	}
+	menu := m.buildDockMenu()
+	if nativeSetDockMenu != nil {
+		nativeSetDockMenu(menu)
+		return
+	}
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	if mygo.App.IsReady() {
+		mygo.App.Dock.SetMenu(menu)
+		return
+	}
+	if !m.app.isLiveUI() {
+		return
+	}
+	desktopReadyMu.Lock()
+	if pendingDockMgr[m] {
+		desktopReadyMu.Unlock()
+		return
+	}
+	pendingDockMgr[m] = true
+	desktopReadyMu.Unlock()
+
+	mygo.App.WhenReady(func() {
+		desktopReadyMu.Lock()
+		delete(pendingDockMgr, m)
+		desktopReadyMu.Unlock()
+		m.setupDockMenu()
+	})
+}
+
+func (m *windowManager) buildJumpListTasks() []mygo.JumpListTask {
+	lang := m.app.settings.language
+	return []mygo.JumpListTask{
+		{
+			Title:       i18n.T(lang, "快速播放"),
+			Description: i18n.T(lang, "快速播放"),
+			Args:        []string{"--quick-play"},
+		},
+		{
+			Title:       i18n.T(lang, "网页嗅探浏览器"),
+			Description: i18n.T(lang, "网页嗅探浏览器"),
+			Args:        []string{"--browser"},
+		},
+		{
+			Title:       i18n.T(lang, "多画面分屏"),
+			Description: i18n.T(lang, "多画面分屏"),
+			Args:        []string{"--split"},
+		},
+		{
+			Title:       i18n.T(lang, "设置"),
+			Description: i18n.T(lang, "设置"),
+			Args:        []string{"--settings"},
+		},
+	}
+}
+
+// setupJumpList installs the localized Windows taskbar JumpList tasks. It is a
+// no-op on non-Windows platforms (unless a test hook is installed).
+func (m *windowManager) setupJumpList() {
+	if m == nil || m.app == nil {
+		return
+	}
+	tasks := m.buildJumpListTasks()
+	if nativeSetJumpListTasks != nil {
+		nativeSetJumpListTasks(tasks)
+		return
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if mygo.App.IsReady() {
+		if err := mygo.App.JumpList.SetTasks(tasks); err != nil {
+			log.Printf("kankan: set jump list tasks: %v", err)
+		}
+		return
+	}
+	if !m.app.isLiveUI() {
+		return
+	}
+	desktopReadyMu.Lock()
+	if pendingJumpListMgr[m] {
+		desktopReadyMu.Unlock()
+		return
+	}
+	pendingJumpListMgr[m] = true
+	desktopReadyMu.Unlock()
+
+	mygo.App.WhenReady(func() {
+		desktopReadyMu.Lock()
+		delete(pendingJumpListMgr, m)
+		desktopReadyMu.Unlock()
+		m.setupJumpList()
+	})
+}
+
+// recordRecentDocument registers an existing local file with the OS recent
+// documents list (macOS Dock/Open Recent, Windows JumpList Recent, Linux XBEL).
+func recordRecentDocument(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	clean := normalizeLocalVideoPath(path)
+	if clean == "" {
+		return
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() {
+		return
+	}
+	if abs, err := filepath.Abs(clean); err == nil && abs != "" {
+		clean = abs
+	}
+	if nativeAddRecentDocument != nil {
+		nativeAddRecentDocument(clean)
+		return
+	}
+	if !mygo.App.IsReady() {
+		return
+	}
+	if err := mygo.App.AddRecentDocument(clean); err != nil {
+		log.Printf("kankan: add recent document: %v", err)
+	}
+}
+
+type droppedFileKind uint8
+
+const (
+	droppedFileUnknown droppedFileKind = iota
+	droppedFilePlaylist
+	droppedFileVideo
+	droppedFileSubtitle
+)
+
+func classifyDroppedFile(path string) droppedFileKind {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(path))) {
+	case ".m3u", ".m3u8", ".txt":
+		return droppedFilePlaylist
+	case ".mp4", ".m4v", ".mkv", ".mov", ".ts", ".flv", ".webm", ".avi":
+		return droppedFileVideo
+	case ".srt", ".ass", ".ssa", ".vtt":
+		return droppedFileSubtitle
+	default:
+		return droppedFileUnknown
+	}
+}
+
+func buildDroppedLocalVideoChannel(path string) (model.Channel, string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return nil, "", false
+	}
+	cleanPath := normalizeLocalVideoPath(path)
+	if cleanPath == "" {
+		return nil, "", false
+	}
+	ch := model.Channel{
+		model.KeyName:       localVideoDisplayName(cleanPath),
+		model.KeyURL:        filePathToURL(cleanPath),
+		model.KeyGroupTitle: "本地视频",
+	}
+	ch.EnsureKey()
+	return ch, cleanPath, true
+}
+
+func importDroppedPlaylist(a *app, path string, winGen uint64) {
+	if droppedPlaylistImporter != nil {
+		droppedPlaylistImporter(a, path, winGen)
+		return
+	}
+	a.importDroppedFileAsync(path, winGen)
+}
+
+func openDroppedLocalVideo(a *app, ch model.Channel, playlist []model.Channel, idx int) {
+	if droppedLocalVideoOpener != nil {
+		droppedLocalVideoOpener(a, ch, playlist, idx)
+		return
+	}
+	a.openTrustedLocalVideo(ch, playlist, idx)
+}
+
+func loadDroppedSubtitle(a *app, path string, reqID uint64) {
+	if droppedSubtitleLoader != nil {
+		droppedSubtitleLoader(a, path, reqID)
+		return
+	}
+	go a.loadSidecarSubtitleFile(path, reqID)
+}
+
+func openDroppedMainWindow(m *windowManager) {
+	if droppedMainWindowOpener != nil {
+		droppedMainWindowOpener(m)
+		return
+	}
+	m.openMainWindow()
+}
+
+// handleMainWindowFileDrop routes files dropped onto the Main window:
+// playlists are imported and local videos open immediately in the player.
+func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen uint64) {
+	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
+		return
+	}
+	if winGen == 0 {
+		winGen = m.app.currentMainWinGen()
+	}
+	var videos []model.Channel
+	for _, p := range e.Paths {
+		switch classifyDroppedFile(p) {
+		case droppedFilePlaylist:
+			recordRecentDocument(p)
+			importDroppedPlaylist(m.app, p, winGen)
+		case droppedFileVideo:
+			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
+				recordRecentDocument(cleanPath)
+				videos = append(videos, ch)
+			}
+		}
+	}
+	if len(videos) > 0 {
+		openDroppedLocalVideo(m.app, videos[0], videos, 0)
+	}
+}
+
+// handlePlayerWindowFileDrop routes files dropped onto the Player window:
+// videos play immediately, sidecar subtitles load into the active player, and
+// playlists open the Main window and import asynchronously.
+func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
+	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
+		return
+	}
+	var (
+		videos    []model.Channel
+		subtitles []string
+		playlists []string
+	)
+	for _, p := range e.Paths {
+		switch classifyDroppedFile(p) {
+		case droppedFileVideo:
+			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
+				recordRecentDocument(cleanPath)
+				videos = append(videos, ch)
+			}
+		case droppedFileSubtitle:
+			subtitles = append(subtitles, p)
+		case droppedFilePlaylist:
+			playlists = append(playlists, p)
+		}
+	}
+	if len(videos) > 0 {
+		openDroppedLocalVideo(m.app, videos[0], videos, 0)
+	}
+	if len(subtitles) > 0 {
+		reqID := m.app.player.loadReqID
+		loadDroppedSubtitle(m.app, subtitles[0], reqID)
+	}
+	if len(playlists) > 0 {
+		openDroppedMainWindow(m)
+		winGen := m.app.currentMainWinGen()
+		for _, p := range playlists {
+			recordRecentDocument(p)
+			importDroppedPlaylist(m.app, p, winGen)
+		}
+	}
+}
+
+// handleQuickPlayWindowFileDrop routes local video files dropped onto the
+// Quick Play window straight into the player.
+func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
+	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
+		return
+	}
+	var videos []model.Channel
+	for _, p := range e.Paths {
+		if classifyDroppedFile(p) != droppedFileVideo {
+			continue
+		}
+		if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
+			recordRecentDocument(cleanPath)
+			videos = append(videos, ch)
+		}
+	}
+	if len(videos) > 0 {
+		openDroppedLocalVideo(m.app, videos[0], videos, 0)
+	}
+}

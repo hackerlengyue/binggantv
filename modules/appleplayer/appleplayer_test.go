@@ -1,13 +1,18 @@
 package appleplayer
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -166,6 +171,318 @@ func TestNewPlayerLifecycle(t *testing.T) {
 	}
 	if err := p.Close(); !errors.Is(err, native.ErrClosed) {
 		t.Errorf("second Close = %v, want native.ErrClosed", err)
+	}
+}
+
+func TestSwitchWhileStreamOpening(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+
+	started := make(chan struct{}, 1)
+	stalled, release := context.WithCancel(t.Context())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/stalled.ts" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.(http.Flusher).Flush()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stalled.Done():
+		}
+	}))
+	defer server.Close()
+
+	p, err := NewPlayer()
+	if err != nil {
+		release()
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	defer release()
+
+	req := OpenRequest{URL: server.URL + "/stalled.ts", Engine: "ksplayer", AutoPlay: true, SecondOpen: true}
+	if err := p.Open(req); err != nil {
+		t.Fatalf("open stalled stream: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("player did not request the stalled stream")
+	}
+
+	req.URL = server.URL + "/replacement.ts"
+	opened := make(chan error, 1)
+	go func() { opened <- p.Open(req) }()
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatalf("open replacement stream: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("opening the replacement blocked while the old input was stalled")
+	}
+}
+
+func TestMPEGTSVideoDynamicRange(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate the HEVC fixture")
+	}
+
+	for _, tc := range []struct {
+		name, wantRange             string
+		primaries, matrix, transfer int
+		hardwareDecode              bool
+	}{
+		{"reserved_BT2020_hardware", "HLG", 9, 9, 0, true},
+		{"reserved_BT2020_software", "HLG", 9, 9, 0, false},
+		{"explicit_PQ", "HDR10", 9, 9, 16, true},
+		{"reserved_BT709", "SDR", 1, 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := fmt.Sprintf("hevc_metadata=colour_primaries=%d:matrix_coefficients=%d:transfer_characteristics=%d",
+				tc.primaries, tc.matrix, tc.transfer)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=50", "-t", "3", "-an",
+				"-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-preset", "ultrafast",
+				"-x265-params", "pools=1:frame-threads=1:keyint=12:log-level=error",
+				"-bsf:v", filter, "-f", "mpegts", "pipe:1")
+			stream, err := cmd.Output()
+			if err != nil {
+				var exit *exec.ExitError
+				if errors.As(err, &exit) {
+					if strings.Contains(string(exit.Stderr), "Unknown encoder 'libx265'") {
+						t.Skip("ffmpeg lacks the libx265 fixture encoder")
+					}
+					t.Fatalf("generate HEVC fixture: %v (%s)", err, exit.Stderr)
+				}
+				t.Fatalf("generate HEVC fixture: %v", err)
+			}
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/mp2t")
+				_, _ = w.Write(stream)
+			}))
+			defer server.Close()
+
+			p, err := NewPlayer()
+			if err != nil {
+				t.Fatalf("NewPlayer: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+			if err := p.Open(OpenRequest{
+				URL: server.URL + "/stream.ts", Engine: "ksplayer", HardwareDecode: tc.hardwareDecode,
+				AutoPlay: true, SecondOpen: true, Volume: 1,
+			}); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			var snap PlayerSnapshot
+			waitFor(t, 8*time.Second, "MPEG-TS playback", func() bool {
+				snap = p.Snapshot()
+				return snap.State == "failed" || (snap.Width > 0 && snap.PositionSec > 0)
+			})
+			if snap.State == "failed" || snap.DynamicRange != tc.wantRange {
+				t.Fatalf("MPEG-TS playback = %q, dynamic range = %q, want %q (%s)",
+					snap.State, snap.DynamicRange, tc.wantRange, snap.Error)
+			}
+		})
+	}
+}
+
+// TestHTTP404ErrorOrdering verifies that neither engine emits an empty
+// state="failed", error="", httpStatus=0 snapshot before delivering the real
+// HTTP 404 failure from finish().
+func TestHTTP404ErrorOrdering(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "stream missing", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	for _, engine := range []string{"ksplayer", "avplayer"} {
+		t.Run(engine, func(t *testing.T) {
+			p, err := NewPlayer()
+			if err != nil {
+				t.Fatalf("NewPlayer: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+
+			var mu sync.Mutex
+			var failedSnaps []PlayerSnapshot
+			sub := p.OnUpdate(func(s PlayerSnapshot) {
+				if s.State == "failed" {
+					mu.Lock()
+					failedSnaps = append(failedSnaps, s)
+					mu.Unlock()
+				}
+			})
+			defer func() { _ = sub.Close() }()
+
+			if err := p.Open(OpenRequest{
+				URL:            server.URL + "/missing.m3u8",
+				Engine:         engine,
+				HardwareDecode: true,
+				AutoPlay:       true,
+				Volume:         1,
+				TimeoutSec:     5,
+			}); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			waitFor(t, 8*time.Second, "failed snapshot with 404", func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return len(failedSnaps) > 0
+			})
+
+			mu.Lock()
+			got := append([]PlayerSnapshot(nil), failedSnaps...)
+			mu.Unlock()
+			for i, snap := range got {
+				if snap.Error == "" || snap.HTTPStatus != http.StatusNotFound {
+					t.Errorf("failed snapshot[%d] = (error=%q, httpStatus=%d), want non-empty error and HTTP 404",
+						i, snap.Error, snap.HTTPStatus)
+				}
+			}
+		})
+	}
+}
+
+// TestNonFiniteSeekAndPausedSeek verifies that non-finite seeks (NaN/+Inf/-Inf)
+// are safely rejected and seeking while paused restores the paused state instead
+// of leaving the engine stuck in .seeking.
+func TestNonFiniteSeekAndPausedSeek(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate the MP4 fixture")
+	}
+
+	tmpPath := t.TempDir() + "/clip.mp4"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-movflags", "+faststart", tmpPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("generate MP4 fixture: %v (%s)", err, out)
+	}
+
+	for _, engine := range []string{"ksplayer", "avplayer"} {
+		t.Run(engine, func(t *testing.T) {
+			p, err := NewPlayer()
+			if err != nil {
+				t.Fatalf("NewPlayer: %v", err)
+			}
+			defer func() { _ = p.Close() }()
+
+			if err := p.Open(OpenRequest{
+				URL:            tmpPath,
+				Engine:         engine,
+				HardwareDecode: true,
+				AutoPlay:       true,
+				Volume:         0,
+				Muted:          true,
+			}); err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+
+			waitFor(t, 8*time.Second, "playing state", func() bool {
+				s := p.Snapshot()
+				return s.State == "playing" || s.State == "failed"
+			})
+			if s := p.Snapshot(); s.State == "failed" {
+				t.Fatalf("playback failed: %s", s.Error)
+			}
+
+			p.Pause()
+			waitFor(t, 3*time.Second, "paused state", func() bool {
+				return p.Snapshot().State == "paused"
+			})
+
+			// Non-finite seeks must be ignored without crashing or changing state.
+			p.Seek(math.NaN())
+			p.Seek(math.Inf(1))
+			p.Seek(math.Inf(-1))
+
+			// Seeking while paused must settle cleanly and allow resuming.
+			p.Seek(1.5)
+			time.Sleep(400 * time.Millisecond)
+			if s := p.Snapshot(); s.State != "paused" {
+				t.Errorf("state after seek while paused = %q, want paused", s.State)
+			}
+
+			p.Play()
+			waitFor(t, 5*time.Second, "resume after paused seek", func() bool {
+				return p.Snapshot().State == "playing"
+			})
+		})
+	}
+}
+
+// TestAudioOnlyStreamAVPlayer verifies that KSAVPlayer accepts audio-only
+// streams instead of rejecting them with videoTracksUnplayable.
+func TestAudioOnlyStreamAVPlayer(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate the M4A fixture")
+	}
+
+	tmpPath := t.TempDir() + "/audio.m4a"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-t", "3", "-c:a", "aac", "-movflags", "+faststart", tmpPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("generate M4A fixture: %v (%s)", err, out)
+	}
+
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if err := p.Open(OpenRequest{
+		URL:      tmpPath,
+		Engine:   "avplayer",
+		AutoPlay: true,
+		Volume:   0,
+		Muted:    true,
+	}); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	var snap PlayerSnapshot
+	waitFor(t, 8*time.Second, "audio-only playback", func() bool {
+		snap = p.Snapshot()
+		return snap.State == "playing" || snap.State == "ended" || snap.State == "failed"
+	})
+	if snap.State == "failed" {
+		t.Fatalf("audio-only stream failed on avplayer: %s", snap.Error)
 	}
 }
 

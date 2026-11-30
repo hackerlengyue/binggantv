@@ -80,6 +80,8 @@ public class KSMEPlayer: NSObject {
     public private(set) var playableTime = TimeInterval(0)
     public weak var delegate: MediaPlayerDelegate?
     public private(set) var isReadyToPlay = false
+    private var stateBeforeSeek = MediaPlaybackState.idle
+    private var seekGeneration = 0
     public var allowsExternalPlayback: Bool = false
     public var usesExternalPlaybackWhileExternalScreenIsActive: Bool = false
 
@@ -200,17 +202,20 @@ private extension KSMEPlayer {
 
 extension KSMEPlayer: MEPlayerDelegate {
     func sourceDidOpened() {
-        isReadyToPlay = true
+        // Called on the open thread: UI-facing state (isReadyToPlay read by the
+        // snapshot poll, videoOutput owned by the view hierarchy) is only
+        // touched on the main thread.
         options.readyTime = CACurrentMediaTime()
-        let vidoeTracks = tracks(mediaType: .video)
-        if vidoeTracks.isEmpty {
-            videoOutput = nil
-        }
+        let hasVideoTrack = !tracks(mediaType: .video).isEmpty
         let audioDescriptor = tracks(mediaType: .audio).first { $0.isEnabled }.flatMap {
             $0 as? FFmpegAssetTrack
         }?.audioDescriptor
         runOnMainThread { [weak self] in
             guard let self else { return }
+            self.isReadyToPlay = true
+            if !hasVideoTrack {
+                self.videoOutput = nil
+            }
             if let audioDescriptor {
                 KSLog("[audio] audio type: \(audioOutput) prepare audioFormat )")
                 audioOutput.prepare(audioFormat: audioDescriptor.audioFormat)
@@ -250,7 +255,7 @@ extension KSMEPlayer: MEPlayerDelegate {
             playableTime = currentPlaybackTime + loadingState.loadedTime
         }
         if loadState == .playable {
-            if !loadingState.isEndOfFile, loadingState.frameCount == 0, loadingState.packetCount == 0, options.preferredForwardBufferDuration != 0 {
+            if !loadingState.isEndOfFile, loadingState.isStarved, options.preferredForwardBufferDuration != 0 {
                 loadState = .loading
                 if playbackState == .playing {
                     runOnMainThread { [weak self] in
@@ -260,7 +265,11 @@ extension KSMEPlayer: MEPlayerDelegate {
                 }
             }
         } else {
-            if loadingState.isFirst {
+            // For VOD/files, show a preview frame immediately while buffering.
+            // For live streams, wait until playback is ready and A/V PTS are
+            // aligned so the first frame does not appear early and jitter/freeze
+            // for ~1 s while waiting for audio or B-frame reordering.
+            if loadingState.isFirst, !options.isLiveStream {
                 if videoOutput?.pixelBuffer == nil {
                     videoOutput?.readNextFrame()
                 }
@@ -362,6 +371,17 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
         let time = max(time, 0)
+        // Remember what to return to: a failed seek, or a seek issued while
+        // paused, must not leave the engine stuck in `.seeking` (which also
+        // blocks changeLoadState from updating the layer).
+        if playbackState != .seeking {
+            // Restoring `.finished` would re-fire finish(); a sought-back
+            // ended stream is simply paused until play() is called.
+            stateBeforeSeek = playbackState == .finished ? .paused : playbackState
+        }
+        seekGeneration &+= 1
+        let generation = seekGeneration
+        let restoreState = stateBeforeSeek
         playbackState = .seeking
         runOnMainThread { [weak self] in
             self?.bufferingProgress = 0
@@ -374,6 +394,9 @@ extension KSMEPlayer: MediaPlayerProtocol {
         }
         playerItem.seek(time: seekTime) { [weak self] result in
             guard let self else { return }
+            if generation == self.seekGeneration, self.playbackState == .seeking {
+                self.playbackState = restoreState
+            }
             if result {
                 self.audioOutput.flush()
                 runOnMainThread { [weak self] in
@@ -419,6 +442,9 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func shutdown() {
         KSLog("shutdown \(self)")
+        // Release the audio hardware now rather than on the async
+        // playOrPause() hop that follows the state change.
+        audioOutput.pause()
         playbackState = .stopped
         loadState = .idle
         isReadyToPlay = false

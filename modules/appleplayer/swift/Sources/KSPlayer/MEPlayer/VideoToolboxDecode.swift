@@ -11,100 +11,151 @@ import Libavformat
 import VideoToolbox
 
 class VideoToolboxDecode: DecodeProtocol {
-    private var session: DecompressionSession {
-        didSet {
-            VTDecompressionSessionInvalidate(oldValue.decompressionSession)
-        }
-    }
-
-    private let options: KSOptions
+    // The track serializes decoder calls with decoderLock. VideoToolbox callbacks
+    // only use stateLock, so waiting for them never requires acquiring decoderLock.
+    private var session: DecompressionSession?
+    private let wakeFrameProducers: () -> Void
+    private let stateLock = NSLock()
     private var startTime = Int64(0)
     private var lastPosition = Int64(0)
-    private var needReconfig = false
+    private var generation = UInt64(0)
+    private var pendingError: OSStatus?
+    /// Set by `shutdown()`; a later `decodeFrame` never touches the invalidated session.
+    private var isShutDown = false
 
-    init(options: KSOptions, session: DecompressionSession) {
-        self.options = options
+    init(session: DecompressionSession, wakeFrameProducers: @escaping () -> Void) {
         self.session = session
+        self.wakeFrameProducers = wakeFrameProducers
     }
 
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
-        if needReconfig {
-            // 解决从后台切换到前台，解码失败的问题
-            session = DecompressionSession(assetTrack: session.assetTrack, options: options)!
-            doFlushCodec()
-            needReconfig = false
+        decodeFrameWithValidity(from: packet) { result, isCurrent in
+            if isCurrent() {
+                completionHandler(result)
+            }
         }
-        guard let corePacket = packet.corePacket?.pointee, let data = corePacket.data else {
-            return
-        }
+    }
+
+    func decodeFrameWithValidity(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>, () -> Bool) -> Void) {
+        guard let corePacket = packet.corePacket?.pointee, let data = corePacket.data else { return }
+        let isKeyFrame = packet.isKeyFrame
         do {
+            let (isShutDown, recoveryError) = stateLock.withLock { (self.isShutDown, pendingError) }
+            guard !isShutDown else { return }
+            if let recoveryError {
+                // The replacement decoder has no reference pictures. Hand
+                // recovery to the track when it has a keyframe to retry.
+                guard isKeyFrame else { return }
+                throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: recoveryError)
+            }
+
+            // Copy the reference out under the lock: the local strong reference keeps the
+            // session alive even if `shutdown()` nils out `self.session` right after.
+            let (liveSession, generation) = stateLock.withLock { (self.isShutDown ? nil : self.session, self.generation) }
+            guard let session = liveSession else { return }
             let sampleBuffer = try session.formatDescription.getSampleBuffer(isConvertNALSize: session.assetTrack.isConvertNALSize, data: data, size: Int(corePacket.size))
-            let flags: VTDecodeFrameFlags = [
-                ._EnableAsynchronousDecompression,
-            ]
-            var flagOut = VTDecodeInfoFlags.frameDropped
+            let fps = session.assetTrack.nominalFrameRate
+            let isDovi = session.assetTrack.dovi != nil
+            let timebase = session.assetTrack.timebase
+            var flagOut = VTDecodeInfoFlags()
             let timestamp = packet.timestamp
-            let packetFlags = corePacket.flags
+            let position = packet.position
             let duration = corePacket.duration
             let size = corePacket.size
-            let status = VTDecompressionSessionDecodeFrame(session.decompressionSession, sampleBuffer: sampleBuffer, flags: flags, infoFlagsOut: &flagOut) { [weak self] status, infoFlags, imageBuffer, _, _ in
-                guard let self, !infoFlags.contains(.frameDropped) else {
-                    return
-                }
-                guard status == noErr else {
-                    if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderBadDataErr {
-                        if packet.isKeyFrame {
-                            completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)))
-                        } else {
-                            // 解决从后台切换到前台，解码失败的问题
-                            self.needReconfig = true
-                        }
+            let isDiscontinuity = isKeyFrame && corePacket.flags & AV_PKT_FLAG_DISCARD != 0
+            let status = VTDecompressionSessionDecodeFrame(session.decompressionSession, sampleBuffer: sampleBuffer, flags: ._EnableAsynchronousDecompression, infoFlagsOut: &flagOut) { [weak self] status, infoFlags, imageBuffer, _, _ in
+                guard let self else { return }
+                if status != noErr {
+                    if Self.requiresRecovery(status) {
+                        // Deliver recovery on the packet-decoding thread, where
+                        // replacing the decoder can safely invalidate this session.
+                        self.recordFailure(status, generation: generation)
                     }
                     return
                 }
-                let frame = VideoVTBFrame(fps: session.assetTrack.nominalFrameRate, isDovi: session.assetTrack.dovi != nil)
+                guard !infoFlags.contains(.frameDropped), let imageBuffer,
+                      let presentationTimestamp = self.stateLock.withLock({ () -> Int64? in
+                          guard !self.isShutDown, self.generation == generation else { return nil }
+                          if isDiscontinuity, timestamp != Int64.min, self.lastPosition > 0 {
+                              self.startTime = self.lastPosition &- timestamp
+                          }
+                          let adjusted = timestamp == Int64.min ? self.lastPosition : self.startTime &+ timestamp
+                          self.lastPosition = max(self.lastPosition, adjusted &+ max(0, duration))
+                          return adjusted
+                      })
+                else { return }
+
+                let frame = VideoVTBFrame(fps: fps, isDovi: isDovi)
                 frame.corePixelBuffer = imageBuffer
-                frame.timebase = session.assetTrack.timebase
-                if packet.isKeyFrame, packetFlags & AV_PKT_FLAG_DISCARD != 0, self.lastPosition > 0 {
-                    self.startTime = self.lastPosition - timestamp
-                }
-                self.lastPosition = max(self.lastPosition, timestamp)
-                frame.position = packet.position
-                frame.timestamp = self.startTime + timestamp
+                frame.timebase = timebase
+                frame.position = position
+                frame.timestamp = presentationTimestamp
                 frame.duration = duration
                 frame.size = size
-                self.lastPosition += frame.duration
-                completionHandler(.success(frame))
+                completionHandler(.success(frame)) {
+                    self.stateLock.withLock { !self.isShutDown && self.generation == generation }
+                }
             }
-            if status == noErr {
-                if !flags.contains(._EnableAsynchronousDecompression) {
-                    VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
-                }
-            } else if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderBadDataErr {
-                if packet.isKeyFrame {
+            if Self.requiresRecovery(status) {
+                if isKeyFrame {
                     throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
-                } else {
-                    // 解决从后台切换到前台，解码失败的问题
-                    needReconfig = true
                 }
+                recordFailure(status, generation: generation)
             }
         } catch {
-            completionHandler(.failure(error))
+            completionHandler(.failure(error)) { true }
+        }
+    }
+
+    private static func requiresRecovery(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderBadDataErr
+    }
+
+    private func recordFailure(_ status: OSStatus, generation: UInt64) {
+        stateLock.withLock {
+            guard self.generation == generation, !isShutDown, pendingError == nil else { return }
+            pendingError = status
         }
     }
 
     func doFlushCodec() {
-        lastPosition = 0
-        startTime = 0
+        let session = stateLock.withLock {
+            guard !isShutDown else { return nil as DecompressionSession? }
+            generation &+= 1
+            pendingError = nil
+            lastPosition = 0
+            startTime = 0
+            return self.session
+        }
+        guard let session else { return }
+        wakeFrameProducers()
+        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
     }
 
     func shutdown() {
+        // Drop our reference to the session under the lock first so no other caller can
+        // pick it up, then invalidate the retired one outside of the lock.
+        let retired: DecompressionSession? = stateLock.withLock {
+            generation &+= 1
+            isShutDown = true
+            pendingError = nil
+            let current = session
+            session = nil
+            return current
+        }
+        if let retired {
+            invalidate(retired)
+        }
+    }
+
+    private func invalidate(_ session: DecompressionSession) {
+        wakeFrameProducers()
+        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
         VTDecompressionSessionInvalidate(session.decompressionSession)
     }
 
     func decode() {
-        lastPosition = 0
-        startTime = 0
+        doFlushCodec()
     }
 }
 
@@ -158,44 +209,76 @@ class DecompressionSession {
 
 extension CMFormatDescription {
     fileprivate func getSampleBuffer(isConvertNALSize: Bool, data: UnsafeMutablePointer<UInt8>, size: Int) throws -> CMSampleBuffer {
-        if isConvertNALSize {
-            var ioContext: UnsafeMutablePointer<AVIOContext>?
-            let status = avio_open_dyn_buf(&ioContext)
-            if status == 0 {
-                var nalSize: UInt32 = 0
-                let end = data + size
-                var nalStart = data
-                while nalStart < end {
-                    nalSize = UInt32(nalStart[0]) << 16 | UInt32(nalStart[1]) << 8 | UInt32(nalStart[2])
-                    avio_wb32(ioContext, nalSize)
-                    nalStart += 3
-                    avio_write(ioContext, nalStart, Int32(nalSize))
-                    nalStart += Int(nalSize)
-                }
-                var demuxBuffer: UnsafeMutablePointer<UInt8>?
-                let demuxSze = avio_close_dyn_buf(ioContext, &demuxBuffer)
-                return try createSampleBuffer(data: demuxBuffer, size: Int(demuxSze))
-            } else {
-                throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
-            }
-        } else {
+        guard size > 0 else {
+            throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: kVTVideoDecoderBadDataErr)
+        }
+        guard isConvertNALSize else {
             return try createSampleBuffer(data: data, size: size)
         }
+
+        var ioContext: UnsafeMutablePointer<AVIOContext>?
+        let status = avio_open_dyn_buf(&ioContext)
+        guard status == 0, let ioContext else {
+            throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+        }
+        var demuxBuffer: UnsafeMutablePointer<UInt8>?
+        var closed = false
+        defer {
+            if !closed {
+                _ = avio_close_dyn_buf(ioContext, &demuxBuffer)
+            }
+            av_free(demuxBuffer)
+        }
+
+        let end = data + size
+        var nalStart = data
+        while nalStart < end {
+            guard end - nalStart >= 3 else {
+                throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: kVTVideoDecoderBadDataErr)
+            }
+            let nalSize = Int(nalStart[0]) << 16 | Int(nalStart[1]) << 8 | Int(nalStart[2])
+            nalStart += 3
+            guard nalSize > 0, nalSize <= end - nalStart else {
+                throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: kVTVideoDecoderBadDataErr)
+            }
+            avio_wb32(ioContext, UInt32(nalSize))
+            avio_write(ioContext, nalStart, Int32(nalSize))
+            nalStart += nalSize
+        }
+        let demuxSize = avio_close_dyn_buf(ioContext, &demuxBuffer)
+        closed = true
+        guard demuxSize > 0, let demuxBuffer else {
+            throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: kVTVideoDecoderBadDataErr)
+        }
+        return try createSampleBuffer(data: demuxBuffer, size: Int(demuxSize))
     }
 
-    private func createSampleBuffer(data: UnsafeMutablePointer<UInt8>?, size: Int) throws -> CMSampleBuffer {
+    private func createSampleBuffer(data: UnsafePointer<UInt8>, size: Int) throws -> CMSampleBuffer {
         var blockBuffer: CMBlockBuffer?
-        var sampleBuffer: CMSampleBuffer?
-        // swiftlint:disable line_length
-        var status = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: data, blockLength: size, blockAllocator: kCFAllocatorNull, customBlockSource: nil, offsetToData: 0, dataLength: size, flags: 0, blockBufferOut: &blockBuffer)
-        if status == noErr {
-            status = CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: blockBuffer, dataReady: true, makeDataReadyCallback: nil, refcon: nil, formatDescription: self, sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sampleBuffer)
-            if let sampleBuffer {
-                return sampleBuffer
-            }
+        var status = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: size,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+            dataLength: size, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &blockBuffer
+        )
+        guard status == noErr, let blockBuffer else {
+            throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
         }
-        throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
-        // swiftlint:enable line_length
+        status = CMBlockBufferReplaceDataBytes(with: data, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: size)
+        guard status == noErr else {
+            throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+        }
+
+        var sampleBuffer: CMSampleBuffer?
+        status = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault, dataBuffer: blockBuffer, dataReady: true,
+            makeDataReadyCallback: nil, refcon: nil, formatDescription: self, sampleCount: 1,
+            sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 0,
+            sampleSizeArray: nil, sampleBufferOut: &sampleBuffer
+        )
+        guard status == noErr, let sampleBuffer else {
+            throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
+        }
+        return sampleBuffer
     }
 }
 
@@ -210,6 +293,8 @@ extension CMVideoCodecType {
             return "hvcC"
         case kCMVideoCodecType_VP9:
             return "vpcC"
+        case kCMVideoCodecType_AV1:
+            return "av1C"
         default: return "avcC"
         }
     }

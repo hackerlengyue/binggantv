@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"kankan/internal/model"
-	"kankan/internal/parser/m3u"
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
 )
 
 // isPlayableMergeRoute reports whether a route can actually play: a supported primary URL,
@@ -79,7 +79,10 @@ func IsDetachedSourceSnapshot(src *model.Config, ch model.Channel) bool {
 		if chPortal := strings.TrimSpace(ch[model.KeyStalkerPortal]); chPortal != "" && chPortal != strings.TrimSpace(src.RemoteURL) {
 			return true
 		}
-		if chMAC := strings.TrimSpace(ch[model.KeyStalkerMAC]); chMAC != "" && !strings.EqualFold(chMAC, strings.TrimSpace(src.Password)) {
+		// Compare canonical MAC spellings: a config saved as "00-1A-79-11-22-33" still
+		// names the same device as the channel's "00:1A:79:11:22:33".
+		if chMAC := strings.TrimSpace(ch[model.KeyStalkerMAC]); chMAC != "" &&
+			normalizeMAC(chMAC) != normalizeMAC(src.Password) {
 			return true
 		}
 	}
@@ -121,25 +124,38 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 		return nil
 	}
 	prep := &mergeSourceHeaders{headers: make(map[string]string, len(src.Headers))}
-	for k, v := range src.Headers {
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if k == "" || v == "" {
+	// Sorted application mirrors ApplyHeaders: case-insensitive duplicates ("User-Agent" and
+	// "user-agent") otherwise resolve differently on each call because Go randomizes map order.
+	keys := make([]string, 0, len(src.Headers))
+	for k := range src.Headers {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, rawKey := range keys {
+		k := strings.TrimSpace(rawKey)
+		v := strings.TrimSpace(src.Headers[rawKey])
+		if k == "" {
+			continue
+		}
+		for existing := range prep.headers {
+			if strings.EqualFold(existing, k) {
+				delete(prep.headers, existing)
+				break
+			}
+		}
+		prep.headers[k] = v
+	}
+	for k, v := range prep.headers {
+		if v == "" {
 			continue
 		}
 		switch {
 		case strings.EqualFold(k, "User-Agent"):
 			prep.userAgent = v
+			delete(prep.headers, k)
 		case strings.EqualFold(k, "Referer"):
 			prep.referer = v
-		default:
-			for existing := range prep.headers {
-				if strings.EqualFold(existing, k) {
-					delete(prep.headers, existing)
-					break
-				}
-			}
-			prep.headers[k] = v
+			delete(prep.headers, k)
 		}
 	}
 	return prep
@@ -147,11 +163,17 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 
 // applyMergeSourceHeaders merges the source's normalized headers under any channel-level
 // overrides. It is the per-channel half of the precomputed template above.
+//
+// RFC 9110 "Name:" with no value is an explicit clear: it suppresses the header a channel
+// would otherwise inherit from the source config (or from the global defaults downstream),
+// so a clear must both stop the dedicated userAgent/referer keys from being populated and
+// survive serialization as a bare "Name:" line.
 func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	chHdrs := ParseCustomHeaders(cp[model.KeyHTTPHeader])
+	// Presence alone marks an override, including an explicit empty-value clear.
 	chHasHeader := func(name string) bool {
-		for k, v := range chHdrs {
-			if strings.EqualFold(k, name) && strings.TrimSpace(v) != "" {
+		for k := range chHdrs {
+			if strings.EqualFold(k, name) {
 				return true
 			}
 		}
@@ -166,18 +188,25 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 		cp[model.KeyHTTPReferrer] = prep.referer
 	}
 	merged := make(map[string]string, len(prep.headers)+len(chHdrs))
-	setCI := func(k, v string) {
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if k == "" || v == "" {
+	deleteCI := func(name string) {
+		if name == "" {
 			return
 		}
 		for existing := range merged {
-			if strings.EqualFold(existing, k) {
+			if strings.EqualFold(existing, name) {
 				delete(merged, existing)
-				break
 			}
 		}
+	}
+	setCI := func(k, v string) {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			return
+		}
+		// An explicit clear ("Cookie:") removes every case-insensitive match and is kept as an
+		// empty-value entry so the serialized header block still carries the clear.
+		deleteCI(k)
 		merged[k] = v
 	}
 	for k, v := range prep.headers {
@@ -185,6 +214,14 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	}
 	for k, v := range chHdrs {
 		setCI(k, v)
+		if v == "" {
+			switch {
+			case strings.EqualFold(k, "User-Agent"):
+				delete(cp, model.KeyHTTPUserAgent)
+			case strings.EqualFold(k, "Referer"):
+				delete(cp, model.KeyHTTPReferrer)
+			}
+		}
 	}
 	if len(merged) == 0 {
 		return
@@ -198,7 +235,12 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	})
 	lines := make([]string, 0, len(keys))
 	for _, k := range keys {
-		lines = append(lines, k+": "+merged[k])
+		if v := merged[k]; v != "" {
+			lines = append(lines, k+": "+v)
+			continue
+		}
+		// Bare "Name:" is the RFC 9110 explicit clear spelling.
+		lines = append(lines, k+":")
 	}
 	cp[model.KeyHTTPHeader] = strings.Join(lines, "\n")
 }

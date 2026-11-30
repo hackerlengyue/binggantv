@@ -17,7 +17,9 @@ public protocol KSParseProtocol {
 }
 
 public extension KSOptions {
-    static var subtitleParses: [KSParseProtocol] = [AssParse(), VTTParse(), SrtParse()]
+    static var subtitleParses: [KSParseProtocol] {
+        [AssParse(), VTTParse(), SrtParse()]
+    }
 }
 
 public extension String {}
@@ -27,9 +29,11 @@ public extension KSParseProtocol {
         var groups = [SubtitlePart]()
 
         while !scanner.isAtEnd {
+            let start = scanner.currentIndex
             if let group = parsePart(scanner: scanner) {
                 groups.append(group)
             }
+            guard scanner.currentIndex > start else { break }
         }
         groups = groups.mergeSortBottomUp { $0 < $1 }
         return groups
@@ -38,63 +42,73 @@ public extension KSParseProtocol {
 
 public class AssParse: KSParseProtocol {
     private var styleMap = [String: ASSStyle]()
-    private var eventKeys = ["Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text"]
-    private var playResX = Float(0.0)
-    private var playResY = Float(0.0)
+    private static let defaultEventKeys = ["Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text"]
+    private var eventKeys = defaultEventKeys
+
     public func canParse(scanner: Scanner) -> Bool {
+        styleMap.removeAll()
+        eventKeys = Self.defaultEventKeys
         guard scanner.scanString("[Script Info]") != nil else {
             return false
         }
-        while scanner.scanString("Format:") == nil {
-            if scanner.scanString("PlayResX:") != nil {
-                playResX = scanner.scanFloat() ?? 0
-            } else if scanner.scanString("PlayResY:") != nil {
-                playResY = scanner.scanFloat() ?? 0
-            } else {
-                _ = scanner.scanUpToCharacters(from: .newlines)
+
+        var styleKeys: [String] = []
+        while !scanner.isAtEnd {
+            let start = scanner.currentIndex
+            let line = scanner.scanSubtitleLine().trimmingCharacters(in: .whitespaces)
+            guard scanner.currentIndex > start else { return false }
+            if line.lowercased().hasPrefix("format:") {
+                styleKeys = line.dropFirst("Format:".count).components(separatedBy: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                break
             }
         }
-        guard var keys = scanner.scanUpToCharacters(from: .newlines)?.components(separatedBy: ",") else {
-            return false
-        }
-        keys = keys.map { $0.trimmingCharacters(in: .whitespaces) }
-        while scanner.scanString("Style:") != nil {
-            _ = scanner.scanString("Format: ")
-            guard let values = scanner.scanUpToCharacters(from: .newlines)?.components(separatedBy: ",") else {
+        guard let firstKey = styleKeys.first, !firstKey.isEmpty else { return false }
+
+        while !scanner.isAtEnd {
+            let start = scanner.currentIndex
+            let line = scanner.scanSubtitleLine().trimmingCharacters(in: .whitespaces)
+            guard scanner.currentIndex > start else { return false }
+            let lowercasedLine = line.lowercased()
+            if lowercasedLine.hasPrefix("style:") {
+                let values = line.dropFirst("Style:".count).components(separatedBy: ",")
+                guard let name = values.first?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
+                    continue
+                }
+                var fields: [String: String] = [:]
+                for (key, value) in zip(styleKeys.dropFirst(), values.dropFirst()) {
+                    fields[key] = value.trimmingCharacters(in: .whitespaces)
+                }
+                styleMap[name] = fields.parseASSStyle()
+            } else if lowercasedLine == "[events]" || line.isEmpty {
                 continue
+            } else if lowercasedLine.hasPrefix("format:") {
+                let keys = line.dropFirst("Format:".count).components(separatedBy: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                guard let firstKey = keys.first, !firstKey.isEmpty else { return false }
+                eventKeys = keys
+                break
+            } else if lowercasedLine.hasPrefix("dialogue:") {
+                scanner.currentIndex = start
+                break
             }
-            var dic = [String: String]()
-            for i in 1 ..< keys.count {
-                dic[keys[i]] = values[i]
-            }
-            styleMap[values[0]] = dic.parseASSStyle()
-        }
-        _ = scanner.scanString("[Events]")
-        if scanner.scanString("Format: ") != nil {
-            guard let keys = scanner.scanUpToCharacters(from: .newlines)?.components(separatedBy: ",") else {
-                return false
-            }
-            eventKeys = keys.map { $0.trimmingCharacters(in: .whitespaces) }
         }
         return true
     }
 
-    // Dialogue: 0,0:12:37.73,0:12:38.83,Aki Default,,0,0,0,,{\be8}原来如此
-    // ffmpeg 软解的字幕
-    // 875,,Default,NTP,0000,0000,0000,!Effect,- 你们两个别冲这么快\\N- 我会取消所有行程尽快赶过去
+    // FFmpeg ASS rectangles omit the Dialogue prefix and packet timestamps.
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
-        let isDialogue = scanner.scanString("Dialogue") != nil
+        var line = scanner.scanSubtitleLine().drop(while: { $0.isWhitespace })
+        let isDialogue = line.prefix("Dialogue:".count).lowercased() == "dialogue:"
+        if isDialogue {
+            line = line.dropFirst("Dialogue:".count)
+        }
+        let keys = isDialogue ? eventKeys : eventKeys.enumerated().compactMap { $0.offset == 1 ? nil : $0.element }
+        guard !keys.isEmpty else { return nil }
+        let values = line.split(separator: ",", maxSplits: keys.count - 1, omittingEmptySubsequences: false)
         var dic = [String: String]()
-        for i in 0 ..< eventKeys.count {
-            if !isDialogue, i == 1 {
-                continue
-            }
-            if i == eventKeys.count - 1 {
-                dic[eventKeys[i]] = scanner.scanUpToCharacters(from: .newlines)
-            } else {
-                dic[eventKeys[i]] = scanner.scanUpToString(",")
-                _ = scanner.scanString(",")
-            }
+        for (key, value) in zip(keys, values) {
+            dic[key] = String(value.drop(while: { $0.isWhitespace }))
         }
         let start: TimeInterval
         let end: TimeInterval
@@ -160,14 +174,14 @@ extension String {
         var result = [(String, String?)]()
         var sytle: String?
         while !scanner.isAtEnd {
+            let start = scanner.currentIndex
             if scanner.scanString("{") != nil {
                 sytle = scanner.scanUpToString("}")
                 _ = scanner.scanString("}")
             } else if let text = scanner.scanUpToString("{") {
                 result.append((text, sytle))
-            } else if let text = scanner.scanUpToCharacters(from: .newlines) {
-                result.append((text, sytle))
             }
+            guard scanner.currentIndex > start else { break }
         }
         return result
     }
@@ -340,39 +354,8 @@ public class VTTParse: KSParseProtocol {
         }
     }
 
-    /**
-     00:00.430 --> 00:03.380
-     简中封装 by Q66
-     */
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
-        var timeStrs: String?
-        repeat {
-            timeStrs = scanner.scanUpToCharacters(from: .newlines)
-            _ = scanner.scanCharacters(from: .newlines)
-        } while !(timeStrs?.contains("-->") ?? false) && !scanner.isAtEnd
-        guard let timeStrs else {
-            return nil
-        }
-        let timeArray: [String] = timeStrs.components(separatedBy: "-->")
-        if timeArray.count == 2 {
-            let startString = timeArray[0]
-            let endString = timeArray[1]
-            _ = scanner.scanCharacters(from: .newlines)
-            var text = ""
-            var newLine: String? = nil
-            repeat {
-                if let str = scanner.scanUpToCharacters(from: .newlines) {
-                    text += str
-                }
-                newLine = scanner.scanCharacters(from: .newlines)
-                if newLine == "\n" || newLine == "\r\n" {
-                    text += "\n"
-                }
-            } while newLine == "\n" || newLine == "\r\n"
-            var textPosition = TextPosition()
-            return SubtitlePart(startString.parseDuration(), endString.parseDuration(), attributedString: text.build(textPosition: &textPosition))
-        }
-        return nil
+        scanner.scanTimedSubtitle()
     }
 }
 
@@ -385,37 +368,46 @@ public class SrtParse: KSParseProtocol {
         return result
     }
 
-    /**
-     45
-     00:02:52,184 --> 00:02:53,617
-     {\an4}慢慢来
-     */
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
-        var decimal: String?
-        repeat {
-            decimal = scanner.scanUpToCharacters(from: .newlines)
-            _ = scanner.scanCharacters(from: .newlines)
-        } while decimal.flatMap(Int.init) == nil
-        let startString = scanner.scanUpToString("-->")
-        // skip spaces and newlines by default.
-        _ = scanner.scanString("-->")
-        if let startString,
-           let endString = scanner.scanUpToCharacters(from: .newlines)
-        {
-            _ = scanner.scanCharacters(from: .newlines)
+        scanner.scanTimedSubtitle()
+    }
+}
+
+private extension Scanner {
+    /// Consume one line, including its separator, without crossing blank lines.
+    func scanSubtitleLine() -> String {
+        let skipped = charactersToBeSkipped
+        charactersToBeSkipped = nil
+        defer { charactersToBeSkipped = skipped }
+        let line = scanUpToCharacters(from: .newlines) ?? ""
+        if !isAtEnd, string[currentIndex].isNewline {
+            currentIndex = string.index(after: currentIndex)
+        }
+        return line
+    }
+
+    /// Both formats allow cue identifiers before a timing line. Search by
+    /// timing line so unnumbered cues and trailing metadata work as well.
+    func scanTimedSubtitle() -> SubtitlePart? {
+        let skipped = charactersToBeSkipped
+        charactersToBeSkipped = nil
+        defer { charactersToBeSkipped = skipped }
+        while !isAtEnd {
+            let start = currentIndex
+            let times = scanSubtitleLine().components(separatedBy: "-->")
+            guard currentIndex > start else { return nil }
+            guard times.count == 2, times[0].contains(":"), times[1].contains(":") else { continue }
+
             var text = ""
-            var newLine: String? = nil
-            repeat {
-                if let str = scanner.scanUpToCharacters(from: .newlines) {
-                    text += str
-                }
-                newLine = scanner.scanCharacters(from: .newlines)
-                if newLine == "\n" || newLine == "\r\n" {
-                    text += "\n"
-                }
-            } while newLine == "\n" || newLine == "\r\n"
+            while !isAtEnd {
+                let lineStart = currentIndex
+                text += scanUpToCharacters(from: .newlines) ?? ""
+                let separator = scanCharacters(from: .newlines)
+                guard currentIndex > lineStart, separator == "\n" || separator == "\r\n" else { break }
+                text += "\n"
+            }
             var textPosition = TextPosition()
-            return SubtitlePart(startString.parseDuration(), endString.parseDuration(), attributedString: text.build(textPosition: &textPosition))
+            return SubtitlePart(times[0].parseDuration(), times[1].parseDuration(), attributedString: text.build(textPosition: &textPosition))
         }
         return nil
     }

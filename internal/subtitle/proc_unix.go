@@ -3,11 +3,16 @@
 package subtitle
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"syscall"
 )
+
+func asrCommandContext(ctx context.Context, bin string, args []string) (*exec.Cmd, error) {
+	return exec.CommandContext(ctx, bin, args...), nil
+}
 
 // startSubprocess starts cmd. Unix children join the process group configured by
 // configureSubprocess, whose SIGKILL covers descendants, so no extra handle has

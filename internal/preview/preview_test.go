@@ -85,3 +85,37 @@ func TestLatencyProbeAndThumbnailCacheStats(t *testing.T) {
 		t.Fatalf("expected empty cache after ClearCache, got files=%d bytes=%d", files, bytes)
 	}
 }
+
+func TestLogoResolverCachedCountNonBlocking(t *testing.T) {
+	var nilResolver *LogoResolver
+	if n, ok := nilResolver.CachedCount(); ok || n != 0 {
+		t.Fatalf("nil CachedCount() = (%d, %v), want (0, false)", n, ok)
+	}
+
+	dir := t.TempDir()
+	writePNG := func(name string) {
+		img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			t.Fatalf("encode %s: %v", name, err)
+		}
+		_ = f.Close()
+	}
+	writePNG("CCTV1.png")
+	writePNG("CCTV1-light.png")
+
+	r := NewLogoResolver(dir)
+	if n, ok := r.CachedCount(); ok || n != 0 {
+		t.Fatalf("before Index: CachedCount() = (%d, %v), want (0, false)", n, ok)
+	}
+	if r.IsIndexed() {
+		t.Fatalf("CachedCount() unexpectedly triggered Index()")
+	}
+	r.Index()
+	if n, ok := r.CachedCount(); !ok || n != 2 || n != r.Count() {
+		t.Fatalf("after Index: CachedCount() = (%d, %v), Count() = %d, want (2, true)", n, ok, r.Count())
+	}
+}

@@ -160,7 +160,7 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
 	pt.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	pt.Frame()
-	if !pt.HasText("频道详情") || !pt.HasText("分辨率") {
+	if !pt.HasText("信息") || !pt.HasText("分辨率") {
 		t.Fatalf("player info drawer missing fields, texts=%q", pt.Texts())
 	}
 	saveShot("player-drawer-dark", pt)

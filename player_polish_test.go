@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/epg"
+	"binggantv/internal/epg"
 )
 
 // polishTestTime is a fixed wall clock for deterministic fade/OSD tests.

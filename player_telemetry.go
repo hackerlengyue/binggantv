@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"kankan/internal/netx"
-	"kankan/internal/player"
+	"binggantv/internal/netx"
+	"binggantv/internal/player"
 )
 
 const (
@@ -431,19 +431,22 @@ const (
 // nativeLiveStallDetector watches live playback progress and flags a true
 // mid-playback stall: no forward position movement and no new bytes for longer
 // than nativeLiveStallTimeout while the backend reports "playing" or
-// "buffering".
+// "buffering". During continuous buffering, forward position movement is
+// required because playlist polls can keep the byte counter advancing.
 //
 // Channel switches (reqID change), pauses and other non-playing states, byte
 // counter resets, and recovery all re-arm the detector cleanly, so a stale
 // deadline can never fire after the user paused or switched channels. The zero
 // value is ready to use. It is not safe for concurrent use.
 type nativeLiveStallDetector struct {
-	started        bool
-	reqID          uint64
-	lastPosition   float64
-	lastBytes      int64
-	lastProgressAt time.Time
-	stalled        bool
+	started             bool
+	reqID               uint64
+	lastPosition        float64
+	positionBeforeReset float64
+	lastBytes           int64
+	lastProgressAt      time.Time
+	bufferingSince      time.Time
+	stalled             bool
 }
 
 // Observe feeds one playback sample and reports whether a stall was detected.
@@ -455,15 +458,15 @@ func (d *nativeLiveStallDetector) Observe(now time.Time, reqID uint64, state str
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if positionSec < 0 {
-		positionSec = 0
-	}
 	if bytesRead < 0 {
 		bytesRead = 0
 	}
 
 	if !d.started || d.reqID != reqID {
 		d.rearm(now, reqID, positionSec, bytesRead)
+		positionSec = d.lastPosition
+	} else {
+		positionSec = nativeLiveSanitizePosition(positionSec, d.lastPosition)
 	}
 
 	state = strings.TrimSpace(state)
@@ -472,16 +475,55 @@ func (d *nativeLiveStallDetector) Observe(now time.Time, reqID uint64, state str
 		// stall. Re-arm so the countdown starts fresh when playback resumes.
 		d.stalled = false
 		d.lastPosition = positionSec
+		d.positionBeforeReset = 0
 		d.lastBytes = bytesRead
 		d.lastProgressAt = now
+		d.bufferingSince = time.Time{}
 		return false
 	}
 
+	// A sample back near the old anchor before the new timeline advances
+	// cancels the reset. Alternating between two timestamps cannot show progress.
+	if d.positionBeforeReset > 0 && positionSec >= d.positionBeforeReset-nativeLiveStallPositionEpsilon {
+		d.lastPosition = d.positionBeforeReset
+		d.positionBeforeReset = 0
+	}
+
+	// Keep an anchor across sub-epsilon samples so small forward steps can
+	// accumulate into progress between HLS segment fetches.
 	positionAdvanced := positionSec > d.lastPosition+nativeLiveStallPositionEpsilon
 	bytesAdvanced := bytesRead > d.lastBytes
 	counterReset := bytesRead < d.lastBytes
-	d.lastPosition = positionSec
+	switch {
+	case positionAdvanced:
+		d.lastPosition = positionSec
+		d.positionBeforeReset = 0
+	case positionSec < d.lastPosition-nativeLiveStallPositionEpsilon:
+		// A backward jump can be a seek or a timestamp wrap. Give the lower
+		// timeline an anchor and let subsequent movement confirm progress.
+		if d.positionBeforeReset == 0 {
+			d.positionBeforeReset = d.lastPosition
+		}
+		d.lastPosition = positionSec
+	}
 	d.lastBytes = bytesRead
+
+	buffering := strings.EqualFold(state, "buffering")
+	if buffering {
+		if d.bufferingSince.IsZero() || positionAdvanced {
+			d.bufferingSince = now
+		}
+	} else {
+		d.bufferingSince = time.Time{}
+	}
+	// Playlist polling can advance the byte counter during a real buffer stall.
+	if buffering && now.Sub(d.bufferingSince) > nativeLiveStallTimeout {
+		if d.stalled {
+			return false
+		}
+		d.stalled = true
+		return true
+	}
 
 	switch {
 	case positionAdvanced || bytesAdvanced || counterReset:
@@ -512,12 +554,29 @@ func (d *nativeLiveStallDetector) Reset() { *d = nativeLiveStallDetector{} }
 
 // rearm starts a fresh progress window for a new playback request.
 func (d *nativeLiveStallDetector) rearm(now time.Time, reqID uint64, positionSec float64, bytesRead int64) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if bytesRead < 0 {
+		bytesRead = 0
+	}
 	d.started = true
 	d.reqID = reqID
-	d.lastPosition = positionSec
+	d.lastPosition = nativeLiveSanitizePosition(positionSec, 0)
+	d.positionBeforeReset = 0
 	d.lastBytes = bytesRead
 	d.lastProgressAt = now
+	d.bufferingSince = time.Time{}
 	d.stalled = false
+}
+
+// nativeLiveSanitizePosition substitutes the current anchor for an unusable
+// sample. A fresh request starts at zero until it has a valid position.
+func nativeLiveSanitizePosition(positionSec, fallback float64) float64 {
+	if math.IsNaN(positionSec) || math.IsInf(positionSec, 0) || positionSec < 0 {
+		return fallback
+	}
+	return positionSec
 }
 
 // nativeLiveStatePlaying reports whether a backend state is one where a stalled

@@ -1,23 +1,16 @@
 package subtitle
 
 import (
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-// subprocessDrainTimeout bounds how long a reader keeps waiting for EOF after
-// the direct helper process exited. Reaping the helper normally terminates the
-// descendants that inherited its stdout handle, so EOF arrives immediately;
-// this deadline only matters when a descendant escaped the platform
-// process-tree guard (for example because the host forbade the Windows Job
-// Object assignment) and still holds the inherited write end. Output the
-// helper already wrote sits in the kernel pipe buffer and drains in
-// microseconds, so one second is far longer than any buffered tail needs while
-// still guaranteeing that a stray handle holder cannot stall a capture until
-// the context expires.
+// subprocessDrainTimeout bounds a blocked read after the helper exits, when
+// a descendant that escaped the process-tree guard can still hold stdout open.
 const subprocessDrainTimeout = time.Second
 
 // capturedStdout owns the stdout pipe of a helper process and observes the
@@ -32,13 +25,14 @@ const subprocessDrainTimeout = time.Second
 // helper exits, its remaining process tree is torn down and the write ends
 // close, so the reader reaches EOF with the output the helper produced.
 type capturedStdout struct {
-	read    *os.File
-	waitCh  chan error
-	expired atomic.Bool
+	read   *os.File
+	waitCh chan error
 
-	mu     sync.Mutex
-	closed bool
-	drain  *time.Timer
+	mu           sync.Mutex
+	helperExited bool
+	reading      bool
+	drainTimer   *time.Timer
+	drainClosed  bool
 }
 
 // startCapturedStdout wires an owned pipe to cmd.Stdout, starts cmd through the
@@ -65,9 +59,8 @@ func startCapturedStdout(cmd *exec.Cmd) (*capturedStdout, error) {
 	return c, nil
 }
 
-// collect reaps the direct helper, tears down the descendants it left behind,
-// and bounds how long the reader may keep waiting for a write end that escaped
-// the process-tree guard.
+// collect reaps the direct helper and bounds a read already in progress when
+// the helper exits. An idle consumer starts its own deadline on its next read.
 func (c *capturedStdout) collect(cmd *exec.Cmd, release func()) {
 	waitErr := cmd.Wait()
 	// Wait has reaped the direct child; releasing the guard and killing the
@@ -77,34 +70,73 @@ func (c *capturedStdout) collect(cmd *exec.Cmd, release func()) {
 	killSubprocessDescendants(cmd)
 
 	c.mu.Lock()
-	if !c.closed {
-		c.drain = time.AfterFunc(subprocessDrainTimeout, func() {
-			c.expired.Store(true)
-			_ = c.read.Close()
-		})
+	c.helperExited = true
+	if c.reading {
+		c.armDrainDeadline()
 	}
 	c.mu.Unlock()
 	c.waitCh <- waitErr
 }
 
-// drainExpired reports whether the bounded drain closed the read end because a
-// writer escaped the process-tree guard. A read error observed afterwards is
-// the tail of an otherwise successful capture, not a helper failure.
-func (c *capturedStdout) drainExpired() bool {
-	return c.expired.Load()
+// armDrainDeadline requires c.mu. Pipes without deadline support are closed
+// only if this same read is still pending when its timer fires.
+func (c *capturedStdout) armDrainDeadline() {
+	err := c.read.SetReadDeadline(time.Now().Add(subprocessDrainTimeout))
+	if !errors.Is(err, os.ErrNoDeadline) {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(subprocessDrainTimeout, func() {
+		c.mu.Lock()
+		current := c.drainTimer == timer
+		if current {
+			c.drainClosed = true
+		}
+		c.mu.Unlock()
+		if current {
+			_ = c.Close()
+		}
+	})
+	c.drainTimer = timer
 }
 
-// finish closes the read end, stops the drain deadline, and returns the direct
-// helper's wait error once it has been reaped. It must be called exactly once,
-// after reading from the pipe has ended (normally at EOF, after a size-limit
-// abort, or after context cancellation unwound the reader).
-func (c *capturedStdout) finish() error {
+// Read is used by a single consumer. Every post-exit read gets a fresh
+// deadline, so time spent processing earlier output cannot consume its budget.
+func (c *capturedStdout) Read(p []byte) (int, error) {
 	c.mu.Lock()
-	c.closed = true
-	if c.drain != nil {
-		c.drain.Stop()
+	if c.drainClosed {
+		c.mu.Unlock()
+		return 0, io.EOF
+	}
+	c.reading = true
+	if c.helperExited {
+		c.armDrainDeadline()
 	}
 	c.mu.Unlock()
-	_ = c.read.Close()
+
+	n, err := c.read.Read(p)
+
+	c.mu.Lock()
+	c.reading = false
+	if c.drainTimer != nil {
+		c.drainTimer.Stop()
+		c.drainTimer = nil
+	}
+	drainClosed := c.drainClosed
+	c.mu.Unlock()
+	if errors.Is(err, os.ErrDeadlineExceeded) || (drainClosed && errors.Is(err, os.ErrClosed)) {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func (c *capturedStdout) Close() error {
+	return c.read.Close()
+}
+
+// finish closes the read end and returns the helper's wait error. It must be
+// called exactly once after the consumer stops reading.
+func (c *capturedStdout) finish() error {
+	_ = c.Close()
 	return <-c.waitCh
 }

@@ -9,9 +9,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/i18n"
-	"kankan/internal/model"
-	"kankan/internal/player"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+	"binggantv/internal/player"
 )
 
 // splitNativeTestApp builds an app whose split window is allowed to use the
@@ -111,7 +111,10 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	a.settings.rtspOverTCP = true
 	a.settings.defaultAspect = "16:9"
 	a.settings.homePodMode = true
-	a.settings.miniBufferTime = 42 // beyond the policy's 10s ceiling
+	a.settings.preferredDPI = "流畅优先"
+	a.settings.playTimeout = 3
+	a.settings.forceAVSync = true
+	a.settings.miniBufferTime = 42 // beyond the policy's 30s ceiling
 	a.player.volume = 0.35
 	a.player.rateIdx = 4 // rateValues[4] = 1.5
 	a.player.audioOffsetM = 260
@@ -152,8 +155,7 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 		t.Fatalf("Open URL = %q, want %q", req.URL, ch.URL())
 	}
 	// 自动 2 starts on full AVPlayer, which has no audio-delay control; the
-	// shared engine policy upgrades it to KSPlayer whenever the channel carries
-	// a nonzero delay (here HomePod mode's -200ms over the saved 260ms).
+	// shared engine policy selects KSPlayer for the tile's HomePod delay.
 	if req.Engine != player.EngineKSPlayer {
 		t.Fatalf("Open engine = %q, want %q", req.Engine, player.EngineKSPlayer)
 	}
@@ -185,11 +187,14 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if req.Rate != 1.5 {
 		t.Fatalf("Open rate = %v, want the main player's 1.5", req.Rate)
 	}
-	if req.AudioDelayMs != 60 {
-		t.Fatalf("Open audio delay = %d, want 60 (saved 260ms with HomePod's -200ms)", req.AudioDelayMs)
+	if req.AudioDelayMs != -player.HomePodAudioDelayCompensationMs {
+		t.Fatalf("Open audio delay = %d, want only the HomePod advance", req.AudioDelayMs)
 	}
-	if req.MiniBufferSec != 10 {
-		t.Fatalf("Open mini buffer = %v, want the policy's 10s clamp", req.MiniBufferSec)
+	if req.MiniBufferSec != 30 {
+		t.Fatalf("Open mini buffer = %v, want the policy's 30s clamp", req.MiniBufferSec)
+	}
+	if req.PreferredDPI != "low" || req.TimeoutSec != 3 || !req.ForceAVSync {
+		t.Fatalf("quality, timeout, or A/V sync settings were not forwarded: %+v", req)
 	}
 	if !req.QualityEnhance || !req.FrameInterp {
 		t.Fatalf("video filters not forwarded: %+v", req)

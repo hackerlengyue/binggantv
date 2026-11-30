@@ -4,7 +4,7 @@ import (
 	"strconv"
 	"strings"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 // formatAudioTrackLabel formats one live backend audio track as a compact,
@@ -189,7 +189,7 @@ func applyLiveAudioDelay(surf nativePlayerSurface, offsetMs int, homePodMode boo
 	if homePodMode {
 		effectiveMs -= player.HomePodAudioDelayCompensationMs
 	}
-	if surf == nil {
+	if surf == nil || strings.EqualFold(strings.TrimSpace(surf.Snapshot().ActiveEngine), player.EngineAVPlayer) {
 		return false, effectiveMs
 	}
 	surf.SetAudioDelayMs(effectiveMs)

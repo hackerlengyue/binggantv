@@ -195,6 +195,11 @@ public struct LoadingState {
     public let isPlayable: Bool
     public let isFirst: Bool
     public let isSeek: Bool
+    /// True only when at least one non-EOF track has drained both its packet
+    /// queue and decoded frame queue. Avoids false underruns when audio has
+    /// decoded frames (packetCount == 0) while video has queued packets
+    /// (frameCount == 0).
+    public let isStarved: Bool
 }
 
 public let KSPlayerErrorDomain = "KSPlayerErrorDomain"

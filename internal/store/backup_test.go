@@ -9,7 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func seedRichStore(t *testing.T, st *Store) {
@@ -455,7 +455,7 @@ func TestBackupMergePreservesExistingAndDeduplicates(t *testing.T) {
 	}
 
 	_ = st.SetSetting("keep.only", "yes")
-	_ = st.SetSetting("shared.key", "old")
+	_ = st.SetSetting("theme", "dark")
 
 	_ = st.SaveFusionCalibration(model.FusionCalibration{
 		ChannelKey: "cal-keep", VideoDelayMs: 10, AudioDelayMs: 20,
@@ -477,8 +477,8 @@ func TestBackupMergePreservesExistingAndDeduplicates(t *testing.T) {
 		Version:    currentBackupVersion,
 		ExportedAt: time.Now().UTC(),
 		Settings: map[string]string{
-			"shared.key": "new",
-			"added.key":  "123",
+			"theme":          "light",
+			"epg.autoUpdate": "true",
 		},
 		Configs: []*model.Config{
 			{
@@ -566,7 +566,7 @@ func TestBackupMergePreservesExistingAndDeduplicates(t *testing.T) {
 	for _, f := range favs {
 		if f.Key == sharedFavCh.Clone().RecomputeKey() {
 			foundUpdatedShared = true
-			if f.Channel.Group() != "新分组" || f.Seq != 6 {
+			if f.Channel.Group() != "新分组" || f.Seq != 0 {
 				t.Fatalf("shared favorite not updated cleanly: %+v", f)
 			}
 		}
@@ -600,9 +600,9 @@ func TestBackupMergePreservesExistingAndDeduplicates(t *testing.T) {
 		t.Fatalf("ListSettings: %v", err)
 	}
 	wantSettings := map[string]string{
-		"keep.only":  "yes",
-		"shared.key": "new",
-		"added.key":  "123",
+		"keep.only":      "yes",
+		"theme":          "light",
+		"epg.autoUpdate": "true",
 	}
 	if !reflect.DeepEqual(settings, wantSettings) {
 		t.Fatalf("settings mismatch: got %+v, want %+v", settings, wantSettings)
@@ -752,7 +752,7 @@ func TestBackupImportMidTransactionRollback(t *testing.T) {
 		Favorites: []model.Favorite{
 			{Channel: model.Channel{model.KeyName: "新收藏", model.KeyURL: "http://new.example/live.m3u8"}},
 		},
-		Settings: map[string]string{"boom": "1"},
+		Settings: map[string]string{"theme": "light"},
 	}
 	raw, err := json.Marshal(replacement)
 	if err != nil {

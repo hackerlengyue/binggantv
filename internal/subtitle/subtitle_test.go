@@ -273,7 +273,7 @@ func TestGoogle(t *testing.T) {
 func TestDeepL(t *testing.T) {
 	for _, tc := range []struct{ key, host string }{{"test:fx", "api-free.deepl.com"}, {"test-pro", "api.deepl.com"}} {
 		t.Run(tc.host, func(t *testing.T) {
-			config := TranslatorConfig{Provider: ProviderDeepL, SourceLang: "zh-Hans", TargetLang: "en", DeepLAuthKey: tc.key}
+			config := TranslatorConfig{Provider: ProviderDeepL, SourceLang: "zh-Hans", TargetLang: "en", DeepLCustom: true, DeepLAuthKey: tc.key}
 			equal(t, "default endpoint", deepLEndpoint(config), "https://"+tc.host+"/v2/translate")
 			server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 				equal(t, "method", r.Method, http.MethodPost)
@@ -351,7 +351,7 @@ func TestMTranServer(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"result":"您好"}`)
 	})
-	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: server.URL + "/prefix/", MTranServerAPIKey: "test-mtran", TargetLang: "zh-Hant"})
+	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL + "/prefix/", MTranServerAPIKey: "test-mtran", TargetLang: "zh-Hant"})
 	expectTranslation(t, tr, "Hello", "您好", nil, MediaContext{})
 }
 
@@ -384,7 +384,7 @@ func TestTranslationCacheAndUpdateConfig(t *testing.T) {
 		decodeRequest(t, r, &body)
 		fmt.Fprintf(w, `{"result":%q}`, body.To)
 	})
-	config := TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: server.URL, TargetLang: "ja"}
+	config := TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL, TargetLang: "ja"}
 	tr := NewTranslator(config)
 	expectTranslation(t, tr, "test", "ja", nil, MediaContext{})
 	expectTranslation(t, tr, "test", "ja", []string{"irrelevant"}, MediaContext{Category: "Sports"})
@@ -405,7 +405,7 @@ func TestTranslationFailureCache(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"result":"working"}`)
 	})
-	config := TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: server.URL}
+	config := TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL}
 	tr := NewTranslator(config)
 	translate := func(text string) error {
 		_, err := tr.Translate(t.Context(), text, nil, MediaContext{})
@@ -422,7 +422,7 @@ func TestTranslationFailureCache(t *testing.T) {
 
 	// Advance the failed entry's age without a 30-second test sleep.
 	tr.mu.Lock()
-	tr.failureCache["ttl"] = time.Now().Add(-failureCacheTTL)
+	tr.failureCache["ttl"] = failureEntry{at: time.Now().Add(-failureCacheTTL), err: errors.New("stale")}
 	tr.mu.Unlock()
 	if err := translate("ttl"); err == nil || errors.Is(err, ErrTranslationRecentlyFailed) {
 		t.Fatalf("expired failure should be retried: %v", err)
@@ -458,7 +458,7 @@ func TestTranslationDeduplicatesAndCancelsSubscribersIndependently(t *testing.T)
 		case <-r.Context().Done():
 		}
 	})
-	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: server.URL})
+	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL})
 	type answer struct {
 		text string
 		err  error
@@ -528,7 +528,7 @@ func TestConfigChangeWhileTranslationInFlight(t *testing.T) {
 		fmt.Fprint(w, `{"result":"new"}`)
 	})
 
-	config := TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: oldServer.URL}
+	config := TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: oldServer.URL}
 	tr := NewTranslator(config)
 	oldDone := make(chan string, 1)
 	go func() {
@@ -561,7 +561,7 @@ func TestCanceledTranslationCanBeRetried(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"result":"retried"}`)
 	})
-	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: server.URL})
+	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -590,7 +590,7 @@ func TestConnection(t *testing.T) {
 		equal(t, "sample target", body.To, "ja")
 		fmt.Fprint(w, `{"result":"こんにちは世界"}`)
 	})
-	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranServerBaseURL: server.URL, SourceLang: "ko", TargetLang: "ja"})
+	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL, SourceLang: "ko", TargetLang: "ja"})
 	for range 2 {
 		latency, sample, err := tr.TestConnection(t.Context())
 		if latency <= 0 || sample != "こんにちは世界" || err != nil {

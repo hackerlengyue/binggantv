@@ -10,7 +10,7 @@ import (
 	"net/url"
 	"strings"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 // PresetSite is one shortcut tile on the built-in browser's start page.

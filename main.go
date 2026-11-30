@@ -26,22 +26,24 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
+	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"kankan/internal/dlna"
-	"kankan/internal/epg"
-	"kankan/internal/i18n"
-	"kankan/internal/model"
-	"kankan/internal/netx"
-	"kankan/internal/parser/m3u"
-	"kankan/internal/player"
-	"kankan/internal/preview"
-	"kankan/internal/scan"
-	"kankan/internal/source"
-	"kankan/internal/store"
-	"kankan/internal/subtitle"
+	"binggantv/internal/dlna"
+	"binggantv/internal/epg"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/player"
+	"binggantv/internal/preview"
+	"binggantv/internal/scan"
+	"binggantv/internal/source"
+	"binggantv/internal/store"
+	"binggantv/internal/subtitle"
 )
 
 const (
@@ -426,6 +428,61 @@ var settingsDTOLanguageValues = []string{
 	"en", "ja", "de", "es", "pt", "ru", "ar", "th", "tr", "vi",
 }
 
+// canonicalizeSettingLanguage sanitizes a persisted language value and maps
+// legacy/BCP-47 tags (e.g. "en", "ar", "zh-CN") to the picker's canonical
+// setting name so the Language picker always shows the active checkmark,
+// while leaving "跟随系统" untouched.
+func canonicalizeSettingLanguage(raw, fallback string) string {
+	lang := sanitizeEnum(raw, fallback, settingsDTOLanguageValues...)
+	if lang == i18n.FollowSystem {
+		return lang
+	}
+	switch lang {
+	case "zh-Hans", "zh-CN":
+		return "简体中文"
+	case "zh-Hant", "zh-TW":
+		return "繁體中文"
+	case "zh-HK":
+		return "繁體中文（香港）"
+	case "en":
+		return "English"
+	case "ja":
+		return "日本語"
+	case "de":
+		return "Deutsch"
+	case "es":
+		return "Español"
+	case "pt":
+		return "Português"
+	case "ru":
+		return "Русский"
+	case "ar":
+		return "العربية"
+	case "th":
+		return "ไทย"
+	case "tr":
+		return "Türkçe"
+	case "vi":
+		return "Tiếng Việt"
+	default:
+		return lang
+	}
+}
+
+// canonicalizePreferredDPI sanitizes a persisted quality preference and
+// migrates legacy "high"/"low" values to their canonical picker labels.
+func canonicalizePreferredDPI(raw, fallback string) string {
+	dpi := sanitizeEnum(raw, fallback, "默认", "高清优先", "流畅优先", "high", "low")
+	switch dpi {
+	case "high":
+		return "高清优先"
+	case "low":
+		return "流畅优先"
+	default:
+		return dpi
+	}
+}
+
 // settingsDTOLaunchPlaySources lists the accepted APTV Ch. 13.1 startup auto-play sources.
 var settingsDTOLaunchPlaySources = []string{"recently", "config", "favorite"}
 
@@ -646,16 +703,16 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, 1)
 	}
 	allowedSubTargetLangs := append(slices.Clone(subtitleTargetLanguageOptions), "繁體中文")
-	return uiSettings{
+	s := uiSettings{
 		appearance:                sanitizeEnum(d.Appearance, def.appearance, "跟随系统", "浅色", "深色"),
 		defaultTab:                defaultTab,
 		showChannelTab:            showCh,
 		showFavoriteTab:           showFav,
 		showConfigTab:             showCfg,
 		showSearchTab:             showSearch,
-		language:                  sanitizeEnum(d.Language, def.language, settingsDTOLanguageValues...),
+		language:                  canonicalizeSettingLanguage(d.Language, def.language),
 		defaultPlayer:             sanitizeEnum(d.DefaultPlayer, def.defaultPlayer, "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"),
-		preferredDPI:              sanitizeEnum(d.PreferredDPI, def.preferredDPI, "默认", "高清优先", "流畅优先", "high", "low"),
+		preferredDPI:              canonicalizePreferredDPI(d.PreferredDPI, def.preferredDPI),
 		defaultAspect:             sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3"),
 		subtitleSelection:         sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭"),
 		videoEnhanceEnabled:       d.VideoEnhanceEnabled,
@@ -767,6 +824,39 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
 		themeColor:                strings.TrimSpace(d.ThemeColor),
 	}
+	migrateLegacyDefaultEPGURLs(&s)
+	return s
+}
+
+const (
+	defaultEPGPrimaryURL = "https://epg.112114.xyz/"
+	defaultEPGBackup1URL = "https://epg.112114.xyz/pp.xml.gz"
+	defaultEPGBackup2URL = "https://epg.v1.mk/fy.xml"
+)
+
+// migrateLegacyDefaultEPGURLs upgrades persisted settings that still carry the
+// legacy APTV-only default EPG endpoints (which return HTTP 403 from Cloudflare
+// WAF for third-party clients) to open public EPG endpoints, without touching
+// user-customized or intentionally cleared EPG URLs.
+func migrateLegacyDefaultEPGURLs(s *uiSettings) bool {
+	if s == nil {
+		return false
+	}
+	changed := false
+	defNorm := strings.TrimRight(strings.ToLower(strings.TrimSpace(s.epgDefaultURL)), "/")
+	if defNorm == "https://epg.aptv.app" {
+		s.epgDefaultURL = defaultEPGPrimaryURL
+		changed = true
+	}
+	b1Norm := strings.ToLower(strings.TrimSpace(s.epgBackupURL1))
+	if b1Norm == "https://epg.aptv.app/pp.xml.gz" {
+		s.epgBackupURL1 = defaultEPGBackup1URL
+		changed = true
+	}
+	if changed && strings.TrimSpace(s.epgBackupURL2) == "" {
+		s.epgBackupURL2 = defaultEPGBackup2URL
+	}
+	return changed
 }
 
 func defaultUISettings() uiSettings {
@@ -802,9 +892,9 @@ func defaultUISettings() uiSettings {
 		recentlyMax:            10,
 		switchReversal:         false,
 		enableEPG:              true,
-		epgDefaultURL:          "https://epg.aptv.app/",
-		epgBackupURL1:          "https://epg.aptv.app/pp.xml.gz",
-		epgBackupURL2:          "",
+		epgDefaultURL:          defaultEPGPrimaryURL,
+		epgBackupURL1:          defaultEPGBackup1URL,
+		epgBackupURL2:          defaultEPGBackup2URL,
 		epgBackupURL3:          "",
 		refreshInterval:        480,
 		hardwareDecode:         true,
@@ -1116,9 +1206,12 @@ type app struct {
 	storeWriteClosed     bool
 	storeWriteWG         sync.WaitGroup
 	testBeforeStoreWrite func()
-	httpClient           *http.Client
-	managedHTTPClient    *http.Client
-	managedProxyCfg      source.ProxyConfig
+	// shutdownStoreWriteTimeout overrides shutdownStoreWriteWait for tests; zero
+	// means the package default.
+	shutdownStoreWriteTimeout time.Duration
+	httpClient                *http.Client
+	managedHTTPClient         *http.Client
+	managedProxyCfg           source.ProxyConfig
 	// Per-proxy clients are pooled so repeated per-channel construction reuses one
 	// *http.Transport (and its keep-alive pool) instead of leaking a transport per call.
 	proxyClientsMu     sync.Mutex
@@ -1147,7 +1240,8 @@ type app struct {
 	favSearchQuery         string // favorites page search
 	cfgSearchQuery         string // configs page search
 	globalSearchQuery      string // 聚合搜索 page search
-	globalSearchHandle     ui.Handle
+	toolbarSearchHandle    ui.Handle
+	contentHeaderHandle    ui.Handle
 	globalSearchFocusNext  bool
 	configsEditMode        bool
 	configsEditSelected    map[string]bool
@@ -1198,6 +1292,7 @@ type app struct {
 	sidebarWidth         float32
 	defaultSidebarWidth  float32
 	sidebarSized         bool
+	sidebarWidthLoaded   bool
 	collapsed            bool
 	onCollapsedChange    func(bool)
 	// UI settings persistence is debounced so a mouse drag does not write SQLite
@@ -1208,11 +1303,11 @@ type app struct {
 	uiPersistMu         sync.Mutex
 	uiPersistGen        uint64
 	uiPersistClosed     bool
+	uiPersistSuspend    int
 	shuttingDown        bool
 	sidebarPersistTimer *time.Timer
 	sidebarPersistDTO   *persistedSettingsDTO
-	// sidebarHandle tracks focus of the sidebar config list so the active row's
-	// checkmark keeps contrast against the primary highlight.
+	// sidebarHandle tracks sidebar focus for the active row's icon colors.
 	sidebarHandle ui.Handle
 
 	settings           uiSettings
@@ -1222,7 +1317,7 @@ type app struct {
 
 	dispatchMu               sync.RWMutex
 	dispatchFn               func(func())
-	dispatchSyncFn           func(func())
+	dispatchSyncFn           func(func()) bool
 	mainWinFn                func() *mygo.Window
 	playerWinFn              func() *mygo.Window
 	quickWinFn               func() *mygo.Window
@@ -1251,6 +1346,7 @@ type app struct {
 	settingsWinFn            func() *mygo.Window
 	setPlayerTitleFn         func(string)
 	dispatchScopedFn         func(windowScope, func())
+	dispatchQuietFn          func(func() windowScope)
 	invalidateScopeFn        func(windowScope)
 
 	// Startup auto-play (APTV Ch. 13.1) is attempted at most once per process.
@@ -1302,6 +1398,7 @@ type app struct {
 
 	// Edit-config modal state.
 	editCfgModalOpen          bool
+	editCfgSaving             bool
 	editCfgID                 string
 	editCfgType               model.ConfigType
 	editCfgTitle              string
@@ -1425,6 +1522,7 @@ type app struct {
 	// Batch channel selection state on Channels page.
 	batchSelectMode    bool
 	batchSelected      map[string]bool
+	batchSelectionRev  uint64
 	batchMoveGroup     string
 	batchMoveModalOpen bool
 
@@ -1499,6 +1597,10 @@ type app struct {
 	proxyFormPass         string
 	proxyFormErr          string
 	proxyTestResults      map[string]string
+	proxyTestErrors       map[string]bool
+	settingsEPGTimer      *time.Timer
+	settingsEPGGen        uint64
+	previewCacheClearing  bool
 	disableVideoOpen      bool
 	enableAutoProbes      bool
 
@@ -1564,9 +1666,11 @@ func defaultDemoConfigs() ([]*model.Config, []model.Favorite) {
 		ch.EnsureKey()
 		cards[i] = ch
 		if i < 16 {
+			fav := ch.Clone()
+			fav[model.KeyEntryID] = ch.Key()
 			favs = append(favs, model.Favorite{
 				Key:     ch.Key(),
-				Channel: ch.Clone(),
+				Channel: fav,
 				Seq:     i,
 			})
 		}
@@ -1713,17 +1817,7 @@ func (a *app) initEngines(diskBacked bool) {
 // newDLNADirectHTTPClient returns a dedicated direct-only HTTP client (Proxy: nil)
 // so LAN UPnP/DLNA device discovery and SOAP control never route through user/system proxies.
 func newDLNADirectHTTPClient() *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   4 * time.Second,
-				KeepAlive: 15 * time.Second,
-			}).DialContext,
-			IdleConnTimeout:     30 * time.Second,
-			MaxIdleConnsPerHost: 4,
-		},
-	}
+	return dlna.NewLANHTTPClient()
 }
 
 func (a *app) dlnaDirectHTTPClient() *http.Client {
@@ -1832,6 +1926,24 @@ func (a *app) buildTranslatorConfig() subtitle.TranslatorConfig {
 	}
 }
 
+// builtinASRModelLang maps every built-in ASR model ID (and case-folded model
+// name) to its ISO language code in memory so translatorSourceLang never touches
+// the filesystem via subtitle.BuiltinASRModels().
+var builtinASRModelLang = map[string]string{
+	"english":   "en",
+	"mandarin":  "zh",
+	"cantonese": "yue",
+	"japanese":  "ja",
+	"korean":    "ko",
+	"spanish":   "es",
+	"german":    "de",
+	"french":    "fr",
+}
+
+func asrModelLanguageForID(id string) string {
+	return builtinASRModelLang[strings.ToLower(strings.TrimSpace(id))]
+}
+
 // translatorSourceLang resolves APTV Ch. 14.1 L2778: when the selected ASR
 // model advertises a known language, translation uses that language as the
 // source instead of auto-detection.
@@ -1844,10 +1956,8 @@ func (a *app) translatorSourceLang() string {
 	if id == "" {
 		return "auto"
 	}
-	for _, spec := range subtitle.BuiltinASRModels() {
-		if spec.ID == id && strings.TrimSpace(spec.Language) != "" {
-			return strings.TrimSpace(spec.Language)
-		}
+	if lang := asrModelLanguageForID(id); lang != "" {
+		return lang
 	}
 	return "auto"
 }
@@ -1916,6 +2026,10 @@ func (a *app) endStoreWrite() {
 	a.storeWriteWG.Done()
 }
 
+// shutdownStoreWriteWait bounds the tracked store-write drain during shutdown.
+// Tests override it via a.shutdownStoreWriteTimeout.
+const shutdownStoreWriteWait = 5 * time.Second
+
 func (a *app) waitStoreWrites(timeout time.Duration) bool {
 	a.storeWriteMu.Lock()
 	a.storeWriteClosed = true
@@ -1943,11 +2057,22 @@ func (a *app) shutdown() {
 	// Seal UI-state persistence and stand down any deferred startup auto-play
 	// before tearing down the player and the store.
 	a.markShuttingDown()
-	if extra := a.pagesExtra(); extra != nil {
-		extra.logoDecodeMu.Lock()
-		extra.logoDecodeEpoch++
-		extra.logoDecodeMu.Unlock()
+	// Cancel the app-wide context first: in-flight background refreshes, HTTP
+	// fetches, EPG loads and scheduler goroutines keyed on a.baseContext() must
+	// start unwinding now instead of running while player, browser, DLNA and
+	// relay teardown below blocks on them.
+	if a.appCancel != nil {
+		a.appCancel()
 	}
+	a.resetScanSave()
+	a.cancelSettingsEPGReload()
+	a.cancelASRModelDownload()
+	if v, ok := pagesExtraByApp.LoadAndDelete(a); ok {
+		if extra, ok := v.(*pagesExtraState); ok && extra != nil {
+			extra.resetLogoDecodes()
+		}
+	}
+	clearLogoAdaptedBitmaps()
 	a.dlnaCastGen.Add(1)
 	if a.player.dlnaCastCancel != nil {
 		a.player.dlnaCastCancel()
@@ -1957,9 +2082,10 @@ func (a *app) shutdown() {
 	// closePlayerSession detaches the native subscription and stops the engine;
 	// app shutdown is one of the two places allowed to close it for good.
 	a.stopNativePlayerSurface()
-	// Split-window slots own their own engines and relay sessions; tear them
-	// down before the shared relay servers close so no slot outlives them.
+	// Split-window slots and browser tabs own their own engines, relay sessions,
+	// sniffer timers, and native WebViews; tear them down before shared servers close.
 	a.closeSplitRuntime()
+	a.closeBrowserRuntime()
 	a.stopScanTool()
 	a.stopLANUploadServer()
 	a.stopDLNAReceiver()
@@ -1980,16 +2106,39 @@ func (a *app) shutdown() {
 	if a.lanRelaySrv != nil {
 		_ = a.lanRelaySrv.Close()
 	}
-	if a.appCancel != nil {
-		a.appCancel()
-	}
 	a.memGuard = nil
-	// Flush a pending debounced sidebar width and release pooled proxy sockets.
-	a.flushSidebarWidthPersist(true)
+	// Wait for in-flight tracked store writes (such as backup import) before flushing
+	// any pending sidebar width so the import outcome resolves the restore guard first.
+	storeWriteWait := a.shutdownStoreWriteTimeout
+	if storeWriteWait <= 0 {
+		storeWriteWait = shutdownStoreWriteWait
+	}
+	a.waitStoreWrites(storeWriteWait)
+	// Flush any pending debounced UI/sidebar settings and release pooled/idle sockets.
+	a.flushUIStatePersist(true)
 	a.closePooledProxyClients(true)
+	if a.managedHTTPClient != nil {
+		a.managedHTTPClient.CloseIdleConnections()
+	}
+	if a.dlnaHTTPClient != nil {
+		a.dlnaHTTPClient.CloseIdleConnections()
+	}
+	if a.subTranslator != nil {
+		a.subTranslator.Close()
+	}
+	// Cancel transient modal probes and drop global *app-keyed entries so a shut-down
+	// app does not leak references in package-level maps.
+	a.resetConfigFormTransientState()
+	a.clearFavoriteEditSnapshot()
+	a.clearEditChannelModalGen()
+	appLinkProbesByApp.Delete(a)
+	duplicateConfigPrompts.Delete(a)
+	asrDownloadProgress.Delete(a)
+	unregisterWindowManager(a)
 	// Drop this app's cached sniffers so no transport client outlives the window.
 	a.clearPlaylistSniffers()
-	a.waitStoreWrites(0)
+	// Prune stale EPG calendar exports (>1m old) while keeping freshly opened files intact.
+	epg.CleanupCalendarTempDir()
 }
 
 // memoryPressureCheckInterval paces the low-memory probe. The guard itself has a
@@ -2155,7 +2304,8 @@ func (a *app) syncManagedHTTPClient() {
 	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
 		return
 	}
-	if a.managedHTTPClient != nil {
+	prev := a.managedHTTPClient
+	if prev != nil {
 		// Proxy settings changed: drop pooled per-proxy sockets on the old routes.
 		a.closePooledProxyClients(false)
 	}
@@ -2164,12 +2314,18 @@ func (a *app) syncManagedHTTPClient() {
 		failClient := &http.Client{Transport: failClosedRoundTripper{err: err}}
 		a.managedHTTPClient = nil
 		a.httpClient = nil
+		if prev != nil {
+			prev.CloseIdleConnections()
+		}
 		netimage.SetClient(failClient)
 		return
 	}
 	a.managedHTTPClient = c
 	a.managedProxyCfg = cfg
 	a.httpClient = c
+	if prev != nil && prev != c {
+		prev.CloseIdleConnections()
+	}
 	netimage.SetClient(c)
 }
 
@@ -2183,7 +2339,8 @@ func (a *app) effectiveHTTPClient() (*http.Client, error) {
 	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
 		return a.managedHTTPClient, nil
 	}
-	if a.managedHTTPClient != nil {
+	prev := a.managedHTTPClient
+	if prev != nil {
 		a.closePooledProxyClients(false)
 	}
 	c, err := source.NewHTTPClient(0, cfg)
@@ -2191,12 +2348,18 @@ func (a *app) effectiveHTTPClient() (*http.Client, error) {
 		failClient := &http.Client{Transport: failClosedRoundTripper{err: err}}
 		a.managedHTTPClient = nil
 		a.httpClient = nil
+		if prev != nil {
+			prev.CloseIdleConnections()
+		}
 		netimage.SetClient(failClient)
 		return nil, err
 	}
 	a.managedHTTPClient = c
 	a.managedProxyCfg = cfg
 	a.httpClient = c
+	if prev != nil && prev != c {
+		prev.CloseIdleConnections()
+	}
 	netimage.SetClient(c)
 	return c, nil
 }
@@ -2414,14 +2577,20 @@ func (a *app) switchPrimaryTab(index int) bool {
 	if a.activeTab == prevTab {
 		return false
 	}
-	a.batchSelectMode = false
-	clear(a.batchSelected)
-	a.batchMoveModalOpen = false
-	a.channelMenuOpenKey = ""
+	a.resetPrimaryTabSelection()
 	if a.activeTab == "search" {
 		a.globalSearchFocusNext = true
 	}
 	return true
+}
+
+func (a *app) resetPrimaryTabSelection() {
+	a.batchSelectMode = false
+	a.clearBatchSelection()
+	a.batchMoveModalOpen = false
+	a.channelMenuOpenKey = ""
+	a.configsEditMode = false
+	clear(a.configsEditSelected)
 }
 
 // refreshCurrentContext implements the context-aware ⌘R shortcut: it refreshes
@@ -2452,6 +2621,7 @@ func (a *app) applyPersistedSettings(dto persistedSettingsDTO) {
 	}
 	if dto.SidebarWidth > 0 {
 		a.sidebarWidth = clampSidebarWidth(dto.SidebarWidth)
+		a.sidebarWidthLoaded = true
 	}
 	a.collapsed = dto.SidebarCollapsed
 	// A reloaded/restored profile can disable realtime subtitles underneath a live
@@ -2483,7 +2653,11 @@ func (a *app) loadPersistedStateFromStore() {
 	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil && ok && strings.TrimSpace(raw) != "" {
 		dto := a.toPersistedSettings()
 		if err := json.Unmarshal([]byte(raw), &dto); err == nil {
+			prevDef, prevB1 := dto.EPGDefaultURL, dto.EPGBackupURL1
 			a.applyPersistedSettings(dto)
+			if a.settings.epgDefaultURL != prevDef || a.settings.epgBackupURL1 != prevB1 {
+				a.saveUIState()
+			}
 		}
 	}
 	if raw, ok, err := a.store.GetSetting(kvKeyQuickPlayHist); err == nil && ok && strings.TrimSpace(raw) != "" {
@@ -2705,8 +2879,11 @@ func (a *app) persistUIState() error {
 	}
 	a.uiPersistGen++
 	a.stopSidebarPersistTimerLocked()
-	a.sidebarPersistDTO = nil
-	return a.persistSettingsDTO(dto)
+	a.sidebarPersistDTO = &dto
+	if a.uiPersistSuspend > 0 {
+		return nil
+	}
+	return a.writePendingUIStateLocked()
 }
 
 // persistSettingsDTO writes one already-snapshotted settings DTO to kv_settings.
@@ -2731,9 +2908,12 @@ func (a *app) saveUIState() {
 	}
 }
 
-// sidebarPersistDebounce is the idle window after the last drag frame before the
-// sidebar width reaches SQLite.
-const sidebarPersistDebounce = 300 * time.Millisecond
+// uiStatePersistDebounce is the idle window after the last drag frame or text/numeric
+// Settings keystroke before the snapshotted UI preferences reach SQLite.
+const uiStatePersistDebounce = 300 * time.Millisecond
+
+// sidebarPersistDebounce is kept as an alias for uiStatePersistDebounce.
+const sidebarPersistDebounce = uiStatePersistDebounce
 
 // stopSidebarPersistTimerLocked stops and clears the debounce timer. The caller
 // must hold uiPersistMu.
@@ -2744,9 +2924,10 @@ func (a *app) stopSidebarPersistTimerLocked() {
 	}
 }
 
-// scheduleSidebarWidthPersist snapshots the current settings on the UI thread and
-// restarts a short idle timer, so a mouse drag never writes on every frame.
-func (a *app) scheduleSidebarWidthPersist() {
+// scheduleUIStatePersist snapshots the current settings on the UI thread and
+// restarts a short idle timer, so sidebar drags and text/numeric Settings edits
+// never write SQLite on every frame or keystroke.
+func (a *app) scheduleUIStatePersist() {
 	if a.store == nil {
 		return
 	}
@@ -2757,38 +2938,68 @@ func (a *app) scheduleSidebarWidthPersist() {
 	}
 	dto := a.toPersistedSettings()
 	a.uiPersistGen++
-	gen := a.uiPersistGen
 	a.sidebarPersistDTO = &dto
 	a.stopSidebarPersistTimerLocked()
-	a.sidebarPersistTimer = time.AfterFunc(sidebarPersistDebounce, func() {
-		a.flushSidebarWidthPersistFor(gen)
+	if a.uiPersistSuspend > 0 {
+		// Record the latest snapshot while suspended, without arming a timer:
+		// resumeUIStatePersist(false) will flush it if an import fails, while
+		// resumeUIStatePersist(true) discards it after a successful restore.
+		return
+	}
+	a.armUIStatePersistTimerLocked()
+}
+
+func (a *app) armUIStatePersistTimerLocked() {
+	gen := a.uiPersistGen
+	a.sidebarPersistTimer = time.AfterFunc(uiStatePersistDebounce, func() {
+		a.flushUIStatePersistFor(gen)
 	})
 }
 
-// flushSidebarWidthPersistFor writes the snapshot only when it is still the
+// writePendingUIStateLocked keeps the snapshot queued until its write succeeds.
+// Holding uiPersistMu serializes writes and prevents a retry from racing a newer snapshot.
+func (a *app) writePendingUIStateLocked() error {
+	if a.sidebarPersistDTO == nil {
+		return nil
+	}
+	if err := a.persistSettingsDTO(*a.sidebarPersistDTO); err != nil {
+		if !a.shuttingDown && !a.uiPersistClosed {
+			a.armUIStatePersistTimerLocked()
+		}
+		return err
+	}
+	a.sidebarPersistDTO = nil
+	return nil
+}
+
+// scheduleSidebarWidthPersist is a semantic alias for scheduleUIStatePersist.
+func (a *app) scheduleSidebarWidthPersist() {
+	a.scheduleUIStatePersist()
+}
+
+// flushUIStatePersistFor writes the snapshot only when it is still the
 // newest generation, so a replaced timer - or one racing an explicit
 // persistUIState - never writes stale settings.
-func (a *app) flushSidebarWidthPersistFor(gen uint64) {
+func (a *app) flushUIStatePersistFor(gen uint64) {
 	a.uiPersistMu.Lock()
 	defer a.uiPersistMu.Unlock()
-	if a.shuttingDown || a.uiPersistClosed || a.uiPersistGen != gen {
+	if a.shuttingDown || a.uiPersistClosed || a.uiPersistSuspend > 0 || a.uiPersistGen != gen {
 		return
 	}
 	a.sidebarPersistTimer = nil
-	dto := a.sidebarPersistDTO
-	a.sidebarPersistDTO = nil
 	a.uiPersistGen++
-	if dto == nil {
-		return
-	}
-	if err := a.persistSettingsDTO(*dto); err != nil {
-		log.Printf("kankan: 保存侧边栏宽度失败: %v", err)
+	if err := a.writePendingUIStateLocked(); err != nil {
+		log.Printf("kankan: 保存界面设置失败: %v", err)
 	}
 }
 
-// cancelSidebarWidthPersist drops any pending drag snapshot and invalidates
+func (a *app) flushSidebarWidthPersistFor(gen uint64) {
+	a.flushUIStatePersistFor(gen)
+}
+
+// cancelUIStatePersist drops any pending debounced snapshot and invalidates
 // in-flight timer callbacks.
-func (a *app) cancelSidebarWidthPersist() {
+func (a *app) cancelUIStatePersist() {
 	a.uiPersistMu.Lock()
 	a.stopSidebarPersistTimerLocked()
 	a.uiPersistGen++
@@ -2796,31 +3007,85 @@ func (a *app) cancelSidebarWidthPersist() {
 	a.uiPersistMu.Unlock()
 }
 
-// flushSidebarWidthPersist writes any pending width immediately and returns only
+func (a *app) cancelSidebarWidthPersist() {
+	a.cancelUIStatePersist()
+}
+
+// suspendUIStatePersist pauses any pending debounced persist timer and blocks UI preference
+// writes until a matching resumeUIStatePersist call completes. Used across
+// backup restore so a concurrent edit cannot overwrite the restored blob before
+// the UI reloads it, while still preserving pending changes if the import fails.
+func (a *app) suspendUIStatePersist() {
+	a.uiPersistMu.Lock()
+	a.uiPersistSuspend++
+	a.stopSidebarPersistTimerLocked()
+	a.uiPersistGen++
+	a.uiPersistMu.Unlock()
+}
+
+// resumeUIStatePersist releases one suspendUIStatePersist guard. Pass
+// discardPending=true after a successful restore so stale pre-restore snapshots
+// are dropped; pass discardPending=false on failure so any pending settings
+// edit still persists.
+func (a *app) resumeUIStatePersist(discardPending bool) {
+	a.uiPersistMu.Lock()
+	defer a.uiPersistMu.Unlock()
+	if a.uiPersistSuspend > 0 {
+		a.uiPersistSuspend--
+	}
+	if discardPending {
+		a.stopSidebarPersistTimerLocked()
+		a.uiPersistGen++
+		a.sidebarPersistDTO = nil
+		return
+	}
+	if a.uiPersistSuspend == 0 && !a.shuttingDown && !a.uiPersistClosed && a.sidebarPersistDTO != nil {
+		a.uiPersistGen++
+		a.stopSidebarPersistTimerLocked()
+		a.armUIStatePersistTimerLocked()
+	}
+}
+
+// flushUIStatePersist writes any pending debounced UI state immediately and returns only
 // after the write commits. Shutdown passes closed=true: it marks the app as
 // shutting down and seals the persistence gate under uiPersistMu, so no timer,
 // drag frame, or explicit save can start a write after this returns - and any
 // write already in flight has finished - before the store closes.
-func (a *app) flushSidebarWidthPersist(closed bool) {
+func (a *app) flushUIStatePersist(closed bool) error {
 	a.uiPersistMu.Lock()
-	if closed {
-		a.shuttingDown = true
+	if a.uiPersistClosed || (!closed && a.uiPersistSuspend > 0) {
+		a.uiPersistMu.Unlock()
+		return nil
 	}
 	a.stopSidebarPersistTimerLocked()
 	a.uiPersistGen++
-	dto := a.sidebarPersistDTO
-	a.sidebarPersistDTO = nil
 	if closed {
+		a.shuttingDown = true
 		a.uiPersistClosed = true
 	}
 	var err error
-	if dto != nil {
-		err = a.persistSettingsDTO(*dto)
+	var lang string
+	if a.uiPersistSuspend == 0 && a.sidebarPersistDTO != nil {
+		lang = a.sidebarPersistDTO.Language
+		err = a.writePendingUIStateLocked()
+	}
+	if closed {
+		a.sidebarPersistDTO = nil
 	}
 	a.uiPersistMu.Unlock()
 	if err != nil {
-		log.Printf("kankan: 保存侧边栏宽度失败: %v", err)
+		log.Printf("kankan: 保存界面设置失败: %v", err)
+		if !closed {
+			a.dispatchTo(winScopeAll, func() {
+				a.setNotice(i18n.T(lang, "保存设置失败：")+err.Error(), true)
+			})
+		}
 	}
+	return err
+}
+
+func (a *app) flushSidebarWidthPersist(closed bool) {
+	a.flushUIStatePersist(closed)
 }
 
 func (a *app) persistQuickPlayHistory() error {
@@ -2847,7 +3112,7 @@ func (a *app) persistLocalVideoHistory() error {
 
 type windowHooks struct {
 	dispatch               func(func())
-	dispatchSync           func(func())
+	dispatchSync           func(func()) bool
 	mainWin                func() *mygo.Window
 	playerWin              func() *mygo.Window
 	quickWin               func() *mygo.Window
@@ -2878,6 +3143,7 @@ type windowHooks struct {
 	settingsWin     func() *mygo.Window
 	setPlayerTitle  func(string)
 	dispatchScoped  func(windowScope, func())
+	dispatchQuiet   func(func() windowScope)
 	invalidateScope func(windowScope)
 }
 
@@ -2913,6 +3179,7 @@ func (a *app) setWindowHooks(h windowHooks) {
 	a.settingsWinFn = h.settingsWin
 	a.setPlayerTitleFn = h.setPlayerTitle
 	a.dispatchScopedFn = h.dispatchScoped
+	a.dispatchQuietFn = h.dispatchQuiet
 	a.invalidateScopeFn = h.invalidateScope
 	a.dispatchMu.Unlock()
 }
@@ -2945,15 +3212,17 @@ func (a *app) dispatch(fn func()) {
 	fn()
 }
 
-func (a *app) dispatchSync(fn func()) {
+func (a *app) dispatchSync(fn func()) bool {
+	if fn == nil || a.isShuttingDown() {
+		return false
+	}
 	a.dispatchMu.RLock()
 	d := a.dispatchSyncFn
 	a.dispatchMu.RUnlock()
 	if d != nil {
-		d(fn)
-		return
+		return d(fn)
 	}
-	fn()
+	return runDispatchCallback(fn)
 }
 
 func (a *app) mainWindow() *mygo.Window {
@@ -3018,6 +3287,40 @@ func (a *app) focusMainWindow() {
 	}
 }
 
+// chromeHiddenDedup remembers the last chrome-hidden state a native surface
+// forwarded, so the player window can call SetChromeHidden on every painted
+// frame without paying a main-thread Swift FFI hop per frame for a state that
+// did not change (BUG-084). The zero value means "nothing forwarded yet", so
+// the first call of either polarity always passes through.
+//
+// It lives here rather than beside a single platform's surface because every
+// native surface that can hide window chrome carries one, and the dedup rule is
+// the same on all of them.
+type chromeHiddenDedup struct {
+	last atomic.Int32 // 0 = unset, 1 = shown, 2 = hidden
+}
+
+const (
+	chromeHiddenUnset  int32 = 0
+	chromeHiddenShown  int32 = 1
+	chromeHiddenActive int32 = 2
+)
+
+// SwapState records want and reports whether it differs from the state already
+// held. A caller that gets false must not forward the value.
+func (d *chromeHiddenDedup) SwapState(hidden bool) bool {
+	want := chromeHiddenShown
+	if hidden {
+		want = chromeHiddenActive
+	}
+	return d.last.Swap(want) != want
+}
+
+// State returns the recorded state for tests: 0 unset, 1 shown, 2 hidden.
+func (d *chromeHiddenDedup) State() int32 {
+	return d.last.Load()
+}
+
 func (a *app) invalidateOtherWindows() {
 	a.dispatchMu.RLock()
 	fn := a.invalidateAllFn
@@ -3068,6 +3371,27 @@ func (a *app) dispatchTo(scope windowScope, fn func()) {
 		return
 	}
 	a.dispatch(fn)
+}
+
+// dispatchQuiet runs fn on the UI thread and only invalidates the non-zero
+// windowScope it returns. When fn returns winScopeNone, no window is woken.
+func (a *app) dispatchQuiet(fn func() windowScope) {
+	if fn == nil {
+		return
+	}
+	a.dispatchMu.RLock()
+	q := a.dispatchQuietFn
+	d := a.dispatchFn
+	a.dispatchMu.RUnlock()
+	if q != nil {
+		q(fn)
+		return
+	}
+	if d != nil {
+		d(func() { _ = fn() })
+		return
+	}
+	_ = fn()
 }
 
 // invalidateWindowScope repaints only the named windows when the hook is bound,
@@ -3602,6 +3926,9 @@ func (a *app) rebuildFavoriteIndex() {
 	idx := make(map[string]bool, len(a.favorites))
 	for _, f := range a.favorites {
 		idx[f.Key] = true
+		if f.Channel != nil {
+			idx[f.Channel.Key()] = true
+		}
 	}
 	a.favoriteKeys = idx
 	clear(a.favoriteLookup)
@@ -3662,12 +3989,17 @@ func (a *app) selectConfig(id string) error {
 	a.selectedFilter = ""
 	a.homeSelectedID = ""
 	a.batchSelectMode = false
-	clear(a.batchSelected)
+	a.clearBatchSelection()
 	a.batchMoveModalOpen = false
 	a.channelMenuOpenKey = ""
 	for _, cfg := range a.configs {
 		cfg.Selected = cfg.ID == id
 	}
+	// The applied playlist changed, so every other open window still paints the
+	// previous one: the split picker, the Edit Config merge checkbox list and the
+	// player's own config-bound chrome must repaint instead of serving stale rows
+	// until the user touches them (BUG-072).
+	a.invalidateOtherWindows()
 	return nil
 }
 
@@ -3707,6 +4039,10 @@ func (a *app) commitPreparedNewConfigAsync(prepared *store.PreparedConfigSave, o
 // commitPreparedNewConfigWithDepsAsync atomically verifies expectedDeps (if any) and persists a
 // pre-marshaled new Config off the UI thread in a single SQLite transaction.
 func (a *app) commitPreparedNewConfigWithDepsAsync(prepared *store.PreparedConfigSave, expectedDeps map[string]store.ExpectedDepState, onSuccess func(*model.Config), onError func(error)) {
+	a.commitPreparedNewConfigAndDispatch(prepared, expectedDeps, a.dispatch, onSuccess, onError)
+}
+
+func (a *app) commitPreparedNewConfigAndDispatch(prepared *store.PreparedConfigSave, expectedDeps map[string]store.ExpectedDepState, dispatchCompletion func(func()), onSuccess func(*model.Config), onError func(error)) {
 	if prepared == nil || prepared.Config == nil {
 		if onError != nil {
 			onError(fmt.Errorf("配置为空"))
@@ -3759,7 +4095,7 @@ func (a *app) commitPreparedNewConfigWithDepsAsync(prepared *store.PreparedConfi
 			}
 			saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
 		}()
-		a.dispatch(func() {
+		dispatchCompletion(func() {
 			if saveErr != nil {
 				if onError != nil {
 					onError(saveErr)
@@ -3900,8 +4236,44 @@ func (a *app) deleteConfig(id string) error {
 		a.homeSelectedID = ""
 	}
 	delete(a.channelsLoaded, id)
+	// A deleted config must not stay selected in Edit Mode: a stale selection
+	// would keep 删除所选 armed for a row that no longer exists. Deleting the
+	// last config leaves nothing to batch-select, so Edit Mode ends and the
+	// toolbar returns with its + Add button (BUG-107).
+	delete(a.configsEditSelected, id)
+	if len(a.configs) == 0 {
+		a.configsEditMode = false
+		clear(a.configsEditSelected)
+	}
+	a.closeEditConfigForDeletedConfig(id)
 	a.setNotice(i18n.T(a.settings.language, "已删除配置"), false)
+	// Open windows still paint the deleted row (sidebar, split picker, merge
+	// member list); repaint them instead of leaving a config that no longer
+	// exists clickable until the next interaction (BUG-072).
+	a.invalidateOtherWindows()
 	return nil
+}
+
+// closeEditConfigForDeletedConfig closes an Edit Config form that targets the
+// id just deleted. Left open, its merge member checkbox keeps the deleted config
+// and its 保存 recreates the row the user asked to delete; a form editing a
+// *different* config is untouched. The flags are reset before the window hook
+// runs so a headless app (no config form window) still ends up closed, and
+// closeEditConfigModal additionally drops the form's probes, origin snapshot
+// and save-in-flight ownership.
+func (a *app) closeEditConfigForDeletedConfig(id string) {
+	if !a.editCfgModalOpen || a.editCfgID != id {
+		return
+	}
+	a.editCfgModalOpen = false
+	a.editCfgID = ""
+	a.editCfgError = ""
+	// closeConfigFormWindow is nil-safe, so this covers headless mode too, and the
+	// add guard mirrors closeEditConfigModal: the two forms share one window.
+	if !a.addModalOpen {
+		a.closeConfigFormWindow()
+	}
+	a.resetConfigFormTransientState()
 }
 
 func (a *app) toggleArchiveConfig(cfg *model.Config) error {
@@ -3975,6 +4347,9 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 	} else {
 		a.setNotice(i18n.T(a.settings.language, "已移出归档「")+title+"」", false)
 	}
+	// Archiving can reconcile a different applied config, so an open split
+	// picker or merge member list is stale either way (BUG-072).
+	a.invalidateOtherWindows()
 	return nil
 }
 
@@ -4099,7 +4474,12 @@ type toolbarFilterStatsKey struct {
 	cfgRev uint64
 	chLen  int
 	banLen int
+	catLen int
 }
+
+// toolbarFilterOptionsBuildCount tracks uncached filterOptionsForConfig calls
+// for performance regression tests.
+var toolbarFilterOptionsBuildCount atomic.Int64
 
 // toolbarFilterStats is the memoized result of the home toolbar's filter scan.
 type toolbarFilterStats struct {
@@ -4125,6 +4505,7 @@ func (a *app) filterOptionsForActive() []filterTabOption {
 // filterOptionsForConfig builds the 全部频道 ▾ entries for cfg, honoring its
 // banned groups and de-duplicating its category list in order.
 func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
+	toolbarFilterOptionsBuildCount.Add(1)
 	opts := []filterTabOption{{value: "", label: model.FilterAllChannels}}
 	if cfg == nil {
 		return opts
@@ -4153,19 +4534,20 @@ func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
 // recount group totals. The cache is keyed by the config generation, so any
 // edit, refresh, or config switch recomputes exactly once.
 func (a *app) toolbarFilterStatsFor(cfg *model.Config) toolbarFilterStats {
-	opts := filterOptionsForConfig(cfg)
 	if cfg == nil {
-		return toolbarFilterStats{opts: opts}
+		return toolbarFilterStats{opts: filterOptionsForConfig(nil)}
 	}
 	key := toolbarFilterStatsKey{
 		cfgID:  cfg.ID,
 		cfgRev: a.configRevs[cfg.ID],
 		chLen:  len(cfg.Channels),
 		banLen: len(cfg.BanCategoryList),
+		catLen: len(cfg.CategoryList),
 	}
 	if a.toolbarFilterCacheOK && a.toolbarFilterCacheKey == key {
 		return a.toolbarFilterCache
 	}
+	opts := filterOptionsForConfig(cfg)
 	stats := toolbarFilterStats{
 		opts:        opts,
 		groupCounts: make(map[string]int, len(opts)),
@@ -4227,6 +4609,9 @@ func (a *app) setBackgroundNotice(msg string, isErr bool) {
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
+	// Scrub before the dedup check so an identical message that only differs in
+	// its credentials does not queue twice (BUG-102).
+	msg = scrubNoticeCredentials(msg)
 	typ := "success"
 	if isErr {
 		typ = "error"
@@ -4248,6 +4633,7 @@ func (a *app) setBackgroundNoticeFor(scope windowScope, msg string, isErr bool) 
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
+	msg = scrubNoticeCredentials(msg)
 	if scope == winScopeAll || scope == winScopeNone {
 		a.setBackgroundNotice(msg, isErr)
 		return
@@ -4267,10 +4653,22 @@ func (a *app) setBackgroundNoticeFor(scope windowScope, msg string, isErr bool) 
 	})
 }
 
+// scrubNoticeCredentials hides the credentials a toast can inherit from an error string:
+// user:pass@ userinfo and password/token/key style query values. Plain URLs - the LAN upload
+// address, a stream origin, an EPG link - keep their scheme, host and harmless query so the
+// notice still tells the user what happened.
+func scrubNoticeCredentials(msg string) string {
+	if !strings.Contains(msg, "@") && !strings.Contains(msg, "=") {
+		return msg
+	}
+	return scrubModalErrorCredentials(msg)
+}
+
 func (a *app) setNotice(msg string, isErr bool) {
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
+	msg = scrubNoticeCredentials(msg)
 	typ := "success"
 	if isErr {
 		typ = "error"
@@ -4288,6 +4686,7 @@ func (a *app) setNoticeFor(scope windowScope, msg string, isErr bool) {
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
+	msg = scrubNoticeCredentials(msg)
 	if scope == winScopeAll || scope == winScopeNone {
 		a.setNotice(msg, isErr)
 		return
@@ -4307,6 +4706,7 @@ func (a *app) setInfoNoticeFor(scope windowScope, msg string) {
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
+	msg = scrubNoticeCredentials(msg)
 	if scope == winScopeAll || scope == winScopeNone {
 		a.setInfoNotice(msg)
 		return
@@ -4321,6 +4721,7 @@ func (a *app) setInfoNotice(msg string) {
 	if strings.TrimSpace(msg) == "" {
 		return
 	}
+	msg = scrubNoticeCredentials(msg)
 	a.appendPendingToast(ui.Toast{
 		ID:    msg,
 		Title: msg,
@@ -4787,7 +5188,7 @@ func (a *app) applyPreparedCommittedRefresh(
 		*cur = *prepared.Config
 		a.markConfigChannelsLoaded(targetID)
 		a.bumpConfigRev(targetID)
-		a.invalidateConfigThumbnails(cur)
+		a.invalidateConfigThumbnailsMaybeAsync(cur)
 		return true, nil
 	}
 	if cur == nil {
@@ -4800,7 +5201,7 @@ func (a *app) applyPreparedCommittedRefresh(
 		*cur = *prepared.Config
 		a.markConfigChannelsLoaded(targetID)
 		a.bumpConfigRev(targetID)
-		a.invalidateConfigThumbnails(cur)
+		a.invalidateConfigThumbnailsMaybeAsync(cur)
 		return true, nil
 	}
 	// If cur.Rev >= newRev, in-memory state already holds newRev (or a newer revision); skip
@@ -4809,6 +5210,28 @@ func (a *app) applyPreparedCommittedRefresh(
 		a.reloadConfigFromStoreAsync(targetID, newRev)
 	}
 	return true, nil
+}
+
+// invalidateConfigThumbnailsMaybeAsync offloads channel probe-key hashing and
+// previewMgr.InvalidateThumbnails (which scans the thumbnail cache directory)
+// off the UI thread when running with a live dispatcher, while keeping the
+// synchronous path when !a.hasDispatcher() for deterministic unit tests.
+func (a *app) invalidateConfigThumbnailsMaybeAsync(cfg *model.Config) {
+	if cfg == nil || !cfg.AutoRefreshPreview || cfg.NoPreview || a.previewMgr == nil || len(cfg.Channels) == 0 {
+		return
+	}
+	if !a.hasDispatcher() {
+		a.invalidateConfigThumbnails(cfg)
+		return
+	}
+	cfgSnap := shallowCloneConfig(cfg)
+	appSnap := &app{
+		settings:    a.settings,
+		userProxies: slices.Clone(a.userProxies),
+		uaSession:   a.uaSession,
+		previewMgr:  a.previewMgr,
+	}
+	go appSnap.invalidateConfigThumbnails(cfgSnap)
 }
 
 // mergeMemberRefreshJob snapshots one refreshable upstream member of a merge
@@ -4871,6 +5294,16 @@ func (a *app) mergeMemberRefreshJobs(cfg *model.Config) []mergeMemberRefreshJob 
 	return jobs
 }
 
+// Both single and batch refreshes hold busyMessage until their final UI update.
+func (a *app) setRefreshBusyMessage(message string) {
+	a.busyMessage = message
+	state := mygo.ProgressIndeterminate
+	if message == "" {
+		state = mygo.ProgressNone
+	}
+	a.setWindowProgress(winScopeMain, 0, state)
+}
+
 func (a *app) refreshConfigAsync(cfg *model.Config) {
 	if !isConfigRefreshable(cfg) || a.busyMessage != "" {
 		return
@@ -4882,6 +5315,7 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 		a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：读取配置失败：")+err.Error(), true)
 		return
 	}
+	a.invalidateConfigThumbnailsMaybeAsync(cfg)
 	var client *http.Client
 	if cfg.Type != model.ConfigTypeMerge {
 		var clientErr error
@@ -4923,10 +5357,10 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 	}
 	st := a.store
 
-	a.busyMessage = "正在刷新「" + targetTitle + "」..."
+	a.setRefreshBusyMessage("正在刷新「" + targetTitle + "」...")
 
 	if !a.beginStoreWrite() {
-		a.busyMessage = ""
+		a.setRefreshBusyMessage("")
 		return
 	}
 	go func() {
@@ -4988,7 +5422,7 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 		if reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
 			finishWrite()
 			a.dispatch(func() {
-				a.busyMessage = ""
+				a.setRefreshBusyMessage("")
 			})
 			return
 		}
@@ -5002,7 +5436,7 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 		}
 		finishWrite()
 		a.dispatch(func() {
-			a.busyMessage = ""
+			a.setRefreshBusyMessage("")
 			if reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
@@ -5373,8 +5807,11 @@ func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				a.dispatch(func() {
-					a.triggerDueAutoRefreshesWithContext(ctx, now)
+				a.dispatchQuiet(func() windowScope {
+					if a.triggerDueAutoRefreshesWithContext(ctx, now) > 0 {
+						return winScopeMain
+					}
+					return winScopeNone
 				})
 			}
 		}
@@ -5468,16 +5905,16 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	}
 	var client *http.Client
 	if isAuto {
-		a.busyMessage = fmt.Sprintf("正在自动刷新 %d 个配置...", totalJobs)
+		a.setRefreshBusyMessage(fmt.Sprintf("正在自动刷新 %d 个配置...", totalJobs))
 	} else {
-		a.busyMessage = fmt.Sprintf("正在刷新 %d 个配置...", totalJobs)
+		a.setRefreshBusyMessage(fmt.Sprintf("正在刷新 %d 个配置...", totalJobs))
 	}
 	st := a.store
 
 	// Stage 2 builds and commits merge configs strictly against successfully persisted upstream configs.
 	runMergeStage := func(succeeded, failed, skipped int) {
 		if ctx.Err() != nil {
-			a.busyMessage = ""
+			a.setRefreshBusyMessage("")
 			return
 		}
 		var mergeJobs []batchRefreshJob
@@ -5508,7 +5945,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			})
 		}
 		if len(mergeJobs) == 0 {
-			a.busyMessage = ""
+			a.setRefreshBusyMessage("")
 			if !isAuto || failed > 0 {
 				if msg, isErr := formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
 					if isAuto {
@@ -5525,7 +5962,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			committedCopy[i] = shallowCloneConfig(c)
 		}
 		if !a.beginStoreWrite() {
-			a.busyMessage = ""
+			a.setRefreshBusyMessage("")
 			return
 		}
 		go func() {
@@ -5572,7 +6009,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			}
 			finishWrite()
 			a.dispatch(func() {
-				a.busyMessage = ""
+				a.setRefreshBusyMessage("")
 				if ctx.Err() != nil {
 					return
 				}
@@ -5607,7 +6044,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 
 	// Stage 1 refreshes and commits all primary (non-merge) configs off the UI thread first.
 	if !a.beginStoreWrite() {
-		a.busyMessage = ""
+		a.setRefreshBusyMessage("")
 		return
 	}
 	go func() {
@@ -5655,7 +6092,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		finishWrite()
 		a.dispatch(func() {
 			if ctx.Err() != nil {
-				a.busyMessage = ""
+				a.setRefreshBusyMessage("")
 				return
 			}
 			succeeded, failed, skipped := 0, 0, 0
@@ -5709,8 +6146,12 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 	win := a.mainWindow()
 	modalGen := a.addModalGen
 	winGen := a.currentMainWinGen()
-	customTitle := ""
+	customTitle, epgURL := "", ""
 	if fromAddModal {
+		if !a.validateAddConfigEPGURL() {
+			return
+		}
+		epgURL = strings.TrimSpace(a.formEPGURL)
 		customTitle = strings.TrimSpace(a.formTitle)
 		a.formError = ""
 		a.addModalBusy = true
@@ -5753,6 +6194,7 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 		cfg, importErr := source.ImportLocalFile(paths[0], customTitle)
 		var prepared *store.PreparedConfigSave
 		if importErr == nil {
+			cfg.EPGURL = epgURL
 			cfg.ID = store.NewID("cfg")
 			cfg.Seq = seq
 			cfg.Selected = true
@@ -5846,7 +6288,7 @@ func (a *app) pickLocalVideoFileAsync() {
 			Title:    "选择本地视频文件",
 			Multiple: true,
 			Filters: []mygo.FileFilter{
-				{Name: "视频文件", Extensions: []string{"mp4", "mkv", "mov", "ts", "flv", "webm", "avi"}},
+				{Name: "视频文件", Extensions: []string{"mp4", "m4v", "mkv", "mov", "ts", "flv", "webm", "avi"}},
 			},
 		})
 		if err != nil {
@@ -5898,9 +6340,10 @@ func (a *app) pickLocalVideoFileAsync() {
 				next = next[:maxLocalVideoHistory]
 			}
 			a.localVideoHistory = next
-			if err := a.persistLocalVideoHistory(); err != nil {
+			failure := i18n.T(a.settings.language, "保存本地视频记录失败：")
+			if err := a.saveLocalVideoHistory(failure); err != nil {
 				a.localVideoHistory = prev
-				a.setNotice(i18n.T(a.settings.language, "保存本地视频记录失败：")+err.Error(), true)
+				a.setNotice(failure+err.Error(), true)
 			}
 		})
 	}()
@@ -5980,6 +6423,60 @@ func sanitizeFilename(name string) string {
 	return out
 }
 
+// exportEPGSensitiveQueryKeys are query parameters that identify or authenticate the account a
+// guide URL belongs to. A URL carrying any of them is left out of an exported playlist's
+// url-tvg rather than rewritten: half a credential is still a credential, and the guide is
+// useless once the key is stripped.
+var exportEPGSensitiveQueryKeys = map[string]struct{}{
+	"password": {}, "pass": {}, "pwd": {},
+	"username": {}, "user": {},
+	"token": {}, "apikey": {}, "api_key": {},
+	"auth": {}, "sig": {}, "secret": {},
+}
+
+// exportSafeEPGURLs returns the guide URLs that may appear in an exported M3U. A URL is dropped
+// when it embeds userinfo or a sensitive query parameter (see exportEPGSensitiveQueryKeys), or
+// when any part of its query fails to parse; clean public guides such as
+// https://epg.example.com/guide.xml pass through untouched.
+func exportSafeEPGURLs(urls []string) []string {
+	if len(urls) == 0 {
+		return nil
+	}
+	safe := make([]string, 0, len(urls))
+	seen := make(map[string]struct{}, len(urls))
+	for _, raw := range urls {
+		trimmed := strings.TrimSpace(raw)
+		// The playlist writer uses a literal comma between guides.
+		if trimmed == "" || strings.Contains(trimmed, ",") {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.User != nil || u.Scheme == "" || u.Host == "" {
+			continue
+		}
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil {
+			continue
+		}
+		sensitive := false
+		for key := range q {
+			if _, bad := exportEPGSensitiveQueryKeys[strings.ToLower(strings.TrimSpace(key))]; bad {
+				sensitive = true
+				break
+			}
+		}
+		if sensitive {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		safe = append(safe, trimmed)
+	}
+	return safe
+}
+
 func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []model.Channel, chCfgIDs []string, meta *model.PlaylistResult) (content string, exported int, skipped int, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -6052,6 +6549,10 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 	if meta != nil {
 		result = *meta
 	}
+	// The guide list is written into the playlist header as url-tvg. An Xtream account's
+	// xmltv.php address carries the account password and username, so anything that needs
+	// credentials is dropped here: a plain-text M3U handed to another app must not leak them.
+	result.URLTvgs = exportSafeEPGURLs(result.URLTvgs)
 	perRouteCatchup := cfg != nil && (result.Catchup != "" || result.CatchupSource != "") &&
 		slices.ContainsFunc(channels, func(ch model.Channel) bool {
 			return source.IsDetachedSourceSnapshot(cfg, ch) ||
@@ -6291,6 +6792,7 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 	win := a.mainWindow()
 
 	go func() {
+		defer requests.closePooledProxyClients(true)
 		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
 			return
@@ -6345,6 +6847,7 @@ func (a *app) exportFavoritesM3UAsync() {
 	win := a.mainWindow()
 
 	go func() {
+		defer requests.closePooledProxyClients(true)
 		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
 			return
@@ -6365,6 +6868,14 @@ func clampSidebarWidth(w float32) float32 {
 		return maxSidebarWidth
 	}
 	return w
+}
+
+func mainSidebarMinWidth(c *ui.Context, bar ui.TitleBar) float32 {
+	if c.Direction() == ui.RightToLeft && bar.Right > 0 {
+		// The sidebar shares the right edge with the Windows caption buttons.
+		return max(minSidebarWidth, bar.Right+56)
+	}
+	return minSidebarWidth
 }
 
 func (a *app) notifyCollapsedChange() {
@@ -6406,32 +6917,41 @@ func (a *app) view(c *ui.Context) {
 		(a.activeTab == "configs" && !a.settings.showConfigTab) ||
 		(a.activeTab == "search" && !a.settings.showSearchTab) {
 		a.activeTab = a.firstVisibleTab()
+		a.resetPrimaryTabSelection()
 	}
 
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
 	tk := lobeTokens(c)
 	vibrant := c.Vibrancy() && a.settings.appearance == "跟随系统"
-	if vibrant {
-		c.Root().Background(ui.Transparent)
-	} else {
-		c.Root().Background(tk.BgLayout)
+	applyRootBg := func() {
+		if vibrant {
+			c.Root().Background(ui.Transparent)
+		} else {
+			c.Root().Background(tk.BgLayout)
+		}
 	}
+	applyRootBg()
 
 	c.OnShortcut(ui.Cmd, ui.KeyBackslash, a.toggleSidebarCollapsed)
 	c.OnShortcut(ui.Cmd|ui.Alt, ui.KeyS, a.toggleSidebarCollapsed)
 	c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettingsWindow)
 	c.OnShortcut(ui.Cmd, ui.KeyL, a.openQuickPlayWindow)
 
-	// APTV desktop shortcuts. A page modal owns its keys first: while one is open
-	// these must not switch tabs or open companion windows underneath it.
+	pop := homeGroupPopover(c)
+	// The category popover and page modals take priority over page commands.
 	guardShortcut := func(fn func()) func() {
 		return func() {
-			if a.pageModalOpen() {
+			if a.pageModalOpen() || pop.open {
 				return
 			}
 			fn()
 		}
 	}
+	c.OnShortcut(ui.Cmd, ui.KeyF, guardShortcut(func() {
+		if c.Resolve(a.toolbarSearchHandle).Valid() {
+			a.toolbarSearchHandle.Focus(c)
+		}
+	}))
 	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4} {
 		idx := i
 		c.OnShortcut(ui.Cmd, key, guardShortcut(func() { a.switchPrimaryTab(idx) }))
@@ -6448,26 +6968,48 @@ func (a *app) view(c *ui.Context) {
 	if a.collapsed {
 		a.contentPane(c, bar, barH, true)
 	} else {
-		split := ui.Split(c.Key("main-split"), &a.sidebarWidth, func() {
+		// Keep the resize divider seamless on vibrant windows.
+		origTheme := c.Theme()
+		restoreTheme := func() {
+			if origTheme != nil {
+				c.SetTheme(origTheme)
+				applyRootBg()
+			}
+		}
+		if origTheme != nil {
+			splitTheme := *origTheme
+			splitTheme.Border = tk.BorderSecondary
+			if vibrant {
+				splitTheme.Border = ui.Transparent
+			}
+			c.SetTheme(&splitTheme)
+		}
+		minWidth := mainSidebarMinWidth(c, bar)
+		sidebarWidth := max(a.sidebarWidth, minWidth)
+		split := ui.Split(c.Key("main-split"), &sidebarWidth, func() {
+			restoreTheme()
 			a.sidebarPane(c, vibrant, bar, barH)
 		}, func() {
+			restoreTheme()
 			a.contentPane(c, bar, barH, false)
-		}).SplitReset(a.resetWidth()).Fill()
+		}).SplitReset(max(a.resetWidth(), minWidth)).Fill()
+		restoreTheme()
 		if split.Changed() {
-			a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
+			a.sidebarWidth = max(clampSidebarWidth(sidebarWidth), minWidth)
 			// Persist after the drag settles instead of writing SQLite per frame.
 			a.scheduleSidebarWidthPersist()
+			a.invalidateWindowScope(winScopeSettings)
 		}
 	}
 
-	a.renderModals(c)
 	a.flushToasts(c)
+	feedback.ToastHost(c, feedback.ToastHostProps{Placement: feedback.ToastBottomRight})
+	a.renderModals(c)
 }
 
 // sidebarConfigRowOwnsFocus reports whether the active config row itself owns
-// the sidebar's focused-selection highlight. Only then do its children (count and
-// checkmark) switch to the primary-foreground token; when focus sits on another
-// row (e.g. 频道), the row keeps the normal accent check so it stays visible.
+// the sidebar's focused selection. Its count and checkmark keep normal colors
+// when focus sits on another row, such as 频道.
 func (a *app) sidebarConfigRowOwnsFocus(cfgID string, focused bool) bool {
 	return focused && cfgID == a.activeConfigID && a.sidebarSel == "cfg:"+cfgID
 }
@@ -6477,8 +7019,8 @@ func (a *app) renderSidebarToggleButton(c *ui.Context) {
 	if a.collapsed {
 		label = i18n.T(a.settings.language, "展开侧边栏")
 	}
-	if lobeActionIcon(c.Key("sidebar-toggle"), lucide.PanelLeft(), label, false, false) {
-		a.toggleSidebar()
+	if a.renderToolbarButton(c, "sidebar-toggle", label, label, "mod+\\", lucide.PanelLeft(), false) {
+		a.toggleSidebarCollapsed()
 	}
 }
 
@@ -6489,18 +7031,31 @@ func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH flo
 		col.Background(tk.BgLayout)
 	}
 	col.Children(func() {
+		barLeft, barRight := titleBarEdgeInsets(c, bar, true)
+		leftPad := float32(12)
+		if barLeft > 0 {
+			leftPad = max(barLeft+6, 12)
+		}
+		rightPad := float32(8)
+		if barRight > 0 {
+			rightPad = max(barRight+6, 12)
+		}
 		ui.Row(c).Height(barH).Shrink(0).AlignItems(ui.Center).
-			Padding(0, 8, 0, max(bar.Left+6, 12)).DragWindow().Children(func() {
-			if bar.Left == 0 {
+			Padding(0, rightPad, 0, leftPad).DragWindow().Children(func() {
+			if barLeft == 0 && barRight == 0 {
 				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Icon(c, lucide.Tv()).FontSize(15).TextColor(tk.Text)
-					ui.Text(c, "kankan").FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+					if bmp := aboutAppIconBitmap(); bmp != nil {
+						ui.Box(c.Key("sidebar-app-icon")).Size(18, 18).Radius(4).Clip().Children(func() {
+							ui.Image(c, bmp).Fill().Fit(ui.Cover)
+						})
+					} else {
+						ui.Icon(c, lucide.Tv()).FontSize(15).TextColor(tk.Text)
+					}
+					ui.Text(c, i18n.T(a.settings.language, "饼干TV")).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
 				})
 			}
 			ui.Spacer(c)
-			ui.Toolbar(c.Key("sidebar-header-toolbar"), func() {
-				a.renderSidebarToggleButton(c)
-			}).Label("侧边栏控制")
+			a.renderSidebarToggleButton(c)
 		})
 
 		// Primary APTV navigation sequence: 频道, 收藏, 配置, 设置 (inline window launcher), 搜索, then 我的配置.
@@ -6508,103 +7063,121 @@ func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH flo
 		// keyboard traversal strictly on persistent views so arrowing never pops the Settings window.
 		a.syncSidebarSelection()
 		tLang := func(s string) string { return i18n.T(a.settings.language, s) }
-		th := c.Theme()
-		sb := ui.Sidebar(c.Key("main-sidebar"), &a.sidebarSel, func() {
-			if a.settings.showChannelTab {
-				ui.SidebarItem(c, "home", iconGlobe, tLang("频道"))
-			}
-			if a.settings.showFavoriteTab {
-				ui.SidebarItem(c, "favorites", iconHeartOutline, tLang("收藏"))
-			}
-			if a.settings.showConfigTab {
-				ui.SidebarItem(c, "configs", iconFolderGear, tLang("配置"))
-			}
+		sidebarTheme := *c.Theme()
+		sidebarTheme.Accent = tk.Fill
+		sidebarTheme.AccentText = tk.TextHeading
+		sidebarTheme.SurfacePressed = tk.FillSecondary
+		ui.Themed(c, &sidebarTheme).Grow(1).FillWidth().MinHeight(0).Background(ui.Transparent).Children(func() {
+			a.renderSidebarNavigation(c, tk, tLang)
+		})
+	})
+}
 
-			// Inline Settings command styled identically to SidebarItem (no footer, no divider line).
-			setBtn := ui.ButtonBase(c.Key("sidebar-settings-btn")).Row().FillWidth().
-				AlignItems(ui.Center).Justify(ui.Start).
-				Gap(th.Space(2)).Padding(th.Space(1.5), th.Space(2)).Radius(th.Radius).Shrink(0).
-				Cursor(ui.CursorPointer).Label(tLang("设置")).Tooltip(tLang("打开设置") + " (" + cmdShortcutHint(",") + ")")
-			switch {
-			case setBtn.Pressed():
-				setBtn.Background(th.SurfacePressed)
-			case setBtn.Hovered():
-				setBtn.Background(th.SurfaceHover)
-			}
-			setBtn.Children(func() {
-				ui.Icon(c, iconSettings).FontSize(16).TextColor(th.Accent)
-				ui.Text(c, tLang("设置")).Grow(1).SingleLine()
+func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang func(string) string) {
+	th := c.Theme()
+	focused := c.Focused(a.sidebarHandle)
+	sidebarItem := func(id string, icon *ui.SVG, label string) ui.Element {
+		// SidebarItem uses Accent for both the focus fill and unselected icons.
+		// Paint the leading icon separately to keep it legible on the neutral theme.
+		item := ui.SidebarItem(c, id, nil, label).PaddingStart(th.Space(4) + 16)
+		color := tk.TextSecondary
+		if focused && a.sidebarSel == id {
+			color = tk.TextHeading
+		}
+		item.Children(func() {
+			ui.Box(c).Absolute().Start(th.Space(2)).Top(0).Bottom(0).Width(16).Center().Children(func() {
+				ui.Icon(c, icon).FontSize(16).TextColor(color)
 			})
-			if setBtn.Clicked() {
-				a.openSettingsWindow()
-			}
+		})
+		return item
+	}
+	sb := ui.Sidebar(c.Key("main-sidebar"), &a.sidebarSel, func() {
+		if a.settings.showChannelTab {
+			sidebarItem("home", iconGlobe, tLang("频道"))
+		}
+		if a.settings.showFavoriteTab {
+			sidebarItem("favorites", iconHeartOutline, tLang("收藏"))
+		}
+		if a.settings.showConfigTab {
+			sidebarItem("configs", iconFolderGear, tLang("配置"))
+		}
 
-			if a.settings.showSearchTab {
-				ui.SidebarItem(c, "search", iconSearch, tLang("搜索"))
-			}
+		// Inline Settings command styled identically to SidebarItem (no footer, no divider line).
+		setBtn := ui.ButtonBase(c.Key("sidebar-settings-btn")).Row().FillWidth().
+			AlignItems(ui.Center).Justify(ui.Start).
+			Gap(th.Space(2)).Padding(th.Space(1.5), th.Space(2)).Radius(th.Radius).Shrink(0).
+			Label(tLang("设置")).Tooltip(tLang("打开设置") + " (" + cmdShortcutHint(",") + ")")
+		switch {
+		case setBtn.Pressed():
+			setBtn.Background(th.SurfacePressed)
+		case setBtn.Hovered():
+			setBtn.Background(th.SurfaceHover)
+		}
+		setBtn.Children(func() {
+			ui.Icon(c, iconSettings).FontSize(16).TextColor(tk.TextSecondary)
+			ui.Text(c, tLang("设置")).Grow(1).SingleLine()
+		})
+		if setBtn.Clicked() {
+			a.openSettingsWindow()
+		}
 
-			// Retain the 我的配置 section heading even when empty, matching real APTV.
-			cfgCount := 0
-			ui.SidebarSection(c, tLang("我的配置"), nil, func() {
-				for _, cfg := range a.configs {
-					if cfg.Archive {
-						continue
+		if a.settings.showSearchTab {
+			sidebarItem("search", iconSearch, tLang("搜索"))
+		}
+
+		// Retain the 我的配置 section heading even when empty, matching real APTV.
+		cfgCount := 0
+		ui.SidebarSection(c, tLang("我的配置"), nil, func() {
+			for _, cfg := range a.configs {
+				if cfg.Archive {
+					continue
+				}
+				cfgCount++
+				item := sidebarItem("cfg:"+cfg.ID, iconFolder, cfg.DisplayTitle())
+				chosenFocused := a.sidebarConfigRowOwnsFocus(cfg.ID, focused)
+				item.Children(func() {
+					countColor := tk.TextDescription
+					if chosenFocused {
+						countColor = tk.TextHeading
 					}
-					cfgCount++
-					item := ui.SidebarItem(c, "cfg:"+cfg.ID, iconFolder, cfg.DisplayTitle())
-					// When the sidebar holds focus, only the chosen row paints on the
-					// accent fill; the count and checkmark must switch to its foreground
-					// color or the checkmark vanishes into the highlight (P1-8). Focusing
-					// a different row (e.g. 频道) must NOT recolor this one, or the
-					// checkmark nearly disappears on the light background.
-					chosenFocused := a.sidebarConfigRowOwnsFocus(cfg.ID, c.Focused(a.sidebarHandle))
-					item.Children(func() {
-						countColor := tk.TextDescription
+					ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).TextColor(countColor).SingleLine()
+					if cfg.ID == a.activeConfigID {
+						checkColor := tk.Primary
 						if chosenFocused {
-							countColor = tk.PrimaryForeground
+							checkColor = tk.TextHeading
 						}
-						ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).TextColor(countColor).SingleLine()
-						if cfg.ID == a.activeConfigID {
-							checkColor := tk.Primary
-							if chosenFocused {
-								checkColor = tk.PrimaryForeground
-							}
-							ui.Icon(c, lucide.Check()).FontSize(13).TextColor(checkColor)
-						}
-					})
-				}
-				if cfgCount == 0 {
-					ui.Text(c, tLang("暂无配置")).FontSize(12).TextColor(tk.TextDescription).Padding(6, 8)
-				}
-			})
-		}).Grow(1).FillWidth().Background(ui.Transparent).Label("主导航")
-		sb.Bind(&a.sidebarHandle)
-
-		if sb.Changed() {
-			prevTab := a.activeTab
-			if strings.HasPrefix(a.sidebarSel, "cfg:") {
-				cfgID := strings.TrimPrefix(a.sidebarSel, "cfg:")
-				if err := a.selectConfig(cfgID); err == nil {
-					a.activeTab = "home"
-				} else {
-					a.sidebarSel = a.activeTab
-				}
-			} else {
-				a.activeTab = a.sidebarSel
+						ui.Icon(c, lucide.Check()).FontSize(13).TextColor(checkColor)
+					}
+				})
 			}
-			if a.activeTab != prevTab {
-				a.batchSelectMode = false
-				clear(a.batchSelected)
-				a.batchMoveModalOpen = false
-				a.channelMenuOpenKey = ""
-				if a.activeTab == "search" && len(c.KeysDown()) == 0 {
-					// A pointer switch to 聚合搜索 puts the caret in the box; keyboard
-					// traversal keeps its focus on the sidebar so Down still walks items.
-					a.globalSearchFocusNext = true
-				}
+			if cfgCount == 0 {
+				ui.Text(c, tLang("暂无配置")).FontSize(12).TextColor(tk.TextDescription).Padding(6, 8)
+			}
+		})
+	}).Grow(1).FillWidth().Background(ui.Transparent).Label(tLang("主导航"))
+	sb.Bind(&a.sidebarHandle)
+
+	if sb.Changed() {
+		prevTab := a.activeTab
+		if strings.HasPrefix(a.sidebarSel, "cfg:") {
+			cfgID := strings.TrimPrefix(a.sidebarSel, "cfg:")
+			if err := a.selectConfig(cfgID); err == nil {
+				a.activeTab = "home"
+			} else {
+				a.sidebarSel = a.activeTab
+			}
+		} else {
+			a.activeTab = a.sidebarSel
+		}
+		if a.activeTab != prevTab {
+			a.resetPrimaryTabSelection()
+			if a.activeTab == "search" && len(c.KeysDown()) == 0 {
+				// A pointer switch to 聚合搜索 puts the caret in the box; keyboard
+				// traversal keeps its focus on the sidebar so Down still walks items.
+				a.globalSearchFocusNext = true
 			}
 		}
-	})
+	}
 }
 
 func (a *app) syncSidebarSelection() {
@@ -6619,27 +7192,60 @@ func (a *app) syncSidebarSelection() {
 	a.sidebarSel = a.activeTab
 }
 
-func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showToggle bool) {
-	tk := lobeTokens(c)
-	cfg := a.activeConfig()
-
-	leftPad := float32(16)
+func mainContentBarPadding(c *ui.Context, bar ui.TitleBar, showToggle bool) (leftPad, rightPad float32) {
+	var barLeft, barRight float32
 	if showToggle {
-		if bar.Left > 0 {
-			leftPad = bar.Left + 8
+		barLeft, barRight = bar.Left, bar.Right
+	} else {
+		barLeft, barRight = titleBarEdgeInsets(c, bar, false)
+	}
+	isRTL := c.Direction() == ui.RightToLeft
+	leftPad, rightPad = 16, 12
+	if isRTL {
+		leftPad, rightPad = 12, 16
+	}
+	if showToggle {
+		if isRTL {
+			rightPad = 10
 		} else {
 			leftPad = 10
 		}
 	}
-	rightPad := bar.Right + 12
+	if barLeft > 0 {
+		pad := barLeft + 12
+		if showToggle && !isRTL {
+			pad = barLeft + 8
+		}
+		leftPad = max(leftPad, pad)
+	}
+	if barRight > 0 {
+		pad := barRight + 12
+		if showToggle && isRTL {
+			pad = barRight + 8
+		}
+		rightPad = max(rightPad, pad)
+	}
+	return leftPad, rightPad
+}
 
+func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showToggle bool) {
+	tk := lobeTokens(c)
+	var cfg *model.Config
+	if a.activeTab == "home" {
+		cfg = a.activeConfig()
+	}
+	pop := homeGroupPopover(c)
+	if a.activeTab != "home" || cfg == nil {
+		pop.open = false
+		pop.query = ""
+	}
+	leftPad, rightPad := mainContentBarPadding(c, bar, showToggle)
 	ui.Column(c.Key("content-pane")).Fill().MinWidth(0).Background(tk.BgLayout).Children(func() {
 		ui.Row(c).Height(barH).Shrink(0).AlignItems(ui.Center).
+			TabStop(false).FocusRing(false).Bind(&a.contentHeaderHandle).
 			Padding(0, rightPad, 0, leftPad).Gap(8).Background(tk.BgContainer).DragWindow().Children(func() {
 			if showToggle {
-				ui.Toolbar(c.Key("collapsed-sidebar-toolbar"), func() {
-					a.renderSidebarToggleButton(c)
-				}).Label("侧边栏控制").Shrink(0)
+				a.renderSidebarToggleButton(c)
 			}
 
 			switch a.activeTab {
@@ -6650,13 +7256,16 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 					title = cfg.DisplayTitle()
 					sub = fmt.Sprintf(i18n.T(a.settings.language, "共%d个频道"), cfg.ChannelCount)
 				}
-				// Title shrinks cleanly at 720-DIP minimum width so search & toolbar controls stay inside bounds.
-				ui.Column(c).Grow(1).Shrink(1).MinWidth(64).Gap(1).Children(func() {
+				minTitleWidth := float32(64)
+				if a.isNarrowContentBar(c) {
+					minTitleWidth = 40
+				}
+				ui.Column(c).Grow(1).Shrink(1).MinWidth(minTitleWidth).Gap(1).Children(func() {
 					ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
 					ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
 				a.renderBusyIndicator(c)
-				a.renderHomeToolbar(c, cfg)
+				a.renderHomeToolbar(c, cfg, pop)
 
 			case "favorites":
 				ui.Column(c).Grow(1).MinWidth(48).Gap(1).Children(func() {
@@ -6679,11 +7288,11 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 					ui.Text(c, i18n.T(a.settings.language, "聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
 					ui.Text(c, i18n.T(a.settings.language, "在您添加的所有配置中搜索频道")).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
-				searchEl := lobeToolbarSearchWithShortcut(c.Key("global-search-field"), &a.globalSearchQuery, i18n.T(a.settings.language, "搜索"), i18n.T(a.settings.language, "聚合搜索输入"), a.toolbarSearchShortcut(), 210, 88)
-				searchEl.Bind(&a.globalSearchHandle)
+				a.renderBusyIndicator(c)
+				a.renderToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, i18n.T(a.settings.language, "搜索"), i18n.T(a.settings.language, "聚合搜索输入"), 210)
 				if a.globalSearchFocusNext {
 					// Entering 聚合搜索 puts the caret in the box so typing starts at once (P1-5).
-					a.globalSearchHandle.Focus(c)
+					a.toolbarSearchHandle.Focus(c)
 					a.globalSearchFocusNext = false
 				}
 			}
@@ -6701,14 +7310,16 @@ func (a *app) isNarrowContentBar(c *ui.Context) bool {
 	if winW <= 0 {
 		return false
 	}
-	sideW := float32(0)
-	if !a.collapsed {
-		sideW = clampSidebarWidth(a.sidebarWidth)
-	}
 	bar := c.TitleBar()
-	// 720 DIP with the default ~238 DIP sidebar leaves ~470 DIP of content, which
-	// the full toolbar (browser + split + filter label + search) cannot fit.
-	return (winW - sideW - bar.Right) < 540
+	leftPad, rightPad := mainContentBarPadding(c, bar, a.collapsed)
+	available := winW - leftPad - rightPad
+	if a.collapsed {
+		available -= 28 + 8 // Sidebar toggle and its gap in the content bar.
+	} else {
+		available -= max(clampSidebarWidth(a.sidebarWidth), mainSidebarMinWidth(c, bar)) + 1 // Split divider.
+	}
+	// Leave room for the title, refresh status, and full-width search controls.
+	return available < 600
 }
 
 func (a *app) renderBusyIndicator(c *ui.Context) {
@@ -6719,146 +7330,94 @@ func (a *app) renderBusyIndicator(c *ui.Context) {
 	narrow := a.isNarrowContentBar(c)
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	ui.Row(c.Key("busy-indicator")).AlignItems(ui.Center).Gap(5).MaxWidth(96).MinWidth(16).Shrink(1).Tooltip(a.busyMessage).Children(func() {
-		feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
+		feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center)
 		if !narrow {
 			ui.Text(c, tr("刷新中")).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(1)
 		}
 	})
 }
 
-func (a *app) renderToolbarButton(c *ui.Context, key, label, tooltip string, icon *ui.SVG, disabled bool) bool {
-	// Title is the accessible name; the tooltip carries the shortcut hint that
-	// used to be dropped here (P1-7).
-	btn := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
-		Variant:   action.ActionIconBorderless,
-		BlockSize: 28,
-		GlyphSize: 15,
-		Title:     label,
-	}).Disabled(disabled)
-	if tooltip != "" {
-		btn = btn.Tooltip(tooltip)
-	}
-	return btn.Clicked()
+func (a *app) renderToolbarButton(c *ui.Context, key, label, tooltip, hotkey string, icon *ui.SVG, disabled bool) bool {
+	return a.renderToolbarToggleButton(c, key, label, tooltip, hotkey, icon, false, disabled)
 }
 
-// toolbarSearchShortcut binds the active toolbar search to Cmd/Ctrl+F unless a
-// page modal owns Escape/typing; modals must not steal focus into a toolbar.
-func (a *app) toolbarSearchShortcut() string {
-	if a.pageModalOpen() {
-		return ""
+func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, label string, width float32) {
+	shortKey := ""
+	minWidth := float32(92)
+	if width >= 150 && !a.isNarrowContentBar(c) && !a.pageModalOpen() && !homeGroupPopover(c).open {
+		shortKey = "mod+f"
+		minWidth = 124
 	}
-	return "mod+f"
+	input := lobeToolbarSearchWithShortcut(c, query, placeholder, label, shortKey, width, minWidth)
+	input.Bind(&a.toolbarSearchHandle).OnShortcut(0, ui.KeyEscape, func() {
+		if *query != "" {
+			*query = ""
+		} else {
+			a.contentHeaderHandle.Focus(c)
+		}
+	})
 }
 
 // renderToolbarToggleButton is the pressed-state variant used by batch selection.
-func (a *app) renderToolbarToggleButton(c *ui.Context, key, label, tooltip string, icon *ui.SVG, active, disabled bool) bool {
+func (a *app) renderToolbarToggleButton(c *ui.Context, key, label, tooltip, hotkey string, icon *ui.SVG, active, disabled bool) bool {
 	btn := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 28,
 		GlyphSize: 15,
 		Active:    active,
-		Title:     label,
-	}).Disabled(disabled)
-	if tooltip != "" {
-		btn = btn.Tooltip(tooltip)
-	}
+	}).Disabled(disabled).Label(label)
+	overlay.Tooltip(c, btn, tooltip, overlay.TooltipProps{Hotkey: hotkey})
 	return btn.Clicked()
 }
 
-func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
+type homeGroupPopoverState struct {
+	open  bool
+	query string
+}
+
+func homeGroupPopover(c *ui.Context) *homeGroupPopoverState {
+	return ui.Local(c.Root(), "home-group-popover-state", func() homeGroupPopoverState { return homeGroupPopoverState{} })
+}
+
+func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	narrow := a.isNarrowContentBar(c)
 
+	// Match real APTV's calm top-right rhythm: Quick Play, Category Picker, Refresh, More (···), Search.
+	// Browser (⌘B) and Split View (⇧⌘M) live cleanly inside the More menu so the toolbar stays uncluttered.
+	if a.renderToolbarButton(c, "toolbar-quick-play", tr("快速播放"), tr("快速播放"), "mod+l", lucide.Tv(), false) {
+		a.openQuickPlayWindow()
+	}
+
+	if cfg != nil {
+		a.renderHomeGroupPopover(c, cfg, pop, narrow)
+	}
+
 	ui.Toolbar(c.Key("home-toolbar"), func() {
-		if a.renderToolbarButton(c, "toolbar-quick-play", tr("快速播放"), tr("快速播放")+" ("+cmdShortcutHint("L")+")", lucide.Tv(), false) {
-			a.openQuickPlayWindow()
+		if isConfigRefreshable(cfg) {
+			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), "mod+r", lucide.RefreshCw(), a.busyMessage != "") {
+				a.previewPaused = false
+				a.refreshConfigAsync(cfg)
+			}
 		}
 
-		// Compact quick entries for the built-in sniffer browser and multi-view
-		// split screen. Hidden in the narrow (minimum-width) toolbar so the
-		// existing responsive layout stays untouched; the always-rendered 更多操作
-		// menu below keeps both commands reachable.
-		if !narrow {
-			if a.renderToolbarButton(c, "toolbar-browser", tr("嗅探浏览器"), tr("嗅探浏览器")+" ("+cmdShortcutHint("B")+")", lucide.Globe(), false) {
+		moreBtn := action.ActionIcon(c.Key("home-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			BlockSize: 28,
+			GlyphSize: 15,
+			Title:     tr("更多操作"),
+		})
+		moreBtn.Menu(func(m *ui.Menu) {
+			if m.Item(tr("快速播放")).Chosen() {
+				a.openQuickPlayWindow()
+			}
+			if m.Item(tr("嗅探浏览器")).Chosen() {
 				a.openBrowserWindow()
 			}
-			if a.renderToolbarButton(c, "toolbar-split", tr("多屏分屏"), tr("多屏分屏")+" ("+cmdShortcutHint("⇧M")+")", lucide.Columns2(), false) {
+			if m.Item(tr("多屏分屏")).Chosen() {
 				a.openSplitWindow()
 			}
-		}
-
-		if cfg != nil {
-			// Real APTV toolbar group popover: 全部频道 ▾ with 编辑分类 + per-group counts.
-			// The scan is memoized per config generation so it never runs per frame.
-			stats := a.toolbarFilterStatsFor(cfg)
-			opts := stats.opts
-			groupCounts := stats.groupCounts
-			totalVisible := stats.totalVisible
-			curFilterLabel := tr("全部频道")
-			for _, opt := range opts {
-				if opt.value == a.selectedFilter {
-					curFilterLabel = opt.label
-					break
-				}
-			}
-			buildFilterMenu := func(m *ui.Menu) {
-				if m.Item(tr("编辑分类")).Chosen() {
-					a.openCategoryManageModal(cfg)
-				}
-				m.Separator()
-				for _, opt := range opts {
-					cnt := totalVisible
-					if opt.value != "" {
-						cnt = groupCounts[opt.value]
-					}
-					itemLabel := fmt.Sprintf("%s (%d)", opt.label, cnt)
-					if m.Item(itemLabel).Checked(a.selectedFilter == opt.value).Chosen() {
-						a.selectedFilter = opt.value
-						a.homeSelectedID = ""
-					}
-				}
-			}
-			if narrow {
-				fBtn := action.ActionIcon(c.Key("home-group-menu"), lucide.Filter(), action.ActionIconProps{
-					Variant:   action.ActionIconBorderless,
-					Active:    a.selectedFilter != "",
-					BlockSize: 28,
-					GlyphSize: 15,
-					Title:     tr("频道分类筛选"),
-				})
-				fBtn.Menu(buildFilterMenu)
-			} else {
-				lobeMenuButton(c.Key("home-group-menu"), curFilterLabel, tr("频道分类筛选"), tr("切换频道分组或编辑分类"), a.selectedFilter != "", buildFilterMenu)
-			}
-
-			if isConfigRefreshable(cfg) {
-				if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置")+" ("+cmdShortcutHint("R")+")", lucide.RefreshCw(), a.busyMessage != "") {
-					a.previewPaused = false
-					a.refreshConfigAsync(cfg)
-				}
-			}
-		}
-
-		// Real APTV ellipsis menu: quick play, list style, preview controls, add channel, batch mode.
-		// The narrow toolbar hides the browser/split buttons, so this menu must stay
-		// reachable even when no config is active - those two entries are always in it.
-		if cfg != nil || narrow {
-			moreBtn := action.ActionIcon(c.Key("home-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
-				Variant:   action.ActionIconBorderless,
-				BlockSize: 28,
-				GlyphSize: 15,
-				Title:     tr("更多操作"),
-			})
-			moreBtn.Menu(func(m *ui.Menu) {
-				if m.Item(tr("快速播放")).Chosen() {
-					a.openQuickPlayWindow()
-				}
-				if m.Item(tr("嗅探浏览器")).Chosen() {
-					a.openBrowserWindow()
-				}
-				if m.Item(tr("多屏分屏")).Chosen() {
-					a.openSplitWindow()
-				}
+			if cfg != nil {
 				m.Separator()
 				styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
 				if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
@@ -6903,40 +7462,182 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config) {
 				if a.batchSelectMode {
 					batchLbl = tr("退出批量选择")
 				}
-				if m.Item(batchLbl).Chosen() {
+				if m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !a.batchSelectMode).Chosen() {
 					a.batchSelectMode = !a.batchSelectMode
-					clear(a.batchSelected)
+					a.clearBatchSelection()
 				}
-			})
-		}
-	}).Label("频道操作").Shrink(1)
+			}
+		})
+	}).Label(tr("频道操作")).Shrink(1)
 
 	if cfg != nil {
-		shortKey := a.toolbarSearchShortcut()
+		searchWidth := float32(156)
 		if narrow {
-			lobeToolbarSearchWithShortcut(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), shortKey, 100, 48)
-		} else {
-			lobeToolbarSearchWithShortcut(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), shortKey, 132, 64)
+			searchWidth = 100
+		}
+		a.renderToolbarSearch(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), searchWidth)
+	}
+}
+
+func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState, narrow bool) {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tk := lobeTokens(c)
+	// Filter options and channel counts are cached per config generation.
+	stats := a.toolbarFilterStatsFor(cfg)
+	opts := stats.opts
+	groupCounts := stats.groupCounts
+	totalVisible := stats.totalVisible
+	// The catch-all entry carries the model's Chinese sentinel, not a group
+	// name: display it in the app language on the trigger, the rows and their
+	// accessibility labels, and match the search against what is shown so
+	// typing "all" finds it in English (BUG-106).
+	optLabel := func(opt filterTabOption) string {
+		if opt.value == "" {
+			return tr(model.FilterAllChannels)
+		}
+		return opt.label
+	}
+	curFilterLabel := tr(model.FilterAllChannels)
+	for _, opt := range opts {
+		if opt.value == a.selectedFilter {
+			curFilterLabel = optLabel(opt)
+			break
 		}
 	}
+
+	triggerActive := a.selectedFilter != "" || pop.open
+	var triggerEl ui.Element
+	if narrow {
+		triggerEl = action.ActionIcon(c.Key("home-group-menu"), lucide.Filter(), action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			Active:    triggerActive,
+			BlockSize: 28,
+			GlyphSize: 15,
+			Title:     tr("频道分类筛选"),
+		}).Shrink(0)
+	} else {
+		triggerEl = action.StyleButton(c, ui.ButtonBase(c.Key("home-group-menu")), "", action.ButtonProps{
+			Variant: action.Filled,
+			Size:    theme.Small,
+		}).PaddingX(9).Gap(5).MaxWidth(136).Shrink(0).
+			Label(tr("频道分类筛选")).
+			Tooltip(tr("切换频道分组或编辑分类"))
+		if triggerActive {
+			triggerEl.Border(1, tk.Border)
+		}
+		triggerEl.Children(func() {
+			ui.Text(c, curFilterLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().MinWidth(0).Shrink(1)
+			ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
+		})
+	}
+	if triggerEl.Clicked() {
+		pop.open = !pop.open
+		if pop.open {
+			pop.query = ""
+		}
+	}
+
+	ui.PopoverBase(c.Key("home-group-popover"), triggerEl, &pop.open, func(panel ui.Element) {
+		panel.Width(276).Margin(6, 0, 0, 0).Padding(10).Gap(8).
+			Radius(tk.BorderRadiusLG).Background(tk.BgElevated)
+		tk.Elevate(panel, theme.BoxShadowSecondary)
+		var submitted bool
+		panel.Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+					label := tr("搜索分类")
+					search := field.SearchBar(c.Key("home-group-search"), &pop.query, field.SearchBarProps{
+						Placeholder: label,
+						Variant:     field.InputFilled,
+						Size:        theme.Small,
+					}).Label(label).AutoFocus()
+					submitted = search.Submitted()
+				})
+				if action.Button(c.Key("home-group-edit"), tr("编辑分类"), action.ButtonProps{
+					Variant: action.Filled,
+					Size:    theme.Small,
+				}).Shrink(0).Clicked() {
+					pop.open = false
+					pop.query = ""
+					a.openCategoryManageModal(cfg)
+				}
+			})
+			layout.Divider(c, layout.DividerProps{})
+			layout.ScrollArea(c.Key("home-group-scroll"), layout.ScrollAreaProps{}, func() {
+				q := strings.ToLower(strings.TrimSpace(pop.query))
+				matched := 0
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for _, opt := range opts {
+						rowLabel := optLabel(opt)
+						if q != "" && !strings.Contains(strings.ToLower(rowLabel), q) {
+							continue
+						}
+						matched++
+						cnt := totalVisible
+						if opt.value != "" {
+							cnt = groupCounts[opt.value]
+						}
+						isActive := a.selectedFilter == opt.value
+						row := ui.ButtonBase(c.Key("home-group-opt-"+opt.value)).
+							Row().FillWidth().Padding(7, 10).Radius(tk.BorderRadius).
+							AlignItems(ui.Center).Justify(ui.Start).Gap(8).
+							Cursor(ui.CursorPointer).Label(tr("分类：") + rowLabel)
+						switch {
+						case row.Pressed():
+							row.Background(tk.Fill)
+						case isActive:
+							row.Background(tk.FillSecondary)
+						case row.Hovered():
+							row.Background(tk.FillQuaternary)
+						}
+						row.Children(func() {
+							ui.Box(c).Size(14, 14).Center().Shrink(0).Children(func() {
+								if isActive {
+									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(tk.Primary)
+								}
+							})
+							weight := 400
+							if isActive {
+								weight = 500
+							}
+							ui.Text(c, rowLabel).FontSize(13).FontWeight(weight).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+							ui.Text(c, fmt.Sprintf("%d", cnt)).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
+						})
+						if row.Clicked() || submitted && matched == 1 {
+							a.selectedFilter = opt.value
+							a.homeSelectedID = ""
+							pop.open = false
+							pop.query = ""
+							return
+						}
+					}
+					if matched == 0 {
+						ui.Column(c).FillWidth().Padding(20, 8).Center().Children(func() {
+							ui.Text(c, tr("无匹配分类")).FontSize(12).TextColor(tk.TextDescription)
+						})
+					}
+				})
+			}).FillWidth().MaxHeight(320)
+		})
+	})
 }
 
 func (a *app) renderFavoritesToolbar(c *ui.Context) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	ui.Toolbar(c.Key("fav-toolbar"), func() {
-		if a.renderToolbarButton(c, "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), lucide.RefreshCw(), false) {
+		if a.renderToolbarButton(c, "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), "", lucide.RefreshCw(), false) {
 			a.refreshFavoritesAsync()
 		}
-		if a.renderToolbarButton(c, "fav-share", tr("导出收藏"), tr("导出收藏为 M3U"), lucide.Share(), false) {
+		if a.renderToolbarButton(c, "fav-share", tr("导出收藏"), tr("导出收藏为 M3U"), "", lucide.Share(), false) {
 			a.exportFavoritesM3UAsync()
 		}
 		batchLabel := tr("批量选择频道")
 		if a.batchSelectMode {
 			batchLabel = tr("退出批量选择")
 		}
-		if a.renderToolbarToggleButton(c, "fav-batch-toggle", batchLabel, tr("批量选择频道"), lucide.ListChecks(), a.batchSelectMode, len(a.favorites) == 0 && !a.batchSelectMode) {
+		if a.renderToolbarToggleButton(c, "fav-batch-toggle", batchLabel, batchLabel, "", lucide.ListChecks(), a.batchSelectMode, len(a.favorites) == 0 && !a.batchSelectMode) {
 			a.batchSelectMode = !a.batchSelectMode
-			clear(a.batchSelected)
+			a.clearBatchSelection()
 		}
 		styleBtn := action.ActionIcon(c.Key("fav-style-menu"), lucide.LayoutGrid(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
@@ -6959,9 +7660,9 @@ func (a *app) renderFavoritesToolbar(c *ui.Context) {
 				a.saveUIState()
 			}
 		})
-	}).Label("收藏操作").Shrink(1)
+	}).Label(tr("收藏操作")).Shrink(1)
 
-	lobeToolbarSearchWithShortcut(c.Key("fav-search-field"), &a.favSearchQuery, tr("搜索"), tr("搜索收藏"), a.toolbarSearchShortcut(), 140, 72)
+	a.renderToolbarSearch(c.Key("fav-search-field"), &a.favSearchQuery, tr("搜索"), tr("搜索收藏"), 150)
 }
 
 func (a *app) renderConfigsToolbar(c *ui.Context) {
@@ -7016,17 +7717,15 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 				a.configsEditMode = false
 				clear(a.configsEditSelected)
 			}
-		}).Label("编辑配置操作").Shrink(0)
+		}).Label(tr("编辑配置操作")).Shrink(1)
 		return
 	}
 
-	lobeToolbarSearchWithShortcut(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), a.toolbarSearchShortcut(), 140, 72)
-
 	ui.Toolbar(c.Key("cfg-toolbar"), func() {
-		if a.renderToolbarButton(c, "cfg-scan", tr("扫源工具"), tr("扫源工具"), lucide.ScanSearch(), false) {
+		if a.renderToolbarButton(c, "cfg-scan", tr("扫源工具"), tr("扫源工具"), "", lucide.ScanSearch(), false) {
 			a.openScanModal()
 		}
-		if a.renderToolbarButton(c, "cfg-refresh-all", tr("刷新全部配置"), tr("刷新全部可远程刷新的配置"), lucide.RefreshCw(), a.busyMessage != "") {
+		if a.renderToolbarButton(c, "cfg-refresh-all", tr("刷新全部配置"), tr("刷新全部可远程刷新的配置"), "", lucide.RefreshCw(), a.busyMessage != "") {
 			a.refreshAllConfigsAsync()
 		}
 
@@ -7034,7 +7733,8 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 		addBtn := action.StyleButton(kc, ui.ButtonBase(kc), "", action.ButtonProps{
 			Variant: action.Primary,
 			Size:    theme.Small,
-		}).Label(tr("添加配置")).Tooltip(tr("添加配置") + " (" + cmdShortcutHint("N") + ")")
+		}).Gap(2).PaddingX(6).Label(tr("添加配置"))
+		overlay.Tooltip(c, addBtn, tr("添加配置"), overlay.TooltipProps{Hotkey: "mod+n"})
 		addBtn.Children(func() {
 			ui.Icon(c, lucide.Plus()).FontSize(14)
 			ui.Icon(c, lucide.ChevronDown()).FontSize(11)
@@ -7075,7 +7775,8 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 			a.configsEditMode = true
 			clear(a.configsEditSelected)
 		}
-	}).Label("配置操作").Shrink(1)
+	}).Label(tr("配置操作")).Shrink(1)
+	a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
 }
 
 func (a *app) visibleConfigIDs() []string {
@@ -7091,6 +7792,127 @@ func (a *app) visibleConfigIDs() []string {
 		ids = append(ids, cfg.ID)
 	}
 	return ids
+}
+
+func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".m3u", ".m3u8", ".txt":
+		a.noteLaunchIntent()
+		recordRecentDocument(path)
+		openMainWindow()
+		a.importDroppedFileAsync(path, a.currentMainWinGen())
+	case ".mp4", ".m4v", ".mkv", ".mov", ".ts", ".flv", ".webm", ".avi":
+		a.noteLaunchIntent()
+		cleanPath := normalizeLocalVideoPath(path)
+		recordRecentDocument(cleanPath)
+		ch := model.Channel{
+			model.KeyName:       localVideoDisplayName(cleanPath),
+			model.KeyURL:        filePathToURL(cleanPath),
+			model.KeyGroupTitle: "本地视频",
+		}
+		ch.EnsureKey()
+		a.openTrustedLocalVideo(ch, []model.Channel{ch}, 0)
+	default:
+		return false
+	}
+	return true
+}
+
+// MyGo's second-instance callback and the cold-start caller both supply args without argv[0].
+func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMainWindow func() *mygo.Window) []string {
+	var opened []string
+	for _, arg := range args {
+		switch arg {
+		case "--quick-play":
+			a.noteLaunchIntent()
+			a.openQuickPlayWindow()
+			opened = append(opened, arg)
+			continue
+		case "--browser":
+			a.noteLaunchIntent()
+			a.openBrowserWindow()
+			opened = append(opened, arg)
+			continue
+		case "--split":
+			a.noteLaunchIntent()
+			a.openSplitWindow()
+			opened = append(opened, arg)
+			continue
+		case "--settings":
+			a.noteLaunchIntent()
+			a.openSettingsWindow()
+			opened = append(opened, arg)
+			continue
+		}
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		scheme, _, isURL := strings.Cut(arg, "://")
+		if isURL && (strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
+			a.noteLaunchIntent()
+			a.handleDeepLink(arg)
+			opened = append(opened, arg)
+			continue
+		}
+		path := arg
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(workingDir, path)
+		}
+		path = filepath.Clean(path)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && a.openDesktopFile(path, openMainWindow) {
+			opened = append(opened, path)
+		}
+	}
+	return opened
+}
+
+// launchEchoKey names one recognized launch argument. MyGo replays packaged launches through
+// OnOpenURL and OnOpenFile, so an echo is matched by kind as well as value: a file path that
+// equals a URL string must never consume the other's echo.
+type launchEchoKey struct {
+	kind, target string
+}
+
+// launchEchoKeyFor classifies an argument that handleDesktopLaunchArgs handed to the app. Flags
+// return the zero key: MyGo never replays them through OnOpenURL or OnOpenFile, so they need no
+// echo. A deep link is a "url" echo, anything else a "file" echo, which keeps a file whose name
+// happens to look like a link from consuming the link's echo.
+func launchEchoKeyFor(target string) launchEchoKey {
+	if target == "" || strings.HasPrefix(target, "-") {
+		return launchEchoKey{}
+	}
+	if scheme, _, isURL := strings.Cut(target, "://"); isURL &&
+		(strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
+		return launchEchoKey{kind: "url", target: target}
+	}
+	return launchEchoKey{kind: "file", target: filepath.Clean(target)}
+}
+
+type launchEchoes map[launchEchoKey]int
+
+func newLaunchEchoes(opened []string, afterReplay func(func())) launchEchoes {
+	echoes := make(launchEchoes)
+	for _, target := range opened {
+		if key := launchEchoKeyFor(target); key.kind != "" {
+			echoes[key]++
+		}
+	}
+	if len(echoes) != 0 {
+		afterReplay(func() { clear(echoes) })
+	}
+	return echoes
+}
+
+func (echoes launchEchoes) consume(key launchEchoKey) bool {
+	switch echoes[key] {
+	case 0:
+		return false
+	case 1:
+		delete(echoes, key)
+	default:
+		echoes[key]--
+	}
+	return true
 }
 
 func main() {
@@ -7117,35 +7939,32 @@ func main() {
 	wm.bindAppHooks()
 	wm.setupMenu()
 
-	mygo.App.OnSecondInstance(func(_ []string, _ string) {
-		// Both URL schemes (aptv://, kankan://) and registered playlist file associations
-		// (.m3u, .m3u8, .txt) are forwarded automatically by MyGo to OnOpenURL and OnOpenFile.
-		wm.openMainWindow()
+	// MyGo v0.10 replays second-instance arguments synchronously after OnSecondInstance.
+	// Cold-start replay runs on the queue after the initial WhenReady callbacks return.
+	var startupEchoes, secondInstanceEchoes launchEchoes
+	consumeLaunchEcho := func(key launchEchoKey) bool {
+		return secondInstanceEchoes.consume(key) || startupEchoes.consume(key)
+	}
+	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
+		secondInstanceEchoes = nil
+		opened := a.handleDesktopLaunchArgs(args, workingDir, wm.openMainWindow)
+		secondInstanceEchoes = newLaunchEchoes(opened, mygo.App.WhenReady)
+		if len(opened) == 0 {
+			wm.openMainWindow()
+		}
 	})
 	mygo.App.OnOpenURL(func(rawURL string) {
+		if consumeLaunchEcho(launchEchoKey{kind: "url", target: rawURL}) {
+			return
+		}
 		// Mark the explicit intent before routing, so deferred startup auto-play
 		// never overrides the deep link the user actually asked to open.
 		a.noteLaunchIntent()
 		a.handleDeepLink(rawURL)
 	})
 	mygo.App.OnOpenFile(func(path string) {
-		// Cold-start file delivery is an explicit launch intent too, even when the
-		// file turns out to be a playlist import rather than direct playback.
-		a.noteLaunchIntent()
-		ext := strings.ToLower(filepath.Ext(path))
-		switch ext {
-		case ".m3u", ".m3u8", ".txt":
-			wm.openMainWindow()
-			a.importDroppedFileAsync(path, a.currentMainWinGen())
-		case ".mp4", ".mkv", ".mov", ".ts", ".flv", ".webm", ".avi":
-			cleanPath := normalizeLocalVideoPath(path)
-			ch := model.Channel{
-				model.KeyName:       localVideoDisplayName(cleanPath),
-				model.KeyURL:        filePathToURL(cleanPath),
-				model.KeyGroupTitle: "本地视频",
-			}
-			ch.EnsureKey()
-			a.openTrustedLocalVideo(ch, []model.Channel{ch}, 0)
+		if !consumeLaunchEcho(launchEchoKey{kind: "file", target: filepath.Clean(path)}) {
+			a.openDesktopFile(path, wm.openMainWindow)
 		}
 	})
 	mygo.App.OnWindowAllClosed(func() {
@@ -7157,17 +7976,53 @@ func main() {
 		if !hasVisibleWindows {
 			wm.openMainWindow()
 		}
-		// APTV Ch. 2.4: returning to the foreground re-validates the guide and
-		// kicks any auto-refresh that came due while the app was in the background.
-		a.handleAppForeground(time.Now())
 	})
+	// macOS reports foreground transitions separately from Dock reactivation.
+	// Windows and Linux handle them through the debounced window focus callback.
+	if runtime.GOOS == "darwin" {
+		mygo.App.OnDidBecomeActive(func() {
+			a.handleAppForeground(time.Now())
+			wm.repaintDirtyWindows()
+		})
+	}
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	defer cancelScheduler()
 	a.appCtx = schedulerCtx
 	a.appCancel = cancelScheduler
 
+	var cleanupOS, cleanupMediaPower func()
+	cleanupDesktop := sync.OnceFunc(func() {
+		a.flushUIStatePersist(false)
+		if cleanupOS != nil {
+			cleanupOS()
+		}
+		if cleanupMediaPower != nil {
+			cleanupMediaPower()
+		}
+		a.shutdownDesktopMediaAndPower()
+	})
+	// Release native resources before MyGo exits its backend, including on session end.
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		// A pending 300ms debounced sidebar/settings edit must reach SQLite before the
+		// dispatcher closes and the OS session can be cut short, because OnQuit may not
+		// get to run on a fast macOS/Windows logout. This is idempotent: cleanupDesktop
+		// and shutdown() flush again, and the second call is a no-op once nothing pends.
+		a.flushUIStatePersist(false)
+		wm.closeDispatch()
+	})
+	mygo.App.OnQuit(cleanupDesktop)
 	mygo.App.WhenReady(func() {
+		// Apply the saved native appearance through OS integration before creating windows.
+		cleanupOS = wm.initDesktopOSIntegration()
+		cleanupMediaPower = a.initDesktopMediaAndPower()
 		wm.openMainWindow()
+		if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+			cwd, _ := os.Getwd()
+			opened := a.handleDesktopLaunchArgs(os.Args[1:], cwd, wm.openMainWindow)
+			startupEchoes = newLaunchEchoes(opened, func(expire func()) {
+				mygo.App.WhenReady(func() { mygo.App.WhenReady(expire) })
+			})
+		}
 		a.startAutoRefreshScheduler(schedulerCtx)
 		a.startMemoryPressureGuard(schedulerCtx)
 		// Built-in logo indexing scans several directories; keep it off the startup
@@ -7187,10 +8042,12 @@ func main() {
 			a.scheduleLaunchAutoPlay()
 		}
 	})
-	if err := mygo.App.Run(); err != nil {
-		log.Fatal(err)
-	}
+	runErr := mygo.App.Run()
 	cancelScheduler()
 	wm.closeDispatch()
+	cleanupDesktop()
 	a.shutdown()
+	if runErr != nil {
+		log.Fatal(runErr)
+	}
 }

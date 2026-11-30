@@ -1,4 +1,4 @@
-module kankan
+module binggantv
 
 go 1.27.4
 

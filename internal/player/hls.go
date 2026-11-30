@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"kankan/internal/netx"
-	"kankan/internal/source"
+	"binggantv/internal/netx"
+	"binggantv/internal/source"
 )
 
 // PreferredDPI matches APTV's PreferredDpi enum (Ch. 5.7 & 13.12).
@@ -439,6 +439,12 @@ func ResolveHLSPreselect(
 		}
 		bodyBytes = append(head[:headN], rest...)
 	}
+	mp, _ := ParseMasterPlaylist(string(bodyBytes), resp.Request.URL)
+	chosen, _ := SelectVariant(mp, pref)
+	return resolveHLSMaster(resp, masterURL, mp, chosen)
+}
+
+func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, chosen Variant) (*HLSResolution, error) {
 	baseURL := resp.Request.URL
 	cookieOrigin := canonicalOrigin(baseURL.String())
 	rawSetCookies := resp.Header.Values("Set-Cookie")
@@ -446,24 +452,15 @@ func ResolveHLSPreselect(
 	if len(rawSetCookies) > 0 && len(parsedCookies) == 0 {
 		// Unparseable Set-Cookie: skip preselection per APTV Ch. 5.7 so auth is never lost.
 		return &HLSResolution{
-			URL:           baseURL.String(),
+			URL:           entryURL,
 			CookieOrigin:  cookieOrigin,
 			SkippedReason: "master 响应的 Set-Cookie 无法解析，跳过预选",
 		}, nil
 	}
 
-	mp, err := ParseMasterPlaylist(string(bodyBytes), baseURL)
-	if err != nil || mp == nil {
+	if mp == nil {
 		return &HLSResolution{
-			URL:          baseURL.String(),
-			CookieOrigin: cookieOrigin,
-			Cookies:      parsedCookies,
-		}, nil
-	}
-	chosen, ok := SelectVariant(mp, pref)
-	if !ok {
-		return &HLSResolution{
-			URL:          baseURL.String(),
+			URL:          entryURL,
 			CookieOrigin: cookieOrigin,
 			Cookies:      parsedCookies,
 		}, nil
@@ -472,7 +469,7 @@ func ResolveHLSPreselect(
 		if len(rawSetCookies) > 0 {
 			// Master sets cookies AND requires mini-master -> skip preselection per APTV Ch. 5.7.
 			return &HLSResolution{
-				URL:           baseURL.String(),
+				URL:           entryURL,
 				CookieOrigin:  cookieOrigin,
 				VariantCount:  len(mp.Variants),
 				Cookies:       parsedCookies,

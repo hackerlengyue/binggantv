@@ -2,21 +2,28 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
+	"image/draw"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,12 +37,14 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 	_ "golang.org/x/image/webp"
+	"golang.org/x/net/http/httpguts"
 
-	"kankan/internal/model"
-	"kankan/internal/parser/m3u"
-	"kankan/internal/preview"
-	"kankan/internal/source"
-	"kankan/internal/store"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/preview"
+	"binggantv/internal/source"
+	"binggantv/internal/store"
 )
 
 // resolveUA evaluates User-Agent random expressions once per session (returning plain UAs verbatim).
@@ -102,7 +111,8 @@ func (a *app) resolveProxyURLForChannel(cfg *model.Config, ch model.Channel) (st
 		return "", fmt.Errorf("配置绑定的代理 %q 不存在或已被删除", cfg.ProxyID)
 	}
 	if a.settings.useCustomProxy {
-		u, err := source.ParseProxyURL(a.settings.customProxyType, a.settings.customProxyAddr)
+		proxyType, proxyAddr := a.resolveGlobalProxyTypeAddr()
+		u, err := source.ParseProxyURL(proxyType, proxyAddr)
 		if err != nil {
 			return "", err
 		}
@@ -157,18 +167,15 @@ func (a *app) channelProbeCacheKey(cfg *model.Config, ch model.Channel) string {
 	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	proxySig := proxyURL
 	if proxyErr != nil {
+		_, globalProxyAddr := a.resolveGlobalProxyTypeAddr()
 		proxySig = "invalid:" + strings.TrimSpace(ch[model.KeySOCKS5Proxy]) + "|" +
 			strings.TrimSpace(ch[model.KeyHTTPProxy]) + "|" +
 			strings.TrimSpace(ch[model.KeySourceProxyID]) + "|" +
-			strings.TrimSpace(a.settings.customProxyAddr)
+			strings.TrimSpace(globalProxyAddr)
 	} else if proxySig == "" && a.disableSystemProxyForChannel(cfg, ch) {
 		proxySig = "no-sys-proxy"
 	} else if proxySig == "" {
-		if sysP := source.EffectiveSystemProxyForURL(ch.URL()); sysP != "" {
-			proxySig = "sys:" + sysP
-		} else {
-			proxySig = "sys:direct"
-		}
+		proxySig = remoteLogoSysProxyScope()
 	}
 	isRTSP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(ch.URL())), "rtsp://")
 	rtspTCP := isRTSP && a.settings.rtspOverTCP
@@ -339,8 +346,20 @@ const (
 	// maxRemoteLogoDimension bounds one decoded remote logo edge.
 	maxRemoteLogoDimension = 4096
 	// maxRemoteLogoPixels bounds width*height of a remote logo, so a crafted header declaring
-	// enormous dimensions is rejected before image.Decode allocates its pixels.
+	// enormous dimensions is rejected before image.Decode allocates its pixels. The 8 Mpx
+	// dimension limit and the decoded byte budget are checked independently.
 	maxRemoteLogoPixels int64 = 8_000_000
+	// maxRemoteLogoDecodedBytes bounds the decoded pixel footprint implied by the PNG/JPEG/WebP
+	// header, not just its pixel count: a 431 KB 16-bit 4000×2000 PNG decodes to a 64 MiB
+	// *image.NRGBA64, which trimTransparentLogoMargins then copies again. Six concurrent workers
+	// could therefore hold ~729 MiB of heap from one tiny playlist entry; a bit-depth-aware
+	// budget rejects it from the header before image.Decode allocates anything.
+	maxRemoteLogoDecodedBytes int64 = 16 << 20
+	// maxRemoteLogoTrimDimension bounds the edge of the image handed to trimTransparentLogoMargins.
+	// The trim allocates a cropped copy of its input, so trimming a multi-megapixel logo first and
+	// downscaling afterwards triples peak heap for no visual gain. Downscaling to this working size
+	// first keeps the trim to at most ~1 MiB.
+	maxRemoteLogoTrimDimension = 512
 	// maxRemoteLogoDisplayDimension bounds the cached logo's longest edge after off-thread
 	// downscaling, keeping each cached bitmap at most 256×256 RGBA (~256 KiB).
 	maxRemoteLogoDisplayDimension = 256
@@ -352,15 +371,461 @@ const (
 	maxPendingRemoteLogoFetches = 512
 )
 
+// logoHostTier classifies the network reachability class of a URL host, so a logo fetch can be
+// checked against the tier of the playlist that supplied it.
+type logoHostTier int
+
+const (
+	// logoHostPublic is an ordinary internet host (or a name that does not parse as an IP).
+	logoHostPublic logoHostTier = iota
+	// logoHostPrivate is RFC1918 / IPv6 ULA space: a home LAN.
+	logoHostPrivate
+	// logoHostLoopback is 127.0.0.0/8, ::1 or *.localhost: this device.
+	logoHostLoopback
+	// logoHostUnreachable is unspecified, multicast, link-local or cloud metadata space, which a
+	// remote logo has no legitimate reason to reach and which must never be probed.
+	logoHostUnreachable
+)
+
+// metadataHosts are the well-known cloud instance metadata service names and addresses. A remote
+// logo URL that resolves to one of these is a blind SSRF probe for instance credentials.
+var metadataHosts = map[string]bool{
+	"metadata":                   true,
+	"metadata.google.internal":   true,
+	"metadata.goog":              true,
+	"instance-data":              true,
+	"instance-data.ec2.internal": true,
+	"metadata.azure.internal":    true,
+	"169.254.169.254":            true,
+	"169.254.170.2":              true,
+	"100.100.100.200":            true, // Alibaba Cloud
+	"fd00:ec2::254":              true, // AWS IMDS over IPv6
+}
+
+// isLogoLocalNAT64 reports whether addr sits in 64:ff9b:1::/48, the local-use NAT64 prefix
+// (RFC 8215). Its packets enter this site's own translator rather than the public internet.
+func isLogoLocalNAT64(addr netip.Addr) bool {
+	if !addr.Is6() || addr.Is4In6() {
+		return false
+	}
+	b := addr.As16()
+	return b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01
+}
+
+// unwrapLogoEmbeddedIPv4 extracts the IPv4 address from transition formats with a fixed layout.
+// Local-use NAT64 supports multiple layouts and is handled by classifyLogoLocalNAT64.
+func unwrapLogoEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() || addr.Is4In6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	embedded := func(off int) (netip.Addr, bool) {
+		return netip.AddrFrom4([4]byte{b[off], b[off+1], b[off+2], b[off+3]}), true
+	}
+	switch {
+	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b:
+		// The well-known NAT64 prefix 64:ff9b::/96 carries IPv4 in the last 32 bits.
+		for _, v := range b[4:12] {
+			if v != 0 {
+				return netip.Addr{}, false
+			}
+		}
+		return embedded(12)
+	case b[0] == 0x20 && b[1] == 0x02:
+		// 6to4 2002::/16: 2002:V4V4:V4V4::/48 embeds the relayed IPv4 address in bytes 2..5.
+		return embedded(2)
+	case b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00:
+		// Teredo 2001:0000::/32: the mapped client IPv4 is stored XORed with 0xff.
+		return netip.AddrFrom4([4]byte{b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff}), true
+	}
+	// Deprecated IPv4-compatible ::a.b.c.d, e.g. ::127.0.0.1 or ::169.254.169.254: an old IPv6
+	// stack reads the last 32 bits as the peer IPv4 address. :: and ::1 are excluded because their
+	// own tier already says "unspecified" and "this device", and decoding ::1 to 0.0.0.1 could
+	// launder a loopback literal into a public one.
+	if addr == netip.IPv6Unspecified() || addr.IsLoopback() {
+		return netip.Addr{}, false
+	}
+	for _, v := range b[0:12] {
+		if v != 0 {
+			return netip.Addr{}, false
+		}
+	}
+	return embedded(12)
+}
+
+// classifyLogoHost tiers a URL host name. Names without a known tier are
+// checked again once their addresses are available at dial time.
+func classifyLogoHost(host string) logoHostTier {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return logoHostUnreachable
+	}
+	if metadataHosts[host] {
+		return logoHostUnreachable
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return logoHostLoopback
+	}
+	addr := parseLogoIP(host)
+	if !addr.IsValid() {
+		return logoHostPublic
+	}
+	return classifyLogoAddr(addr)
+}
+
+// classifyLogoLocalNAT64 treats the RFC 8215 allocation as local. Without the translator's
+// configured prefix length, use the most restrictive tier among plausible RFC 6052 layouts.
+func classifyLogoLocalNAT64(addr netip.Addr) logoHostTier {
+	b := addr.As16()
+	if [10]byte(b[6:]) == [10]byte{} {
+		return logoHostUnreachable
+	}
+	tier := logoHostPrivate
+	// RFC 6052 reserves byte 8 as zero for all supported prefix lengths.
+	if b[8] != 0 {
+		return tier
+	}
+	for _, raw := range [][4]byte{
+		{b[6], b[7], b[9], b[10]},    // /48
+		{b[7], b[9], b[10], b[11]},   // /56
+		{b[9], b[10], b[11], b[12]},  // /64
+		{b[12], b[13], b[14], b[15]}, // /96
+	} {
+		ip := netip.AddrFrom4(raw)
+		// An empty candidate is common when a different layout carries the destination.
+		if !ip.IsUnspecified() {
+			tier = max(tier, classifyLogoIP(ip))
+		}
+	}
+	return tier
+}
+
+// classifyLogoAddr applies the same transition address policy at admission and after DNS lookup.
+func classifyLogoAddr(addr netip.Addr) logoHostTier {
+	addr = addr.Unmap().WithZone("")
+	if isLogoLocalNAT64(addr) {
+		return classifyLogoLocalNAT64(addr)
+	}
+	tier := classifyLogoIP(addr)
+	if inner, ok := unwrapLogoEmbeddedIPv4(addr); ok {
+		tier = max(tier, classifyLogoIP(inner))
+	}
+	return tier
+}
+
+// classifyLogoIP tiers one concrete address.
+func classifyLogoIP(addr netip.Addr) logoHostTier {
+	if !addr.IsValid() {
+		return logoHostPublic
+	}
+	if metadataHosts[addr.String()] {
+		return logoHostUnreachable
+	}
+	switch {
+	case addr.IsUnspecified(), addr.IsMulticast(), addr.IsLinkLocalUnicast(), addr.IsLinkLocalMulticast():
+		return logoHostUnreachable
+	case addr.IsLoopback():
+		return logoHostLoopback
+	case addr.IsPrivate():
+		return logoHostPrivate
+	}
+	// RFC1918 only covers IPv4; fc00::/7 is the IPv6 unique-local range netip.IsPrivate also
+	// reports, but be explicit in case a Go release changes that.
+	if addr.Is6() && addr.As16()[0]&0xfe == 0xfc {
+		return logoHostPrivate
+	}
+	// Carrier-grade NAT addresses reach the provider's internal network.
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return logoHostPrivate
+		}
+	}
+	return logoHostPublic
+}
+
+// parseLogoIP accepts canonical literals and the short, integer, octal, and
+// hexadecimal IPv4 forms some platform resolvers and proxies recognize.
+func parseLogoIP(host string) netip.Addr {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr
+	}
+	parts := strings.SplitN(strings.ToLower(host), ".", 5)
+	if len(parts) > 4 {
+		return netip.Addr{}
+	}
+	var address uint32
+	for i, part := range parts {
+		base := 10
+		if strings.HasPrefix(part, "0x") {
+			base, part = 16, part[2:]
+		} else if len(part) > 1 && part[0] == '0' {
+			base = 8
+		}
+		value, err := strconv.ParseUint(part, base, 32)
+		if err != nil {
+			return netip.Addr{}
+		}
+		if i == len(parts)-1 {
+			if value >= 1<<(8*(5-len(parts))) {
+				return netip.Addr{}
+			}
+			address |= uint32(value)
+		} else {
+			if value > 255 {
+				return netip.Addr{}
+			}
+			address |= uint32(value) << (8 * (3 - i))
+		}
+	}
+	return netip.AddrFrom4([4]byte{byte(address >> 24), byte(address >> 16), byte(address >> 8), byte(address)})
+}
+
+// logoOriginTier grants LAN and loopback access to a configured local source. Favorites, history,
+// deep links and detached snapshots use the public tier whenever the source config is missing or
+// does not match. A remote playlist requires its own RemoteURL to establish its origin.
+func logoOriginTier(cfg *model.Config, ch model.Channel) logoHostTier {
+	if cfg == nil || source.IsDetachedSourceSnapshot(cfg, ch) {
+		return logoHostPublic
+	}
+	switch cfg.Type {
+	case model.ConfigTypeLocal, model.ConfigTypeMerge:
+		return logoHostLoopback
+	case model.ConfigTypeRemote:
+		if strings.TrimSpace(cfg.RemoteURL) == "" {
+			return logoHostPublic
+		}
+	}
+	// A channel's playback URL is independent of the source that supplied the logo.
+	return logoOriginTierFrom(cfg.RemoteURL, ch[model.KeyStalkerPortal], ch[model.KeyXtreamServer])
+}
+
+// logoOriginTierFrom requires at least one local origin URL. Every supplied origin must be local.
+func logoOriginTierFrom(evidence ...string) logoHostTier {
+	sawLocal := false
+	for _, raw := range evidence {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			return logoHostPublic
+		}
+		switch classifyLogoHost(u.Hostname()) {
+		case logoHostLoopback, logoHostPrivate:
+			sawLocal = true
+		default:
+			return logoHostPublic
+		}
+	}
+	if sawLocal {
+		return logoHostLoopback
+	}
+	return logoHostPublic
+}
+
+// remoteLogoTargetAllowed reports whether logoURL may be fetched on behalf of ch/cfg. A public
+// playlist can only fetch public logos; loopback targets require a loopback origin and private-LAN
+// targets require a loopback, private or local-file origin. Link-local and metadata endpoints are
+// refused outright. This runs both before the request is queued and again inside the redirect
+// guard, so a public logo server cannot 302 the fetch into 127.0.0.1 or 169.254.169.254.
+func remoteLogoTargetAllowed(logoURL string, cfg *model.Config, ch model.Channel) bool {
+	u, err := url.Parse(strings.TrimSpace(logoURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return false
+	}
+	return logoHostAllowed(classifyLogoHost(u.Hostname()), logoOriginTier(cfg, ch))
+}
+
+// remoteLogoRedirectGuard re-runs the target tier check on every hop of a logo fetch, so a public
+// logo host cannot redirect the request into loopback, a metadata service or the local LAN.
+func remoteLogoRedirectGuard(origin logoHostTier) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, _ []*http.Request) error {
+		if req == nil || req.URL == nil {
+			return errRemoteLogoBlocked
+		}
+		switch strings.ToLower(req.URL.Scheme) {
+		case "http", "https":
+		default:
+			return errRemoteLogoBlocked
+		}
+		if !logoHostAllowed(classifyLogoHost(req.URL.Hostname()), origin) {
+			return errRemoteLogoBlocked
+		}
+		return nil
+	}
+}
+
+// errRemoteLogoBlocked reports a logo fetch or redirect the SSRF guard refused. It is permanent, so
+// the cache key is written off like a size refusal instead of retried.
+var errRemoteLogoBlocked = errors.New("远程台标地址被拒绝")
+
 type remoteLogoFetchJob struct {
 	app           *app
 	client        *http.Client
+	originTier    logoHostTier
 	logoURL       string
 	cacheKey      string
 	logoEpoch     uint64
 	reqCtx        context.Context
 	hasDispatcher bool
 	services      ui.Services
+	systemScope   string
+	resolveProxy  func(*http.Request) (*url.URL, error)
+	nativeState   *remoteLogoNativeProxyState
+}
+
+// logoFetchTargetAllowed re-checks a fetch target against the tier its job was admitted with.
+func logoFetchTargetAllowed(logoURL string, origin logoHostTier) bool {
+	u, err := url.Parse(strings.TrimSpace(logoURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return false
+	}
+	return logoHostAllowed(classifyLogoHost(u.Hostname()), origin)
+}
+
+func logoHostAllowed(target, origin logoHostTier) bool {
+	switch target {
+	case logoHostPublic:
+		return true
+	case logoHostLoopback:
+		return origin == logoHostLoopback
+	case logoHostPrivate:
+		return origin == logoHostLoopback || origin == logoHostPrivate
+	}
+	return false
+}
+
+// remoteLogoDialContext checks every candidate, then passes its literal address
+// to the dialer so dialing cannot resolve the hostname again.
+func remoteLogoDialContext(
+	origin logoHostTier,
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if !logoHostAllowed(classifyLogoHost(host), origin) {
+			return nil, errRemoteLogoBlocked
+		}
+		ip := parseLogoIP(host)
+		if ip.IsValid() {
+			return dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		}
+		ips, err := lookupIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		lastErr := errRemoteLogoBlocked
+		for _, ip := range ips {
+			// A resolved answer is judged by the address it really reaches: a DNS record holding
+			// a NAT64 or 6to4 literal must not smuggle in a loopback or metadata target.
+			if !ip.IsValid() || !logoHostAllowed(classifyLogoAddr(ip), origin) {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			conn, err := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
+func guardRemoteLogoTransport(client *http.Client, origin logoHostTier) {
+	if client.Transport == nil {
+		client.Transport = http.DefaultTransport
+	}
+	base := source.BaseHTTPTransport(client.Transport)
+	if base == nil {
+		return
+	}
+	proxy := base.Proxy
+	if proxy != nil {
+		proxy = func(req *http.Request) (*url.URL, error) {
+			selected, err := base.Proxy(req)
+			if err == nil && selected != nil {
+				// A forward proxy can resolve the destination independently.
+				// Refuse this route without falling back to a direct request.
+				return nil, errRemoteLogoBlocked
+			}
+			return nil, err
+		}
+	}
+	cloned, _ := source.CloneClientWithProxy(client, proxy)
+	if _, native := cloned.Transport.(*http.Transport); native && client.Transport != base {
+		// The clone helper preserves the app's retry wrapper. Keep other
+		// wrappers intact when it can only clone their underlying transport.
+		return
+	}
+	client.Transport = cloned.Transport
+	transport := source.BaseHTTPTransport(client.Transport)
+	// Each logo fetch owns its clone and has no later callers for its pool.
+	transport.DisableKeepAlives = true
+	dial := transport.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+		if legacy := transport.Dial; legacy != nil {
+			dial = func(_ context.Context, network, addr string) (net.Conn, error) {
+				return legacy(network, addr)
+			}
+		}
+	}
+	lookup := net.DefaultResolver.LookupNetIP
+	transport.DialContext = remoteLogoDialContext(origin, lookup, dial)
+	if tlsDial := transport.DialTLSContext; tlsDial != nil {
+		transport.DialTLSContext = remoteLogoDialContext(origin, lookup, tlsDial)
+	} else if tlsDial := transport.DialTLS; tlsDial != nil {
+		transport.DialTLSContext = remoteLogoDialContext(origin, lookup, func(_ context.Context, network, addr string) (net.Conn, error) {
+			return tlsDial(network, addr)
+		})
+	}
+}
+
+// remoteLogoGuardedClient installs request restrictions on clones of the
+// shared client and, for restricted origins, its standard HTTP transport.
+func remoteLogoGuardedClient(c *http.Client, origin logoHostTier) *http.Client {
+	if c == nil {
+		c = http.DefaultClient
+	}
+	cp := *c
+	if origin == logoHostPublic || origin == logoHostPrivate {
+		guardRemoteLogoTransport(&cp, origin)
+	}
+	// Chain any guard the client already carries so a proxy client keeps its own restrictions.
+	existing := c.CheckRedirect
+	guard := remoteLogoRedirectGuard(origin)
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if existing != nil {
+			if err := existing(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return guard(req, via)
+	}
+	return &cp
 }
 
 type remoteLogoFetchPool struct {
@@ -416,22 +881,57 @@ func executeRemoteLogoFetch(job remoteLogoFetchJob) {
 	if stale {
 		return
 	}
-	if job.reqCtx.Err() != nil {
+	finishWithoutResult := func() {
 		a.remoteLogoMu.Lock()
+		defer a.remoteLogoMu.Unlock()
 		if a.remoteLogoEpoch == job.logoEpoch {
 			delete(a.remoteLogoInFlight, job.cacheKey)
 		}
-		a.remoteLogoMu.Unlock()
+	}
+	if job.reqCtx.Err() != nil || a.isShuttingDown() {
+		finishWithoutResult()
 		return
 	}
 	ctx, cancel := context.WithTimeout(job.reqCtx, 10*time.Second)
 	defer cancel()
+	// Re-check the target before the request goes out: the config could have been re-pointed at a
+	// different playlist while this job sat in the queue, and the guard must see the tier this job
+	// was admitted with.
+	if !logoFetchTargetAllowed(job.logoURL, job.originTier) {
+		a.remoteLogoMu.Lock()
+		if a.remoteLogoEpoch == job.logoEpoch {
+			delete(a.remoteLogoInFlight, job.cacheKey)
+			a.recordRemoteLogoFailure(job.cacheKey, false)
+		}
+		a.remoteLogoMu.Unlock()
+		return
+	}
 	var decoded image.Image
 	var transient bool
-	if req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, job.logoURL, nil); rErr == nil {
-		resp, err := job.client.Do(req)
+	var routes *remoteLogoProxyRoutes
+	if job.systemScope != "" {
+		routes = &remoteLogoProxyRoutes{scope: job.systemScope, resolve: source.SystemProxyDynamic}
+		if job.systemScope == remoteLogoNativeScope {
+			routes.resolve = job.resolveProxy
+			routes.observed = make(map[string][sha256.Size]byte)
+		}
+	}
+	var unchanged bool
+	if job.nativeState != nil && len(job.nativeState.routes) != 0 {
+		unchanged = routes.matches(ctx, job.nativeState)
+		if !unchanged {
+			clear(routes.observed)
+		}
+	}
+	if req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, job.logoURL, nil); rErr == nil && !unchanged && ctx.Err() == nil {
+		// Every hop of a logo fetch — including any 30x a public host issues — must stay in the
+		// origin's tier, so a logo server cannot redirect the blind GET into 127.0.0.1,
+		// 169.254.169.254 or the local router.
+		client, cleanup := job.prepareClient(routes)
+		defer cleanup()
+		resp, err := client.Do(req)
 		if err != nil {
-			transient = true
+			transient = !errors.Is(err, errRemoteLogoBlocked)
 		} else {
 			switch {
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
@@ -444,27 +944,53 @@ func executeRemoteLogoFetch(job remoteLogoFetchJob) {
 			_ = resp.Body.Close()
 		}
 	}
-	commit := func() {
-		var bm *ui.Bitmap
-		if decoded != nil {
-			bm = ui.NewBitmap(decoded)
+	var lightAdapted, darkAdapted image.Image
+	if decoded != nil {
+		lightAdapted, darkAdapted = adaptExposedTransparentLogoInks(decoded)
+	}
+	var nativeState *remoteLogoNativeProxyState
+	if job.systemScope == remoteLogoNativeScope && (decoded != nil || unchanged) {
+		nativeState = &remoteLogoNativeProxyState{
+			routes:  routes.observed,
+			expires: time.Now().Add(remoteLogoSystemProxyTTL),
 		}
+	}
+	commit := func() {
+		a.uiPersistMu.Lock()
+		defer a.uiPersistMu.Unlock()
 		a.remoteLogoMu.Lock()
 		defer a.remoteLogoMu.Unlock()
 		if a.remoteLogoEpoch != job.logoEpoch {
 			return
 		}
 		delete(a.remoteLogoInFlight, job.cacheKey)
-		if bm != nil {
+		if a.shuttingDown || job.reqCtx.Err() != nil ||
+			(job.systemScope != "" && remoteLogoSysProxyScope() != job.systemScope) {
+			return
+		}
+		if decoded != nil {
+			bm := ui.NewBitmap(decoded)
+			recordLogoBitmapTonePrecomputed(bm, lightAdapted, darkAdapted)
 			a.storeRemoteLogoLocked(job.cacheKey, bm)
+		}
+		if decoded != nil || unchanged {
+			if nativeState != nil {
+				if entry := a.pagesExtra().remoteLogoLRU.index[job.cacheKey]; entry != nil {
+					value := entry.Value.(remoteLogoLRUEntry)
+					value.nativeState = nativeState
+					entry.Value = value
+				}
+			}
 			delete(a.remoteLogoFailCount, job.cacheKey)
 			delete(a.remoteLogoRetryAfter, job.cacheKey)
 		} else {
 			a.recordRemoteLogoFailure(job.cacheKey, transient)
 		}
 	}
-	if job.hasDispatcher {
-		a.dispatchTo(winScopeMain, commit)
+	if job.reqCtx.Err() != nil || a.isShuttingDown() {
+		finishWithoutResult()
+	} else if job.hasDispatcher {
+		a.dispatchTo(winScopeMain|winScopePlayer, commit)
 	} else {
 		commit()
 		job.services.Invalidate()
@@ -481,16 +1007,45 @@ func remoteLogoDimensionsOK(w, h int) bool {
 		int64(w)*int64(h) <= maxRemoteLogoPixels
 }
 
+// remoteLogoBytesPerPixel accounts for PNG transparency chunks that can
+// promote grayscale to four channels after DecodeConfig has read the header.
+func remoteLogoBytesPerPixel(cm color.Model) int64 {
+	switch cm {
+	case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model:
+		return 8
+	default:
+		return 4
+	}
+}
+
+// remoteLogoDecodedFootprintOK bounds the decoded pixel buffer implied by a header. It is the
+// bit-depth-aware companion to remoteLogoDimensionsOK: a 431 KB 16-bit 4000×2000 PNG declares only
+// 8 Mpx (inside the pixel budget) but decodes to 64 MiB, and every copy made while trimming or
+// downscaling multiplies that again across the concurrent fetch workers.
+func remoteLogoDecodedFootprintOK(cfg image.Config) bool {
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return false
+	}
+	return int64(cfg.Width)*int64(cfg.Height)*remoteLogoBytesPerPixel(cfg.ColorModel) <= maxRemoteLogoDecodedBytes
+}
+
 // decodeRemoteLogo decodes a downloaded remote logo with hard bounds on its pixels: the header
-// is read first, and an image that declares more than maxRemoteLogoDimension on an edge or
-// maxRemoteLogoPixels in all is rejected before any pixel buffer is allocated. A 100 KB PNG
-// header claiming 20000×20000 pixels therefore cannot make the app reserve gigabytes.
+// is read first, and an image that declares more than maxRemoteLogoDimension on an edge,
+// maxRemoteLogoPixels in all, or more than maxRemoteLogoDecodedBytes once its bit depth is taken
+// into account is rejected before any pixel buffer is allocated. A 100 KB PNG header claiming
+// 20000×20000 pixels therefore cannot make the app reserve gigabytes.
+//
+// The logo is then reduced to maxRemoteLogoTrimDimension before the transparent-margin trim runs,
+// so the trim's cropped copy is at most ~1 MiB instead of a second multi-megapixel buffer.
 func decodeRemoteLogo(data []byte) (image.Image, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 	if !remoteLogoDimensionsOK(cfg.Width, cfg.Height) {
+		return nil, errRemoteLogoTooLarge
+	}
+	if !remoteLogoDecodedFootprintOK(cfg) {
 		return nil, errRemoteLogoTooLarge
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -505,7 +1060,116 @@ func decodeRemoteLogo(data []byte) (image.Image, error) {
 	if b := img.Bounds(); !remoteLogoDimensionsOK(b.Dx(), b.Dy()) {
 		return nil, errRemoteLogoTooLarge
 	}
+	// Downscale before trimming: the trim allocates a cropped full-size copy, so trimming a
+	// 4000×2000 canvas first would hold the decoded image and its copy at once across all six
+	// workers. Working on a ≤512px copy keeps the trim cheap, and the final 256px display size is
+	// reached from there.
+	img = downscaleRemoteLogo(img, maxRemoteLogoTrimDimension)
+	img = trimTransparentLogoMargins(img)
 	return downscaleRemoteLogo(img, maxRemoteLogoDisplayDimension), nil
+}
+
+// trimTransparentLogoMargins crops excessive transparent padding around TV station logos
+// (many IPTV repo PNGs place a wide horizontal wordmark like CCTV13 inside a square
+// transparent canvas). Solid/opaque images and logos with minimal padding are returned
+// unchanged; when cropped, a 2px safety margin preserves antialiased edges.
+func trimTransparentLogoMargins(src image.Image) image.Image {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w < 8 || h < 8 {
+		return src
+	}
+	const alphaCutoff = 8
+	minX, minY := b.Max.X, b.Max.Y
+	maxX, maxY := b.Min.X-1, b.Min.Y-1
+
+	switch im := src.(type) {
+	case *image.RGBA:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := (y - im.Rect.Min.Y) * im.Stride
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if im.Pix[row+(x-im.Rect.Min.X)*4+3] > alphaCutoff {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+	case *image.NRGBA:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := (y - im.Rect.Min.Y) * im.Stride
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if im.Pix[row+(x-im.Rect.Min.X)*4+3] > alphaCutoff {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+	default:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				_, _, _, a := src.At(x, y).RGBA()
+				if a > alphaCutoff<<8 {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+	}
+
+	if maxX < minX || maxY < minY {
+		return src
+	}
+	if maxX-minX+1 < 4 || maxY-minY+1 < 4 {
+		return src
+	}
+	// Preserve a small antialiased safety margin on all four edges.
+	const pad = 2
+	crop := image.Rect(
+		max(b.Min.X, minX-pad),
+		max(b.Min.Y, minY-pad),
+		min(b.Max.X, maxX+1+pad),
+		min(b.Max.Y, maxY+1+pad),
+	)
+	// Skip copying when transparent padding is negligible (< 10% on both axes).
+	if crop.Dx() > w*9/10 && crop.Dy() > h*9/10 {
+		return src
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, crop.Dx(), crop.Dy()))
+	draw.Draw(dst, dst.Bounds(), src, crop.Min, draw.Src)
+	return dst
 }
 
 // downscaleRemoteLogo shrinks src off the UI thread when either edge exceeds maxDim,
@@ -623,44 +1287,287 @@ func remoteLogoBitmapBytes(bm *ui.Bitmap) int64 {
 	return int64(w) * int64(h) * 4
 }
 
-// evictRemoteLogos drops the least recently used logos from bitmaps until adding a logo of
-// incoming bytes fits both the entry count and the byte budget.
-func evictRemoteLogos(bitmaps map[string]*ui.Bitmap, lastUsed map[string]uint64, incoming, budget int64) {
-	total := int64(0)
-	for _, bm := range bitmaps {
-		total += remoteLogoBitmapBytes(bm)
+type remoteLogoLRUEntry struct {
+	key         string
+	bytes       int64
+	nativeState *remoteLogoNativeProxyState
+}
+
+// remoteLogoLRU tracks recency and incremental RGBA byte footprint of a.remoteLogoBitmaps in
+// O(1) per hit, insert, and eviction. All methods are called with a.remoteLogoMu held.
+type remoteLogoLRU struct {
+	epoch uint64
+	bytes int64
+	order *list.List // front = MRU, back = LRU; values are remoteLogoLRUEntry
+	index map[string]*list.Element
+}
+
+func (l *remoteLogoLRU) reset(epoch uint64) {
+	l.epoch = epoch
+	l.bytes = 0
+	l.order = list.New()
+	l.index = make(map[string]*list.Element)
+}
+
+// syncEpoch reconciles l with external clears (such as Settings' Clear Logo Cache or memory
+// pressure trims that bump a.remoteLogoEpoch and clear the maps) or test pre-population.
+func (l *remoteLogoLRU) syncEpoch(epoch uint64, bitmaps map[string]*ui.Bitmap, lastUsed map[string]uint64) {
+	if l.epoch != epoch || (len(bitmaps) == 0 && (l.bytes != 0 || len(l.index) > 0)) {
+		l.reset(epoch)
 	}
-	for len(bitmaps) > 0 && (len(bitmaps) >= maxRemoteLogoCache || total+incoming > budget) {
-		oldest, oldestAccess := "", ^uint64(0)
-		found := false
-		for key, used := range lastUsed {
-			if _, ok := bitmaps[key]; !ok {
-				continue
-			}
-			if !found || used < oldestAccess {
-				oldest, oldestAccess, found = key, used, true
-			}
+	if len(l.index) == 0 && len(bitmaps) > 0 {
+		l.reset(epoch)
+		type seeded struct {
+			key  string
+			used uint64
+			size int64
 		}
-		if !found {
-			for key := range bitmaps {
-				oldest = key
-				break
-			}
+		items := make([]seeded, 0, len(bitmaps))
+		for key, bm := range bitmaps {
+			items = append(items, seeded{
+				key:  key,
+				used: lastUsed[key],
+				size: remoteLogoBitmapBytes(bm),
+			})
 		}
-		total -= remoteLogoBitmapBytes(bitmaps[oldest])
-		delete(bitmaps, oldest)
-		delete(lastUsed, oldest)
+		slices.SortFunc(items, func(a, b seeded) int {
+			if a.used < b.used {
+				return -1
+			}
+			if a.used > b.used {
+				return 1
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		for _, it := range items {
+			l.index[it.key] = l.order.PushFront(remoteLogoLRUEntry{key: it.key, bytes: it.size})
+			l.bytes += it.size
+		}
 	}
 }
 
+func (l *remoteLogoLRU) touch(key string) {
+	if l.index == nil {
+		return
+	}
+	if el, ok := l.index[key]; ok {
+		l.order.MoveToFront(el)
+	}
+}
+
+func (l *remoteLogoLRU) remove(key string) {
+	if l.index == nil {
+		return
+	}
+	if el, ok := l.index[key]; ok {
+		ent := el.Value.(remoteLogoLRUEntry)
+		l.bytes -= ent.bytes
+		if l.bytes < 0 {
+			l.bytes = 0
+		}
+		l.order.Remove(el)
+		delete(l.index, key)
+	}
+}
+
+func (l *remoteLogoLRU) put(key string, size int64) {
+	if l.order == nil {
+		l.order = list.New()
+	}
+	if l.index == nil {
+		l.index = make(map[string]*list.Element)
+	}
+	if el, ok := l.index[key]; ok {
+		ent := el.Value.(remoteLogoLRUEntry)
+		l.bytes -= ent.bytes
+		ent.bytes = size
+		el.Value = ent
+		l.bytes += size
+		if l.bytes < 0 {
+			l.bytes = 0
+		}
+		l.order.MoveToFront(el)
+		return
+	}
+	l.index[key] = l.order.PushFront(remoteLogoLRUEntry{key: key, bytes: size})
+	l.bytes += size
+}
+
+func (l *remoteLogoLRU) evictForIncoming(bitmaps map[string]*ui.Bitmap, lastUsed map[string]uint64, incoming, budget int64) {
+	if l.order == nil {
+		l.order = list.New()
+	}
+	for len(bitmaps) > 0 && (len(bitmaps) >= maxRemoteLogoCache || l.bytes+incoming > budget) {
+		el := l.order.Back()
+		if el == nil {
+			// Fallback if bitmaps holds entries the LRU never tracked.
+			for key, evicted := range bitmaps {
+				l.bytes -= remoteLogoBitmapBytes(evicted)
+				if l.bytes < 0 {
+					l.bytes = 0
+				}
+				delete(bitmaps, key)
+				delete(lastUsed, key)
+				deleteLogoAdaptedBitmap(evicted)
+				break
+			}
+			continue
+		}
+		ent := el.Value.(remoteLogoLRUEntry)
+		l.order.Remove(el)
+		delete(l.index, ent.key)
+		l.bytes -= ent.bytes
+		if l.bytes < 0 {
+			l.bytes = 0
+		}
+		if evicted, exists := bitmaps[ent.key]; exists {
+			delete(bitmaps, ent.key)
+			delete(lastUsed, ent.key)
+			deleteLogoAdaptedBitmap(evicted)
+		}
+	}
+}
+
+// evictRemoteLogos drops the least recently used logos from bitmaps until adding a logo of
+// incoming bytes fits both the entry count and the byte budget. Standalone map callers (such as
+// unit tests) use this helper; production inserts go through storeRemoteLogoLocked's O(1) LRU.
+func evictRemoteLogos(bitmaps map[string]*ui.Bitmap, lastUsed map[string]uint64, incoming, budget int64) {
+	if len(bitmaps) == 0 {
+		return
+	}
+	var lru remoteLogoLRU
+	lru.syncEpoch(0, bitmaps, lastUsed)
+	lru.evictForIncoming(bitmaps, lastUsed, incoming, budget)
+}
+
 // storeRemoteLogoLocked inserts bm under cacheKey while remoteLogoMu is held, dropping the
-// least recently used logos until both the entry count and the approximate RGBA footprint fit
-// the cache budget.
+// least recently used logos in O(1) per eviction until both the entry count and the approximate
+// RGBA footprint fit the cache budget.
 func (a *app) storeRemoteLogoLocked(cacheKey string, bm *ui.Bitmap) {
-	evictRemoteLogos(a.remoteLogoBitmaps, a.remoteLogoLastUsed, remoteLogoBitmapBytes(bm), maxRemoteLogoCacheBytes)
+	if a.remoteLogoBitmaps == nil {
+		a.remoteLogoBitmaps = make(map[string]*ui.Bitmap)
+	}
+	if a.remoteLogoLastUsed == nil {
+		a.remoteLogoLastUsed = make(map[string]uint64)
+	}
+	extra := a.pagesExtra()
+	extra.remoteLogoLRU.syncEpoch(a.remoteLogoEpoch, a.remoteLogoBitmaps, a.remoteLogoLastUsed)
+	if prev := a.remoteLogoBitmaps[cacheKey]; prev != nil && prev != bm {
+		deleteLogoAdaptedBitmap(prev)
+	}
+	if _, existed := a.remoteLogoBitmaps[cacheKey]; existed {
+		extra.remoteLogoLRU.remove(cacheKey)
+		delete(a.remoteLogoBitmaps, cacheKey)
+		delete(a.remoteLogoLastUsed, cacheKey)
+	}
+	incoming := remoteLogoBitmapBytes(bm)
+	extra.remoteLogoLRU.evictForIncoming(a.remoteLogoBitmaps, a.remoteLogoLastUsed, incoming, maxRemoteLogoCacheBytes)
 	a.remoteLogoBitmaps[cacheKey] = bm
 	a.remoteLogoAccessSeq++
 	a.remoteLogoLastUsed[cacheKey] = a.remoteLogoAccessSeq
+	extra.remoteLogoLRU.put(cacheKey, incoming)
+}
+
+const (
+	remoteLogoNativeScope    = "sys:native"
+	remoteLogoSystemProxyTTL = 30 * time.Second
+)
+
+// A native bitmap is valid for the routes observed on its actual request and
+// redirects. The worker publishes this immutable state under remoteLogoMu.
+type remoteLogoNativeProxyState struct {
+	routes  map[string][sha256.Size]byte
+	expires time.Time
+}
+
+var remoteLogoNativeProxyResolver = source.SystemProxyDynamic
+
+// remoteLogoSysProxyScope is safe during paint. Include the full environment
+// policy because a redirect can use a different proxy from the starting URL.
+func remoteLogoSysProxyScope() string {
+	var policy []byte
+	for _, name := range [...]string{
+		"HTTP_PROXY", "http_proxy", "Http_Proxy",
+		"HTTPS_PROXY", "https_proxy", "Https_Proxy",
+		"ALL_PROXY", "all_proxy", "All_Proxy",
+		"NO_PROXY", "no_proxy", "No_Proxy", "No_proxy", "no_Proxy",
+	} {
+		if value := os.Getenv(name); value != "" && (!strings.EqualFold(name, "NO_PROXY") || strings.TrimSpace(value) != "") {
+			policy = append(policy, name...)
+			policy = append(policy, '=')
+			policy = append(policy, value...)
+			policy = append(policy, 0)
+		}
+	}
+	if len(policy) == 0 {
+		return remoteLogoNativeScope
+	}
+	return "sys:env:" + fmt.Sprintf("%x", sha256.Sum256(policy))
+}
+
+type remoteLogoProxyRoutes struct {
+	scope    string
+	resolve  func(*http.Request) (*url.URL, error)
+	observed map[string][sha256.Size]byte
+}
+
+func (r *remoteLogoProxyRoutes) proxy(req *http.Request) (*url.URL, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if remoteLogoSysProxyScope() != r.scope {
+		return nil, errors.New("system proxy policy changed during logo request")
+	}
+	selected, err := r.resolve(req)
+	if err != nil {
+		return nil, err
+	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if remoteLogoSysProxyScope() != r.scope {
+		return nil, errors.New("system proxy policy changed during logo request")
+	}
+	if r.observed != nil {
+		var decision string
+		if selected != nil {
+			decision = selected.String()
+		}
+		key := sha256.Sum256([]byte(decision))
+		raw := req.URL.String()
+		if previous, seen := r.observed[raw]; seen && previous != key {
+			return nil, errors.New("system proxy route changed during logo request")
+		}
+		r.observed[raw] = key
+	}
+	return selected, nil
+}
+
+func (r *remoteLogoProxyRoutes) matches(ctx context.Context, state *remoteLogoNativeProxyState) bool {
+	for raw, expected := range state.routes {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+		if err != nil {
+			return false
+		}
+		if _, err := r.proxy(req); err != nil || r.observed[raw] != expected {
+			return false
+		}
+	}
+	return true
+}
+
+func (job remoteLogoFetchJob) prepareClient(routes *remoteLogoProxyRoutes) (*http.Client, func()) {
+	client := job.client
+	if routes == nil {
+		return remoteLogoGuardedClient(client, job.originTier), func() {}
+	}
+	if client.Transport == nil {
+		withTransport := *client
+		withTransport.Transport = http.DefaultTransport
+		client = &withTransport
+	}
+	client, cleanup := source.CloneClientWithProxy(client, routes.proxy)
+	return remoteLogoGuardedClient(client, job.originTier), cleanup
 }
 
 // getRemoteLogoBitmap fetches remote tvg-logo images through the channel/config's dedicated HTTP client
@@ -669,31 +1576,70 @@ func (a *app) getRemoteLogoBitmap(cfg *model.Config, ch model.Channel, logoURL s
 	return a.getRemoteLogoBitmapWithContext(nil, cfg, ch, logoURL)
 }
 
-func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, ch model.Channel, logoURL string) *ui.Bitmap {
-	logoURL = strings.TrimSpace(logoURL)
-	if logoURL == "" {
-		return nil
-	}
+// remoteLogoCacheKey scopes one remote logo cache entry by its effective route, so changing the
+// proxy never serves a logo fetched through another route. It runs on the UI render thread, so the
+// system-proxy branch must stay resolution-free (see remoteLogoSysProxyScope); the returned bool is
+// false when the channel's proxy configuration is malformed and the fetch must be refused.
+func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL string) (string, bool) {
 	proxySig, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	if proxyErr != nil {
-		return nil
+		return "", false
 	}
 	if a.disableSystemProxyForChannel(cfg, ch) {
 		proxySig += "|nosys"
 	} else if proxySig == "" {
-		proxySig = "sys:" + source.EffectiveSystemProxyForURL(logoURL)
+		proxySig = remoteLogoSysProxyScope()
 	}
-	cacheKey := proxySig + "|" + logoURL
+	// Origins with different redirect permissions cannot share bitmaps.
+	switch logoOriginTier(cfg, ch) {
+	case logoHostPublic:
+		proxySig += "|public"
+	case logoHostPrivate:
+		proxySig += "|private"
+	}
+	return proxySig + "|" + logoURL, true
+}
+
+func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, ch model.Channel, logoURL string) *ui.Bitmap {
+	logoURL = strings.TrimSpace(logoURL)
+	reqCtx := a.baseContext()
+	if logoURL == "" || reqCtx.Err() != nil {
+		return nil
+	}
+	// An untrusted public playlist must not be able to make the app send a blind GET to this
+	// device (127.0.0.1), the local LAN or a cloud metadata service just because one of its
+	// channels carries such a tvg-logo. Refuse before any cache or network work.
+	originTier := logoOriginTier(cfg, ch)
+	if !logoFetchTargetAllowed(logoURL, originTier) {
+		return nil
+	}
+	cacheKey, ok := a.remoteLogoCacheKey(cfg, ch, logoURL)
+	if !ok {
+		return nil
+	}
+	systemScope, _, _ := strings.Cut(cacheKey, "|")
+	if !strings.HasPrefix(systemScope, "sys:") {
+		systemScope = ""
+	}
 	a.remoteLogoMu.Lock()
 	defer a.remoteLogoMu.Unlock()
 	if a.remoteLogoBitmaps == nil {
 		a.remoteLogoBitmaps = make(map[string]*ui.Bitmap)
 		a.remoteLogoLastUsed = make(map[string]uint64)
 	}
+	var nativeState *remoteLogoNativeProxyState
 	if bm, ok := a.remoteLogoBitmaps[cacheKey]; ok {
-		a.remoteLogoAccessSeq++
-		a.remoteLogoLastUsed[cacheKey] = a.remoteLogoAccessSeq
-		return bm
+		lru := &a.pagesExtra().remoteLogoLRU
+		lru.syncEpoch(a.remoteLogoEpoch, a.remoteLogoBitmaps, a.remoteLogoLastUsed)
+		if entry := lru.index[cacheKey]; entry != nil {
+			nativeState = entry.Value.(remoteLogoLRUEntry).nativeState
+		}
+		if systemScope != remoteLogoNativeScope || (nativeState != nil && time.Now().Before(nativeState.expires)) {
+			a.remoteLogoAccessSeq++
+			a.remoteLogoLastUsed[cacheKey] = a.remoteLogoAccessSeq
+			lru.touch(cacheKey)
+			return bm
+		}
 	}
 	if a.remoteLogoInFlight == nil {
 		a.remoteLogoInFlight = make(map[string]bool)
@@ -711,7 +1657,6 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 		return nil
 	}
 	logoEpoch := a.remoteLogoEpoch
-	reqCtx := a.baseContext()
 	var services ui.Services
 	if !hasDispatcher && c != nil {
 		services = c.Services()
@@ -719,12 +1664,16 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 	job := remoteLogoFetchJob{
 		app:           a,
 		client:        client,
+		originTier:    originTier,
 		logoURL:       logoURL,
 		cacheKey:      cacheKey,
 		logoEpoch:     logoEpoch,
 		reqCtx:        reqCtx,
 		hasDispatcher: hasDispatcher,
 		services:      services,
+		systemScope:   systemScope,
+		resolveProxy:  remoteLogoNativeProxyResolver,
+		nativeState:   nativeState,
 	}
 	if !defaultRemoteLogoPool.enqueue(job) {
 		return nil
@@ -778,13 +1727,15 @@ const (
 	maxPendingLogoDecodes = 512
 )
 
-// logoDecodeJob resolves one channel's built-in logo (or generated badge) away from the UI
-// thread, publishing the decoded image for getLogoBitmap to upload.
+// logoDecodeJob resolves one channel's built-in logo (or an explicitly imported
+// local custom logo) away from the UI thread, publishing the decoded image for
+// getLogoBitmap / getCustomLocalLogoBitmap to upload.
 type logoDecodeJob struct {
 	app        *app
 	resolver   *preview.LogoResolver
 	cacheKey   string
 	chName     string
+	localPath  string
 	lightTheme bool
 	epoch      uint64
 	notify     bool
@@ -835,13 +1786,17 @@ func (p *logoDecodePool) runWorker(first logoDecodeJob) {
 	}
 }
 
-// executeLogoDecode resolves one logo on a worker. ResolveOrGenerateBadge indexes the logo
-// directories on first use (on this worker, never the UI thread), prefers an on-disk asset,
-// and falls back to the generated station badge the settings describe.
+// executeLogoDecode resolves one on-disk logo on a worker (APTV Ch. 13.5).
+// ResolveImage indexes the logo directories on first use (on this worker, never
+// the UI thread) and returns only real station/custom PNGs without fabricating
+// synthetic placeholder badges. When job.localPath is set, it decodes that
+// validated custom logo file directly without consulting the built-in resolver.
 func executeLogoDecode(job logoDecodeJob) {
 	a := job.app
-	resolver := job.resolver
-	if a == nil || resolver == nil || a.isShuttingDown() {
+	if a == nil || a.isShuttingDown() {
+		return
+	}
+	if job.localPath == "" && job.resolver == nil {
 		return
 	}
 	extra := a.pagesExtra()
@@ -851,13 +1806,137 @@ func executeLogoDecode(job logoDecodeJob) {
 	if stale {
 		return
 	}
-	img, _ := resolver.ResolveOrGenerateBadge(job.chName, job.lightTheme)
-	extra.finishLogoDecode(job.cacheKey, job.epoch, img)
+	var img image.Image
+	if job.localPath != "" {
+		// Lstat refuses symlinks so an attacker cannot plant a symlink inside customLogosDir
+		// pointing outside it.
+		if fi, err := os.Lstat(job.localPath); err == nil && fi.Mode().IsRegular() {
+			img, _ = preview.DecodeLogoAtPath(job.localPath)
+		}
+	} else {
+		img, _ = job.resolver.ResolveImage(job.chName, job.lightTheme)
+	}
+	var res decodedLogoResult
+	if img != nil {
+		img = trimTransparentLogoMargins(img)
+		img = downscaleRemoteLogo(img, maxRemoteLogoDisplayDimension)
+		res.img = img
+		res.lightAdapted, res.darkAdapted = adaptExposedTransparentLogoInks(img)
+	}
+	extra.finishLogoDecode(job.cacheKey, job.epoch, res)
 	if !job.notify || a.isShuttingDown() {
 		return
 	}
-	// Repaint the main window so getLogoBitmap promotes the decoded image to a bitmap.
-	a.dispatchTo(winScopeMain, func() {})
+	// Repaint both main and player windows so getLogoBitmap promotes the decoded image.
+	a.dispatchTo(winScopeMain|winScopePlayer, func() {})
+}
+
+// validateCustomLocalLogoPath validates that raw is an absolute PNG path directly inside
+// customLogosDir (without any filesystem I/O on the UI thread) so untrusted playlists
+// cannot trick the app into reading arbitrary local files.
+func validateCustomLocalLogoPath(raw string) (string, bool) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "", false
+	}
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return "", false
+	}
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	dir, err := customLogosDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return "", false
+	}
+	cleanDir := filepath.Clean(dir)
+	cleanPath := filepath.Clean(p)
+	rel, err := filepath.Rel(cleanDir, cleanPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	if strings.ContainsAny(rel, `/\`) {
+		return "", false
+	}
+	if !strings.HasSuffix(strings.ToLower(rel), ".png") {
+		return "", false
+	}
+	return cleanPath, true
+}
+
+// getCustomLocalLogoBitmap serves an explicitly imported local custom logo PNG under
+// customLogosDir via the async logo decode pool. It intentionally bypasses
+// useBuiltinLogo and per-config HideBuiltinLogo so user-imported channel logos stay
+// visible even when built-in logos are turned off.
+func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
+	cleanPath, ok := validateCustomLocalLogoPath(rawPath)
+	if !ok {
+		return nil
+	}
+	cacheKey := "local:" + cleanPath
+	if a.logoBitmaps == nil {
+		a.logoBitmaps = make(map[string]*ui.Bitmap)
+	}
+	extra := a.pagesExtra()
+	if bm, exists := a.logoBitmaps[cacheKey]; exists {
+		extra.logoLRU.touch(cacheKey)
+		return bm
+	}
+	if res, ok := extra.takeLogoDecoded(cacheKey); ok && res.img != nil {
+		return a.storeLogoBitmapWithAdapted(cacheKey, res.img, res.lightAdapted, res.darkAdapted)
+	}
+	if extra.logoDecodeMissedAt(cacheKey) {
+		extra.logoLRU.evictWith(a.logoBitmaps, 256, deleteLogoAdaptedBitmap)
+		a.logoBitmaps[cacheKey] = nil
+		extra.logoLRU.touch(cacheKey)
+		return nil
+	}
+	if a.isShuttingDown() {
+		return nil
+	}
+	extra.logoDecodeMu.Lock()
+	epoch := extra.logoDecodeEpoch
+	extra.logoDecodeMu.Unlock()
+	if extra.beginLogoDecode(cacheKey, epoch) {
+		if !defaultLogoDecodePool.enqueue(logoDecodeJob{
+			app:       a,
+			cacheKey:  cacheKey,
+			localPath: cleanPath,
+			epoch:     epoch,
+			notify:    a.hasDispatcher(),
+		}) {
+			extra.logoDecodeMu.Lock()
+			if extra.logoDecodeEpoch == epoch {
+				delete(extra.logoDecodePending, cacheKey)
+			}
+			extra.logoDecodeMu.Unlock()
+		}
+	}
+	return nil
+}
+
+// resolveChannelLogoBitmap resolves a channel's logo in APTV priority order:
+// 1) remote tvg-logo URL (if http/https),
+// 2) explicitly imported local custom PNG under customLogosDir (always honored even when built-in logos are disabled),
+// 3) real on-disk built-in or custom PNG (respecting useBuiltinLogo and per-config HideBuiltinLogo).
+// Returns nil when the channel has no real logo asset.
+func (a *app) resolveChannelLogoBitmap(c *ui.Context, cfg *model.Config, ch model.Channel, chName string, lightTheme bool) *ui.Bitmap {
+	if ch != nil {
+		if logoVal := strings.TrimSpace(ch[model.KeyTvgLogo]); logoVal != "" {
+			lower := strings.ToLower(logoVal)
+			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+				if a.isLiveUI() {
+					if bm := a.getRemoteLogoBitmapWithContext(c, cfg, ch, logoVal); bm != nil {
+						return bm
+					}
+				}
+			} else if bm := a.getCustomLocalLogoBitmap(logoVal); bm != nil {
+				return bm
+			}
+		}
+	}
+	return a.getLogoBitmapForConfig(cfg, chName, lightTheme)
 }
 
 func (a *app) getLogoBitmapForConfig(cfg *model.Config, chName string, lightTheme bool) *ui.Bitmap {
@@ -889,8 +1968,8 @@ func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 		return bm
 	}
 	// A worker may have decoded this logo since the last frame.
-	if img := extra.takeLogoDecoded(cacheKey); img != nil {
-		return a.storeLogoBitmap(cacheKey, img)
+	if res, ok := extra.takeLogoDecoded(cacheKey); ok && res.img != nil {
+		return a.storeLogoBitmapWithAdapted(cacheKey, res.img, res.lightAdapted, res.darkAdapted)
 	}
 	// GetCachedImage is the non-blocking render-path lookup: it answers from the published
 	// index and the decoded cache only, never touching the disk.
@@ -898,7 +1977,7 @@ func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 		return a.storeLogoBitmap(cacheKey, img)
 	}
 	if extra.logoDecodeMissedAt(cacheKey) && a.logoResolver.IsIndexed() {
-		extra.logoLRU.evict(a.logoBitmaps, 256)
+		extra.logoLRU.evictWith(a.logoBitmaps, 256, deleteLogoAdaptedBitmap)
 		a.logoBitmaps[cacheKey] = nil
 		extra.logoLRU.touch(cacheKey)
 		return nil
@@ -932,14 +2011,481 @@ func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 	return nil
 }
 
-// storeLogoBitmap caches a decoded logo image as a GPU bitmap under the bounded per-name LRU.
+// storeLogoBitmap caches a decoded logo image as a GPU bitmap under the bounded per-name LRU,
+// computing theme-adapted ink variants synchronously for direct callers/unit tests.
 func (a *app) storeLogoBitmap(cacheKey string, img image.Image) *ui.Bitmap {
+	lightAdapted, darkAdapted := adaptExposedTransparentLogoInks(img)
+	return a.storeLogoBitmapWithAdapted(cacheKey, img, lightAdapted, darkAdapted)
+}
+
+// storeLogoBitmapWithAdapted caches a worker-decoded logo bitmap and registers its precomputed
+// light/dark ink-adapted variants so the UI thread only performs GPU bitmap upload and map inserts.
+func (a *app) storeLogoBitmapWithAdapted(cacheKey string, img, lightAdapted, darkAdapted image.Image) *ui.Bitmap {
 	extra := a.pagesExtra()
-	extra.logoLRU.evict(a.logoBitmaps, 256)
+	if prev := a.logoBitmaps[cacheKey]; prev != nil {
+		deleteLogoAdaptedBitmap(prev)
+	}
+	extra.logoLRU.evictWith(a.logoBitmaps, 256, deleteLogoAdaptedBitmap)
 	bm := ui.NewBitmap(img)
+	recordLogoBitmapTonePrecomputed(bm, lightAdapted, darkAdapted)
 	a.logoBitmaps[cacheKey] = bm
 	extra.logoLRU.touch(cacheKey)
 	return bm
+}
+
+var (
+	logoToneMu       sync.RWMutex
+	logoLightAdapted = make(map[*ui.Bitmap]*ui.Bitmap)
+	logoDarkAdapted  = make(map[*ui.Bitmap]*ui.Bitmap)
+)
+
+// clearLogoAdaptedBitmaps releases every cached theme-adapted logo bitmap.
+func clearLogoAdaptedBitmaps() {
+	logoToneMu.Lock()
+	clear(logoLightAdapted)
+	clear(logoDarkAdapted)
+	logoToneMu.Unlock()
+}
+
+// deleteLogoAdaptedBitmap removes any cached theme-adapted variants for bm.
+func deleteLogoAdaptedBitmap(bm *ui.Bitmap) {
+	if bm == nil {
+		return
+	}
+	logoToneMu.Lock()
+	delete(logoLightAdapted, bm)
+	delete(logoDarkAdapted, bm)
+	logoToneMu.Unlock()
+}
+
+func recordLogoBitmapTone(bm *ui.Bitmap, img image.Image) {
+	if bm == nil || img == nil {
+		return
+	}
+	lightAdapted, darkAdapted := adaptExposedTransparentLogoInks(img)
+	recordLogoBitmapTonePrecomputed(bm, lightAdapted, darkAdapted)
+}
+
+func recordLogoBitmapTonePrecomputed(bm *ui.Bitmap, lightAdapted, darkAdapted image.Image) {
+	if bm == nil || (lightAdapted == nil && darkAdapted == nil) {
+		return
+	}
+	var lightBm, darkBm *ui.Bitmap
+	if lightAdapted != nil {
+		lightBm = ui.NewBitmap(lightAdapted)
+	}
+	if darkAdapted != nil {
+		darkBm = ui.NewBitmap(darkAdapted)
+	}
+	if lightBm == nil && darkBm == nil {
+		return
+	}
+	logoToneMu.Lock()
+	if len(logoLightAdapted)+len(logoDarkAdapted) >= 1536 {
+		clear(logoLightAdapted)
+		clear(logoDarkAdapted)
+	}
+	if lightBm != nil {
+		logoLightAdapted[bm] = lightBm
+	}
+	if darkBm != nil {
+		logoDarkAdapted[bm] = darkBm
+	}
+	logoToneMu.Unlock()
+}
+
+// logoBitmapForSurface returns the theme-adapted logo bitmap when transparent-background
+// low-contrast lettering (e.g. white or silver station names beside a colorful emblem on
+// Light mode, or black station names on Dark mode) was remapped for legibility.
+func logoBitmapForSurface(bm *ui.Bitmap, lightSurface bool) *ui.Bitmap {
+	if bm == nil {
+		return nil
+	}
+	logoToneMu.RLock()
+	var adapted *ui.Bitmap
+	if lightSurface {
+		adapted = logoLightAdapted[bm]
+	} else {
+		adapted = logoDarkAdapted[bm]
+	}
+	logoToneMu.RUnlock()
+	if adapted != nil {
+		return adapted
+	}
+	return bm
+}
+
+type logoInkAnalysis struct {
+	w, h             int
+	pix              []uint8
+	lumaArr          []float32
+	chromaArr        []float32
+	alphaArr         []uint8
+	transparentCount int
+}
+
+// analyzeExposedTransparentLogo extracts straight RGBA bytes, luma, chroma, and alpha once so
+// both light-surface and dark-surface ink adaptation can reuse the same pixel analysis.
+// Opaque images and images with <8% transparent pixels return nil without allocating pixel arrays
+// on the *image.RGBA / *image.NRGBA fast paths.
+func analyzeExposedTransparentLogo(src image.Image) *logoInkAnalysis {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	if o, ok := src.(interface{ Opaque() bool }); ok && o.Opaque() {
+		return nil
+	}
+	n := w * h
+
+	// Fast alpha pre-check for *image.RGBA and *image.NRGBA avoids allocating ~13*n bytes when
+	// an image has fewer than 8% transparent pixels.
+	switch im := src.(type) {
+	case *image.RGBA:
+		transparentCount := 0
+		for y := 0; y < h; y++ {
+			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
+			xStart := (b.Min.X - im.Rect.Min.X) * 4
+			for x := 0; x < w; x++ {
+				if im.Pix[rowOff+xStart+x*4+3] < 36 {
+					transparentCount++
+				}
+			}
+		}
+		if float64(transparentCount)/float64(n) < 0.08 {
+			return nil
+		}
+		pix := make([]uint8, n*4)
+		lumaArr := make([]float32, n)
+		chromaArr := make([]float32, n)
+		alphaArr := make([]uint8, n)
+		const inv255 = 1.0 / 255.0
+		for y := 0; y < h; y++ {
+			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
+			xStart := (b.Min.X - im.Rect.Min.X) * 4
+			rowIdx := y * w
+			for x := 0; x < w; x++ {
+				idx := rowIdx + x
+				sOff := rowOff + xStart + x*4
+				a8 := im.Pix[sOff+3]
+				alphaArr[idx] = a8
+				if a8 == 0 {
+					continue
+				}
+				r8 := im.Pix[sOff+0]
+				g8 := im.Pix[sOff+1]
+				b8 := im.Pix[sOff+2]
+				var rf, gf, bf float64
+				if a8 == 255 {
+					rf = float64(r8) * inv255
+					gf = float64(g8) * inv255
+					bf = float64(b8) * inv255
+					dOff := idx * 4
+					pix[dOff+0] = r8
+					pix[dOff+1] = g8
+					pix[dOff+2] = b8
+					pix[dOff+3] = 255
+				} else {
+					invA := 1.0 / float64(a8)
+					rf = float64(r8) * invA
+					gf = float64(g8) * invA
+					bf = float64(b8) * invA
+					dOff := idx * 4
+					pix[dOff+0] = clampLogoByte(rf)
+					pix[dOff+1] = clampLogoByte(gf)
+					pix[dOff+2] = clampLogoByte(bf)
+					pix[dOff+3] = a8
+				}
+				mx := max(rf, max(gf, bf))
+				mn := min(rf, min(gf, bf))
+				chromaArr[idx] = float32(mx - mn)
+				lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
+			}
+		}
+		return &logoInkAnalysis{
+			w:                w,
+			h:                h,
+			pix:              pix,
+			lumaArr:          lumaArr,
+			chromaArr:        chromaArr,
+			alphaArr:         alphaArr,
+			transparentCount: transparentCount,
+		}
+	case *image.NRGBA:
+		transparentCount := 0
+		for y := 0; y < h; y++ {
+			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
+			xStart := (b.Min.X - im.Rect.Min.X) * 4
+			for x := 0; x < w; x++ {
+				if im.Pix[rowOff+xStart+x*4+3] < 36 {
+					transparentCount++
+				}
+			}
+		}
+		if float64(transparentCount)/float64(n) < 0.08 {
+			return nil
+		}
+		pix := make([]uint8, n*4)
+		lumaArr := make([]float32, n)
+		chromaArr := make([]float32, n)
+		alphaArr := make([]uint8, n)
+		const inv255 = 1.0 / 255.0
+		for y := 0; y < h; y++ {
+			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
+			xStart := (b.Min.X - im.Rect.Min.X) * 4
+			rowIdx := y * w
+			for x := 0; x < w; x++ {
+				idx := rowIdx + x
+				sOff := rowOff + xStart + x*4
+				a8 := im.Pix[sOff+3]
+				alphaArr[idx] = a8
+				if a8 == 0 {
+					continue
+				}
+				r8 := im.Pix[sOff+0]
+				g8 := im.Pix[sOff+1]
+				b8 := im.Pix[sOff+2]
+				dOff := idx * 4
+				pix[dOff+0] = r8
+				pix[dOff+1] = g8
+				pix[dOff+2] = b8
+				pix[dOff+3] = a8
+				rf := float64(r8) * inv255
+				gf := float64(g8) * inv255
+				bf := float64(b8) * inv255
+				mx := max(rf, max(gf, bf))
+				mn := min(rf, min(gf, bf))
+				chromaArr[idx] = float32(mx - mn)
+				lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
+			}
+		}
+		return &logoInkAnalysis{
+			w:                w,
+			h:                h,
+			pix:              pix,
+			lumaArr:          lumaArr,
+			chromaArr:        chromaArr,
+			alphaArr:         alphaArr,
+			transparentCount: transparentCount,
+		}
+	}
+
+	pix := make([]uint8, n*4)
+	lumaArr := make([]float32, n)
+	chromaArr := make([]float32, n)
+	alphaArr := make([]uint8, n)
+	transparentCount := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := y*w + x
+			r16, g16, b16, a16 := src.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			a8 := uint8(a16 >> 8)
+			alphaArr[idx] = a8
+			if a16 == 0 {
+				transparentCount++
+				continue
+			}
+			if a8 < 36 {
+				transparentCount++
+			}
+			af := float64(a16)
+			rf := float64(r16) / af
+			gf := float64(g16) / af
+			bf := float64(b16) / af
+			off := idx * 4
+			pix[off+0] = clampLogoByte(rf)
+			pix[off+1] = clampLogoByte(gf)
+			pix[off+2] = clampLogoByte(bf)
+			pix[off+3] = a8
+			mx := max(rf, max(gf, bf))
+			mn := min(rf, min(gf, bf))
+			chromaArr[idx] = float32(mx - mn)
+			lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
+		}
+	}
+	// Opaque avatars/photos do not have a transparent canvas to blend into.
+	if float64(transparentCount)/float64(n) < 0.08 {
+		return nil
+	}
+	return &logoInkAnalysis{
+		w:                w,
+		h:                h,
+		pix:              pix,
+		lumaArr:          lumaArr,
+		chromaArr:        chromaArr,
+		alphaArr:         alphaArr,
+		transparentCount: transparentCount,
+	}
+}
+
+func adaptAnalyzedLogoInk(an *logoInkAnalysis, toDark bool) image.Image {
+	if an == nil {
+		return nil
+	}
+	w, h := an.w, an.h
+	n := w * h
+	alphaArr := an.alphaArr
+	lumaArr := an.lumaArr
+	chromaArr := an.chromaArr
+
+	isCandidate := func(idx int) bool {
+		if alphaArr[idx] == 0 {
+			return false
+		}
+		l := lumaArr[idx]
+		ch := chromaArr[idx]
+		if toDark {
+			return l > 0.50 && (ch < 0.22 || (l > 0.78 && ch < 0.30))
+		}
+		return l < 0.46 && (ch < 0.22 || (l < 0.22 && ch < 0.30))
+	}
+
+	// Flood-fill from transparent background pixels ONLY through low-contrast candidate pixels.
+	// Any opaque colored emblem acts as a wall, protecting white/black details inside the emblem.
+	visited := make([]uint8, n) // 1 = transparent seed, 2 = exposed low-contrast ink
+	queue := make([]int, 0, an.transparentCount/2+64)
+	for i := 0; i < n; i++ {
+		if alphaArr[i] < 36 {
+			visited[i] = 1
+			queue = append(queue, i)
+		}
+	}
+	// Also seed exposed canvas edges if a candidate glyph touches the trimmed image border.
+	for x := 0; x < w; x++ {
+		idxTop := x
+		if visited[idxTop] == 0 && isCandidate(idxTop) {
+			visited[idxTop] = 2
+			queue = append(queue, idxTop)
+		}
+		idxBot := (h-1)*w + x
+		if visited[idxBot] == 0 && isCandidate(idxBot) {
+			visited[idxBot] = 2
+			queue = append(queue, idxBot)
+		}
+	}
+	for y := 1; y < h-1; y++ {
+		idxLeft := y * w
+		if visited[idxLeft] == 0 && isCandidate(idxLeft) {
+			visited[idxLeft] = 2
+			queue = append(queue, idxLeft)
+		}
+		idxRight := y*w + (w - 1)
+		if visited[idxRight] == 0 && isCandidate(idxRight) {
+			visited[idxRight] = 2
+			queue = append(queue, idxRight)
+		}
+	}
+
+	exposedVisible := 0
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		if visited[cur] == 2 && alphaArr[cur] >= 48 {
+			exposedVisible++
+		}
+		cx := cur % w
+		cy := cur / w
+		if cx > 0 {
+			ni := cur - 1
+			if visited[ni] == 0 && isCandidate(ni) {
+				visited[ni] = 2
+				queue = append(queue, ni)
+			}
+		}
+		if cx+1 < w {
+			ni := cur + 1
+			if visited[ni] == 0 && isCandidate(ni) {
+				visited[ni] = 2
+				queue = append(queue, ni)
+			}
+		}
+		if cy > 0 {
+			ni := cur - w
+			if visited[ni] == 0 && isCandidate(ni) {
+				visited[ni] = 2
+				queue = append(queue, ni)
+			}
+		}
+		if cy+1 < h {
+			ni := cur + w
+			if visited[ni] == 0 && isCandidate(ni) {
+				visited[ni] = 2
+				queue = append(queue, ni)
+			}
+		}
+	}
+	// Require at least a few real exposed pixels so tiny anti-aliasing specks don't trigger a copy.
+	if exposedVisible < 8 {
+		return nil
+	}
+
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	copy(out.Pix, an.pix)
+	const inv255 = 1.0 / 255.0
+	for i := 0; i < n; i++ {
+		if visited[i] != 2 {
+			continue
+		}
+		off := i * 4
+		rf := float64(an.pix[off+0]) * inv255
+		gf := float64(an.pix[off+1]) * inv255
+		bf := float64(an.pix[off+2]) * inv255
+		luma := float64(lumaArr[i])
+		ch := float64(chromaArr[i])
+		wChroma := 1.0
+		if ch > 0.14 {
+			wChroma = max(0.0, (0.30-ch)/0.16)
+		}
+		var target float64
+		if toDark {
+			// Map white/silver (0.50..1.0) cleanly onto crisp dark charcoal (0.14..0.34).
+			target = 0.14 + (1.0-luma)*0.40
+		} else {
+			// Map black/dark-grey (0.0..0.46) cleanly onto crisp off-white (0.76..0.94).
+			target = 0.94 - luma*0.38
+		}
+		out.Pix[off+0] = clampLogoByte(rf*(1-wChroma) + target*wChroma)
+		out.Pix[off+1] = clampLogoByte(gf*(1-wChroma) + target*wChroma)
+		out.Pix[off+2] = clampLogoByte(bf*(1-wChroma) + target*wChroma)
+	}
+	return out
+}
+
+// adaptExposedTransparentLogoInks computes both the light-surface (toDark=true) and dark-surface
+// (toDark=false) exposed-ink adapted logo variants in one shared pixel analysis pass, returning
+// (nil, nil) immediately when src is opaque or <8% transparent.
+func adaptExposedTransparentLogoInks(src image.Image) (lightImg, darkImg image.Image) {
+	an := analyzeExposedTransparentLogo(src)
+	if an == nil {
+		return nil, nil
+	}
+	return adaptAnalyzedLogoInk(an, true), adaptAnalyzedLogoInk(an, false)
+}
+
+// adaptExposedTransparentLogoInk uses a transparent-background flood fill to locate ONLY
+// low-contrast achromatic strokes exposed to the transparent canvas (such as white or pale-grey
+// channel names next to a colorful emblem on Light mode, or dark channel names on Dark mode).
+// Colored brand marks block the flood fill so interior details (such as a white glyph inside a
+// solid blue badge) stay completely untouched, and opaque photos return nil immediately.
+func adaptExposedTransparentLogoInk(src image.Image, toDark bool) image.Image {
+	an := analyzeExposedTransparentLogo(src)
+	if an == nil {
+		return nil
+	}
+	return adaptAnalyzedLogoInk(an, toDark)
+}
+
+func clampLogoByte(v float64) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	return uint8(v*255 + 0.5)
 }
 
 const autoRefreshPreviewMaxAge = 30 * time.Minute
@@ -997,6 +2543,9 @@ func (a *app) applyCustomLogoFile(path, channelName string) (string, error) {
 	// results of decodes started against the old index must not paint over the reloaded one.
 	if a.logoResolver != nil {
 		a.logoResolver.Reload()
+	}
+	for _, bm := range a.logoBitmaps {
+		deleteLogoAdaptedBitmap(bm)
 	}
 	a.logoBitmaps = make(map[string]*ui.Bitmap)
 	extra := a.pagesExtra()
@@ -1115,7 +2664,7 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 func (a *app) renderChannelLogoImportButton(c *ui.Context) {
 	btn := action.Button(c.Key("ch-logo-import"), a.locText("导入本地台标..."), action.ButtonProps{
 		Variant: action.Default,
-		Size:    theme.Small,
+		Size:    theme.Middle,
 	})
 	btn.Tooltip(a.locText("从本地选择 png、jpg、jpeg 或 webp 图片，复制到内置台标目录"))
 	if btn.Clicked() {
@@ -1148,25 +2697,59 @@ func (a *app) requestChannelPreviewAndLatency(cfg *model.Config, ch model.Channe
 	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch), forcePreview, forcePreview)
 }
 
+// requestChannelLatencyOnlyKeyed schedules only a non-blocking latency probe (never an FFmpeg
+// thumbnail capture) for views that display latency badges without thumbnails (such as 简洁 Simple
+// view) or manual refresh when preview thumbnails are disabled in Settings.
+func (a *app) requestChannelLatencyOnlyKeyed(cfg *model.Config, ch model.Channel, key string, force bool) {
+	a.requestChannelProbeKeyed(cfg, ch, key, false, false, false, force)
+}
+
 // requestChannelPreviewAndLatencyKeyed is requestChannelPreviewAndLatency with the caller's probe
 // cache key, so a card render never rebuilds the same SHA-256 key twice. Every cache check runs
 // before the header and proxy resolution the request needs: a card whose preview and latency are
 // already known (or whose capture is already queued or cooling down) costs no hashing, no
 // settings scan and no UI-thread disk read (Perf #7).
 func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.Channel, key string, forcePreview, showToast bool) {
+	a.requestChannelProbeKeyed(cfg, ch, key, true, forcePreview, showToast, forcePreview)
+}
+
+var (
+	channelErrorURL      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s"'<>\x60]+`)
+	channelErrorUserinfo = regexp.MustCompile(`(^|[\s"'(<\[])[^@:/?#\s"'<>]+:[^/?#\s"'<>]+@`)
+	channelErrorSecret   = regexp.MustCompile(`(?i)(^|[?&;\s"'(<\[])(token|password|pass|pwd|key|apikey|api_key|auth|sig|secret)=[^&#;\s"'<>]*`)
+)
+
+// scrubChannelErrorCredentials keeps the diagnostic while hiding URLs and
+// credential fragments printed by FFmpeg or the proxy setup.
+func scrubChannelErrorCredentials(detail string) string {
+	detail = channelErrorURL.ReplaceAllString(detail, "[URL]")
+	detail = channelErrorUserinfo.ReplaceAllString(detail, "${1}***@")
+	return channelErrorSecret.ReplaceAllString(detail, "${1}${2}=***")
+}
+
+func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key string, allowPreview, forcePreview, showToast, forceLatency bool) {
 	if a.previewMgr == nil || ch.URL() == "" {
 		return
 	}
 	if key == "" {
 		key = a.channelProbeCacheKey(cfg, ch)
 	}
-	needThumb := (a.settings.showPreview || forcePreview) && (cfg == nil || !cfg.NoPreview)
+	needThumb := allowPreview && (a.settings.showPreview || forcePreview) && (cfg == nil || !cfg.NoPreview)
 	needRefresh := false
 	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
 	if needThumb && !forcePreview {
 		if _, ok := a.previewMgr.GetMemoryThumbnail(key); ok {
 			needThumb = false
-			if cfg != nil && cfg.AutoRefreshPreview && !a.previewPaused && a.previewMgr.IsThumbnailStale(key, autoRefreshPreviewMaxAge) {
+			// A refresh only makes sense once this key's previous capture has settled:
+			// a queued/running job, or the cooldown after a failure, already owns the
+			// answer, so asking again this frame cannot change it (BUG-083a).
+			//
+			// IsMemoryThumbnailStale, not IsThumbnailStale: the latter falls through to the
+			// disk mirror (taking diskMu) and then to os.Stat when the key is not resident,
+			// all on the UI render thread. This branch has just seen the key in memory, but
+			// an LRU eviction between the two locks would send it down that path every frame.
+			if !thumbBusy && cfg != nil && cfg.AutoRefreshPreview && !a.previewPaused &&
+				a.previewMgr.IsMemoryThumbnailStale(key, autoRefreshPreviewMaxAge) {
 				needRefresh = true
 			}
 		} else if thumbBusy {
@@ -1176,7 +2759,7 @@ func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.C
 		}
 	}
 	needLatency := a.settings.showDelay && (cfg == nil || !cfg.HideDelay)
-	if needLatency && !forcePreview && latBusy {
+	if needLatency && !forceLatency && latBusy {
 		needLatency = false
 	}
 	if !needThumb && !needRefresh && !needLatency {
@@ -1192,7 +2775,7 @@ func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.C
 		proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 		if proxyErr != nil {
 			if showToast {
-				a.setNotice(a.locText("刷新预览图失败：")+proxyErr.Error(), true)
+				a.setNotice(a.locText("刷新预览图失败：")+scrubChannelErrorCredentials(proxyErr.Error()), true)
 			}
 		} else {
 			a.previewMgr.RequestThumbnail(a.baseContext(), preview.ThumbnailRequest{
@@ -1217,7 +2800,7 @@ func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.C
 							a.setNotice(a.locText("已刷新频道预览图"), false)
 						}
 					} else if showToast && res.Err != nil {
-						a.setNotice(a.locText("刷新预览图失败：")+res.Err.Error(), true)
+						a.setNotice(a.locText("刷新预览图失败：")+scrubChannelErrorCredentials(res.Err.Error()), true)
 					}
 				})
 			})
@@ -1225,21 +2808,21 @@ func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.C
 	} else if needRefresh {
 		proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 		if proxyErr == nil {
-			client, clientErr := a.httpClientForChannel(cfg, ch)
-			if clientErr == nil {
-				disableSysProxy := a.disableSystemProxyForChannel(cfg, ch)
-				a.previewMgr.RequestRefresh(key, ch.URL(), ua, hdrs, client, proxyURL, disableSysProxy, a.settings.rtspOverTCP, func(refreshedKey string) {
-					a.dispatchTo(winScopeMain, func() {
-						if a.thumbBitmapGen != bmGen {
-							return
-						}
-						delete(a.thumbBitmaps, refreshedKey)
-						if img, ok := a.previewMgr.GetMemoryThumbnail(refreshedKey); ok && img != nil {
-							_ = a.getThumbBitmap(refreshedKey, img)
-						}
-					})
+			disableSysProxy := a.disableSystemProxyForChannel(cfg, ch)
+			// RequestRefresh builds its own transport from proxyURL and ignores client
+			// (it opens with `_ = client`), so resolving a pooled *http.Client here only
+			// allocated a proxy config per frame for a value nothing reads (BUG-083b).
+			a.previewMgr.RequestRefresh(key, ch.URL(), ua, hdrs, nil, proxyURL, disableSysProxy, a.settings.rtspOverTCP, func(refreshedKey string) {
+				a.dispatchTo(winScopeMain, func() {
+					if a.thumbBitmapGen != bmGen {
+						return
+					}
+					delete(a.thumbBitmaps, refreshedKey)
+					if img, ok := a.previewMgr.GetMemoryThumbnail(refreshedKey); ok && img != nil {
+						_ = a.getThumbBitmap(refreshedKey, img)
+					}
 				})
-			}
+			})
 		}
 	}
 	if needLatency {
@@ -1551,6 +3134,9 @@ func (a *app) runExportSelectedChannelsM3U(ctx context.Context, requests *app, w
 		dialog = dialogs[0]
 	}
 	go func() {
+		if requests != nil {
+			defer requests.closePooledProxyClients(true)
+		}
 		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
 			return
@@ -1764,7 +3350,7 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	}
 	removed := before - len(next)
 	if removed == 0 && deleted == 0 {
-		clear(a.batchSelected)
+		a.clearBatchSelection()
 		if len(a.favorites) == 0 {
 			a.batchSelectMode = false
 		}
@@ -1773,7 +3359,7 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	a.favorites = next
 	a.rebuildFavoriteIndex()
 	a.favoritesRev++
-	clear(a.batchSelected)
+	a.clearBatchSelection()
 	if len(a.favorites) == 0 {
 		a.batchSelectMode = false
 	}
@@ -1801,7 +3387,7 @@ func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int)
 		return false
 	}
 	for i := range listed {
-		if listed[i].Key() != a.favorites[i].Key {
+		if itemSelectionID(listed[i], true) != a.favorites[i].Key {
 			return false
 		}
 	}
@@ -2014,9 +3600,8 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 // the play buttons and checkboxes of a cell update the same Selection (channelGridToggle), so
 // the two never disagree. It returns nil, leaving the grid without multi-selection, otherwise.
 //
-// The Selection is kept on pagesExtraState while a.batchSelected keeps the same fingerprint, so
-// a 60fps repaint reuses it instead of allocating a map and walking every listed channel again
-// (Perf #7).
+// Unchanged selection and projection revisions let repaint frames reuse the
+// Selection without allocating a map or walking the listed channels.
 func (a *app) beginChannelGridSelection(gs *ui.GridState, items []model.Channel, isFavList, enabled bool) *ui.Selection[string] {
 	if gs == nil {
 		return nil
@@ -2029,8 +3614,13 @@ func (a *app) beginChannelGridSelection(gs *ui.GridState, items []model.Channel,
 		}
 		return nil
 	}
-	sig := a.batchSelectedSignature()
-	if cached, ok := extra.gridSelections[gs]; ok && cached.sel != nil && cached.sig == sig {
+	projRev := extra.homeProj.rev
+	if isFavList {
+		projRev = extra.favProj.rev
+	}
+	if cached, ok := extra.gridSelections[gs]; ok && cached.sel != nil &&
+		cached.selectionRev == a.batchSelectionRev && cached.projRev == projRev &&
+		cached.count == len(items) && cached.selected == len(a.batchSelected) {
 		gs.Selection = cached.sel
 		return cached.sel
 	}
@@ -2047,7 +3637,9 @@ func (a *app) beginChannelGridSelection(gs *ui.GridState, items []model.Channel,
 	if extra.gridSelections == nil {
 		extra.gridSelections = make(map[*ui.GridState]pagesGridSelectionCache)
 	}
-	extra.gridSelections[gs] = pagesGridSelectionCache{sel: sel, sig: sig}
+	extra.gridSelections[gs] = pagesGridSelectionCache{
+		sel: sel, selectionRev: a.batchSelectionRev, projRev: projRev, count: len(items), selected: len(a.batchSelected),
+	}
 	return sel
 }
 
@@ -2058,22 +3650,21 @@ func (a *app) applyChannelGridSelection(sel *ui.Selection[string], gs *ui.GridSt
 	if sel == nil {
 		return
 	}
-	if a.batchSelected == nil {
-		a.batchSelected = make(map[string]bool)
-	}
 	for i := range items {
 		eid := itemSelectionID(items[i], isFavList)
 		if key, ok := gs.Key(i).(string); ok && sel.Has(key) {
-			a.batchSelected[eid] = true
+			a.setBatchSelected(eid, true)
 		} else {
-			delete(a.batchSelected, eid)
+			a.setBatchSelected(eid, false)
 		}
 	}
-	// The grid's selection is current now; remember the matching fingerprint so the next
+	// The grid's selection is current now; remember the matching revision so the next
 	// frame can keep reusing this Selection instead of rebuilding it.
 	extra := a.pagesExtra()
 	if cached, ok := extra.gridSelections[gs]; ok && cached.sel == sel {
-		cached.sig = a.batchSelectedSignature()
+		cached.selectionRev = a.batchSelectionRev
+		cached.count = len(items)
+		cached.selected = len(a.batchSelected)
 		extra.gridSelections[gs] = cached
 	}
 }
@@ -2119,10 +3710,7 @@ func (a *app) toggleChannelGridSelection(sel *ui.Selection[string], gs *ui.GridS
 	if channelGridToggle(sel, gs, i) {
 		return
 	}
-	if a.batchSelected == nil {
-		a.batchSelected = make(map[string]bool)
-	}
-	a.batchSelected[eid] = !a.batchSelected[eid]
+	a.setBatchSelected(eid, !a.batchSelected[eid])
 }
 
 // setChannelGridSelection chooses or unchoses listed item i of a batch selection.
@@ -2130,22 +3718,21 @@ func (a *app) setChannelGridSelection(sel *ui.Selection[string], gs *ui.GridStat
 	if channelGridSet(sel, gs, i, on) {
 		return
 	}
-	if a.batchSelected == nil {
-		a.batchSelected = make(map[string]bool)
-	}
-	if on {
-		a.batchSelected[eid] = true
-	} else {
-		delete(a.batchSelected, eid)
-	}
+	a.setBatchSelected(eid, on)
 }
 
 // dragOrderGuard snapshots the rendered item ID order when a primary pointer press starts
 // over a reorderable grid/list so a mid-drag refresh, insertion, deletion, or external
 // reorder cannot cause MyGo's index-based Reorder callback to move the wrong item on drop.
+// Callers passing immutable projection snapshots via setRenderedWithRev avoid cloning the
+// full ID slice on every pointer-down and verify unchanged drops in O(1).
 type dragOrderGuard struct {
 	renderedOrder []string
+	renderedRev   uint64
+	useRev        bool
 	pressOrder    []string
+	pressRev      uint64
+	pressUseRev   bool
 	hasPressOrder bool
 }
 
@@ -2160,6 +3747,18 @@ func (g *dragOrderGuard) setRendered(order []string) {
 		return
 	}
 	g.renderedOrder = order
+	g.useRev = false
+}
+
+// setRenderedWithRev registers an immutable ID slice (such as a projection's itemIDs) and
+// its monotonic revision so observe records the snapshot in O(1) with zero allocations.
+func (g *dragOrderGuard) setRenderedWithRev(order []string, rev uint64) {
+	if g == nil {
+		return
+	}
+	g.renderedOrder = order
+	g.renderedRev = rev
+	g.useRev = true
 }
 
 func (g *dragOrderGuard) observe(ev ui.InputEvent) {
@@ -2167,7 +3766,14 @@ func (g *dragOrderGuard) observe(ev ui.InputEvent) {
 		return
 	}
 	if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-		g.pressOrder = slices.Clone(g.renderedOrder)
+		if g.useRev {
+			g.pressOrder = g.renderedOrder
+			g.pressRev = g.renderedRev
+			g.pressUseRev = true
+		} else {
+			g.pressOrder = slices.Clone(g.renderedOrder)
+			g.pressUseRev = false
+		}
 		g.hasPressOrder = true
 	}
 }
@@ -2177,8 +3783,14 @@ func (g *dragOrderGuard) acceptDrop(currentOrder []string) bool {
 		return true
 	}
 	pressOrder := g.pressOrder
+	pressRev := g.pressRev
+	pressUseRev := g.pressUseRev
 	g.pressOrder = nil
 	g.hasPressOrder = false
+	if pressUseRev && g.useRev && pressRev == g.renderedRev &&
+		len(pressOrder) == len(currentOrder) && (len(pressOrder) == 0 || &pressOrder[0] == &currentOrder[0]) {
+		return true
+	}
 	return slices.Equal(pressOrder, currentOrder)
 }
 
@@ -2329,13 +3941,13 @@ func (a *app) handleChannelBatchClick(
 	i int,
 	eid string,
 	mods ui.Modifiers,
-) {
+) bool {
 	if a.pagesExtra().consumeMarqueeClickSuppress() {
 		// A drag-box selection just chose the cards under the pointer; the release click of
 		// the card it started on must not toggle that card back out.
 		*selectedID = eid
 		gs.Focus(c)
-		return
+		return false
 	}
 	if mods&ui.Shift != 0 {
 		a.applyChannelBatchShiftRange(sel, gs, pivot, items, isFavList, i)
@@ -2347,6 +3959,7 @@ func (a *app) handleChannelBatchClick(
 	}
 	*selectedID = eid
 	gs.Focus(c)
+	return true
 }
 
 // handleChannelBatchCheckbox applies a batch checkbox toggle or Shift-click range extension,
@@ -2456,9 +4069,15 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 }
 
 // refreshMissingPreviewsForActive triggers thumbnail fetches for channels in the active config without cached previews.
+// Disk-cache probing runs off the UI thread when a dispatcher is attached so clicking the action
+// never synchronously reads or decodes disk JPEG/PNG files on the UI thread.
 func (a *app) refreshMissingPreviewsForActive() {
 	cfg := a.activeConfig()
 	if cfg == nil || a.previewMgr == nil {
+		return
+	}
+	if !a.settings.showPreview {
+		a.setInfoNotice(a.locText("已在设置中关闭预览图"))
 		return
 	}
 	a.previewPaused = false
@@ -2466,25 +4085,59 @@ func (a *app) refreshMissingPreviewsForActive() {
 		a.setNotice(a.locText("当前配置已关闭预览图"), false)
 		return
 	}
-	queued := 0
-	for _, ch := range cfg.Channels {
-		if a.selectedFilter != "" && ch.Group() != a.selectedFilter {
-			continue
-		}
-		key := a.channelProbeCacheKey(cfg, ch)
-		if _, ok := a.previewMgr.GetThumbnail(key); ok {
-			continue
-		}
-		a.requestChannelPreviewAndLatencyWithToast(cfg, ch, true, false)
-		queued++
-		if queued >= 32 {
-			break
-		}
+	type missingCandidate struct {
+		ch  model.Channel
+		key string
 	}
-	if queued == 0 {
-		a.setNotice(a.locText("当前列表频道均已有预览图"), false)
+	allHaveMsg := a.locText("当前列表频道均已有预览图")
+	startedFmt := a.locText("已开始刷新 %d 个无预览频道...")
+	const maxBatch = 32
+	cfgSnap := shallowCloneConfig(cfg)
+	filter, cfgRev, netSig := a.selectedFilter, a.configRevs[cfg.ID], a.pagesProbeNetSignature()
+	probeApp := &app{settings: a.settings, userProxies: slices.Clone(a.userProxies), uaSession: a.uaSession}
+	previewMgr := a.previewMgr
+	ctx := a.baseContext()
+	findMissing := func() {
+		missing := make([]missingCandidate, 0, min(len(cfgSnap.Channels), maxBatch))
+		for _, ch := range cfgSnap.Channels {
+			if ctx.Err() != nil {
+				return
+			}
+			if filter != "" && ch.Group() != filter {
+				continue
+			}
+			key := probeApp.channelProbeCacheKey(cfgSnap, ch)
+			if _, ok := previewMgr.GetThumbnail(key); ok {
+				continue
+			}
+			missing = append(missing, missingCandidate{ch: ch, key: key})
+			if len(missing) == maxBatch {
+				break
+			}
+		}
+		a.dispatchTo(winScopeMain, func() {
+			if a.previewPaused || !a.settings.showPreview || a.selectedFilter != filter ||
+				a.activeConfigID != cfgSnap.ID || a.configRevs[cfgSnap.ID] != cfgRev || a.pagesProbeNetSignature() != netSig {
+				return
+			}
+			curCfg := a.findConfigByID(cfgSnap.ID)
+			if curCfg == nil || curCfg.NoPreview || curCfg.Rev != cfgSnap.Rev {
+				return
+			}
+			for _, cand := range missing {
+				a.requestChannelPreviewAndLatencyKeyed(curCfg, cand.ch, cand.key, true, false)
+			}
+			if len(missing) == 0 {
+				a.setNotice(allHaveMsg, false)
+			} else {
+				a.setInfoNotice(fmt.Sprintf(startedFmt, len(missing)))
+			}
+		})
+	}
+	if a.hasDispatcher() {
+		go findMissing()
 	} else {
-		a.setInfoNotice(fmt.Sprintf(a.locText("已开始刷新 %d 个无预览频道..."), queued))
+		findMissing()
 	}
 }
 
@@ -2669,6 +4322,64 @@ func (e *ChannelCategoryMutationError) Is(target error) bool {
 	return ok && t.Kind == e.Kind
 }
 
+type categoryMutationMessages struct {
+	invalidSeparator string
+	protected        string
+	notFound         string
+}
+
+// Category-specific messages without shared dictionary entries.
+var categoryMutationMessagesByLanguage = map[i18n.Lang]categoryMutationMessages{
+	i18n.LangEn:     {"Category names cannot contain commas, semicolons, quotation marks, or line breaks.", "Built-in categories cannot be renamed or deleted.", "Category not found."},
+	i18n.LangZhHant: {"分類名稱不能包含逗號、分號、引號或換行", "內建分類無法重新命名或刪除", "找不到分類"},
+	i18n.LangZhHK:   {"分類名稱不能包含逗號、分號、引號或換行", "內置分類無法重新命名或刪除", "找不到分類"},
+	i18n.LangJa:     {"カテゴリ名にコンマ、セミコロン、引用符、改行は使えません。", "組み込みカテゴリは名前の変更や削除ができません。", "カテゴリが見つかりません。"},
+	i18n.LangDe:     {"Kategorienamen dürfen keine Kommas, Semikolons, Anführungszeichen oder Zeilenumbrüche enthalten.", "Integrierte Kategorien können weder umbenannt noch gelöscht werden.", "Kategorie nicht gefunden."},
+	i18n.LangEs:     {"Los nombres de categoría no pueden contener comas, puntos y coma, comillas ni saltos de línea.", "Las categorías integradas no se pueden renombrar ni eliminar.", "Categoría no encontrada."},
+	i18n.LangPt:     {"Os nomes das categorias não podem conter vírgulas, pontos e vírgulas, aspas ou quebras de linha.", "As categorias integradas não podem ser renomeadas nem excluídas.", "Categoria não encontrada."},
+	i18n.LangRu:     {"Названия категорий не могут содержать запятые, точки с запятой, кавычки или переносы строк.", "Встроенные категории нельзя переименовывать или удалять.", "Категория не найдена."},
+	i18n.LangAr:     {"لا يجوز أن تتضمن أسماء الفئات فواصل أو فواصل منقوطة أو علامات اقتباس أو فواصل أسطر.", "لا يمكن إعادة تسمية الفئات المضمنة أو حذفها.", "لم يتم العثور على الفئة."},
+	i18n.LangTh:     {"ชื่อหมวดหมู่ต้องไม่มีเครื่องหมายจุลภาค อัฒภาค อัญประกาศ หรือการขึ้นบรรทัดใหม่", "ไม่สามารถเปลี่ยนชื่อหรือลบหมวดหมู่ที่มีมาให้ได้", "ไม่พบหมวดหมู่"},
+	i18n.LangTr:     {"Kategori adlarında virgül, noktalı virgül, tırnak işareti veya satır sonu kullanılamaz.", "Yerleşik kategoriler yeniden adlandırılamaz veya silinemez.", "Kategori bulunamadı."},
+	i18n.LangVi:     {"Tên danh mục không được chứa dấu phẩy, dấu chấm phẩy, dấu ngoặc kép hoặc dấu xuống dòng.", "Không thể đổi tên hoặc xóa danh mục tích hợp sẵn.", "Không tìm thấy danh mục."},
+}
+
+// categoryMutationErrorText renders the Category Manager's inline error line.
+func categoryMutationErrorText(lang string, err error) string {
+	if err == nil {
+		return ""
+	}
+	var ce *ChannelCategoryMutationError
+	if !errors.As(err, &ce) {
+		return i18n.T(lang, err.Error())
+	}
+	resolved := i18n.ResolveLanguage(lang)
+	if resolved == i18n.LangZhHans {
+		return ce.Error()
+	}
+	messages, ok := categoryMutationMessagesByLanguage[resolved]
+	if !ok {
+		messages = categoryMutationMessagesByLanguage[i18n.LangEn]
+	}
+	switch ce.Kind {
+	case CategoryErrEmptyName:
+		return i18n.T(lang, "请输入分类名称")
+	case CategoryErrDuplicateName:
+		return i18n.T(lang, "分类已存在")
+	case CategoryErrInvalidSeparator:
+		return messages.invalidSeparator
+	case CategoryErrProtected:
+		return messages.protected
+	case CategoryErrNotFound:
+		if ce.Category != "" {
+			return i18n.Tf(lang, "未找到「%s」", ce.Category)
+		}
+		return messages.notFound
+	default:
+		return i18n.T(lang, "错误")
+	}
+}
+
 var (
 	// ErrCategoryEmptyName is returned for a blank category name.
 	ErrCategoryEmptyName = &ChannelCategoryMutationError{Kind: CategoryErrEmptyName}
@@ -2724,7 +4435,7 @@ func (a *app) addCategoryToConfig(cfg *model.Config, name string) error {
 	return a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
 		// Re-validate on the reloaded row: a concurrent refresh may have added the same
 		// category between the caller's click and this write.
-		if slices.Contains(cp.CategoryList, name) {
+		if categoryConfigHas(cp, name) {
 			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: name}
 		}
 		cp.CategoryList = append(cp.CategoryList, name)
@@ -2757,7 +4468,7 @@ func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string)
 		if !categoryConfigHas(cp, oldName) {
 			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: oldName}
 		}
-		if slices.Contains(cp.CategoryList, newName) {
+		if categoryConfigHas(cp, newName) {
 			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: newName}
 		}
 		for i := range cp.Channels {
@@ -2818,10 +4529,37 @@ func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
 	return nil
 }
 
+// categoryChannelCounts returns per-group channel counts for cfg, cached by config identity
+// and revisions so the category management modal never rescans all N channels every frame.
+func (a *app) categoryChannelCounts(cfg *model.Config) map[string]int {
+	if cfg == nil {
+		return nil
+	}
+	extra := a.pagesExtra()
+	key := pagesCategoryCountsKey{
+		cfgID:    cfg.ID,
+		cfgRev:   cfg.Rev,
+		memRev:   a.configRevs[cfg.ID],
+		channels: len(cfg.Channels),
+	}
+	if extra.catCountsOK && extra.catCountsKey == key {
+		return extra.catCounts
+	}
+	counts := make(map[string]int, len(cfg.CategoryList))
+	for _, ch := range cfg.Channels {
+		counts[ch.Group()]++
+	}
+	extra.catCountsKey = key
+	extra.catCounts = counts
+	extra.catCountsOK = true
+	return counts
+}
+
 func (a *app) openCategoryManageModal(cfg *model.Config) {
 	if cfg == nil {
 		return
 	}
+	a.ensureConfigChannelsLoaded(cfg.ID)
 	a.catModalCfgID = cfg.ID
 	a.catModalOpen = true
 	a.catModalError = ""
@@ -2835,6 +4573,9 @@ func (a *app) openCategoryManageModal(cfg *model.Config) {
 }
 
 func (a *app) renderCategoryManageModal(c *ui.Context) {
+	if !a.catModalOpen {
+		return
+	}
 	tk := lobeTokens(c)
 	extra := a.pagesExtra()
 	// Keep the modal inside a 720×480 window: its width shrinks with the window, and the list
@@ -2844,36 +4585,75 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 	if winW > 0 {
 		modalW = min(modalW, max(float32(320), winW-48))
 	}
+	cfg := a.findConfigByID(a.catModalCfgID)
+	writable := cfg != nil && isConfigWritable(cfg)
 	maxListH := float32(280)
 	if winH > 0 {
-		maxListH = min(maxListH, max(float32(110), winH-220))
+		overhead := float32(220)
+		if writable {
+			overhead = 256
+		}
+		maxListH = min(maxListH, max(float32(110), winH-overhead))
 	}
-	// A new search is a new list: a pending inline delete confirmation belongs to a row the
-	// search has just hidden.
+	cancelRename := func() {
+		a.catRenameOrig = ""
+		a.catRenameNew = ""
+		a.catModalError = ""
+	}
+	// A new search is a new list: both inline states belong to a row the search has just
+	// hidden. A pending delete confirmation and an open rename editor are keyed by category
+	// name, so the filtered list can simply not render them any more; the state would then
+	// sit on a row nobody can see or cancel, and its own error line would keep describing a
+	// rename that is no longer on screen (BUG-062a).
 	if extra.catSearchSeen != a.catSearchQuery {
 		extra.catSearchSeen = a.catSearchQuery
 		extra.catDeleteConfirmName = ""
+		cancelRename()
 	}
-	lobeModalKeyed(c, "modal-cat-manage", &a.catModalOpen, func() {
-		cfg := a.findConfigByID(a.catModalCfgID)
-		ui.Column(c).Width(modalW).Gap(12).Children(func() {
-			lobeModalHeader(c, a.locText("频道分类"), false, "cat-close", a.locText("完成"), func() {
-				a.catModalOpen = false
-				extra.catDeleteConfirmName = ""
-			})
+	closeModal := func() {
+		a.catModalOpen = false
+		extra.catDeleteConfirmName = ""
+		cancelRename()
+	}
+	// Escape backs out of the inline state before it closes the modal (BUG-062b).
+	// MyGo's Modal dismisses on an unreserved Escape of its own accord, so the only way
+	// to make the first Escape cancel a rename editor or a pending delete confirmation
+	// is to withhold it from the modal: the backdrop and panel both stop receiving keys
+	// it has already been read as. Renaming is the sharper case — the inline field takes
+	// Escape itself, but only while it still holds the focus, and a click on its 保存 or
+	// 取消 neighbour moves the focus out of the modal's rename row entirely.
+	inlineActive := func() bool {
+		return extra.catDeleteConfirmName != "" || a.catRenameOrig != ""
+	}
+	reserveInlineEscape := func(e ui.Element) ui.Element {
+		if !inlineActive() {
+			return e
+		}
+		return e.OnShortcut(0, ui.KeyEscape, func() {
+			cancelRename()
+			extra.catDeleteConfirmName = ""
+		})
+	}
+	footer := func() {
+		renderChannelModalFooter(c, func() {
+			action.Button(c.Key("cat-close"), a.locText("关闭"), action.ButtonProps{
+				Variant: action.Default,
+			}).OnClick(closeModal)
+		})
+	}
+	m := lobeModalKeyed(c, "modal-cat-manage", &a.catModalOpen, func() {
+		reserveInlineEscape(ui.Column(c).Width(modalW).Gap(12)).Children(func() {
+			renderChannelModalTitle(c, a.locText("频道分类"))
 			if cfg == nil {
 				ui.Text(c, a.locText("目标配置不存在")).FontSize(13).TextColor(tk.TextDescription)
+				footer()
 				return
 			}
 			cats := cfg.CategoryList
 			if len(cats) == 0 {
 				cats = model.ExtractCategories(cfg.Channels)
 			}
-			counts := make(map[string]int, len(cats))
-			for _, ch := range cfg.Channels {
-				counts[ch.Group()]++
-			}
-			writable := isConfigWritable(cfg)
+			counts := a.categoryChannelCounts(cfg)
 
 			// Search + quick bulk Enable/Disable controls (APTV 24-category-management.png).
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -2901,7 +4681,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 			if writable {
 				addCategory := func() {
 					if err := a.addCategoryToConfig(cfg, a.catNewName); err != nil {
-						a.catModalError = err.Error()
+						a.catModalError = categoryMutationErrorText(a.settings.language, err)
 					} else {
 						a.catNewName = ""
 						a.catModalError = ""
@@ -2909,15 +4689,19 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 				}
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						in := lobeInput(c.Key("cat-new-input"), &a.catNewName, a.locText("新增频道分类名称"), false, a.catModalError != "")
-						in.AutoFocus()
+						invalid := a.catModalError != "" && a.catRenameOrig == "" && extra.catDeleteConfirmName == ""
+						in := lobeInput(c.Key("cat-new-input"), &a.catNewName, a.locText("新增频道分类名称"), false, invalid)
+						clearOnChange(in, &a.catModalError)
+						if a.catRenameOrig == "" {
+							in.AutoFocus()
+						}
 						if in.Submitted() {
 							addCategory()
 						}
 					})
 					if action.Button(c.Key("cat-new-add"), a.locText("新增分类"), action.ButtonProps{
 						Variant: action.Primary,
-						Size:    theme.Small,
+						Size:    theme.Middle,
 					}).Clicked() {
 						addCategory()
 					}
@@ -2947,45 +4731,46 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 							})
 							return
 						}
+						bannedSet := make(map[string]bool, len(cfg.BanCategoryList))
+						for _, b := range cfg.BanCategoryList {
+							bannedSet[b] = true
+						}
 						for i, cat := range filtered {
 							if i > 0 {
 								layout.Divider(c, layout.DividerProps{})
 							}
-							enabled := !slices.Contains(cfg.BanCategoryList, cat)
+							enabled := !bannedSet[cat]
 							ui.Row(c.Key("cat-row-"+cat)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
 								if writable && a.catRenameOrig == cat {
 									saveRename := func() {
 										if err := a.renameCategoryInConfig(cfg, cat, a.catRenameNew); err != nil {
-											a.catModalError = err.Error()
+											a.catModalError = categoryMutationErrorText(a.settings.language, err)
 										} else {
-											a.catRenameOrig = ""
-											a.catRenameNew = ""
-											a.catModalError = ""
+											cancelRename()
 											extra.catDeleteConfirmName = ""
 										}
 									}
 									ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-										in := lobeInput(c.Key("cat-ren-in-"+cat), &a.catRenameNew, a.locText("分类名称"), false, false)
+										in := lobeInput(c.Key("cat-ren-in-"+cat), &a.catRenameNew, a.locText("分类名称"), false, a.catModalError != "")
+										clearOnChange(in, &a.catModalError)
 										in.AutoFocus()
 										if in.Submitted() {
 											saveRename()
 										}
 										if in.Shortcut(0, ui.KeyEscape) {
-											a.catRenameOrig = ""
+											cancelRename()
 										}
 									})
 									if action.Button(c.Key("cat-ren-ok-"+cat), a.locText("保存"), action.ButtonProps{
 										Variant: action.Primary,
-										Size:    theme.Small,
+										Size:    theme.Middle,
 									}).Clicked() {
 										saveRename()
 									}
-									if action.Button(c.Key("cat-ren-cancel-"+cat), a.locText("取消"), action.ButtonProps{
+									action.Button(c.Key("cat-ren-cancel-"+cat), a.locText("取消"), action.ButtonProps{
 										Variant: action.Text,
-										Size:    theme.Small,
-									}).Clicked() {
-										a.catRenameOrig = ""
-									}
+										Size:    theme.Middle,
+									}).OnClick(cancelRename)
 									return
 								}
 
@@ -3006,9 +4791,10 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 											Size:    theme.Small,
 										}).TextColor(tk.Error).Clicked() {
 											if err := a.deleteCategoryInConfig(cfg, cat); err != nil {
-												a.catModalError = err.Error()
+												a.catModalError = categoryMutationErrorText(a.settings.language, err)
 											} else {
 												extra.catDeleteConfirmName = ""
+												a.catModalError = ""
 											}
 										}
 										if action.Button(c.Key("cat-del-cancel-"+cat), a.locText("取消"), action.ButtonProps{
@@ -3016,6 +4802,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 											Size:    theme.Small,
 										}).Clicked() {
 											extra.catDeleteConfirmName = ""
+											a.catModalError = ""
 										}
 									} else {
 										if lobeActionIcon(c.Key("cat-ren-"+cat), lucide.Pencil(), a.locText("重命名分类"), false, false) {
@@ -3046,8 +4833,12 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 					})
 				}).FillWidth().MaxHeight(maxListH)
 			})
+			footer()
 		})
 	})
+	if m.Dismissed() {
+		closeModal()
+	}
 }
 
 func (a *app) openChannelDetailModal(cfgID string, ch model.Channel) {
@@ -3060,72 +4851,86 @@ func (a *app) openChannelDetailModal(cfgID string, ch model.Channel) {
 }
 
 func (a *app) renderChannelDetailModal(c *ui.Context) {
-	tk := lobeTokens(c)
-	winW, winH := c.Size()
-	modalW := float32(460)
-	if winW > 0 {
-		modalW = min(modalW, max(float32(320), winW-48))
-	}
+	_, winH := c.Size()
 	maxBodyH := float32(360)
 	if winH > 0 {
-		maxBodyH = min(maxBodyH, max(float32(160), winH-140))
+		maxBodyH = min(maxBodyH, max(float32(140), winH-180))
 	}
 	lobeModalKeyed(c, "modal-ch-detail", &a.detailChModalOpen, func() {
 		ch := a.detailCh
-		ui.Column(c).Width(modalW).Gap(12).Children(func() {
-			lobeModalHeader(c, a.locText("频道详情"), false, "ch-detail-close", a.locText("关闭"), func() {
-				a.detailChModalOpen = false
-			})
-			if ch == nil {
-				return
+		ui.Column(c).Width(modalClampedWidth(c, 460)).Gap(12).Children(func() {
+			renderChannelModalTitle(c, a.locText("频道详情"))
+			if ch != nil {
+				a.renderChannelDetailRows(c, ch, maxBodyH)
 			}
-			rows := [][2]string{
-				{a.locText("频道名称"), ch.Name()},
-				{a.locText("所属分类"), ch.Group()},
-				{"EPG ID", ch.TvgID()},
-				{a.locText("EPG 名称"), ch.TvgName()},
-				{a.locText("台标链接"), ch.TvgLogo()},
-				{a.locText(chDetailURLRowLabel), ch.URL()},
-			}
-			if ua := strings.TrimSpace(ch[model.KeyHTTPUserAgent]); ua != "" {
-				rows = append(rows, [2]string{"User-Agent", ua})
-			}
-			if ref := strings.TrimSpace(ch[model.KeyHTTPReferrer]); ref != "" {
-				rows = append(rows, [2]string{"Referer", ref})
-			}
-			if cs := strings.TrimSpace(ch[model.KeyCatchupSource]); cs != "" {
-				rows = append(rows, [2]string{a.locText("回看规则"), cs})
-			}
-			if ch.SubChannelCount() > 0 {
-				rows = append(rows, [2]string{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()+1)})
-			}
-			layout.Block(c, layout.BlockProps{
-				Variant: layout.BlockOutlined,
-			}).FillWidth().Radius(tk.BorderRadius).Clip().Children(func() {
-				layout.ScrollArea(c.Key("ch-detail-scroll"), layout.ScrollAreaProps{}, func() {
-					ui.Column(c).FillWidth().Children(func() {
-						first := true
-						for _, r := range rows {
-							val := strings.TrimSpace(r[1])
-							if val == "" {
-								val = "--"
-							}
-							if !first {
-								layout.Divider(c, layout.DividerProps{})
-							}
-							first = false
-							ui.Row(c).FillWidth().Padding(9, 12).Gap(12).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, r[0]).FontSize(12).TextColor(tk.TextDescription).Width(76).Shrink(0)
-								ui.Text(c, val).FontSize(12.5).TextColor(tk.Text).Selectable().Grow(1).MinWidth(0)
-								if r[0] == a.locText(chDetailURLRowLabel) && ch.URL() != "" {
-									action.CopyButton(c.Key("ch-detail-copy-url"), ch.URL(), action.CopyButtonProps{Size: theme.Small}).Shrink(0)
-								}
-							})
-						}
-					})
-				}).FillWidth().MaxHeight(maxBodyH)
+			renderChannelModalFooter(c, func() {
+				action.Button(c.Key("ch-detail-close"), a.locText("关闭"), action.ButtonProps{
+					Variant: action.Default,
+				}).OnClick(func() { a.detailChModalOpen = false })
 			})
 		})
+	})
+}
+
+func (a *app) renderChannelDetailRows(c *ui.Context, ch model.Channel, maxBodyH float32) {
+	tk := lobeTokens(c)
+	type detailRow struct {
+		label, value string
+		monospace    bool
+	}
+	rows := []detailRow{
+		{a.locText("频道名称"), ch.Name(), false},
+		{a.locText("所属分类"), ch.Group(), false},
+		{"EPG ID", ch.TvgID(), false},
+		{a.locText("EPG 名称"), ch.TvgName(), false},
+		{a.locText("台标链接"), ch.TvgLogo(), true},
+		{a.locText(chDetailURLRowLabel), ch.URL(), true},
+	}
+	for _, row := range []detailRow{
+		{strings.TrimSuffix(a.locText("融合视频流地址 *"), " *"), ch[model.KeyFusionVideo], true},
+		{strings.TrimSuffix(a.locText("融合音频流地址 *"), " *"), ch[model.KeyFusionAudio], true},
+		{a.locText("视频延迟 (ms)"), ch[model.KeyVideoDelay], true},
+		{a.locText("音频延迟 (ms)"), ch[model.KeyAudioDelay], true},
+		{"User-Agent", ch[model.KeyHTTPUserAgent], false},
+		{"Referer", ch[model.KeyHTTPReferrer], true},
+		{a.locText("HTTP 请求头"), ch[model.KeyHTTPHeader], true},
+		{a.locText("HTTP 代理"), ch[model.KeyHTTPProxy], true},
+		{a.locText("SOCKS5 代理"), ch[model.KeySOCKS5Proxy], true},
+		{a.locText("回看规则"), ch[model.KeyCatchupSource], true},
+	} {
+		if strings.TrimSpace(row.value) != "" {
+			rows = append(rows, row)
+		}
+	}
+	if ch.SubChannelCount() > 0 {
+		rows = append(rows, detailRow{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()+1), false})
+	}
+	layout.Block(c, layout.BlockProps{
+		Variant: layout.BlockOutlined,
+	}).FillWidth().Radius(tk.BorderRadius).Clip().Children(func() {
+		layout.ScrollArea(c.Key("ch-detail-scroll"), layout.ScrollAreaProps{}, func() {
+			ui.Column(c).FillWidth().Padding(0, 12, 0, 0).Children(func() {
+				for i, row := range rows {
+					val := strings.TrimSpace(row.value)
+					if val == "" {
+						val = "--"
+					}
+					if i > 0 {
+						layout.Divider(c, layout.DividerProps{})
+					}
+					ui.Row(c).FillWidth().Padding(9, 12).Gap(12).AlignItems(ui.Start).Children(func() {
+						ui.Text(c, row.label).FontSize(12).TextColor(tk.TextDescription).Width(104).Shrink(0)
+						value := ui.Text(c, val).FontSize(12.5).TextColor(tk.Text).Selectable().Grow(1).MinWidth(0)
+						if row.monospace {
+							value.Font("monospace")
+						}
+						if row.label == a.locText(chDetailURLRowLabel) && ch.URL() != "" {
+							action.CopyButton(c.Key("ch-detail-copy-url"), ch.URL(), action.CopyButtonProps{Size: theme.Small}).Shrink(0)
+						}
+					})
+				}
+			})
+		}).FillWidth().MaxHeight(maxBodyH)
 	})
 }
 
@@ -3137,21 +4942,57 @@ const chDetailURLRowLabel = "播放地址"
 // network stream. It names no url: a toast shows its whole title, and reads it aloud.
 const deepLinkPlayUnsupportedURLNotice = "深链播放已拒绝：仅支持 http、https、rtsp、rtmp、udp、rtp 等网络直播流地址，不能打开本地文件"
 
+func deepLinkRequestHeaderValue(value string) string {
+	if strings.ContainsAny(value, "\r\n\x00") || !httpguts.ValidHeaderFieldValue(value) {
+		return ""
+	}
+	return value
+}
+
+func (a *app) rejectDeepLinkPlayURL() {
+	a.focusMainWindow()
+	a.setNotice(deepLinkPlayUnsupportedURLNotice, true)
+	a.invalidateOtherWindows()
+}
+
 // handleDeepLink handles aptv:// and kankan:// URLs (APTV Ch. 4.10).
 func (a *app) handleDeepLink(rawURL string) {
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
-		a.setNotice(a.locText("深链解析失败：")+err.Error(), true)
+		// The parser can reject the target before returning a play action.
+		// Keep the same static notice as the playback scheme check.
+		if err.Error() == "无效深链地址：目标地址格式错误" {
+			if parsed, parseErr := url.Parse(strings.TrimSpace(rawURL)); parseErr == nil {
+				action := parsed.Host
+				if action == "" {
+					action = strings.Trim(parsed.Path, "/")
+				}
+				if strings.EqualFold(strings.TrimSpace(action), "play") ||
+					strings.EqualFold(strings.TrimSpace(parsed.Query().Get("type")), "play") {
+					a.rejectDeepLinkPlayURL()
+					return
+				}
+			}
+		}
+		title := strings.TrimSpace(a.locText("深链解析失败："))
+		a.setNotice(strings.TrimRight(title, ":："), true)
 		return
 	}
+	ua := deepLinkRequestHeaderValue(dl.UserAgent)
+	referer := deepLinkRequestHeaderValue(dl.Referer)
+	headers := source.ParseCustomHeaders(dl.Headers)
+	for name := range headers {
+		if m3u.IsBlockedRequestHeader(name) || strings.EqualFold(name, "Authorization") || strings.EqualFold(name, "Cookie") {
+			delete(headers, name)
+		}
+	}
+	headerBlock := formatHeadersString(headers)
 	if dl.Action == "play" {
 		// A play deep link is handed over by another app, a browser or a script, so the user never
 		// chose what it points at. It may only open a network stream: file:// and the other local
 		// schemes would play any file on this machine, as the channel has no config of its own.
 		if !m3u.IsSupportedStreamURL(dl.URL) {
-			a.focusMainWindow()
-			a.setNotice(deepLinkPlayUnsupportedURLNotice, true)
-			a.invalidateOtherWindows()
+			a.rejectDeepLinkPlayURL()
 			return
 		}
 		name := dl.Title
@@ -3159,12 +5000,13 @@ func (a *app) handleDeepLink(rawURL string) {
 			name = "深链播放"
 		}
 		ch := model.Channel{
-			model.KeyName:              name,
-			model.KeyURL:               dl.URL,
-			model.KeyGroupTitle:        "快速播放",
-			model.KeyHTTPUserAgent:     dl.UserAgent,
-			model.KeyHTTPReferrer:      dl.Referer,
-			model.KeyHTTPHeader:        dl.Headers,
+			model.KeyName:          name,
+			model.KeyURL:           dl.URL,
+			model.KeyGroupTitle:    "快速播放",
+			model.KeyHTTPUserAgent: ua,
+			model.KeyHTTPReferrer:  referer,
+			model.KeyHTTPHeader:    headerBlock,
+			// Global headers can carry credentials for unrelated services.
 			model.KeySkipGlobalHeaders: "1",
 		}
 		ch.EnsureKey()
@@ -3185,13 +5027,21 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.guideModalOpen = false
 	a.channelMenuOpenKey = ""
 	a.batchSelectMode = false
-	clear(a.batchSelected)
+	a.clearBatchSelection()
 	extra := a.pagesExtra()
 	extra.batchDeleteConfirmOpen = false
 	extra.batchDeleteIDs = nil
 	extra.catDeleteConfirmName = ""
 	a.activeTab = "configs"
+	// Opening the form only copies values. Its Detect and Submit actions
+	// start requests after the user acts on the prefilled address.
 	switch dl.Type {
+	case model.ConfigTypeBlank:
+		// A blank config needs no source URL, so the Remote Subscription tab the default
+		// case lands on would open with an empty 订阅地址 field the user cannot submit.
+		// The Blank form (tab 2) is the one that can be saved as-is (BUG-104).
+		a.openAddConfigModal(2)
+		a.formTitle = dl.Title
 	case model.ConfigTypeXtream:
 		a.openAddConfigModal(4)
 		a.formTitle = dl.Title
@@ -3209,9 +5059,9 @@ func (a *app) handleDeepLink(rawURL string) {
 		a.formURL = dl.URL
 	}
 	a.formEPGURL = dl.EPGURL
-	a.formUA = dl.UserAgent
-	a.formReferer = dl.Referer
-	a.formHeaders = dl.Headers
+	a.formUA = ua
+	a.formReferer = referer
+	a.formHeaders = headerBlock
 	if a.formEPGURL != "" || a.formUA != "" || a.formReferer != "" || a.formHeaders != "" {
 		a.formAdvancedOpen = true
 	}

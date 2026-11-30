@@ -12,10 +12,13 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -26,7 +29,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/source"
+	"binggantv/internal/source"
 )
 
 // ASRModelStatus mirrors APTV's ASRModelState.ModelStatus five states so the
@@ -53,7 +56,8 @@ type ASRDownloadFile struct {
 }
 
 // ASRDownloadProgress is reported by DownloadASRModelWithProgress. Fraction is
-// in [0, 1] and only meaningful while BytesTotal > 0.
+// in [0, 1]. When manifest sizes are incomplete, it weights each file equally
+// and BytesTotal is zero.
 type ASRDownloadProgress struct {
 	Status     ASRModelStatus
 	Fraction   float64
@@ -139,9 +143,24 @@ var asrReapSeq atomic.Uint64
 // GUI launches (such as macOS Finder/launchd) that inherit a minimal PATH.
 // Tests may override it to inject temporary directories.
 var standardBinaryDirsFn = defaultStandardBinaryDirs
+var executablePathFn = os.Executable
 
 func defaultStandardBinaryDirs() []string {
 	return standardBinaryDirsForOS(runtime.GOOS)
+}
+
+func bundledBinaryDirs(goos string) []string {
+	executable, err := executablePathFn()
+	if err != nil || executable == "" {
+		return nil
+	}
+	dir := filepath.Dir(executable)
+	dirs := []string{filepath.Join(dir, "bin"), dir}
+	if goos == "darwin" {
+		resources := filepath.Join(dir, "..", "Resources")
+		dirs = append(dirs, filepath.Join(resources, "bin"), resources)
+	}
+	return dirs
 }
 
 func standardBinaryDirsForOS(goos string) []string {
@@ -196,17 +215,22 @@ func standardBinaryDirsForOS(goos string) []string {
 }
 
 func binaryCandidateNames(name, goos string) []string {
-	if goos == "windows" {
-		ext := filepath.Ext(name)
-		if strings.EqualFold(ext, ".exe") {
-			return []string{name}
-		}
-		if ext != "" {
-			return nil
-		}
-		return []string{name + ".exe"}
+	if goos != "windows" || strings.EqualFold(filepath.Ext(name), ".exe") || isWhisperBatchFile(name) {
+		return []string{name}
 	}
-	return []string{name}
+	if strings.EqualFold(filepath.Base(name), asrWhisper) {
+		return []string{name + ".exe", name + ".cmd", name + ".bat"}
+	}
+	return []string{name + ".exe"}
+}
+
+func isWhisperBatchFile(name string) bool {
+	switch strings.ToLower(strings.TrimRight(filepath.Base(name), ". ")) {
+	case "whisper.cmd", "whisper.bat":
+		return true
+	default:
+		return false
+	}
 }
 
 func isExecutableFile(path, goos string) bool {
@@ -215,27 +239,31 @@ func isExecutableFile(path, goos string) bool {
 		return false
 	}
 	if goos == "windows" {
-		return strings.EqualFold(filepath.Ext(path), ".exe")
+		return strings.EqualFold(filepath.Ext(path), ".exe") || isWhisperBatchFile(path)
 	}
 	return fi.Mode().Perm()&0o111 != 0
 }
 
 // findBinaryInStandardPaths locates the first available executable among names,
-// checking exec.LookPath first and then falling back to standard OS binary
+// checking bundled directories before PATH and then falling back to standard OS binary
 // directories (such as /opt/homebrew/bin and /usr/local/bin on macOS).
 func findBinaryInStandardPaths(names ...string) string {
 	return findBinaryInDirs(standardBinaryDirsFn(), runtime.GOOS, names...)
 }
 
 func findBinaryInDirs(dirs []string, goos string, names ...string) string {
+	bundled := bundledBinaryDirs(goos)
 	for _, raw := range names {
 		name := strings.TrimSpace(raw)
 		if name == "" {
 			continue
 		}
 		candidates := binaryCandidateNames(name, goos)
-		if len(candidates) == 0 {
-			continue
+		isBareName := !strings.ContainsAny(name, `/\`)
+		if isBareName {
+			if p := findBinaryInDirList(bundled, candidates, goos); p != "" {
+				return p
+			}
 		}
 		if goos == runtime.GOOS {
 			for _, candName := range candidates {
@@ -244,19 +272,24 @@ func findBinaryInDirs(dirs []string, goos string, names ...string) string {
 				}
 			}
 		}
-		if strings.ContainsAny(name, `/\`) {
+		if isBareName {
+			if p := findBinaryInDirList(dirs, candidates, goos); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func findBinaryInDirList(dirs, candidates []string, goos string) string {
+	for _, dir := range dirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
 			continue
 		}
-		for _, dir := range dirs {
-			dir = strings.TrimSpace(dir)
-			if dir == "" {
-				continue
-			}
-			for _, candName := range candidates {
-				cand := filepath.Join(dir, candName)
-				if isExecutableFile(cand, goos) {
-					return cand
-				}
+		for _, name := range candidates {
+			if candidate := filepath.Join(dir, name); isExecutableFile(candidate, goos) {
+				return candidate
 			}
 		}
 	}
@@ -274,19 +307,10 @@ func lookPathOrDirs(name string, dirs []string, goos string) (string, error) {
 	}
 	if strings.ContainsAny(name, `/\`) {
 		if goos == "windows" {
-			ext := filepath.Ext(name)
-			if ext == "" {
-				cand := name + ".exe"
+			for _, cand := range binaryCandidateNames(name, goos) {
 				if isExecutableFile(cand, goos) {
 					return cand, nil
 				}
-				return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
-			}
-			if !strings.EqualFold(ext, ".exe") {
-				return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
-			}
-			if isExecutableFile(name, goos) {
-				return name, nil
 			}
 			return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 		}
@@ -814,10 +838,19 @@ func unpinASRModelDir(dir string) {
 	}
 }
 
-// SupportsAutoDownload reports whether the model can be downloaded and extracted automatically
-// as a .tar.bz2 archive (versus multi-file repositories that open in a browser).
+// SupportsAutoDownload reports whether the model provides a file manifest or a .tar.bz2 archive.
 func SupportsAutoDownload(spec ASRModelSpec) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(spec.DownloadURL)), ".tar.bz2")
+	return len(spec.Files) > 0 || strings.HasSuffix(strings.ToLower(strings.TrimSpace(spec.DownloadURL)), ".tar.bz2")
+}
+
+// BuiltinASRModelIDs returns the built-in model IDs in catalog order. Unlike
+// BuiltinASRModels it performs no disk I/O, so it is safe on a UI thread.
+func BuiltinASRModelIDs() []string {
+	ids := make([]string, len(builtinASRModels))
+	for i, model := range builtinASRModels {
+		ids[i] = model.id
+	}
+	return ids
 }
 
 // BuiltinASRModels reads the catalog and checks the model directory selected by
@@ -949,7 +982,7 @@ func DeleteASRModelIn(spec ASRModelSpec, modelDir string) error {
 			}
 		}
 	}
-	for _, name := range []string{model.id + ".bin", "ggml-" + model.id + ".bin", model.id + ".pt"} {
+	for _, name := range flatASRWhisperNames(model.id) {
 		addTarget(filepath.Join(cleanBase, name))
 	}
 
@@ -1167,6 +1200,11 @@ type LiveASRConfig struct {
 	// OnTranslationError is called when Run emits an original without its
 	// translation after a provider error. FeedCaption returns that error.
 	OnTranslationError func(error)
+
+	// OnChunkError is called when one audio chunk could not be transcribed and
+	// was skipped. The session keeps running until
+	// asrMaxConsecutiveChunkFailures chunks fail in a row.
+	OnChunkError func(error)
 }
 
 // LiveASRSession feeds local ASR and external captions through the same
@@ -1194,7 +1232,8 @@ func NewLiveASRSession(config LiveASRConfig, onLine func(LiveSubtitleLine)) *Liv
 		config.ChunkSeconds = 4
 	}
 	config.ChunkSeconds = min(config.ChunkSeconds, 30)
-	CleanupStaleASRTempDirs(config.ModelDir)
+	// No disk I/O here: constructors run on the UI thread. The stale-stage
+	// sweep happens in Run, via acquireBackend, on the caller's worker.
 	session := &LiveASRSession{config: config, onLine: onLine, gate: make(chan struct{}, 1)}
 	if config.DisplayMode != "" {
 		session.stabilizer = NewSubtitleStabilizer(config.DisplayMode, 0)
@@ -1220,7 +1259,7 @@ func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine)
 		return errors.New("construct the ASR session with NewLiveASRSession")
 	}
 	text := strings.TrimSpace(line.Original)
-	if text == "" {
+	if text == "" && !line.Final {
 		return nil
 	}
 	select {
@@ -1231,6 +1270,12 @@ func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if text == "" {
+		// An empty final closes the open utterance. Without this the next
+		// utterance would keep reusing the abandoned partial's caption ID.
+		s.partial = 0
+		return nil
 	}
 
 	line.Original = text
@@ -1296,6 +1341,11 @@ func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine)
 		s.partial = 0
 	} else {
 		s.partial = id
+	}
+	// Translation, punctuation, or the callback of another goroutine may have
+	// outlived the playback that owns ctx; never emit into a cancelled session.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if s.onLine != nil {
 		s.onLine(line)
@@ -1387,6 +1437,17 @@ func (s *LiveASRSession) backendLocked() (localASR, error) {
 				err = fmt.Errorf("%w: the %s model requires %s", ErrASRUnsupportedFamily, model.id, kind)
 			}
 			if err == nil {
+				for i, flag := range flags {
+					name, value, _ := strings.Cut(flag, "=")
+					if name == "--num-threads" {
+						continue
+					}
+					argPath, err := narrowCLIPath(value)
+					if err != nil {
+						return localASR{}, fmt.Errorf("%s model path: %w", kind, err)
+					}
+					flags[i] = name + "=" + argPath
+				}
 				return localASR{kind: kind, bin: bin, args: flags, modelDir: modelPath}, nil
 			}
 			sherpaIssue = err
@@ -1611,15 +1672,15 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	args, err := s.audioCaptureArgs()
+	if err != nil {
+		return err
+	}
 	backend, unpinBackend, err := s.acquireBackend()
 	if err != nil {
 		return err
 	}
 	defer unpinBackend()
-	args, err := s.audioCaptureArgs()
-	if err != nil {
-		return err
-	}
 	ffmpeg := strings.TrimSpace(s.config.FFmpegPath)
 	if ffmpeg == "" {
 		ffmpeg = "ffmpeg"
@@ -1636,12 +1697,7 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 
 	trimmedURL := strings.TrimSpace(s.config.StreamURL)
 	isLocal := isLocalASRInput(s.config.StreamURL)
-	isHTTP := false
-	if !isLocal {
-		if inputURL, parseErr := url.Parse(trimmedURL); parseErr == nil {
-			isHTTP = strings.EqualFold(inputURL.Scheme, "http") || strings.EqualFold(inputURL.Scheme, "https")
-		}
-	}
+	isHTTP := isHTTPMediaInput(trimmedURL)
 	if p := strings.TrimSpace(s.config.ProxyURL); p != "" && !isHTTP && !isLocal {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
 			return fmt.Errorf("invalid ASR proxy: %w", pErr)
@@ -1679,13 +1735,31 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 	}
 	defer cleanupProxy()
 	cmd.Env = env
-	capturePipe, err := startCapturedStdout(cmd)
+	stderrTail, stderrPipe, err := newStderrTail(cmd)
 	if err != nil {
 		return false, fmt.Errorf("start FFmpeg audio capture: %w", err)
 	}
-	stopClosingAudio := context.AfterFunc(runCtx, func() { _ = capturePipe.read.Close() })
+	capturePipe, err := startCapturedStdout(cmd)
+	stderrPipe.started()
+	if err != nil {
+		stderrPipe.finish()
+		return false, fmt.Errorf("start FFmpeg audio capture: %w", err)
+	}
+	defer stderrPipe.finish()
+	stopClosingAudio := context.AfterFunc(runCtx, func() { _ = capturePipe.Close() })
 	defer stopClosingAudio()
-	capture := &audioCaptureReader{ReadCloser: capturePipe.read, drainExpired: capturePipe.drainExpired}
+	capture := &audioCaptureReader{ReadCloser: capturePipe}
+	capture.lastData.Store(time.Now().UnixNano())
+	var stalled atomic.Bool
+	if isHTTP && !s.isFinite() {
+		stopWatchdog := watchCaptureStall(runCtx, capture, asrCaptureStallTimeout, func() {
+			// Killing FFmpeg and closing the pipe unblocks the read loop even
+			// when the upstream socket is hung and never errors on its own.
+			stalled.Store(true)
+			cancel()
+		})
+		defer stopWatchdog()
+	}
 	decodeErr := s.decodeAudio(runCtx, cancel, capture, dir, backend)
 	if decodeErr != nil {
 		cancel()
@@ -1694,83 +1768,257 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 	// its leftover process group was terminated (see capturedStdout), so a
 	// descendant holding stdout cannot stall capture until the context expires.
 	waitErr := capturePipe.finish()
+	stderrPipe.finish() // flush what FFmpeg wrote before it exited
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if stalled.Load() {
+		// Retry through the proxy path only if the stream never produced audio,
+		// matching the exit-before-PCM rule below.
+		return !capture.receivedAudio, withFFmpegStderr(
+			fmt.Errorf("%w: no PCM data for %s", ErrASRCaptureStalled, asrCaptureStallTimeout),
+			stderrTail, streamURL, s.config.Headers)
 	}
 	if decodeErr != nil {
 		return false, decodeErr
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
-		return !capture.receivedAudio && errors.As(waitErr, &exitErr), fmt.Errorf("FFmpeg audio capture: %w", waitErr)
+		return !capture.receivedAudio && errors.As(waitErr, &exitErr), withFFmpegStderr(
+			fmt.Errorf("FFmpeg audio capture: %w", waitErr), stderrTail, streamURL, s.config.Headers)
 	}
 	return false, nil
 }
 
+const (
+	// asrMaxConsecutiveChunkFailures is how many audio chunks in a row may fail
+	// before the live session gives up.
+	asrMaxConsecutiveChunkFailures = 4
+	// asrCaptureRWTimeoutMicros is FFmpeg's -rw_timeout (15 s, in microseconds).
+	asrCaptureRWTimeoutMicros = "15000000"
+	// asrFFmpegStderrTail is how much FFmpeg diagnostics output is kept.
+	asrFFmpegStderrTail = 4 << 10
+)
+
+// asrCaptureStallTimeout is how long a live HTTP capture may deliver no PCM
+// bytes before the watchdog kills FFmpeg. A variable so tests can shorten it.
+var asrCaptureStallTimeout = 25 * time.Second
+
+// ErrASRCaptureStalled reports that a live HTTP audio capture stopped
+// delivering data and was terminated by the stall watchdog.
+var ErrASRCaptureStalled = errors.New("FFmpeg audio capture stalled")
+
 type audioCaptureReader struct {
 	io.ReadCloser
 	receivedAudio bool
-	// drainExpired reports a timed-out drain in capturedStdout: FFmpeg exited
-	// but a descendant escaped the process-tree guard while still holding the
-	// stdout handle.
-	drainExpired func() bool
+
+	// readStart is the UnixNano start of the Read in flight (0 when idle) and
+	// lastData the UnixNano of the last Read that returned bytes. The watchdog
+	// only counts time spent blocked inside Read, so a slow recognizer that
+	// keeps the decode loop from reading never looks like a stalled stream.
+	readStart atomic.Int64
+	lastData  atomic.Int64
 }
 
 func (r *audioCaptureReader) Read(p []byte) (int, error) {
+	r.readStart.Store(time.Now().UnixNano())
 	n, err := r.ReadCloser.Read(p)
-	r.receivedAudio = r.receivedAudio || n > 0
-	if err != nil && n == 0 && errors.Is(err, os.ErrClosed) && r.drainExpired != nil && r.drainExpired() {
-		// The bounded drain closed the pipe: the audio read so far is all of
-		// the helper's output that can be recovered, so present it to the
-		// decoder as a clean end of stream instead of an I/O failure.
-		return 0, io.EOF
+	if n > 0 {
+		r.receivedAudio = true
+		r.lastData.Store(time.Now().UnixNano())
 	}
+	r.readStart.Store(0)
 	return n, err
+}
+
+// stalledFor returns how long the Read in flight has gone without data, or
+// zero when no Read is blocked.
+func (r *audioCaptureReader) stalledFor(now time.Time) time.Duration {
+	start := r.readStart.Load()
+	if start == 0 {
+		return 0
+	}
+	return now.Sub(time.Unix(0, max(start, r.lastData.Load())))
+}
+
+// watchCaptureStall calls onStall once when the capture has been blocked in
+// Read without PCM data for timeout. The returned stop function ends the
+// watchdog.
+func watchCaptureStall(ctx context.Context, capture *audioCaptureReader, timeout time.Duration, onStall func()) (stop func()) {
+	watchCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		interval := min(max(timeout/5, 5*time.Millisecond), time.Second)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case now := <-ticker.C:
+				if capture.stalledFor(now) >= timeout {
+					onStall()
+					return
+				}
+			}
+		}
+	}()
+	return cancel
+}
+
+// tailBuffer keeps the last limit bytes written to it.
+type tailBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if extra := len(t.buf) - t.limit; extra > 0 {
+		t.buf = t.buf[:copy(t.buf, t.buf[extra:])]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
+// stderrTailPipe feeds a helper's stderr into a tailBuffer through an owned
+// pipe. Assigning a plain io.Writer to cmd.Stderr would make Wait block on a
+// copy goroutine for as long as any descendant keeps the pipe open, which is
+// exactly the hang capturedStdout exists to avoid.
+type stderrTailPipe struct {
+	read, write *os.File
+	done        chan struct{}
+	once        sync.Once
+}
+
+// newStderrTail points cmd.Stderr at a fresh pipe. The caller must call
+// started() after cmd starts (or fails to) and finish() when done.
+func newStderrTail(cmd *exec.Cmd) (*tailBuffer, *stderrTailPipe, error) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	tail := &tailBuffer{limit: asrFFmpegStderrTail}
+	p := &stderrTailPipe{read: pr, write: pw, done: make(chan struct{})}
+	cmd.Stderr = pw
+	go func() {
+		defer close(p.done)
+		_, _ = io.Copy(tail, pr)
+	}()
+	return tail, p, nil
+}
+
+// started closes the parent's copy of the write end so the reader sees EOF
+// once the helper and its descendants exit.
+func (p *stderrTailPipe) started() { _ = p.write.Close() }
+
+// finish stops collecting. It gives the reader a short grace period to drain
+// bytes already written, then closes the pipe so a descendant that inherited
+// stderr cannot keep the goroutine alive.
+func (p *stderrTailPipe) finish() {
+	p.once.Do(func() {
+		select {
+		case <-p.done:
+		case <-time.After(200 * time.Millisecond):
+		}
+		_ = p.read.Close()
+		<-p.done
+	})
+}
+
+// Keep bracketed IPv6 literals in the match so their paths are redacted too.
+var ffmpegURLRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*(?::/{2}|%3[aA]%2[fF]%2[fF])(?:[^\s'"<>()\[\]]|\[[^\s'"<>()\[\]]+\])+`)
+
+// ffmpegFailureDetail condenses captured FFmpeg stderr into one line, retaining
+// only the scheme and host of URLs and redacting request header values.
+func ffmpegFailureDetail(stderr, streamURL string, headers map[string]string) string {
+	text := strings.ToValidUTF8(stderr, "")
+	streamURL = strings.TrimSpace(streamURL)
+	// Match configured paths and URLs with stderr delimiters literally before
+	// the URL matcher can rewrite only part of the input.
+	if streamURL != "" && strings.Contains(text, streamURL) && ffmpegURLRe.FindString(streamURL) != streamURL {
+		text = strings.ReplaceAll(text, streamURL, "[stream]")
+	}
+	text = ffmpegURLRe.ReplaceAllStringFunc(text, func(raw string) string {
+		if raw == streamURL {
+			return "[stream]"
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return "[URL]"
+		}
+		return u.Scheme + "://" + u.Host
+	})
+	for _, value := range headers {
+		if value = strings.TrimSpace(value); len(value) >= 4 {
+			text = strings.ReplaceAll(text, value, "[redacted]")
+		}
+	}
+	return oneLine(text)
+}
+
+// withFFmpegStderr appends the captured stderr tail to err for diagnostics.
+func withFFmpegStderr(err error, tail *tailBuffer, streamURL string, headers map[string]string) error {
+	if err == nil || tail == nil {
+		return err
+	}
+	if detail := ffmpegFailureDetail(tail.String(), streamURL, headers); detail != "" {
+		return fmt.Errorf("%w: %s", err, detail)
+	}
+	return err
 }
 
 func (s *LiveASRSession) audioCaptureArgs() ([]string, error) {
 	config := s.config
-	if strings.TrimSpace(config.StreamURL) == "" {
-		return nil, errors.New("set StreamURL before starting local ASR")
+	input, err := validatedFFmpegMediaInput(config.StreamURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ASR media input: %w", err)
 	}
 	args := []string{"-nostdin", "-v", "error"}
-	if !isLocalASRInput(config.StreamURL) {
-		input, _ := url.Parse(strings.TrimSpace(config.StreamURL))
-		if input != nil && (strings.EqualFold(input.Scheme, "http") || strings.EqualFold(input.Scheme, "https")) {
-			opts := source.SameOriginProxyOptions{UserAgent: config.UserAgent, Headers: config.Headers}
-			if err := opts.ValidateHeaders(); err != nil {
-				return nil, err
-			}
-			if config.UserAgent != "" {
-				args = append(args, "-user_agent", config.UserAgent)
-			}
-			var headers strings.Builder
-			for _, key := range slices.Sorted(maps.Keys(config.Headers)) {
-				// FFmpeg sends -user_agent as its own header; forwarding a
-				// second User-Agent line from Headers would duplicate it.
-				if config.UserAgent != "" && strings.EqualFold(key, "user-agent") {
-					continue
-				}
-				fmt.Fprintf(&headers, "%s: %s\r\n", key, config.Headers[key])
-			}
-			if headers.Len() > 0 {
-				args = append(args, "-headers", headers.String())
-			}
+	if isHTTPMediaInput(config.StreamURL) {
+		opts := source.SameOriginProxyOptions{UserAgent: config.UserAgent, Headers: config.Headers}
+		if err := opts.ValidateHeaders(); err != nil {
+			return nil, err
+		}
+		if config.UserAgent != "" {
+			args = append(args, "-user_agent", config.UserAgent)
+		}
+		var headers strings.Builder
+		writeSubtitleFFmpegHeaderBlock(&headers, config.Headers, config.UserAgent)
+		if headers.Len() > 0 {
+			args = append(args, "-headers", headers.String())
 		}
 	}
-	return s.appendAudioCaptureInput(args, normalizeMediaInput(config.StreamURL)), nil
+	return s.appendAudioCaptureInput(args, input), nil
 }
 
 func (s *LiveASRSession) appendAudioCaptureInput(args []string, input string) []string {
+	tail := make([]string, 0, len(args)+16)
 	if s.isFinite() {
-		args = append(args, "-re")
+		tail = append(tail, "-re")
 	}
 	if s.config.StartOffset > 0 {
-		args = append(args, "-ss", fmt.Sprintf("%.3f", s.config.StartOffset.Seconds()))
+		tail = append(tail, "-ss", fmt.Sprintf("%.3f", s.config.StartOffset.Seconds()))
+	}
+	if !s.isFinite() && isHTTPMediaInput(input) {
+		// A live HTTP(S) feed drops sockets routinely. Let FFmpeg reconnect
+		// and bound a hung read instead of blocking the session forever.
+		tail = append(tail, "-reconnect", "1", "-reconnect_streamed", "1",
+			"-reconnect_delay_max", "5", "-rw_timeout", asrCaptureRWTimeoutMicros)
 	}
 	audioMap := fmt.Sprintf("0:a:%d", max(0, s.config.AudioTrackIndex))
-	return append(args, "-i", input, "-map", audioMap, "-ac", "1", "-ar", "16000",
+	tail = append(tail, "-i", input, "-map", audioMap, "-ac", "1", "-ar", "16000",
 		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
+	// The demuxer guard is inserted directly before -i: it applies to the input
+	// that follows and cannot reach the pipe:1 output arguments.
+	return append(args, ffmpegInputOptionsAfterPacing(ffmpegInputOptionsFor(input), tail)...)
 }
 
 func (s *LiveASRSession) isFinite() bool {
@@ -1812,6 +2060,19 @@ func nestPunctuationStage(stageDir string) error {
 	entries, err := os.ReadDir(stageDir)
 	if err != nil {
 		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !asrStageNameAllowed(name) || (asrStageNameOwnedByCatalog(name) &&
+			name != punctuationModelDirectory && name != punctuationModelID) {
+			return fmt.Errorf("模型归档包含不属于该模型的顶层条目：%q", name)
+		}
+		if entry.IsDir() && len(entries) == 1 {
+			continue
+		}
+		if !entry.Type().IsRegular() || name == punctuationModelDirectory || name == punctuationModelID {
+			return fmt.Errorf("模型归档包含不支持的顶层条目：%q", name)
+		}
 	}
 	target := filepath.Join(stageDir, punctuationModelDirectory)
 	// A single wrapper directory (whatever its name) that already holds the
@@ -1862,10 +2123,112 @@ func DownloadASRModelWithProgress(ctx context.Context, client *http.Client, spec
 	if len(spec.Files) > 0 {
 		return downloadASRModelFiles(ctx, client, spec, modelDir, report)
 	}
-	if !strings.HasSuffix(strings.ToLower(spec.DownloadURL), ".tar.bz2") {
+	spec.DownloadURL = strings.TrimSpace(spec.DownloadURL)
+	if !SupportsAutoDownload(spec) {
 		return "", fmt.Errorf("模型 %s 为多文件目录，请手动下载至 %s", spec.Name, asrModelDir(modelDir))
 	}
 	return downloadASRModelArchive(ctx, client, spec, modelDir, report)
+}
+
+// asrDownloadSchemeError reports a model download URL that is not HTTPS.
+var asrDownloadSchemeError = errors.New("模型下载地址必须使用 HTTPS")
+
+// asrDownloadClient returns the client used for a model download, a URL guard
+// for it, and a cleanup func the caller must defer. The guard accepts https://
+// plus, for local unit tests and loopback mirrors only, plain http:// on a
+// loopback host, and it refuses a redirect that downgrades HTTPS to HTTP. The
+// cleanup releases the private connection pool allocated for a nil client.
+func asrDownloadClient(client *http.Client) (*http.Client, func(string) error, func(), error) {
+	cleanup := func() {}
+	if client == nil {
+		// Honor system proxy settings for the download instead of dialing
+		// directly with a bare client.
+		systemClient, err := source.NewHTTPClient(5*time.Minute, source.ProxyConfig{UseSystemProxy: true})
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("创建模型下载客户端失败：%w", err)
+		}
+		// NewHTTPClient shares a pool per proxy policy. Keep the same proxy
+		// resolver and retry policy on a transport owned by this download.
+		client, cleanup = source.CloneClientWithProxy(systemClient, source.BaseHTTPTransport(systemClient.Transport).Proxy)
+	}
+	cp := *client
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if client.CheckRedirect != nil {
+			if err := client.CheckRedirect(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 {
+			if err := checkASRDownloadURL(req.URL.String()); err != nil {
+				return err
+			}
+			if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return asrDownloadSchemeError
+			}
+		}
+		return nil
+	}
+	return &cp, checkASRDownloadURL, cleanup, nil
+}
+
+// checkASRDownloadURL enforces the download scheme: HTTPS everywhere, plain HTTP
+// only towards a loopback host (a local mirror or a httptest server).
+func checkASRDownloadURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return errors.New("模型下载地址无效")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		host := strings.Trim(parsed.Hostname(), "[]")
+		if strings.EqualFold(host, "localhost") {
+			return nil
+		}
+		if addr, addrErr := netip.ParseAddr(host); addrErr == nil && addr.IsLoopback() {
+			return nil
+		}
+		return asrDownloadSchemeError
+	default:
+		return asrDownloadSchemeError
+	}
+}
+
+// maxASRArchiveEntries limits archive headers, manifest files and the number
+// of distinct directories materialized by either download path.
+const maxASRArchiveEntries = 2048
+
+// asrArchiveTypeAllowed reports whether one TAR entry may be extracted. Only
+// regular files and directories are accepted. tar.Reader already consumes PAX
+// and GNU long-name records internally, so a link, FIFO, device node or vendor
+// type that reaches the caller is rejected instead of silently skipped: skipping
+// let an archive validate while carrying payload nothing ever extracted.
+func asrArchiveTypeAllowed(typeflag byte) bool {
+	switch typeflag {
+	case tar.TypeReg, tar.TypeRegA, tar.TypeDir, tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
+		return true
+	default:
+		return false
+	}
+}
+
+// countASRStageDirs accounts for the implicit parent directories of a clean,
+// slash-separated path before extraction creates any of them.
+func countASRStageDirs(dirs map[string]struct{}, dir string) error {
+	for dir != "." {
+		if _, exists := dirs[dir]; exists {
+			break
+		}
+		if len(dirs) == maxASRArchiveEntries {
+			return fmt.Errorf("模型归档目录过多（上限 %d）", maxASRArchiveEntries)
+		}
+		dirs[dir] = struct{}{}
+		dir = path.Dir(dir)
+	}
+	return nil
 }
 
 // downloadASRModelArchive downloads, validates, and atomically publishes a
@@ -1879,16 +2242,15 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 		return "", err
 	}
 	CleanupStaleASRTempDirs(targetDir)
-	if client == nil {
-		// Honor system proxy settings for the download instead of dialing
-		// directly with a bare client.
-		systemClient, cErr := source.NewHTTPClient(5*time.Minute, source.ProxyConfig{UseSystemProxy: true})
-		if cErr != nil {
-			return "", fmt.Errorf("创建模型下载客户端失败：%w", cErr)
-		}
-		client = systemClient
-	}
 	report(ASRDownloadProgress{Status: ASRStatusDownloading, FileName: filepath.Base(spec.DownloadURL)})
+	client, checkURL, cleanup, err := asrDownloadClient(client)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	if checkErr := checkURL(strings.TrimSpace(spec.DownloadURL)); checkErr != nil {
+		return "", fmt.Errorf("模型下载地址不安全：%w", checkErr)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.DownloadURL, nil)
 	if err != nil {
 		return "", err
@@ -1923,14 +2285,23 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	}()
 
 	const maxArchiveBytes = 512 << 20
-	limitedBody := io.LimitReader(resp.Body, maxArchiveBytes+1)
-	bzr := bzip2.NewReader(limitedBody)
+	// Report real download progress while the archive streams in: bzip2 only
+	// yields decompressed bytes, so an unwrapped body would leave the UI frozen
+	// at the initial 0% until extraction starts.
+	progressBody := &asrDownloadProgressReader{
+		reader:     io.LimitReader(resp.Body, maxArchiveBytes+1),
+		report:     report,
+		fileName:   filepath.Base(spec.DownloadURL),
+		totalBytes: max(0, resp.ContentLength),
+	}
+	bzr := bzip2.NewReader(progressBody)
 	// Enforce maxArchiveBytes across ALL decompressed bytes (including headers, regular files,
 	// skipped TAR payloads, and post-TAR trailing blocks).
 	countedBZR := &limitedDecompressReader{r: bzr, limit: maxArchiveBytes}
 	tr := tar.NewReader(countedBZR)
-	cleanRoot := filepath.Clean(stageDir) + string(filepath.Separator)
 	var written int64
+	archiveEntries := 0
+	dirs := make(map[string]struct{})
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -1939,16 +2310,48 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 		if err != nil {
 			return "", fmt.Errorf("解压模型归档失败：%w", err)
 		}
-		dest := filepath.Clean(filepath.Join(stageDir, hdr.Name))
-		if !strings.HasPrefix(dest, cleanRoot) && dest != filepath.Clean(stageDir) {
+		// Refuse an over-limit entry before it can create a file or directory.
+		archiveEntries++
+		if archiveEntries > maxASRArchiveEntries {
+			return "", fmt.Errorf("模型归档条目过多（上限 %d）", maxASRArchiveEntries)
+		}
+		// Only plain files and directories may appear. tar.Reader hides PAX and
+		// GNU long-name meta records itself, so anything else that surfaces here
+		// — a symlink, hardlink, FIFO, device node or an unknown vendor type —
+		// is rejected explicitly rather than silently skipped, which is what let
+		// a hostile archive pass validation with a payload it never extracted.
+		if !asrArchiveTypeAllowed(hdr.Typeflag) {
+			return "", fmt.Errorf("模型归档包含不支持的文件类型 %q：%s", hdr.Typeflag, hdr.Name)
+		}
+		for key := range hdr.PAXRecords {
+			if strings.HasPrefix(key, "GNU.sparse.") {
+				return "", fmt.Errorf("模型归档包含不支持的稀疏文件：%s", hdr.Name)
+			}
+		}
+		kind := hdr.Typeflag
+		if kind != tar.TypeReg && kind != tar.TypeRegA && kind != tar.TypeDir {
+			continue // TAR metadata has no destination on disk.
+		}
+		if !validASRArchivePath(hdr.Name) {
 			return "", errors.New("模型归档包含非法路径")
 		}
-		switch hdr.Typeflag {
+		relative := path.Clean(hdr.Name)
+		dest := filepath.Join(stageDir, filepath.FromSlash(relative))
+		switch kind {
 		case tar.TypeDir:
+			if err := countASRStageDirs(dirs, relative); err != nil {
+				return "", err
+			}
 			if err := os.MkdirAll(dest, 0o755); err != nil {
 				return "", err
 			}
-		case tar.TypeReg:
+		case tar.TypeReg, tar.TypeRegA:
+			if relative == "." {
+				return "", errors.New("模型归档包含非法路径")
+			}
+			if err := countASRStageDirs(dirs, path.Dir(relative)); err != nil {
+				return "", err
+			}
 			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 				return "", err
 			}
@@ -1983,7 +2386,12 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 		return "", errors.New("模型归档尾部包含多余数据或超出大小限制")
 	}
 
-	report(ASRDownloadProgress{Status: ASRStatusExtracting, Fraction: 1})
+	progressBody.flush(false)
+	finished := ASRDownloadProgress{
+		Status: ASRStatusExtracting, Fraction: 1,
+		BytesDone: progressBody.read, BytesTotal: progressBody.totalBytes,
+	}
+	report(finished)
 
 	entries, err := finalizeASRStage(stageDir, spec.ID)
 	if err != nil {
@@ -1998,7 +2406,8 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	if err := publishASRStage(targetDir, stageDir, entries); err != nil {
 		return "", err
 	}
-	report(ASRDownloadProgress{Status: ASRStatusInstalled, Fraction: 1})
+	finished.Status = ASRStatusInstalled
+	report(finished)
 	return targetDir, nil
 }
 
@@ -2006,11 +2415,12 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 // sizes, and validates that the staged model is complete. It returns the
 // top-level entries that publishASRStage should move into the model root.
 func finalizeASRStage(stageDir, specID string) ([]os.DirEntry, error) {
+	specID = strings.TrimSpace(specID)
 	// Punctuation archives ship their weights and tokens at the archive root.
 	// Nest them under the canonical model directory so a flat archive never
 	// scatters model files directly into the ASR model root, where deletion
 	// cannot tell them apart from other models.
-	if strings.EqualFold(strings.TrimSpace(specID), punctuationModelID) {
+	if strings.EqualFold(specID, punctuationModelID) {
 		if err := nestPunctuationStage(stageDir); err != nil {
 			return nil, err
 		}
@@ -2023,6 +2433,14 @@ func finalizeASRStage(stageDir, specID string) ([]os.DirEntry, error) {
 	}
 	if len(stagedEntries) == 0 {
 		return nil, errors.New("模型归档为空")
+	}
+	// The stage must contain exactly the entry (or entries) that belong to this
+	// model spec — nothing else. Enforcing that boundary here, before the
+	// complete-marker write and before publishASRStage, is what stops one
+	// archive from overwriting a sibling model, its .active pointer, or a
+	// versioned directory it has no business touching.
+	if bErr := validateASRStageBoundary(stageDir, specID, stagedEntries); bErr != nil {
+		return nil, bErr
 	}
 	for _, entry := range stagedEntries {
 		if entry.IsDir() {
@@ -2043,7 +2461,7 @@ func finalizeASRStage(stageDir, specID string) ([]os.DirEntry, error) {
 			break
 		}
 	}
-	if !validated && strings.EqualFold(strings.TrimSpace(specID), punctuationModelID) {
+	if !validated && strings.EqualFold(specID, punctuationModelID) {
 		// The punctuation model is not part of builtinASRModels, so validate its
 		// staged CT-transformer weights and vocabulary explicitly.
 		_, _, _, ok := punctuationFilesIn(filepath.Join(stageDir, punctuationModelDirectory))
@@ -2057,6 +2475,97 @@ func finalizeASRStage(stageDir, specID string) ([]os.DirEntry, error) {
 	return stagedEntries, nil
 }
 
+// expectedASRStageNames returns the exact top-level names a validated staging
+// directory may contain for specID. An empty result means the spec is not one
+// this package can name, and validateASRStageBoundary then only accepts a stage
+// that cannot overwrite any catalog model.
+func expectedASRStageNames(specID string) []string {
+	id := strings.TrimSpace(specID)
+	if strings.EqualFold(id, punctuationModelID) {
+		// nestPunctuationStage has already folded the archive into the canonical
+		// directory; the id spelling is what older archives extract to.
+		return []string{punctuationModelDirectory, punctuationModelID}
+	}
+	for _, m := range builtinASRModels {
+		if strings.EqualFold(m.id, id) {
+			return []string{m.directory, m.id}
+		}
+	}
+	return nil
+}
+
+// asrStageNameOwnedByCatalog includes the directory and flat weight names
+// each catalog model can resolve. Case variants can alias those paths on disk.
+func asrStageNameOwnedByCatalog(name string) bool {
+	if strings.EqualFold(name, punctuationModelDirectory) || strings.EqualFold(name, punctuationModelID) {
+		return true
+	}
+	for _, m := range builtinASRModels {
+		if strings.EqualFold(name, m.directory) || strings.EqualFold(name, m.id) {
+			return true
+		}
+		for _, weight := range flatASRWhisperNames(m.id) {
+			if strings.EqualFold(name, weight) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func flatASRWhisperNames(id string) []string {
+	switch strings.ToLower(filepath.Ext(id)) {
+	case ".bin", ".pt":
+		return []string{id}
+	default:
+		return []string{id + ".bin", "ggml-" + id + ".bin", id + ".pt"}
+	}
+}
+
+func asrStageNameAllowed(name string) bool {
+	if !validASRArchivePath(name) || strings.ContainsRune(name, '/') || strings.HasPrefix(name, ".") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, ".active") || strings.Contains(lower, ".tmp-") || strings.Contains(lower, asrDeletePendingMarker) {
+		return false
+	}
+	if i := strings.LastIndex(lower, ".v"); i >= 0 && i+2 < len(lower) {
+		_, err := strconv.ParseInt(lower[i+2:], 10, 64)
+		return err != nil
+	}
+	return true
+}
+
+// validateASRStageBoundary requires a single catalog directory or one flat
+// Whisper weight whose filename belongs to the requested model.
+func validateASRStageBoundary(stageDir, specID string, entries []os.DirEntry) error {
+	id := strings.TrimSpace(specID)
+	if !asrStageNameAllowed(id) || strings.Contains(id, "..") {
+		return fmt.Errorf("invalid ASR model ID: %q", specID)
+	}
+	if len(entries) != 1 {
+		return errors.New("模型归档必须包含一个顶层模型条目")
+	}
+	name := entries[0].Name()
+	if !asrStageNameAllowed(name) {
+		return fmt.Errorf("模型归档包含非法的顶层条目：%q", name)
+	}
+	info, err := os.Lstat(filepath.Join(stageDir, name))
+	if err != nil {
+		return fmt.Errorf("读取模型归档条目失败：%w", err)
+	}
+	allowed := expectedASRStageNames(id)
+	if info.IsDir() && slices.Contains(allowed, name) {
+		return nil
+	}
+	if len(allowed) == 0 && info.Mode().IsRegular() && info.Size() > 0 &&
+		slices.Contains(flatASRWhisperNames(id), name) && !asrStageNameOwnedByCatalog(name) {
+		return nil
+	}
+	return fmt.Errorf("模型归档包含不属于该模型的顶层条目：%q", name)
+}
+
 // publishASRStage atomically moves validated staging entries into targetDir.
 // A zero-gap replacement publishes into a sibling versioned directory and then
 // flips the .active pointer in a single rename, so no observer ever sees a
@@ -2067,6 +2576,13 @@ func publishASRStage(targetDir, stageDir string, entries []os.DirEntry) error {
 	for _, entry := range entries {
 		src := filepath.Join(stageDir, entry.Name())
 		dst := filepath.Join(targetDir, entry.Name())
+		if !entry.IsDir() {
+			// Whisper resolves its weight by filename and never reads an .active pointer.
+			if err := os.Rename(src, dst); err != nil {
+				return fmt.Errorf("安装模型失败：%w", err)
+			}
+			continue
+		}
 		ptrPath := dst + ".active"
 
 		var prevActiveDir string
@@ -2146,6 +2662,9 @@ const maxASRModelFileBytes = 512 << 20
 // file lands in the staging directory, is optionally verified against its
 // SHA-256 checksum, and the complete download is validated before publication.
 func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRModelSpec, modelDir string, report func(ASRDownloadProgress)) (string, error) {
+	if len(spec.Files) > maxASRArchiveEntries {
+		return "", fmt.Errorf("模型文件清单条目过多（上限 %d）", maxASRArchiveEntries)
+	}
 	targetDir := asrModelDir(modelDir)
 	if targetDir == "" {
 		return "", errors.New("无法确定 ASR 模型目录")
@@ -2154,17 +2673,13 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 		return "", err
 	}
 	CleanupStaleASRTempDirs(targetDir)
-	if client == nil {
-		// Honor system proxy settings for the download instead of dialing
-		// directly with a bare client.
-		systemClient, cErr := source.NewHTTPClient(5*time.Minute, source.ProxyConfig{UseSystemProxy: true})
-		if cErr != nil {
-			return "", fmt.Errorf("创建模型下载客户端失败：%w", cErr)
-		}
-		client = systemClient
+	client, checkURL, cleanup, err := asrDownloadClient(client)
+	if err != nil {
+		return "", err
 	}
-
+	defer cleanup()
 	files := make([]ASRDownloadFile, 0, len(spec.Files))
+	dirs := make(map[string]struct{})
 	modelDirectory := ""
 	for _, m := range builtinASRModels {
 		if strings.EqualFold(m.id, strings.TrimSpace(spec.ID)) {
@@ -2172,7 +2687,6 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 			break
 		}
 	}
-	var totalBytes int64
 	for _, file := range spec.Files {
 		relative, ok := cleanASRDownloadPath(file.RelativePath)
 		if !ok || strings.TrimSpace(file.URL) == "" {
@@ -2184,14 +2698,25 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 			!strings.HasPrefix(relative, strings.TrimSpace(spec.ID)+"/") {
 			relative = modelDirectory + "/" + relative
 		}
-		file.RelativePath = relative
-		files = append(files, file)
-		if file.Size > 0 {
-			totalBytes += file.Size
+		if err := countASRStageDirs(dirs, path.Dir(relative)); err != nil {
+			return "", err
 		}
+		file.RelativePath = relative
+		if checkErr := checkURL(strings.TrimSpace(file.URL)); checkErr != nil {
+			return "", fmt.Errorf("模型文件下载地址不安全：%w", checkErr)
+		}
+		files = append(files, file)
 	}
 	if len(files) == 0 {
 		return "", errors.New("模型缺少下载文件清单")
+	}
+	var totalBytes int64
+	for _, file := range files {
+		if file.Size <= 0 || file.Size > maxASRModelFileBytes {
+			totalBytes = 0
+			break
+		}
+		totalBytes += file.Size
 	}
 
 	asrDirMu.Lock()
@@ -2219,11 +2744,17 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 		FileName: filepath.Base(files[0].RelativePath),
 	})
 	var done int64
-	for _, file := range files {
+	for index, file := range files {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		written, err := downloadASRModelFile(ctx, client, stageDir, file, totalBytes, done, report)
+		progress := asrFileProgress{
+			totalBytes: totalBytes,
+			offset:     done,
+			index:      index,
+			count:      len(files),
+		}
+		written, err := downloadASRModelFile(ctx, client, stageDir, file, progress, report)
 		if err != nil {
 			return "", err
 		}
@@ -2231,7 +2762,7 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 	}
 
 	report(ASRDownloadProgress{
-		Status: ASRStatusExtracting, Fraction: asrDownloadFraction(done, totalBytes),
+		Status: ASRStatusExtracting, Fraction: 1,
 		BytesDone: done, BytesTotal: totalBytes,
 	})
 	entries, err := finalizeASRStage(stageDir, spec.ID)
@@ -2251,9 +2782,17 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 	return targetDir, nil
 }
 
+// asrFileProgress describes where one file sits in the manifest download.
+type asrFileProgress struct {
+	totalBytes int64
+	offset     int64
+	index      int
+	count      int
+}
+
 // downloadASRModelFile streams one manifest file into the staging directory and
 // returns the number of bytes written.
-func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir string, file ASRDownloadFile, totalBytes, offset int64, report func(ASRDownloadProgress)) (int64, error) {
+func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir string, file ASRDownloadFile, progress asrFileProgress, report func(ASRDownloadProgress)) (int64, error) {
 	dest := filepath.Join(stageDir, filepath.FromSlash(file.RelativePath))
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return 0, err
@@ -2278,9 +2817,15 @@ func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir str
 		return 0, err
 	}
 	hasher := sha256.New()
+	fallbackStart, fallbackEnd := asrFileFallback(progress.index, progress.count)
+	fileTotalBytes := file.Size
+	if fileTotalBytes <= 0 {
+		fileTotalBytes = resp.ContentLength
+	}
 	reader := &asrDownloadProgressReader{
 		reader: resp.Body, report: report, fileName: name,
-		totalBytes: totalBytes, offset: offset,
+		totalBytes: progress.totalBytes, offset: progress.offset,
+		fileTotalBytes: fileTotalBytes, fallbackStart: fallbackStart, fallbackEnd: fallbackEnd,
 	}
 	written, copyErr := io.Copy(io.MultiWriter(out, hasher), io.LimitReader(reader, maxASRModelFileBytes+1))
 	closeErr := out.Close()
@@ -2306,17 +2851,22 @@ func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir str
 			return 0, fmt.Errorf("模型文件 %s 校验失败：SHA-256 不匹配", name)
 		}
 	}
+	reader.flush(true)
 	return written, nil
 }
 
 type asrDownloadProgressReader struct {
-	reader     io.Reader
-	report     func(ASRDownloadProgress)
-	fileName   string
-	totalBytes int64
-	offset     int64
-	read       int64
-	lastReport int64
+	reader         io.Reader
+	report         func(ASRDownloadProgress)
+	fileName       string
+	totalBytes     int64
+	offset         int64
+	fileTotalBytes int64
+	fallbackStart  float64
+	fallbackEnd    float64
+	read           int64
+	lastReport     int64
+	lastFraction   float64
 }
 
 func (r *asrDownloadProgressReader) Read(p []byte) (int, error) {
@@ -2324,17 +2874,44 @@ func (r *asrDownloadProgressReader) Read(p []byte) (int, error) {
 	if n > 0 {
 		r.read += int64(n)
 		if r.read-r.lastReport >= 256<<10 || err != nil {
-			r.lastReport = r.read
-			r.report(ASRDownloadProgress{
-				Status:     ASRStatusDownloading,
-				Fraction:   asrDownloadFraction(r.offset+r.read, r.totalBytes),
-				BytesDone:  r.offset + r.read,
-				BytesTotal: r.totalBytes,
-				FileName:   r.fileName,
-			})
+			r.flush(false)
 		}
 	}
 	return n, err
+}
+
+// flush reports the bytes read so far, so a short download that never reaches
+// the report threshold still delivers its final progress instead of leaving the
+// bar at the initial value.
+func (r *asrDownloadProgressReader) flush(complete bool) {
+	fraction := r.fraction(complete)
+	if r.read == r.lastReport && fraction == r.lastFraction {
+		return
+	}
+	r.lastReport = r.read
+	r.lastFraction = fraction
+	r.report(ASRDownloadProgress{
+		Status:     ASRStatusDownloading,
+		Fraction:   fraction,
+		BytesDone:  r.offset + r.read,
+		BytesTotal: r.totalBytes,
+		FileName:   r.fileName,
+	})
+}
+
+// fraction reports overall progress, preferring exact byte accounting and
+// falling back to the file's slice of the manifest bar when no total is known.
+func (r *asrDownloadProgressReader) fraction(complete bool) float64 {
+	if r.totalBytes > 0 {
+		return asrDownloadFraction(r.offset+r.read, r.totalBytes)
+	}
+	if complete {
+		return r.fallbackEnd
+	}
+	// Without even a per-file length, report bytes during transfer and count
+	// the file toward the fraction once it completes.
+	fileFraction := asrDownloadFraction(r.read, r.fileTotalBytes)
+	return min(r.fallbackStart+fileFraction*(r.fallbackEnd-r.fallbackStart), r.fallbackEnd)
 }
 
 func asrDownloadFraction(done, total int64) float64 {
@@ -2345,11 +2922,18 @@ func asrDownloadFraction(done, total int64) float64 {
 	return min(max(fraction, 0), 1)
 }
 
+// asrFileFallback places manifest file index out of count on the overall
+// progress bar by returning the slice's endpoints, so a size-less
+// manifest still yields a bar that advances one file at a time.
+func asrFileFallback(index, count int) (start, end float64) {
+	return asrDownloadFraction(int64(index), int64(count)), asrDownloadFraction(int64(index)+1, int64(count))
+}
+
 // cleanASRDownloadPath validates a slash-separated model-relative path so a
 // manifest can never escape the staging directory.
 func cleanASRDownloadPath(path string) (string, bool) {
 	path = strings.TrimSpace(filepath.ToSlash(path))
-	if path == "" || strings.HasPrefix(path, "/") || strings.ContainsRune(path, '\x00') {
+	if !validASRArchivePath(path) {
 		return "", false
 	}
 	for _, part := range strings.Split(path, "/") {
@@ -2358,6 +2942,23 @@ func cleanASRDownloadPath(path string) (string, bool) {
 		}
 	}
 	return path, true
+}
+
+// validASRArchivePath accepts TAR's optional "./" prefix and trailing slash.
+// It rejects Windows stream syntax and components that Win32 may normalize.
+func validASRArchivePath(name string) bool {
+	if !filepath.IsLocal(filepath.FromSlash(name)) || strings.ContainsAny(name, "\\:") {
+		return false
+	}
+	if strings.IndexFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part == ".." || (part != "." && strings.TrimRight(part, ". ") != part) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.CancelFunc, audio io.Reader, dir string, backend localASR) error {
@@ -2400,8 +3001,38 @@ func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.
 		}
 	}
 
+	// failChunk records one skipped chunk and reports whether the session must
+	// stop. A single bad chunk (a transient recognizer crash or a full disk
+	// for one write) must not end a live session; only a run of them does.
+	consecutiveFailures := 0
+	failChunk := func(err error) bool {
+		consecutiveFailures++
+		if s.config.OnChunkError != nil {
+			s.config.OnChunkError(err)
+		}
+		if consecutiveFailures < asrMaxConsecutiveChunkFailures {
+			return false
+		}
+		workerFailed.Store(true)
+		workerErrCh <- fmt.Errorf("ASR failed on %d consecutive audio chunks: %w", consecutiveFailures, err)
+		abortCapture()
+		return true
+	}
+
 	go func() {
 		defer cancelWorker()
+		defer func() {
+			// A panic in the recognizer glue or a caller callback must end this
+			// session with an error, not crash the whole application.
+			if r := recover(); r != nil {
+				workerFailed.Store(true)
+				select {
+				case workerErrCh <- fmt.Errorf("ASR worker panic: %v", r):
+				default:
+				}
+				abortCapture()
+			}
+		}()
 		wav := filepath.Join(dir, "chunk.wav")
 		for {
 			select {
@@ -2415,25 +3046,26 @@ func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.
 				}
 				if err := writeASRWAV(wav, ch.data); err != nil {
 					recycle(ch.data)
-					workerFailed.Store(true)
-					workerErrCh <- fmt.Errorf("write ASR audio chunk: %w", err)
-					abortCapture()
-					return
+					if failChunk(fmt.Errorf("write ASR audio chunk: %w", err)) {
+						return
+					}
+					continue
 				}
 				// The WAV file owns the audio now; the read loop may reuse the
 				// buffer while transcription runs.
 				recycle(ch.data)
 				text, err := backend.transcribe(workerCtx, wav)
 				if err != nil {
-					if workerCtx.Err() == nil {
-						workerFailed.Store(true)
-						workerErrCh <- err
-						abortCapture()
-					} else {
+					if workerCtx.Err() != nil {
 						workerErrCh <- workerCtx.Err()
+						return
 					}
-					return
+					if failChunk(err) {
+						return
+					}
+					continue
 				}
+				consecutiveFailures = 0
 				line := LiveSubtitleLine{Original: text, Final: true, Timestamp: ch.at, MediaStart: ch.start, MediaEnd: ch.end}
 				if err := s.feedCaption(workerCtx, line); err != nil {
 					if workerCtx.Err() != nil {
@@ -2561,15 +3193,31 @@ func (b localASR) transcribe(ctx context.Context, wav string) (string, error) {
 	var outputFile string
 	switch b.kind {
 	case asrWhisperCLI:
-		prefix := filepath.Join(filepath.Dir(wav), "transcript")
-		outputFile = prefix + ".txt"
-		args = []string{"-m", b.model, "-l", b.language, "-f", wav, "-otxt", "-of", prefix, "-np"}
+		modelPath, err := narrowCLIPath(b.model)
+		if err != nil {
+			return "", fmt.Errorf("whisper-cli model path: %w", err)
+		}
+		wavPath, err := narrowCLIPath(wav)
+		if err != nil {
+			return "", fmt.Errorf("whisper-cli audio path: %w", err)
+		}
+		// The output file does not exist yet. Use the spelling of the WAV's
+		// existing parent directory so an 8.3 alias works for the output too.
+		outputFile = filepath.Join(filepath.Dir(wav), "transcript.txt")
+		prefix := filepath.Join(filepath.Dir(wavPath), "transcript")
+		args = []string{"-m", modelPath, "-l", b.language, "-f", wavPath, "-otxt", "-of", prefix, "-np"}
 	case asrWhisper:
 		outputFile = strings.TrimSuffix(wav, filepath.Ext(wav)) + ".txt"
 		args = []string{wav, "--model", b.model, "--task", "transcribe", "--output_dir", filepath.Dir(wav), "--output_format", "txt", "--verbose", "False"}
 		if b.language != "auto" {
 			args = append(args, "--language", b.language)
 		}
+	case asrSherpa, asrSherpaOffline:
+		wavPath, err := narrowCLIPath(wav)
+		if err != nil {
+			return "", fmt.Errorf("%s audio path: %w", b.kind, err)
+		}
+		args = append(slices.Clone(b.args), wavPath)
 	default:
 		args = append(slices.Clone(b.args), wav)
 	}
@@ -2578,23 +3226,23 @@ func (b localASR) transcribe(ctx context.Context, wav string) (string, error) {
 			return "", fmt.Errorf("clear previous ASR transcript: %w", err)
 		}
 	}
-	cmd := exec.CommandContext(ctx, b.bin, args...)
+	cmd, err := asrCommandContext(ctx, b.bin, args)
+	if err != nil {
+		return "", err
+	}
 	configureSubprocess(cmd)
 	const maxOutput = 1 << 20
-	var output limitedCommandOutput
-	output.limit = maxOutput
-	switch b.kind {
-	case asrSherpa:
-		cmd.Stderr = &output // the streaming CLI writes its result to stderr
-	case asrSherpaOffline:
-		cmd.Stdout = &output
+	stdout := limitedCommandOutput{limit: maxOutput}
+	stderr := limitedCommandOutput{limit: maxOutput}
+	if b.kind == asrSherpa || b.kind == asrSherpaOffline {
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	}
-	err := runSubprocess(cmd)
+	err = runSubprocess(cmd)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if output.overflow {
-		return "", errors.New("ASR transcript exceeds the 1 MiB output limit")
+	if stdout.overflow || stderr.overflow {
+		return "", errors.New("ASR transcript exceeds the 1 MiB per-stream output limit")
 	}
 	if err != nil {
 		return "", fmt.Errorf("%s failed to recognize audio; check the executable and model files: %w", b.kind, err)
@@ -2612,17 +3260,23 @@ func (b localASR) transcribe(ctx context.Context, wav string) (string, error) {
 		return oneLine(string(data)), nil
 	}
 
-	// Match the single result record and ignore CLI progress and diagnostic lines.
-	for _, line := range strings.Split(output.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var result struct {
-			Text *string `json:"text"`
-		}
-		if json.Unmarshal([]byte(line), &result) == nil && result.Text != nil {
-			return oneLine(*result.Text), nil
+	outputs := []*limitedCommandOutput{&stdout, &stderr}
+	if b.kind == asrSherpa {
+		outputs[0], outputs[1] = outputs[1], outputs[0]
+	}
+	for _, output := range outputs {
+		for line := range strings.SplitSeq(output.String(), "\n") {
+			// SHERPA_ONNX_LOGE prefixes the JSON with a source location.
+			start := strings.IndexByte(line, '{')
+			if start < 0 {
+				continue
+			}
+			var result struct {
+				Text *string `json:"text"`
+			}
+			if json.Unmarshal([]byte(line[start:]), &result) == nil && result.Text != nil {
+				return oneLine(*result.Text), nil
+			}
 		}
 	}
 	return "", fmt.Errorf("%s did not return a recognizable ASR result", b.kind)

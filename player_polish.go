@@ -33,7 +33,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"kankan/internal/epg"
+	"binggantv/internal/epg"
 )
 
 // playerPolishFrameInterval is the repaint cadence requested while a fade is
@@ -200,11 +200,11 @@ func renderPlayerBufferingCapsule(c *ui.Context, topOffset float32, channelName 
 			ui.Column(c).Gap(3).MaxWidth(240).Children(func() {
 				if channelName != "" {
 					ui.Text(c, channelName).FontSize(11).FontWeight(500).
-						TextColor(ui.RGBA(255, 255, 255, 0.64)).SingleLine()
+						TextColor(ui.RGBA(255, 255, 255, 0.65)).SingleLine()
 				}
 				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Text(c, status).FontSize(12).FontWeight(600).
-						TextColor(ui.Hex("#FFFFFF")).SingleLine().Shrink(0)
+						TextColor(ui.Hex("#FFFFFF")).SingleLine().Shrink(1).MinWidth(0)
 					if engineTag != "" {
 						ui.Row(c).Padding(1, 6).Radius(6).Shrink(0).
 							Background(ui.RGBA(255, 255, 255, 0.10)).
@@ -522,7 +522,68 @@ const (
 	playerWheelVolumeStep = 0.05
 	// playerWheelVolumeDeadzoneDIPs filters trackpad jitter.
 	playerWheelVolumeDeadzoneDIPs = 2
+	// playerWheelVolumePercentDIPs is the wheel travel corresponding to one 1%
+	// volume step (40 DIPs / 5% = 8 DIPs per 1%).
+	playerWheelVolumePercentDIPs = playerWheelVolumeNotchDIPs / (playerWheelVolumeStep * 100)
+	// playerWheelVolumeGestureGap resets stale sub-step accumulation between
+	// separate trackpad gestures so a stray bump never leaks into a later scroll.
+	playerWheelVolumeGestureGap = 350 * time.Millisecond
 )
+
+// playerWheelVolumeAccumulator accumulates fine-grained scroll deltas (such as
+// macOS trackpad sub-2-DIP events) within one gesture until a whole 1% volume
+// step is reached. Discrete mouse wheel notches (>= 8 DIPs) still apply
+// immediately with identical 5%-per-40-DIP sensitivity.
+type playerWheelVolumeAccumulator struct {
+	accumDIPs float64
+	lastAt    time.Time
+}
+
+// Reset discards any buffered sub-step scroll delta.
+func (a *playerWheelVolumeAccumulator) Reset() {
+	if a == nil {
+		return
+	}
+	a.accumDIPs = 0
+	a.lastAt = time.Time{}
+}
+
+// Apply folds deltaY into the current scroll gesture and returns the updated
+// volume and mute state. changed is false while the gesture is still below one
+// whole 1% step or when the clamped output is unchanged.
+func (a *playerWheelVolumeAccumulator) Apply(now time.Time, currentVol float64, muted bool, deltaY float32) (newVol float64, newMuted bool, changed bool) {
+	newVol = polishClamp01(currentVol)
+	newMuted = muted
+	if deltaY == 0 || math.IsNaN(float64(deltaY)) || math.IsInf(float64(deltaY), 0) {
+		return newVol, newMuted, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !a.lastAt.IsZero() && now.Sub(a.lastAt) > playerWheelVolumeGestureGap {
+		a.accumDIPs = 0
+	}
+	if a.accumDIPs != 0 && (a.accumDIPs > 0) != (deltaY > 0) {
+		a.accumDIPs = 0
+	}
+	a.lastAt = now
+	a.accumDIPs += float64(deltaY)
+
+	steps := math.Trunc(-a.accumDIPs / playerWheelVolumePercentDIPs)
+	if steps == 0 {
+		return newVol, newMuted, false
+	}
+	a.accumDIPs += steps * playerWheelVolumePercentDIPs
+	newVol = math.Round(polishClamp01(newVol+steps*0.01)*100) / 100
+	if newMuted && newVol > 0 {
+		newMuted = false
+	}
+	if math.Abs(newVol-currentVol) <= 1e-9 && newMuted == muted {
+		a.accumDIPs = 0
+		return newVol, newMuted, false
+	}
+	return newVol, newMuted, true
+}
 
 // playerGestureOSDIcon picks the icon for the OSD kind.
 func playerGestureOSDIcon(kind playerGestureOSDKind, progress float64) *ui.SVG {
@@ -547,7 +608,12 @@ func playerGestureOSDIcon(kind playerGestureOSDKind, progress float64) *ui.SVG {
 	}
 }
 
-// renderPlayerGestureOSD paints the centered-top gesture pill. It is a no-op
+type playerGestureOSDOverlays struct {
+	hudWidth  float32
+	buffering bool
+}
+
+// renderPlayerGestureOSD paints the top gesture pill. It is a no-op
 // once the OSD expires. While visible it schedules the next frame, so the fade
 // runs at 60 fps even when the video is paused and nothing else invalidates.
 //
@@ -555,7 +621,7 @@ func playerGestureOSDIcon(kind playerGestureOSDKind, progress float64) *ui.SVG {
 // unobstructed; topOffset is the usual titlebar offset used by the other
 // overlays, and the pill sits 10 DIPs below it so it clears the titlebar over
 // bright frames.
-func renderPlayerGestureOSD(c *ui.Context, topOffset float32, osd *playerGestureOSD, now time.Time) {
+func renderPlayerGestureOSD(c *ui.Context, topOffset float32, osd *playerGestureOSD, now time.Time, overlays ...playerGestureOSDOverlays) {
 	if osd == nil || !osd.Active(now) {
 		return
 	}
@@ -564,16 +630,26 @@ func renderPlayerGestureOSD(c *ui.Context, topOffset float32, osd *playerGesture
 	if alpha <= playerControlsFadeSkipThreshold {
 		return
 	}
-	ui.Box(c).Absolute().Top(topOffset + 10).Left(0).Right(0).Center().
+	left, right := float32(14), float32(14)
+	if len(overlays) > 0 {
+		occupied := overlays[0]
+		if winW, _ := c.Size(); occupied.hudWidth > 0 && winW < 2*occupied.hudWidth+300 {
+			right += occupied.hudWidth + 8
+		}
+		if occupied.buffering {
+			topOffset += 54
+		}
+	}
+	ui.Box(c).Absolute().Top(topOffset + 10).Left(left).Right(right).Center().
 		PassThrough().Opacity(alpha).Children(func() {
-		ui.Box(c.Key("pw-gesture-osd")).Radius(16).Clip().Material(glass.Blur{Radius: 14}).Children(func() {
+		ui.Box(c.Key("pw-gesture-osd")).MaxWidthPercent(100).MaxWidth(280).Radius(16).Clip().Material(glass.Blur{Radius: 14}).Children(func() {
 			ui.Row(c).Height(30).Radius(15).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 				Background(ui.RGBA(8, 10, 15, 0.82)).Border(1, ui.RGBA(255, 255, 255, 0.14)).
 				Role(ui.RoleStatus).Children(func() {
 				ui.Icon(c, playerGestureOSDIcon(osd.kind, osd.progress)).FontSize(14).
-					TextColor(ui.Hex("#FFFFFF"))
+					TextColor(ui.Hex("#FFFFFF")).Shrink(0)
 				ui.Text(c, osd.label).FontSize(12.5).FontWeight(600).
-					TextColor(ui.Hex("#FFFFFF")).SingleLine()
+					TextColor(ui.Hex("#FFFFFF")).Shrink(1).MinWidth(0).SingleLine()
 				if osd.kind == playerGestureOSDVolume {
 					renderPlayerPolishMeter(c, 64, 3, osd.progress, aptvCoral)
 				}

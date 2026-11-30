@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 // telemetryCloseEnough compares throughput values with a tolerance far below
@@ -627,13 +627,14 @@ func TestNativeLiveStallDetectorTracksPositionOrBytesProgress(t *testing.T) {
 	t.Run("sub-epsilon position jitter does not count", func(t *testing.T) {
 		base := time.Now()
 		var d nativeLiveStallDetector
+		positions := [...]float64{10.00, 10.02, 10.04}
 		for i := 0; i <= 12; i++ {
-			pos := 10 + float64(i)*0.01 // each step is below the 0.05 epsilon
+			pos := positions[i%len(positions)]
 			if d.Observe(base.Add(time.Duration(i)*time.Second), 1, "playing", pos, 1000) {
 				t.Fatalf("jitter at %ds reported as a stall too early", i)
 			}
 		}
-		if !d.Observe(base.Add(13*time.Second), 1, "playing", 10.13, 1000) {
+		if !d.Observe(base.Add(13*time.Second), 1, "playing", positions[1], 1000) {
 			t.Fatal("sub-epsilon jitter masked a true stall")
 		}
 	})
@@ -800,5 +801,29 @@ func TestNativeLiveStallDetectorHotPathAllocatesNothing(t *testing.T) {
 	}
 	if allocs := testing.AllocsPerRun(64, step); allocs != 0 {
 		t.Fatalf("steady-state Observe allocated %.3f times per call, want 0", allocs)
+	}
+}
+
+func TestNativeLiveStallDetectorProlongedBufferingWithPlaylistBytes(t *testing.T) {
+	base := time.Now()
+	var d nativeLiveStallDetector
+
+	// Even if HLS playlist polling keeps incrementing bytesRead every second,
+	// staying stuck in "buffering" past nativeLiveStallTimeout without position
+	// advancing must report a stall.
+	for i := 0; i <= 12; i++ {
+		if d.Observe(base.Add(time.Duration(i)*time.Second), 1, "buffering", 42, int64(1000+i*400)) {
+			t.Fatalf("prolonged buffering reported too early at %ds", i)
+		}
+	}
+	if !d.Observe(base.Add(13*time.Second), 1, "buffering", 42, 6600) {
+		t.Fatal("prolonged buffering masked by HLS playlist bytes did not report a stall")
+	}
+	// Returning to "playing" clears the buffering timer cleanly.
+	if d.Observe(base.Add(14*time.Second), 1, "playing", 43, 20000) {
+		t.Fatal("resumed playing should clear stall")
+	}
+	if d.Stalled() {
+		t.Fatal("expected Stalled()=false after playback resumed")
 	}
 }

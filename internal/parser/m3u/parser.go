@@ -2,6 +2,7 @@ package m3u
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net/url"
@@ -10,7 +11,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"kankan/internal/model"
+	"golang.org/x/net/http/httpguts"
+
+	"binggantv/internal/model"
 )
 
 // knownChannelAttrKeys holds the kebab-case attributes imported from #EXTINF
@@ -42,6 +45,8 @@ var knownChannelAttrKeys = map[string]struct{}{
 const (
 	keyKankanRouteMarker = "x-kankan-route"
 	keyKankanNameMarker  = "x-kankan-name"
+	keyHTTPRefererAlias  = "http-referer"
+	keyCatchupTypeAlias  = "catchup-type"
 )
 
 // Parsing resource limits. They keep hostile or corrupted playlists from
@@ -110,32 +115,32 @@ func channelMaterializedBytes(ch model.Channel) int {
 
 // checkChannelBudget enforces per-channel route count, total channel/route count,
 // and materialized byte limits BEFORE cloning or JSON-marshaling alternate routes.
-func checkChannelBudget(totalChannels, totalBytes *int, ch model.Channel, urls []string) error {
-	if len(urls) == 0 {
+func checkChannelBudget(totalChannels, totalBytes *int, ch model.Channel, routes []streamRoute) error {
+	if len(routes) == 0 {
 		return nil
 	}
-	subCount := len(urls) - 1
+	subCount := len(routes) - 1
 	if subCount > maxSubChannelsPerChannel {
 		return ErrTooManyChannels
 	}
-	if *totalChannels+len(urls) > maxParsedChannels {
+	if *totalChannels+len(routes) > maxParsedChannels {
 		return ErrTooManyChannels
 	}
 	baseBytes := int64(channelMaterializedBytes(ch))
-	var urlBytes int64
-	for _, u := range urls {
-		urlBytes += int64(len(u))
+	var routeBytes int64
+	for _, route := range routes {
+		routeBytes += int64(route.materializedBytes())
 	}
 	// Account for both the in-memory channel/sub-channel maps and the JSON
 	// copy stored inside KeySubChannels when subCount > 0.
-	est := baseBytes*int64(len(urls)) + urlBytes
+	est := baseBytes*int64(len(routes)) + routeBytes
 	if subCount > 0 {
-		est += baseBytes*int64(subCount) + urlBytes
+		est += baseBytes*int64(subCount) + routeBytes
 	}
 	if int64(*totalBytes)+est > maxTotalParsedBytes {
 		return ErrPlaylistTooLarge
 	}
-	*totalChannels += len(urls)
+	*totalChannels += len(routes)
 	*totalBytes += int(est)
 	return nil
 }
@@ -197,7 +202,7 @@ func isChannelAttrKey(key string) bool {
 	if _, ok := knownChannelAttrKeys[key]; ok {
 		return true
 	}
-	return key == keyKankanRouteMarker || key == keyKankanNameMarker
+	return key == keyKankanRouteMarker || key == keyKankanNameMarker || key == keyCatchupTypeAlias || isSingleLineHeaderAttr(key)
 }
 
 // parseChannelAttrsInto extracts the recognized #EXTINF attributes from raw
@@ -206,14 +211,88 @@ func isChannelAttrKey(key string) bool {
 // the scan, so recognized attributes are always imported no matter how many
 // unknown attributes precede them, while a hostile line full of custom keys
 // still cannot grow the reusable scratch map.
+//
+// Forwarded header attributes are additionally rejected at scan time when the
+// raw value would decode into a CR/LF: dst is reused across lines, so a value
+// that was only deleted after the fact could survive into a later entry.
 func parseChannelAttrsInto(dst map[string]string, raw string) {
-	scanQuotedAttrs(dst, raw, isChannelAttrKey)
+	scanQuotedAttrsFiltered(dst, raw, isChannelAttrKey, isSingleLineHeaderAttr, headerAttrLikelyInjects)
+	sanitizeSingleLineHeaderAttrs(dst)
+	applyPlaylistAttrAliases(dst)
+	if value, ok := dst[model.KeyHTTPHeader]; ok {
+		dst[model.KeyHTTPHeader] = sanitizePlaylistHeaderAttribute(value)
+	}
+}
+
+func applyPlaylistAttrAliases(attrs map[string]string) {
+	if attrs[model.KeyHTTPReferrer] == "" && attrs[keyHTTPRefererAlias] != "" {
+		attrs[model.KeyHTTPReferrer] = attrs[keyHTTPRefererAlias]
+	}
+	if attrs[model.KeyCatchup] == "" && attrs[keyCatchupTypeAlias] != "" {
+		attrs[model.KeyCatchup] = attrs[keyCatchupTypeAlias]
+	}
+}
+
+var singleLineHeaderAttrs = [...]string{
+	model.KeyHTTPUserAgent,
+	model.KeyHTTPReferrer,
+	keyHTTPRefererAlias,
+	"http-origin",
+}
+
+// hasHeaderInjection reports whether value carries a line break or NUL. Those are the
+// only bytes that can split one header into two on the wire, so they are the injection
+// test used for values that legitimately contain spaces or high bytes (which are
+// forgiving in a User-Agent/Referer, but never a CR/LF/NUL).
+func hasHeaderInjection(value string) bool {
+	return strings.ContainsAny(value, "\r\n\x00")
+}
+
+// hasUnsafeHeaderValue reports whether value carries a line break or NUL, or otherwise
+// fails RFC 7230 field-value grammar. Use it for values that become generic header lines.
+func hasUnsafeHeaderValue(value string) bool {
+	return hasHeaderInjection(value) || !httpguts.ValidHeaderFieldValue(value)
+}
+
+// headerAttrLikelyInjects reports whether a raw (still entity-encoded) value would decode
+// into a line break. The check runs on the raw text because scanQuotedAttrs shares one
+// reusable scratch map across every #EXTINF line of a playlist, so a rejected value can
+// still sit in the map while the next line is scanned. Deciding on the raw text lets the
+// scanner stop at the attribute instead of writing it, so nothing hostile is ever stored.
+func headerAttrLikelyInjects(rawValue string) bool {
+	return hasHeaderInjection(rawValue) || strings.Contains(rawValue, "&#13;") || strings.Contains(rawValue, "&#10;")
+}
+
+func isSingleLineHeaderAttr(key string) bool {
+	switch key {
+	case model.KeyHTTPUserAgent, model.KeyHTTPReferrer, keyHTTPRefererAlias, "http-origin":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeSingleLineHeaderAttrs(attrs map[string]string) {
+	for _, key := range singleLineHeaderAttrs {
+		if value, ok := attrs[key]; ok && (hasUnsafeHeaderValue(value) || headerAttrLikelyInjects(value)) {
+			delete(attrs, key)
+		}
+	}
 }
 
 // scanQuotedAttrs is the hand-written scanner shared by the header and channel
 // attribute parsers. A nil keep stores every attribute name; otherwise only
 // names accepted by keep are stored.
 func scanQuotedAttrs(dst map[string]string, raw string, keep func(string) bool) {
+	scanQuotedAttrsFiltered(dst, raw, keep, nil, nil)
+}
+
+// scanQuotedAttrsFiltered is scanQuotedAttrs with a pre-decode value rejection:
+// when a name accepted by rejectName carries a raw value accepted by rejectRaw,
+// the attribute is skipped entirely instead of being stored and deleted later.
+// That matters for a map reused across lines, where a rejected value could
+// otherwise survive into the next line that omits the attribute.
+func scanQuotedAttrsFiltered(dst map[string]string, raw string, keep, rejectName func(string) bool, rejectRaw func(string) bool) {
 	for i := 0; i < len(raw); {
 		// A name may only begin at the start of raw or right after ASCII
 		// whitespace, so only the first byte of a name-byte run is a
@@ -248,8 +327,19 @@ func scanQuotedAttrs(dst map[string]string, raw string, keep func(string) bool) 
 			i = valueEnd + 1
 			continue
 		}
+		if rejectName != nil && rejectName(key) && rejectRaw != nil && rejectRaw(raw[valueStart:valueEnd]) {
+			// Drop the attribute at scan time so neither the reusable scratch
+			// map nor a fresh map ever holds the hostile value.
+			delete(dst, key)
+			i = valueEnd + 1
+			continue
+		}
 		if _, exists := dst[key]; !exists {
-			dst[key] = unescapeAttr(raw[valueStart:valueEnd])
+			value := raw[valueStart:valueEnd]
+			if keep != nil && !isSingleLineHeaderAttr(key) && key != model.KeyHTTPHeader {
+				value = strings.ReplaceAll(value, "\n", " ")
+			}
+			dst[key] = unescapeAttr(value)
 		}
 		i = valueEnd + 1
 	}
@@ -294,7 +384,12 @@ var exportAttrOrder = []string{
 
 // ParseBytes decodes arbitrary charset bytes and parses either M3U or TXT playlists.
 func ParseBytes(raw []byte) (*model.PlaylistResult, error) {
-	return ParseString(DecodeToUTF8(raw))
+	return ParseBytesWithBase(raw, nil)
+}
+
+// ParseBytesWithBase resolves relative stream and logo URLs against the playlist URL.
+func ParseBytesWithBase(raw []byte, base *url.URL) (*model.PlaylistResult, error) {
+	return parseReader(bytes.NewReader(decodeToUTF8Bytes(raw)), base)
 }
 
 // ParseString parses UTF-8 M3U or TXT playlist text into a unified PlaylistResult.
@@ -304,6 +399,14 @@ func ParseString(content string) (*model.PlaylistResult, error) {
 
 // ParseReader streams a playlist line-by-line using bufio.Reader (no 64KB line limit).
 func ParseReader(r io.Reader) (*model.PlaylistResult, error) {
+	return parseReader(r, nil)
+}
+
+func playlistLine(line string) string {
+	return strings.TrimSpace(strings.TrimPrefix(trimLeadingSpace(line), "\uFEFF"))
+}
+
+func parseReader(r io.Reader, base *url.URL) (*model.PlaylistResult, error) {
 	br := bufio.NewReaderSize(r, 32*1024)
 
 	var firstNonEmpty string
@@ -312,12 +415,9 @@ func ParseReader(r io.Reader) (*model.PlaylistResult, error) {
 		if err != nil && err != io.EOF {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
 		}
-		trimmed := strings.TrimSpace(strings.TrimPrefix(line, "\uFEFF"))
+		trimmed := playlistLine(line)
 		if trimmed != "" {
 			firstNonEmpty = trimmed
-			if err == io.EOF {
-				return parseSingleLine(firstNonEmpty)
-			}
 			break
 		}
 		if err == io.EOF {
@@ -332,23 +432,18 @@ func ParseReader(r io.Reader) (*model.PlaylistResult, error) {
 	}
 
 	if strings.HasPrefix(strings.ToUpper(firstNonEmpty), "#EXTM3U") {
-		return parseM3U(firstNonEmpty, br)
+		return parseM3U(firstNonEmpty, br, base)
 	}
-	return parseTXT(firstNonEmpty, br)
+	return parseTXT(firstNonEmpty, br, base)
 }
 
-func parseSingleLine(line string) (*model.PlaylistResult, error) {
-	if strings.HasPrefix(strings.ToUpper(line), "#EXTM3U") {
-		return nil, &model.SourceError{Kind: model.ErrKindZeroChannels}
-	}
-	return parseTXT(line, bufio.NewReader(strings.NewReader("")))
-}
-
-func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error) {
+func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.PlaylistResult, error) {
 	res := &model.PlaylistResult{}
 
 	// Parse #EXTM3U header global attributes using exact delimiter-bounded tokens.
 	hdrAttrs := parseQuotedAttrs(headerLine)
+	sanitizeSingleLineHeaderAttrs(hdrAttrs)
+	applyPlaylistAttrAliases(hdrAttrs)
 	urlTvgs := make([]string, 0, 2)
 	seenTvg := make(map[string]struct{})
 	addTvgs := func(raw string) {
@@ -384,9 +479,11 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 	var (
 		hasInfo           bool
 		currentInfo       string
+		infoContinued     strings.Builder
+		infoOpenQuote     bool
 		currentExtGrp     string
-		pendingVLCUA      string
-		pendingVLCRef     string
+		pendingOptions    playlistRequestOptions
+		pendingHeaders    strings.Builder
 		pendingExtGrp     string
 		pendingSubs       []model.Channel
 		canAttachAltRoute bool
@@ -405,8 +502,10 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 	resetPendingEntry := func() {
 		hasInfo = false
 		currentInfo = ""
-		pendingVLCUA = ""
-		pendingVLCRef = ""
+		infoContinued.Reset()
+		infoOpenQuote = false
+		pendingOptions = playlistRequestOptions{}
+		pendingHeaders.Reset()
 		pendingExtGrp = ""
 	}
 	flushPendingSubs := func() {
@@ -424,8 +523,28 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 
 	for {
 		line, err := readLine(br)
-		trimmed := strings.TrimSpace(line)
+		if err != nil && err != io.EOF {
+			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
+		}
+		trimmed := playlistLine(line)
 		if trimmed != "" {
+			if infoOpenQuote && trimmed[0] != '#' && !looksLikePlaylistStream(trimmed, base) {
+				if infoContinued.Len() == 0 {
+					infoContinued.WriteString(currentInfo)
+				}
+				if infoContinued.Len()+1+len(trimmed) > maxPlaylistLineBytes {
+					return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrLineTooLong}
+				}
+				infoContinued.WriteByte('\n')
+				infoContinued.WriteString(trimmed)
+				currentInfo = infoContinued.String()
+				infoOpenQuote = extInfHasOpenQuote(trimmed, true)
+				if err == io.EOF {
+					break
+				}
+				continue
+			}
+			infoOpenQuote = false
 			// Case-insensitive directive detection without allocating an
 			// uppercased copy of every playlist line.
 			switch {
@@ -437,8 +556,7 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 				if hasInfo {
 					flushPendingSubs()
 					canAttachAltRoute = false
-					pendingVLCUA = ""
-					pendingVLCRef = ""
+					resetPendingEntry()
 				}
 				// A clean state=header -> state=info transition keeps pending
 				// #EXTVLCOPT UA/Referer options: APTV accumulates player options
@@ -449,6 +567,7 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 				// must still apply the option to that channel. They are consumed
 				// (and cleared) only by the stream URL below.
 				currentInfo = trimmed
+				infoOpenQuote = extInfHasOpenQuote(trimmed, false)
 				hasInfo = true
 				pendingExtGrp = ""
 			case hasASCIIPrefixFold(trimmed, "#extgrp:"):
@@ -460,14 +579,19 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 				if hasInfo {
 					pendingExtGrp = grp
 				}
-			case hasASCIIPrefixFold(trimmed, "#extvlcopt:"):
-				opt := strings.TrimSpace(trimmed[len("#EXTVLCOPT:"):])
+			case hasASCIIPrefixFold(trimmed, "#extvlcopt:"), hasASCIIPrefixFold(trimmed, "#kodiprop:"):
+				_, opt, _ := strings.Cut(trimmed, ":")
 				if k, v, ok := strings.Cut(opt, "="); ok {
-					switch strings.ToLower(strings.TrimSpace(k)) {
-					case "http-user-agent":
-						pendingVLCUA = strings.TrimSpace(v)
-					case "http-referrer", "http-referer":
-						pendingVLCRef = strings.TrimSpace(v)
+					k, v = strings.ToLower(strings.TrimSpace(k)), unquotePlaylistOption(v)
+					if hasASCIIPrefixFold(trimmed, "#kodiprop:") && (k == "inputstream.adaptive.stream_headers" || k == "inputstream.ffmpegdirect.stream_headers") {
+						options, _ := parsePlaylistHeaderOptions(v)
+						if pendingHeaders.Len()+len(options.headers)+1 > maxPlaylistLineBytes {
+							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrLineTooLong}
+						}
+						options.merge(&pendingOptions)
+						appendPlaylistHeaders(&pendingHeaders, options.headers)
+					} else {
+						pendingOptions.setOption(k, v)
 					}
 				}
 			case hasASCIIPrefixFold(trimmed, "#extxaptv"):
@@ -483,17 +607,20 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 			case trimmed[0] == '#':
 				// Ignore other comment / metadata lines (#EXT-X-..., etc.).
 			default:
-				if urls := splitMultiRouteURLs(trimmed); len(urls) > 0 {
+				if routes := parseStreamRoutes(trimmed, base); len(routes) > 0 {
 					var attrPart, titlePart string
 					if hasInfo {
 						attrPart, titlePart = splitExtInfLine(currentInfo)
 						parseChannelAttrsInto(attrScratch, attrPart)
 					}
 					ch := buildM3UChannelMeta(attrScratch, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
-						pendingVLCUA, pendingVLCRef, globalUA, globalRef, globalProxy, globalSOCKS5)
+						pendingOptions, pendingHeaders.String(), globalUA, globalRef, globalProxy, globalSOCKS5)
+					if logo := ch[model.KeyTvgLogo]; logo != "" && base != nil {
+						ch[model.KeyTvgLogo] = resolvePlaylistReference(logo, base)
+					}
 					isAltRoute := hasInfo && attrScratch[keyKankanRouteMarker] == "1"
 					clear(attrScratch)
-					if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, urls); berr != nil {
+					if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes); berr != nil {
 						return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: berr}
 					}
 					if isAltRoute && canAttachAltRoute && len(res.Channels) > 0 {
@@ -503,34 +630,31 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 						// Every '#'-delimited URL on the line becomes its own flat
 						// alternate route, so all of them share the per-channel cap
 						// and no route may be dropped to dodge it.
-						if len(pendingSubs)+len(urls) > maxSubChannelsPerChannel {
+						if len(pendingSubs)+len(routes) > maxSubChannelsPerChannel {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrTooManyChannels}
 						}
 						// Account for the JSON serialization copy produced by
 						// flushPendingSubs for every appended route.
 						baseAltBytes := channelMaterializedBytes(ch)
 						altJSONBytes := 0
-						for _, u := range urls {
-							altJSONBytes += baseAltBytes + len(u)
+						for _, route := range routes {
+							altJSONBytes += baseAltBytes + route.materializedBytes()
 						}
 						if int64(totalParsedBytes)+int64(altJSONBytes) > maxTotalParsedBytes {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrPlaylistTooLarge}
 						}
 						totalParsedBytes += altJSONBytes
-						for i, u := range urls {
-							route := ch
-							if i > 0 {
-								route = ch.Clone()
-								delete(route, model.KeySubChannels)
-								delete(route, model.KeySubChannelsCount)
-								delete(route, model.KeyChannelKey)
+						for i, route := range routes {
+							alt := ch
+							if i < len(routes)-1 {
+								alt = ch.Clone()
 							}
-							route[model.KeyURL] = u
-							route.EnsureKey()
-							pendingSubs = append(pendingSubs, route)
+							route.apply(alt)
+							alt.EnsureKey()
+							pendingSubs = append(pendingSubs, alt)
 						}
 					} else {
-						applyURLWithMultiRoutesSlice(ch, urls)
+						applyStreamRoutes(ch, routes)
 						ch.EnsureKey()
 						flushPendingSubs()
 						res.Channels = append(res.Channels, ch)
@@ -550,9 +674,6 @@ func parseM3U(headerLine string, br *bufio.Reader) (*model.PlaylistResult, error
 		if err == io.EOF {
 			break
 		}
-		if err != nil {
-			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
-		}
 	}
 	flushPendingSubs()
 
@@ -568,7 +689,8 @@ func buildM3UChannelMeta(
 	titlePart string,
 	hasInfo bool,
 	entryExtGrp, batchExtGrp string,
-	vlcUA, vlcRef string,
+	pending playlistRequestOptions,
+	pendingHeaders string,
 	globalUA, globalRef, globalProxy, globalSOCKS5 string,
 ) model.Channel {
 	// Size the channel map from the attributes that will actually be retained,
@@ -630,23 +752,30 @@ func buildM3UChannelMeta(
 		}
 	}
 
-	// Apply #EXTVLCOPT and header-level fallbacks without overriding explicit per-channel attributes.
+	// Apply player options and header-level fallbacks after explicit channel attributes.
 	if ch[model.KeyHTTPUserAgent] == "" {
-		if vlcUA != "" {
-			ch[model.KeyHTTPUserAgent] = vlcUA
+		if pending.userAgent != "" {
+			ch[model.KeyHTTPUserAgent] = pending.userAgent
 		} else if globalUA != "" {
 			ch[model.KeyHTTPUserAgent] = globalUA
 		}
 	}
 	if ch[model.KeyHTTPReferrer] == "" {
-		if vlcRef != "" {
-			ch[model.KeyHTTPReferrer] = vlcRef
+		if pending.referrer != "" {
+			ch[model.KeyHTTPReferrer] = pending.referrer
 		} else if globalRef != "" {
 			ch[model.KeyHTTPReferrer] = globalRef
 		}
 	}
-	if ch[model.KeyHTTPProxy] == "" && globalProxy != "" {
-		ch[model.KeyHTTPProxy] = globalProxy
+	if ch[model.KeyHTTPProxy] == "" {
+		if pending.proxy != "" {
+			ch[model.KeyHTTPProxy] = pending.proxy
+		} else if globalProxy != "" {
+			ch[model.KeyHTTPProxy] = globalProxy
+		}
+	}
+	if pendingHeaders != "" {
+		ch[model.KeyHTTPHeader] = joinPlaylistHeaders(pendingHeaders, ch[model.KeyHTTPHeader])
 	}
 	if ch[model.KeySOCKS5Proxy] == "" && globalSOCKS5 != "" {
 		ch[model.KeySOCKS5Proxy] = globalSOCKS5
@@ -655,7 +784,7 @@ func buildM3UChannelMeta(
 	return ch
 }
 
-func parseTXT(firstLine string, br *bufio.Reader) (*model.PlaylistResult, error) {
+func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.PlaylistResult, error) {
 	res := &model.PlaylistResult{}
 	currentGroup := model.DefaultUncategorizedGroup
 
@@ -665,26 +794,33 @@ func parseTXT(firstLine string, br *bufio.Reader) (*model.PlaylistResult, error)
 	totalParsedBytes := 0
 
 	processLine := func(line string) error {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+		trimmed := playlistLine(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (base == nil && strings.HasPrefix(trimmed, "//")) {
+			return nil
+		}
+		addChannel := func(name string, routes []streamRoute) error {
+			ch := model.Channel{model.KeyName: name, model.KeyGroupTitle: currentGroup}
+			if err := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes); err != nil {
+				return err
+			}
+			applyStreamRoutes(ch, routes)
+			ch.EnsureKey()
+			res.Channels = append(res.Channels, ch)
 			return nil
 		}
 
 		// 1. Bare single stream or multi-route URL line (checked BEFORE comma/group splitting so
 		// bare URLs with commas in query strings like "http://a?next=1,http://b" or trailing
 		// ",#genre#" fragments are never split or discarded).
-		if urls := splitMultiRouteURLs(trimmed); len(urls) > 0 {
-			ch := model.Channel{
-				model.KeyName:       model.DefaultUntitledChannel,
-				model.KeyGroupTitle: currentGroup,
+		relativeSeparator := -1
+		if base != nil {
+			beforeOptions, _, _ := strings.Cut(trimmed, "|")
+			relativeSeparator = strings.LastIndexByte(beforeOptions, ',')
+		}
+		if hasStreamSchemePrefix(trimmed) || (relativeSeparator == -1 && looksLikePlaylistStream(trimmed, base)) {
+			if routes := parseStreamRoutes(trimmed, base); len(routes) > 0 {
+				return addChannel(model.DefaultUntitledChannel, routes)
 			}
-			if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, urls); berr != nil {
-				return berr
-			}
-			applyURLWithMultiRoutesSlice(ch, urls)
-			ch.EnsureKey()
-			res.Channels = append(res.Channels, ch)
-			return nil
 		}
 
 		// 2. Named TXT channel line: scan commas left-to-right for the first comma whose right-hand side
@@ -699,12 +835,10 @@ func parseTXT(firstLine string, br *bufio.Reader) (*model.PlaylistResult, error)
 			}
 			idx := searchStart + rel
 			searchStart = idx + 1
-			// Cheap O(1) gate: splitMultiRouteURLs rejects anything whose
-			// right-hand side does not start with a supported scheme after
-			// leading whitespace, so the O(remainder) validation below can
-			// only succeed when this holds. Without it a line full of commas
-			// would rescan its tail once per comma (quadratic).
-			if !hasStreamSchemePrefix(trimLeadingSpace(trimmed[searchStart:])) {
+			// Only check relative URLs after the last comma before player options.
+			// Earlier commas can still introduce absolute routes containing URL commas.
+			right := trimLeadingSpace(trimmed[searchStart:])
+			if !hasStreamSchemePrefix(right) && (base == nil || idx != relativeSeparator || !looksLikePlaylistStream(right, base)) {
 				continue
 			}
 			// Budget the full validations so a crafted line with thousands of
@@ -713,23 +847,12 @@ func parseTXT(firstLine string, br *bufio.Reader) (*model.PlaylistResult, error)
 				break
 			}
 			probes++
-			right := strings.TrimSpace(trimmed[searchStart:])
-			if urls := splitMultiRouteURLs(right); len(urls) > 0 {
+			if routes := parseStreamRoutes(right, base); len(routes) > 0 {
 				name := strings.TrimSpace(trimmed[:idx])
 				if name == "" {
 					name = model.DefaultUntitledChannel
 				}
-				ch := model.Channel{
-					model.KeyName:       name,
-					model.KeyGroupTitle: currentGroup,
-				}
-				if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, urls); berr != nil {
-					return berr
-				}
-				applyURLWithMultiRoutesSlice(ch, urls)
-				ch.EnsureKey()
-				res.Channels = append(res.Channels, ch)
-				return nil
+				return addChannel(name, routes)
 			}
 		}
 
@@ -771,68 +894,469 @@ func parseTXT(firstLine string, br *bufio.Reader) (*model.PlaylistResult, error)
 	return res, nil
 }
 
-// splitMultiRouteURLs splits Chinese TXT multi-route syntax ("http://a#http://b")
-// ONLY at '#' boundaries followed by a supported stream scheme, preserving URL fragments (#token=...).
-// The leading (primary) segment must be a valid stream URL; if it is invalid, returns nil.
-// Malformed subsequent alternate segments are skipped instead of discarding the entire channel.
-func splitMultiRouteURLs(rawURL string) []string {
-	s := strings.TrimSpace(rawURL)
-	if s == "" || !hasStreamSchemePrefix(s) {
-		return nil
+func extInfHasOpenQuote(text string, open bool) bool {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '"':
+			open = !open
+		case ',':
+			if !open {
+				return false
+			}
+		}
 	}
-	var out []string
-	start := 0
-	segIdx := 0
-	for i := 0; i < len(s); {
-		rel := strings.IndexByte(s[i:], '#')
-		if rel < 0 {
+	return open
+}
+
+func looksLikePlaylistStream(line string, base *url.URL) bool {
+	if hasSupportedStreamSchemePrefix(line) {
+		return true
+	}
+	if base == nil {
+		return false
+	}
+	path, _, _ := strings.Cut(line, "|")
+	if strings.ContainsAny(path, "\", \t\r\n") {
+		return false
+	}
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	if strings.Contains(path, "/") {
+		return true
+	}
+	if i := strings.LastIndexByte(path, '.'); i >= 0 {
+		switch strings.ToLower(path[i:]) {
+		case ".m3u8", ".m3u", ".ts", ".mpd", ".mp4", ".aac", ".mp3":
+			return true
+		}
+	}
+	return false
+}
+
+func resolvePlaylistReference(raw string, base *url.URL) string {
+	if raw == "" || base == nil || hasStreamSchemePrefix(raw) {
+		return raw
+	}
+	if ref, err := url.Parse(raw); err == nil && !ref.IsAbs() {
+		return base.ResolveReference(ref).String()
+	}
+	return raw
+}
+
+type playlistRequestOptions struct {
+	userAgent string
+	referrer  string
+	proxy     string
+	headers   string
+}
+
+func (o *playlistRequestOptions) setOption(key, value string) {
+	if isSingleLineHeaderAttr(key) && hasUnsafeHeaderValue(value) {
+		return
+	}
+	switch key {
+	case "http-user-agent":
+		o.userAgent = value
+	case "http-referrer", "http-referer":
+		o.referrer = value
+	case "http-proxy":
+		o.proxy = value
+	}
+}
+
+func (o playlistRequestOptions) merge(dst *playlistRequestOptions) {
+	if o.userAgent != "" {
+		dst.userAgent = o.userAgent
+	}
+	if o.referrer != "" {
+		dst.referrer = o.referrer
+	}
+	if o.proxy != "" {
+		dst.proxy = o.proxy
+	}
+}
+
+func unquotePlaylistOption(value string) string {
+	v := strings.Trim(value, " \t")
+	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[0] == v[len(v)-1] {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+// splitHeaderKV splits a single header assignment at the earliest valid '=' or ':' delimiter.
+// Returns key, value, delimiter ('=' or ':'), ok.
+func splitHeaderKV(seg string) (string, string, byte, bool) {
+	eqIdx := strings.IndexByte(seg, '=')
+	colIdx := strings.IndexByte(seg, ':')
+	var delim byte
+	idx := -1
+	switch {
+	case eqIdx >= 0 && (colIdx < 0 || eqIdx < colIdx):
+		idx = eqIdx
+		delim = '='
+	case colIdx >= 0:
+		idx = colIdx
+		delim = ':'
+	default:
+		return "", "", 0, false
+	}
+	k := strings.Trim(seg[:idx], " \t")
+	v := strings.Trim(seg[idx+1:], " \t")
+	if k == "" || strings.ContainsAny(k, " \t") {
+		return "", "", 0, false
+	}
+	return k, v, delim, true
+}
+
+// semicolonValueHeaders are HTTP headers whose standard syntax natively uses ';' inside a single
+// header value (cookie pairs, media-type parameters, link params, etc.).
+var semicolonValueHeaders = map[string]struct{}{
+	"cookie":                    {},
+	"content-type":              {},
+	"content-disposition":       {},
+	"accept":                    {},
+	"accept-language":           {},
+	"accept-encoding":           {},
+	"cache-control":             {},
+	"link":                      {},
+	"forwarded":                 {},
+	"prefer":                    {},
+	"strict-transport-security": {},
+}
+
+// ParseCustomHeaders parses header assignments used by playlists and local settings.
+func ParseCustomHeaders(raw string) map[string]string {
+	out := make(map[string]string)
+	keyByLower := make(map[string]string)
+	forHeaderLine(raw, func(line, _ string) {
+		visitCustomHeaderLine(line, func(name, value string) {
+			if !httpguts.ValidHeaderFieldName(name) || hasUnsafeHeaderValue(value) {
+				return
+			}
+			lower := strings.ToLower(name)
+			if prev, ok := keyByLower[lower]; ok && prev != name {
+				delete(out, prev)
+			}
+			keyByLower[lower] = name
+			out[name] = value
+		})
+	})
+	return out
+}
+
+// forHeaderLine visits physical lines with their original separators.
+func forHeaderLine(raw string, visit func(line, separator string)) {
+	for raw != "" {
+		i := strings.IndexAny(raw, "\r\n")
+		if i < 0 {
+			visit(raw, "")
+			return
+		}
+		end := i + 1
+		if raw[i] == '\r' && end < len(raw) && raw[end] == '\n' {
+			end++
+		}
+		visit(raw[:i], raw[i:end])
+		raw = raw[end:]
+	}
+}
+
+func visitCustomHeaderLine(line string, visit func(name, value string)) {
+	line = strings.Trim(line, " \t")
+	if line == "" {
+		return
+	}
+	// A colon assignment treats the remainder of the line as its value.
+	if name, value, delim, ok := splitHeaderKV(line); ok && delim == ':' {
+		visit(name, value)
+		return
+	}
+	var name, value string
+	var continuation strings.Builder
+	emit := func() {
+		if continuation.Len() != 0 {
+			value = continuation.String()
+			continuation.Reset()
+		}
+		visit(name, value)
+	}
+	for line != "" {
+		segment, rest, _ := strings.Cut(line, ";")
+		line = strings.Trim(rest, " \t")
+		segment = strings.Trim(segment, " \t")
+		if segment == "" {
+			continue
+		}
+		key, val, _, ok := splitHeaderKV(segment)
+		if !ok && name != "" {
+			if continuation.Len() == 0 {
+				continuation.WriteString(value)
+			}
+			continuation.WriteString("; ")
+			continuation.WriteString(segment)
+			continue
+		}
+		if name != "" {
+			emit()
+		}
+		if !ok {
+			visit("", segment)
+			continue
+		}
+		name, value = key, val
+		if _, wholeLine := semicolonValueHeaders[strings.ToLower(key)]; wholeLine {
+			if line != "" {
+				if value != "" {
+					value += "; "
+				}
+				value += line
+			}
 			break
 		}
-		i += rel
-		if hasSupportedStreamSchemePrefix(trimLeadingSpace(s[i+1:])) {
-			part := strings.TrimSpace(s[start:i])
-			if IsSupportedStreamURL(part) {
-				out = append(out, part)
-			} else if segIdx == 0 {
-				return nil
-			}
-			segIdx++
-			start = i + 1
-		}
-		i++
 	}
-	last := strings.TrimSpace(s[start:])
-	if IsSupportedStreamURL(last) {
-		out = append(out, last)
-	} else if segIdx == 0 {
+	if name != "" {
+		emit()
+	}
+}
+
+// IsBlockedRequestHeader identifies routing, framing and hop-by-hop headers.
+func IsBlockedRequestHeader(name string) bool {
+	switch strings.ToLower(name) {
+	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+		"proxy-connection", "proxy-authorization", "te", "trailer", "upgrade":
+		return true
+	}
+	return false
+}
+
+func validPlaylistHeader(name, value string) bool {
+	return httpguts.ValidHeaderFieldName(name) && !hasUnsafeHeaderValue(value) && !IsBlockedRequestHeader(name)
+}
+
+// Keep the original formatting of valid header lines for export round-trips.
+func sanitizePlaylistHeaderAttribute(raw string) string {
+	var filtered strings.Builder
+	offset := 0
+	forHeaderLine(raw, func(line, separator string) {
+		start := offset
+		offset += len(line) + len(separator)
+		invalid := false
+		visitCustomHeaderLine(line, func(name, value string) {
+			invalid = invalid || !validPlaylistHeader(name, value)
+		})
+		if !invalid {
+			if filtered.Cap() != 0 {
+				filtered.WriteString(line)
+				filtered.WriteString(separator)
+			}
+			return
+		}
+		if filtered.Cap() == 0 {
+			filtered.Grow(len(raw))
+			filtered.WriteString(raw[:start])
+		}
+		visitCustomHeaderLine(line, func(name, value string) {
+			if !validPlaylistHeader(name, value) {
+				return
+			}
+			filtered.WriteString(name)
+			filtered.WriteString(": ")
+			filtered.WriteString(value)
+			if separator == "" {
+				separator = "\n"
+			}
+			filtered.WriteString(separator)
+		})
+	})
+	if filtered.Cap() == 0 {
+		return raw
+	}
+	return filtered.String()
+}
+
+func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
+	var options playlistRequestOptions
+	var headers strings.Builder
+	found := false
+	for field := range strings.SplitSeq(raw, "&") {
+		name, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		name = strings.Trim(unescapePlaylistHeaderOption(name), " \t")
+		value = unescapePlaylistHeaderOption(value)
+		if !httpguts.ValidHeaderFieldName(name) {
+			continue
+		}
+		found = true
+		if !validPlaylistHeader(name, value) {
+			continue
+		}
+		lowered := strings.ToLower(name)
+		switch lowered {
+		case "user-agent", "http-user-agent":
+			options.userAgent = value
+		case "referer", "referrer", "http-referer", "http-referrer":
+			options.referrer = value
+		case "http-proxy":
+			options.proxy = value
+		default:
+			if headers.Len() > 0 {
+				headers.WriteByte('\n')
+			}
+			headers.WriteString(name)
+			headers.WriteString(": ")
+			headers.WriteString(value)
+		}
+	}
+	options.headers = headers.String()
+	return options, found
+}
+
+func unescapePlaylistHeaderOption(raw string) string {
+	if decoded, err := url.QueryUnescape(raw); err == nil {
+		return decoded
+	}
+	return raw
+}
+
+func appendPlaylistHeaders(dst *strings.Builder, headers string) {
+	if headers == "" {
+		return
+	}
+	if dst.Len() > 0 {
+		dst.WriteByte('\n')
+	}
+	dst.WriteString(headers)
+}
+
+func joinPlaylistHeaders(first, second string) string {
+	if first == "" {
+		return second
+	}
+	if second == "" {
+		return first
+	}
+	return first + "\n" + second
+}
+
+type streamRoute struct {
+	url     string
+	options playlistRequestOptions
+}
+
+func (r streamRoute) materializedBytes() int {
+	size := len(r.url)
+	if r.options.userAgent != "" {
+		size += len(model.KeyHTTPUserAgent) + len(r.options.userAgent)
+	}
+	if r.options.referrer != "" {
+		size += len(model.KeyHTTPReferrer) + len(r.options.referrer)
+	}
+	if r.options.proxy != "" {
+		size += len(model.KeyHTTPProxy) + len(r.options.proxy)
+	}
+	if r.options.headers != "" {
+		size += len(model.KeyHTTPHeader) + len(r.options.headers) + 1
+	}
+	return size
+}
+
+func (r streamRoute) apply(ch model.Channel) {
+	ch[model.KeyURL] = r.url
+	if r.options.userAgent != "" {
+		ch[model.KeyHTTPUserAgent] = r.options.userAgent
+	}
+	if r.options.referrer != "" {
+		ch[model.KeyHTTPReferrer] = r.options.referrer
+	}
+	if r.options.proxy != "" {
+		ch[model.KeyHTTPProxy] = r.options.proxy
+	}
+	if r.options.headers != "" {
+		ch[model.KeyHTTPHeader] = joinPlaylistHeaders(ch[model.KeyHTTPHeader], r.options.headers)
+	}
+}
+
+func splitMultiRouteURLs(rawURL string) []string {
+	routes := parseStreamRoutes(rawURL, nil)
+	if len(routes) == 0 {
 		return nil
+	}
+	urls := make([]string, 0, len(routes))
+	for _, route := range routes {
+		urls = append(urls, route.url)
+	}
+	return urls
+}
+
+// parseStreamRoutes splits multi-route syntax at '#' boundaries followed by
+// a stream scheme or a network-path reference, preserving ordinary URL fragments.
+// The primary route must be valid. Malformed alternates are skipped.
+func parseStreamRoutes(rawURL string, base *url.URL) []streamRoute {
+	s := strings.TrimSpace(rawURL)
+	if s == "" || (base == nil && !hasStreamSchemePrefix(s)) {
+		return nil
+	}
+	var out []streamRoute
+	start := 0
+	for i := 0; i <= len(s); {
+		end := len(s)
+		if rel := strings.IndexByte(s[i:], '#'); rel >= 0 {
+			end = i + rel
+			next := trimLeadingSpace(s[end+1:])
+			if !hasSupportedStreamSchemePrefix(next) && !(base != nil && strings.HasPrefix(next, "//")) {
+				i = end + 1
+				continue
+			}
+		}
+		part := strings.TrimSpace(s[start:end])
+		route := streamRoute{}
+		if stream, suffix, ok := strings.Cut(part, "|"); ok {
+			if options, found := parsePlaylistHeaderOptions(suffix); found {
+				part = strings.TrimSpace(stream)
+				route.options = options
+			}
+		}
+		route.url = part
+		if base != nil && !strings.ContainsAny(part, " \t\r\n") {
+			route.url = resolvePlaylistReference(part, base)
+		}
+		if IsSupportedStreamURL(route.url) {
+			out = append(out, route)
+		} else if start == 0 {
+			return nil
+		}
+		start, i = end+1, end+1
 	}
 	return out
 }
 
 func isSupportedStreamOrMultiRoute(rawURL string) bool {
-	return len(splitMultiRouteURLs(rawURL)) > 0
+	return len(parseStreamRoutes(rawURL, nil)) > 0
 }
 
-// applyURLWithMultiRoutesSlice attaches pre-split multi-route URLs to ch.
-func applyURLWithMultiRoutesSlice(ch model.Channel, urls []string) {
-	if len(urls) == 0 {
+// applyStreamRoutes attaches the primary and alternate URLs with their own headers.
+func applyStreamRoutes(ch model.Channel, routes []streamRoute) {
+	if len(routes) == 0 {
 		return
 	}
-	ch[model.KeyURL] = urls[0]
-	if len(urls) > 1 {
-		subs := make([]model.Channel, 0, len(urls)-1)
-		for _, u := range urls[1:] {
+	if len(routes) > 1 {
+		subs := make([]model.Channel, 0, len(routes)-1)
+		for _, route := range routes[1:] {
 			sub := ch.Clone()
 			delete(sub, model.KeySubChannels)
 			delete(sub, model.KeySubChannelsCount)
 			delete(sub, model.KeyChannelKey)
-			sub[model.KeyURL] = u
+			route.apply(sub)
 			sub.EnsureKey()
 			subs = append(subs, sub)
 		}
 		ch.SetSubChannels(subs)
 	}
+	routes[0].apply(ch)
 }
 
 // ExportM3U serializes channels and header metadata back into standard M3U format.

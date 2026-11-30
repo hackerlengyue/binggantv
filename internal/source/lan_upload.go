@@ -19,7 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"kankan/internal/netx"
+	"binggantv/internal/netx"
 )
 
 const lanMaxRequestBodyBytes = maxPlaylistBytes + (1 << 20) // playlist cap + multipart overhead
@@ -31,6 +31,9 @@ const maxConcurrentLANUploads = 2
 // lanPreAuthFormBytes bounds the urlencoded body that is read while the session token is
 // still unverified. Multipart payload parts are refused up front instead.
 const lanPreAuthFormBytes = 4 << 20
+
+// Allow multipart headers and a short title and token before authentication.
+const lanPreAuthMultipartBytes = 16 << 10
 
 const lanTitleMaxBytes = 4096
 
@@ -91,6 +94,7 @@ type lanUploadBody struct {
 	io.ReadCloser
 	rc           *http.ResponseController
 	hardDeadline time.Time
+	preAuth      *io.LimitedReader
 }
 
 func (b *lanUploadBody) Read(p []byte) (int, error) {
@@ -99,6 +103,9 @@ func (b *lanUploadBody) Read(p []byte) (int, error) {
 		deadline = b.hardDeadline
 	}
 	_ = b.rc.SetReadDeadline(deadline)
+	if b.preAuth != nil {
+		return b.preAuth.Read(p)
+	}
 	return b.ReadCloser.Read(p)
 }
 
@@ -162,15 +169,26 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 	mux.HandleFunc("POST /upload", func(w http.ResponseWriter, r *http.Request) {
 		setLANUploadHeaders(w)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		// Bound how many playlist-sized bodies are buffered at once; a saturated server
-		// refuses immediately instead of queuing another 64 MiB in RAM.
-		select {
-		case uploadSem <- struct{}{}:
-			defer func() { <-uploadSem }()
-		default:
-			lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
-			return
+		// Only authenticated requests may occupy a playlist-sized upload slot.
+		hasSlot := false
+		takeSlot := func() bool {
+			if hasSlot {
+				return true
+			}
+			select {
+			case uploadSem <- struct{}{}:
+				hasSlot = true
+				return true
+			default:
+				lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
+				return false
+			}
 		}
+		defer func() {
+			if hasSlot {
+				<-uploadSem
+			}
+		}()
 		// Check query/header token immediately before reading large multipart payloads;
 		// also allow form-field "token" for standard HTML form posts.
 		headerOrQueryTok := strings.TrimSpace(r.Header.Get("X-Upload-Token"))
@@ -186,11 +204,15 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 
 		// Enforce a hard request body cap BEFORE reading multipart parts to prevent disk/memory abuse.
 		// The cap must stay outermost: ParseForm lifts its own 10 MiB limit only for a MaxBytesReader.
-		r.Body = http.MaxBytesReader(w, &lanUploadBody{
+		pacedBody := &lanUploadBody{
 			ReadCloser:   r.Body,
 			rc:           http.NewResponseController(w),
 			hardDeadline: time.Now().Add(lanUploadMaxDuration),
-		}, lanMaxRequestBodyBytes)
+		}
+		r.Body = http.MaxBytesReader(w, pacedBody, lanMaxRequestBodyBytes)
+		if tokenVerified && !takeSlot() {
+			return
+		}
 
 		var (
 			title      string
@@ -199,6 +221,10 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 			fileHeader string
 			contentRaw []byte
 		)
+		// One budget for the whole request: the file and content parts are read into
+		// memory in the same handler, so budgeting them separately would let one upload
+		// buffer twice the playlist cap (a file part plus a content part).
+		remaining := int64(maxPlaylistBytes)
 
 		ct := strings.ToLower(r.Header.Get("Content-Type"))
 		if strings.HasPrefix(ct, "multipart/") {
@@ -209,6 +235,9 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				lanUploadReply(w, "解析表单失败："+err.Error(), http.StatusBadRequest)
 				return
 			}
+			if !tokenVerified {
+				pacedBody.preAuth = &io.LimitedReader{R: pacedBody.ReadCloser, N: lanPreAuthMultipartBytes}
+			}
 			sawPart := false
 			for {
 				part, err := mr.NextPart()
@@ -216,6 +245,10 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 					break
 				}
 				if err != nil {
+					if !tokenVerified {
+						lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
+						return
+					}
 					var maxErr *http.MaxBytesError
 					if errors.As(err, &maxErr) {
 						lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
@@ -226,7 +259,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				}
 				sawPart = true
 				name := part.FormName()
-				if (name == "file" || name == "content") && !tokenVerified {
+				if !tokenVerified && name != "token" && name != "title" {
 					// The session page and every documented client present the token before
 					// the payload. Refusing here keeps an unverified LAN peer from making the
 					// desktop buffer a playlist-sized part; the token is never looked for
@@ -237,52 +270,60 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				switch name {
 				case "token":
 					b, rerr := readLimitedStrict(part, 256)
-					_ = part.Close()
-					if rerr == nil && validLANToken(sessionToken, strings.TrimSpace(string(b))) {
+					if rerr != nil {
+						lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
+						return
+					}
+					if validLANToken(sessionToken, strings.TrimSpace(string(b))) {
+						if !takeSlot() {
+							return
+						}
 						tokenVerified = true
+						pacedBody.preAuth = nil
 					}
 				case "title":
 					b, rerr := readLimitedStrict(part, lanTitleMaxBytes)
-					_ = part.Close()
 					if rerr != nil {
 						lanUploadReply(w, "标题长度超出限制", http.StatusBadRequest)
 						return
 					}
 					title = strings.TrimSpace(string(b))
-				case "file":
-					fn := part.FileName()
-					b, rerr := readLimitedStrict(part, maxPlaylistBytes)
-					_ = part.Close()
+				case "file", "content":
+					b, rerr := readLimitedAtMost(part, remaining)
 					if rerr != nil {
+						// Closing an unread Part drains its body. Reply as soon as
+						// the limit is crossed and let the HTTP server close the request.
 						var maxErr *http.MaxBytesError
 						if errors.Is(rerr, errPlaylistTooLarge) || errors.As(rerr, &maxErr) {
 							lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
 							return
 						}
-						lanUploadReply(w, "读取文件失败："+rerr.Error(), http.StatusBadRequest)
+						detail := "读取文本失败："
+						if name == "file" {
+							detail = "读取文件失败："
+						}
+						lanUploadReply(w, detail+rerr.Error(), http.StatusBadRequest)
 						return
 					}
-					if len(b) > 0 || fn != "" {
+					// Charge every occurrence even when a later part replaces it.
+					remaining -= int64(len(b))
+					if name == "content" {
+						contentRaw = b
+					} else if fn := part.FileName(); len(b) > 0 || fn != "" {
 						hasFile = len(b) > 0
 						fileRaw = b
 						fileHeader = fn
 					}
-				case "content":
-					b, rerr := readLimitedStrict(part, maxPlaylistBytes)
-					_ = part.Close()
-					if rerr != nil {
+				default:
+					if _, err := io.Copy(io.Discard, part); err != nil {
 						var maxErr *http.MaxBytesError
-						if errors.Is(rerr, errPlaylistTooLarge) || errors.As(rerr, &maxErr) {
+						if errors.As(err, &maxErr) {
 							lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
 							return
 						}
-						lanUploadReply(w, "读取文本失败："+rerr.Error(), http.StatusBadRequest)
+						lanUploadReply(w, "解析表单失败："+err.Error(), http.StatusBadRequest)
 						return
 					}
-					contentRaw = b
-				default:
-					_, _ = io.Copy(io.Discard, part)
-					_ = part.Close()
 				}
 			}
 			if !sawPart {
@@ -318,6 +359,9 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				return
 			}
 			if validLANToken(sessionToken, strings.TrimSpace(r.FormValue("token"))) {
+				if !takeSlot() {
+					return
+				}
 				tokenVerified = true
 			}
 			rawTitle := r.FormValue("title")
@@ -477,7 +521,7 @@ const lanUploadHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>kankan 局域网传源</title>
+<title>饼干TV 局域网传源</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 560px; margin: 32px auto; padding: 0 16px; color: #18181b; background: #fafafa; }
   .card { background: #fff; border: 1px solid #e4e4e7; border-radius: 12px; padding: 20px; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
@@ -493,7 +537,7 @@ const lanUploadHTML = `<!doctype html>
 </head>
 <body>
 <div class="card">
-  <h1>kankan 局域网上传配置</h1>
+  <h1>饼干TV 局域网上传配置</h1>
   <p>上传 .m3u / .m3u8 / .txt 文件，或直接粘贴直播源内容，上传后请在桌面端点击「确认导入」。</p>
   <form id="f">
     <input type="hidden" name="token" value="__UPLOAD_TOKEN__">

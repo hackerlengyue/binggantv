@@ -17,7 +17,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/egoist/mygo/netproxy"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func TestDetectURLAndParseCustomHeaders(t *testing.T) {
@@ -546,6 +546,18 @@ func TestNewHTTPClientProxyConfig(t *testing.T) {
 	}
 }
 
+func TestParseProxyURLUsesConfiguredScheme(t *testing.T) {
+	for _, tc := range []struct{ proxyType, wantScheme string }{
+		{"HTTPS", "https"},
+		{" socks5h ", "socks5h"},
+	} {
+		u, err := ParseProxyURL(tc.proxyType, "[::1]:1080")
+		if err != nil || u.Scheme != tc.wantScheme || u.Host != "[::1]:1080" {
+			t.Errorf("ParseProxyURL(%q) = %v, %v, want %s://[::1]:1080", tc.proxyType, u, err, tc.wantScheme)
+		}
+	}
+}
+
 func TestRound5XtreamExplicitURLCookieParserNoProxyAndConflictingProxy(t *testing.T) {
 	// 1. Xtream explicit :443 and percent-encoded %3F path preserved in BOTH stream & catchup URLs.
 	base := resolveXtreamStreamBase("http://panel.example:8080", ojson.Parse(`{"url":"https://edge.example:443/site%3Fgroup"}`))
@@ -783,7 +795,7 @@ func TestRound8ScopedIPv6ZoneInheritanceAndNativeSystemProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	bridgeURL := &url.URL{Scheme: "http", Host: assertRound32BridgeEnv(t, env)}
+	bridgeURL := round32BridgeProxyURL(t, env)
 	transport := &http.Transport{Proxy: http.ProxyURL(bridgeURL)}
 	defer transport.CloseIdleConnections()
 	mediaClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}

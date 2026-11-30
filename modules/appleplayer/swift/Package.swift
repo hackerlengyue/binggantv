@@ -36,6 +36,11 @@ let package = Package(
                 .linkedFramework("Metal"),
             ]
         ),
+        .testTarget(name: "KSPlayerSecurityTests", dependencies: ["KSPlayer"], path: "Tests/Security"),
+        // The bridge's numeric conversions are what keeps a non-finite
+        // AVFoundation report (Double.infinity / nan) from trapping Int(_:)
+        // and killing the app, so they are tested against the real symbols.
+        .testTarget(name: "AppleplayerSecurityTests", dependencies: ["Appleplayer"], path: "Tests/Appleplayer"),
     ],
     swiftLanguageModes: [.v5]
 )

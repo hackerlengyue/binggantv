@@ -18,7 +18,7 @@ import (
 	"testing/iotest"
 	"time"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func TestExpandTemplate(t *testing.T) {
@@ -239,7 +239,7 @@ JSON`)
 	}
 	base := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
 	wantHTTP := append(slices.Clone(base), "-user_agent", "ScanAgent", "-headers",
-		"Accept: */*\r\nAccept-Language: en-US\r\n", "-i", "https://example.test/live")
+		"Accept: */*\r\nAccept-Language: en-US\r\n", "-protocol_whitelist", probeProtocolWhitelist, "-i", "https://example.test/live")
 	if got := readArgs(); !slices.Equal(got, wantHTTP) {
 		t.Errorf("HTTP args = %q, want %q", got, wantHTTP)
 	}
@@ -259,7 +259,7 @@ JSON`)
 	if _, err := MediaProbe(t.Context(), ffprobe, "rtsp://example.test/live", "ScanAgent", nil, true); err != nil {
 		t.Fatal(err)
 	}
-	wantRTSP := append(slices.Clone(base), "-rtsp_transport", "tcp", "-i", "rtsp://example.test/live")
+	wantRTSP := append(slices.Clone(base), "-rtsp_transport", "tcp", "-protocol_whitelist", probeProtocolWhitelist, "-i", "rtsp://example.test/live")
 	if got := readArgs(); !slices.Equal(got, wantRTSP) {
 		t.Errorf("RTSP args = %q, want %q", got, wantRTSP)
 	}
@@ -527,4 +527,69 @@ printf '%s' '{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,
 	if err != nil || phase != PhaseCompleted || len(results) != 1 || !results[0].Reachable || results[0].Meta.DPI != "1080P" {
 		t.Fatalf("rtsps enhanced scan = %+v, phase=%v, err=%v", results, phase, err)
 	}
+}
+
+func TestRunResolvesHeaderUserAgentOnceForAllCandidates(t *testing.T) {
+	const expr = "Scan/RANDOM(16)"
+	cfg := Config{
+		Template: "http://example.test/(1-4)", Concurrency: 4, Timeout: 2 * time.Second, MaxCandidates: 4,
+		UserAgent: "unused/[]", Headers: map[string]string{" user-agent ": expr},
+	}
+	check := func(t *testing.T, results []Result, agents []string, phase Phase, err error) {
+		t.Helper()
+		if err != nil || phase != PhaseCompleted || len(results) != 4 || len(agents) != 4 {
+			t.Fatalf("run = %d results, %d agents, %s, %v", len(results), len(agents), phase, err)
+		}
+		if suffix, ok := strings.CutPrefix(agents[0], "Scan/"); !ok || len(suffix) != 16 ||
+			strings.Trim(suffix, "0123456789") != "" {
+			t.Fatalf("UA = %q, want resolved decimal suffix", agents[0])
+		}
+		for i, result := range results {
+			if !result.Reachable || result.UserAgent != expr || agents[i] != agents[0] {
+				t.Fatalf("result %d = %+v, UA = %q, want reachable with template %q and wire UA %q", i, result, agents[i], expr, agents[0])
+			}
+		}
+	}
+
+	t.Run("HTTP", func(t *testing.T) {
+		cfg := cfg
+		agents := make(chan string, 4)
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			agents <- r.UserAgent()
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = fmt.Fprint(w, "#EXTM3U\n#EXTINF:1,\nsegment.ts\n")
+		}))
+		defer origin.Close()
+		cfg.Mode = ModeHTTP
+		cfg.Template = origin.URL + "/(1-4)"
+		results, phase, err := Run(t.Context(), cfg, nil)
+		close(agents)
+		var got []string
+		for agent := range agents {
+			got = append(got, agent)
+		}
+		check(t, results, got, phase, err)
+	})
+
+	t.Run("enhanced", func(t *testing.T) {
+		cfg := cfg
+		cfg.Mode = ModeEnhanced
+		argPath := filepath.Join(t.TempDir(), "agents")
+		t.Setenv("SCAN_TEST_AGENT_FILE", argPath)
+		cfg.FFprobePath = fakeFFprobe(t, `
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-user_agent" ]; then
+        shift
+        printf '%s\n' "$1" >> "$SCAN_TEST_AGENT_FILE"
+    fi
+    shift
+done
+printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720}]}'`)
+		results, phase, err := Run(t.Context(), cfg, nil)
+		data, readErr := os.ReadFile(argPath)
+		if readErr != nil {
+			t.Fatalf("reading ffprobe arguments: %v (scan error %v)", readErr, err)
+		}
+		check(t, results, strings.Fields(string(data)), phase, err)
+	})
 }

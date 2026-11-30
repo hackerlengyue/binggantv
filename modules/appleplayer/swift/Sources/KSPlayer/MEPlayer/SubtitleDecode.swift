@@ -14,32 +14,54 @@ import UIKit
 import AppKit
 #endif
 class SubtitleDecode: DecodeProtocol {
+    /// Sanity ceiling for `AVCodecContext.subtitle_header`. A real ASS/SSA
+    /// header block is a few hundred bytes; 4 MiB is far past anything a
+    /// container legitimately carries, so a larger advertised size is treated
+    /// as corrupt rather than trusted as an allocation length.
+    static let maxSubtitleHeaderSize = 4 << 20
+
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private let scale = VideoSwresample(dstFormat: AV_PIX_FMT_ARGB, isDovi: false)
-    private var subtitle = AVSubtitle()
     private var startTime = TimeInterval(0)
     private let assParse = AssParse()
     required init(assetTrack: FFmpegAssetTrack, options: KSOptions) {
         startTime = assetTrack.startTime.seconds
         do {
             codecContext = try assetTrack.createContext(options: options)
-            if let pointer = codecContext?.pointee.subtitle_header {
-                let subtitleHeader = String(cString: pointer)
-                _ = assParse.canParse(scanner: Scanner(string: subtitleHeader))
+            // `subtitle_header` is a raw FFmpeg buffer of `subtitle_header_size`
+            // bytes with no guarantee of a trailing NUL, so String(cString:)
+            // could read past the allocation looking for one. Decode exactly
+            // the advertised length instead, and refuse an implausible one.
+            if let context = codecContext,
+               let header = Self.decodeHeader(context.pointee.subtitle_header, size: Int(context.pointee.subtitle_header_size))
+            {
+                _ = assParse.canParse(scanner: Scanner(string: header))
             }
         } catch {
             KSLog(error as CustomStringConvertible)
         }
     }
 
+    static func decodeHeader(_ pointer: UnsafePointer<UInt8>?, size: Int) -> String? {
+        guard let pointer, size > 0, size <= maxSubtitleHeaderSize else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: pointer, count: size), as: UTF8.self)
+    }
+
     func decode() {}
 
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
-        guard let codecContext else {
+        guard let codecContext, let corePacket = packet.corePacket else {
             return
         }
+        var subtitle = AVSubtitle()
+        defer { avsubtitle_free(&subtitle) }
         var gotsubtitle = Int32(0)
-        _ = avcodec_decode_subtitle2(codecContext, &subtitle, &gotsubtitle, packet.corePacket)
+        let result = avcodec_decode_subtitle2(codecContext, &subtitle, &gotsubtitle, corePacket)
+        guard result >= 0 else {
+            // A corrupt subtitle packet should not stop decoding the track.
+            KSLog(NSError(errorCode: .codecSubtitleSendPacket, avErrorCode: result))
+            return
+        }
         if gotsubtitle == 0 {
             return
         }
@@ -49,7 +71,7 @@ class SubtitleDecode: DecodeProtocol {
             start -= startTime
         }
         var duration = 0.0
-        if subtitle.end_display_time != UInt32.max {
+        if subtitle.end_display_time != UInt32.max, subtitle.end_display_time >= subtitle.start_display_time {
             duration = TimeInterval(subtitle.end_display_time - subtitle.start_display_time) / 1000.0
         }
         if duration == 0, packet.duration != 0 {
@@ -72,14 +94,12 @@ class SubtitleDecode: DecodeProtocol {
             frame.timestamp = timestamp
             completionHandler(.success(frame))
         }
-        avsubtitle_free(&subtitle)
     }
 
     func doFlushCodec() {}
 
     func shutdown() {
         scale.shutdown()
-        avsubtitle_free(&subtitle)
         if let codecContext {
             avcodec_close(codecContext)
             avcodec_free_context(&self.codecContext)

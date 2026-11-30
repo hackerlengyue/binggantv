@@ -28,6 +28,12 @@ type ipv6CacheEntry struct {
 	expires time.Time
 }
 
+type ipv6Flight struct {
+	done    chan struct{}
+	hasIPv6 bool
+	retry   bool
+}
+
 // IPv6Detector reports whether a channel URL resolves to a usable IPv6 address
 // (APTV Ch. 6.7). Results, including negative ones and lookup failures, are
 // cached per hostname in a bounded TTL cache so channel lists can be refreshed
@@ -37,8 +43,9 @@ type ipv6CacheEntry struct {
 // mutex is never held while a DNS lookup is in flight, which keeps
 // CachedHasIPv6 safe to call from UI render frames.
 type IPv6Detector struct {
-	mu    sync.Mutex
-	cache map[string]ipv6CacheEntry
+	mu      sync.Mutex
+	cache   map[string]ipv6CacheEntry
+	flights map[string]*ipv6Flight
 
 	// lookupIPFn resolves host; overridable in tests for deterministic results.
 	lookupIPFn func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -110,9 +117,9 @@ func IsIPv6LiteralURL(rawURL string) bool {
 //
 // IPv6 literals return true immediately and IPv4 literals return false
 // immediately; neither touches the cache or DNS. Other hosts use the bounded
-// TTL cache, falling back to a single lookup with a lookupTimeout deadline.
-// Failed lookups are negatively cached (unless the caller cancelled) so a dead
-// host is not retried on every render.
+// TTL cache and share one lookup per hostname with a lookupTimeout deadline.
+// Each caller can cancel its wait independently. Shared lookup failures are
+// negatively cached so a dead host is not retried on every render.
 func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 	if d == nil {
 		return false
@@ -130,25 +137,63 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 		return addr.Is6() && !addr.Is4In6()
 	}
 
-	if has, known := d.cachedValue(host); known {
-		return has
-	}
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	lookupFn, timeout := d.lookupSettings()
+
+	for {
+		d.mu.Lock()
+		d.defaultsLocked()
+		if has, known := d.cachedValueLocked(host); known {
+			d.mu.Unlock()
+			return has
+		}
+		flight := d.flights[host]
+		if flight == nil {
+			flight = &ipv6Flight{done: make(chan struct{})}
+			if d.flights == nil {
+				d.flights = make(map[string]*ipv6Flight)
+			}
+			d.flights[host] = flight
+			lookup, timeout := d.lookupIPFn, d.lookupTimeout
+			d.mu.Unlock()
+
+			if ctx.Err() != nil {
+				// Preserve the resolver's handling of a context already
+				// cancelled at lookup start. Live waiters can retry it.
+				d.resolveIPv6(ctx, host, flight, lookup, timeout)
+				return flight.hasIPv6
+			}
+			go d.resolveIPv6(context.WithoutCancel(ctx), host, flight, lookup, timeout)
+		} else {
+			d.mu.Unlock()
+		}
+
+		select {
+		case <-flight.done:
+			if !flight.retry || ctx.Err() != nil {
+				return flight.hasIPv6
+			}
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (d *IPv6Detector) resolveIPv6(ctx context.Context, host string, flight *ipv6Flight, lookup func(context.Context, string) ([]netip.Addr, error), timeout time.Duration) {
 	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	addrs, err := lookup(lookupCtx, host)
+	flight.hasIPv6 = ipv6ContainsUsableAddr(addrs)
+	flight.retry = err != nil && ctx.Err() != nil
 
-	addrs, err := lookupFn(lookupCtx, host)
-	has := ipv6ContainsUsableAddr(addrs)
-	// Cache successes and lookup failures, but never poison the cache when the
-	// caller itself gave up (screen dismissed, channel switched, app quitting).
-	if err == nil || ctx.Err() == nil {
-		d.storeResult(host, has)
+	d.mu.Lock()
+	if !flight.retry {
+		d.storeResultLocked(host, flight.hasIPv6)
 	}
-	return has
+	delete(d.flights, host)
+	close(flight.done)
+	d.mu.Unlock()
 }
 
 // CachedHasIPv6 answers from literals and the TTL cache only; it never performs
@@ -170,15 +215,14 @@ func (d *IPv6Detector) CachedHasIPv6(rawURL string) (hasIPv6 bool, known bool) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return false, true
 	}
-	return d.cachedValue(host)
-}
-
-// cachedValue returns a fresh cached answer, evicting an expired entry.
-func (d *IPv6Detector) cachedValue(host string) (bool, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.defaultsLocked()
+	return d.cachedValueLocked(host)
+}
 
+// cachedValueLocked returns a fresh cached answer, evicting an expired entry.
+func (d *IPv6Detector) cachedValueLocked(host string) (bool, bool) {
 	now := d.now()
 	entry, ok := d.cache[host]
 	if !ok {
@@ -191,13 +235,9 @@ func (d *IPv6Detector) cachedValue(host string) (bool, bool) {
 	return entry.hasIPv6, true
 }
 
-// storeResult inserts an answer, first purging expired entries and then, when
-// still at capacity, evicting the entry closest to expiry.
-func (d *IPv6Detector) storeResult(host string, hasIPv6 bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.defaultsLocked()
-
+// storeResultLocked inserts an answer, first purging expired entries and then,
+// when still at capacity, evicting the entry closest to expiry.
+func (d *IPv6Detector) storeResultLocked(host string, hasIPv6 bool) {
 	now := d.now()
 	d.evictLocked(now)
 	d.cache[host] = ipv6CacheEntry{hasIPv6: hasIPv6, expires: now.Add(d.ttl)}
@@ -224,14 +264,6 @@ func (d *IPv6Detector) evictLocked(now time.Time) {
 		}
 		delete(d.cache, oldestHost)
 	}
-}
-
-// lookupSettings snapshots the injectable lookup function and timeout.
-func (d *IPv6Detector) lookupSettings() (func(context.Context, string) ([]netip.Addr, error), time.Duration) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.defaultsLocked()
-	return d.lookupIPFn, d.lookupTimeout
 }
 
 // ipv6ContainsUsableAddr reports whether any resolved address is genuine IPv6.

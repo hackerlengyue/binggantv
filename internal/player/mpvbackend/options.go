@@ -2,15 +2,15 @@ package mpvbackend
 
 import (
 	"math"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
+	"golang.org/x/net/http/httpguts"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 // This file holds every decision the libmpv backend makes that does not need
@@ -86,21 +86,28 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 	opts := []option{
 		{Name: "hwdec", Value: hardwareDecodeValue(req.HardwareDecode)},
 		{Name: "user-agent", Value: userAgentValue(req.UserAgent)},
-		{Name: "referrer", Value: req.Referer},
+		{Name: "referrer", Value: refererValue(req.Referer)},
 		{Name: "http-header-fields", Value: headerFields(req.Headers)},
 		{Name: "rtsp-transport", Value: rtspTransportValue(req.RTSPOverTCP)},
+		{Name: "hls-bitrate", Value: hlsBitrateValue(req.PreferredDPI)},
+		{Name: "network-timeout", Value: strconv.Itoa(networkTimeoutSec(req.TimeoutSec))},
 		{Name: "cache-secs", Value: secondsValue(buf.CacheSecs)},
 		{Name: "demuxer-readahead-secs", Value: secondsValue(buf.ReadaheadSecs)},
 		{Name: "deinterlace", Value: deinterlaceValue(req)},
 		{Name: "vf", Value: videoFilterChain(req)},
 		{Name: "video-aspect-override", Value: asp.Override},
 		{Name: "panscan", Value: secondsValue(asp.Panscan)},
+		{Name: "aid", Value: "auto"},
+		{Name: "sid", Value: "auto"},
 		{Name: "audio-delay", Value: secondsValue(audioDelaySeconds(req.AudioDelayMs))},
 		{Name: "volume", Value: strconv.FormatFloat(volumePercent(req.Volume), 'f', 1, 64)},
 		{Name: "mute", Value: yesNo(req.Muted)},
 		{Name: "speed", Value: secondsValue(rateValue(req.Rate))},
 		{Name: "pause", Value: yesNo(!req.AutoPlay)},
 		{Name: "interpolation", Value: yesNo(req.FrameInterp)},
+	}
+	if req.ForceAVSync {
+		opts = append(opts, option{Name: "video-sync", Value: "audio"})
 	}
 	if req.FrameInterp {
 		// Keep the temporal scaler cheap: interpolation with the default
@@ -109,6 +116,24 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		opts = append(opts, option{Name: "tscale", Value: "oversample"})
 	}
 	return opts
+}
+
+func hlsBitrateValue(preferredDPI string) string {
+	switch strings.ToLower(strings.TrimSpace(preferredDPI)) {
+	case "流畅优先", "low":
+		return "min"
+	case "默认", "main":
+		return "no"
+	default: // "高清优先" / "high", or mpv's default for older callers.
+		return "max"
+	}
+}
+
+func networkTimeoutSec(timeoutSec int) int {
+	if timeoutSec > 0 {
+		return timeoutSec
+	}
+	return 10
 }
 
 func yesNo(v bool) string {
@@ -125,11 +150,26 @@ func hardwareDecodeValue(enabled bool) string {
 	return "no"
 }
 
+// userAgentValue returns the User-Agent property value. A value carrying CR,
+// LF or NUL would let a provider-scripted UA inject extra HTTP header lines
+// into libmpv's request builder, so it falls back to the neutral default
+// instead of being forwarded.
 func userAgentValue(ua string) string {
-	if ua = strings.TrimSpace(ua); ua != "" {
-		return ua
+	if httpguts.ValidHeaderFieldValue(ua) {
+		if ua = strings.TrimSpace(ua); ua != "" {
+			return ua
+		}
 	}
 	return defaultUserAgent
+}
+
+// refererValue returns the referrer property value, or "" — mpv's "no
+// referrer" — when the value is blank or cannot be a valid header field value.
+func refererValue(ref string) string {
+	if httpguts.ValidHeaderFieldValue(ref) {
+		return strings.TrimSpace(ref)
+	}
+	return ""
 }
 
 func rtspTransportValue(tcp bool) string {
@@ -278,7 +318,7 @@ func headerFields(headers map[string]string) string {
 	for key, value := range headers {
 		name := strings.TrimSpace(key)
 		lower := strings.ToLower(name)
-		if !validHeaderName(name) {
+		if !validHeaderName(name) || !httpguts.ValidHeaderFieldValue(value) {
 			continue
 		}
 		switch lower {
@@ -286,9 +326,16 @@ func headerFields(headers map[string]string) string {
 			// Carried by the dedicated user-agent / referrer properties.
 			continue
 		}
-		fields = append(fields, field{name: name, value: sanitizeHeaderValue(value)})
+		if httpStackOwnedHeader(lower) {
+			// Defense in depth: PlanNativeOpenRequest already drops these, but
+			// headerFields must never hand mpv a header the HTTP stack owns
+			// (framing, hop-by-hop framing, proxy auth) even when called directly.
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" {
+			fields = append(fields, field{name: name, value: value})
+		}
 	}
-	fields = slices.DeleteFunc(fields, func(f field) bool { return f.value == "" })
 	sort.Slice(fields, func(i, j int) bool {
 		li, lj := strings.ToLower(fields[i].name), strings.ToLower(fields[j].name)
 		if li != lj {
@@ -303,6 +350,24 @@ func headerFields(headers map[string]string) string {
 	return strings.Join(parts, ",")
 }
 
+// httpStackOwnedHeader reports headers that the HTTP stack sets itself and that
+// a caller must never smuggle into mpv's http-header-fields: Host and
+// Content-Length describe the request the transport builds, the hop-by-hop set
+// (Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade) and
+// Transfer-Encoding govern framing or the proxy hop, and Proxy-Authorization
+// would leak proxy credentials to the origin. lower must already be
+// lower-cased and trimmed.
+func httpStackOwnedHeader(lower string) bool {
+	switch lower {
+	case "host", "content-length", "transfer-encoding", "connection",
+		"keep-alive", "proxy-connection", "proxy-authorization",
+		"te", "trailer", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
+
 func validHeaderName(name string) bool {
 	if name == "" {
 		return false
@@ -314,13 +379,6 @@ func validHeaderName(name string) bool {
 		}
 	}
 	return true
-}
-
-func sanitizeHeaderValue(value string) string {
-	value = strings.ReplaceAll(value, "\r", " ")
-	value = strings.ReplaceAll(value, "\n", " ")
-	value = strings.ReplaceAll(value, "\x00", "")
-	return strings.TrimSpace(value)
 }
 
 // escapeListValue escapes one mpv StringList item: backslash first, then the
@@ -428,25 +486,34 @@ type playbackFlags struct {
 	Pause          bool
 	Width          int
 	EverStarted    bool
+	SawBusy        bool // mpv reached the new entry, even if playback never started
 	LoadElapsed    time.Duration
+	LoadTimeout    time.Duration
 }
 
 // playbackState maps mpv's flags onto player.BackendSnapshot.State. The
 // second return value is a user-facing failure reason when the state is
 // "failed" because the stream never started.
 func playbackState(f playbackFlags) (string, string) {
+	if f.LoadTimeout <= 0 {
+		f.LoadTimeout = loadTimeout
+	}
 	switch {
 	case f.EOF:
 		return "ended", ""
 	case f.IdleActive && f.Stopped:
 		return "idle", ""
 	case f.IdleActive:
-		if !f.EverStarted && f.LoadElapsed < loadTimeout {
+		if !f.SawBusy && !f.EverStarted && f.LoadElapsed < f.LoadTimeout {
 			return "loading", ""
 		}
 		return "failed", loadFailureMessage
+	case !f.EverStarted && f.CoreIdle && f.LoadElapsed >= f.LoadTimeout:
+		return "failed", loadFailureMessage
 	case f.PausedForCache:
 		return "buffering", ""
+	case f.Pause && f.EverStarted:
+		return "paused", ""
 	case f.CoreIdle && f.Width == 0:
 		return "loading", ""
 	case f.Pause:

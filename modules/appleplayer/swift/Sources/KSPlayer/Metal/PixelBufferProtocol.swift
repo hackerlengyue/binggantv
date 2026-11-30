@@ -38,6 +38,24 @@ public protocol PixelBufferProtocol: AnyObject {
 
 extension PixelBufferProtocol {
     var size: CGSize { CGSize(width: width, height: height) }
+
+    var resolvedYCbCrMatrix: CFString? {
+        if let yCbCrMatrix { return yCbCrMatrix }
+        if colorPrimaries == kCVImageBufferColorPrimaries_ITU_R_2020 {
+            return kCVImageBufferYCbCrMatrix_ITU_R_2020
+        }
+        return height >= 720 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : nil
+    }
+
+    var resolvedColorSpace: CGColorSpace? {
+        let transfer = transferFunction
+        if transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ ||
+            transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG
+        {
+            return KSOptions.colorSpace(ycbcrMatrix: resolvedYCbCrMatrix, transferFunction: transfer, colorPrimaries: colorPrimaries)
+        }
+        return colorspace ?? KSOptions.colorSpace(ycbcrMatrix: resolvedYCbCrMatrix, transferFunction: transfer, colorPrimaries: colorPrimaries)
+    }
 }
 
 extension CVPixelBuffer: PixelBufferProtocol {
@@ -77,7 +95,17 @@ extension CVPixelBuffer: PixelBufferProtocol {
     }
 
     public var isFullRangeVideo: Bool {
-        CVBufferGetAttachment(self, kCMFormatDescriptionExtension_FullRangeVideo, nil)?.takeUnretainedValue() as? Bool ?? false
+        if let fullRange = CVBufferGetAttachment(self, kCMFormatDescriptionExtension_FullRangeVideo, nil)?.takeUnretainedValue() as? Bool {
+            return fullRange
+        }
+        switch CVPixelBufferGetPixelFormatType(self) {
+        case kCVPixelFormatType_420YpCbCr8PlanarFullRange,
+             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+             kCVPixelFormatType_420YpCbCr10BiPlanarFullRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange:
+            return true
+        default:
+            return false
+        }
     }
 
     public var attachmentsDic: CFDictionary? {
@@ -120,9 +148,9 @@ extension CVPixelBuffer: PixelBufferProtocol {
     public var colorspace: CGColorSpace? {
         get {
             #if os(macOS)
-            return CVImageBufferGetColorSpace(self)?.takeUnretainedValue() ?? attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeUnretainedValue() }
+            return CVImageBufferGetColorSpace(self)?.takeUnretainedValue() ?? attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
             #else
-            return attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeUnretainedValue() }
+            return attachmentsDic.flatMap { CVImageBufferCreateColorSpaceFromAttachments($0)?.takeRetainedValue() }
             #endif
         }
         set {
@@ -143,15 +171,19 @@ extension CVPixelBuffer: PixelBufferProtocol {
     }
 
     public func widthOfPlane(at planeIndex: Int) -> Int {
-        CVPixelBufferGetWidthOfPlane(self, planeIndex)
+        isPlanar ? CVPixelBufferGetWidthOfPlane(self, planeIndex) : width
     }
 
     public func heightOfPlane(at planeIndex: Int) -> Int {
-        CVPixelBufferGetHeightOfPlane(self, planeIndex)
+        isPlanar ? CVPixelBufferGetHeightOfPlane(self, planeIndex) : height
     }
 
     func baseAddressOfPlane(at planeIndex: Int) -> UnsafeMutableRawPointer? {
-        CVPixelBufferGetBaseAddressOfPlane(self, planeIndex)
+        isPlanar ? CVPixelBufferGetBaseAddressOfPlane(self, planeIndex) : CVPixelBufferGetBaseAddress(self)
+    }
+
+    func bytesPerRowOfPlane(at planeIndex: Int) -> Int {
+        isPlanar ? CVPixelBufferGetBytesPerRowOfPlane(self, planeIndex) : CVPixelBufferGetBytesPerRow(self)
     }
 
     public func textures() -> [MTLTexture] {
@@ -188,58 +220,62 @@ class PixelBuffer: PixelBufferProtocol {
         yCbCrMatrix = frame.colorspace.ycbcrMatrix
         colorPrimaries = frame.color_primaries.colorPrimaries
         transferFunction = frame.color_trc.transferFunction
-        colorspace = KSOptions.colorSpace(ycbcrMatrix: yCbCrMatrix, transferFunction: transferFunction)
         width = Int(frame.width)
         height = Int(frame.height)
-        isFullRangeVideo = frame.color_range == AVCOL_RANGE_JPEG
         aspectRatio = frame.sample_aspect_ratio.size
         format = AVPixelFormat(rawValue: frame.format)
+        isFullRangeVideo = format.isFullRange(frame.color_range)
         leftShift = format.leftShift
         bitDepth = format.bitDepth
         planeCount = Int(format.planeCount)
-        let desc = av_pix_fmt_desc_get(format)?.pointee
-        let chromaW = desc?.log2_chroma_w == 1 ? 2 : 1
-        let chromaH = desc?.log2_chroma_h == 1 ? 2 : 1
-        switch planeCount {
-        case 3:
-            widths = [width, width / chromaW, width / chromaW]
-            heights = [height, height / chromaH, height / chromaH]
-        case 2:
-            widths = [width, width / chromaW]
-            heights = [height, height / chromaH]
-        default:
-            widths = [width]
-            heights = [height]
+        let sourceFormat = format
+        let dimensions = (0 ..< planeCount).map {
+            sourceFormat.planeDimensions(width: Int(frame.width), height: Int(frame.height), plane: $0)
         }
+        widths = dimensions.map(\.width)
+        heights = dimensions.map(\.height)
         formats = KSOptions.pixelFormat(planeCount: planeCount, bitDepth: bitDepth)
         var buffers = [MTLBuffer?]()
-        var lineSize = [Int]()
+        var lineSize = [Int](repeating: 0, count: formats.count)
         let bytes = Array(tuple: frame.data)
-        let bytesPerRow = Array(tuple: frame.linesize).compactMap { Int($0) }
-        for i in 0 ..< planeCount {
-            let alignment = MetalRender.device.minimumLinearTextureAlignment(for: formats[i])
-            lineSize.append(bytesPerRow[i].alignment(value: alignment))
-            let buffer: MTLBuffer?
-            let size = lineSize[i]
-            let byteCount = bytesPerRow[i]
-            let height = heights[i]
-            if byteCount == size {
-                buffer = MetalRender.device.makeBuffer(bytes: bytes[i]!, length: height * size)
-            } else {
-                buffer = MetalRender.device.makeBuffer(length: heights[i] * lineSize[i])
-                let contents = buffer?.contents()
-                let source = bytes[i]!
-                var j = 0
-                // 性能 while > stride(from:to:by:) > for in
-                while j < height {
-                    contents?.advanced(by: j * size).copyMemory(from: source.advanced(by: j * byteCount), byteCount: byteCount)
-                    j += 1
+        let strides = Array(tuple: frame.linesize)
+        // No Metal device means no textures to fill; every plane stays nil and
+        // `textures()` returns an empty array, which the renderer skips.
+        let metalDevice = MetalRender.device
+        for i in formats.indices {
+            guard let metalDevice, i < widths.count, widths[i] > 0, heights[i] > 0 else {
+                buffers.append(nil)
+                continue
+            }
+            let alignment = metalDevice.minimumLinearTextureAlignment(for: formats[i])
+            let bytesPerComponent = bitDepth > 8 ? 2 : 1
+            let bytesPerPixel = planeCount == 1 ? 4 : (planeCount == 2 && i == 1 ? 2 : 1) * bytesPerComponent
+            let activeTextureBytes = widths[i] * bytesPerPixel
+            let dstBytesPerRow = activeTextureBytes.alignment(value: alignment)
+            lineSize[i] = dstBytesPerRow
+            let rowBytes = Int(av_image_get_linesize(format, frame.width, Int32(i)))
+            let srcStride = Int(strides[i])
+            let copyLength = min(rowBytes, abs(srcStride), dstBytesPerRow)
+            guard copyLength > 0, let source = bytes[i],
+                  heights[i] <= metalDevice.maxBufferLength / dstBytesPerRow,
+                  let buffer = metalDevice.makeBuffer(length: heights[i] * dstBytesPerRow)
+            else {
+                buffers.append(nil)
+                continue
+            }
+            let contents = buffer.contents()
+            for row in 0 ..< heights[i] {
+                let dstRow = contents.advanced(by: row * dstBytesPerRow)
+                dstRow.copyMemory(from: source.advanced(by: row * srcStride), byteCount: copyLength)
+                if copyLength < activeTextureBytes {
+                    dstRow.advanced(by: copyLength).initializeMemory(as: UInt8.self, repeating: 0, count: activeTextureBytes - copyLength)
                 }
             }
             buffers.append(buffer)
         }
         self.lineSize = lineSize
         self.buffers = buffers
+        colorspace = KSOptions.colorSpace(ycbcrMatrix: resolvedYCbCrMatrix, transferFunction: transferFunction, colorPrimaries: colorPrimaries)
     }
 
     func textures() -> [MTLTexture] {
@@ -257,10 +293,11 @@ class PixelBuffer: PixelBufferProtocol {
     func cgImage() -> CGImage? {
         let image: CGImage?
         if format == AV_PIX_FMT_RGB24 {
-            image = CGImage.make(rgbData: buffers[0]!.contents().assumingMemoryBound(to: UInt8.self), linesize: Int(lineSize[0]), width: width, height: height)
+            guard let buffer = buffers.first ?? nil else { return nil }
+            image = CGImage.make(rgbData: buffer.contents().assumingMemoryBound(to: UInt8.self), linesize: Int(lineSize[0]), width: width, height: height)
         } else {
             let scale = VideoSwresample(isDovi: false)
-            image = scale.transfer(format: format, width: Int32(width), height: Int32(height), data: buffers.map { $0?.contents().assumingMemoryBound(to: UInt8.self) }, linesize: lineSize.map { Int32($0) })?.cgImage()
+            image = scale.transfer(format: format, width: Int32(width), height: Int32(height), data: buffers.map { $0?.contents().assumingMemoryBound(to: UInt8.self) }, linesize: lineSize.map { Int32($0) }, fullRange: isFullRangeVideo)?.cgImage()
             scale.shutdown()
         }
         return image

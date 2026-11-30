@@ -11,8 +11,8 @@ import (
 	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
-	"kankan/modules/appleplayer"
+	"binggantv/internal/player"
+	"binggantv/modules/appleplayer"
 )
 
 // appleNativeSurface adapts the macOS native player (KSPlayer + full AVPlayer)
@@ -25,8 +25,15 @@ import (
 // a crash (the AirPlay picker force-unwraps the window's NSWindow, which no
 // longer exists once the window is destroyed).
 type appleNativeSurface struct {
-	engine appleplayer.Player
-	closed atomic.Bool
+	engine        appleplayer.Player
+	closed        atomic.Bool
+	lastAspectIdx atomic.Int64
+	// chromeHidden deduplicates the per-frame SetChromeHidden call the player
+	// window makes while it renders, so a repeat of the state the surface
+	// already forwarded never crosses into Swift (BUG-084). The engine is 1:1
+	// with the surface for its lifetime, so the zero "unset" state is enough:
+	// nothing ever swaps the engine under a live surface.
+	chromeHidden chromeHiddenDedup
 }
 
 var _ nativePlayerSurface = (*appleNativeSurface)(nil)
@@ -51,8 +58,11 @@ func (s *appleNativeSurface) BackendKind() string { return backendKindAppleplaye
 // Render implements nativePlayerSurface: the native view fills its parent box
 // and handles aspect ratio and letterboxing inside itself.
 func (s *appleNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
-	if c == nil || s == nil || s.engine == nil {
+	if c == nil || s == nil || s.engine == nil || s.closed.Load() {
 		return
+	}
+	if s.lastAspectIdx.Load() != int64(aspectIdx) {
+		s.SetAspectMode(aspectIdx)
 	}
 	ui.NativeView(c.Key(key), s.engine).Fill()
 }
@@ -112,8 +122,16 @@ func (s *appleNativeSurface) ShowAirPlay(win *mygo.Window, rect ui.Rect) bool {
 
 // SetChromeHidden implements nativeChromeHider: smoothly hides/shows macOS
 // window traffic lights and the idle cursor alongside the player HUD.
+//
+// The player window calls this on every painted frame with the state it derived
+// that frame, and the Swift side is a main-thread FFI hop that restarts an
+// NSAnimationContext each time it observes a change (BUG-084). Only a state the
+// surface has not already forwarded crosses into the engine.
 func (s *appleNativeSurface) SetChromeHidden(hidden bool) {
 	if s == nil || s.engine == nil || s.closed.Load() {
+		return
+	}
+	if !s.chromeHidden.SwapState(hidden) {
 		return
 	}
 	s.engine.SetChromeHidden(hidden)
@@ -130,36 +148,118 @@ func (s *appleNativeSurface) Open(req player.BackendOpenRequest) error {
 	if s == nil || s.engine == nil || s.closed.Load() {
 		return errors.ErrUnsupported
 	}
-	err := s.engine.Open(appleOpenRequestFromBackend(req))
+	nativeReq := appleOpenRequestFromBackend(req)
+	nativeReq.PreferredDPI = req.PreferredDPI
+	nativeReq.TimeoutSec = req.TimeoutSec
+	nativeReq.ForceAVSync = req.ForceAVSync
+	err := s.engine.Open(nativeReq)
+	if err == nil {
+		s.lastAspectIdx.Store(int64(req.AspectMode))
+	}
 	if err != nil && errors.Is(err, native.ErrClosed) {
 		return errors.ErrUnsupported
 	}
 	return err
 }
 
-func (s *appleNativeSurface) Play()  { s.engine.Play() }
-func (s *appleNativeSurface) Pause() { s.engine.Pause() }
-func (s *appleNativeSurface) Stop()  { s.engine.Stop() }
+// usable reports whether calls may reach the native engine. Transport and
+// setter methods check it first so a call racing Close (window teardown on
+// another goroutine) never reaches the closed native object.
+func (s *appleNativeSurface) usable() bool {
+	return s != nil && s.engine != nil && !s.closed.Load()
+}
 
-func (s *appleNativeSurface) Seek(posSec float64) { s.engine.Seek(posSec) }
+func (s *appleNativeSurface) Play() {
+	if !s.usable() {
+		return
+	}
+	s.engine.Play()
+}
 
-func (s *appleNativeSurface) SetVolume(v float64) { s.engine.SetVolume(v) }
+func (s *appleNativeSurface) Pause() {
+	if !s.usable() {
+		return
+	}
+	s.engine.Pause()
+}
 
-func (s *appleNativeSurface) SetMuted(m bool) { s.engine.SetMuted(m) }
+func (s *appleNativeSurface) Stop() {
+	if !s.usable() {
+		return
+	}
+	s.engine.Stop()
+}
 
-func (s *appleNativeSurface) SetRate(r float64) { s.engine.SetRate(r) }
+func (s *appleNativeSurface) Seek(posSec float64) {
+	if !s.usable() {
+		return
+	}
+	s.engine.Seek(posSec)
+}
 
-func (s *appleNativeSurface) SetAspectMode(mode int) { s.engine.SetAspectMode(mode) }
+func (s *appleNativeSurface) SetVolume(v float64) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetVolume(v)
+}
 
-func (s *appleNativeSurface) SetAudioDelayMs(ms int) { s.engine.SetAudioDelayMs(ms) }
+func (s *appleNativeSurface) SetMuted(m bool) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetMuted(m)
+}
 
-func (s *appleNativeSurface) SelectAudioTrack(trackID int) { s.engine.SelectAudioTrack(trackID) }
+func (s *appleNativeSurface) SetRate(r float64) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetRate(r)
+}
 
-func (s *appleNativeSurface) SelectSubtitleTrack(trackID int) { s.engine.SelectSubtitleTrack(trackID) }
+func (s *appleNativeSurface) SetAspectMode(mode int) {
+	if !s.usable() {
+		return
+	}
+	s.lastAspectIdx.Store(int64(mode))
+	s.engine.SetAspectMode(mode)
+}
 
-func (s *appleNativeSurface) SetQualityEnhance(enabled bool) { s.engine.SetQualityEnhance(enabled) }
+func (s *appleNativeSurface) SetAudioDelayMs(ms int) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetAudioDelayMs(ms)
+}
 
-func (s *appleNativeSurface) SetFrameInterp(enabled bool) { s.engine.SetFrameInterp(enabled) }
+func (s *appleNativeSurface) SelectAudioTrack(trackID int) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SelectAudioTrack(trackID)
+}
+
+func (s *appleNativeSurface) SelectSubtitleTrack(trackID int) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SelectSubtitleTrack(trackID)
+}
+
+func (s *appleNativeSurface) SetQualityEnhance(enabled bool) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetQualityEnhance(enabled)
+}
+
+func (s *appleNativeSurface) SetFrameInterp(enabled bool) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetFrameInterp(enabled)
+}
 
 // Snapshot implements player.PlaybackBackend. A closed surface answers the
 // zero snapshot without a native round trip.

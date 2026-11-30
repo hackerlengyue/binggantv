@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -29,10 +30,11 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"github.com/klauspost/compress/gzip"
 
-	"kankan/internal/netx"
-	"kankan/internal/parser/m3u"
-	"kankan/internal/preview"
-	"kankan/internal/source"
+	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/preview"
+	"binggantv/internal/source"
+	"binggantv/internal/winproc"
 )
 
 // TrackItem describes an audio or subtitle track probed from a media stream.
@@ -166,34 +168,84 @@ type StreamOptions struct {
 	probedLiveMP4          bool
 	probedPlaylist         bool
 	cacheHTTPInput         bool
+	proxyRTSPRedirect      bool
 }
 
 func (opts StreamOptions) usesVideoFilters() bool {
 	return opts.AutoDeinterlace || opts.QualityEnhance || opts.FrameInterp
 }
 
-type speedSample struct {
-	at    time.Time
+const (
+	relaySpeedWindow      = 5 * time.Second
+	relaySpeedBucketWidth = 20 * time.Millisecond
+	relaySpeedBucketCount = relaySpeedWindow/relaySpeedBucketWidth + 1
+)
+
+type speedBucket struct {
+	first time.Duration
+	last  time.Duration
 	bytes int64
+}
+
+type throughputWindow struct {
+	epoch   time.Time
+	buckets [relaySpeedBucketCount]speedBucket
+}
+
+func (m *throughputWindow) add(now time.Time, n int64) {
+	if m.epoch.IsZero() {
+		m.epoch = now
+	}
+	elapsed := now.Sub(m.epoch)
+	tick := elapsed / relaySpeedBucketWidth
+	bucket := &m.buckets[tick%relaySpeedBucketCount]
+	if bucket.bytes == 0 || bucket.first/relaySpeedBucketWidth != tick {
+		*bucket = speedBucket{first: elapsed}
+	}
+	bucket.last = elapsed
+	bucket.bytes += n
+}
+
+func (m *throughputWindow) bytesPerSecond(now time.Time) float64 {
+	if m.epoch.IsZero() {
+		return 0
+	}
+	elapsed := now.Sub(m.epoch)
+	cutoff := elapsed - relaySpeedWindow
+	earliest := elapsed
+	var sum int64
+	for _, bucket := range m.buckets[:] {
+		if bucket.bytes == 0 || bucket.last < cutoff {
+			continue
+		}
+		sum += bucket.bytes
+		// Only the oldest overlapping bucket can include expired samples.
+		// Keep its bytes together and cap the elapsed time at the window.
+		earliest = min(earliest, max(cutoff, bucket.first))
+	}
+	return float64(sum) / max(0.35, (elapsed-earliest).Seconds())
 }
 
 // Session represents one active relayed or FFmpeg-transmuxed playback stream.
 type Session struct {
-	ID            string
-	LocalURL      string
-	OriginalURL   string
-	RelayMode     string // "hls-proxy" or "ffmpeg-hls"
-	SkippedReason string
-	AudioOnly     bool
+	ID              string
+	LocalURL        string
+	OriginalURL     string
+	RelayMode       string // "hls-proxy" or "ffmpeg-hls"
+	SkippedReason   string
+	AudioOnly       bool
+	TranscodesVideo bool // The HLS relay encodes video in software.
 
-	client         *http.Client
-	blockingClient *http.Client
-	headers        map[string]string
-	ua             string
-	jar            *originScopedCookieJar
-	miniMasterBody string
-	origOrigin     string // canonical scheme://host:port of configured source URL for credential headers
-	allowed        source.HLSProxyTargets
+	client          *http.Client
+	blockingClient  *http.Client
+	bodyReadTimeout time.Duration
+	headers         map[string]string
+	ua              string
+	jar             *originScopedCookieJar
+	miniMasterBody  string
+	origOrigin      string // canonical scheme://host:port of configured source URL for credential headers
+	initialURL      string // configured URL before HLS variant selection
+	allowed         source.HLSProxyTargets
 
 	// Session cancellation & FFmpeg transmux state.
 	sessCtx           context.Context
@@ -205,9 +257,11 @@ type Session struct {
 	upstreamSess      *Session
 	audioUpstreamSess *Session
 
+	totalRead atomic.Int64
+	metricsMu sync.Mutex
+	speed     throughputWindow
+
 	mu                sync.Mutex
-	totalRead         atomic.Int64
-	samples           []speedSample
 	lastValidPlaylist string
 	stopped           bool
 	hasKnownLength    bool
@@ -258,21 +312,9 @@ func (s *Session) recordBytes(n int64) {
 		return
 	}
 	s.totalRead.Add(n)
-	now := time.Now()
-	s.mu.Lock()
-	s.samples = append(s.samples, speedSample{at: now, bytes: n})
-	cutoff := now.Add(-5 * time.Second)
-	trim := 0
-	for trim < len(s.samples) && s.samples[trim].at.Before(cutoff) {
-		trim++
-	}
-	if trim > 0 {
-		// Compact in place. Allocating a fresh slice on every read churned the GC
-		// during streaming; the sliding window is tiny, so copying over the dead
-		// prefix keeps the backing array instead.
-		s.samples = s.samples[:copy(s.samples, s.samples[trim:])]
-	}
-	s.mu.Unlock()
+	s.metricsMu.Lock()
+	s.speed.add(time.Now(), n)
+	s.metricsMu.Unlock()
 }
 
 // BytesPerSecond returns the sliding-window live throughput in bytes/sec.
@@ -283,37 +325,15 @@ func (s *Session) BytesPerSecond() float64 {
 		return 0
 	}
 	if s.upstreamSess != nil {
-		if up := s.upstreamSess.bytesPerSecondSelf(); up > 0 {
-			return up
-		}
+		return s.upstreamSess.bytesPerSecondSelf()
 	}
 	return s.bytesPerSecondSelf()
 }
 
 func (s *Session) bytesPerSecondSelf() float64 {
-	now := time.Now()
-	cutoff := now.Add(-5 * time.Second)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var sum int64
-	var earliest time.Time
-	for _, sm := range s.samples {
-		if sm.at.Before(cutoff) {
-			continue
-		}
-		sum += sm.bytes
-		if earliest.IsZero() || sm.at.Before(earliest) {
-			earliest = sm.at
-		}
-	}
-	if sum == 0 {
-		return 0
-	}
-	dur := now.Sub(earliest).Seconds()
-	if dur < 0.35 {
-		dur = 0.35
-	}
-	return float64(sum) / dur
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	return s.speed.bytesPerSecond(time.Now())
 }
 
 // TotalBytes returns cumulative bytes streamed through this relay session.
@@ -325,9 +345,7 @@ func (s *Session) TotalBytes() int64 {
 		return 0
 	}
 	if s.upstreamSess != nil {
-		if up := s.upstreamSess.totalRead.Load(); up > 0 {
-			return up
-		}
+		return s.upstreamSess.totalRead.Load()
 	}
 	return s.totalRead.Load()
 }
@@ -431,6 +449,21 @@ func (s *Session) beginStop() (cleanup func()) {
 	return cleanup
 }
 
+// isPublicOrigin reports whether this session's configured stream URL is a public
+// origin, which is what decides if segment fetches and redirects may reach an
+// internal destination. OriginalURL can name a selected HLS variant.
+func (s *Session) isPublicOrigin() bool {
+	if s == nil {
+		return false
+	}
+	initialURL := s.initialURL
+	if initialURL == "" {
+		initialURL = s.OriginalURL
+	}
+	host := relayURLHostname(initialURL)
+	return host != "" && !isRelayRestrictedHost(host)
+}
+
 // Temp-directory removal retry bounds. Windows refuses to delete a segment
 // file while a handler still serves it, so a failed removal caused by a
 // finishing response is retried briefly instead of leaking the whole dir.
@@ -526,6 +559,84 @@ func NewRelayServer(bindLAN bool) *RelayServer {
 // errRelayServerClosed is returned by StartSession and StartHTTPProxySession
 // after RelayServer.Close.
 var errRelayServerClosed = errors.New("本地流媒体中继服务已关闭")
+
+// maxLANRelayConns bounds concurrent *network* connections accepted by a
+// LAN-bound relay server. Local playback arrives over loopback through the same
+// listener and is exempt, so this is the ceiling on everything another host can
+// hold open at once; a handful of TVs stays far below it.
+const maxLANRelayConns = 64
+
+// boundedListener caps concurrently accepted non-loopback connections.
+type boundedListener struct {
+	net.Listener
+	slots chan struct{}
+}
+
+func newBoundedListener(ln net.Listener, limit int) net.Listener {
+	if limit <= 0 {
+		return ln
+	}
+	return &boundedListener{Listener: ln, slots: make(chan struct{}, limit)}
+}
+
+func (l *boundedListener) Accept() (net.Conn, error) {
+	// Accept first, then decide: a loopback peer is always the local player or
+	// ffprobe, and it must never be made to wait behind (or be dropped by) the
+	// pool that exists to bound *network* peers. Sizing the pool before the
+	// accept would let 64 idle LAN sockets starve local 127.0.0.1 playback.
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if isLoopbackPeer(conn) {
+			return conn, nil
+		}
+		// Drop excess network peers and keep accepting so loopback remains usable.
+		select {
+		case l.slots <- struct{}{}:
+			return &boundedConn{Conn: conn, release: func() { <-l.slots }}, nil
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+// isLoopbackPeer reports whether conn comes from the loopback interface, i.e. the
+// local player rather than another host on the network.
+func isLoopbackPeer(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	remote := conn.RemoteAddr()
+	if remote == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(remote.String())
+	if err != nil {
+		host = remote.String()
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
+// boundedConn returns the connection slot exactly once when the served
+// connection is closed. net/http closes every connection it accepts, so a slot
+// cannot leak for the lifetime of the process.
+type boundedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *boundedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
 
 // RelayStartError wraps a StartSession failure with the concrete relay mode
 // ("ffmpeg-hls" or "hls-proxy") that was actually attempted. StartSession can
@@ -642,11 +753,26 @@ func (r *RelayServer) ensureStarted() (string, uint64, context.Context, error) {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		// ReadTimeout caps a whole request body read, IdleTimeout reaps idle
+		// keep-alive connections, and MaxHeaderBytes keeps a LAN peer from
+		// pinning memory with an oversized header block. A relay for a live
+		// stream has no request body worth waiting on, so a short read budget
+		// costs playback nothing.
+		ReadTimeout:    30 * time.Second,
+		IdleTimeout:    30 * time.Second,
+		MaxHeaderBytes: 16 << 10,
 	}
 	r.srv = srv
+	// A LAN peer must never be able to starve local playback: when the relay is
+	// bound to 0.0.0.0 the accepted connections are bounded, and excess peers
+	// wait in the kernel accept queue instead of exhausting this process.
+	serveLn := ln
+	if r.bindLAN {
+		serveLn = newBoundedListener(ln, maxLANRelayConns)
+	}
 	go func(s *http.Server, l net.Listener) {
 		_ = s.Serve(l)
-	}(srv, ln)
+	}(srv, serveLn)
 	return r.baseAddr, r.epoch, srvCtx, nil
 }
 
@@ -796,7 +922,7 @@ func (r *RelayServer) detachSession(sess *Session) (finish func()) {
 // NeedsFFmpegTransmux reports whether the stream URL or options require local FFmpeg HLS transmuxing
 // for native GPU AVPlayer / Media Foundation playback.
 func NeedsFFmpegTransmux(opts StreamOptions) bool {
-	if opts.ForceTransmux || strings.TrimSpace(opts.FusionAudioURL) != "" || opts.usesVideoFilters() || opts.TranscodeVideo || opts.AudioDelayMs != 0 || opts.AudioTrackIndex > 0 || opts.ExplicitAudioTrack {
+	if opts.ForceTransmux || opts.ForceAVSync || strings.TrimSpace(opts.FusionAudioURL) != "" || opts.usesVideoFilters() || opts.TranscodeVideo || opts.AudioDelayMs != 0 || opts.AudioTrackIndex > 0 || opts.ExplicitAudioTrack {
 		return true
 	}
 	raw := trimRemoteRelayInput(opts.URL)
@@ -866,7 +992,7 @@ func (r *RelayServer) StartHTTPProxySession(ctx context.Context, opts StreamOpti
 	if opts.URL == "" {
 		return nil, &RelayStartError{Mode: "hls-proxy", Err: errors.New("播放地址为空")}
 	}
-	sess, err := r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, "")
+	sess, err := r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, "", nil)
 	if err != nil {
 		return nil, &RelayStartError{Mode: "hls-proxy", Err: err}
 	}
@@ -875,6 +1001,10 @@ func (r *RelayServer) StartHTTPProxySession(ctx context.Context, opts StreamOpti
 
 // StartSession prepares a local playback URL (either HTTP/HLS proxy or FFmpeg local HLS transmuxer).
 func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Session, error) {
+	return r.startSession(ctx, opts, DetectRTSPRedirect)
+}
+
+func (r *RelayServer) startSession(ctx context.Context, opts StreamOptions, detectRedirect func(context.Context, string, string) (string, error)) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -913,10 +1043,22 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 
 	// Optional RTSP 302 redirect detection (APTV Ch. 6.7).
 	if opts.RTSPRedirect && strings.HasPrefix(strings.ToLower(opts.URL), "rtsp://") {
-		if redir, rErr := DetectRTSPRedirect(startCtx, opts.URL, opts.UserAgent); rErr == nil && redir != "" {
-			if m3u.IsSupportedStreamURL(redir) {
-				opts.URL = redir
+		origURL := opts.URL
+		redir, probeErr := detectRedirect(startCtx, origURL, opts.UserAgent)
+		if errors.Is(probeErr, errRelayRestrictedTarget) {
+			return nil, &RelayStartError{Mode: "ffmpeg-hls", Err: errRelayRedirectRefused}
+		}
+		if probeErr == nil && redir != "" {
+			scoped := scopeRTSPRedirect(origURL, redir, opts)
+			if scoped.Refused {
+				return nil, &RelayStartError{Mode: "ffmpeg-hls", Err: errRelayRedirectRefused}
 			}
+			// Keep an HTTP target from a public RTSP origin on the guarded
+			// Go transport even when it needs FFmpeg transmuxing.
+			opts.proxyRTSPRedirect = isHTTPRelayInput(scoped.URL) && !isRelayRestrictedHost(relayURLHostname(origURL))
+			opts.URL = scoped.URL
+			opts.Headers = scoped.Headers
+			opts.Referer = scoped.Referer
 		}
 	}
 
@@ -943,12 +1085,14 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 	}
 	proxyExt := ""
 	audioOnlyProxy := false
+	var preselection *probedHLSPreselection
 	if isHTTPRelayInput(opts.URL) {
 		ext := strings.ToLower(relayInputExtension(opts.URL))
 		nativeHLS := isLikelyHLSURL(opts.URL)
 		hintedHEVCHLS := runtime.GOOS == "darwin" && nativeHLS && hasHEVCURLHint(opts.URL)
 		if (!nativeHLS && !isNativeMP4Extension(ext)) || hintedHEVCHLS {
 			probe := probeHTTPMedia(startCtx, opts)
+			preselection = probe.hlsPreselection
 			audioOnlyProxy = probe.audioOnly
 			if probe.isPlaylist {
 				// AVPlayer handles HEVC HLS natively; the FFmpeg fMP4 escalation
@@ -978,7 +1122,7 @@ func (r *RelayServer) StartSession(ctx context.Context, opts StreamOptions) (*Se
 			}
 		}
 	}
-	sess, err := r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, proxyExt)
+	sess, err := r.startHTTPProxySession(startCtx, baseAddr, startEpoch, opts, proxyExt, preselection)
 	if err != nil {
 		return nil, &RelayStartError{Mode: "hls-proxy", Err: err}
 	}
@@ -999,7 +1143,7 @@ func systemOnlyUnservableReason(opts StreamOptions) string {
 		return "该直播源需要 FFmpeg 转封装，系统播放器无法直接播放"
 	}
 	if opts.FusionAudioURL != "" || opts.usesVideoFilters() || opts.TranscodeVideo ||
-		opts.AudioDelayMs != 0 || opts.AudioTrackIndex > 0 || opts.ExplicitAudioTrack {
+		opts.ForceAVSync || opts.AudioDelayMs != 0 || opts.AudioTrackIndex > 0 || opts.ExplicitAudioTrack {
 		return "该直播源启用了 FFmpeg 专属的音视频处理，系统播放器无法直接播放"
 	}
 	return ""
@@ -1115,7 +1259,10 @@ func isHTTPRelayInput(rawURL string) bool {
 }
 
 func newSessionID() string {
-	var b [6]byte
+	// 128 bits of entropy: session IDs appear in LAN-visible URLs, so a
+	// guessable value (the old 48 bits) would let another host on the network
+	// address a local playback session it never created.
+	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
@@ -1127,6 +1274,308 @@ func (s *Session) registerAllowedURL(absURL string) string {
 func (s *Session) lookupAllowedURL(tok string) (string, bool) {
 	u, _, ok := s.allowed.Lookup(tok)
 	return u, ok
+}
+
+// errRelayRestrictedTarget rejects a redirect or a playlist URI that would take a
+// public stream to an internal destination.
+var errRelayRestrictedTarget = errors.New("relay 拒绝访问受限地址")
+
+// relayRedirectPermitted checks the target of a redirect returned by the client.
+func relayRedirectPermitted(resp *http.Response) bool {
+	u, err := resp.Location()
+	return err != nil || !isRelayRestrictedHost(u.Hostname())
+}
+
+// relayMetadataHostNames answer cloud instance-metadata APIs by name. They resolve
+// to a link-local or private address, so they are rejected before any DNS lookup.
+var relayMetadataHostNames = map[string]struct{}{
+	"metadata.google.internal":   {},
+	"metadata.goog":              {},
+	"metadata.azure.internal":    {},
+	"instance-data":              {},
+	"instance-data.ec2.internal": {},
+}
+
+var (
+	// RFC 6052 fixes the IPv4 address in the low 32 bits of the well-known
+	// prefix. RFC 8215 reserves the whole local-use prefix for translators.
+	relayNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	relayNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	relaySixToFour      = netip.MustParsePrefix("2002::/16")
+	// relayTeredo is an IPv6 tunnel that carries the tunnel endpoint's IPv4 address;
+	// relayIPv4Compatible is the deprecated ::a.b.c.d form, which some stacks still
+	// route to the embedded IPv4 host.
+	relayTeredo         = netip.MustParsePrefix("2001:0000::/32")
+	relayIPv4Compatible = netip.MustParsePrefix("::/96")
+	// relayCGNAT is RFC 6598 shared address space: it reaches other subscribers'
+	// private addresses through the carrier, never a public origin.
+	relayCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+)
+
+// relayUnwrapTransitionAddr returns the IPv4 address an IPv6 transition address
+// carries, or addr unchanged when it carries none.
+func relayUnwrapTransitionAddr(addr netip.Addr) netip.Addr {
+	if !addr.IsValid() || addr.Is4() || addr.Is4In6() {
+		return addr
+	}
+	switch {
+	case relayNAT64WellKnown.Contains(addr), relayIPv4Compatible.Contains(addr):
+		b := addr.As16()
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	case relaySixToFour.Contains(addr):
+		b := addr.As16()
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+	case relayTeredo.Contains(addr):
+		// The client's IPv4 address sits in bits 96-127, bitwise complemented.
+		b := addr.As16()
+		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+	}
+	return addr
+}
+
+// isRelayRestrictedAddr reports whether addr is an internal destination: loopback,
+// RFC1918 / ULA, link-local, unspecified, multicast, carrier-grade NAT, or any other
+// non-global-unicast address. An IPv6 transition address is unwrapped first so an
+// embedded private IPv4 address cannot pass as a global unicast destination.
+func isRelayRestrictedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if !addr.IsValid() {
+		return true
+	}
+	// The direct ranges come first: ::1 and :: look like IPv4-compatible
+	// transition addresses, and unwrapping them would judge the embedded
+	// 0.0.0.1 instead of the loopback address they actually are.
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || relayCGNAT.Contains(addr) || relayNAT64Local.Contains(addr) {
+		return true
+	}
+	if inner := relayUnwrapTransitionAddr(addr); inner != addr {
+		return isRelayRestrictedAddr(inner)
+	}
+	return false
+}
+
+// relayNormalizeHostName lowercases host and strips a bracketed IPv6 literal's
+// brackets and any trailing root dot.
+func relayNormalizeHostName(host string) string {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.ToLower(host)
+}
+
+// relayParseHostIP parses host as an IP literal, including the legacy IPv4
+// spellings a native resolver still accepts ("127.1", "2130706433", "0x7f000001",
+// "0177.0.0.1"). Such a spelling can address loopback while looking like a name,
+// so it must be judged as the address it denotes.
+func relayParseHostIP(host string) netip.Addr {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap()
+	}
+	if host == "" || host[0] < '0' || host[0] > '9' {
+		return netip.Addr{}
+	}
+	var addr [4]byte
+	parts := strings.SplitN(host, ".", 5)
+	if len(parts) > len(addr) {
+		return netip.Addr{}
+	}
+	for i, part := range parts {
+		if part == "" || part[0] < '0' || part[0] > '9' {
+			return netip.Addr{}
+		}
+		last := i == len(parts)-1
+		bits := 8
+		if last {
+			bits = 8 * (len(addr) - i)
+		}
+		base := 10
+		if strings.HasPrefix(part, "0x") {
+			part, base = part[2:], 16
+		} else if len(part) > 1 && part[0] == '0' {
+			base = 8
+		}
+		value, err := strconv.ParseUint(part, base, bits)
+		if err != nil {
+			return netip.Addr{}
+		}
+		if last {
+			for j := len(addr) - 1; j >= i; j-- {
+				addr[j] = byte(value)
+				value >>= 8
+			}
+		} else {
+			addr[i] = byte(value)
+		}
+	}
+	return netip.AddrFrom4(addr)
+}
+
+// isRelayRestrictedHost reports whether host names — or literally is — an internal
+// destination. It only judges the literal spelling: a name that resolves to an
+// internal address is caught after DNS by the dial guard.
+func isRelayRestrictedHost(host string) bool {
+	name := relayNormalizeHostName(host)
+	if name == "" {
+		return false
+	}
+	// RFC 6761 reserves localhost and every name under it for the loopback
+	// interface.
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return true
+	}
+	if _, ok := relayMetadataHostNames[name]; ok {
+		return true
+	}
+	addr := relayParseHostIP(name)
+	if !addr.IsValid() {
+		// A name with no numeric spelling has no literal address to judge; it is
+		// left to the resolver and the post-DNS dial guard.
+		return false
+	}
+	return isRelayRestrictedAddr(addr)
+}
+
+// relayRestrictedDialGuard validates every DNS answer before dialing any of
+// them. The dialer receives only IP literals; the transport still owns the
+// original HTTP host and uses it for TLS verification.
+func relayRestrictedDialGuard(
+	base func(context.Context, string, string) (net.Conn, error),
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error),
+) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if host == "" || isRelayRestrictedHost(host) {
+			return nil, errRelayRestrictedTarget
+		}
+		literal, err := netip.ParseAddr(host)
+		if err != nil {
+			literal = relayParseHostIP(relayNormalizeHostName(host))
+		}
+		if literal.IsValid() {
+			return base(ctx, network, net.JoinHostPort(literal.String(), port))
+		}
+
+		family := "ip"
+		switch network {
+		case "tcp4":
+			family = "ip4"
+		case "tcp6":
+			family = "ip6"
+		}
+		resolved, err := lookupIP(ctx, family, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(resolved) == 0 {
+			return nil, errRelayRestrictedTarget
+		}
+		for _, ip := range resolved {
+			if isRelayRestrictedAddr(ip) {
+				return nil, errRelayRestrictedTarget
+			}
+		}
+		for _, ip := range resolved {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var conn net.Conn
+			conn, err = base(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+		}
+		return nil, err
+	}
+}
+
+type relayDialTransport struct {
+	policy  func(*http.Request) (*url.URL, error)
+	direct  *http.Transport
+	proxied *http.Transport
+}
+
+type relaySelectedProxyKey struct{}
+
+func (t *relayDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if isRelayRestrictedHost(req.URL.Hostname()) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errRelayRestrictedTarget
+	}
+	proxy, err := t.policy(req)
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if proxy == nil {
+		return t.direct.RoundTrip(req)
+	}
+	ctx := context.WithValue(req.Context(), relaySelectedProxyKey{}, proxy)
+	return t.proxied.RoundTrip(req.WithContext(ctx))
+}
+
+func (t *relayDialTransport) Unwrap() http.RoundTripper { return t.direct }
+
+func (t *relayDialTransport) CloseIdleConnections() {
+	t.direct.CloseIdleConnections()
+	t.proxied.CloseIdleConnections()
+}
+
+// guardRelayTransportToPublicDial protects direct connections for a public
+// initial origin. A configured proxy retains control of its own connections.
+func guardRelayTransportToPublicDial(client *http.Client, opts StreamOptions) {
+	host := relayURLHostname(opts.URL)
+	if client == nil || host == "" || isRelayRestrictedHost(host) {
+		return
+	}
+	direct := baseHTTPTransport(client.Transport)
+	if direct == nil {
+		return
+	}
+	if policy := direct.Proxy; policy != nil {
+		proxied := direct
+		direct = proxied.Clone()
+		direct.Proxy = nil
+		proxied.Proxy = func(req *http.Request) (*url.URL, error) {
+			proxy, _ := req.Context().Value(relaySelectedProxyKey{}).(*url.URL)
+			return proxy, nil
+		}
+		client.Transport = &relayDialTransport{policy: policy, direct: direct, proxied: proxied}
+	}
+	baseDial := direct.DialContext
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	dial := relayRestrictedDialGuard(baseDial, net.DefaultResolver.LookupNetIP)
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	direct.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return dial(ctx, network, addr)
+	}
+	// TLS must use the guarded socket. The transport verifies the original host
+	// even though DialContext connects to a verified literal IP address.
+	direct.DialTLSContext = nil
+	direct.DialTLS = nil
+}
+
+// relayURLHostname returns the hostname of rawURL, or "" when it does not parse.
+func relayURLHostname(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 func applyStartupHeaderTimeout(tr *http.Transport, timeout time.Duration) {
@@ -1149,6 +1598,18 @@ func applyStartupHeaderTimeout(tr *http.Transport, timeout time.Duration) {
 }
 
 func buildStreamHTTPClient(opts StreamOptions) (*http.Client, error) {
+	client, err := buildStreamHTTPClientUnguarded(opts)
+	if err != nil {
+		return nil, err
+	}
+	// A stream whose entry URL is a public origin may only ever reach public
+	// destinations, so its direct dials are checked after DNS. Local, LAN and
+	// test-loopback sources are left exactly as built.
+	guardRelayTransportToPublicDial(client, opts)
+	return client, nil
+}
+
+func buildStreamHTTPClientUnguarded(opts StreamOptions) (*http.Client, error) {
 	if opts.HTTPClient != nil && strings.TrimSpace(opts.ProxyURL) == "" {
 		cp := *opts.HTTPClient
 		// Active media streams must not be truncated by a whole-request HTTP client Timeout,
@@ -1222,6 +1683,91 @@ func isCredentialHeader(name string) bool {
 	return source.IsCredentialHeader(name)
 }
 
+var errRelayRedirectRefused = errors.New("relay 拒绝跟随指向受限地址的重定向")
+
+// relayRedirectScope describes how the RTSP 302 Location discovered by
+// DetectRTSPRedirect may be adopted: the URL to continue with, the header set
+// that may still follow it, and whether the redirect must be refused outright.
+type relayRedirectScope struct {
+	URL     string
+	Headers map[string]string
+	Referer string
+	Refused bool
+}
+
+// scopeRTSPRedirect applies the same origin confinement an HTTP redirect hop
+// gets from wrapRelayScopedClient to the RTSP 302 Location that StartSession
+// adopts as its new input URL. A public origin whose Location points at an
+// internal, loopback or metadata host is refused (SSRF pivot); any redirect
+// that changes origin drops the origin-scoped headers and Referer so the
+// initial provider's credentials are never replayed to the redirect target.
+func scopeRTSPRedirect(origURL, redir string, opts StreamOptions) relayRedirectScope {
+	scope := relayRedirectScope{URL: origURL, Headers: opts.Headers, Referer: opts.Referer}
+	orig, origErr := url.Parse(strings.TrimSpace(origURL))
+	target, targetErr := url.Parse(strings.TrimSpace(redir))
+	if origErr != nil || targetErr != nil {
+		return scope
+	}
+	if !target.IsAbs() {
+		target = orig.ResolveReference(target)
+	}
+	if !isRelayRestrictedHost(orig.Hostname()) && isRelayRestrictedHost(target.Hostname()) {
+		return relayRedirectScope{Refused: true}
+	}
+	redir = target.String()
+	// A scheme the relay cannot dial would only turn the redirect into a
+	// confusing downstream failure; keep the working origin instead.
+	if !isRelayRedirectScheme(redir) || !m3u.IsSupportedStreamURL(redir) {
+		return scope
+	}
+	origOrigin, redirOrigin := canonicalOrigin(origURL), canonicalOrigin(redir)
+	// An origin either side cannot canonicalize can never be proven equal, so
+	// it is treated as cross-origin and loses its scoped credentials.
+	if origOrigin == "" || redirOrigin == "" || origOrigin != redirOrigin {
+		scope.Headers = stripOriginScopedHeaders(opts.Headers)
+		scope.Referer = ""
+		target.User = nil
+	}
+	scope.URL = target.String()
+	return scope
+}
+
+// isRelayRedirectScheme reports whether the relay can dial scheme at all. The
+// redirect target must stay on a transport the proxy and FFmpeg know how to
+// open; udp/rtp/mms locations are dropped rather than half-applied.
+func isRelayRedirectScheme(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "rtsp", "rtsps", "http", "https", "rtmp", "rtmps":
+		return true
+	default:
+		return false
+	}
+}
+
+// stripOriginScopedHeaders clones headers keeping only the headers that are
+// explicitly safe to send across origins, matching how a cross-origin HTTP
+// redirect hop is scrubbed by wrapRelayScopedClient.
+func stripOriginScopedHeaders(headers map[string]string) map[string]string {
+	if len(headers) == 0 {
+		return headers
+	}
+	var out map[string]string
+	for k, v := range headers {
+		if !source.IsCrossOriginSafeHeader(k) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(headers))
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func hasCredentialHeaders(headers map[string]string) bool {
 	for k, v := range headers {
 		if isCredentialHeader(k) && strings.TrimSpace(v) != "" {
@@ -1248,27 +1794,45 @@ func readPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
 // wrapSameOriginClient clones base with a CheckRedirect policy that strips Authorization,
 // Proxy-Authorization, Cookie, and Referer headers whenever a redirect crosses scheme, host, or port.
 func wrapSameOriginClient(base *http.Client) *http.Client {
-	return wrapSameOriginClientWithJar(base, nil)
+	return wrapSameOriginClientWithJar(base, nil, "")
 }
 
-func wrapSameOriginClientWithJar(base *http.Client, jar *originScopedCookieJar) *http.Client {
+func wrapSameOriginClientWithJar(base *http.Client, jar *originScopedCookieJar, requestURL string) *http.Client {
+	// An unknown request URL says nothing about whether the stream is public, and
+	// only a stream known to be public has its redirects restricted.
+	allowRestricted := true
+	if host := relayURLHostname(requestURL); host != "" {
+		allowRestricted = isRelayRestrictedHost(host)
+	}
+	return wrapRelayScopedClient(base, jar, requestURL, allowRestricted)
+}
+
+// wrapRelayScopedClient strips cross-origin credentials and limits redirects
+// from public streams to public destinations.
+func wrapRelayScopedClient(base *http.Client, jar *originScopedCookieJar, requestURL string, allowRestrictedTargets bool) *http.Client {
 	if base == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		base = &http.Client{Transport: tr, Timeout: 0}
 	}
 	cp := *base
 	origCheck := base.CheckRedirect
-	var leftOrigin atomic.Bool
+	var hopJar *hopScopedCookieJar
 	if jar != nil {
-		cp.Jar = &hopScopedCookieJar{base: jar, leftOrigin: &leftOrigin}
+		hopJar = &hopScopedCookieJar{base: jar, startOrigin: canonicalOrigin(requestURL)}
+		cp.Jar = hopJar
 	}
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		var redirectErr error
 		if origCheck != nil {
-			if err := origCheck(req, via); err != nil {
-				return err
-			}
+			redirectErr = origCheck(req, via)
 		} else if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
+			redirectErr = errors.New("stopped after 10 redirects")
+		}
+		if !allowRestrictedTargets && isRelayRestrictedHost(req.URL.Hostname()) {
+			return errRelayRestrictedTarget
+		}
+		if redirectErr != nil {
+			return redirectErr
 		}
 		if len(via) > 0 {
 			startOrigin := canonicalOrigin(via[0].URL.String())
@@ -1282,7 +1846,9 @@ func wrapSameOriginClientWithJar(base *http.Client, jar *originScopedCookieJar) 
 				}
 			}
 			if !same {
-				leftOrigin.Store(true)
+				if hopJar != nil {
+					hopJar.leftOrigin.Store(true)
+				}
 				for k := range req.Header {
 					if !source.IsCrossOriginSafeHeader(k) {
 						delete(req.Header, k)
@@ -1318,6 +1884,7 @@ func (opts StreamOptions) finiteHLS() bool {
 const maxFinitePlaylistProbeBytes = 2 << 20
 
 type httpMediaProbe struct {
+	hlsPreselection    *probedHLSPreselection
 	finite             bool
 	knownLength        bool
 	isPlaylist         bool
@@ -1341,8 +1908,14 @@ type httpMediaProbe struct {
 	flvEightBitH264    bool
 }
 
+type probedHLSPreselection struct {
+	resolution *HLSResolution
+	jar        *originScopedCookieJar
+}
+
 type httpMediaSample struct {
 	body           []byte
+	complete       bool
 	knownLength    bool
 	mp4Signature   bool
 	mp4            mp4Media
@@ -1374,10 +1947,16 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 	defer cancel()
 
 	origin := canonicalOrigin(opts.URL)
+	// A probe of a public stream must not follow a redirect to an internal
+	// destination, even though the variant URL itself came from a playlist.
+	allowRestricted := isRelayRestrictedHost(relayURLHostname(opts.URL))
 	requestWithCtx := func(reqCtx context.Context, method, target string, ranged bool) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(reqCtx, method, target, nil)
 		if err != nil {
 			return nil, err
+		}
+		if !allowRestricted && isRelayRestrictedHost(req.URL.Hostname()) {
+			return nil, errRelayRestrictedTarget
 		}
 		source.ForwardHLSDeliveryDirectives(req.URL, nil)
 		source.ApplyHeaders(req, opts.Headers, opts.UserAgent)
@@ -1402,7 +1981,7 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 			// Decode explicitly so the wire length is still visible to the probe.
 			req.Header.Set("Accept-Encoding", "gzip")
 		}
-		return wrapSameOriginClientWithJar(client, jar).Do(req)
+		return wrapRelayScopedClient(client, jar, target, allowRestricted).Do(req)
 	}
 	request := func(method, target string, ranged bool) (*http.Response, error) {
 		return requestWithCtx(ctx, method, target, ranged)
@@ -1424,14 +2003,15 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 			truncated := retryRange && netx.InspectPartialGzipHLS(resp) == netx.PartialGzipTruncated
 			sample := httpMediaSample{knownLength: knownLength || headHasLength}
 			if !truncated {
-				err = decodeRelayGzipResponse(resp)
+				err = netx.DecodeGzipResponse(resp)
 				truncated = retryRange && err != nil
 			}
 			if !truncated && err == nil {
+				var limit int64 = maxFinitePlaylistProbeBytes
 				if !ranged && (knownHLS || probeIsHLS(resp)) {
-					sample.body, err = io.ReadAll(io.LimitReader(resp.Body, maxFinitePlaylistProbeBytes))
+					sample.body, err = io.ReadAll(io.LimitReader(resp.Body, limit))
 				} else {
-					var limit int64 = 512
+					limit = 512
 					if retryRange && resp.Uncompressed {
 						// Read past the initial signature to catch a cut-off gzip member.
 						limit = 1 << 20
@@ -1440,7 +2020,8 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 					truncated = retryRange && resp.Uncompressed &&
 						(errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, gzip.ErrChecksum) || (len(sample.body) == 0 && err == nil))
 					if err == nil && !ranged && probePlaylist(sample.body) != nil {
-						rest, readErr := io.ReadAll(io.LimitReader(resp.Body, maxFinitePlaylistProbeBytes-int64(len(sample.body))))
+						limit = maxFinitePlaylistProbeBytes
+						rest, readErr := io.ReadAll(io.LimitReader(resp.Body, limit-int64(len(sample.body))))
 						sample.body, err = append(sample.body, rest...), readErr
 					} else if err == nil {
 						prefix := mediaPrefix{data: sample.body, rest: resp.Body}
@@ -1462,6 +2043,10 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 						sample.needsMore = true
 					}
 				}
+				// A full OK response that reached EOF before the sampling cap
+				// can be reused. A 206 or a body clipped at the cap cannot.
+				sample.complete = err == nil && int64(len(sample.body)) < limit &&
+					resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Range") == ""
 			}
 			_ = resp.Body.Close()
 			if !truncated {
@@ -1616,8 +2201,8 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 	if resp.Request != nil && resp.Request.URL != nil {
 		baseURL = resp.Request.URL
 	}
-	master, _ := ParseMasterPlaylist(string(playlist), baseURL)
-	if master == nil {
+	master, err := ParseMasterPlaylist(string(playlist), baseURL)
+	if err != nil || master == nil {
 		return probe
 	}
 	pref := DPIMain
@@ -1628,12 +2213,23 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 	if !ok {
 		return probe
 	}
+	if opts.HLSPreselect && sample.complete && resp.Request != nil && resp.Request.URL != nil &&
+		probePreselectionHeadersCompatible(opts) {
+		if res, resolveErr := resolveHLSMaster(resp, opts.URL, master, variant); resolveErr == nil {
+			probe.hlsPreselection = &probedHLSPreselection{resolution: res, jar: jar}
+		}
+	}
 	probe.hevcHint = probe.hevcHint || hasHEVCCodec(variant.Attributes["CODECS"])
 	variantURL, err := baseURL.Parse(variant.URI)
 	if err != nil || (variantURL.Scheme != "http" && variantURL.Scheme != "https") || variantURL.Host == "" {
 		return probe
 	}
 	probe.hevcHint = probe.hevcHint || hasHEVCURLHint(variantURL.String())
+	if probe.hlsPreselection != nil {
+		// Keep the master response's scoped cookies for playback. The variant
+		// probe may use them, but its response must not overwrite them.
+		jar = jar.clone()
+	}
 	variantResp, sample, err := get(variantURL.String(), false, isLikelyHLSURL(variantURL.String()), false, false)
 	playlist = checkPlaylist(sample.body)
 	if err == nil {
@@ -1641,6 +2237,25 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 		probe.hevcHint = (probe.hevcHint || hasHEVCResponseHint(variantResp)) && !playlistHasMap(playlist)
 	}
 	return probe
+}
+
+func probePreselectionHeadersCompatible(opts StreamOptions) bool {
+	// The probe gives dedicated overrides precedence over opts.Headers.
+	// Preserve the standalone preselection request when they could differ.
+	ua, referer := strings.TrimSpace(opts.UserAgent), strings.TrimSpace(opts.Referer)
+	for name, value := range opts.Headers {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "user-agent":
+			if ua != "" && strings.TrimSpace(value) != ua {
+				return false
+			}
+		case "referer":
+			if name != "Referer" && referer != "" && strings.TrimSpace(value) != referer {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func probeNeedsFFmpeg(resp *http.Response, prefix []byte) bool {
@@ -1864,13 +2479,18 @@ func probeHasMP4FileType(prefix []byte) bool {
 	return true
 }
 
-func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string, startEpoch uint64, opts StreamOptions, localExt string) (*Session, error) {
+func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string, startEpoch uint64, opts StreamOptions, localExt string, preselection *probedHLSPreselection) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	client, err := buildStreamHTTPClient(opts)
+	client, err := buildStreamHTTPClientUnguarded(opts)
 	if err != nil {
 		return nil, err
+	}
+	blockingClient := source.HLSBlockingReloadClient(client)
+	guardRelayTransportToPublicDial(client, opts)
+	if blockingClient != client {
+		guardRelayTransportToPublicDial(blockingClient, opts)
 	}
 	committed := false
 	defer func() {
@@ -1879,9 +2499,12 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 			// shutdown race): release pooled connections instead of leaving idle
 			// transports parked in the background until GC.
 			client.CloseIdleConnections()
+			if blockingClient != client {
+				blockingClient.CloseIdleConnections()
+			}
 		}
 	}()
-	client = wrapSameOriginClient(client)
+	allowRestricted := isRelayRestrictedHost(relayURLHostname(opts.URL))
 	hdrs := make(map[string]string, len(opts.Headers)+1)
 	for k, v := range opts.Headers {
 		hdrs[k] = v
@@ -1899,20 +2522,28 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	var miniBody string
 	var inherited source.HLSVariables
 	var skippedReason string
-	jar := newOriginScopedCookieJar()
+	var jar *originScopedCookieJar
 
 	if opts.HLSPreselect && isHTTPRelayInput(targetURL) && (localExt == ".m3u8" || !isLikelyFiniteMedia(targetURL)) {
-		pCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-		res, pErr := ResolveHLSPreselect(pCtx, wrapSameOriginClientWithJar(client, jar), targetURL, opts.PreferredDPI, hdrs, ua)
-		cancel()
-		if pErr == nil && res != nil {
+		var res *HLSResolution
+		if preselection != nil {
+			res, jar = preselection.resolution, preselection.jar
+		} else {
+			jar = newOriginScopedCookieJar()
+			pCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+			res, _ = ResolveHLSPreselect(pCtx, wrapRelayScopedClient(client, jar, targetURL,
+				allowRestricted), targetURL, opts.PreferredDPI, hdrs, ua)
+			cancel()
+		}
+		if res != nil {
 			targetURL = res.URL
 			miniBody = res.MiniMasterBody
 			inherited = res.variables
-			// Cookies returned during master fetch were already recorded by hopScopedCookieJar
-			// against the exact response URL/path while respecting leftOrigin bounce protection.
 			skippedReason = res.SkippedReason
 		}
+	}
+	if jar == nil {
+		jar = newOriginScopedCookieJar()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1921,19 +2552,21 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	id := newSessionID()
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	sess := &Session{
-		ID:             id,
-		OriginalURL:    targetURL,
-		RelayMode:      "hls-proxy",
-		SkippedReason:  skippedReason,
-		client:         client,
-		blockingClient: source.HLSBlockingReloadClient(client),
-		headers:        hdrs,
-		ua:             ua,
-		jar:            jar,
-		miniMasterBody: miniBody,
-		origOrigin:     origOrigin,
-		sessCtx:        sessCtx,
-		cancel:         sessCancel,
+		ID:              id,
+		OriginalURL:     targetURL,
+		RelayMode:       "hls-proxy",
+		SkippedReason:   skippedReason,
+		client:          client,
+		blockingClient:  blockingClient,
+		bodyReadTimeout: opts.Timeout,
+		headers:         hdrs,
+		ua:              ua,
+		jar:             jar,
+		miniMasterBody:  miniBody,
+		origOrigin:      origOrigin,
+		initialURL:      opts.URL,
+		sessCtx:         sessCtx,
+		cancel:          sessCancel,
 	}
 	ext := localExt
 	if ext == "" {
@@ -2033,7 +2666,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 	probeCodec := copyVideo && flvCopyCodec == "" && (opts.AllowLocalFile && isLocalRelayInput(opts.URL) ||
 		probe.unknownMP4Codec || probe.unknownVideoCodec || probe.isRawTS || probe.isPlaylist ||
 		(runtime.GOOS != "darwin" && probe.isMP4 && !probe.isHEVC && !probe.audioOnly))
-	useProxyUpstream := isHTTP && (probeCodec || flvCopyCodec != "" || hasFusionAudio || hasCredentialHeaders(opts.Headers) || opts.HTTPClient != nil ||
+	useProxyUpstream := isHTTP && (opts.proxyRTSPRedirect || probeCodec || flvCopyCodec != "" || hasFusionAudio || hasCredentialHeaders(opts.Headers) || opts.HTTPClient != nil ||
 		strings.TrimSpace(opts.Referer) != "" || probe.isPlaylist || probe.isFLV || probe.rejectedRange || opts.cacheHTTPInput)
 	localProxyAddr := baseAddr
 	if r.bindLAN {
@@ -2064,7 +2697,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 		case media.isMP4 && relayInputExtension(inputURL) == "":
 			ext = ".mp4"
 		}
-		return r.startHTTPProxySession(ctx, localProxyAddr, startEpoch, upOpts, ext)
+		return r.startHTTPProxySession(ctx, localProxyAddr, startEpoch, upOpts, ext, media.hlsPreselection)
 	}
 	var err error
 	if useProxyUpstream {
@@ -2146,14 +2779,15 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	}
 	id := newSessionID()
 	sess := &Session{
-		ID:             id,
-		LocalURL:       fmt.Sprintf("http://%s/hls/%s/index.m3u8", baseAddr, id),
-		OriginalURL:    opts.URL,
-		RelayMode:      "ffmpeg-hls",
-		AudioOnly:      audioOnly,
-		tempDir:        tempDir,
-		isFinite:       opts.finiteHLS(),
-		hasKnownLength: knownLength,
+		ID:              id,
+		LocalURL:        fmt.Sprintf("http://%s/hls/%s/index.m3u8", baseAddr, id),
+		OriginalURL:     opts.URL,
+		RelayMode:       "ffmpeg-hls",
+		AudioOnly:       audioOnly,
+		TranscodesVideo: !audioOnly && (opts.TranscodeVideo || opts.usesVideoFilters()),
+		tempDir:         tempDir,
+		isFinite:        opts.finiteHLS(),
+		hasKnownLength:  knownLength,
 	}
 	ready := false
 	defer func() {
@@ -2186,7 +2820,8 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	releaseJob, err := winproc.StartInKillOnCloseJob(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("启动 ffmpeg 本地 HLS 中继失败：%w", err)
 	}
 
@@ -2194,6 +2829,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	sess.cmdDone = doneCh
 	go func() {
 		err := cmd.Wait()
+		releaseJob()
 		endList := false
 		if err == nil {
 			if raw, rErr := os.ReadFile(playlistPath); rErr == nil {
@@ -2311,7 +2947,7 @@ func (b *boundedOutputWriter) Write(p []byte) (int, error) {
 func runBoundedFFprobe(cmd *exec.Cmd) ([]byte, error) {
 	out := &boundedOutputWriter{limit: ffprobeOutputLimit}
 	cmd.Stdout = out
-	err := cmd.Run()
+	err := winproc.RunInKillOnCloseJob(cmd)
 	return out.buf, err
 }
 
@@ -2353,6 +2989,7 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 	if err != nil {
 		return false, "", true, false, false, false
 	}
+	opts.cacheHTTPInput = opts.cacheHTTPInput && isHTTPRelayInput(input)
 	if opts.cacheHTTPInput {
 		// Match the playback input when the origin cannot seek back from a tail moov.
 		input = "cache:" + input
@@ -2379,7 +3016,8 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 		if opts.cacheHTTPInput {
 			args = append(args, "-read_ahead_limit", "-1")
 		}
-		cmd := newFFmpegCommand(pctx, ffprobe, append(args, "-i", input)...)
+		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(opts.URL, opts.cacheHTTPInput), "-i", input)
+		cmd := newFFmpegCommand(pctx, ffprobe, args...)
 		if opts.DisableSystemProxy {
 			cmd.Env = netx.NoProxyEnv(os.Environ())
 		}
@@ -2498,7 +3136,8 @@ func firstHLSSegmentAudioOnly(ctx context.Context, ffprobeOverride, dir, segment
 		defer media.Close()
 		input, stdin = "pipe:0", io.MultiReader(init, media)
 	}
-	cmd := newFFmpegCommand(ctx, ffprobe, append(args, "-i", input)...)
+	args = append(args, "-protocol_whitelist", ffmpegLocalProtocols, "-i", input)
+	cmd := newFFmpegCommand(ctx, ffprobe, args...)
 	cmd.Stdin = stdin
 	output, err := runBoundedFFprobe(cmd)
 	if err != nil {
@@ -2520,19 +3159,22 @@ func firstHLSSegmentAudioOnly(ctx context.Context, ffprobeOverride, dir, segment
 }
 
 func sanitizedRelayError(err error) string {
-	if err == nil {
-		return "upstream media fetch failed"
+	// The response body is readable by every host on the LAN whenever the relay
+	// is bound to 0.0.0.0, so only a small set of transport errors that cannot
+	// name a host, port or URL is echoed. Everything else — url.Error (which
+	// carries the full upstream URL), dial errors (which carry the resolved
+	// address), and any other wrapped cause — collapses to one fixed sentence.
+	// The caller logs the real cause locally.
+	for _, benign := range []error{io.ErrUnexpectedEOF, io.EOF, context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, benign) {
+			return benign.Error()
+		}
 	}
-	var ue *url.Error
-	if errors.As(err, &ue) && ue.Err != nil {
-		err = ue.Err
-	}
-	msg := strings.TrimSpace(err.Error())
-	if msg == "" || strings.Contains(msg, "://") {
-		return "upstream media fetch failed"
-	}
-	return msg
+	return relayUpstreamFailure
 }
+
+// relayUpstreamFailure is the fixed 502 body for a failed upstream fetch.
+const relayUpstreamFailure = "upstream media fetch failed"
 
 // relayWriteTimeout bounds a single downstream write. A player that stops
 // reading (paused tab, sleeping TV, stalled LAN cast) must not pin the handler
@@ -2584,57 +3226,74 @@ var relayCopyBufPool = sync.Pool{
 	New: func() any { return new([32 << 10]byte) },
 }
 
-// relayGzipReaders recycles playlist/probe gzip decompressors. Each reader
-// allocates a flate state, and live playlists are refetched continuously, so
-// borrowing from the pool keeps that allocation out of the streaming hot path.
-var relayGzipReaders = sync.Pool{
-	New: func() any { return new(gzip.Reader) },
+var errRelayReadIdle = errors.New("upstream media read timed out")
+
+// relayIdleTransport arms the body timeout only when a read blocks. Wrapping
+// each response also covers redirect bodies drained inside http.Client.Do.
+type relayIdleTransport struct {
+	base    http.RoundTripper
+	timeout time.Duration
 }
 
-// relayGzipBody decodes a gzip response body and returns the borrowed reader
-// to relayGzipReaders when the body is closed.
-type relayGzipBody struct {
-	reader    *gzip.Reader
-	upstream  io.ReadCloser
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func (b *relayGzipBody) Read(p []byte) (int, error) {
-	return b.reader.Read(p)
-}
-
-func (b *relayGzipBody) Close() error {
-	b.closeOnce.Do(func() {
-		err := b.reader.Close()
-		relayGzipReaders.Put(b.reader)
-		b.closeErr = errors.Join(err, b.upstream.Close())
-	})
-	return b.closeErr
-}
-
-// decodeRelayGzipResponse decodes an explicitly requested gzip body through a
-// pooled klauspost reader. It mirrors netx.DecodeGzipResponse's bookkeeping
-// (Content-Encoding removed, length unknown, Uncompressed set), and both
-// packages alias the same sentinel errors, so callers' ErrChecksum checks
-// keep working.
-func decodeRelayGzipResponse(resp *http.Response) error {
-	values := resp.Header.Values("Content-Encoding")
-	if len(values) != 1 || !strings.EqualFold(strings.TrimSpace(values[0]), "gzip") {
-		return nil
+func (t relayIdleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil || resp == nil || resp.Body == nil {
+		cancel(nil)
+		return resp, err
 	}
-	reader := relayGzipReaders.Get().(*gzip.Reader)
-	if err := reader.Reset(resp.Body); err != nil {
-		// A reader whose Reset failed is mid-initialization; drop it instead of
-		// returning it to the pool.
-		return err
+	resp.Body = &relayIdleBody{body: resp.Body, ctx: ctx, cancel: cancel, timeout: t.timeout}
+	return resp, nil
+}
+
+// relayIdleBody bounds each blocked upstream read, including the reads made
+// by the gzip decoder. Time waiting for headers or a downstream write never
+// consumes this budget.
+type relayIdleBody struct {
+	body    io.ReadCloser
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	timeout time.Duration
+
+	mu       sync.Mutex
+	timer    *time.Timer
+	deadline time.Time
+}
+
+func (b *relayIdleBody) expireRead() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// A callback from a previous Read may arrive after the next one starts.
+	if !b.deadline.IsZero() && !time.Now().Before(b.deadline) {
+		b.cancel(errRelayReadIdle)
 	}
-	resp.Body = &relayGzipBody{reader: reader, upstream: resp.Body}
-	resp.Header.Del("Content-Encoding")
-	resp.Header.Del("Content-Length")
-	resp.ContentLength = -1
-	resp.Uncompressed = true
-	return nil
+}
+
+func (b *relayIdleBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	b.deadline = time.Now().Add(b.timeout)
+	if b.timer == nil {
+		b.timer = time.AfterFunc(b.timeout, b.expireRead)
+	} else {
+		b.timer.Reset(b.timeout)
+	}
+	b.mu.Unlock()
+
+	n, err := b.body.Read(p)
+
+	b.mu.Lock()
+	b.deadline = time.Time{}
+	b.timer.Stop()
+	b.mu.Unlock()
+	if context.Cause(b.ctx) == errRelayReadIdle {
+		return n, errRelayReadIdle
+	}
+	return n, err
+}
+
+func (b *relayIdleBody) Close() error {
+	b.cancel(nil)
+	return b.body.Close()
 }
 
 func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
@@ -2665,6 +3324,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 		w.Header().Set("Cache-Control", "no-cache")
 		extendRelayWriteDeadline(w)
+		if req.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		_, _ = io.WriteString(w, rewritten)
 		return
 	}
@@ -2676,6 +3339,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "forbidden target", http.StatusForbidden)
 		return
 	}
+	// Segments of a public-origin session may only be fetched from public
+	// destinations. The playlist rewrite already refuses to register an internal
+	// URI, and the redirect policy below refuses to follow one there.
+	allowRestricted := !sess.isPublicOrigin()
 
 	upCtx, cancelUp := context.WithCancel(req.Context())
 	defer cancelUp()
@@ -2698,10 +3365,14 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	rng := strings.TrimSpace(req.Header.Get("Range"))
-	fetch := func(withoutRange bool) (*http.Response, error) {
-		upReq, err := http.NewRequestWithContext(upCtx, http.MethodGet, upstreamURL, nil)
+	headOnly := req.Method == http.MethodHead
+	fetch := func(ctx context.Context, method string, withoutRange bool) (*http.Response, error) {
+		upReq, err := http.NewRequestWithContext(ctx, method, upstreamURL, nil)
 		if err != nil {
 			return nil, err
+		}
+		if !allowRestricted && isRelayRestrictedHost(upReq.URL.Hostname()) {
+			return nil, errRelayRestrictedTarget
 		}
 		client := sess.client
 		if source.ForwardHLSDeliveryDirectives(upReq.URL, query) && sess.blockingClient != nil {
@@ -2713,27 +3384,64 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		} else if rng != "" {
 			upReq.Header.Set("Range", rng)
 		}
-		// Redirect tracking is scoped to this request. The session jar retains cookies
-		// from same-origin hops, with each cookie scoped to its origin and path.
-		reqClient := wrapSameOriginClientWithJar(client, sess.jar)
+		reqClient := wrapRelayScopedClient(client, sess.jar, upstreamURL, allowRestricted)
+		transport := reqClient.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		// Request gzip explicitly on full GETs so the timeout can wrap the wire
+		// body before decompression starts.
+		if !headOnly && upReq.Header.Get("Range") == "" && upReq.Header.Get("Accept-Encoding") == "" {
+			if tr := baseHTTPTransport(transport); tr != nil && !tr.DisableCompression {
+				upReq.Header.Set("Accept-Encoding", "gzip")
+			}
+		}
+		readTimeout := sess.bodyReadTimeout
+		if readTimeout <= 0 {
+			readTimeout = 10 * time.Second
+		}
+		reqClient.Transport = relayIdleTransport{base: transport, timeout: readTimeout}
 		resp, err := reqClient.Do(upReq)
-		if err == nil && resp.StatusCode == http.StatusOK {
-			if err = decodeRelayGzipResponse(resp); err != nil {
+		if err != nil {
+			return nil, err
+		}
+		if !allowRestricted && resp.StatusCode/100 == 3 && !relayRedirectPermitted(resp) {
+			resp.Body.Close()
+			return nil, errRelayRestrictedTarget
+		}
+		if !headOnly && resp.StatusCode == http.StatusOK {
+			if err = netx.DecodeGzipResponse(resp); err != nil {
 				resp.Body.Close()
 				return nil, err
 			}
 		}
-		return resp, err
+		return resp, nil
 	}
 
 	knownPlaylist := isLikelyHLSURL(upstreamURL)
 	withoutRange := knownPlaylist
-	resp, err := fetch(withoutRange)
-	if !withoutRange && err == nil && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Request.Header.Get("Range"))), "bytes=0-") {
+	fetchWithRangeRetry := func(ctx context.Context, method string) (*http.Response, error) {
+		resp, err := fetch(ctx, method, withoutRange)
+		if !withoutRange && err == nil && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Request.Header.Get("Range"))), "bytes=0-") {
+			resp.Body.Close()
+			withoutRange = true
+			return fetch(ctx, method, true)
+		}
+		return resp, err
+	}
+	method := http.MethodGet
+	if headOnly {
+		method = http.MethodHead
+	}
+	resp, err := fetchWithRangeRetry(upCtx, method)
+	if headOnly && err == nil && (resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented) {
 		resp.Body.Close()
-		withoutRange = true
-		resp, err = fetch(withoutRange)
+		// Some live origins implement only GET. Bound the wait for its headers
+		// and close the response without reading or draining its live body.
+		fallbackCtx, cancelFallback := context.WithTimeout(upCtx, 2*time.Second)
+		defer cancelFallback()
+		resp, err = fetchWithRangeRetry(fallbackCtx, http.MethodGet)
 	}
 	if err != nil {
 		http.Error(w, sanitizedRelayError(err), http.StatusBadGateway)
@@ -2748,6 +3456,19 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	ct := resp.Header.Get("Content-Type")
 	isPlaylist := knownPlaylist || isLikelyHLSURL(resp.Request.URL.String()) ||
 		strings.Contains(strings.ToLower(ct), "mpegurl")
+	if headOnly {
+		setProxyResponseHeaders(w.Header(), resp, leaf)
+		if isPlaylist && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" &&
+			!netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.Header().Set("Cache-Control", "no-cache")
+			// The relay computes the rewritten playlist length from the body.
+			w.Header().Del("Content-Length")
+		}
+		extendRelayWriteDeadline(w)
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
 	playlistRetried := false
 	if !isPlaylist {
 		switch netx.InspectPartialGzipHLS(resp) {
@@ -2755,7 +3476,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			isPlaylist = true
 		case netx.PartialGzipTruncated:
 			if !withoutRange && resp.Request.Header.Get("Range") != "" {
-				fullResp := netx.FetchFullGzipHLS(func() (*http.Response, error) { return fetch(true) })
+				fullResp := netx.FetchFullGzipHLS(func() (*http.Response, error) { return fetch(upCtx, http.MethodGet, true) })
 				if fullResp != nil {
 					_ = resp.Body.Close()
 					resp = fullResp
@@ -2795,7 +3516,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	if isPlaylist && resp.StatusCode == http.StatusPartialContent {
 		if !withoutRange && resp.Request.Header.Get("Range") != "" {
 			resp.Body.Close()
-			resp, err = fetch(true)
+			resp, err = fetch(upCtx, http.MethodGet, true)
 			if err != nil {
 				http.Error(w, sanitizedRelayError(err), http.StatusBadGateway)
 				return
@@ -2862,28 +3583,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
-		if v := resp.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
-		}
-	}
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
-		mediaType := netx.HTTPMediaType(ct)
-		disguised := strings.HasPrefix(mediaType, "image/") || strings.HasPrefix(mediaType, "text/")
-		switch strings.ToLower(path.Ext(leaf)) {
-		case ".mp4", ".m4s":
-			if disguised || mediaType == "" || mediaType == "application/octet-stream" {
-				w.Header().Set("Content-Type", "video/mp4")
-			}
-		case ".ts":
-			if disguised {
-				w.Header().Set("Content-Type", "video/mp2t")
-			}
-		}
-	}
-	for _, encoding := range resp.Header.Values("Content-Encoding") {
-		w.Header().Add("Content-Encoding", encoding)
-	}
+	setProxyResponseHeaders(w.Header(), resp, leaf)
 	extendRelayWriteDeadline(w)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
@@ -2919,6 +3619,31 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if rErr != nil {
 			return
 		}
+	}
+}
+
+func setProxyResponseHeaders(dst http.Header, resp *http.Response, leaf string) {
+	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+		if v := resp.Header.Get(h); v != "" {
+			dst.Set(h, v)
+		}
+	}
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+		mediaType := netx.HTTPMediaType(resp.Header.Get("Content-Type"))
+		disguised := strings.HasPrefix(mediaType, "image/") || strings.HasPrefix(mediaType, "text/")
+		switch strings.ToLower(path.Ext(leaf)) {
+		case ".mp4", ".m4s":
+			if disguised || mediaType == "" || mediaType == "application/octet-stream" {
+				dst.Set("Content-Type", "video/mp4")
+			}
+		case ".ts":
+			if disguised {
+				dst.Set("Content-Type", "video/mp2t")
+			}
+		}
+	}
+	for _, encoding := range resp.Header.Values("Content-Encoding") {
+		dst.Add("Content-Encoding", encoding)
 	}
 }
 
@@ -3080,13 +3805,32 @@ func (s *Session) rewritePlaylist(text string, baseURL *url.URL, inherited sourc
 // all). A VOD playlist that cannot fit the proxy registry therefore fails the whole
 // response instead of returning HTTP 200 with already-evicted early segments.
 func (s *Session) rewritePlaylistBounded(text string, baseURL *url.URL, inherited source.HLSVariables) (string, error) {
-	batch := s.allowed.NewBatch()
+	return rewriteProxyPlaylistBounded(&s.allowed, s.ID, text, baseURL, inherited, s.isPublicOrigin())
+}
+
+// rewriteProxyPlaylistBounded rewrites text so every URI it carries points back at the
+// relay. When the stream's initial origin is public, a URI that names an
+// internal destination is refused outright: a public manifest must not be able to
+// register http://169.254.169.254/... or http://127.0.0.1:... as a relay segment.
+// Streams whose own origin is local or on the LAN keep their previous behaviour, since
+// internal segments are exactly what such a source serves.
+func rewriteProxyPlaylistBounded(targets *source.HLSProxyTargets, sessionID, text string, baseURL *url.URL, inherited source.HLSVariables, publicOrigin bool) (string, error) {
+	batch := targets.NewBatch()
 	rewritten, err := source.RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, baseURL, inherited, source.MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars source.HLSVariables) (string, error) {
+		if publicOrigin {
+			u, parseErr := url.Parse(absURL)
+			if parseErr != nil {
+				return "", source.ErrHLSDisallowedURI
+			}
+			if isRelayRestrictedHost(u.Hostname()) {
+				return "", source.ErrHLSDisallowedURI
+			}
+		}
 		token, regErr := batch.Register(absURL, vars)
 		if regErr != nil {
 			return "", regErr
 		}
-		return fmt.Sprintf("/proxy/%s/seg%s?t=%s", s.ID, ext, token), nil
+		return fmt.Sprintf("/proxy/%s/seg%s?t=%s", sessionID, ext, token), nil
 	})
 	if err != nil {
 		batch.Abort()
@@ -3099,14 +3843,17 @@ func (s *Session) rewritePlaylistBounded(text string, baseURL *url.URL, inherite
 }
 
 // writeHLSRewriteError reports a failed manifest rewrite as 502, distinguishing a
-// playlist whose protected target set cannot fit the proxy registry from one that
-// exceeds the playlist byte budget.
+// playlist that points at an internal destination from one whose protected target set
+// cannot fit the proxy registry, and from one that exceeds the playlist byte budget.
 func writeHLSRewriteError(w http.ResponseWriter, err error) {
-	if errors.Is(err, source.ErrHLSProxyBudgetExceeded) {
+	switch {
+	case errors.Is(err, source.ErrHLSDisallowedURI):
+		http.Error(w, "upstream HLS playlist references a disallowed URI", http.StatusBadGateway)
+	case errors.Is(err, source.ErrHLSProxyBudgetExceeded):
 		http.Error(w, "upstream HLS playlist references too many segments", http.StatusBadGateway)
-		return
+	default:
+		http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 	}
-	http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 }
 
 func rewriteHLSPlaylist(text string, baseURL *url.URL, sessionID string, register func(absURL string) string) string {
@@ -3137,6 +3884,10 @@ const (
 
 // DetectRTSPRedirect sends a lightweight RTSP DESCRIBE to follow 301/302 Location redirects (APTV Ch. 6.7).
 func DetectRTSPRedirect(ctx context.Context, rawURL, userAgent string) (string, error) {
+	return detectRTSPRedirect(ctx, rawURL, userAgent, net.DefaultResolver.LookupNetIP)
+}
+
+func detectRTSPRedirect(ctx context.Context, rawURL, userAgent string, lookupIP func(context.Context, string, string) ([]netip.Addr, error)) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !strings.EqualFold(u.Scheme, "rtsp") || u.Host == "" {
 		return "", errors.New("not an rtsp url")
@@ -3145,24 +3896,27 @@ func DetectRTSPRedirect(ctx context.Context, rawURL, userAgent string) (string, 
 	if _, _, err := net.SplitHostPort(hostPort); err != nil {
 		hostPort = net.JoinHostPort(u.Hostname(), "554")
 	}
-	if strings.TrimSpace(userAgent) == "" {
-		userAgent = source.DefaultUserAgent()
+	ua := sanitizedUserAgent(userAgent)
+	if ua == "" {
+		ua = source.DefaultUserAgent()
 	}
-	d := &net.Dialer{Timeout: 3 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", hostPort)
+	dialCtx, cancelDial := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelDial()
+	dial := (&net.Dialer{}).DialContext
+	if !isRelayRestrictedHost(u.Hostname()) {
+		dial = relayRestrictedDialGuard(dial, lookupIP)
+	}
+	conn, err := dial(dialCtx, "tcp", hostPort)
 	if err != nil {
 		return "", err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
-	// A user agent carrying CR/LF/NUL would inject arbitrary RTSP headers into
-	// the wire request; drop the header entirely when it cannot be sanitized.
 	var req strings.Builder
+	u.User = nil // The redirect probe is unauthenticated, including its request URI.
 	req.WriteString("DESCRIBE " + u.String() + " RTSP/1.0\r\nCSeq: 1\r\n")
-	if ua, ok := sanitizeHeaderValue(userAgent); ok && ua != "" {
-		req.WriteString("User-Agent: " + ua + "\r\n")
-	}
+	req.WriteString("User-Agent: " + ua + "\r\n")
 	req.WriteString("Accept: application/sdp\r\n\r\n")
 	if _, err := io.WriteString(conn, req.String()); err != nil {
 		return "", err
@@ -3200,6 +3954,9 @@ func DetectRTSPRedirect(ctx context.Context, rawURL, userAgent string) (string, 
 // so packaged .app / .AppImage / Windows builds keep the pinned ffmpeg they
 // shipped and were tested with.
 func FindFFmpeg(override string) string {
+	if runtime.GOOS == "windows" {
+		return winproc.FindMediaTool("ffmpeg", override, FindBundledBinary("ffmpeg"))
+	}
 	if p := strings.TrimSpace(override); p != "" {
 		if fi, err := os.Stat(p); err == nil && fi != nil && !fi.IsDir() {
 			return p
@@ -3214,6 +3971,9 @@ func FindFFmpeg(override string) string {
 // FindFFprobe locates ffprobe across explicit override, the copy packaged
 // beside the executable, PATH, and Homebrew folders.
 func FindFFprobe(override string) string {
+	if runtime.GOOS == "windows" {
+		return winproc.FindMediaTool("ffprobe", override, FindBundledBinary("ffprobe"))
+	}
 	candidates := []string{override, FindBundledBinary("ffprobe")}
 	if p, err := exec.LookPath("ffprobe"); err == nil {
 		candidates = append(candidates, p)
@@ -3294,7 +4054,7 @@ func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHT
 		if err != nil {
 			return nil, err
 		}
-		upSess, err := tmpRelay.startHTTPProxySession(ctx, baseAddr, startEpoch, opts, "")
+		upSess, err := tmpRelay.startHTTPProxySession(ctx, baseAddr, startEpoch, opts, "", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -3317,7 +4077,7 @@ func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHT
 			args = append(args, "-headers", hdrBuf.String())
 		}
 	}
-	args = append(args, probeURL)
+	args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(probeURL, false), "-i", probeURL)
 
 	cmd := newFFmpegCommand(ctx, fp, args...)
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), opts.URL, opts.ProxyURL, isHTTP, opts.DisableSystemProxy, useProxyUpstream)

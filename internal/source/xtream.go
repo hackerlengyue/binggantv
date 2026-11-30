@@ -1,9 +1,12 @@
 package source
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,13 +18,26 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
+	"golang.org/x/net/idna"
 
-	"kankan/internal/model"
-	"kankan/internal/netx"
-	"kankan/internal/parser/m3u"
+	"binggantv/internal/model"
+	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
+)
+
+const (
+	// maxCatalogEntries caps the number of JSON catalog entries decoded from an
+	// Xtream or Stalker live channel response so huge feeds cannot exhaust memory.
+	maxCatalogEntries = 200_000
+	// maxCatalogParsedBytes caps cumulative wire and retained channel bytes during
+	// streaming catalog decoding for Xtream and Stalker live refreshes.
+	maxCatalogParsedBytes int64 = 128 << 20
 )
 
 // XtreamClient talks to Xtream Codes panels via player_api.php (live TV only, per APTV spec).
@@ -104,6 +120,9 @@ func (e *XtreamError) Unwrap() error {
 }
 
 func newXtreamError(kind model.ErrorKind, stage string, reason XtreamReason, detail string, err error) *XtreamError {
+	if reason == XtreamReasonTimeout {
+		detail = "Xtream 请求或下载超时"
+	}
 	return &XtreamError{
 		SourceError: &model.SourceError{Kind: kind, Stage: stage, Detail: detail, Err: err},
 		Reason:      reason,
@@ -138,14 +157,14 @@ func classifyXtreamTransportError(err error) XtreamReason {
 	if errors.Is(err, context.Canceled) {
 		return XtreamReasonRequestFailed
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if matchesSocketError(err, syscall.ECONNREFUSED) {
 		return XtreamReasonOffline
 	}
-	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
+	if matchesSocketError(err, syscall.ENETUNREACH) || matchesSocketError(err, syscall.EHOSTUNREACH) {
 		return XtreamReasonUnreachable
 	}
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if matchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		matchesSocketError(err, syscall.ECONNABORTED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return XtreamReasonConnectionLost
 	}
 	var dnsErr *net.DNSError
@@ -175,6 +194,8 @@ func classifyXtreamTransportError(err error) XtreamReason {
 
 // FetchLive authenticates, fetches live categories and live streams using lenient ojson parsing.
 func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, error) {
+	ctx, cancel := playlistDownloadContext(ctx)
+	defer cancel()
 	base, err := normalizeServerURL(x.ServerURL)
 	if err != nil {
 		return nil, newXtreamError(model.ErrKindValidation, "account", XtreamReasonInvalidURL, "Xtream 服务地址格式不正确", err)
@@ -187,6 +208,9 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	accRaw, err := x.getAPI(ctx, base, "", "account")
 	if err != nil {
 		return nil, err
+	}
+	if !stdjson.Valid(accRaw) {
+		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "account", XtreamReasonInvalidJSON, "Xtream 账号接口返回无效 JSON")
 	}
 	accDoc := ojson.ParseBytes(accRaw)
 	if !accDoc.IsObject() {
@@ -208,7 +232,9 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	}
 
 	expDate := formatXtreamExpDate(xtreamText(userInfo.Get("exp_date")))
-	streamBase := resolveXtreamStreamBase(base, accDoc.Get("server_info"))
+	serverInfo := accDoc.Get("server_info")
+	streamBase := resolveXtreamStreamBase(base, serverInfo)
+	catchupZone := xtreamCatchupZone(serverInfo)
 	outputExt := pickXtreamOutputExt(userInfo.Get("allowed_output_formats"), x.OutputFormat)
 
 	// Stage 2: Live categories.
@@ -216,12 +242,16 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	if err != nil {
 		return nil, err
 	}
+	catRaw = bytes.TrimSpace(catRaw)
+	if len(catRaw) > 0 && !stdjson.Valid(catRaw) {
+		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "categories", XtreamReasonInvalidJSON, "Xtream 分类接口返回无效 JSON")
+	}
 	catMap := make(map[string]string)
 	catOrder := make([]string, 0, 32)
 	catSeen := make(map[string]struct{})
 	catDoc := ojson.ParseBytes(catRaw)
-	if catDoc.IsArray() {
-		for _, item := range catDoc.Array() {
+	if catDoc.IsArray() || catDoc.IsObject() {
+		catDoc.ForEach(func(_, item ojson.Result) bool {
 			cid := xtreamText(item.Get("category_id"))
 			cname := xtreamText(item.Get("category_name"))
 			if cid != "" && cname != "" {
@@ -231,88 +261,27 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 					catOrder = append(catOrder, cname)
 				}
 			}
-		}
+			return true
+		})
 	}
 
-	// Stage 3: Live streams.
-	streamsRaw, err := x.getAPI(ctx, base, "get_live_streams", "channels")
+	// Stage 3: Live streams (stream-decoded incrementally with strict bounds and truncation checks).
+	streamsResp, err := x.openAPI(ctx, base, "get_live_streams", "channels")
 	if err != nil {
 		return nil, err
 	}
-	streamsDoc := ojson.ParseBytes(streamsRaw)
-	if !streamsDoc.IsArray() {
-		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道接口返回格式无效")
+	defer func() { _ = streamsResp.Body.Close() }()
+
+	// A public portal must never be able to pivot media URLs at internal hosts, either through
+	// server_info.url or through per-stream direct_source entries.
+	portalHost := ""
+	if baseURL, parseErr := url.Parse(base); parseErr == nil {
+		portalHost = baseURL.Hostname()
 	}
-
-	items := streamsDoc.Array()
-	if len(items) == 0 {
-		return nil, newXtreamDetailError(model.ErrKindZeroChannels, "channels", XtreamReasonNoLiveChannels, "")
-	}
-
-	channels := make([]model.Channel, 0, len(items))
-	usedCats := make(map[string]struct{})
-	for _, item := range items {
-		streamID := xtreamText(item.Get("stream_id"))
-		direct := xtreamText(item.Get("direct_source"))
-		// Panels commonly report "N/A" (or an empty field) for direct_source; only a
-		// well-formed stream URL may replace the URL derived from stream_id.
-		playURL := ""
-		if m3u.IsSupportedStreamURL(direct) {
-			playURL = direct
-		} else if streamID != "" {
-			derived := fmt.Sprintf("%s/live/%s/%s/%s.%s",
-				streamBase,
-				url.PathEscape(x.Username),
-				url.PathEscape(x.Password),
-				url.PathEscape(streamID),
-				outputExt,
-			)
-			if m3u.IsSupportedStreamURL(derived) {
-				playURL = derived
-			}
-		}
-		if playURL == "" {
-			// Neither direct_source nor stream_id yields a playable stream.
-			continue
-		}
-		name := xtreamText(item.Get("name"))
-		if name == "" {
-			name = model.DefaultUntitledChannel
-		}
-		cid := xtreamText(item.Get("category_id"))
-		group := catMap[cid]
-		if group == "" {
-			group = model.DefaultUncategorizedGroup
-		}
-		usedCats[group] = struct{}{}
-
-		ch := model.Channel{
-			model.KeyName:       name,
-			model.KeyURL:        playURL,
-			model.KeyGroupTitle: group,
-			model.KeyStreamID:   streamID,
-			// APTV Ch. 4.6: the display name is the EPG name-matching key, while
-			// epg_channel_id is the Xtream-side id. Keeping the id out of tvg-name
-			// stops numeric panel ids from polluting display-name matching.
-			model.KeyTvgName: name,
-		}
-		if epgID := xtreamText(item.Get("epg_channel_id")); epgID != "" {
-			ch[model.KeyTvgID] = epgID
-		}
-		if logo := xtreamText(item.Get("stream_icon")); logo != "" {
-			ch[model.KeyTvgLogo] = logo
-		}
-		if item.Get("tv_archive").Int() == 1 && streamID != "" {
-			ch[model.KeyCatchup] = "xtream"
-			ch[model.KeyCatchupSource] = fmt.Sprintf("%s/streaming/timeshift.php?username=%s&password=%s&stream=%s&start=${(b)yyyy-MM-dd:HH-mm}&duration=${duration_min}",
-				streamBase,
-				url.QueryEscape(x.Username),
-				url.QueryEscape(x.Password),
-				url.QueryEscape(streamID),
-			)
-		}
-		ch.EnsureKey()
-		channels = append(channels, ch)
+	portalPublic := !isRestrictedPortalMediaHost(portalHost)
+	channels, usedCats, err := x.decodeLiveStreamsWithZone(streamsResp.Body, streamBase, outputExt, catMap, maxCatalogEntries, maxCatalogParsedBytes, catchupZone, portalPublic, portalHost)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(channels) == 0 {
@@ -374,31 +343,46 @@ func (x *XtreamClient) FetchSimpleEPG(ctx context.Context, streamID string) ([]X
 		return nil, err
 	}
 	doc := ojson.ParseBytes(raw)
-	listings := doc.Get("epg_listings").Array()
+	listingsDoc := doc.Get("epg_listings")
+	if !listingsDoc.IsArray() {
+		return []XtreamEPGItem{}, nil
+	}
+	listings := listingsDoc.Array()
 	out := make([]XtreamEPGItem, 0, len(listings))
 	for _, item := range listings {
-		title := strings.TrimSpace(item.Get("title").String())
-		if decoded, err := base64.StdEncoding.DecodeString(title); err == nil && len(decoded) > 0 {
+		title := xtreamText(item.Get("title"))
+		if decoded, err := base64.StdEncoding.DecodeString(title); err == nil && isPrintableXtreamTitle(decoded) {
 			title = string(decoded)
 		}
 		out = append(out, XtreamEPGItem{
-			ID:             item.Get("id").String(),
+			ID:             xtreamText(item.Get("id")),
 			Title:          title,
-			Start:          item.Get("start").String(),
-			End:            item.Get("end").String(),
-			StartTimestamp: item.Get("start_timestamp").Int(),
-			StopTimestamp:  item.Get("stop_timestamp").Int(),
+			Start:          xtreamText(item.Get("start")),
+			End:            xtreamText(item.Get("end")),
+			StartTimestamp: xtreamInteger(item.Get("start_timestamp")),
+			StopTimestamp:  xtreamInteger(item.Get("stop_timestamp")),
 		})
 	}
 	return out, nil
 }
 
-func (x *XtreamClient) getAPI(ctx context.Context, base, action, stage string) ([]byte, error) {
-	client := x.Client
-	if client == nil {
-		client = DefaultHTTPClient(15 * time.Second)
+func isPrintableXtreamTitle(raw []byte) bool {
+	if len(bytes.TrimSpace(raw)) == 0 || !utf8.Valid(raw) {
+		return false
 	}
-	client = SameOriginClient(client)
+	for len(raw) > 0 {
+		r, size := utf8.DecodeRune(raw)
+		if !unicode.IsPrint(r) {
+			return false
+		}
+		raw = raw[size:]
+	}
+	return true
+}
+
+func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) (*http.Response, error) {
+	client := x.Client
+	catalog := stage != "epg"
 	endpoint := fmt.Sprintf("%s/player_api.php?username=%s&password=%s",
 		base, url.QueryEscape(x.Username), url.QueryEscape(x.Password))
 	if action != "" {
@@ -410,64 +394,380 @@ func (x *XtreamClient) getAPI(ctx context.Context, base, action, stage string) (
 	}
 	ApplyHeaders(req, x.Headers, "")
 
-	resp, err := client.Do(req)
+	resp, err := doSourceRequest(client, req, catalog)
 	if err != nil {
 		// Never surface the panel_api URL (username/password) through *url.Error.
 		return nil, newXtreamError(model.ErrKindNetwork, stage, classifyXtreamTransportError(err), "", scrubURLError(err))
 	}
-	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		_ = resp.Body.Close()
 		return nil, newXtreamStatusError(stage, resp.StatusCode)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	// Only accept 200 OK for API JSON calls: 206 Partial Content or 204 No Content
+	// would carry a truncated or empty body that must never overwrite the catalog.
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
 		return nil, newXtreamStatusError(stage, resp.StatusCode)
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
-		return nil, newXtreamError(model.ErrKindNetwork, stage, XtreamReasonRequestFailed, "", err)
+		_ = resp.Body.Close()
+		return nil, newXtreamError(model.ErrKindNetwork, stage, classifyXtreamTransportError(err), "", err)
 	}
+	return resp, nil
+}
+
+func (x *XtreamClient) getAPI(ctx context.Context, base, action, stage string) ([]byte, error) {
+	resp, err := x.openAPI(ctx, base, action, stage)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
 	raw, err := readLimitedStrict(resp.Body, maxPlaylistBytes)
 	if err != nil {
 		reason := XtreamReasonConnectionLost
 		if errors.Is(err, errPlaylistTooLarge) {
 			reason = XtreamReasonIncompatibleData
+		} else if isDownloadTimeout(err) {
+			reason = XtreamReasonTimeout
 		}
 		return nil, newXtreamError(model.ErrKindNetwork, stage, reason, "", err)
 	}
-	if len(raw) == 0 {
+	raw = stripUTF8BOM(raw)
+	if len(raw) == 0 && stage != "categories" {
 		return nil, newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonEmptyResponse, "Xtream 接口返回空响应")
 	}
 	return raw, nil
 }
 
+// decodeLiveStreams decodes a live-stream catalog for the legacy call shape. It derives the
+// portal host from streamBase and treats a restricted base as a restricted portal.
+func (x *XtreamClient) decodeLiveStreams(r io.Reader, streamBase, outputExt string, catMap map[string]string, maxEntries int, maxBytes int64) ([]model.Channel, map[string]struct{}, error) {
+	portalHost := ""
+	if u, err := url.Parse(streamBase); err == nil {
+		portalHost = u.Hostname()
+	}
+	return x.decodeLiveStreamsWithZone(r, streamBase, outputExt, catMap, maxEntries, maxBytes, "", !isRestrictedPortalMediaHost(portalHost), portalHost)
+}
+
+// xtreamDirectSourcePivotsPortal reports whether a public portal advertises a direct_source on
+// a restricted host (cloud metadata, loopback, LAN) other than its own. Honoring such an entry
+// would let the panel steer this client's playback at internal addresses, so it is ignored in
+// favor of the stream_id-derived URL. Portals that are themselves restricted keep
+// panel-provided URLs: a loopback or LAN panel legitimately serves media from its own host.
+func xtreamDirectSourcePivotsPortal(portalPublic bool, portalHost, direct string) bool {
+	if strings.Contains(direct, "\\") {
+		return true
+	}
+	if !portalPublic {
+		return false
+	}
+	u, err := url.Parse(direct)
+	if err != nil {
+		return true
+	}
+	host := u.Hostname()
+	return isRestrictedPortalMediaHost(host) && !sameHostName(host, portalHost)
+}
+
+// decodeLiveStreamsWithZone incrementally decodes a get_live_streams JSON array while enforcing
+// strict entry-count, cumulative parsed-byte, and clean closing-token / EOF bounds.
+// portalPublic reports whether the configured portal lives on a public host; portalHost is the
+// configured portal hostname, exempt from the direct_source guard (see below).
+func (x *XtreamClient) decodeLiveStreamsWithZone(
+	r io.Reader,
+	streamBase, outputExt string,
+	catMap map[string]string,
+	maxEntries int,
+	maxBytes int64,
+	catchupZone string,
+	portalPublic bool,
+	portalHost string,
+) ([]model.Channel, map[string]struct{}, error) {
+	if maxEntries <= 0 {
+		maxEntries = maxCatalogEntries
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxCatalogParsedBytes
+	}
+	lr := &catalogLimitReader{r: r, limit: maxBytes}
+	dec := stdjson.NewDecoder(newBOMStrippingReader(lr))
+
+	classifyErr := func(parseErr error, fallbackDetail string) error {
+		if lr.exceeded {
+			return newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
+		}
+		if lr.err != nil {
+			return newXtreamError(model.ErrKindNetwork, "channels", classifyXtreamTransportError(lr.err), "", lr.err)
+		}
+		return newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonInvalidJSON, fallbackDetail, parseErr)
+	}
+
+	tok, err := dec.Token()
+	if err != nil {
+		if errors.Is(err, io.EOF) && lr.err == nil && !lr.exceeded {
+			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonEmptyResponse, "Xtream 接口返回空响应")
+		}
+		return nil, nil, classifyErr(err, "Xtream 频道接口返回无效 JSON")
+	}
+	if delim, ok := tok.(stdjson.Delim); !ok || delim != '[' {
+		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道接口返回格式无效")
+	}
+
+	var channels []model.Channel
+	usedCats := make(map[string]struct{})
+	entryCount := 0
+	var parsedBytes int64
+
+	for dec.More() {
+		entryCount++
+		if entryCount > maxEntries {
+			return nil, nil, newXtreamDetailError(
+				model.ErrKindInvalidContent,
+				"channels",
+				XtreamReasonIncompatibleData,
+				fmt.Sprintf("Xtream 频道数量超过上限（最大 %d）", maxEntries),
+			)
+		}
+		var rawElem stdjson.RawMessage
+		if err := dec.Decode(&rawElem); err != nil {
+			return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
+		}
+		parsedBytes += int64(len(rawElem))
+		if parsedBytes > maxBytes || lr.exceeded {
+			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
+		}
+
+		item := ojson.ParseBytes(rawElem)
+		streamID := xtreamText(item.Get("stream_id"))
+		direct := xtreamText(item.Get("direct_source"))
+		// Panels commonly report "N/A" (or an empty field) for direct_source; only a
+		// well-formed stream URL may replace the URL derived from stream_id.
+		playURL := ""
+		if m3u.IsSupportedStreamURL(direct) && !xtreamDirectSourcePivotsPortal(portalPublic, portalHost, direct) {
+			playURL = direct
+		} else if streamID != "" {
+			derived := fmt.Sprintf("%s/live/%s/%s/%s.%s",
+				streamBase,
+				url.PathEscape(x.Username),
+				url.PathEscape(x.Password),
+				url.PathEscape(streamID),
+				outputExt,
+			)
+			if m3u.IsSupportedStreamURL(derived) {
+				playURL = derived
+			}
+		}
+		if playURL == "" {
+			// Neither direct_source nor stream_id yields a playable stream.
+			continue
+		}
+		name := xtreamText(item.Get("name"))
+		if name == "" {
+			name = model.DefaultUntitledChannel
+		}
+		cid := xtreamText(item.Get("category_id"))
+		group := catMap[cid]
+		if group == "" {
+			group = model.DefaultUncategorizedGroup
+		}
+		usedCats[group] = struct{}{}
+
+		ch := model.Channel{
+			model.KeyName:       name,
+			model.KeyURL:        playURL,
+			model.KeyGroupTitle: group,
+			model.KeyStreamID:   streamID,
+			// APTV Ch. 4.6: the display name is the EPG name-matching key, while
+			// epg_channel_id is the Xtream-side id. Keeping the id out of tvg-name
+			// stops numeric panel ids from polluting display-name matching.
+			model.KeyTvgName: name,
+		}
+		if epgID := xtreamText(item.Get("epg_channel_id")); epgID != "" {
+			ch[model.KeyTvgID] = epgID
+		}
+		if logo := xtreamText(item.Get("stream_icon")); logo != "" {
+			ch[model.KeyTvgLogo] = logo
+		}
+		archive := item.Get("tv_archive")
+		if archive.Type == ojson.String {
+			archive.Str = strings.TrimSpace(archive.Str)
+		}
+		if streamID != "" && (archive.Type != ojson.Number && archive.Bool() || archive.Int() > 0) {
+			ch[model.KeyCatchup] = "xtream"
+			ch[model.KeyCatchupSource] = fmt.Sprintf("%s/streaming/timeshift.php?username=%s&password=%s&stream=%s&start=${(b)yyyy-MM-dd:HH-mm%s}&duration=${duration_min}",
+				streamBase,
+				url.QueryEscape(x.Username),
+				url.QueryEscape(x.Password),
+				url.QueryEscape(streamID),
+				catchupZone,
+			)
+		}
+		ch.EnsureKey()
+		parsedBytes += approxChannelBytes(ch)
+		if parsedBytes > maxBytes {
+			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
+		}
+		channels = append(channels, ch)
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 被截断")
+	}
+	if delim, ok := endTok.(stdjson.Delim); !ok || delim != ']' {
+		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonInvalidJSON, "Xtream 频道列表 JSON 缺少闭合符")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, nil, classifyErr(err, "Xtream 频道列表包含多余或截断数据")
+	}
+	if lr.exceeded {
+		return nil, nil, newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
+	}
+	if lr.err != nil {
+		return nil, nil, newXtreamError(model.ErrKindNetwork, "channels", classifyXtreamTransportError(lr.err), "", lr.err)
+	}
+	return channels, usedCats, nil
+}
+
+type catalogLimitReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+	err      error
+}
+
+func (c *catalogLimitReader) Read(p []byte) (int, error) {
+	if c.exceeded {
+		return 0, errPlaylistTooLarge
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	rem := c.limit - c.read
+	if rem < 0 {
+		c.exceeded = true
+		return 0, errPlaylistTooLarge
+	}
+	buf := p
+	if int64(len(buf)) > rem+1 {
+		buf = p[:rem+1]
+	}
+	n, err := c.r.Read(buf)
+	c.read += int64(n)
+	if c.read > c.limit {
+		c.exceeded = true
+		return 0, errPlaylistTooLarge
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		c.err = err
+	}
+	return n, err
+}
+
+func newBOMStrippingReader(r io.Reader) *bufio.Reader {
+	br := bufio.NewReaderSize(r, 32<<10)
+	if bom, err := br.Peek(3); err == nil && len(bom) == 3 && bom[0] == 0xef && bom[1] == 0xbb && bom[2] == 0xbf {
+		_, _ = br.Discard(3)
+	}
+	return br
+}
+
+func stripUTF8BOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, []byte{0xef, 0xbb, 0xbf})
+}
+
+func approxChannelBytes(ch model.Channel) int64 {
+	var total int64 = 128
+	for k, v := range ch {
+		total += int64(len(k) + len(v))
+	}
+	return total
+}
+
+func skipJSONValue(dec *stdjson.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	return skipJSONAfterToken(dec, tok)
+}
+
+func skipJSONAfterToken(dec *stdjson.Decoder, tok stdjson.Token) error {
+	d, ok := tok.(stdjson.Delim)
+	if !ok || (d != '{' && d != '[') {
+		return nil
+	}
+	depth := 1
+	for depth > 0 {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := t.(stdjson.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
+}
+
 func wrapBareIPv6(raw string) string {
-	if strings.HasPrefix(raw, "[") || !strings.Contains(raw, ":") || strings.ContainsAny(raw, "/?") {
+	host, suffix := raw, ""
+	if i := strings.IndexAny(raw, "/?#"); i >= 0 {
+		host, suffix = raw[:i], raw[i:]
+	}
+	if strings.HasPrefix(host, "[") || !strings.Contains(host, ":") {
 		return raw
 	}
-	candidate := raw
+	candidate := host
 	if strings.Contains(candidate, "%25") {
 		candidate = strings.Replace(candidate, "%25", "%", 1)
 	}
 	if addr, err := netip.ParseAddr(candidate); err == nil && addr.Is6() {
-		return "[" + strings.Replace(addr.String(), "%", "%25", 1) + "]"
+		return "[" + strings.Replace(addr.String(), "%", "%25", 1) + "]" + suffix
 	}
 	return raw
 }
 
 func normalizeServerURL(raw string) (string, error) {
+	origin, path, err := normalizeHTTPServerURL(raw)
+	return origin + trimXtreamScriptPath(path), err
+}
+
+func normalizeHTTPServerURL(raw string) (origin, path string, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", fmt.Errorf("empty server url")
+		return "", "", fmt.Errorf("empty server url")
 	}
-	if !strings.Contains(s, "://") {
+	if sep := strings.Index(s, "://"); sep >= 0 && strings.IndexAny(s, "/?#") == sep+1 {
+		s = s[:sep+3] + wrapBareIPv6(s[sep+3:])
+	} else {
 		s = "http://" + wrapBareIPv6(s)
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("invalid server url: %q", raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		strings.HasSuffix(u.Host, ":") || (u.Port() != "" && validPortString(u.Port()) == "") ||
+		(strings.Contains(u.Hostname(), ":") && !strings.HasPrefix(u.Host, "[")) {
+		return "", "", fmt.Errorf("invalid server url: %q", redactURLForError(s))
 	}
 	// Format scheme + host via url.URL.String so RFC 6874 scoped IPv6 zone IDs preserve '%25'.
-	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String() + strings.TrimRight(u.EscapedPath(), "/"), nil
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String(), strings.TrimRight(u.EscapedPath(), "/"), nil
+}
+
+func trimXtreamScriptPath(path string) string {
+	for _, script := range []string{"/player_api.php", "/get.php", "/xmltv.php"} {
+		if len(path) >= len(script) && strings.EqualFold(path[len(path)-len(script):], script) {
+			return path[:len(path)-len(script)]
+		}
+	}
+	return path
 }
 
 func validPortString(raw string) string {
@@ -487,7 +787,7 @@ func resolveXtreamStreamBase(fallbackBase string, serverInfo ojson.Result) strin
 		return fallbackBase
 	}
 	rawHost := xtreamText(serverInfo.Get("url"))
-	if rawHost == "" {
+	if rawHost == "" || strings.Contains(rawHost, "\\") {
 		return fallbackBase
 	}
 
@@ -505,11 +805,19 @@ func resolveXtreamStreamBase(fallbackBase string, serverInfo ojson.Result) strin
 		parseTarget = "http://" + wrapBareIPv6(rawHost)
 	}
 	su, err := url.Parse(parseTarget)
-	if err != nil || su.Hostname() == "" {
+	if err != nil || su.Hostname() == "" || su.User != nil || (su.Scheme != "http" && su.Scheme != "https") {
 		return fallbackBase
 	}
 
 	hostname := su.Hostname()
+	// server_info.url must not move the media base onto a restricted host (cloud metadata,
+	// loopback, LAN) that the configured portal does not already use: a compromised panel
+	// would otherwise aim every stream at an internal address. A portal that already lives
+	// on the same restricted host (a LAN panel, or an httptest server) keeps working, as does
+	// a link-local IPv6 panel whose media base differs only in the interface zone name.
+	if isRestrictedPortalMediaHost(hostname) && !sameHostName(normalizeHostName(hostname), normalizeHostName(fbHost)) && !sameLinkLocalMediaHost(hostname, fbHost) {
+		return fallbackBase
+	}
 	// When the server advertises the same IPv6 address without a link-local interface zone
 	// (the server cannot know the client's OS interface name), retain the configured zone ID.
 	if suAddr, errA := netip.ParseAddr(hostname); errA == nil && suAddr.Is6() && suAddr.Zone() == "" {
@@ -524,12 +832,10 @@ func resolveXtreamStreamBase(fallbackBase string, serverInfo ojson.Result) strin
 	// Distinguish explicit root "/" (e.g. "http://edge.example:80/") from host-only ("edge.example").
 	rawEscapedPath := su.EscapedPath()
 	hasExplicitPath := rawEscapedPath != ""
-	infoPath := strings.TrimRight(rawEscapedPath, "/")
+	infoPath := trimXtreamScriptPath(strings.TrimRight(rawEscapedPath, "/"))
 	urlScheme := ""
 	if hasExplicitScheme {
-		if sc := strings.ToLower(su.Scheme); sc == "http" || sc == "https" {
-			urlScheme = sc
-		}
+		urlScheme = su.Scheme
 	}
 
 	// Scheme precedence: explicit scheme in server_info.url > server_protocol > fallbackBase scheme > http.
@@ -586,6 +892,19 @@ func resolveXtreamStreamBase(fallbackBase string, serverInfo ojson.Result) strin
 	return (&url.URL{Scheme: proto, Host: authority}).String() + basePath
 }
 
+// sameLinkLocalMediaHost reports whether two restricted host names are the same link-local
+// IPv6 address reached through different interface zones. A panel can legitimately advertise
+// its own link-local media address without knowing the client's interface name, so that move
+// stays allowed while link-local pivots to an unrelated address remain blocked.
+func sameLinkLocalMediaHost(a, b string) bool {
+	addrA, errA := netip.ParseAddr(a)
+	addrB, errB := netip.ParseAddr(b)
+	if errA != nil || errB != nil || !addrA.Is6() || !addrB.Is6() || !addrA.IsLinkLocalUnicast() || !addrB.IsLinkLocalUnicast() {
+		return false
+	}
+	return addrA.WithZone("") == addrB.WithZone("")
+}
+
 func sameHostName(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -602,6 +921,21 @@ func sameHostName(a, b string) bool {
 		return false
 	}
 	return addrA.WithZone("").Unmap() == addrB.WithZone("").Unmap()
+}
+
+func normalizePortalMediaHost(host string) string {
+	// HTTP clients normalize internationalized names before dialing, including Unicode dots.
+	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+			host = ascii
+		}
+	}
+	return normalizeHostName(host)
+}
+
+func isRestrictedPortalMediaHost(host string) bool {
+	host = normalizePortalMediaHost(host)
+	return isRestrictedMediaHost(host) || strings.HasSuffix(host, ".local")
 }
 
 // XtreamOutputFormatMetaKey is the config metadata key that overrides the live
@@ -621,15 +955,12 @@ func xtreamOutputFormatFromConfig(cfg *model.Config) string {
 // to .ts whenever the panel allows it; an explicit config-level outputFormat
 // override ("ts" or "m3u8") always wins.
 func pickXtreamOutputExt(formats ojson.Result, override string) string {
-	switch strings.ToLower(strings.TrimSpace(override)) {
-	case "m3u8":
-		return "m3u8"
-	case "ts":
-		return "ts"
+	if ext := normalizeXtreamOutputExt(override); ext != "" {
+		return ext
 	}
 	hasTS, hasM3U8 := false, false
 	for _, f := range formats.Array() {
-		switch strings.ToLower(strings.TrimSpace(f.String())) {
+		switch normalizeXtreamOutputExt(xtreamText(f)) {
 		case "ts":
 			hasTS = true
 		case "m3u8":
@@ -640,6 +971,70 @@ func pickXtreamOutputExt(formats ojson.Result, override string) string {
 		return "ts"
 	}
 	return "m3u8"
+}
+
+func normalizeXtreamOutputExt(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "hls", "m3u8", ".m3u8":
+		return "m3u8"
+	case "mpegts", "ts", ".ts":
+		return "ts"
+	}
+	return ""
+}
+
+func xtreamCatchupZone(serverInfo ojson.Result) string {
+	timestamp, timestampErr := strconv.ParseInt(xtreamText(serverInfo.Get("timestamp_now")), 10, 64)
+	name := xtreamText(serverInfo.Get("timezone"))
+	if strings.EqualFold(name, "UTC") || strings.EqualFold(name, "GMT") {
+		return ":utc"
+	}
+	if name != "" && name != "Local" {
+		if location, err := time.LoadLocation(name); err == nil {
+			at := time.Now()
+			if timestampErr == nil {
+				at = time.Unix(timestamp, 0)
+			}
+			_, offset := at.In(location).Zone()
+			return xtreamOffsetSuffix(int64(offset))
+		}
+	}
+	if timestampErr != nil {
+		return ""
+	}
+	wallTime := xtreamText(serverInfo.Get("time_now"))
+	localAt, err := strconv.ParseInt(wallTime, 10, 64)
+	if parsed, parseErr := time.Parse(time.DateTime, wallTime); parseErr == nil {
+		localAt, err = parsed.Unix(), nil
+	}
+	const maxPanelTimestamp = 253402300799 // Last second of year 9999.
+	if err == nil && timestamp >= -maxPanelTimestamp && timestamp <= maxPanelTimestamp &&
+		localAt >= -maxPanelTimestamp && localAt <= maxPanelTimestamp {
+		return xtreamOffsetSuffix(localAt - timestamp)
+	}
+	return ""
+}
+
+func xtreamOffsetSuffix(offset int64) string {
+	if offset == 0 {
+		return ":utc"
+	}
+	if offset <= -86400 || offset >= 86400 || offset%60 != 0 {
+		return ""
+	}
+	sign := '+'
+	if offset < 0 {
+		sign, offset = '-', -offset
+	}
+	return fmt.Sprintf("|%c%02d:%02d", sign, offset/3600, offset/60%60)
+}
+
+func xtreamInteger(value ojson.Result) int64 {
+	if value.Type == ojson.Number {
+		return value.Int()
+	}
+	n, _ := strconv.ParseInt(xtreamText(value), 10, 64)
+	return n
 }
 
 // xtreamText returns the text of a JSON string or number. Panels emit an empty

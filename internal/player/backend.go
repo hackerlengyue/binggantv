@@ -22,6 +22,9 @@ type BackendOpenRequest struct {
 	UserAgent             string
 	Referer               string
 	Headers               map[string]string
+	PreferredDPI          string
+	TimeoutSec            int
+	ForceAVSync           bool
 	HardwareDecode        bool
 	SecondOpen            bool
 	MiniBufferSec         float64

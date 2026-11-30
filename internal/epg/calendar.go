@@ -1,10 +1,13 @@
 package epg
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +29,7 @@ const (
 	icsLineMaxOctets = 75
 	// icsProdID identifies documents produced by this application.
 	icsProdID = "-//kankan//IPTV EPG//EN"
+	icsHeader = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:" + icsProdID + "\r\n"
 	// defaultCalendarDirName is the subdirectory of the OS temp directory used
 	// when callers do not choose an export directory.
 	defaultCalendarDirName = "kankan-calendar"
@@ -35,6 +39,10 @@ const (
 	// icsStaleAge is how long generated calendar files are kept on disk before
 	// a later export prunes them.
 	icsStaleAge = 24 * time.Hour
+	// icsShutdownStaleAge is the grace period before shutdown cleanup removes
+	// generated calendar files, so a file handed to the Calendar app seconds
+	// earlier remains on disk while the external app imports it.
+	icsShutdownStaleAge = time.Minute
 	// icsFilenamePrefix marks files owned by this helper so pruning of an
 	// explicit user-supplied directory only removes our own exports.
 	icsFilenamePrefix = "kankan-epg-"
@@ -87,9 +95,7 @@ func BuildProgrammeICS(channelName string, prog Programme, effectiveStop, now ti
 
 	var b strings.Builder
 	b.Grow(512)
-	icsWriteLine(&b, "BEGIN:VCALENDAR")
-	icsWriteLine(&b, "VERSION:2.0")
-	icsWriteLine(&b, "PRODID:"+icsProdID)
+	b.WriteString(icsHeader)
 	icsWriteLine(&b, "CALSCALE:GREGORIAN")
 	icsWriteLine(&b, "METHOD:PUBLISH")
 	icsWriteLine(&b, "BEGIN:VEVENT")
@@ -220,83 +226,171 @@ func foldICSLine(line string) []string {
 // WriteProgrammeICSFile renders a programme and writes it to dir, defaulting
 // to a private directory under the OS temp directory. It returns the absolute
 // path of the created .ics file.
+//
+// The default directory must be owned by the current user and protected from
+// writes by other users. If it fails validation, the export uses a new temp
+// directory.
 func WriteProgrammeICSFile(dir, channelName string, prog Programme, effectiveStop time.Time) (string, error) {
 	content, err := BuildProgrammeICS(channelName, prog, effectiveStop, time.Now())
 	if err != nil {
 		return "", err
 	}
-	targetDir := strings.TrimSpace(dir)
-	defaultDir := targetDir == ""
-	if defaultDir {
-		targetDir = filepath.Join(os.TempDir(), defaultCalendarDirName)
+	var root *os.Root
+	if targetDir := strings.TrimSpace(dir); targetDir == "" {
+		root, err = defaultCalendarExportDir()
+	} else {
+		absDir, resolveErr := filepath.Abs(targetDir)
+		if resolveErr != nil {
+			return "", fmt.Errorf("epg: resolve calendar directory: %w", resolveErr)
+		}
+		if err := os.MkdirAll(absDir, 0o700); err != nil {
+			return "", fmt.Errorf("epg: create calendar directory: %w", err)
+		}
+		root, err = openCalendarDir(absDir, false)
 	}
-	absDir, err := filepath.Abs(filepath.Clean(targetDir))
 	if err != nil {
-		return "", fmt.Errorf("epg: resolve calendar directory: %w", err)
+		return "", err
 	}
-	if err := os.MkdirAll(absDir, 0o700); err != nil {
-		return "", fmt.Errorf("epg: create calendar directory: %w", err)
-	}
-	// The dedicated default directory is ours to sweep entirely. In an
-	// explicit directory only files this helper named are considered stale.
-	pruneStaleICSFiles(absDir, time.Now().Add(-icsStaleAge), !defaultDir)
-	return writeICSFileAtomic(absDir, icsFilename(channelName, prog), content)
+	defer root.Close()
+	pruneStaleICSFiles(root, time.Now().Add(-icsStaleAge))
+	return writeICSFileAtomic(root, icsFilename(channelName, prog), content)
 }
 
-// writeICSFileAtomic writes content through a temporary file in the same
-// directory so a calendar application never observes a partial document.
-func writeICSFileAtomic(dir, name, content string) (string, error) {
-	tmp, err := os.CreateTemp(dir, ".kankan-ics-*")
+func defaultCalendarExportDir() (*os.Root, error) {
+	shared, err := filepath.Abs(filepath.Join(os.TempDir(), defaultCalendarDirName))
+	if err != nil {
+		return nil, fmt.Errorf("epg: resolve calendar temp directory: %w", err)
+	}
+	if err := os.Mkdir(shared, 0o700); err == nil || errors.Is(err, fs.ErrExist) {
+		if root, err := openCalendarDir(shared, true); err == nil {
+			return root, nil
+		}
+	}
+	return openDefaultCalendarFallback()
+}
+
+// calendarFallbackOpen validates a freshly created fallback directory. A test replaces it to
+// force the rejection path without depending on an unwritable temp directory.
+var calendarFallbackOpen func(dir string) (*os.Root, error) = calendarVerifyFallbackDir
+
+func calendarVerifyFallbackDir(dir string) (*os.Root, error) {
+	return openCalendarDir(dir, true)
+}
+
+// openDefaultCalendarFallback creates the fallback export directory, locks it down and
+// validates it. A directory that cannot be locked down or validated is removed again: leaving
+// it behind would add an empty kankan-calendar-* entry to %TEMP% on every failed export.
+func openDefaultCalendarFallback() (*os.Root, error) {
+	dir, err := os.MkdirTemp(os.TempDir(), defaultCalendarDirName+"-*")
+	if err != nil {
+		return nil, fmt.Errorf("epg: create private calendar directory: %w", err)
+	}
+	// MkdirTemp honours the process umask and inherits nothing owner-only on NTFS, so the
+	// directory is locked down before it is validated.
+	if err := restrictCalendarDir(dir); err != nil {
+		_ = os.Remove(dir)
+		return nil, err
+	}
+	root, err := calendarFallbackOpen(dir)
+	if err != nil {
+		_ = os.Remove(dir)
+		return nil, err
+	}
+	return root, nil
+}
+
+// openCalendarDir pins the validated directory for subsequent file operations.
+func openCalendarDir(path string, requirePrivate bool) (*os.Root, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, fmt.Errorf("epg: calendar path %q is not a real directory", path)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, opened) || (requirePrivate && !calendarDirIsPrivate(root, opened)) {
+		root.Close()
+		return nil, fmt.Errorf("epg: could not verify calendar directory %q", path)
+	}
+	return root, nil
+}
+
+// writeICSFileAtomic publishes a complete calendar document in the export directory.
+func writeICSFileAtomic(dir *os.Root, name, content string) (string, error) {
+	tmpName := ".kankan-ics-" + rand.Text()
+	tmp, err := dir.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("epg: create calendar file: %w", err)
 	}
-	tmpName := tmp.Name()
-	remove := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	defer dir.Remove(tmpName)
+	_, writeErr := tmp.WriteString(content)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return "", fmt.Errorf("epg: write calendar file: %w", writeErr)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		remove()
-		return "", fmt.Errorf("epg: secure calendar file: %w", err)
+	if closeErr != nil {
+		return "", fmt.Errorf("epg: close calendar file: %w", closeErr)
 	}
-	if _, err := tmp.WriteString(content); err != nil {
-		remove()
-		return "", fmt.Errorf("epg: write calendar file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return "", fmt.Errorf("epg: close calendar file: %w", err)
-	}
-	path := filepath.Join(dir, name)
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := dir.Rename(tmpName, name); err != nil {
 		return "", fmt.Errorf("epg: commit calendar file: %w", err)
 	}
-	return path, nil
+	return filepath.Join(dir.Name(), name), nil
 }
 
-// pruneStaleICSFiles removes regular .ics files older than cutoff. When
-// ownOnly is set, only files carrying icsFilenamePrefix are removed. Failures
-// are ignored: pruning is opportunistic housekeeping.
-func pruneStaleICSFiles(dir string, cutoff time.Time, ownOnly bool) {
-	entries, err := os.ReadDir(dir)
+// CleanupCalendarTempDir removes generated exports older than one minute from
+// the verified default directory, leaving recently handed-off files available.
+func CleanupCalendarTempDir() {
+	dir, err := openCalendarDir(filepath.Join(os.TempDir(), defaultCalendarDirName), true)
+	if err != nil {
+		return
+	}
+	defer dir.Close()
+	pruneStaleICSFiles(dir, time.Now().Add(-icsShutdownStaleAge))
+}
+
+func pruneStaleICSFiles(dir *os.Root, cutoff time.Time) {
+	info, err := dir.Stat(".")
+	if err != nil || !calendarDirIsPrivate(dir, info) {
+		return
+	}
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.Type().IsRegular() || !strings.EqualFold(filepath.Ext(name), ".ics") {
+		if !entry.Type().IsRegular() || !strings.HasPrefix(name, icsFilenamePrefix) || !strings.EqualFold(filepath.Ext(name), ".ics") {
 			continue
 		}
-		if ownOnly && !strings.HasPrefix(name, icsFilenamePrefix) {
+		info, err := dir.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) || !isGeneratedCalendarFile(dir, name, info) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil || !info.ModTime().Before(cutoff) {
-			continue
-		}
-		_ = os.Remove(filepath.Join(dir, name))
+		_ = dir.Remove(name)
 	}
+}
+
+func isGeneratedCalendarFile(dir *os.Root, name string, info fs.FileInfo) bool {
+	file, err := dir.Open(name)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return false
+	}
+	var header [len(icsHeader)]byte
+	if _, err := io.ReadFull(file, header[:]); err != nil || string(header[:]) != icsHeader {
+		return false
+	}
+	current, err := dir.Lstat(name)
+	return err == nil && current.Mode().IsRegular() && os.SameFile(opened, current)
 }
 
 // icsFilename derives a deterministic, traversal-free filename. The original
@@ -346,9 +440,7 @@ func truncateUTF8Octets(s string, max int) string {
 }
 
 // OpenICSFile asks the operating system to open an .ics file with the default
-// calendar application. The handler is launched directly (never through a
-// shell), and the wait happens in the background so the child cannot linger as
-// a zombie.
+// calendar application.
 func OpenICSFile(path string) error {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -371,6 +463,12 @@ func OpenICSFile(path string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("epg: calendar file %q is not a regular file", absPath)
 	}
+	if calendarGOOS == "windows" {
+		if err := openWindowsCalendarFile(absPath); err != nil {
+			return fmt.Errorf("epg: open calendar file: %w", err)
+		}
+		return nil
+	}
 	name, args, err := icsOpenCommand(calendarGOOS, absPath)
 	if err != nil {
 		return err
@@ -389,8 +487,6 @@ func icsOpenCommand(goos, path string) (string, []string, error) {
 		return "open", []string{path}, nil
 	case "linux":
 		return "xdg-open", []string{path}, nil
-	case "windows":
-		return "rundll32", []string{"url.dll,FileProtocolHandler", path}, nil
 	default:
 		return "", nil, fmt.Errorf("epg: opening calendar files is unsupported on %s", goos)
 	}

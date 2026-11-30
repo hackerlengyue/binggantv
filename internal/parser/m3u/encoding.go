@@ -3,45 +3,57 @@ package m3u
 import (
 	"bytes"
 	"strings"
+	stdunicode "unicode"
 	"unicode/utf8"
 
 	"github.com/wlynxg/chardet"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/ianaindex"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 	"golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 )
 
-// DecodeToUTF8 detects UTF-8 / UTF-16 / GB18030 / GBK / Big5 and returns clean UTF-8 text.
+// DecodeToUTF8 detects the playlist encoding and returns clean UTF-8 text.
 func DecodeToUTF8(raw []byte) string {
-	if len(raw) == 0 {
-		return ""
-	}
+	return string(decodeToUTF8Bytes(raw))
+}
+
+// decodeToUTF8Bytes may return a view of raw when the playlist is already UTF-8.
+func decodeToUTF8Bytes(raw []byte) []byte {
 	// Strip UTF-8 BOM.
 	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
 		raw = raw[3:]
+		if utf8.Valid(raw) {
+			return raw
+		}
+		return bytes.ToValidUTF8(raw, nil)
 	}
 	// UTF-16 BOMs.
 	if bytes.HasPrefix(raw, []byte{0xFF, 0xFE}) {
 		if out, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), raw); err == nil {
-			return string(out)
+			return out
 		}
 	}
 	if bytes.HasPrefix(raw, []byte{0xFE, 0xFF}) {
 		if out, _, err := transform.Bytes(unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewDecoder(), raw); err == nil {
-			return string(out)
+			return out
 		}
 	}
 
 	// Detect BOM-less UTF-16LE / UTF-16BE before utf8.Valid because NUL bytes are valid UTF-8.
 	if endian, ok := detectBOMlessUTF16(raw); ok {
 		if out, _, err := transform.Bytes(unicode.UTF16(endian, unicode.IgnoreBOM).NewDecoder(), raw); err == nil && utf8.Valid(out) {
-			return string(out)
+			return out
 		}
 	}
 
 	if utf8.Valid(raw) {
-		return string(raw)
+		return raw
+	}
+	if mostlyUTF8Multibyte(raw) {
+		return bytes.ToValidUTF8(raw, nil)
 	}
 
 	// Detect encoding via wlynxg/chardet.
@@ -55,34 +67,87 @@ func DecodeToUTF8(raw []byte) string {
 		cs = strings.ToUpper(strings.TrimSpace(res.Encoding))
 	}
 
+	var legacy encoding.Encoding
 	switch {
+	case cs == "UTF-8" || cs == "UTF8":
+		return bytes.ToValidUTF8(raw, nil)
 	case strings.Contains(cs, "UTF-16LE") || strings.Contains(cs, "UTF16LE"):
-		if out, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM).NewDecoder(), raw); err == nil {
-			return string(out)
-		}
+		legacy = unicode.UTF16(unicode.LittleEndian, unicode.IgnoreBOM)
 	case strings.Contains(cs, "UTF-16BE") || strings.Contains(cs, "UTF16BE"):
-		if out, _, err := transform.Bytes(unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM).NewDecoder(), raw); err == nil {
-			return string(out)
-		}
+		legacy = unicode.UTF16(unicode.BigEndian, unicode.IgnoreBOM)
 	case strings.Contains(cs, "UTF-16") || strings.Contains(cs, "UTF16"):
-		if out, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewDecoder(), raw); err == nil {
-			return string(out)
-		}
+		legacy = unicode.UTF16(unicode.LittleEndian, unicode.UseBOM)
 	case strings.Contains(cs, "BIG5"):
-		if out, _, err := transform.Bytes(traditionalchinese.Big5.NewDecoder(), raw); err == nil {
-			return string(out)
-		}
-	case strings.Contains(cs, "GB") || strings.Contains(cs, "HZ"):
-		if out, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), raw); err == nil {
-			return string(out)
+		legacy = traditionalchinese.Big5
+	case strings.HasPrefix(cs, "HZ"):
+		legacy = simplifiedchinese.HZGB2312
+	case strings.HasPrefix(cs, "GB"):
+		legacy = simplifiedchinese.GB18030
+	case strings.HasPrefix(cs, "ISO-8859-"), strings.HasPrefix(cs, "WINDOWS-125"):
+		legacy, _ = ianaindex.MIME.Encoding(cs)
+	}
+	if legacy == nil || (res.Confidence < 0.5 && strings.HasPrefix(cs, "WINDOWS-125")) {
+		if out := decodeLikelyGBK(raw); out != nil {
+			return out
 		}
 	}
+	if legacy != nil {
+		if out, err := legacy.NewDecoder().Bytes(raw); err == nil {
+			return out
+		}
+	}
+	return bytes.ToValidUTF8(raw, nil)
+}
 
-	// Lossy fallback: try GB18030 first for Chinese IPTV sources, then valid UTF-8 replacement.
-	if out, _, err := transform.Bytes(simplifiedchinese.GB18030.NewDecoder(), raw); err == nil && utf8.Valid(out) {
-		return string(out)
+// Short GBK names can be too sparse for the detector. Look for at least two
+// adjacent Han characters in a clean GBK decode, with a run of high bytes to
+// distinguish it from isolated accented letters or punctuation.
+func decodeLikelyGBK(raw []byte) []byte {
+	run := 0
+	for _, b := range raw {
+		if b < utf8.RuneSelf {
+			run = 0
+		} else {
+			run++
+		}
+		if run == 4 {
+			break
+		}
 	}
-	return strings.ToValidUTF8(string(raw), "")
+	if run < 4 {
+		return nil
+	}
+	out, err := simplifiedchinese.GBK.NewDecoder().Bytes(raw)
+	if err != nil || bytes.ContainsRune(out, utf8.RuneError) {
+		return nil
+	}
+	previousHan := false
+	for rest := out; len(rest) > 0; {
+		r, size := utf8.DecodeRune(rest)
+		han := stdunicode.Is(stdunicode.Han, r)
+		if previousHan && han {
+			return out
+		}
+		previousHan = han
+		rest = rest[size:]
+	}
+	return nil
+}
+
+// ASCII is common to both UTF-8 and legacy encodings. Only count non-ASCII
+// bytes and require at least three valid multibyte bytes per invalid byte.
+func mostlyUTF8Multibyte(raw []byte) bool {
+	var valid, invalid int
+	for len(raw) != 0 {
+		_, size := utf8.DecodeRune(raw)
+		if size > 1 {
+			valid += size
+		} else if raw[0] >= utf8.RuneSelf {
+			invalid++
+		}
+		raw = raw[size:]
+	}
+	return valid > 0 && invalid <= valid/3
 }
 
 // detectBOMlessUTF16 inspects an even-length byte slice for the strong alternating-NUL

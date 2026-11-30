@@ -32,6 +32,7 @@ func CaptureSystemProxySnapshot() *SystemProxySnapshot {
 	env := os.Environ()
 	for _, entry := range env {
 		key, val, _ := strings.Cut(entry, "=")
+		val = strings.TrimSpace(val)
 		if runtime.GOOS == "windows" {
 			key = strings.ToUpper(key)
 		}

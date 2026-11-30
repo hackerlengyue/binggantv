@@ -31,6 +31,7 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     private var isDovi: Bool = false
+    private var lastFormatSignature: VideoFormatSignature?
     private var formatDescription: CMFormatDescription? {
         didSet {
             options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription)
@@ -68,14 +69,22 @@ public final class MetalPlayView: UIView, VideoOutput {
         }
     }
 
-    private let metalView = MetalView()
+    private var _metalView: MetalView?
+    private var metalView: MetalView {
+        if let existing = _metalView {
+            return existing
+        }
+        let view = MetalView()
+        view.contentMode = contentMode
+        addSubview(view)
+        _metalView = view
+        return view
+    }
     public weak var displayLayerDelegate: DisplayLayerDelegate?
     public init(options: KSOptions) {
         self.options = options
         super.init(frame: .zero)
         addSubview(displayView)
-        addSubview(metalView)
-        metalView.isHidden = true
         //        displayLink = CADisplayLink(block: renderFrame)
         displayLink = CADisplayLink(target: self, selector: #selector(renderFrame))
         // 一定要用common。不然在视频上面操作view的话，那就会卡顿了。
@@ -98,6 +107,11 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     override public func didAddSubview(_ subview: UIView) {
         super.didAddSubview(subview)
+        #if os(macOS)
+        subview.translatesAutoresizingMaskIntoConstraints = true
+        subview.autoresizingMask = [.width, .height]
+        subview.frame = bounds
+        #else
         subview.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             subview.leftAnchor.constraint(equalTo: leftAnchor),
@@ -105,11 +119,12 @@ public final class MetalPlayView: UIView, VideoOutput {
             subview.bottomAnchor.constraint(equalTo: bottomAnchor),
             subview.rightAnchor.constraint(equalTo: rightAnchor),
         ])
+        #endif
     }
 
     override public var contentMode: UIViewContentMode {
         didSet {
-            metalView.contentMode = contentMode
+            _metalView?.contentMode = contentMode
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             switch contentMode {
@@ -146,8 +161,9 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func flush() {
         pixelBuffer = nil
+        lastFormatSignature = nil
         if displayView.isHidden {
-            metalView.clear()
+            _metalView?.clear()
         } else {
             displayView.displayLayer.flushAndRemoveImage()
         }
@@ -161,9 +177,9 @@ public final class MetalPlayView: UIView, VideoOutput {
         draw(force: true)
     }
 
-//    deinit {
-//        print()
-//    }
+    deinit {
+        displayLink?.invalidate()
+    }
 }
 
 extension MetalPlayView {
@@ -183,25 +199,26 @@ extension MetalPlayView {
             isDovi = frame.isDovi
             fps = frame.fps
             let cmtime = frame.cmtime
-            let par = pixelBuffer.size
-            let sar = pixelBuffer.aspectRatio
             if let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
                 if displayView.isHidden {
                     displayView.isHidden = false
-                    metalView.isHidden = true
-                    metalView.clear()
+                    if let existingMetalView = _metalView {
+                        existingMetalView.isHidden = true
+                        existingMetalView.clear()
+                    }
                 }
-                if let dar = options.customizeDar(sar: sar, par: par) {
-                    pixelBuffer.aspectRatio = CGSize(width: dar.width, height: dar.height * par.width / par.height)
-                }
-                checkFormatDescription(pixelBuffer: pixelBuffer)
+                frame.edrMetaData?.attachMissingMetadata(to: pixelBuffer)
+                checkFormatDescription(pixelBuffer: pixelBuffer, signature: frame.edrMetaData == nil ? frame.formatSignature : nil)
                 set(pixelBuffer: pixelBuffer, time: cmtime)
             } else {
+                let metalView = self.metalView
                 if !displayView.isHidden {
                     displayView.isHidden = true
                     metalView.isHidden = false
                     displayView.displayLayer.flushAndRemoveImage()
                 }
+                let par = pixelBuffer.size
+                let sar = pixelBuffer.aspectRatio
                 let size: CGSize
                 if options.display == .plane {
                     if let dar = options.customizeDar(sar: sar, par: par) {
@@ -213,35 +230,37 @@ extension MetalPlayView {
                     size = KSOptions.sceneSize
                 }
                 checkFormatDescription(pixelBuffer: pixelBuffer)
-                #if !os(tvOS)
-                if #available(iOS 16, *) {
-                    metalView.metalLayer.edrMetadata = frame.edrMetadata
-                }
-                #endif
-                metalView.draw(pixelBuffer: pixelBuffer, display: options.display, size: size)
+                metalView.draw(pixelBuffer: pixelBuffer, frame: frame, display: options.display, size: size)
             }
             renderSource?.setVideo(time: cmtime, position: frame.position)
         }
     }
 
-    private func checkFormatDescription(pixelBuffer: PixelBufferProtocol) {
+    private func checkFormatDescription(pixelBuffer: PixelBufferProtocol, signature: VideoFormatSignature? = nil) {
+        if formatDescription != nil, let signature, signature == lastFormatSignature {
+            return
+        }
         if formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) {
             if formatDescription != nil {
                 // Mid-stream format change: the replacement display view must
                 // keep the aspect gravity chosen through contentMode, or the
-                // picture jumps back to its default framing.
+                // picture jumps back to its default framing. It must also keep
+                // its visibility: on the Metal path a visible (empty) display
+                // view would cover the Metal output.
                 let gravity = displayView.displayLayer.videoGravity
+                let wasHidden = displayView.isHidden
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 displayView.removeFromSuperview()
                 displayView = AVSampleBufferDisplayView(frame: bounds)
                 displayView.displayLayer.videoGravity = gravity
+                displayView.isHidden = wasHidden
                 addSubview(displayView)
-                layoutSubtreeIfNeeded()
                 CATransaction.commit()
             }
             formatDescription = pixelBuffer.formatDescription
         }
+        lastFormatSignature = signature
     }
 
     private func set(pixelBuffer: CVPixelBuffer, time: CMTime) {
@@ -266,6 +285,8 @@ class MetalView: UIView {
         #if !canImport(UIKit)
         layer = CAMetalLayer()
         #endif
+        // nil on a machine without Metal: the layer stays unusable and
+        // `nextDrawable()` returns nil, so `clear()`/`draw()` become no-ops.
         metalLayer.device = MetalRender.device
         metalLayer.framebufferOnly = true
 //        metalLayer.displaySyncEnabled = false
@@ -277,33 +298,43 @@ class MetalView: UIView {
     }
 
     func clear() {
-        if let drawable = metalLayer.nextDrawable() {
+        if metalLayer.device != nil, let drawable = metalLayer.nextDrawable() {
             render.clear(drawable: drawable)
         }
     }
 
-    func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum, size: CGSize) {
-        metalLayer.drawableSize = size
-        metalLayer.pixelFormat = KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
-        let colorspace = pixelBuffer.colorspace
-        if colorspace != nil, metalLayer.colorspace != colorspace {
+    func draw(pixelBuffer: PixelBufferProtocol, frame: VideoVTBFrame, display: DisplayEnum, size: CGSize) {
+        guard metalLayer.device != nil,
+              size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { return }
+        let scale = min(1, 16_384 / max(size.width, size.height))
+        let drawableSize = CGSize(width: min(16_384, max(1, size.width * scale)), height: min(16_384, max(1, size.height * scale)))
+        if metalLayer.drawableSize != drawableSize {
+            metalLayer.drawableSize = drawableSize
+        }
+        let pixelFormat = KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
+        if metalLayer.pixelFormat != pixelFormat {
+            metalLayer.pixelFormat = pixelFormat
+        }
+        let colorspace = pixelBuffer.resolvedColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        if metalLayer.colorspace != colorspace {
             metalLayer.colorspace = colorspace
             KSLog("[video] CAMetalLayer colorspace \(String(describing: colorspace))")
-            #if !os(tvOS)
-            if #available(iOS 16.0, *) {
-                if let name = colorspace?.name, name != CGColorSpace.sRGB {
-                    #if os(macOS)
-                    metalLayer.wantsExtendedDynamicRangeContent = window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0 > 1.0
-                    #else
-                    metalLayer.wantsExtendedDynamicRangeContent = true
-                    #endif
-                } else {
-                    metalLayer.wantsExtendedDynamicRangeContent = false
-                }
-                KSLog("[video] CAMetalLayer wantsExtendedDynamicRangeContent \(metalLayer.wantsExtendedDynamicRangeContent)")
-            }
-            #endif
         }
+        #if !os(tvOS)
+        if #available(iOS 16.0, *) {
+            let name = colorspace?.name
+            let wantsEDR = name == CGColorSpace.itur_2100_PQ || name == CGColorSpace.itur_2100_HLG ||
+                name == CGColorSpace.displayP3_PQ || name == CGColorSpace.displayP3_HLG
+            if metalLayer.wantsExtendedDynamicRangeContent != wantsEDR {
+                metalLayer.wantsExtendedDynamicRangeContent = wantsEDR
+                KSLog("[video] CAMetalLayer wantsExtendedDynamicRangeContent \(wantsEDR)")
+            }
+            let metadata = wantsEDR ? frame.edrMetadata : nil
+            if metalLayer.edrMetadata != metadata {
+                metalLayer.edrMetadata = metadata
+            }
+        }
+        #endif
         guard let drawable = metalLayer.nextDrawable() else {
             KSLog("[video] CAMetalLayer not readyForMoreMediaData")
             return
@@ -387,7 +418,6 @@ final class NonAnimatingSampleBufferDisplayLayer: AVSampleBufferDisplayLayer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         super.layoutSublayers()
-        Self.disableRecursively(self)
         CATransaction.commit()
     }
 }
@@ -453,10 +483,12 @@ class AVSampleBufferDisplayView: UIView {
     override func layout() {
         super.layout()
         syncDisplayLayerScale()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        displayLayer.frame = bounds
-        CATransaction.commit()
+        if displayLayer.frame != bounds {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            displayLayer.frame = bounds
+            CATransaction.commit()
+        }
     }
     #endif
 
@@ -466,39 +498,47 @@ class AVSampleBufferDisplayView: UIView {
     }
 
     func enqueue(imageBuffer: CVPixelBuffer, formatDescription: CMVideoFormatDescription, time: CMTime) {
-        let timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        // Recover the layer *before* handing it this frame: flushing after
+        // enqueue threw away the very frame meant to resume decoding (e.g.
+        // after returning from background), leaving a black/frozen picture.
+        var needsFlush = displayLayer.status == .failed
+        if #available(macOS 11.0, iOS 14, tvOS 14, *), displayLayer.requiresFlushToResumeDecoding {
+            needsFlush = true
+        }
+        if needsFlush {
+            KSLog("[video] AVSampleBufferDisplayLayer failed/requiresFlushToResumeDecoding so flush")
+            displayLayer.flush()
+        }
+        guard displayLayer.isReadyForMoreMediaData else {
+            if let timebase = displayLayer.controlTimebase {
+                KSLog("[video] AVSampleBufferDisplayLayer not readyForMoreMediaData. video time \(time), controlTime \(CMTimebaseGetTime(timebase))")
+            }
+            return
+        }
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
         //        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sampleBuffer: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: imageBuffer, formatDescription: formatDescription, sampleTiming: [timing], sampleBufferOut: &sampleBuffer)
+        withUnsafePointer(to: &timing) { timingPtr in
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: imageBuffer,
+                formatDescription: formatDescription,
+                sampleTiming: timingPtr,
+                sampleBufferOut: &sampleBuffer
+            )
+        }
         if let sampleBuffer {
-            if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true) as? [NSMutableDictionary], let dic = attachmentsArray.first {
-                dic[kCMSampleAttachmentKey_DisplayImmediately] = true
+            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+               CFArrayGetCount(attachments) > 0
+            {
+                let dic = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+                CFDictionarySetValue(
+                    dic,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                    Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+                )
             }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            if displayLayer.isReadyForMoreMediaData {
-                displayLayer.enqueue(sampleBuffer)
-            } else {
-                KSLog("[video] AVSampleBufferDisplayLayer not readyForMoreMediaData. video time \(time), controlTime \(displayLayer.timebase.time) ")
-                displayLayer.enqueue(sampleBuffer)
-            }
-            #if !canImport(UIKit)
-            nonAnimatingDisplayLayer.suppressSublayerAnimations()
-            #endif
-            CATransaction.commit()
-            if #available(macOS 11.0, iOS 14, tvOS 14, *) {
-                if displayLayer.requiresFlushToResumeDecoding {
-                    KSLog("[video] AVSampleBufferDisplayLayer requiresFlushToResumeDecoding so flush")
-                    displayLayer.flush()
-                }
-            }
-            if displayLayer.status == .failed {
-                KSLog("[video] AVSampleBufferDisplayLayer status failed so flush")
-                displayLayer.flush()
-                //                    if let error = displayLayer.error as NSError?, error.code == -11847 {
-                //                        displayLayer.stopRequestingMediaData()
-                //                    }
-            }
+            displayLayer.enqueue(sampleBuffer)
         }
     }
 }
@@ -507,9 +547,17 @@ class AVSampleBufferDisplayView: UIView {
 import CoreVideo
 
 class CADisplayLink {
-    private let displayLink: CVDisplayLink
+    /// nil when no display is available (e.g. headless/clamshell without an
+    /// external screen): the link then simply never fires instead of crashing.
+    private let displayLink: CVDisplayLink?
     private var runloop: RunLoop?
     private var mode = RunLoop.Mode.default
+    private let dispatchLock = NSLock()
+    private var pendingMainDispatch = false
+    private var invalidated = false
+    /// Mirrors isPaused under dispatchLock so a callback queued just before a
+    /// pause does not render a frame afterwards.
+    private var paused = true
     public var preferredFramesPerSecond = 60
     @available(macOS 12.0, *)
     public var preferredFrameRateRange: CAFrameRateRange {
@@ -521,14 +569,14 @@ class CADisplayLink {
 
     public var timestamp: TimeInterval {
         var timeStamp = CVTimeStamp()
-        if CVDisplayLinkGetCurrentTime(displayLink, &timeStamp) == kCVReturnSuccess, (timeStamp.flags & CVTimeStampFlags.hostTimeValid.rawValue) != 0 {
+        if let displayLink, CVDisplayLinkGetCurrentTime(displayLink, &timeStamp) == kCVReturnSuccess, (timeStamp.flags & CVTimeStampFlags.hostTimeValid.rawValue) != 0 {
             return TimeInterval(timeStamp.hostTime / NSEC_PER_SEC)
         }
         return 0
     }
 
     public var duration: TimeInterval {
-        CVDisplayLinkGetActualOutputVideoRefreshPeriod(displayLink)
+        displayLink.map { CVDisplayLinkGetActualOutputVideoRefreshPeriod($0) } ?? 0
     }
 
     public var targetTimestamp: TimeInterval {
@@ -537,13 +585,24 @@ class CADisplayLink {
 
     public var isPaused: Bool {
         get {
-            !CVDisplayLinkIsRunning(displayLink)
+            guard let displayLink else { return true }
+            return !CVDisplayLinkIsRunning(displayLink)
         }
         set {
-            if newValue {
-                CVDisplayLinkStop(displayLink)
+            dispatchLock.lock()
+            // An invalidated link must never be restarted.
+            let isInvalid = invalidated
+            paused = newValue || isInvalid
+            dispatchLock.unlock()
+            guard let displayLink else { return }
+            if newValue || isInvalid {
+                if CVDisplayLinkIsRunning(displayLink) {
+                    CVDisplayLinkStop(displayLink)
+                }
             } else {
-                CVDisplayLinkStart(displayLink)
+                if !CVDisplayLinkIsRunning(displayLink) {
+                    CVDisplayLinkStart(displayLink)
+                }
             }
         }
     }
@@ -551,36 +610,80 @@ class CADisplayLink {
     public init(target: NSObject, selector: Selector) {
         var displayLink: CVDisplayLink?
         CVDisplayLinkCreateWithActiveCGDisplays(&displayLink)
-        self.displayLink = displayLink!
-        CVDisplayLinkSetOutputHandler(self.displayLink) { [weak self] _, _, _, _, _ in
-            guard let self else { return kCVReturnSuccess }
-            self.runloop?.perform(selector, target: target, argument: self, order: 0, modes: [self.mode])
+        self.displayLink = displayLink
+        guard let displayLink else {
+            KSLog("[video] CVDisplayLinkCreateWithActiveCGDisplays failed")
+            return
+        }
+        CVDisplayLinkSetOutputHandler(displayLink) { [weak self, weak target] _, _, _, _, _ in
+            guard let self, let target else { return kCVReturnSuccess }
+            self.dispatchLock.lock()
+            let isMain = self.runloop === RunLoop.main
+            let shouldSkip = self.invalidated || self.paused || self.runloop == nil || (isMain && self.pendingMainDispatch)
+            if !shouldSkip && isMain {
+                self.pendingMainDispatch = true
+            }
+            let rl = self.runloop
+            let m = self.mode
+            self.dispatchLock.unlock()
+            if shouldSkip {
+                return kCVReturnSuccess
+            }
+            if isMain {
+                DispatchQueue.main.async { [weak self, weak target] in
+                    guard let self else { return }
+                    self.dispatchLock.lock()
+                    self.pendingMainDispatch = false
+                    let isInvalid = self.invalidated || self.paused
+                    self.dispatchLock.unlock()
+                    guard !isInvalid, let target else { return }
+                    _ = target.perform(selector, with: self)
+                }
+            } else {
+                rl?.perform(selector, target: target, argument: self, order: 0, modes: [m])
+            }
             return kCVReturnSuccess
         }
-        CVDisplayLinkStart(self.displayLink)
     }
 
     public init(block: @escaping (() -> Void)) {
         var displayLink: CVDisplayLink?
         CVDisplayLinkCreateWithActiveCGDisplays(&displayLink)
-        self.displayLink = displayLink!
-        CVDisplayLinkSetOutputHandler(self.displayLink) { _, _, _, _, _ in
+        self.displayLink = displayLink
+        guard let displayLink else {
+            KSLog("[video] CVDisplayLinkCreateWithActiveCGDisplays failed")
+            return
+        }
+        CVDisplayLinkSetOutputHandler(displayLink) { _, _, _, _, _ in
             block()
             return kCVReturnSuccess
         }
-        CVDisplayLinkStart(self.displayLink)
+    }
+
+    deinit {
+        // The CVDisplayLink thread keeps running (and calling the handler)
+        // until stopped; never leave it alive past its owner.
+        invalidate()
     }
 
     open func add(to runloop: RunLoop, forMode mode: RunLoop.Mode) {
+        dispatchLock.lock()
         self.runloop = runloop
         self.mode = mode
+        dispatchLock.unlock()
     }
 
     public func invalidate() {
-        isPaused = true
+        dispatchLock.lock()
+        invalidated = true
         runloop = nil
-        CVDisplayLinkSetOutputHandler(displayLink) { _, _, _, _, _ in
-            kCVReturnError
+        pendingMainDispatch = false
+        dispatchLock.unlock()
+        isPaused = true
+        if let displayLink {
+            CVDisplayLinkSetOutputHandler(displayLink) { _, _, _, _, _ in
+                kCVReturnError
+            }
         }
     }
 }

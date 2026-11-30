@@ -295,30 +295,60 @@ public extension NSGestureRecognizer {
     }
 }
 
-public extension UIApplication {
+enum DisplaySleepAssertion {
+    private static let lock = NSLock()
     private static var assertionID = IOPMAssertionID()
-    static var isIdleTimerDisabled = false {
-        didSet {
-            if isIdleTimerDisabled != oldValue {
-                if isIdleTimerDisabled {
-                    _ = IOPMAssertionCreateWithName(kIOPMAssertionTypeNoDisplaySleep as CFString,
-                                                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                                    "KSPlayer is playing video" as CFString,
-                                                    &assertionID)
-                } else {
-                    _ = IOPMAssertionRelease(assertionID)
-                }
+    private static var holders = 0
+
+    static var isHeld: Bool {
+        lock.withLock { holders > 0 }
+    }
+
+    static func acquire() -> Bool {
+        lock.withLock {
+            if holders == 0 {
+                let result = IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypeNoDisplaySleep as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    "KSPlayer is playing video" as CFString, &assertionID
+                )
+                guard result == kIOReturnSuccess else { return false }
+            }
+            holders += 1
+            return true
+        }
+    }
+
+    static func release() {
+        lock.withLock {
+            guard holders > 0 else { return }
+            holders -= 1
+            if holders == 0 {
+                IOPMAssertionRelease(assertionID)
+                assertionID = IOPMAssertionID()
+            }
+        }
+    }
+}
+
+public extension UIApplication {
+    private static var holdsIdleTimerAssertion = false
+
+    static var isIdleTimerDisabled: Bool {
+        get { DisplaySleepAssertion.isHeld }
+        set {
+            if newValue, !holdsIdleTimerAssertion {
+                holdsIdleTimerAssertion = DisplaySleepAssertion.acquire()
+            } else if !newValue, holdsIdleTimerAssertion {
+                holdsIdleTimerAssertion = false
+                DisplaySleepAssertion.release()
             }
         }
     }
 
     var isIdleTimerDisabled: Bool {
-        get {
-            UIApplication.isIdleTimerDisabled
-        }
-        set {
-            UIApplication.isIdleTimerDisabled = newValue
-        }
+        get { UIApplication.isIdleTimerDisabled }
+        set { UIApplication.isIdleTimerDisabled = newValue }
     }
 }
 

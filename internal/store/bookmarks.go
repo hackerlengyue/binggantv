@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 // MaxBrowserBookmarks caps the number of active (non-removed) web sniffer bookmarks, matching

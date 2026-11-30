@@ -12,12 +12,16 @@ import QuartzCore
 import simd
 
 class MetalRender {
-    static let device = MTLCreateSystemDefaultDevice()!
-    static let library: MTLLibrary = {
+    /// nil on headless machines and anywhere Metal has no device (CI, some VMs,
+    /// a terminal-only test run). Callers must degrade, never force-unwrap.
+    static let device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    /// nil when `device` is nil, or when no library/compiler is available.
+    static let library: MTLLibrary? = {
+        guard let device else { return nil }
         if let lib = device.makeDefaultLibrary() {
             return lib
         }
-        return try! device.makeLibrary(source: embeddedShadersMetalSource, options: nil)
+        return try? device.makeLibrary(source: embeddedShadersMetalSource, options: nil)
     }()
 
     private static let embeddedShadersMetalSource = """
@@ -122,62 +126,62 @@ class MetalRender {
     """
 
     private let renderPassDescriptor = MTLRenderPassDescriptor()
-    private let commandQueue = MetalRender.device.makeCommandQueue()
-    private lazy var samplerState: MTLSamplerState? = {
+    private static let commandQueue = MetalRender.device?.makeCommandQueue()
+    private static let samplerState: MTLSamplerState? = {
+        guard let device = MetalRender.device else { return nil }
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.minFilter = .linear
         samplerDescriptor.magFilter = .linear
-        return MetalRender.device.makeSamplerState(descriptor: samplerDescriptor)
+        return device.makeSamplerState(descriptor: samplerDescriptor)
     }()
 
-    private lazy var colorConversion601VideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4.pointee.videoRange.buffer
+    private static let colorConversion601VideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4.pointee.videoRange.buffer
 
-    private lazy var colorConversion601FullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4.pointee.buffer
+    private static let colorConversion601FullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_601_4.pointee.buffer
 
-    private lazy var colorConversion709VideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2.pointee.videoRange.buffer
+    private static let colorConversion709VideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2.pointee.videoRange.buffer
 
-    private lazy var colorConversion709FullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2.pointee.buffer
+    private static let colorConversion709FullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_709_2.pointee.buffer
 
-    private lazy var colorConversionSMPTE240MVideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_SMPTE_240M_1995.videoRange.buffer
+    private static let colorConversionSMPTE240MVideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_SMPTE_240M_1995.videoRange.buffer
 
-    private lazy var colorConversionSMPTE240MFullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_SMPTE_240M_1995.buffer
+    private static let colorConversionSMPTE240MFullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_SMPTE_240M_1995.buffer
 
-    private lazy var colorConversion2020VideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_2020.videoRange.buffer
+    private static let colorConversion2020VideoRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_2020.videoRange.buffer
 
-    private lazy var colorConversion2020FullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_2020.buffer
+    private static let colorConversion2020FullRangeMatrixBuffer: MTLBuffer? = kvImage_YpCbCrToARGBMatrix_ITU_R_2020.buffer
 
-    private lazy var colorOffsetVideoRangeMatrixBuffer: MTLBuffer? = {
+    private static let colorOffsetVideoRangeMatrixBuffer: MTLBuffer? = {
         var firstColumn = SIMD3<Float>(-16.0 / 255.0, -128.0 / 255.0, -128.0 / 255.0)
-        let buffer = MetalRender.device.makeBuffer(bytes: &firstColumn, length: MemoryLayout<SIMD3<Float>>.size)
+        let buffer = MetalRender.device?.makeBuffer(bytes: &firstColumn, length: MemoryLayout<SIMD3<Float>>.size)
         buffer?.label = "colorOffset"
         return buffer
     }()
 
-    private lazy var colorOffsetFullRangeMatrixBuffer: MTLBuffer? = {
+    private static let colorOffsetFullRangeMatrixBuffer: MTLBuffer? = {
         var firstColumn = SIMD3<Float>(0, -128.0 / 255.0, -128.0 / 255.0)
-        let buffer = MetalRender.device.makeBuffer(bytes: &firstColumn, length: MemoryLayout<SIMD3<Float>>.size)
+        let buffer = MetalRender.device?.makeBuffer(bytes: &firstColumn, length: MemoryLayout<SIMD3<Float>>.size)
         buffer?.label = "colorOffset"
         return buffer
     }()
 
-    private lazy var leftShiftMatrixBuffer: MTLBuffer? = {
-        var firstColumn = SIMD3<UInt8>(1, 1, 1)
-        let buffer = MetalRender.device.makeBuffer(bytes: &firstColumn, length: MemoryLayout<SIMD3<UInt8>>.size)
-        buffer?.label = "leftShit"
-        return buffer
-    }()
+    private static let leftShiftBuffers: [MTLBuffer?] = (0 ... 7).map { shift in
+        var scale = SIMD3<UInt8>(repeating: 1 << shift)
+        return MetalRender.device?.makeBuffer(bytes: &scale, length: MemoryLayout<SIMD3<UInt8>>.size)
+    }
 
-    private lazy var leftShiftSixMatrixBuffer: MTLBuffer? = {
-        var firstColumn = SIMD3<UInt8>(64, 64, 64)
-        let buffer = MetalRender.device.makeBuffer(bytes: &firstColumn, length: MemoryLayout<SIMD3<UInt8>>.size)
-        buffer?.label = "leftShit"
-        return buffer
-    }()
-
-    func clear(drawable: MTLDrawable) {
+    func clear(drawable: CAMetalDrawable) {
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
-        guard let commandBuffer = commandQueue?.makeCommandBuffer(),
+        // Clear the drawable being presented, not whatever texture the last
+        // draw left attached (or none at all).
+        renderPassDescriptor.colorAttachments[0].texture = drawable.texture
+        defer {
+            // Do not keep the drawable's texture alive past this pass: holding
+            // it starves CAMetalLayer's small drawable pool.
+            renderPassDescriptor.colorAttachments[0].texture = nil
+        }
+        guard let commandBuffer = Self.commandQueue?.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
         else {
             return
@@ -185,60 +189,76 @@ class MetalRender {
         encoder.endEncoding()
         commandBuffer.present(drawable)
         commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
     }
 
     @MainActor
     func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum = .plane, drawable: CAMetalDrawable) {
         let inputTextures = pixelBuffer.textures()
         renderPassDescriptor.colorAttachments[0].texture = drawable.texture
-        guard !inputTextures.isEmpty, let commandBuffer = commandQueue?.makeCommandBuffer(), let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+        defer {
+            renderPassDescriptor.colorAttachments[0].texture = nil
+        }
+        guard !inputTextures.isEmpty, inputTextures.count == pixelBuffer.planeCount,
+              let state = display.pipeline(planeCount: pixelBuffer.planeCount, bitDepth: pixelBuffer.bitDepth),
+              let commandBuffer = Self.commandQueue?.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
+        else {
+            return
+        }
+        encoder.setRenderPipelineState(state)
+        guard pixelBuffer.planeCount == 1 || setYUVFragmentInputs(pixelBuffer: pixelBuffer, encoder: encoder) else {
+            encoder.endEncoding()
             return
         }
         encoder.pushDebugGroup("RenderFrame")
-        let state = display.pipeline(planeCount: pixelBuffer.planeCount, bitDepth: pixelBuffer.bitDepth)
-        encoder.setRenderPipelineState(state)
-        encoder.setFragmentSamplerState(samplerState, index: 0)
         for (index, texture) in inputTextures.enumerated() {
             texture.label = "texture\(index)"
             encoder.setFragmentTexture(texture, index: index)
         }
-        setFragmentBuffer(pixelBuffer: pixelBuffer, encoder: encoder)
         display.set(encoder: encoder)
         encoder.popDebugGroup()
         encoder.endEncoding()
         commandBuffer.present(drawable)
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-    }
-
-    private func setFragmentBuffer(pixelBuffer: PixelBufferProtocol, encoder: MTLRenderCommandEncoder) {
-        if pixelBuffer.planeCount > 1 {
-            let buffer: MTLBuffer?
-            let yCbCrMatrix = pixelBuffer.yCbCrMatrix
-            let isFullRangeVideo = pixelBuffer.isFullRangeVideo
-            if yCbCrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 {
-                buffer = isFullRangeVideo ? colorConversion709FullRangeMatrixBuffer : colorConversion709VideoRangeMatrixBuffer
-            } else if yCbCrMatrix == kCVImageBufferYCbCrMatrix_SMPTE_240M_1995 {
-                buffer = isFullRangeVideo ? colorConversionSMPTE240MFullRangeMatrixBuffer : colorConversionSMPTE240MVideoRangeMatrixBuffer
-            } else if yCbCrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 {
-                buffer = isFullRangeVideo ? colorConversion2020FullRangeMatrixBuffer : colorConversion2020VideoRangeMatrixBuffer
-            } else {
-                buffer = isFullRangeVideo ? colorConversion601FullRangeMatrixBuffer : colorConversion601VideoRangeMatrixBuffer
-            }
-            encoder.setFragmentBuffer(buffer, offset: 0, index: 0)
-            let colorOffset = isFullRangeVideo ? colorOffsetFullRangeMatrixBuffer : colorOffsetVideoRangeMatrixBuffer
-            encoder.setFragmentBuffer(colorOffset, offset: 0, index: 1)
-            let leftShift = pixelBuffer.leftShift == 0 ? leftShiftMatrixBuffer : leftShiftSixMatrixBuffer
-            encoder.setFragmentBuffer(leftShift, offset: 0, index: 2)
+        commandBuffer.addCompletedHandler { _ in
+            _ = pixelBuffer
+            _ = inputTextures
         }
+        commandBuffer.commit()
     }
 
-    static func makePipelineState(fragmentFunction: String, isSphere: Bool = false, bitDepth: Int32 = 8) -> MTLRenderPipelineState {
+    private func setYUVFragmentInputs(pixelBuffer: PixelBufferProtocol, encoder: MTLRenderCommandEncoder) -> Bool {
+        let buffer: MTLBuffer?
+        let yCbCrMatrix = pixelBuffer.resolvedYCbCrMatrix
+        let isFullRangeVideo = pixelBuffer.isFullRangeVideo
+        if yCbCrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 {
+            buffer = isFullRangeVideo ? Self.colorConversion709FullRangeMatrixBuffer : Self.colorConversion709VideoRangeMatrixBuffer
+        } else if yCbCrMatrix == kCVImageBufferYCbCrMatrix_SMPTE_240M_1995 {
+            buffer = isFullRangeVideo ? Self.colorConversionSMPTE240MFullRangeMatrixBuffer : Self.colorConversionSMPTE240MVideoRangeMatrixBuffer
+        } else if yCbCrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 {
+            buffer = isFullRangeVideo ? Self.colorConversion2020FullRangeMatrixBuffer : Self.colorConversion2020VideoRangeMatrixBuffer
+        } else {
+            buffer = isFullRangeVideo ? Self.colorConversion601FullRangeMatrixBuffer : Self.colorConversion601VideoRangeMatrixBuffer
+        }
+        let colorOffset = isFullRangeVideo ? Self.colorOffsetFullRangeMatrixBuffer : Self.colorOffsetVideoRangeMatrixBuffer
+        let shift = min(Int(pixelBuffer.leftShift), Self.leftShiftBuffers.count - 1)
+        guard let buffer, let colorOffset, let leftShift = Self.leftShiftBuffers[shift], let samplerState = Self.samplerState else {
+            return false
+        }
+        encoder.setFragmentSamplerState(samplerState, index: 0)
+        encoder.setFragmentBuffer(buffer, offset: 0, index: 0)
+        encoder.setFragmentBuffer(colorOffset, offset: 0, index: 1)
+        encoder.setFragmentBuffer(leftShift, offset: 0, index: 2)
+        return true
+    }
+
+    static func makePipelineState(fragmentFunction: String, isSphere: Bool = false, bitDepth: Int32 = 8) -> MTLRenderPipelineState? {
+        guard let library,
+              let vertex = library.makeFunction(name: isSphere ? "mapSphereTexture" : "mapTexture"),
+              let fragment = library.makeFunction(name: fragmentFunction) else { return nil }
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.colorAttachments[0].pixelFormat = KSOptions.colorPixelFormat(bitDepth: bitDepth)
-        descriptor.vertexFunction = library.makeFunction(name: isSphere ? "mapSphereTexture" : "mapTexture")
-        descriptor.fragmentFunction = library.makeFunction(name: fragmentFunction)
+        descriptor.vertexFunction = vertex
+        descriptor.fragmentFunction = fragment
         let vertexDescriptor = MTLVertexDescriptor()
         vertexDescriptor.attributes[0].format = .float4
         vertexDescriptor.attributes[0].bufferIndex = 0
@@ -249,19 +269,22 @@ class MetalRender {
         vertexDescriptor.layouts[0].stride = MemoryLayout<simd_float4>.stride
         vertexDescriptor.layouts[1].stride = MemoryLayout<simd_float2>.stride
         descriptor.vertexDescriptor = vertexDescriptor
-        // swiftlint:disable force_try
-        return try! library.device.makeRenderPipelineState(descriptor: descriptor)
-        // swftlint:enable force_try
+        return try? library.device.makeRenderPipelineState(descriptor: descriptor)
     }
 
     static func texture(pixelBuffer: CVPixelBuffer) -> [MTLTexture] {
+        guard let device else {
+            return []
+        }
         guard let iosurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else {
             return []
         }
         let formats = KSOptions.pixelFormat(planeCount: pixelBuffer.planeCount, bitDepth: pixelBuffer.bitDepth)
-        return (0 ..< pixelBuffer.planeCount).compactMap { index in
+        guard formats.count == pixelBuffer.planeCount else { return [] }
+        return formats.indices.compactMap { index in
             let width = pixelBuffer.widthOfPlane(at: index)
             let height = pixelBuffer.heightOfPlane(at: index)
+            guard width > 0, height > 0 else { return nil }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: formats[index], width: width, height: height, mipmapped: false)
             return device.makeTexture(descriptor: descriptor, iosurface: iosurface, plane: index)
         }
@@ -304,7 +327,7 @@ extension vImage_YpCbCrToARGBMatrix {
 
     var buffer: MTLBuffer? {
         var matrix = simd_float3x3([Yp, Yp, Yp], [0.0, Cb_G, Cb_B], [Cr_R, Cr_G, 0.0])
-        let buffer = MetalRender.device.makeBuffer(bytes: &matrix, length: MemoryLayout<simd_float3x3>.size)
+        let buffer = MetalRender.device?.makeBuffer(bytes: &matrix, length: MemoryLayout<simd_float3x3>.size)
         buffer?.label = "colorConversionMatrix"
         return buffer
     }

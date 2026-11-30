@@ -1,10 +1,36 @@
 import AppKit
 import AVFoundation
 import AVKit
+import Combine
 import CoreImage
 import CoreMedia
 import Foundation
 import KSPlayer
+
+/// safeRoundedInt converts a fractional pixel size or sample rate to `Int`
+/// without ever trapping.
+///
+/// `Int(_:)` traps (SIGTRAP) when the value is NaN, infinite or outside the
+/// representable `Int` range, and AVFoundation happily reports
+/// `Double.infinity`/`Double.nan` in `naturalSize` and in stream descriptions
+/// while a stream is opening or after a broken live HLS playlist. A single
+/// non-finite thumbnail size used to crash the whole app, so every
+/// `Int(Double)` conversion on engine-reported geometry goes through here.
+func safeRoundedInt(_ value: Double) -> Int {
+    guard value.isFinite else { return 0 }
+    let rounded = value.rounded()
+    // The exact initializer rejects 2^63 while preserving its predecessor.
+    return Int(exactly: rounded) ?? (rounded.sign == .minus ? .min : .max)
+}
+
+/// safeInt64 converts an engine-reported bitrate/size to `Int64` without
+/// trapping: non-finite values become 0 and out-of-range values clamp to the
+/// representable `Int64` bounds.
+func safeInt64(_ value: Double) -> Int64 {
+    guard value.isFinite else { return 0 }
+    let truncated = value.rounded(.towardZero)
+    return Int64(exactly: truncated) ?? (truncated.sign == .minus ? .min : .max)
+}
 
 @MainActor
 public func makePlayer() -> any Player {
@@ -72,6 +98,33 @@ final class ApplePlayerView: NSView, Player {
     private var observedBitrateEMA: Double = 0
     private var airPlayPicker: AVRoutePickerView?
     private var pipPanel: PictureInPicturePanel?
+    /// Observes AVKit's PiP window while the snapshot timer is paused.
+    private var pipActiveCancellable: AnyCancellable?
+
+    private struct CachedTrackMetadata {
+        let playerID: ObjectIdentifier
+        let generation: UInt64
+        let videoCodec: String
+        let videoBitRate: Int64
+        let videoDynamicRange: DynamicRange?
+        let hasMeasuredFrameRate: Bool
+        let audioCodec: String
+        let audioChannels: Int
+        let audioSampleRate: Int
+        let audioLayout: String
+        let audioTracks: [TrackInfo]
+        let subtitleTracks: [TrackInfo]
+    }
+
+    private var attachedPlayerID: ObjectIdentifier?
+    private var trackCacheGeneration: UInt64 = 0
+    private var cachedTrackMetadata: CachedTrackMetadata?
+    private var lastEmittedSnapshot: PlayerSnapshot?
+
+    private func invalidateTrackCache() {
+        trackCacheGeneration &+= 1
+        cachedTrackMetadata = nil
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -133,14 +186,13 @@ final class ApplePlayerView: NSView, Player {
             throw ApplePlayerBridgeError.invalidURL(req.url)
         }
         let resolvedURL: URL
-        if trimmed.contains("://"), let parsed = URL(string: trimmed) {
-            resolvedURL = parsed
-        } else if trimmed.hasPrefix("/") {
-            resolvedURL = URL(fileURLWithPath: trimmed)
-        } else if let parsed = URL(string: trimmed) {
+        if trimmed.contains("://") {
+            guard let parsed = URL(string: trimmed) else {
+                throw ApplePlayerBridgeError.invalidURL(req.url)
+            }
             resolvedURL = parsed
         } else {
-            throw ApplePlayerBridgeError.invalidURL(req.url)
+            resolvedURL = URL(fileURLWithPath: trimmed)
         }
 
         teardownLayer(resetState: false)
@@ -166,6 +218,7 @@ final class ApplePlayerView: NSView, Player {
 
         let layer = KSPlayerLayer(url: resolvedURL, isAutoPlay: req.autoPlay, options: options, delegate: self)
         playerLayer = layer
+        bindAirPlayPickerPlayer()
         attachCurrentPlayerView()
         applyPlaybackSettings()
         applyQualityEnhance()
@@ -175,6 +228,7 @@ final class ApplePlayerView: NSView, Player {
 
     func play() {
         guard !closed, let layer = playerLayer else { return }
+        startPolling()
         layer.play()
         applyPlaybackSettings()
         if stateString == "paused" || stateString == "ready" || stateString == "idle" {
@@ -188,6 +242,9 @@ final class ApplePlayerView: NSView, Player {
         layer.pause()
         stateString = "paused"
         emitSnapshot()
+        if layer === playerLayer, stateString == "paused" {
+            stopPolling()
+        }
     }
 
     func stop() {
@@ -196,7 +253,7 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func seek(posSec: Double) {
-        guard !closed, let layer = playerLayer else { return }
+        guard !closed, posSec.isFinite, let layer = playerLayer else { return }
         let target = max(0, posSec)
         let shouldAutoPlay = (stateString == "playing" || stateString == "buffering")
         layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self] _ in
@@ -239,26 +296,34 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func selectAudioTrack(trackID: Int) {
-        guard let player = playerLayer?.player else { return }
+        // Tracks are read straight off the engine's own track list, which
+        // MEPlayerItem mutates on its FFmpeg open thread and which holds
+        // AVStream pointers that are freed when the item is torn down.
+        // Enumerating before readyToPlay can therefore race that mutation or
+        // dereference a freed AVStream*, so wait for the engine to settle.
+        guard !closed, let player = playerLayer?.player, player.isReadyToPlay else { return }
         let tracks = player.tracks(mediaType: .audio)
         if let target = tracks.first(where: { Int($0.trackID) == trackID }) {
             player.select(track: target)
+            invalidateTrackCache()
             emitSnapshot()
         }
     }
 
     func selectSubtitleTrack(trackID: Int) {
-        guard let player = playerLayer?.player else { return }
+        guard !closed, let player = playerLayer?.player, player.isReadyToPlay else { return }
         let tracks = player.tracks(mediaType: .subtitle)
         if trackID < 0 {
             for t in tracks {
                 t.isEnabled = false
             }
+            invalidateTrackCache()
             emitSnapshot()
             return
         }
         if let target = tracks.first(where: { Int($0.trackID) == trackID }) {
             player.select(track: target)
+            invalidateTrackCache()
             emitSnapshot()
         }
     }
@@ -368,6 +433,12 @@ final class ApplePlayerView: NSView, Player {
             airPlayPicker = created
             picker = created
         }
+        // Without an owning player the picker cannot route anything: KSPlayer
+        // paints through AVSampleBufferDisplayLayer for its FFmpeg engine, so
+        // only the full AVPlayer engine can hand AirPlay video a real
+        // AVQueuePlayer. Rebind on every show because the engine may have
+        // fallen back since the picker was created.
+        bindAirPlayPickerPlayer()
         if picker.superview !== contentView {
             picker.removeFromSuperview()
             contentView.addSubview(picker)
@@ -383,6 +454,16 @@ final class ApplePlayerView: NSView, Player {
         if let button = findButton(in: picker) {
             button.performClick(nil)
         }
+    }
+
+    /// bindAirPlayPickerPlayer points the route picker at the current engine's
+    /// AVQueuePlayer so the cast button can actually route the AVPlayer stream.
+    private func bindAirPlayPickerPlayer() {
+        guard let picker = airPlayPicker else { return }
+        // AVRoutePickerView.player is a *strong* reference: leaving a stale
+        // player bound would keep a torn-down AVQueuePlayer (and its decoder,
+        // network and its 64-packet buffer) alive for the app's lifetime.
+        picker.player = (playerLayer?.player as? KSAVPlayer)?.player
     }
 
     func setChromeHidden(hidden: Bool) {
@@ -477,6 +558,9 @@ final class ApplePlayerView: NSView, Player {
         }
         chromeHidden = false
         listeners.removeAll()
+        pipActiveCancellable?.cancel()
+        pipActiveCancellable = nil
+        airPlayPicker?.player = nil
         airPlayPicker?.removeFromSuperview()
         airPlayPicker = nil
         teardownLayer(resetState: true)
@@ -485,16 +569,29 @@ final class ApplePlayerView: NSView, Player {
     // MARK: - Helpers
 
     private func buildOptions(req: OpenRequest, url: URL) -> KSOptions {
-        let options = KSOptions()
+        let options = ApplePlaybackOptions(preferredDPI: req.preferredDPI)
         options.automaticWindowResize = false
         options.registerRemoteControll = false
         options.hardwareDecode = req.hardwareDecode
         options.isSecondOpen = req.secondOpen
+        if req.secondOpen, !url.isFileURL {
+            // 38+ Mbps 4K HEVC live streams carry ~5 MB/s and 1.5-2.5 s GOPs.
+            // FFmpeg's avformat_find_stream_info exits early as soon as SPS/PPS
+            // and audio parameters are parsed (typically 0.4-1.5 s), so giving
+            // a 16 MB / 3.0 s ceiling avoids mid-GOP 0x0 / 0 fps fallback while
+            // keeping fast streams snappy. Leave AVFMT_FLAG_NOBUFFER off so
+            // probed packets immediately seed the decoder buffer.
+            options.probesize = 16_000_000
+            options.maxAnalyzeDuration = 3_000_000
+            options.nobuffer = false
+            options.formatContextOptions["scan_all_pmts"] = 0
+        }
         options.autoDeInterlace = req.autoDeinterlace
         // yadif mode 1 emits one frame per field (double rate); mode 0 keeps
         // the source frame rate. Honor the user's 反交错 2x setting instead of
         // always using the library default.
-        KSOptions.yadifMode = req.deinterlaceDoubleRate ? 1 : 0
+        options.deinterlaceMode = req.deinterlaceDoubleRate ? 1 : 0
+        options.forceAVSync = req.forceAVSync
         // Subtitles are rendered by the app's own Go overlay: do not let
         // KSPlayer auto-pick an embedded subtitle or decode every text track.
         options.autoSelectEmbedSubtitle = false
@@ -503,41 +600,45 @@ final class ApplePlayerView: NSView, Player {
         options.canStartPictureInPictureAutomaticallyFromInline = false
 
         let minBuf = req.miniBufferSec > 0 ? req.miniBufferSec : 0.8
-        options.preferredForwardBufferDuration = max(0.2, min(minBuf, 10.0))
-        options.maxBufferDuration = max(options.preferredForwardBufferDuration * 4.0, 8.0)
+        options.preferredForwardBufferDuration = max(0.2, min(minBuf, 30.0))
+        // Keep KSPlayer's 30 s default max buffer ceiling (resume watermark at 15 s)
+        // so 10-second live HLS segments never starve the decoder between fetches.
+        options.maxBufferDuration = max(options.preferredForwardBufferDuration * 6.0, 30.0)
 
-        let ua = req.userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !ua.isEmpty {
-            options.userAgent = ua
+        let headers = KSHTTPHeaderSanitizer.playbackHeaders(req.headers, userAgent: req.userAgent, referer: req.referer)
+        if let userAgent = headers["User-Agent"] {
+            options.userAgent = userAgent
         }
-        let referer = req.referer.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !referer.isEmpty {
-            options.referer = referer
-        }
-        var extraHeaders = req.headers
-        if !ua.isEmpty && extraHeaders["User-Agent"] == nil {
-            extraHeaders["User-Agent"] = ua
-        }
-        if !referer.isEmpty && extraHeaders["Referer"] == nil {
-            extraHeaders["Referer"] = referer
-        }
-        if !extraHeaders.isEmpty {
-            options.appendHeader(extraHeaders)
-        }
-
+        options.referer = headers["Referer"]
+        options.appendHeader(headers)
         // Fast, resilient live-stream FFmpeg demuxer & network options.
+        // Give live HTTP/HLS segment reads at least 15 s of rw_timeout headroom
+        // so slow multi-hop 302 redirects and 10 s CDN segments do not spuriously
+        // abort with ETIMEDOUT; retry transient 5xx CDN hiccups while preserving
+        // fast-fail on permanent 404/403/401 responses.
         let scheme = url.scheme?.lowercased() ?? ""
+        let timeoutSec = req.timeoutSec > 0 ? req.timeoutSec : 10
+        let httpReadTimeoutSec = max(timeoutSec, 15)
+        let httpTimeoutUS = min(Int64(httpReadTimeoutSec), Int64.max / 1_000_000) * 1_000_000
+        let rtspTimeoutUS = min(Int64(timeoutSec), Int64.max / 1_000_000) * 1_000_000
         if scheme == "http" || scheme == "https" {
             options.formatContextOptions["reconnect"] = 1
             options.formatContextOptions["reconnect_streamed"] = 1
             options.formatContextOptions["reconnect_on_network_error"] = 1
+            options.formatContextOptions["reconnect_on_http_error"] = "5xx"
             options.formatContextOptions["reconnect_delay_max"] = 2
-            options.formatContextOptions["rw_timeout"] = 10_000_000
+            options.formatContextOptions["rw_timeout"] = httpTimeoutUS
+            // A 2 MB TCP receive buffer gives ~420 ms of kernel headroom at
+            // 38 Mbps 4K so LAN udpxy / multicast relays do not stall on TCP
+            // backpressure during brief Wi-Fi jitter.
+            options.formatContextOptions["recv_buffer_size"] = 2_097_152
         } else if scheme == "rtsp" || scheme == "rtsps" {
             if req.rtspOverTCP {
                 options.formatContextOptions["rtsp_transport"] = "tcp"
             }
-            options.formatContextOptions["stimeout"] = 10_000_000
+            // FFmpeg 6+ uses "timeout" for RTSP. Keep stimeout for older demuxers.
+            options.formatContextOptions["stimeout"] = rtspTimeoutUS
+            options.formatContextOptions["timeout"] = rtspTimeoutUS
         }
 
         switch req.engine.lowercased() {
@@ -593,7 +694,7 @@ final class ApplePlayerView: NSView, Player {
            let events = avPlayer.player.currentItem?.errorLog()?.events,
            let last = events.last
         {
-            if last.errorStatusCode > 0 {
+            if (400 ... 599).contains(last.errorStatusCode) {
                 httpStatus = Int(last.errorStatusCode)
             }
             append(last.errorComment)
@@ -634,11 +735,16 @@ final class ApplePlayerView: NSView, Player {
     /// "HTTP error 403", "status=410").
     private static func httpStatus(in text: String) -> Int {
         let lower = text.lowercased()
-        for marker in ["http error ", "server returned ", "status=", "status: ", "status "] {
+        for marker in ["http error ", "http ", "server returned ", "status=", "status: ", "status "] {
             var searchRange = lower.startIndex ..< lower.endIndex
             while let range = lower.range(of: marker, range: searchRange) {
-                let digits = lower[range.upperBound...].prefix(3)
-                if digits.count == 3, let code = Int(digits), (400 ... 599).contains(code) {
+                let rest = lower[range.upperBound...]
+                let digits = rest.prefix(3)
+                let afterDigits = rest.dropFirst(3).first
+                if digits.count == 3,
+                   afterDigits.map({ !$0.isNumber }) ?? true,
+                   let code = Int(digits), (400 ... 599).contains(code)
+                {
                     return code
                 }
                 searchRange = range.upperBound ..< lower.endIndex
@@ -654,18 +760,38 @@ final class ApplePlayerView: NSView, Player {
         for sub in videoHostView.subviews {
             sub.removeFromSuperview()
         }
-        guard let view = playerLayer?.player.view else { return }
-        view.translatesAutoresizingMaskIntoConstraints = false
+        observePipState()
+        guard let player = playerLayer?.player else {
+            attachedPlayerID = nil
+            return
+        }
+        attachedPlayerID = ObjectIdentifier(player as AnyObject)
+        guard let view = player.view else { return }
+        // Autoresizing mask avoids running the AutoLayout constraint solver on
+        // every pixel of live macOS window resize (60-120 Hz).
+        view.translatesAutoresizingMaskIntoConstraints = true
+        view.autoresizingMask = [.width, .height]
         view.frame = videoHostView.bounds
         videoHostView.addSubview(view)
-        NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: videoHostView.topAnchor),
-            view.leadingAnchor.constraint(equalTo: videoHostView.leadingAnchor),
-            view.bottomAnchor.constraint(equalTo: videoHostView.bottomAnchor),
-            view.trailingAnchor.constraint(equalTo: videoHostView.trailingAnchor),
-        ])
         applyAspectMode()
         layoutVideoHost()
+    }
+
+    /// AVKit completes a PiP start or stop asynchronously. Observe its window
+    /// state so paused playback reports the completed transition.
+    private func observePipState() {
+        pipActiveCancellable?.cancel()
+        pipActiveCancellable = nil
+        guard let controller = (playerLayer?.player as? KSAVPlayer)?.pipController else { return }
+        pipActiveCancellable = controller.publisher(for: \.isPictureInPictureActive, options: [.new])
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak controller] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let controller, self.playerLayer?.player.pipController === controller else { return }
+                    self.emitSnapshot()
+                }
+            }
     }
 
     private func applyPlaybackSettings() {
@@ -687,26 +813,34 @@ final class ApplePlayerView: NSView, Player {
 
     private func applyAspectMode() {
         guard let player = playerLayer?.player else { return }
+        let desiredMode: UIViewContentMode
         if pipPanel != nil {
-            player.contentMode = .scaleAspectFill
-            return
-        }
-        switch aspectMode {
-        case 2: // cover / fill
-            player.contentMode = .scaleAspectFill
-        case 1, 3: // 16:9 or 4:3 forced frame box
-            player.contentMode = .scaleToFill
-        default: // 0 = auto / contain; absorb tiny <=2% H.264 macroblock padding (e.g. 960x544 / 1920x1088)
-            let b = videoHostView.bounds
-            let ns = player.naturalSize
-            if b.width > 0, b.height > 0, ns.width > 0, ns.height > 0 {
-                let viewRatio = b.width / b.height
-                let videoRatio = ns.width / ns.height
-                let diff = abs(viewRatio - videoRatio) / max(viewRatio, videoRatio)
-                player.contentMode = (diff <= 0.025) ? .scaleAspectFill : .scaleAspectFit
-            } else {
-                player.contentMode = .scaleAspectFit
+            desiredMode = .scaleAspectFill
+        } else {
+            switch aspectMode {
+            case 2: // cover / fill
+                desiredMode = .scaleAspectFill
+            case 1, 3: // 16:9 or 4:3 forced frame box
+                desiredMode = .scaleToFill
+            default: // 0 = auto / contain; absorb tiny <=2% H.264 macroblock padding (e.g. 960x544 / 1920x1088)
+                let b = videoHostView.bounds
+                // naturalSize is backed by AVStream fields that MEPlayerItem is
+                // still filling in on its open thread until readyToPlay: reading
+                // it early races that write and can yield garbage or infinity.
+                // Contain is the correct pre-ready mode anyway.
+                let ns = player.isReadyToPlay ? player.naturalSize : .zero
+                if b.width > 0, b.height > 0, ns.width.isFinite, ns.height.isFinite, ns.width > 0, ns.height > 0 {
+                    let viewRatio = b.width / b.height
+                    let videoRatio = ns.width / ns.height
+                    let diff = abs(viewRatio - videoRatio) / max(viewRatio, videoRatio)
+                    desiredMode = (diff <= 0.025) ? .scaleAspectFill : .scaleAspectFit
+                } else {
+                    desiredMode = .scaleAspectFit
+                }
             }
+        }
+        if player.contentMode != desiredMode {
+            player.contentMode = desiredMode
         }
     }
 
@@ -715,37 +849,42 @@ final class ApplePlayerView: NSView, Player {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let b = bounds
-        guard b.width > 0, b.height > 0 else {
-            videoHostView.frame = b
-            return
-        }
-        let targetAspect: CGFloat?
-        switch aspectMode {
-        case 1:
-            targetAspect = 16.0 / 9.0
-        case 3:
-            targetAspect = 4.0 / 3.0
-        default:
-            targetAspect = nil
-        }
-        if let ratio = targetAspect {
-            var w = b.width
-            var h = w / ratio
-            if h > b.height {
-                h = b.height
-                w = h * ratio
+        let targetFrame: CGRect
+        if b.width > 0, b.height > 0 {
+            let targetAspect: CGFloat?
+            switch aspectMode {
+            case 1:
+                targetAspect = 16.0 / 9.0
+            case 3:
+                targetAspect = 4.0 / 3.0
+            default:
+                targetAspect = nil
             }
-            videoHostView.frame = CGRect(
-                x: (b.width - w) * 0.5,
-                y: (b.height - h) * 0.5,
-                width: w,
-                height: h
-            )
+            if let ratio = targetAspect {
+                var w = b.width
+                var h = w / ratio
+                if h > b.height {
+                    h = b.height
+                    w = h * ratio
+                }
+                targetFrame = CGRect(
+                    x: (b.width - w) * 0.5,
+                    y: (b.height - h) * 0.5,
+                    width: w,
+                    height: h
+                )
+            } else {
+                targetFrame = b
+            }
         } else {
-            videoHostView.frame = b
+            targetFrame = b
         }
-        videoHostView.needsLayout = true
-        videoHostView.layoutSubtreeIfNeeded()
+        if videoHostView.frame != targetFrame {
+            videoHostView.frame = targetFrame
+        }
+        if let view = playerLayer?.player.view, view.superview === videoHostView, view.frame != videoHostView.bounds {
+            view.frame = videoHostView.bounds
+        }
         applyAspectMode()
     }
 
@@ -773,27 +912,47 @@ final class ApplePlayerView: NSView, Player {
     }
 
     private func startPolling() {
-        pollTimer?.invalidate()
+        guard pollTimer == nil else { return }
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.emitSnapshot()
+                self?.emitSnapshot(fromTimer: true)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
 
-    private func teardownLayer(resetState: Bool) {
+    private func stopPolling() {
         pollTimer?.invalidate()
         pollTimer = nil
-        pipPanel?.close()
+    }
+
+    private func teardownLayer(resetState: Bool) {
+        stopPolling()
+        pipActiveCancellable?.cancel()
+        pipActiveCancellable = nil
+        airPlayPicker?.player = nil
+        // Detach the panel before closing it: its dismiss callback would
+        // otherwise run finishPanelPiP and emit a stale snapshot for the layer
+        // that is being torn down.
+        if let panel = pipPanel {
+            pipPanel = nil
+            panel.videoView.removeFromSuperview()
+            panel.close()
+        }
         if let layer = playerLayer {
             layer.delegate = nil
+            layer.player.delegate = nil
+            // FFmpeg interrupts the old input and closes it on its demux queue.
+            // Keep the view and playback controls on the main thread.
             layer.stop()
             layer.player.view?.removeFromSuperview()
         }
         playerLayer = nil
         currentOptions = nil
+        attachedPlayerID = nil
+        invalidateTrackCache()
+        lastEmittedSnapshot = nil
         for sub in videoHostView.subviews {
             sub.removeFromSuperview()
         }
@@ -838,15 +997,57 @@ final class ApplePlayerView: NSView, Player {
         }
 
         let player = layer.player
+        let playerID = ObjectIdentifier(player as AnyObject)
         let isAV = player is KSAVPlayer
         let engineName = isAV ? "avplayer" : "ksplayer"
 
+        // The FFmpeg-backed MEPlayerItem mutates its track list on its own open
+        // thread; enumerating tracks from the 4Hz snapshot poll while it does can
+        // race that mutation. Only read tracks once the player is ready to play.
+        let readyToPlay = player.isReadyToPlay
+        let videoTracks = readyToPlay ? player.tracks(mediaType: .video) : []
+        let activeVideo = videoTracks.first(where: { $0.isEnabled }) ?? videoTracks.first
+        let nominal = Double(activeVideo?.nominalFrameRate ?? 0)
+
         let pos = player.currentPlaybackTime.isFinite ? max(0, player.currentPlaybackTime) : currentPosition
-        let dur = player.duration.isFinite ? max(0, player.duration) : currentDuration
-        let natural = player.naturalSize
-        var width = Int(natural.width.rounded())
-        var height = Int(natural.height.rounded())
-        var fps = Double(player.nominalFrameRate)
+        // duration/naturalSize are only meaningful once the engine has parsed
+        // the stream: before that MEPlayerItem reads them off AVStream fields it
+        // is still filling in on its open thread, and a live HLS rendition can
+        // report infinity. Keep the last known values until readyToPlay.
+        let dur: Double
+        let natural: CGSize
+        if readyToPlay {
+            let reportedDuration = player.duration
+            dur = reportedDuration.isFinite ? max(0, reportedDuration) : currentDuration
+            let size = player.naturalSize
+            natural = size.width.isFinite && size.height.isFinite ? size : .zero
+        } else {
+            dur = currentDuration
+            natural = .zero
+        }
+        var width = safeRoundedInt(natural.width)
+        var height = safeRoundedInt(natural.height)
+        // The FFmpeg engine fixes naturalSize when the stream opens; prefer the
+        // dimensions of the frame on screen so mid-stream resolution changes
+        // (adaptive HLS, live re-encodes) reach Go.
+        if readyToPlay, let pb = (player as? KSMEPlayer)?.videoOutput?.pixelBuffer, pb.width > 0, pb.height > 0 {
+            var liveWidth = Double(pb.width)
+            var liveHeight = Double(pb.height)
+            let sar = pb.aspectRatio
+            if sar.width > 0, sar.height > 0, sar.width != sar.height {
+                liveWidth = liveWidth * Double(sar.width) / Double(sar.height)
+            }
+            // naturalSize is already rotated for 90/270° streams; frames are not.
+            if let trackSize = activeVideo?.naturalSize, trackSize.width > 0, trackSize.height > 0,
+               abs(natural.width - trackSize.height) < 1, abs(natural.height - trackSize.width) < 1,
+               abs(trackSize.width - trackSize.height) >= 1
+            {
+                swap(&liveWidth, &liveHeight)
+            }
+            width = safeRoundedInt(liveWidth)
+            height = safeRoundedInt(liveHeight)
+        }
+        var fps = nominal
         var fpsMeasured = false
         var bitrateBps: Int64 = 0
         var bytesRead: Int64 = 0
@@ -857,8 +1058,10 @@ final class ApplePlayerView: NSView, Player {
         var audioSampleRate = 0
         var audioLayout = ""
         var dynamicRange = ""
+        var mappedAudioTracks: [TrackInfo] = []
+        var mappedSubtitleTracks: [TrackInfo] = []
 
-        if let info = player.dynamicInfo {
+        if readyToPlay, let info = player.dynamicInfo {
             bytesRead = info.bytesRead
             // The FFmpeg-backed engine measures video and audio separately.
             // Only report a sum once the video track has measured something:
@@ -868,7 +1071,6 @@ final class ApplePlayerView: NSView, Player {
             if measuredVideo > 0 {
                 bitrateBps = measuredVideo + Int64(max(0, info.audioBitrate))
             }
-            let nominal = Double(player.nominalFrameRate)
             let measuredFPS = info.displayFPS
             // Accept a measured display rate only inside a plausible band
             // around the container's declared rate: stale pre-pause counts and
@@ -891,109 +1093,175 @@ final class ApplePlayerView: NSView, Player {
             // the player picked; observedBitrate is a noisy short-term
             // average, so it is only an EMA-smoothed fallback when AVFoundation
             // has not indicated anything yet (e.g. right after opening).
-            if logEvent.indicatedBitrate > 0 {
-                bitrateBps = Int64(logEvent.indicatedBitrate)
-            } else if logEvent.observedBitrate > 0 {
-                observedBitrateEMA = observedBitrateEMA > 0
-                    ? observedBitrateEMA * 0.7 + logEvent.observedBitrate * 0.3
-                    : logEvent.observedBitrate
-                bitrateBps = Int64(observedBitrateEMA)
+            // Both can be `Double.infinity` (unbounded peak bitrate / a stalled
+            // segment counter), which would trap `Int64(_:)` and, worse, latch
+            // the EMA to infinity so every later snapshot traps too.
+            let indicated = logEvent.indicatedBitrate
+            let observed = logEvent.observedBitrate
+            if indicated.isFinite, indicated > 0 {
+                bitrateBps = safeInt64(indicated)
+            } else if observed.isFinite, observed > 0 {
+                let smoothed = observedBitrateEMA.isFinite && observedBitrateEMA > 0
+                    ? observedBitrateEMA * 0.7 + observed * 0.3
+                    : observed
+                observedBitrateEMA = smoothed.isFinite ? smoothed : 0
+                bitrateBps = safeInt64(observedBitrateEMA)
             }
         }
 
-        // The FFmpeg-backed MEPlayerItem mutates its track list on its own open
-        // thread; enumerating tracks from the 4Hz snapshot poll while it does can
-        // race that mutation. Only read tracks once the player is ready to play.
-        let readyToPlay = player.isReadyToPlay
-
-        let videoTracks = readyToPlay ? player.tracks(mediaType: .video) : []
-        if let activeVideo = videoTracks.first(where: { $0.isEnabled }) ?? videoTracks.first {
-            if let ff = activeVideo as? FFmpegAssetTrack {
-                videoCodec = ff.codecName
+        if readyToPlay {
+            let meta: CachedTrackMetadata
+            if let existing = cachedTrackMetadata, existing.playerID == playerID, existing.generation == trackCacheGeneration {
+                meta = existing
             } else {
-                videoCodec = fourCCToCodecName(activeVideo.codecType)
-            }
-            if width <= 0 || height <= 0 {
-                let s = activeVideo.naturalSize
-                width = Int(s.width.rounded())
-                height = Int(s.height.rounded())
-            }
-            if fps <= 0 && activeVideo.nominalFrameRate > 0 {
-                fps = Double(activeVideo.nominalFrameRate)
-            }
-            if !fpsMeasured, let ff = activeVideo as? FFmpegAssetTrack, !ff.hasMeasuredFrameRate {
-                // The container declared no frame rate (0/0) and KSPlayer paced
-                // at a 24 fps guess: report 0 so Go keeps the real ffprobe rate
-                // instead of showing the fabricated 24.
-                fps = 0
-            }
-            if bitrateBps <= 0 && activeVideo.bitRate > 0 {
-                bitrateBps = activeVideo.bitRate
-            }
-            if let range = activeVideo.dynamicRange {
-                dynamicRange = range.description
-            }
-        }
-
-        let rawAudioTracks = readyToPlay ? player.tracks(mediaType: .audio) : []
-        let mappedAudioTracks: [TrackInfo] = rawAudioTracks.map { track in
-            var codec = ""
-            var ch = 0
-            var sr = 0
-            var layout = ""
-            if let ff = track as? FFmpegAssetTrack {
-                codec = ff.codecName
-                if let desc = ff.audioDescriptor {
-                    sr = Int(desc.sampleRate)
-                    ch = Int(desc.audioFormat.channelCount)
-                    layout = channelLayoutLabel(channels: ch)
+                var resolvedVideoCodec = ""
+                var resolvedVideoBitRate: Int64 = 0
+                var resolvedVideoDynamicRange: DynamicRange?
+                var resolvedHasMeasuredFrameRate = true
+                if let activeVideo {
+                    if let ff = activeVideo as? FFmpegAssetTrack {
+                        resolvedVideoCodec = ff.codecName
+                        resolvedHasMeasuredFrameRate = ff.hasMeasuredFrameRate
+                    } else {
+                        resolvedVideoCodec = fourCCToCodecName(activeVideo.codecType)
+                    }
+                    resolvedVideoBitRate = activeVideo.bitRate
+                    resolvedVideoDynamicRange = activeVideo.dynamicRange
                 }
-            } else {
-                codec = fourCCToCodecName(track.codecType)
-                if let asbd = track.audioStreamBasicDescription {
-                    sr = Int(asbd.mSampleRate.rounded())
-                    ch = Int(asbd.mChannelsPerFrame)
-                    layout = channelLayoutLabel(channels: ch)
-                }
-            }
-            if track.isEnabled || audioCodec.isEmpty {
-                audioCodec = codec
-                if ch > 0 { audioChannels = ch }
-                if sr > 0 { audioSampleRate = sr }
-                if !layout.isEmpty { audioLayout = layout }
-            }
-            let displayName = track.name.isEmpty ? (track.language ?? track.languageCode ?? codec) : track.name
-            return TrackInfo(
-                id: Int(track.trackID),
-                name: displayName,
-                language: track.languageCode ?? "",
-                codec: codec,
-                channels: ch,
-                sampleRate: sr,
-                channelLayout: layout,
-                selected: track.isEnabled
-            )
-        }
 
-        let rawSubtitleTracks = readyToPlay ? player.tracks(mediaType: .subtitle) : []
-        let mappedSubtitleTracks: [TrackInfo] = rawSubtitleTracks.map { track in
-            let codec: String
-            if let ff = track as? FFmpegAssetTrack {
-                codec = ff.codecName
-            } else {
-                codec = fourCCToCodecName(track.codecType)
+                var resolvedAudioCodec = ""
+                var resolvedAudioChannels = 0
+                var resolvedAudioSampleRate = 0
+                var resolvedAudioLayout = ""
+                let rawAudioTracks = player.tracks(mediaType: .audio)
+                let builtAudioTracks: [TrackInfo] = rawAudioTracks.map { track in
+                    var codec = ""
+                    var ch = 0
+                    var sr = 0
+                    var layout = ""
+                    if let ff = track as? FFmpegAssetTrack {
+                        codec = ff.codecName
+                        if let desc = ff.audioDescriptor {
+                            sr = Int(desc.sampleRate)
+                            ch = Int(desc.audioFormat.channelCount)
+                            layout = channelLayoutLabel(channels: ch)
+                        }
+                    } else {
+                        codec = fourCCToCodecName(track.codecType)
+                        if let asbd = track.audioStreamBasicDescription {
+                            sr = safeRoundedInt(asbd.mSampleRate)
+                            ch = Int(asbd.mChannelsPerFrame)
+                            layout = channelLayoutLabel(channels: ch)
+                        }
+                    }
+                    if track.isEnabled || resolvedAudioCodec.isEmpty {
+                        resolvedAudioCodec = codec
+                        if ch > 0 { resolvedAudioChannels = ch }
+                        if sr > 0 { resolvedAudioSampleRate = sr }
+                        if !layout.isEmpty { resolvedAudioLayout = layout }
+                    }
+                    let displayName = track.name.isEmpty ? (track.language ?? track.languageCode ?? codec) : track.name
+                    return TrackInfo(
+                        id: Int(track.trackID),
+                        name: displayName,
+                        language: track.languageCode ?? "",
+                        codec: codec,
+                        channels: ch,
+                        sampleRate: sr,
+                        channelLayout: layout,
+                        selected: track.isEnabled
+                    )
+                }
+
+                let rawSubtitleTracks = player.tracks(mediaType: .subtitle)
+                let builtSubtitleTracks: [TrackInfo] = rawSubtitleTracks.map { track in
+                    let codec: String
+                    if let ff = track as? FFmpegAssetTrack {
+                        codec = ff.codecName
+                    } else {
+                        codec = fourCCToCodecName(track.codecType)
+                    }
+                    let displayName = track.name.isEmpty ? (track.language ?? track.languageCode ?? "Subtitle \(track.trackID)") : track.name
+                    return TrackInfo(
+                        id: Int(track.trackID),
+                        name: displayName,
+                        language: track.languageCode ?? "",
+                        codec: codec,
+                        channels: 0,
+                        sampleRate: 0,
+                        channelLayout: "",
+                        selected: track.isEnabled
+                    )
+                }
+
+                meta = CachedTrackMetadata(
+                    playerID: playerID,
+                    generation: trackCacheGeneration,
+                    videoCodec: resolvedVideoCodec,
+                    videoBitRate: resolvedVideoBitRate,
+                    videoDynamicRange: resolvedVideoDynamicRange,
+                    hasMeasuredFrameRate: resolvedHasMeasuredFrameRate,
+                    audioCodec: resolvedAudioCodec,
+                    audioChannels: resolvedAudioChannels,
+                    audioSampleRate: resolvedAudioSampleRate,
+                    audioLayout: resolvedAudioLayout,
+                    audioTracks: builtAudioTracks,
+                    subtitleTracks: builtSubtitleTracks
+                )
+                cachedTrackMetadata = meta
             }
-            let displayName = track.name.isEmpty ? (track.language ?? track.languageCode ?? "Subtitle \(track.trackID)") : track.name
-            return TrackInfo(
-                id: Int(track.trackID),
-                name: displayName,
-                language: track.languageCode ?? "",
-                codec: codec,
-                channels: 0,
-                sampleRate: 0,
-                channelLayout: "",
-                selected: track.isEnabled
-            )
+
+            if let activeVideo {
+                videoCodec = meta.videoCodec
+                if width <= 0 || height <= 0 {
+                    let s = activeVideo.naturalSize
+                    width = safeRoundedInt(s.width)
+                    height = safeRoundedInt(s.height)
+                }
+                if (width <= 0 || height <= 0),
+                   let pb = (player as? KSMEPlayer)?.videoOutput?.pixelBuffer,
+                   pb.width > 0, pb.height > 0
+                {
+                    width = pb.width
+                    height = pb.height
+                }
+                if fps <= 0 && activeVideo.nominalFrameRate > 0 {
+                    fps = Double(activeVideo.nominalFrameRate)
+                }
+                if !fpsMeasured, !meta.hasMeasuredFrameRate {
+                    // When joining a live MPEG-TS stream mid-GOP, avformat may not
+                    // have an avg_frame_rate yet; prefer KSPlayer's live measured
+                    // displayFPS once frames are rendering, otherwise report 0 so
+                    // Go does not display the fabricated 24 fps pacing guess.
+                    if let measured = player.dynamicInfo?.displayFPS, measured >= 1.0, measured <= 240.0 {
+                        fps = measured
+                    } else {
+                        fps = 0
+                    }
+                }
+                if bitrateBps <= 0 && meta.videoBitRate > 0 {
+                    bitrateBps = meta.videoBitRate
+                }
+                var range = meta.videoDynamicRange
+                // HDR Vivid can first appear in decoded frame side data.
+                if range != .dolbyVision,
+                   let transfer = (player as? KSMEPlayer)?.videoOutput?.pixelBuffer?.transferFunction
+                {
+                    if transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG {
+                        range = .hlg
+                    } else if transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
+                        range = .hdr10
+                    }
+                }
+                dynamicRange = range?.description ?? ""
+            }
+
+            audioCodec = meta.audioCodec
+            audioChannels = meta.audioChannels
+            audioSampleRate = meta.audioSampleRate
+            audioLayout = meta.audioLayout
+            mappedAudioTracks = meta.audioTracks
+            mappedSubtitleTracks = meta.subtitleTracks
         }
 
         let pipSupported: Bool
@@ -1025,7 +1293,11 @@ final class ApplePlayerView: NSView, Player {
             audioChannels: audioChannels,
             audioSampleRate: audioSampleRate,
             audioLayout: audioLayout,
-            hardwareDecode: currentOptions?.hardwareDecode ?? true,
+            // currentOptions is only populated for the engine the request built;
+            // after an engine fallback the live player may not match it, so read
+            // it only once the engine is up, and fall back to the requested
+            // value while opening or after a failed open.
+            hardwareDecode: isAV || (readyToPlay ? (currentOptions?.hardwareDecode ?? true) : (currentRequest?.hardwareDecode ?? true)),
             piPActive: pipActive,
             piPSupported: pipSupported,
             audioTracks: mappedAudioTracks,
@@ -1035,9 +1307,13 @@ final class ApplePlayerView: NSView, Player {
         )
     }
 
-    private func emitSnapshot() {
+    private func emitSnapshot(fromTimer: Bool = false) {
         guard !closed, !listeners.isEmpty else { return }
         let snap = buildSnapshot()
+        if fromTimer, ["paused", "idle", "ended", "failed"].contains(stateString), snap == lastEmittedSnapshot {
+            return
+        }
+        lastEmittedSnapshot = snap
         // A listener may subscribe again or close the player, which changes
         // or clears listeners: iterate a copy and stop once closed.
         for fn in Array(listeners.values) {
@@ -1105,6 +1381,39 @@ final class ApplePlayerView: NSView, Player {
     }
 }
 
+private final class ApplePlaybackOptions: KSOptions {
+    private let prefersLowBitRate: Bool?
+
+    init(preferredDPI: String) {
+        switch preferredDPI.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "流畅优先", "low":
+            prefersLowBitRate = true
+        case "高清优先", "high":
+            prefersLowBitRate = false
+        default:
+            prefersLowBitRate = nil
+        }
+        super.init()
+        if let prefersLowBitRate {
+            videoAdaptable = false
+            // AVPlayer uses zero for an unrestricted peak rate.
+            preferredPeakBitRate = prefersLowBitRate ? 1_000_000 : 0
+        }
+    }
+
+    override func videoFrameMaxCount(fps: Float, naturalSize: CGSize, isLive: Bool) -> UInt8 {
+        isLive ? 12 : super.videoFrameMaxCount(fps: fps, naturalSize: naturalSize, isLive: isLive)
+    }
+
+    override func wantedVideo(tracks: [MediaPlayerTrack]) -> Int? {
+        guard let prefersLowBitRate, formatName == "hls" else { return nil }
+        let variants = tracks.indices.filter { tracks[$0].bitRate > 0 }
+        return variants.min { lhs, rhs in
+            prefersLowBitRate ? tracks[lhs].bitRate < tracks[rhs].bitRate : tracks[lhs].bitRate > tracks[rhs].bitRate
+        }
+    }
+}
+
 extension ApplePlayerView: KSPlayerLayerDelegate {
     func player(layer: KSPlayerLayer, state: KSPlayerState) {
         guard layer === playerLayer else { return }
@@ -1112,9 +1421,22 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             pipPanel.close()
         }
         // If KSPlayerLayer fell back to secondPlayerType, re-apply settings & view wiring.
-        if pipPanel == nil, let view = layer.player.view, view.superview !== videoHostView {
+        let currentPlayerID = ObjectIdentifier(layer.player as AnyObject)
+        if attachedPlayerID != currentPlayerID {
+            invalidateTrackCache()
+            // The route picker retains the previous AVQueuePlayer until rebound.
+            bindAirPlayPickerPlayer()
+            if pipPanel == nil {
+                attachCurrentPlayerView()
+            } else {
+                attachedPlayerID = currentPlayerID
+                observePipState()
+            }
+            applyPlaybackSettings()
+        } else if pipPanel == nil, let view = layer.player.view, view.superview !== videoHostView {
             attachCurrentPlayerView()
             applyPlaybackSettings()
+            bindAirPlayPickerPlayer()
         }
         pipPanel?.updatePlayback(isPlaying: layer.player.isPlaying)
         switch state {
@@ -1124,6 +1446,7 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "loading"
         case .readyToPlay:
             stateString = "ready"
+            invalidateTrackCache()
             applyPlaybackSettings()
         case .buffering:
             stateString = "buffering"
@@ -1136,9 +1459,24 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
         case .playedToTheEnd:
             stateString = "ended"
         case .error:
+            // player(layer:finish:) owns the failure snapshot: it carries the
+            // described error and HTTP status. Emitting here would publish
+            // "failed" with an empty error first.
             stateString = "failed"
+            return
+        }
+        switch state {
+        case .readyToPlay, .buffering, .bufferFinished:
+            startPolling()
+        default:
+            break
         }
         emitSnapshot()
+        if layer === playerLayer,
+           (state == .paused && stateString == "paused") || (state == .playedToTheEnd && stateString == "ended")
+        {
+            stopPolling()
+        }
     }
 
     func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
@@ -1159,6 +1497,9 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "ended"
         }
         emitSnapshot()
+        if layer === playerLayer, stateString == (error == nil ? "ended" : "failed") {
+            stopPolling()
+        }
     }
 
     func player(layer: KSPlayerLayer, bufferedCount: Int, consumeTime: TimeInterval) {

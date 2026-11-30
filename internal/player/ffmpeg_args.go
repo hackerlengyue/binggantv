@@ -8,25 +8,21 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
-	"kankan/internal/source"
+	"binggantv/internal/source"
 )
 
-// sanitizeHeaderValue strips the bytes that could terminate or corrupt a header
-// line (CR, LF, NUL) and then verifies the remainder is a legal HTTP header field
-// value. Callers must drop the value (or fall back to a default) when ok is false:
-// values that still contain other control bytes are never forwarded into
-// FFmpeg's -headers/-user_agent arguments or a raw RTSP request line.
+// sanitizeHeaderValue validates the original field value before trimming HTTP
+// whitespace so a line terminator or NUL always rejects the field.
 func sanitizeHeaderValue(raw string) (string, bool) {
-	v := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(raw))
-	if !httpguts.ValidHeaderFieldValue(v) {
+	if !httpguts.ValidHeaderFieldValue(raw) {
 		return "", false
 	}
-	return v, true
+	return strings.Trim(raw, " \t"), true
 }
 
 // sanitizeHeaderName trims and validates an HTTP header field name.
 func sanitizeHeaderName(raw string) (string, bool) {
-	name := strings.TrimSpace(raw)
+	name := strings.Trim(raw, " \t")
 	if !httpguts.ValidHeaderFieldName(name) {
 		return "", false
 	}
@@ -43,10 +39,62 @@ func sanitizedUserAgent(raw string) string {
 	return ua
 }
 
+// ffmpegForbiddenHeaders are hop-by-hop and message-framing headers. They must
+// never reach FFmpeg's -headers argument: forwarding Connection,
+// Transfer-Encoding, Content-Length or Proxy-Authorization lets playlist
+// metadata reconfigure how FFmpeg frames its own HTTP request, and Host would
+// let a channel entry redirect the request to another virtual host.
+var ffmpegForbiddenHeaders = map[string]struct{}{
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"proxy-authorization": {},
+	"proxy-authenticate":  {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+	"host":                {},
+}
+
+// isForbiddenFFmpegHeader reports whether name must be dropped from the
+// -headers block. name is expected to be lowercase.
+func isForbiddenFFmpegHeader(name string) bool {
+	_, forbidden := ffmpegForbiddenHeaders[name]
+	return forbidden
+}
+
+// ffmpegRemoteProtocols is the -protocol_whitelist for a remote media input. It
+// includes the network protocols IPTV playback needs, including the TLS and
+// crypto layers used by encrypted HTTPS HLS.
+const ffmpegRemoteProtocols = "http,https,tls,tcp,udp,rtp,rtsp,rtsps,rtmp,rtmps,srt,mms,mmsh,mmst,httpproxy,crypto"
+
+// ffmpegLocalProtocols is the -protocol_whitelist for an explicitly permitted
+// local file: FFmpeg may open that file, and nothing else.
+const ffmpegLocalProtocols = "file,pipe"
+
+// ffmpegProtocolWhitelistFor picks the -protocol_whitelist value for an input.
+// A local file may only use file access. A remote input is limited to network
+// protocols; when the relay itself wraps the URL in FFmpeg's cache: protocol
+// (tail-moov MP4), cache is added because the wrapper is ours, and the wrapped
+// URL stays subject to the same remote-only list.
+func ffmpegProtocolWhitelistFor(input string, cacheInput bool) string {
+	if isLocalRelayInput(strings.TrimSpace(input)) {
+		return ffmpegLocalProtocols
+	}
+	if cacheInput {
+		return ffmpegRemoteProtocols + ",cache"
+	}
+	return ffmpegRemoteProtocols
+}
+
 // writeFFmpegHeaderBlock appends sanitized NAME: value lines for FFmpeg's
 // -headers argument. Invalid names and values are dropped instead of being
 // written, which blocks CRLF/control-byte header injection from playlist
-// metadata and user configuration.
+// metadata and user configuration. Hop-by-hop and message-framing headers are
+// dropped as well: they describe the hop FFmpeg itself builds, so a channel
+// entry must not be able to set them.
 func writeFFmpegHeaderBlock(b *strings.Builder, referer string, headers map[string]string, skipRange bool) {
 	hasReferer := false
 	if ref, ok := sanitizeHeaderValue(referer); ok && ref != "" {
@@ -61,7 +109,8 @@ func writeFFmpegHeaderBlock(b *strings.Builder, referer string, headers map[stri
 		switch lk := strings.ToLower(name); {
 		case lk == "user-agent",
 			lk == "referer" && hasReferer,
-			lk == "range" && skipRange:
+			lk == "range" && skipRange,
+			isForbiddenFFmpegHeader(lk):
 			continue
 		}
 		if val, ok := sanitizeHeaderValue(v); ok {
@@ -81,7 +130,8 @@ func applyMulticastFCCParams(rawURL string) string {
 	}
 	q := u.Query()
 	if !q.Has("fifo_size") {
-		q.Set("fifo_size", "5000000")
+		// FFmpeg counts 188-byte packets, so 85,000 packets take about 15 MiB.
+		q.Set("fifo_size", "85000")
 	}
 	if !q.Has("overrun_nonfatal") {
 		q.Set("overrun_nonfatal", "1")
@@ -104,6 +154,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	isMulticast := strings.HasPrefix(lowerURL, "udp://") || strings.HasPrefix(lowerURL, "rtp://")
 
 	effInput, _ := normalizeFFmpegInput(ffmpegInput)
+	opts.cacheHTTPInput = opts.cacheHTTPInput && isHTTP && isHTTPRelayInput(effInput)
 	fflags := "+genpts+discardcorrupt"
 	if isMulticast && opts.OptimizeMulticast {
 		effInput = applyMulticastFCCParams(effInput)
@@ -152,7 +203,14 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			args = append(args, "-headers", hdrBuf.String())
 		}
 	}
-	args = append(args, "-i", effInput)
+	// With useProxyUpstream the loopback proxy is the HTTP client: it owns the
+	// origin's User-Agent and every origin-scoped header (Authorization, Cookie,
+	// X-Api-Key, Referer, ...). Nothing credential-bearing may appear in argv,
+	// because FFmpeg would send it to the local proxy and replay it on redirects.
+	// The demuxer's protocol allowlist is passed before -i so neither the input
+	// nor a playlist it loads can reach a local-file, concat, subfile or data
+	// demuxer. cache is permitted only when this relay added the wrapper itself.
+	args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(ffmpegInput, opts.cacheHTTPInput), "-i", effInput)
 
 	if audioInput := trimRemoteRelayInput(opts.FusionAudioURL); audioInput != "" {
 		if opts.FusionAudioOffsetMs != 0 {
@@ -164,7 +222,8 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			args = append(args, "-rtsp_transport", "tcp")
 		}
 		audioInput, _ = normalizeFFmpegInput(audioInput)
-		args = append(args, "-i", audioInput, "-map", "0:v:0", "-map", fmt.Sprintf("1:a:%d", max(0, opts.AudioTrackIndex)))
+		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
+			"-i", audioInput, "-map", "0:v:0", "-map", fmt.Sprintf("1:a:%d", max(0, opts.AudioTrackIndex)))
 	} else if opts.ExplicitAudioTrack || opts.AudioTrackIndex > 0 {
 		// Split Fusion audio sources may have no video stream.
 		args = append(args, "-map", "0:v:0?", "-map", fmt.Sprintf("0:a:%d?", max(0, opts.AudioTrackIndex)))

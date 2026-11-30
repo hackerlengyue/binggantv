@@ -48,7 +48,6 @@ private final class NonAnimatingPlayerLayer: AVPlayerLayer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         super.layoutSublayers()
-        Self.disableRecursively(self)
         CATransaction.commit()
     }
 }
@@ -169,6 +168,8 @@ public class KSAVPlayer {
     private var loopCountObservation: NSKeyValueObservation?
     private var loopStatusObservation: NSKeyValueObservation?
     private var mediaPlayerTracks = [AVMediaPlayerTrack]()
+    private var stateBeforeSeek = MediaPlaybackState.idle
+    private var seekGeneration = 0
     private var error: Error? {
         didSet {
             if let error {
@@ -295,14 +296,20 @@ public class KSAVPlayer {
         urlAsset = AVURLAsset(url: url, options: options.avOptions)
         self.options = options
         itemObservation = player.observe(\.currentItem) { [weak self] player, _ in
-            guard let self else { return }
-            self.observer(playerItem: player.currentItem)
+            let item = player.currentItem
+            runOnMainThread { [weak self] in
+                guard let self else { return }
+                self.observer(playerItem: item)
+            }
         }
         // The system PiP window (and Control Center) drive AVQueuePlayer
         // directly. Mirror that back into playbackState so KSPlayerLayer's
         // state, and the snapshot Go reads, follow a pause/play from PiP.
         timeControlObservation = player.observe(\.timeControlStatus) { [weak self] player, _ in
-            guard let self else { return }
+            // Only the main-thread hop below captures self (weakly): a strong
+            // capture here would keep the player alive inside a KVO callout
+            // racing deinit.
+            guard self != nil else { return }
             let status = player.timeControlStatus
             // KVO can fire on any thread; playbackState drives MainActor
             // delegates, so settle the change on the main thread.
@@ -326,20 +333,56 @@ public class KSAVPlayer {
             }
         }
     }
+
+    deinit {
+        // deinit is nonisolated: invalidate directly instead of calling the
+        // main-actor helper. NSKeyValueObservation.invalidate is thread-safe.
+        itemObservation?.invalidate()
+        timeControlObservation?.invalidate()
+        statusObservation?.invalidate()
+        loadedTimeRangesObservation?.invalidate()
+        bufferEmptyObservation?.invalidate()
+        likelyToKeepUpObservation?.invalidate()
+        bufferFullObservation?.invalidate()
+        loopCountObservation?.invalidate()
+        loopStatusObservation?.invalidate()
+        playerLooper?.disableLooping()
+        cancellable?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
 }
 
 extension KSAVPlayer {
     public var player: AVQueuePlayer { playerView.player }
     public var playerLayer: AVPlayerLayer { playerView.playerLayer }
-    @objc private func moviePlayDidEnd(notification _: Notification) {
-        if !options.isLoopPlay {
-            playbackState = .finished
+    @objc private func moviePlayDidEnd(notification: Notification) {
+        // AVFoundation may post on a background thread; playbackState drives
+        // MainActor delegates.
+        let item = notification.object as AnyObject?
+        runOnMainThread { [weak self] in
+            guard let self, !self.options.isLoopPlay else { return }
+            if let item, item !== self.player.currentItem {
+                return
+            }
+            self.playbackState = .finished
         }
     }
 
     @objc private func playerItemFailedToPlayToEndTime(notification: Notification) {
+        let item = notification.object as AnyObject?
+        let userInfo = notification.userInfo
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            if let item, item !== self.player.currentItem {
+                return
+            }
+            self.handleFailedToPlayToEndTime(userInfo: userInfo)
+        }
+    }
+
+    private func handleFailedToPlayToEndTime(userInfo: [AnyHashable: Any]?) {
         var playError: Error?
-        if let userInfo = notification.userInfo {
+        if let userInfo {
             if let error = userInfo["error"] as? Error {
                 playError = error
             } else if let error = userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError {
@@ -362,6 +405,13 @@ extension KSAVPlayer {
             }
             if let playableVideo {
                 naturalSize = playableVideo.naturalSize
+            } else if !mediaPlayerTracks.contains(where: { $0.mediaType == .video }),
+                      mediaPlayerTracks.contains(where: { $0.mediaType == .audio && $0.isPlayable })
+            {
+                // Audio-only stream (radio, audio HLS): nothing to show, but
+                // perfectly playable. Unplayable video still errors so the
+                // layer can fall back to the FFmpeg engine.
+                naturalSize = .zero
             } else {
                 error = NSError(errorCode: .videoTracksUnplayable)
                 return
@@ -411,17 +461,23 @@ extension KSAVPlayer {
             playerLooper?.disableLooping()
             guard let playerItem else {
                 playerLooper = nil
+                player.removeAllItems()
                 return
             }
             playerLooper = AVPlayerLooper(player: player, templateItem: playerItem)
             loopCountObservation = playerLooper?.observe(\.loopCount) { [weak self] playerLooper, _ in
-                guard let self else { return }
-                self.delegate?.playBack(player: self, loopCount: playerLooper.loopCount)
+                let loopCount = playerLooper.loopCount
+                runOnMainThread { [weak self] in
+                    guard let self else { return }
+                    self.delegate?.playBack(player: self, loopCount: loopCount)
+                }
             }
             loopStatusObservation = playerLooper?.observe(\.status) { [weak self] playerLooper, _ in
-                guard let self else { return }
-                if playerLooper.status == .failed {
-                    self.error = playerLooper.error
+                guard playerLooper.status == .failed else { return }
+                let loopError = playerLooper.error
+                runOnMainThread { [weak self] in
+                    guard let self, self.playerLooper === playerLooper else { return }
+                    self.error = loopError
                 }
             }
         } else {
@@ -429,9 +485,30 @@ extension KSAVPlayer {
         }
     }
 
+    /// Drops every per-item observation synchronously, so nothing from the
+    /// old item can reach the delegate after shutdown()/deinit.
+    private func removeItemObservers() {
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+        statusObservation?.invalidate()
+        statusObservation = nil
+        loadedTimeRangesObservation?.invalidate()
+        loadedTimeRangesObservation = nil
+        bufferEmptyObservation?.invalidate()
+        bufferEmptyObservation = nil
+        likelyToKeepUpObservation?.invalidate()
+        likelyToKeepUpObservation = nil
+        bufferFullObservation?.invalidate()
+        bufferFullObservation = nil
+        loopCountObservation?.invalidate()
+        loopCountObservation = nil
+        loopStatusObservation?.invalidate()
+        loopStatusObservation = nil
+    }
+
     private func observer(playerItem: AVPlayerItem?) {
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
         statusObservation?.invalidate()
         loadedTimeRangesObservation?.invalidate()
         bufferEmptyObservation?.invalidate()
@@ -441,22 +518,28 @@ extension KSAVPlayer {
         NotificationCenter.default.addObserver(self, selector: #selector(moviePlayDidEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
         NotificationCenter.default.addObserver(self, selector: #selector(playerItemFailedToPlayToEndTime), name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
         statusObservation = playerItem.observe(\.status) { [weak self] item, _ in
-            guard let self else { return }
-            self.updateStatus(item: item)
+            runOnMainThread { [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                self.updateStatus(item: item)
+            }
         }
         loadedTimeRangesObservation = playerItem.observe(\.loadedTimeRanges) { [weak self] item, _ in
-            guard let self else { return }
-            // 计算缓冲进度
-            self.updatePlayableDuration(item: item)
+            runOnMainThread { [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                // 计算缓冲进度
+                self.updatePlayableDuration(item: item)
+            }
         }
 
-        let changeHandler: (AVPlayerItem, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] _, _ in
-            guard let self else { return }
-            // 在主线程更新进度
-            if playerItem.isPlaybackBufferEmpty {
-                self.loadState = .loading
-            } else if playerItem.isPlaybackLikelyToKeepUp || playerItem.isPlaybackBufferFull {
-                self.loadState = .playable
+        let changeHandler: (AVPlayerItem, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] item, _ in
+            runOnMainThread { [weak self] in
+                guard let self, self.player.currentItem === item else { return }
+                // 在主线程更新进度
+                if item.isPlaybackBufferEmpty {
+                    self.loadState = .loading
+                } else if item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull {
+                    self.loadState = .playable
+                }
             }
         }
         bufferEmptyObservation = playerItem.observe(\.isPlaybackBufferEmpty, changeHandler: changeHandler)
@@ -505,6 +588,14 @@ extension KSAVPlayer: MediaPlayerProtocol {
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
         let time = max(time, 0)
         shouldSeekTo = time
+        if playbackState != .seeking {
+            // Restoring `.finished` would re-fire finish(); a sought-back
+            // ended item is paused until play() is called.
+            stateBeforeSeek = playbackState == .finished ? .paused : playbackState
+        }
+        seekGeneration &+= 1
+        let generation = seekGeneration
+        let restoreState = stateBeforeSeek
         playbackState = .seeking
         runOnMainThread { [weak self] in
             self?.bufferingProgress = 0
@@ -512,9 +603,20 @@ extension KSAVPlayer: MediaPlayerProtocol {
         let tolerance: CMTime = options.isAccurateSeek ? .zero : .positiveInfinity
         player.seek(to: CMTime(seconds: time), toleranceBefore: tolerance, toleranceAfter: tolerance) {
             [weak self] finished in
-            guard let self else { return }
-            self.shouldSeekTo = 0
-            completion(finished)
+            runOnMainThread { [weak self] in
+                guard let self else { return }
+                // A superseded seek reports finished == false; only the latest
+                // one may settle the state. Never leave the player in .seeking.
+                guard generation == self.seekGeneration else {
+                    completion(finished)
+                    return
+                }
+                self.shouldSeekTo = 0
+                if self.playbackState == .seeking {
+                    self.playbackState = restoreState
+                }
+                completion(finished)
+            }
         }
     }
 
@@ -525,6 +627,13 @@ extension KSAVPlayer: MediaPlayerProtocol {
             guard let self else { return }
             self.bufferingProgress = 0
             let playerItem = AVPlayerItem(asset: self.urlAsset)
+            if let peakBitRate = self.options.preferredPeakBitRate {
+                playerItem.preferredPeakBitRate = peakBitRate
+            }
+            playerItem.preferredForwardBufferDuration = self.options.preferredForwardBufferDuration
+            // AVPlayer uses a shared A/V timebase. Wait for the item to have
+            // sufficient media data before advancing it in forced sync mode.
+            self.player.automaticallyWaitsToMinimizeStalling = self.options.forceAVSync
             self.options.openTime = CACurrentMediaTime()
             self.replaceCurrentItem(playerItem: playerItem)
             self.player.actionAtItemEnd = .pause
@@ -547,7 +656,11 @@ extension KSAVPlayer: MediaPlayerProtocol {
         isReadyToPlay = false
         playbackState = .stopped
         loadState = .idle
+        mediaPlayerTracks.removeAll()
         urlAsset.cancelLoading()
+        // Detach synchronously: the currentItem KVO hop that would otherwise
+        // remove these runs later on the main queue.
+        removeItemObservers()
         replaceCurrentItem(playerItem: nil)
     }
 
@@ -589,7 +702,10 @@ extension KSAVPlayer: MediaPlayerProtocol {
     }
 
     public func tracks(mediaType: AVFoundation.AVMediaType) -> [MediaPlayerTrack] {
-        player.currentItem?.tracks.filter { $0.assetTrack?.mediaType == mediaType }.map { AVMediaPlayerTrack(track: $0) } ?? []
+        if !mediaPlayerTracks.isEmpty {
+            return mediaPlayerTracks.filter { $0.mediaType == mediaType }
+        }
+        return player.currentItem?.tracks.filter { $0.assetTrack?.mediaType == mediaType }.map { AVMediaPlayerTrack(track: $0) } ?? []
     }
 
     public func select(track: some MediaPlayerTrack) {

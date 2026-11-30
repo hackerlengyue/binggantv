@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import os
 
 /// 这个是单生产者，多消费者的阻塞队列和单生产者，多消费者的阻塞环形队列。并且环形队列还要有排序的能力。
 /// 因为seek需要清空队列，所以导致他是多消费者。后续可以看下能不能改成单消费者的。
@@ -17,34 +18,90 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     private var tailIndex = UInt(0)
     private let expanding: Bool
     private let sorted: Bool
+    private let dropOldestWhenFull: Bool
     private var destroyed = false
+    private var flushGeneration: UInt = 0
+    private var waitingToPush = 0
     @inline(__always)
-    private var _count: Int { Int(tailIndex &- headIndex) }
-    @inline(__always)
+    private var _count: Int { Int(truncatingIfNeeded: tailIndex &- headIndex) }
+    /// Snapshot of `_count` published under `countLock` every time `headIndex`/`tailIndex`
+    /// change (always while `condition` is held). Readers on other threads never touch the
+    /// raw indices, so a torn read can no longer produce a negative difference that traps
+    /// when converted to `Int` on ARM64. A separate lightweight lock is used instead of
+    /// `condition` so `count` stays safe to call from inside `pop(where:)` predicates.
+    private let countLock: UnsafeMutablePointer<os_unfair_lock> = {
+        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+        return lock
+    }()
+
+    private var publishedCount = 0
     public var count: Int {
-//        condition.lock()
-//        defer { condition.unlock() }
-        Int(tailIndex &- headIndex)
+        os_unfair_lock_lock(countLock)
+        defer { os_unfair_lock_unlock(countLock) }
+        return publishedCount
+    }
+
+    /// Must be called with `condition` held after any index mutation.
+    @inline(__always)
+    private func publishCountLocked() {
+        let value = max(0, _count)
+        os_unfair_lock_lock(countLock)
+        publishedCount = value
+        os_unfair_lock_unlock(countLock)
     }
 
     public internal(set) var fps: Float = 24
     public private(set) var maxCount: Int
+
+    /// Hard ceiling on the backing array, 0 for unbounded growth. When the buffer
+    /// is full at this size, producers wait or evict according to the
+    /// configured overflow policy.
+    public let maxCapacity: Int
     private var mask: UInt
-    public init(initialCapacity: Int = 256, sorted: Bool = false, expanding: Bool = true) {
+    public init(initialCapacity: Int = 256, sorted: Bool = false, expanding: Bool = true, maxCapacity: Int = 0, dropOldestWhenFull: Bool = false) {
         self.expanding = expanding
         self.sorted = sorted
-        let capacity = initialCapacity.nextPowerOf2()
+        self.dropOldestWhenFull = dropOldestWhenFull
+        let capacity = Self.roundedCapacity(initialCapacity)
+        // The backing array uses a power-of-two mask and starts at capacity.
+        self.maxCapacity = maxCapacity > 0 ? max(capacity, Self.roundedCapacity(maxCapacity)) : 0
         _buffer = ContiguousArray<Item?>(repeating: nil, count: Int(capacity))
         maxCount = Int(capacity)
         mask = UInt(maxCount - 1)
         assert(_buffer.count == capacity)
     }
 
+    private static func roundedCapacity(_ capacity: Int) -> Int {
+        let largestPowerOfTwo = 1 << (Int.bitWidth - 2)
+        return min(max(1, capacity), largestPowerOfTwo).nextPowerOf2()
+    }
+
+    /// True once growth would exceed `maxCapacity`.
+    @inline(__always)
+    private var isGrowthCapped: Bool {
+        maxCapacity > 0 && maxCount >= maxCapacity
+    }
+
+    deinit {
+        countLock.deinitialize(count: 1)
+        countLock.deallocate()
+    }
+
     public func push(_ value: Item) {
+        push(value) { true }
+    }
+
+    func push(_ value: Item, whileValid: () -> Bool) {
         condition.lock()
         defer { condition.unlock() }
-        if destroyed {
-            return
+        let generation = flushGeneration
+        func isValid() -> Bool { flushGeneration == generation && whileValid() }
+        waitForSpace(whileValid: isValid)
+        guard !destroyed, isValid() else { return }
+        if dropOldestWhenFull, _count >= maxCount {
+            _buffer[Int(headIndex & mask)] = nil
+            headIndex &+= 1
         }
         if _buffer[Int(tailIndex & mask)] != nil {
             assertionFailure("value is not nil of headIndex: \(headIndex),tailIndex: \(tailIndex), bufferCount: \(_buffer.count), mask: \(mask)")
@@ -66,19 +123,34 @@ public class CircularBuffer<Item: ObjectQueueItem> {
             }
         }
         tailIndex &+= 1
-        if _count >= maxCount {
-            if expanding {
-                // No more room left for another append so grow the buffer now.
-                _doubleCapacity()
-            } else {
-                condition.wait()
-            }
-        } else {
-            // 只有数据了。就signal。因为有可能这是最后的数据了。
-            if _count == 1 {
-                condition.signal()
-            }
+        publishCountLocked()
+        if _count == 1 {
+            condition.broadcast()
         }
+        if _count >= maxCount, expanding, !isGrowthCapped {
+            _doubleCapacity()
+        } else if !expanding {
+            // Frame queues pace the decoder as soon as the last slot is filled.
+            waitForSpace(whileValid: isValid)
+        }
+    }
+
+    private func waitForSpace(whileValid: () -> Bool) {
+        guard !dropOldestWhenFull, !expanding || isGrowthCapped, _count >= maxCount else { return }
+        waitingToPush += 1
+        defer { waitingToPush -= 1 }
+        while !destroyed && _count >= maxCount && whileValid() {
+            condition.wait()
+        }
+    }
+
+    public func peek() -> Item? {
+        condition.lock()
+        defer { condition.unlock() }
+        if destroyed || headIndex == tailIndex {
+            return nil
+        }
+        return _buffer[Int(headIndex & mask)]
     }
 
     public func pop(wait: Bool = false, where predicate: ((Item, Int) -> Bool)? = nil) -> Item? {
@@ -107,8 +179,9 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         } else {
             headIndex &+= 1
             _buffer[index] = nil
-            if _count == maxCount >> 1 {
-                condition.signal()
+            publishCountLocked()
+            if waitingToPush > 0 && _count < maxCount {
+                condition.broadcast()
             }
             return item
         }
@@ -117,20 +190,27 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     public func search(where predicate: (Item) -> Bool) -> [Item] {
         condition.lock()
         defer { condition.unlock() }
-        var i = headIndex
+        var newHead = headIndex
         var result = [Item]()
-        while i < tailIndex {
+        for i in headIndex ..< tailIndex {
             if let item = _buffer[Int(i & mask)] {
                 if predicate(item) {
                     result.append(item)
-                    _buffer[Int(i & mask)] = nil
-                    headIndex = i + 1
+                    newHead = i + 1
                 }
             } else {
                 assertionFailure("value is nil of index: \(i) headIndex: \(headIndex), tailIndex: \(tailIndex), bufferCount: \(_buffer.count), mask: \(mask)")
-                return result
+                break
             }
-            i += 1
+        }
+        // Searching consumes through the last match, including older cues.
+        for i in headIndex ..< newHead {
+            _buffer[Int(i & mask)] = nil
+        }
+        headIndex = newHead
+        publishCountLocked()
+        if waitingToPush > 0 && _count < maxCount {
+            condition.broadcast()
         }
         return result
     }
@@ -138,16 +218,30 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     public func flush() {
         condition.lock()
         defer { condition.unlock() }
-        headIndex = 0
-        tailIndex = 0
-        _buffer.removeAll(keepingCapacity: !destroyed)
-        _buffer.append(contentsOf: ContiguousArray<Item?>(repeating: nil, count: destroyed ? 1 : maxCount))
+        flushLocked()
+    }
+
+    public func wake() {
+        condition.lock()
         condition.broadcast()
+        condition.unlock()
     }
 
     public func shutdown() {
+        condition.lock()
+        defer { condition.unlock() }
         destroyed = true
-        flush()
+        flushLocked()
+    }
+
+    private func flushLocked() {
+        flushGeneration &+= 1
+        headIndex = 0
+        tailIndex = 0
+        publishCountLocked()
+        _buffer.removeAll(keepingCapacity: !destroyed)
+        _buffer.append(contentsOf: ContiguousArray<Item?>(repeating: nil, count: destroyed ? 1 : maxCount))
+        condition.broadcast()
     }
 
     private func _doubleCapacity() {
@@ -168,6 +262,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         _buffer = newBacking
         maxCount = newCapacity
         mask = UInt(maxCount - 1)
+        publishCountLocked()
     }
 }
 

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -27,9 +28,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
-	"kankan/internal/netx"
-	"kankan/internal/source"
+	"golang.org/x/net/http/httpguts"
+
+	"binggantv/internal/netx"
+	"binggantv/internal/source"
+	"binggantv/internal/winproc"
 )
 
 // executablePathFn resolves the running executable's path. It is a package
@@ -43,7 +49,7 @@ var executablePathFn = os.Executable
 func bundledFFmpegPaths(exeDir string) []string {
 	names := []string{"ffmpeg"}
 	if runtime.GOOS == "windows" {
-		names = []string{"ffmpeg.exe", "ffmpeg"}
+		names = []string{"ffmpeg.exe"}
 	}
 	var out []string
 	for _, n := range names {
@@ -65,12 +71,16 @@ func bundledFFmpegPaths(exeDir string) []string {
 }
 
 // FindFFmpeg locates ffmpeg across explicit override, binaries bundled next to
-// the executable, PATH, and standard Homebrew/system folders.
+// the executable, PATH, and common installation folders.
 func FindFFmpeg(override string) string {
-	candidates := []string{override}
+	var bundled []string
 	if exe, err := executablePathFn(); err == nil && strings.TrimSpace(exe) != "" {
-		candidates = append(candidates, bundledFFmpegPaths(filepath.Dir(exe))...)
+		bundled = bundledFFmpegPaths(filepath.Dir(exe))
 	}
+	if runtime.GOOS == "windows" {
+		return winproc.FindMediaTool("ffmpeg", override, bundled...)
+	}
+	candidates := append([]string{override}, bundled...)
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
 		candidates = append(candidates, p)
 	}
@@ -141,8 +151,7 @@ const (
 	// retained tail when FFmpeg produced more than maxStderrBytes.
 	stderrTruncationMarker = "\n--- stderr truncated ---\n"
 	// diskCacheReconcileEvery bounds how many thumbnail commits may pass
-	// before the approximate on-disk cache counters are reconciled against a
-	// real directory scan. Over-budget commits reconcile immediately.
+	// before reconciling the on-disk cache index against external changes.
 	diskCacheReconcileEvery = 32
 	// maxWarmupWorkers bounds concurrent disk→memory thumbnail promotions so a
 	// large visible grid cannot spawn one goroutine per cached card.
@@ -192,19 +201,85 @@ func stripWindowsExtendedPrefix(p string) string {
 	return p
 }
 
+// previewFFmpegProtocol returns the token FFmpeg would treat as the protocol of
+// raw: the prefix before the first colon, excluding Windows drive letters.
+// FFmpeg also recognizes comma-decorated subfile options before the colon.
+// Keep those in the token so they cannot match the allowlist.
+//
+// A single-colon prefix that is not a URL ("pipe:0", "concat:a|b") is a
+// pseudo-protocol just as much as a "scheme://host" form is, which is the
+// distinction strings.Contains(raw, "://") could not make.
+func previewFFmpegProtocol(raw string) (string, bool) {
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return "", false
+	}
+	_, subfile := cutFoldedPrefix(raw, "subfile,")
+	if sep := strings.IndexAny(raw, `/\`); !subfile && sep >= 0 && sep < colon {
+		// A path separator precedes the colon: a relative path, an absolute
+		// POSIX path, or a UNC path, never a protocol.
+		return "", false
+	}
+	if colon == 1 && isASCIIAlpha(raw[0]) && !strings.HasPrefix(raw[2:], "//") {
+		// "C:" followed by a separator or a plain path is a drive letter;
+		// "c://host" is a one-letter URL scheme and stays a protocol token.
+		return "", false
+	}
+	return strings.ToLower(raw[:colon]), true
+}
+
+// cutFoldedPrefix splits a leading prefix off raw, comparing case-insensitively.
+func cutFoldedPrefix(raw, prefix string) (string, bool) {
+	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return "", false
+	}
+	return raw[len(prefix):], true
+}
+
+// isLocalMediaInput reports whether raw denotes a filesystem path or local file URL.
 func isLocalMediaInput(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsRune(raw, 0) {
 		return false
 	}
-	if isWindowsDrivePath(trimmed) || strings.HasPrefix(trimmed, `\\`) {
-		return true
+	scheme, hasScheme := previewFFmpegProtocol(trimmed)
+	if scheme == "file" {
+		_, err := previewLocalFileURLPath(raw)
+		return err == nil
 	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "file://") {
-		return true
+	return !hasScheme
+}
+
+// previewIsNetworkFilePath detects UNC and Windows device namespaces. Windows
+// accepts forward and backward slashes as separators in file paths.
+func previewIsNetworkFilePath(path string) bool {
+	return len(path) >= 2 && (path[0] == '/' || path[0] == '\\') && (path[1] == '/' || path[1] == '\\')
+}
+
+// previewMediaSchemes is the strict allowlist of top-level media transport
+// schemes a thumbnail grab accepts. It deliberately excludes FFmpeg's wrappers
+// and internal sub-protocols. previewRemoteProtocols separately permits the
+// layers FFmpeg needs to fetch media over those transports.
+var previewMediaSchemes = map[string]struct{}{
+	"http": {}, "https": {}, "rtsp": {}, "rtsps": {}, "rtmp": {}, "rtmps": {},
+	"rtp": {}, "udp": {}, "mms": {}, "mmsh": {}, "mmst": {}, "srt": {},
+}
+
+// errPreviewUnsupportedProtocol reports a top-level input naming an FFmpeg
+// protocol the thumbnail grab does not accept.
+var errPreviewUnsupportedProtocol = errors.New("媒体输入使用了不支持的 FFmpeg 协议")
+
+// previewFirstControlByte returns the index of the first ASCII control byte in
+// s, or -1. FFmpeg's protocol handlers build request lines from the raw URL and
+// interpreters (concat, subfile) parse it character by character, so every byte
+// below 0x20 and DEL must be refused rather than only CR/LF.
+func previewFirstControlByte(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] < ' ' || s[i] == 0x7f {
+			return i
+		}
 	}
-	return !strings.Contains(lower, "://")
+	return -1
 }
 
 func parseWindowsExtendedFileURL(rest, goos string) (string, bool) {
@@ -338,10 +413,15 @@ const (
 	// thumbnail accepted for decoding.
 	maxThumbFileBytes int64 = 32 << 20
 	// maxThumbDimension bounds a single decoded thumbnail edge.
-	maxThumbDimension = 8192
+	maxThumbDimension = 4096
 	// maxThumbPixels bounds width*height so a crafted image header cannot
-	// request a multi-gigabyte allocation inside image.Decode.
-	maxThumbPixels int64 = 32 << 20
+	// request a multi-gigabyte allocation inside image.Decode. Captured frames
+	// are scaled to 360px wide; this budget is for cache and logo fixtures.
+	maxThumbPixels int64 = 8 << 20
+	// maxMemoryThumbBytes bounds the estimated decoded size of every thumbnail
+	// held in memory, so cache pressure cannot follow the entry count alone: a
+	// handful of large cached images is evicted just like a hundred small ones.
+	maxMemoryThumbBytes int64 = 32 << 20
 	// maxResolutionEntries bounds the resolution-label cache by entry count.
 	maxResolutionEntries = 4 * maxMemoryThumbs
 	// maxThumbVersionEntries bounds the per-key version counter map that
@@ -389,28 +469,117 @@ func decodeBoundedThumb(raw []byte) (image.Image, error) {
 	return img, err
 }
 
-// validateFFmpegMediaInput rejects stream inputs FFmpeg could misinterpret.
-// FFmpeg consumes the token after -i as the input value even when it begins
-// with "-", but argv handling differs across builds and forks, so a leading
-// dash is rejected outright instead of trusted to be consumed as a filename.
-// NUL can never appear in an exec argument. CR/LF inside a scheme-bearing URL
-// smuggles control characters into FFmpeg's own protocol handlers (its HTTP
-// request line is built from the raw URL), so such URLs are refused; bare
-// local paths keep CR/LF because POSIX filenames may legally contain them.
+// validateFFmpegMediaInput checks whether target can be used as an FFmpeg input.
 func validateFFmpegMediaInput(target string) error {
+	_, err := previewNormalizedMediaInput(target)
+	return err
+}
+
+// previewNormalizedMediaInput prepares the exact argument passed to FFmpeg -i.
+// Controls are rejected in URLs and NUL is rejected in every input. Ordinary
+// local filenames can contain other control bytes on POSIX.
+func previewNormalizedMediaInput(target string) (string, error) {
 	if strings.TrimSpace(target) == "" {
-		return errors.New("媒体输入为空")
+		return "", errors.New("媒体输入为空")
 	}
 	if strings.HasPrefix(target, "-") {
-		return fmt.Errorf("拒绝以“-”开头的媒体输入（疑似 FFmpeg 选项）：%q", target)
+		return "", errors.New("拒绝以“-”开头的媒体输入（疑似 FFmpeg 选项）")
 	}
 	if strings.ContainsRune(target, 0) {
-		return errors.New("媒体输入包含 NUL 字符")
+		return "", errors.New("媒体输入包含 NUL 字符")
 	}
-	if strings.Contains(target, "://") && strings.ContainsAny(target, "\r\n") {
-		return fmt.Errorf("媒体地址包含换行符：%q", target)
+	scheme, hasScheme := previewFFmpegProtocol(target)
+	if !hasScheme {
+		return normalizeMediaInput(target), nil
 	}
-	return nil
+	if previewFirstControlByte(target) >= 0 {
+		return "", errors.New("媒体地址包含 ASCII 控制字符")
+	}
+	if scheme == "file" {
+		return previewLocalFileURLPath(target)
+	}
+	if _, ok := previewMediaSchemes[scheme]; !ok {
+		return "", fmt.Errorf("%w：%q", errPreviewUnsupportedProtocol, scheme+":")
+	}
+	if scheme == "http" || scheme == "https" {
+		if _, err := url.Parse(target); err != nil {
+			return "", fmt.Errorf("HTTP(S) 媒体地址格式无效：%w", err)
+		}
+	}
+	return target, nil
+}
+
+func previewLocalFileURLPath(raw string) (string, error) {
+	path, ok := fileURLToLocalPathForOS(raw, runtime.GOOS)
+	if !ok {
+		return "", errors.New("file: 媒体地址无法解析为本地路径")
+	}
+	// Decoding can expose escaped controls or a UNC path inside the URL path.
+	if previewFirstControlByte(raw) >= 0 || previewFirstControlByte(path) >= 0 {
+		return "", errors.New("媒体地址包含 ASCII 控制字符")
+	}
+	if previewIsNetworkFilePath(path) {
+		return "", errors.New("file: 预览地址必须指向本地文件")
+	}
+	return path, nil
+}
+
+// previewRemoteProtocols is the -protocol_whitelist for a remote thumbnail
+// source, including the TLS and crypto layers used by encrypted HTTPS HLS.
+const previewRemoteProtocols = "http,https,tls,tcp,udp,rtp,rtsp,rtsps,rtmp,rtmps,srt,mms,mmsh,mmst,httpproxy,crypto"
+
+// previewLocalProtocols is the -protocol_whitelist for local thumbnail sources.
+const previewLocalProtocols = "file,pipe"
+
+// previewProtocolWhitelistFor picks the -protocol_whitelist value for a grab.
+func previewProtocolWhitelistFor(isLocal bool) string {
+	if isLocal {
+		return previewLocalProtocols
+	}
+	return previewRemoteProtocols
+}
+
+// previewForbiddenHeaders are hop-by-hop and message-framing headers. They
+// describe the hop FFmpeg itself builds, so a channel entry or playlist
+// metadata must not be able to set them through the thumbnail request.
+var previewForbiddenHeaders = map[string]struct{}{
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"proxy-authorization": {},
+	"proxy-authenticate":  {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+	"host":                {},
+}
+
+// writePreviewHeaderBlock appends NAME: value lines for FFmpeg's -headers
+// argument. The request headers were already validated for control bytes by
+// ThumbnailRequest validation, but each name/value is re-checked here so the
+// argv construction site itself carries the invariant, and hop-by-hop or
+// framing headers are dropped.
+func writePreviewHeaderBlock(b *strings.Builder, headers map[string]string) {
+	if len(headers) == 0 {
+		return
+	}
+	keys := slices.Sorted(maps.Keys(headers))
+	for _, key := range keys {
+		name := strings.Trim(key, " \t")
+		if !httpguts.ValidHeaderFieldName(name) || strings.EqualFold(name, "user-agent") {
+			continue
+		}
+		if _, forbidden := previewForbiddenHeaders[strings.ToLower(name)]; forbidden {
+			continue
+		}
+		value := headers[key]
+		if !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		fmt.Fprintf(b, "%s: %s\r\n", name, strings.Trim(value, " \t"))
+	}
 }
 
 type cachedThumb struct {
@@ -483,12 +652,15 @@ type Manager struct {
 	// would deadlock against any held lock. Generation-atomic publication in
 	// storeDiskThumbIfCurrent is what keeps a pre-clear image out of m.thumbs,
 	// so delivery needs no barrier of its own.
-	concurrency   int
-	timeout       time.Duration
-	maxDiskFiles  int
-	maxDiskBytes  int64
-	thumbs        map[string]*cachedThumb
-	thumbVer      map[string]uint64
+	concurrency  int
+	timeout      time.Duration
+	maxDiskFiles int
+	maxDiskBytes int64
+	thumbs       map[string]*cachedThumb
+	// memThumbBytes tracks the estimated decoded size of every entry in
+	// thumbs so the in-memory cache is bounded by bytes as well as by count.
+	memThumbBytes int64
+	thumbVer      map[string]uint64 // keyed by the thumbnail basename
 	thumbVerEpoch uint64
 	capturedAt    map[string]time.Time
 	stale         map[string]struct{}
@@ -560,13 +732,17 @@ type Manager struct {
 	warmupQueue  []string
 	warmupActive int
 
-	// Approximate on-disk thumbnail cache totals, guarded by diskMu. They are
-	// updated incrementally on every commit and reconciled against a real
-	// directory scan only when a ceiling is exceeded or every
-	// diskCacheReconcileEvery commits.
-	diskFiles          int
+	// The eviction index contains regular managed files. Commits and
+	// evictions update it under diskMu, and periodic scans reconcile changes
+	// made by other processes.
+	diskEntries        map[string]diskThumbEntry
 	diskBytes          int64
 	diskSinceReconcile int
+}
+
+type diskThumbEntry struct {
+	size    int64
+	modTime time.Time
 }
 
 // resolvePreviewConcurrency maps the user-facing preview concurrency preference
@@ -638,6 +814,7 @@ func NewManager(cacheDir, ffmpegPath string, concurrency int, timeout time.Durat
 // immediately without spawning background disk I/O.
 func (m *Manager) startDiskIndex(freshCacheDir bool) {
 	if m.cacheDir == "" || freshCacheDir {
+		m.diskEntries = make(map[string]diskThumbEntry)
 		m.diskKeysReady.Store(true)
 		close(m.diskIndexDone)
 		return
@@ -703,6 +880,16 @@ func (m *Manager) installDiskIndexLocked(merge bool) bool {
 			return false
 		}
 
+		entries := make(map[string]diskThumbEntry, len(names))
+		var totalBytes int64
+		for name := range names {
+			info, err := os.Lstat(filepath.Join(m.cacheDir, name))
+			if err == nil && info.Mode().IsRegular() {
+				entries[name] = diskThumbEntry{size: info.Size(), modTime: info.ModTime()}
+				totalBytes += info.Size()
+			}
+		}
+
 		m.mu.Lock()
 		if m.gen != startGen || (m.runCtx != nil && m.runCtx.Err() != nil) {
 			m.mu.Unlock()
@@ -714,6 +901,7 @@ func (m *Manager) installDiskIndexLocked(merge bool) bool {
 		for name := range names {
 			m.diskKeys[name] = struct{}{}
 		}
+		m.diskEntries, m.diskBytes, m.diskSinceReconcile = entries, totalBytes, 0
 		m.diskKeysReady.Store(true)
 		m.mu.Unlock()
 		return true
@@ -1016,7 +1204,7 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 		m.diskMu.RUnlock()
 		return nil, false
 	}
-	snap := thumbDiskSnapshot{gen: m.gen, keyVer: m.thumbVer[key], epoch: m.thumbVerEpoch}
+	snap := thumbDiskSnapshot{gen: m.gen, keyVer: m.thumbVer[thumbDiskName(key)], epoch: m.thumbVerEpoch}
 	m.mu.Unlock()
 
 	p := m.diskPath(key)
@@ -1097,6 +1285,42 @@ func (m *Manager) IsThumbnailStale(key string, maxAge time.Duration) bool {
 	return time.Since(fi.ModTime()) > maxAge
 }
 
+// IsMemoryThumbnailStale reports whether key is already in the in-memory
+// thumbnail cache and, by the same rule IsThumbnailStale applies to memory
+// entries, stale. It is the render-path-safe companion to IsThumbnailStale:
+// everything happens under one m.mu acquisition and it never acquires diskMu,
+// never calls os.Stat and never decodes.
+//
+// That atomicity is the point. A caller that pairs GetMemoryThumbnail with
+// IsThumbnailStale takes two separate locks, and an LRU eviction in the window
+// between them makes IsThumbnailStale fall through to the disk branch and issue
+// a synchronous stat on the UI render thread. Here a key evicted from memory
+// reports false (nothing in memory to be stale) with no filesystem fallback, so
+// callers that only ever paint memory-resident thumbnails stay syscall-free.
+//
+// A key that exists only on disk reports false: asking about disk-backed
+// staleness is IsThumbnailStale's job and would cost a stat.
+func (m *Manager) IsMemoryThumbnailStale(key string, maxAge time.Duration) bool {
+	if m == nil || key == "" || maxAge <= 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, inMem := m.thumbs[key]; !inMem {
+		return false
+	}
+	if _, invalidated := m.stale[key]; invalidated {
+		return true
+	}
+	ts, hasTS := m.capturedAt[key]
+	if !hasTS || ts.IsZero() {
+		// An in-memory entry with no capture timestamp cannot be proven fresh;
+		// IsThumbnailStale treats it as stale and so do we.
+		return true
+	}
+	return time.Since(ts) > maxAge
+}
+
 // InvalidateThumbnails marks cached thumbnails for keys as stale without clearing currently
 // displayed bitmaps, and resets failure cooldowns so background refreshes run promptly.
 func (m *Manager) InvalidateThumbnails(keys []string) {
@@ -1156,7 +1380,7 @@ func readBoundedRegularFileWithInfo(path string, maxBytes int64) ([]byte, os.Fil
 	} else if !pre.Mode().IsRegular() {
 		return nil, nil, errFileNotRegular
 	}
-	f, err := os.Open(path)
+	f, err := openPreviewFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1253,47 +1477,35 @@ func sweepStaleTempFilesOlderThan(cacheDir string, maxAge time.Duration) {
 	}
 }
 
-// evictDiskCache enforces file-count and total-byte ceilings on cacheDir under
-// m.diskMu.Lock() so concurrent disk commits cannot race with eviction.
-func (m *Manager) evictDiskCache(cacheDir, keepBase string, maxFiles int, maxBytes int64) {
-	m.diskMu.Lock()
-	defer m.diskMu.Unlock()
-	_, _ = m.evictDiskCacheLocked(cacheDir, keepBase, maxFiles, maxBytes)
-}
+// noteDiskCommitLocked updates quota accounting after a thumbnail rename.
+// Caller must hold diskMu.
+func (m *Manager) noteDiskCommitLocked(path string, maxFiles int, maxBytes int64) {
+	name := filepath.Base(path)
+	needsSnapshot := m.diskEntries == nil
+	if m.diskEntries == nil {
+		m.diskEntries = make(map[string]diskThumbEntry)
+	}
+	m.diskBytes -= m.diskEntries[name].size
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode().IsRegular() {
+		m.diskEntries[name] = diskThumbEntry{size: info.Size(), modTime: info.ModTime()}
+		m.diskBytes += info.Size()
+	} else {
+		delete(m.diskEntries, name)
+		if os.IsNotExist(err) {
+			m.mu.Lock()
+			delete(m.diskKeys, name)
+			m.bumpThumbVerLocked(name)
+			m.mu.Unlock()
+		}
+	}
 
-// noteDiskCommitLocked accounts for a just-committed managed thumbnail of
-// addedBytes and enforces the cache ceilings. Counts are maintained
-// incrementally; a full cacheDir scan runs only when the totals come within
-// one reconciliation window of a ceiling, exceed one, or the commit counter
-// reaches diskCacheReconcileEvery — so a session that caches a few hundred of
-// a 1,000-file budget never pays the directory scan per commit.
-// Caller must hold m.diskMu.Lock() (and must NOT hold m.mu).
-func (m *Manager) noteDiskCommitLocked(cacheDir, keepBase string, addedBytes int64, maxFiles int, maxBytes int64) {
-	if cacheDir == "" {
-		return
-	}
-	if maxFiles <= 0 {
-		maxFiles = maxDiskCacheFiles
-	}
-	if maxBytes <= 0 {
-		maxBytes = maxDiskCacheBytes
-	}
-	if addedBytes > 0 {
-		m.diskBytes += addedBytes
-	}
-	m.diskFiles++
 	m.diskSinceReconcile++
-	fileHeadroom := int64(diskCacheReconcileEvery)
-	byteHeadroom := maxBytes / 8
-	nearCeiling := int64(m.diskFiles)+fileHeadroom > int64(maxFiles) ||
-		m.diskBytes > maxBytes-byteHeadroom
-	if !nearCeiling && m.diskSinceReconcile < diskCacheReconcileEvery {
-		return
+	if needsSnapshot || m.diskSinceReconcile >= diskCacheReconcileEvery {
+		m.diskSinceReconcile = 0
+		m.installDiskIndexLocked(false)
 	}
-	m.diskSinceReconcile = 0
-	files, bytes := m.evictDiskCacheLocked(cacheDir, keepBase, maxFiles, maxBytes)
-	m.diskFiles = files
-	m.diskBytes = bytes
+	m.evictDiskCacheLocked(name, maxFiles, maxBytes)
 }
 
 // addDiskKeyLocked records a newly committed thumbnail basename in the
@@ -1308,135 +1520,87 @@ func (m *Manager) addDiskKeyLocked(name string) {
 	m.diskKeys[name] = struct{}{}
 }
 
-// setDiskKeys replaces the disk-cache mirror with the given basenames and marks
-// it complete: the caller scanned the whole directory under diskMu, so misses
-// against this snapshot are authoritative for render-path lookups.
-func (m *Manager) setDiskKeys(names map[string]struct{}) {
-	if names == nil {
-		names = make(map[string]struct{})
-	}
-	m.mu.Lock()
-	m.diskKeys = names
-	m.mu.Unlock()
-	m.diskKeysReady.Store(true)
-}
-
-// evictDiskCacheLocked enforces file-count and total-byte ceilings on cacheDir
-// by removing the oldest regular managed thumbnail files (by ModTime), skipping
-// keepBase (the just-committed thumbnail) and any non-managed files. It also
-// refreshes the in-memory disk-cache mirror from the scan and returns the
-// surviving managed file count and total bytes so the caller can update its
-// approximate counters. Caller must hold m.diskMu.Lock() (and must NOT hold
-// m.mu).
-func (m *Manager) evictDiskCacheLocked(cacheDir, keepBase string, maxFiles int, maxBytes int64) (int, int64) {
-	if cacheDir == "" {
-		return 0, 0
-	}
+// evictDiskCacheLocked removes the oldest indexed thumbnails until the
+// cache meets both ceilings, protecting the just-committed thumbnail.
+func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes int64) {
 	if maxFiles <= 0 {
 		maxFiles = maxDiskCacheFiles
 	}
 	if maxBytes <= 0 {
 		maxBytes = maxDiskCacheBytes
 	}
+	if len(m.diskEntries) <= maxFiles && m.diskBytes <= maxBytes {
+		return
+	}
 
-	entries, err := os.ReadDir(cacheDir)
-	if err != nil {
-		return m.diskFiles, m.diskBytes
-	}
-	type diskThumbEntry struct {
-		name    string
-		size    int64
-		modTime time.Time
-	}
-	managed := make(map[string]struct{}, len(entries))
-	candidates := make([]diskThumbEntry, 0, len(entries))
-	var totalBytes int64
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !isManagedThumbFileName(name) {
-			continue
+	candidates := make([]string, 0, len(m.diskEntries))
+	for name := range m.diskEntries {
+		if name != keepBase {
+			candidates = append(candidates, name)
 		}
-		managed[name] = struct{}{}
-		fi, infoErr := e.Info()
-		if infoErr != nil || !fi.Mode().IsRegular() {
-			continue
-		}
-		candidates = append(candidates, diskThumbEntry{
-			name:    name,
-			size:    fi.Size(),
-			modTime: fi.ModTime(),
-		})
-		totalBytes += fi.Size()
-	}
-	totalFiles := len(candidates)
-	if totalFiles <= maxFiles && totalBytes <= maxBytes {
-		m.setDiskKeys(managed)
-		return totalFiles, totalBytes
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].modTime.Equal(candidates[j].modTime) {
-			return candidates[i].modTime.Before(candidates[j].modTime)
+		left, right := candidates[i], candidates[j]
+		a, b := m.diskEntries[left].modTime, m.diskEntries[right].modTime
+		if !a.Equal(b) {
+			return a.Before(b)
 		}
-		return candidates[i].name < candidates[j].name
+		return left < right
 	})
-	for _, c := range candidates {
-		if totalFiles <= maxFiles && totalBytes <= maxBytes {
+	for _, name := range candidates {
+		if len(m.diskEntries) <= maxFiles && m.diskBytes <= maxBytes {
 			break
 		}
-		if c.name == keepBase {
-			continue
+		path := filepath.Join(m.cacheDir, name)
+		// An external process may have replaced this entry since the scan.
+		// Check only eviction candidates and leave non-regular files alone.
+		info, err := os.Lstat(path)
+		if err == nil && info.Mode().IsRegular() {
+			err = os.Remove(path)
 		}
-		if rmErr := os.Remove(filepath.Join(cacheDir, c.name)); rmErr == nil || os.IsNotExist(rmErr) {
-			totalFiles--
-			totalBytes -= c.size
-			delete(managed, c.name)
+		if err == nil || os.IsNotExist(err) {
+			m.diskBytes -= m.diskEntries[name].size
+			delete(m.diskEntries, name)
+			m.mu.Lock()
+			delete(m.diskKeys, name)
+			m.bumpThumbVerLocked(name)
+			m.mu.Unlock()
 		}
 	}
-	m.setDiskKeys(managed)
-	return totalFiles, totalBytes
 }
 
 func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
 	m.mu.Lock()
-	var committedBase, cacheDir string
+	var committedPath string
 	var maxFiles int
 	var maxBytes int64
 	if path != "" && m.cacheDir != "" && strings.HasPrefix(filepath.Base(path), ".tmp-") {
 		dest := m.diskPath(key)
 		if err := os.Rename(path, dest); err == nil {
 			path = dest
-			committedBase = filepath.Base(dest)
-			cacheDir = m.cacheDir
+			committedPath = dest
 			maxFiles = m.maxDiskFiles
 			maxBytes = m.maxDiskBytes
-			m.addDiskKeyLocked(committedBase)
+			m.addDiskKeyLocked(filepath.Base(dest))
 		} else {
 			_ = os.Remove(path)
 			path = ""
 		}
 	}
-	m.bumpThumbVerLocked(key)
+	m.bumpThumbVerLocked(thumbDiskName(key))
 	m.storeMemThumbLocked(key, img, path, time.Now(), false)
 	m.mu.Unlock()
-	if committedBase != "" {
-		m.noteDiskCommitLocked(cacheDir, committedBase, fileSize(filepath.Join(cacheDir, committedBase)), maxFiles, maxBytes)
+	if committedPath != "" {
+		m.noteDiskCommitLocked(committedPath, maxFiles, maxBytes)
 	}
-}
-
-// fileSize returns the size of path, or 0 when it cannot be stat'd.
-func fileSize(path string) int64 {
-	if fi, err := os.Stat(path); err == nil {
-		return fi.Size()
-	}
-	return 0
 }
 
 // thumbDiskSnapshot captures the generation, per-key version, and version-map
-// epoch observed when a disk thumbnail load starts; a commit is accepted only
-// if all three still match, so a capture (version bump), cache clear
-// (generation bump), or version-map reset (epoch bump) invalidates the load.
+// epoch observed when a disk thumbnail load starts. A capture or disk eviction
+// bumps the version, a cache clear bumps the generation, and a version-map
+// reset bumps the epoch. Any of these changes invalidates the load.
 type thumbDiskSnapshot struct {
 	gen    uint64
 	keyVer uint64
@@ -1492,7 +1656,7 @@ func (m *Manager) storeStreamMetaLocked(key string, meta StreamMeta) {
 // its epoch check and simply declines to commit (storeDiskThumbIfCurrent
 // re-verifies under m.mu); without the epoch, versions restarting at zero
 // could alias an older observer's snapshot.
-func (m *Manager) bumpThumbVerLocked(key string) {
+func (m *Manager) bumpThumbVerLocked(name string) {
 	if m.thumbVer == nil {
 		m.thumbVer = make(map[string]uint64)
 	}
@@ -1500,7 +1664,7 @@ func (m *Manager) bumpThumbVerLocked(key string) {
 		clear(m.thumbVer)
 		m.thumbVerEpoch++
 	}
-	m.thumbVer[key]++
+	m.thumbVer[name]++
 }
 
 // markStaleLocked bounds the stale invalidation map against unbounded growth
@@ -1604,9 +1768,11 @@ func (m *Manager) ensureLatencySemLocked() chan struct{} {
 }
 
 func (m *Manager) storeDiskThumbIfCurrent(key string, img image.Image, path string, captured time.Time, snap thumbDiskSnapshot) bool {
+	m.diskMu.RLock()
+	defer m.diskMu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.gen != snap.gen || m.thumbVerEpoch != snap.epoch || m.thumbVer[key] != snap.keyVer {
+	if m.gen != snap.gen || m.thumbVerEpoch != snap.epoch || m.thumbVer[thumbDiskName(key)] != snap.keyVer {
 		return false
 	}
 	if _, exists := m.thumbs[key]; exists {
@@ -1659,19 +1825,32 @@ func (m *Manager) commitDiskThumbMetaIfGen(key string, img image.Image, tempPath
 			_ = os.Remove(tempPath)
 		}
 	}
-	m.bumpThumbVerLocked(key)
+	m.bumpThumbVerLocked(thumbDiskName(key))
 	m.storeMemThumbLocked(key, img, finalPath, time.Now(), false)
 	m.storeStreamMetaLocked(key, meta)
 	m.mu.Unlock()
 	if finalPath != "" && cacheDir != "" {
-		m.noteDiskCommitLocked(cacheDir, filepath.Base(finalPath), fileSize(finalPath), maxFiles, maxBytes)
+		m.noteDiskCommitLocked(finalPath, maxFiles, maxBytes)
 	}
 	return finalPath, true
 }
 
 func (m *Manager) storeMemThumbLocked(key string, img image.Image, path string, captured time.Time, fromDisk bool) {
 	now := time.Now()
+	if prev, ok := m.thumbs[key]; ok {
+		m.memThumbBytes -= thumbEstimateBytes(prev.img)
+	}
+	estimatedBytes := thumbEstimateBytes(img)
+	if estimatedBytes > maxMemoryThumbBytes {
+		delete(m.thumbs, key)
+		delete(m.capturedAt, key)
+		return
+	}
 	m.thumbs[key] = &cachedThumb{img: img, path: path, accessed: now}
+	m.memThumbBytes += estimatedBytes
+	if m.memThumbBytes < 0 {
+		m.memThumbBytes = 0
+	}
 	if m.capturedAt == nil {
 		m.capturedAt = make(map[string]time.Time)
 	}
@@ -1683,21 +1862,43 @@ func (m *Manager) storeMemThumbLocked(key string, img image.Image, path string, 
 		delete(m.stale, key)
 	}
 	delete(m.failedAt, key)
-	if len(m.thumbs) <= maxMemoryThumbs {
-		return
-	}
-	// Evict oldest accessed thumbnail.
-	var oldestKey string
-	var oldestAt time.Time
-	for k, v := range m.thumbs {
-		if oldestKey == "" || v.accessed.Before(oldestAt) {
-			oldestKey = k
-			oldestAt = v.accessed
+	// Evict the least recently accessed thumbnails until both the entry-count
+	// bound and the decoded-byte budget hold. Tracking bytes as well as entries
+	// keeps a few large cached images from holding far more memory than the
+	// count bound implies.
+	for len(m.thumbs) > maxMemoryThumbs || m.memThumbBytes > maxMemoryThumbBytes {
+		var oldestKey string
+		var oldest *cachedThumb
+		for k, v := range m.thumbs {
+			if k != key && (oldest == nil || v.accessed.Before(oldest.accessed)) {
+				oldestKey, oldest = k, v
+			}
 		}
-	}
-	if oldestKey != "" {
+		m.memThumbBytes -= thumbEstimateBytes(oldest.img)
 		delete(m.thumbs, oldestKey)
 		delete(m.capturedAt, oldestKey)
+	}
+	if m.memThumbBytes < 0 {
+		m.memThumbBytes = 0
+	}
+}
+
+// thumbEstimateBytes estimates the decoded footprint of an in-memory
+// thumbnail. PNG can decode to an 8-byte-per-pixel 16-bit RGBA image.
+func thumbEstimateBytes(img image.Image) int64 {
+	if img == nil {
+		return 0
+	}
+	b := img.Bounds()
+	pixels := int64(b.Dx()) * int64(b.Dy())
+	if pixels <= 0 {
+		return 1
+	}
+	switch img.(type) {
+	case *image.RGBA64, *image.NRGBA64:
+		return pixels*8 + 64
+	default:
+		return pixels*4 + 64
 	}
 }
 
@@ -2153,7 +2354,7 @@ func (m *Manager) loadDiskThumbIfGen(key string, gen uint64) (image.Image, bool)
 		m.diskMu.RUnlock()
 		return nil, false
 	}
-	snap := thumbDiskSnapshot{gen: gen, keyVer: m.thumbVer[key], epoch: m.thumbVerEpoch}
+	snap := thumbDiskSnapshot{gen: gen, keyVer: m.thumbVer[thumbDiskName(key)], epoch: m.thumbVerEpoch}
 	m.mu.Unlock()
 
 	p := m.diskPath(key)
@@ -2394,7 +2595,7 @@ func (w *boundedStderrWriter) truncated() bool {
 // and the tail when content was dropped.
 func (w *boundedStderrWriter) String() string {
 	if !w.truncated() {
-		return w.head.String()
+		return w.head.String() + string(w.tail)
 	}
 	return w.head.String() + stderrTruncationMarker + string(w.tail)
 }
@@ -2420,9 +2621,16 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	}()
 
 	args := []string{"-y", "-hide_banner", "-nostats", "-loglevel", "info"}
+	inputTarget, err := previewNormalizedMediaInput(req.StreamURL)
+	if err != nil {
+		return nil, "", StreamMeta{}, fmt.Errorf("预览输入无效：%w", err)
+	}
 	lowerURL := strings.ToLower(strings.TrimSpace(req.StreamURL))
 	isRTSP := strings.HasPrefix(lowerURL, "rtsp://") || strings.HasPrefix(lowerURL, "rtsps://")
-	isLocal := isLocalMediaInput(req.StreamURL)
+	// The classification follows the normalized value: a "file:" URL is local
+	// however it was spelled, and no pseudo-protocol can look remote or local
+	// contrary to what FFmpeg will actually resolve.
+	isLocal := isLocalMediaInput(inputTarget)
 	if p := strings.TrimSpace(req.ProxyURL); p != "" && !isHTTP && !isLocal {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
 			return nil, "", StreamMeta{}, fmt.Errorf("预览代理配置无效：%w", pErr)
@@ -2430,7 +2638,6 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 		return nil, "", StreamMeta{}, errors.New("预览抓取暂不支持通过代理访问非 HTTP/HTTPS 协议流")
 	}
 
-	inputTarget := normalizeMediaInput(req.StreamURL)
 	if useProxyUpstream {
 		localURL, stopProxy, pErr := source.StartSameOriginHTTPProxyWithOptions(ctx, req.StreamURL, opts)
 		if pErr != nil {
@@ -2439,9 +2646,9 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 		defer stopProxy()
 		inputTarget = localURL
 	}
-	// Belt-and-suspenders: the raw URL was validated in grabFrameSyncWithRes,
-	// and normalization can only produce slash-, backslash-, or drive-prefixed
-	// paths, but the argv construction site itself carries the invariant.
+	// Belt-and-suspenders: the raw URL was validated above, and normalization
+	// can only produce slash-, backslash-, or drive-prefixed paths, but the argv
+	// construction site itself carries the invariant for the proxy URL too.
 	if err := validateFFmpegMediaInput(inputTarget); err != nil {
 		return nil, "", StreamMeta{}, fmt.Errorf("预览输入无效：%w", err)
 	}
@@ -2467,11 +2674,7 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 			}
 			args = append(args, "-user_agent", ua)
 			var hdrBuf strings.Builder
-			for _, key := range slices.Sorted(maps.Keys(req.Headers)) {
-				if !strings.EqualFold(key, "user-agent") {
-					fmt.Fprintf(&hdrBuf, "%s: %s\r\n", key, strings.TrimSpace(req.Headers[key]))
-				}
-			}
+			writePreviewHeaderBlock(&hdrBuf, req.Headers)
 			if hdrBuf.Len() > 0 {
 				args = append(args, "-headers", hdrBuf.String())
 			}
@@ -2483,7 +2686,10 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	if !isLocal {
 		args = append(args, "-probesize", "512k", "-analyzeduration", "1000000")
 	}
+	// Pass the input protocol allowlist before -i so remote playlists cannot
+	// open file, pipe, or other excluded protocols.
 	args = append(args,
+		"-protocol_whitelist", previewProtocolWhitelistFor(isLocal),
 		"-i", inputTarget,
 		"-frames:v", "1",
 		"-vf", "scale=360:-2",
@@ -2502,7 +2708,7 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 
 	stderr := newBoundedStderrWriter()
 	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	if err := winproc.RunInKillOnCloseJob(cmd); err != nil {
 		msg := summarizeFFmpegError(stderr.String())
 		if msg != "" {
 			return nil, "", StreamMeta{}, fmt.Errorf("ffmpeg 抓帧失败：%s (%w)", msg, err)
@@ -2753,12 +2959,118 @@ func parseWxH(token string) (int, int, bool) {
 	return w, h, true
 }
 
-func summarizeFFmpegError(stderr string) string {
-	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if l := strings.TrimSpace(lines[i]); l != "" {
-			return l
+var (
+	// Match the scheme and authority separator in literal or escaped form.
+	ffmpegDiagnosticURL   = regexp.MustCompile(`(?i)((?:[a-z]|%[0-9a-f]{2})(?:[a-z0-9+.-]|%[0-9a-f]{2})*)(?::|%3a)(?:/|%2f){2}`)
+	ffmpegDiagnosticQuery = regexp.MustCompile(`[?&;][a-zA-Z0-9_.+%~-]+=`)
+)
+
+func diagnosticURLEnd(line string, start, nextStart int) int {
+	const openers = `'"[(<`
+	const closers = `'"])>`
+	var closer byte
+	if start > 0 {
+		if wrapper := strings.IndexByte(openers, line[start-1]); wrapper >= 0 {
+			closer = closers[wrapper]
 		}
+	}
+
+	for pos := start; ; {
+		end := len(line)
+		if space := strings.IndexFunc(line[pos:], unicode.IsSpace); space >= 0 {
+			end = pos + space
+		}
+		if closer == 0 {
+			return end
+		}
+
+		// Keep the closing wrapper in the diagnostic while consuming
+		// punctuation inside the URL, including IPv6 authority brackets.
+		if nextStart > pos && nextStart < end && strings.IndexByte(openers, line[nextStart-1]) >= 0 {
+			beforeNext := strings.TrimRight(line[pos:nextStart-1], ",;:")
+			if len(beforeNext) > 0 && beforeNext[len(beforeNext)-1] == closer {
+				return pos + len(beforeNext) - 1
+			}
+		}
+		trimmed := strings.TrimRight(line[pos:end], ".,:;!?")
+		if len(trimmed) > 0 && trimmed[len(trimmed)-1] == closer {
+			return pos + len(trimmed) - 1
+		}
+		if end == len(line) || (closer != '\'' && closer != '"') {
+			return end
+		}
+		// FFmpeg can quote malformed URLs containing raw whitespace.
+		_, width := utf8.DecodeRuneInString(line[end:])
+		pos = end + width
+	}
+}
+
+// redactDiagnosticURL keeps "scheme://host" only from a URL found in FFmpeg
+// stderr. That drops userinfo (RTSP/RTMP credentials), path segments that can
+// carry credentials (Xtream's /live/<user>/<pass>/...), query tokens and the
+// fragment, while keeping the diagnostic useful. A URL url.Parse cannot make
+// sense of is replaced with a plain marker.
+func redactDiagnosticURL(raw string) string {
+	prefix := ffmpegDiagnosticURL.FindStringSubmatchIndex(raw)
+	if prefix == nil || prefix[0] != 0 {
+		return "[URL]"
+	}
+	scheme, err := url.PathUnescape(raw[:prefix[3]])
+	if err != nil {
+		return "[URL]"
+	}
+	authorityAndTail := raw[prefix[1]:]
+	// Decode a fully escaped URL as a unit. Literal delimiters indicate a
+	// URL whose existing percent escapes must retain their original meaning.
+	if strings.EqualFold(raw[prefix[3]:prefix[1]], "%3a%2f%2f") &&
+		!strings.ContainsAny(authorityAndTail, "/?#@") {
+		authorityAndTail, err = url.PathUnescape(authorityAndTail)
+		if err != nil {
+			return "[URL]"
+		}
+	}
+	u, err := url.Parse(scheme + "://" + authorityAndTail)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return "[URL]"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+func summarizeFFmpegError(stderr string) string {
+	if _, tail, truncated := strings.Cut(stderr, stderrTruncationMarker); truncated {
+		// The start of the retained tail can be the middle of a credential.
+		_, stderr, _ = strings.Cut(tail, "\n")
+	}
+	lines := strings.Split(stderr, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || (strings.Contains(line, "Opening ") && strings.HasSuffix(line, " for reading")) {
+			continue
+		}
+		if matches := ffmpegDiagnosticURL.FindAllStringIndex(line, -1); matches != nil {
+			var b strings.Builder
+			prev := 0
+			for i, match := range matches {
+				start := match[0]
+				if start < prev {
+					continue
+				}
+				nextStart := len(line)
+				if i+1 < len(matches) {
+					nextStart = matches[i+1][0]
+				}
+				end := diagnosticURLEnd(line, start, nextStart)
+				b.WriteString(line[prev:start])
+				b.WriteString(redactDiagnosticURL(line[start:end]))
+				prev = end
+			}
+			b.WriteString(line[prev:])
+			line = b.String()
+		}
+		if loc := ffmpegDiagnosticQuery.FindStringIndex(line); loc != nil {
+			line = line[:loc[1]] + "***"
+		}
+		return line
 	}
 	return ""
 }
@@ -2810,6 +3122,7 @@ func (m *Manager) HandleMemoryPressure() int {
 	}
 	evicted := len(m.thumbs)
 	clear(m.thumbs)
+	m.memThumbBytes = 0
 	clear(m.capturedAt)
 	// The version-map epoch bump makes any disk load snapshotted before this
 	// point decline to commit into the now-empty memory cache.
@@ -2914,13 +3227,93 @@ func (m *Manager) RequestLatency(parentCtx context.Context, client *http.Client,
 	}()
 }
 
-// latencyProbeClient is the shared fallback client for HTTP latency probes.
-// Building a client per probe (DefaultHTTPClient clones http.DefaultTransport
-// each time) threw away the connection pool for every channel and forced a
-// fresh TCP/TLS handshake; one shared client keeps connections warm.
+// errLatencyProbeRestrictedRedirect refuses a latency redirect that would take a
+// probe launched at a public origin onto loopback, RFC1918, link-local or cloud
+// metadata. It is a value so a test (and any future caller) can assert the
+// refusal instead of matching a message.
+var errLatencyProbeRestrictedRedirect = errors.New("延迟探测禁止重定向到受限地址")
+
+// latencyProbeClient is the shared fallback client for HTTP latency probes
+// launched at a public origin. Building a client per probe (DefaultHTTPClient
+// clones http.DefaultTransport each time) threw away the connection pool for
+// every channel and forced a fresh TCP/TLS handshake; one shared client keeps
+// connections warm.
+//
+// The shared client is pre-guarded, both halves: a public origin's probe refuses
+// redirects to restricted destinations and cannot dial a DNS name that resolves
+// onto loopback / RFC1918 / link-local / cloud-metadata. Installing the guards
+// once at construction keeps that pool, instead of cloning a transport per probe
+// and leaking the idle connections of every clone.
 var latencyProbeClient = sync.OnceValue(func() *http.Client {
+	base := source.SameOriginClient(source.DefaultHTTPClient(4 * time.Second))
+	return latencyProbeGuardRedirects(source.WithRestrictedDialGuard(base))
+})
+
+// latencyProbeLocalClient is the shared fallback for probes launched at a
+// restricted origin (a LAN or loopback IPTV stream). It is deliberately
+// unguarded: the user asked for that exact internal address, and the dial guard
+// would refuse every connection it is supposed to make.
+var latencyProbeLocalClient = sync.OnceValue(func() *http.Client {
 	return source.SameOriginClient(source.DefaultHTTPClient(4 * time.Second))
 })
+
+// latencyProbeGuardRedirects refuses redirects from a public origin to a
+// restricted destination while keeping the credential-stripping policy already
+// installed by source.SameOriginClient.
+func latencyProbeGuardRedirects(client *http.Client) *http.Client {
+	cp := *client
+	origCheck := client.CheckRedirect
+	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			return errLatencyProbeRestrictedRedirect
+		}
+		if origCheck != nil {
+			if err := origCheck(req, via); err != nil {
+				return err
+			}
+		}
+		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			return errLatencyProbeRestrictedRedirect
+		}
+		return nil
+	}
+	return &cp
+}
+
+// latencyProbePublicClient prepares client for a probe launched at origin.
+//
+// A restricted origin (a LAN or loopback IPTV stream, or a loopback test server)
+// keeps its previous behaviour — same-origin credential stripping only, no dial
+// or redirect guard — so local providers still work.
+//
+// A public origin gets both halves of the SSRF fix: the restricted-dial guard
+// (a DNS answer pointing at loopback / RFC1918 / link-local / cloud-metadata is
+// refused before the socket is opened) and the redirect guard (a 302 towards one
+// of those is refused rather than followed). A nil client uses the shared
+// pre-guarded client; a caller-supplied one is cloned for this single probe and
+// the returned cleanup closes the clone's idle connections, because a per-call
+// clone owns a private pool whose idle sockets would otherwise sit parked until
+// GC. A caller client that already carries the guard keeps its shared pool.
+func latencyProbePublicClient(client *http.Client, origin *url.URL) (*http.Client, func()) {
+	noop := func() {}
+	if origin == nil || source.IsRestrictedMediaHost(origin.Hostname()) {
+		if client == nil {
+			return latencyProbeLocalClient(), noop
+		}
+		return source.SameOriginClient(client), noop
+	}
+	if client == nil {
+		return latencyProbeClient(), noop
+	}
+	guarded := latencyProbeGuardRedirects(source.WithRestrictedDialGuard(source.SameOriginClient(client)))
+	if source.IsRestrictedDialGuarded(client) || !source.IsRestrictedDialGuarded(guarded) {
+		// Either the caller already shares a guarded pool, or its transport is a
+		// custom RoundTripper with no dialer to guard (existing tests rely on a
+		// fake transport answering for public hostnames).
+		return guarded, noop
+	}
+	return guarded, guarded.CloseIdleConnections
+}
 
 // ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
 // probeBaseTransport returns the *http.Transport behind rt, following Unwrap()
@@ -2955,11 +3348,8 @@ func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua str
 	start := time.Now()
 	switch scheme {
 	case "http", "https":
-		if client == nil {
-			client = latencyProbeClient()
-		} else {
-			client = source.SameOriginClient(client)
-		}
+		client, cleanup := latencyProbePublicClient(client, u)
+		defer cleanup()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
@@ -3095,8 +3485,9 @@ func (m *Manager) CacheStats() (files int, totalBytes int64) {
 // repopulates m.thumbs (disk loads, warmup promotions, captures) publishes only
 // when the generation it snapshotted is still current. No lock is held across
 // the external callbacks below, so a callback invoking CancelAll/ClearCache/
-// HandleMemoryPressure can never deadlock. If the directory cannot be read or
-// any managed file cannot be removed, the disk index is withdrawn instead of
+// HandleMemoryPressure can never deadlock. In-flight temp files are cleaned up
+// by their capture jobs. If the directory cannot be read or any cached
+// thumbnail cannot be removed, the disk index is withdrawn instead of
 // left authoritative over an empty mirror: surviving thumbnails then stay
 // reachable through the normal filesystem fallback.
 func (m *Manager) ClearCache() error {
@@ -3120,6 +3511,7 @@ func (m *Manager) ClearCache() error {
 		cancels = append(cancels, fn)
 	}
 	clear(m.thumbs)
+	m.memThumbBytes = 0
 	clear(m.thumbVer)
 	clear(m.capturedAt)
 	clear(m.stale)
@@ -3157,15 +3549,21 @@ func (m *Manager) ClearCache() error {
 				diskIncomplete = true
 			}
 		} else {
-			names := make([]string, 0, len(entries))
+			cutoff := time.Now().Add(-staleTempFileAge)
 			for _, e := range entries {
 				name := e.Name()
-				if !e.IsDir() && (isManagedThumbFileName(name) || isStaleTempThumbFileName(name)) {
-					names = append(names, name)
+				if e.IsDir() {
+					continue
 				}
-			}
-			sort.Strings(names)
-			for _, name := range names {
+				if isStaleTempThumbFileName(name) {
+					if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && fi.ModTime().Before(cutoff) {
+						_ = os.Remove(filepath.Join(cacheDir, name))
+					}
+					continue
+				}
+				if !isManagedThumbFileName(name) {
+					continue
+				}
 				if err := os.Remove(filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) {
 					diskIncomplete = true
 					if firstErr == nil {
@@ -3175,7 +3573,9 @@ func (m *Manager) ClearCache() error {
 			}
 		}
 	}
-	m.diskFiles, m.diskBytes, m.diskSinceReconcile = 0, 0, 0
+	// Reconcile on the next commit in case another process restores files
+	// after this clear and before the next capture.
+	m.diskEntries, m.diskBytes, m.diskSinceReconcile = nil, 0, 0
 	m.mu.Lock()
 	m.gen++
 	m.clearPendingLocked()
@@ -3187,6 +3587,7 @@ func (m *Manager) ClearCache() error {
 		cancels2 = append(cancels2, fn)
 	}
 	clear(m.thumbs)
+	m.memThumbBytes = 0
 	clear(m.thumbVer)
 	clear(m.capturedAt)
 	clear(m.stale)

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
-	"kankan/internal/parser/m3u"
+	"binggantv/internal/parser/m3u"
 )
 
 // nativeProxyRelayMode tags sessions created by StartNativeProxySession so the
@@ -112,10 +113,13 @@ func nativeProxyInputLabel(raw string) string {
 //     Proxy-Authorization, Cookie, custom API keys, ...) that a native backend
 //     would otherwise replay to cross-origin redirects and segment hosts.
 //
-// Referer and User-Agent alone never force relaying: the native backend sends
-// them itself and they carry no origin-scoped secret. Non-HTTP schemes
-// (rtsp://, rtmp://, udp://, rtp://, srt://) and local files always return
-// false because the HTTP proxy cannot carry them; those callers keep the
+// Referer and User-Agent alone never force relaying when they are plain,
+// credential-free values: the native backend sends them itself. A Referer that
+// carries a query string, URL userinfo, or fragment, or fails URL parsing, is treated as
+// origin-scoped: the loopback relay strips it on cross-origin redirects and
+// segment fetches, which a native backend replaying it would not. Non-HTTP
+// schemes (rtsp://, rtmp://, udp://, rtp://, srt://) and local files always
+// return false because the HTTP proxy cannot carry them; those callers keep the
 // FFmpeg path.
 func NeedsNativeProxyRelay(rawURL, proxyURL string, disableSystemProxy bool, headers map[string]string) bool {
 	if !isHTTPRelayInput(strings.TrimSpace(rawURL)) {
@@ -125,8 +129,14 @@ func NeedsNativeProxyRelay(rawURL, proxyURL string, disableSystemProxy bool, hea
 		return true
 	}
 	for name, value := range headers {
-		if strings.TrimSpace(value) == "" || nativeDirectPlaybackHeader(name) {
+		if strings.TrimSpace(value) == "" {
 			continue
+		}
+		if nativeDirectPlaybackHeader(name) {
+			if nativeSafeDirectHeaderValue(name, value) {
+				continue
+			}
+			return true
 		}
 		if isCredentialHeader(name) {
 			return true
@@ -139,7 +149,8 @@ func NeedsNativeProxyRelay(rawURL, proxyURL string, disableSystemProxy bool, hea
 // itself on direct playback and that never carry an origin-scoped secret.
 // isCredentialHeader already treats User-Agent as cross-origin safe; Referer is
 // exempted here because every direct native stream sends it anyway, so relaying
-// for a Referer alone would add a hop without protecting a credential.
+// for a Referer alone would add a hop without protecting a credential. Callers
+// must still check the value with nativeSafeDirectHeaderValue.
 func nativeDirectPlaybackHeader(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "referer", "referrer", "user-agent":
@@ -147,4 +158,50 @@ func nativeDirectPlaybackHeader(name string) bool {
 	default:
 		return false
 	}
+}
+
+// nativeSafeDirectHeaderValue reports whether a header that
+// nativeDirectPlaybackHeader exempts is actually free of origin-scoped
+// secrets. User-Agent is always safe. A Referer is only safe when it is a plain
+// URL: a query string, URL userinfo, or fragment can embed a provider token or
+// password that a native backend would replay to every redirect and segment
+// host, so those values require the relay, which strips them cross-origin.
+func nativeSafeDirectHeaderValue(name, value string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "referer", "referrer":
+		return refererIsCredentialFree(value)
+	default:
+		return true
+	}
+}
+
+// refererIsCredentialFree reports whether a Referer value is a plain URL with
+// no query, userinfo, or fragment that could carry a credential.
+func refererIsCredentialFree(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return true
+	}
+	// Check the original delimiters, including empty queries and fragments.
+	if strings.ContainsAny(value, "?#") {
+		return false
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.User != nil {
+		return false
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() == "" {
+		return false
+	}
+	// url.Parse is lenient about scheme-less and opaque inputs, where userinfo
+	// can hide in the path-like text ("user:pw@host/x"). Treat any "@" in the
+	// authority-looking prefix as credentialed.
+	authority := value
+	if idx := strings.Index(authority, "://"); idx >= 0 {
+		authority = authority[idx+3:]
+	}
+	if slash := strings.IndexByte(authority, '/'); slash >= 0 {
+		authority = authority[:slash]
+	}
+	return !strings.Contains(authority, "@")
 }

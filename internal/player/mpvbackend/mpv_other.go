@@ -8,7 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 // Backend is the unified Linux/Windows libmpv playback engine. On macOS,

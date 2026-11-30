@@ -8,8 +8,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/i18n"
-	"kankan/internal/model"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
 )
 
 func TestEPGDayPillsFitNarrowViews(t *testing.T) {

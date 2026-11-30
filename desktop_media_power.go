@@ -1,0 +1,715 @@
+package main
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+
+	"binggantv/internal/epg"
+	"binggantv/internal/i18n"
+)
+
+type desktopNowPlaying interface {
+	Set(mygo.NowPlayingInfo)
+	Clear()
+	OnCommand(func(mygo.MediaCommand, time.Duration)) func()
+}
+
+const desktopWakeLockReason = "binggantv video playback"
+
+type desktopPower interface {
+	KeepAwake(string, bool) func()
+	OnSuspend(func()) func()
+	OnResume(func()) func()
+}
+
+// desktopPowerScreenLock is an optional extension implemented by mygo.Power for
+// lock/unlock screen events so wake assertions downgrade while the screen is locked.
+type desktopPowerScreenLock interface {
+	OnLockScreen(func()) func()
+	OnUnlockScreen(func()) func()
+}
+
+var _ desktopPowerScreenLock = mygo.Power
+
+type desktopNetwork interface {
+	Status() mygo.NetworkStatus
+	OnChanged(func(mygo.NetworkStatus)) func()
+}
+
+type desktopMediaPowerHooks struct {
+	nowPlaying     desktopNowPlaying
+	power          desktopPower
+	network        desktopNetwork
+	refreshNetwork func()
+	afterFunc      func(time.Duration, func()) func()
+	// playerHidden / splitHidden report whether the player or split window is
+	// minimized or hidden. Nil uses the live window; tests inject them.
+	playerHidden func() bool
+	splitHidden  func() bool
+	// wakeReason overrides the KeepAwake assertion reason. Production defaults
+	// to ASCII desktopWakeLockReason so Windows `powercfg /requests` stays clean.
+	wakeReason string
+}
+
+// Position is published on a seek or when this metadata changes. MyGo advances
+// the system timeline at the advertised rate between updates.
+type desktopNowPlayingMetadata struct {
+	title, artist, album string
+	duration             time.Duration
+	rate                 float64
+	state                mygo.PlaybackState
+	commands             mygo.MediaCommand
+	loadReqID            uint64
+	attached             bool
+}
+
+type desktopPlaybackResume struct {
+	loadReqID uint64
+	cancel    func()
+}
+
+type desktopSplitResume struct {
+	cancel func()
+}
+
+type desktopMediaPowerState struct {
+	hooks          desktopMediaPowerHooks
+	started        bool
+	unsubscribe    []func()
+	metadata       desktopNowPlayingMetadata
+	published      bool
+	releaseDisplay func()
+	// wakeDisplay records whether releaseDisplay holds a display assertion
+	// (screen stays on) or a system-only one (no idle sleep, screen may dim).
+	wakeDisplay  bool
+	suspended    bool
+	screenLocked bool
+	resume       *desktopPlaybackResume
+	// splitResume tracks the delayed reconnect of split tiles paused for sleep.
+	splitResume *desktopSplitResume
+	online      bool
+
+	// Now Playing labels are rebuilt from config and EPG lookups; playerView
+	// publishes every frame, so they are cached per load / guide / programme.
+	labels desktopNowPlayingLabels
+
+	hiddenCheckedAt      time.Time
+	hiddenCached         bool
+	playerHiddenKnown    bool
+	splitHiddenCheckedAt time.Time
+	splitHiddenCached    bool
+	splitHiddenKnown     bool
+}
+
+// desktopNowPlayingLabels caches the Now Playing album (owning playlist title)
+// per load request and the current programme title per live guide until the
+// programme boundary.
+type desktopNowPlayingLabels struct {
+	albumValid    bool
+	albumReqID    uint64
+	albumConfigID string
+	// albumConfigRev / albumConfigFound are part of the album cache key: a rename
+	// bumps the owning config's revision and a delete clears its lookup, so the
+	// cached title must be rebuilt then, not kept for the load's lifetime
+	// (BUG-072).
+	albumConfigRev   uint64
+	albumConfigFound bool
+	album            string
+
+	progValid bool
+	progReqID uint64
+	progEPG   *epg.LookupResult
+	progUntil time.Time
+	progTitle string
+}
+
+// Entries belong to the app lifetime, including gaps between player windows.
+// Initialization, playback updates and teardown run on the UI thread.
+var desktopMediaPowerByApp sync.Map // *app -> *desktopMediaPowerState
+
+func (a *app) desktopMediaPower() *desktopMediaPowerState {
+	value, _ := desktopMediaPowerByApp.Load(a)
+	state, _ := value.(*desktopMediaPowerState)
+	return state
+}
+
+func defaultDesktopMediaPowerHooks(a *app) desktopMediaPowerHooks {
+	var refresh func()
+	if a != nil {
+		refresh = a.refreshNetworkStatusAsync
+	}
+	return desktopMediaPowerHooks{
+		nowPlaying:     mygo.NowPlaying,
+		power:          mygo.Power,
+		network:        mygo.Network,
+		refreshNetwork: refresh,
+		wakeReason:     desktopWakeLockReason,
+		afterFunc: func(delay time.Duration, fn func()) func() {
+			timer := time.AfterFunc(delay, fn)
+			return func() { timer.Stop() }
+		},
+	}
+}
+
+func (a *app) initDesktopMediaAndPower() func() {
+	if a == nil || !a.isLiveUI() {
+		return func() {}
+	}
+	return a.initDesktopMediaAndPowerWithHooks(defaultDesktopMediaPowerHooks(a), func(start func()) {
+		if mygo.App.IsReady() {
+			start()
+		} else {
+			mygo.App.WhenReady(start)
+		}
+	})
+}
+
+func (a *app) initDesktopMediaAndPowerWithHooks(hooks desktopMediaPowerHooks, whenReady func(func())) func() {
+	value, loaded := desktopMediaPowerByApp.LoadOrStore(a, &desktopMediaPowerState{hooks: hooks})
+	state := value.(*desktopMediaPowerState)
+	if !loaded {
+		whenReady(func() {
+			if a.desktopMediaPower() != state {
+				return
+			}
+			state.online = hooks.network.Status().Online
+			state.started = true
+			state.unsubscribe = []func(){
+				hooks.nowPlaying.OnCommand(func(cmd mygo.MediaCommand, position time.Duration) {
+					state.dispatch(a, winScopePlayer, func() { a.handleDesktopMediaCommand(cmd, position) })
+				}),
+				hooks.power.OnSuspend(func() {
+					state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.suspend(a) })
+				}),
+				hooks.power.OnResume(func() {
+					state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.wake(a) })
+				}),
+				hooks.network.OnChanged(func(status mygo.NetworkStatus) {
+					state.dispatch(a, winScopeAll, func() { state.networkChanged(a, status) })
+				}),
+			}
+			if locker, ok := hooks.power.(desktopPowerScreenLock); ok {
+				state.unsubscribe = append(state.unsubscribe,
+					locker.OnLockScreen(func() {
+						state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.lockScreen(a) })
+					}),
+					locker.OnUnlockScreen(func() {
+						state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.unlockScreen(a) })
+					}),
+				)
+			}
+			a.syncDesktopPlaybackState()
+		})
+	}
+	return func() {
+		if a.desktopMediaPower() == state {
+			a.shutdownDesktopMediaAndPower()
+		}
+	}
+}
+
+func (s *desktopMediaPowerState) dispatch(a *app, scope windowScope, fn func()) {
+	a.dispatchTo(scope, func() {
+		if a.desktopMediaPower() == s && !a.isShuttingDown() {
+			fn()
+		}
+	})
+}
+
+func (a *app) handleDesktopMediaCommand(cmd mygo.MediaCommand, position time.Duration) {
+	if !a.player.sessionActive || a.player.channel == nil {
+		return
+	}
+	// MyGo v0.10 converts the system toggle into MediaPlay or MediaPause
+	// before calling OnCommand and enables the toggle with those commands.
+	switch cmd {
+	case mygo.MediaPlay:
+		switch {
+		case a.player.loadErr != "":
+			a.reconnectDesktopPlayer()
+		case a.activePlayerEnded():
+			a.performPlayerTransportAction(playerTransportReplay)
+		case !a.player.playing:
+			a.togglePlayerPlayPause()
+		}
+	case mygo.MediaPause:
+		if a.player.playing || a.playerWakeReconnectPending() {
+			a.setPlayerPlaying(false)
+			a.setReceivedTransportState("PAUSED_PLAYBACK")
+		}
+	case mygo.MediaNext:
+		a.switchPlayerChannel(1, false)
+	case mygo.MediaPrevious:
+		a.switchPlayerChannel(-1, false)
+	case mygo.MediaStop:
+		if win := a.currentPlayerWindow(); win != nil {
+			win.Close()
+		} else {
+			a.closePlayerSession()
+		}
+	case mygo.MediaSeek:
+		if dur := a.effectivePlayerDuration(); dur > 0 {
+			a.seekPlayerTo(position, dur)
+		}
+	}
+}
+
+func (a *app) syncDesktopPlaybackState() {
+	a.syncDesktopDisplayAwake()
+	a.syncDesktopNowPlaying()
+}
+
+func (a *app) syncDesktopNowPlaying() {
+	a.publishDesktopNowPlaying(false)
+}
+
+func (a *app) publishDesktopNowPlaying(seeked bool) {
+	s := a.desktopMediaPower()
+	if s == nil || !s.started {
+		return
+	}
+	ch := a.player.channel
+	if !a.player.sessionActive || ch == nil {
+		s.clearNowPlaying()
+		return
+	}
+	info := desktopNowPlayingMetadata{
+		title:     ch.Name(),
+		artist:    ch.Group(),
+		album:     "饼干爱看电视",
+		duration:  a.effectivePlayerDuration(),
+		rate:      1,
+		commands:  mygo.MediaPlay | mygo.MediaPause | mygo.MediaStop,
+		loadReqID: a.player.loadReqID,
+		attached:  a.activePlayerAttached(),
+	}
+	if a.isDesktopLivePlayback(info.duration) {
+		if title := s.nowPlayingProgrammeTitle(a, time.Now()); title != "" {
+			info.artist = title
+		}
+	}
+	if album := s.nowPlayingAlbum(a); album != "" {
+		info.album = album
+	}
+	if idx := a.player.rateIdx; idx >= 0 && idx < len(rateValues) {
+		info.rate = rateValues[idx]
+	}
+	switch {
+	case a.player.loadErr != "" || a.activePlayerEnded():
+		info.state = mygo.PlaybackStopped
+	case a.player.playing:
+		info.state = mygo.PlaybackPlaying
+	default:
+		info.state = mygo.PlaybackPaused
+	}
+	if len(a.player.playlist) > 1 {
+		info.commands |= mygo.MediaNext | mygo.MediaPrevious
+	}
+	var pos time.Duration
+	if info.duration > 0 {
+		info.commands |= mygo.MediaSeek
+	}
+	if s.published && s.metadata == info && !seeked {
+		return
+	}
+	if info.duration > 0 {
+		pos = min(max(a.currentPlayerPosition(), 0), info.duration)
+	}
+	s.metadata, s.published = info, true
+	s.hooks.nowPlaying.Set(mygo.NowPlayingInfo{
+		Title: info.title, Artist: info.artist, Album: info.album,
+		Duration: info.duration, Position: pos, Rate: info.rate,
+		State: info.state, Commands: info.commands,
+	})
+}
+
+func (s *desktopMediaPowerState) clearNowPlaying() {
+	if s.published {
+		s.published = false
+		s.hooks.nowPlaying.Clear()
+	}
+}
+
+// nowPlayingAlbum returns the owning playlist's title for the current load,
+// cached per load request, owning config and config revision. Playback with no
+// owning config (Quick Play, a dropped local file) keeps the app name instead of
+// borrowing whatever config the main window happens to show.
+//
+// The load request alone is not a sufficient key: renaming or deleting the
+// playing channel's config leaves loadReqID untouched, so the cache would answer
+// the first title for the rest of that load and the OS Now Playing panel would
+// keep showing a name the user already changed (BUG-072).
+func (s *desktopMediaPowerState) nowPlayingAlbum(a *app) string {
+	l := &s.labels
+	configID := strings.TrimSpace(a.player.configID)
+	cfg := a.findConfigByID(configID)
+	rev := a.configRevs[configID]
+	if l.albumValid && l.albumReqID == a.player.loadReqID && l.albumConfigID == a.player.configID &&
+		l.albumConfigRev == rev && l.albumConfigFound == (cfg != nil) {
+		return l.album
+	}
+	album := ""
+	if cfg != nil {
+		album = strings.TrimSpace(cfg.Title)
+	}
+	l.albumValid, l.albumReqID, l.albumConfigID = true, a.player.loadReqID, a.player.configID
+	l.albumConfigRev, l.albumConfigFound, l.album = rev, cfg != nil, album
+	return album
+}
+
+// nowPlayingProgrammeTitle returns the live programme title, re-resolved only
+// when the load, the live guide or the programme boundary changes.
+func (s *desktopMediaPowerState) nowPlayingProgrammeTitle(a *app, now time.Time) string {
+	l := &s.labels
+	res := a.liveEPGLookup()
+	if l.progValid && l.progReqID == a.player.loadReqID && l.progEPG == res && now.Before(l.progUntil) {
+		return l.progTitle
+	}
+	title := ""
+	until := now.Add(time.Minute)
+	cur, next := a.currentAndNextLiveEPG()
+	if cur != nil {
+		title = strings.TrimSpace(cur.Title)
+		if cur.Stop.After(now) {
+			until = cur.Stop
+		} else if next != nil && next.Start.After(now) {
+			until = next.Start
+		}
+	} else if next != nil && next.Start.After(now) {
+		until = next.Start
+	}
+	l.progValid, l.progReqID, l.progEPG, l.progUntil, l.progTitle = true, a.player.loadReqID, res, until, title
+	return title
+}
+
+func (a *app) desktopPlayerActivelyPlaying() bool {
+	return a.player.sessionActive && a.player.channel != nil && a.player.playing &&
+		a.player.loadErr == "" && !a.activePlayerEnded()
+}
+
+// desktopWakeRequirement decides the wake assertion the current playback
+// needs: a visible playing split window or player keeps the display on; while
+// the screen is locked or every playing video window is minimized/hidden, keep
+// just the system awake so the display may turn off; when nothing is playing,
+// release the assertion.
+func (a *app) desktopWakeRequirement(s *desktopMediaPowerState) (keep, display bool) {
+	splitPlaying := a.splitSlotsActivelyPlaying()
+	playerPlaying := a.desktopPlayerActivelyPlaying()
+	if !splitPlaying && !playerPlaying {
+		return false, false
+	}
+	if s != nil && s.screenLocked {
+		return true, false
+	}
+	if splitPlaying && !a.desktopSplitWindowHidden(s) {
+		return true, true
+	}
+	if playerPlaying && !a.desktopPlayerWindowHidden(s) {
+		return true, true
+	}
+	return true, false
+}
+
+// desktopPlayerWindowHidden reports whether the player window is minimized
+// or hidden. The platform query is throttled to once a second because the
+// player publishes playback state every frame.
+func (a *app) desktopPlayerWindowHidden(s *desktopMediaPowerState) bool {
+	if s.hooks.playerHidden != nil {
+		return s.hooks.playerHidden()
+	}
+	now := time.Now()
+	if !s.hiddenCheckedAt.IsZero() && now.Sub(s.hiddenCheckedAt) < time.Second {
+		return s.hiddenCached
+	}
+	s.hiddenCheckedAt = now
+	win := a.currentPlayerWindow()
+	if win == nil || win.IsDestroyed() {
+		if s.playerHiddenKnown {
+			return s.hiddenCached
+		}
+		s.hiddenCached = false
+		return false
+	}
+	s.hiddenCached = win.IsMinimized() || !win.IsVisible()
+	return s.hiddenCached
+}
+
+// desktopSplitWindowHidden reports whether the multi-view split window is
+// minimized or hidden.
+func (a *app) desktopSplitWindowHidden(s *desktopMediaPowerState) bool {
+	if s.hooks.splitHidden != nil {
+		return s.hooks.splitHidden()
+	}
+	now := time.Now()
+	if !s.splitHiddenCheckedAt.IsZero() && now.Sub(s.splitHiddenCheckedAt) < time.Second {
+		return s.splitHiddenCached
+	}
+	s.splitHiddenCheckedAt = now
+	win := a.currentSplitWindow()
+	if win == nil || win.IsDestroyed() {
+		if s.splitHiddenKnown {
+			return s.splitHiddenCached
+		}
+		s.splitHiddenCached = false
+		return false
+	}
+	s.splitHiddenCached = win.IsMinimized() || !win.IsVisible()
+	return s.splitHiddenCached
+}
+
+func (a *app) notifyDesktopSplitWindowHidden(hidden bool) {
+	if a == nil {
+		return
+	}
+	s := a.desktopMediaPower()
+	if s == nil {
+		return
+	}
+	s.splitHiddenCached = hidden
+	s.splitHiddenKnown = true
+	s.splitHiddenCheckedAt = time.Now()
+	a.syncDesktopDisplayAwake()
+}
+
+func (a *app) notifyDesktopPlayerWindowHidden(hidden bool) {
+	if a == nil {
+		return
+	}
+	s := a.desktopMediaPower()
+	if s == nil {
+		return
+	}
+	s.hiddenCached = hidden
+	s.playerHiddenKnown = true
+	s.hiddenCheckedAt = time.Now()
+	a.syncDesktopDisplayAwake()
+}
+
+func (s *desktopMediaPowerState) lockScreen(a *app) {
+	if s.screenLocked {
+		return
+	}
+	s.screenLocked = true
+	a.syncDesktopDisplayAwake()
+}
+
+func (s *desktopMediaPowerState) unlockScreen(a *app) {
+	if !s.screenLocked {
+		return
+	}
+	s.screenLocked = false
+	a.syncDesktopDisplayAwake()
+}
+
+func (a *app) syncDesktopDisplayAwake() {
+	s := a.desktopMediaPower()
+	if s == nil || !s.started {
+		return
+	}
+	keep, display := a.desktopWakeRequirement(s)
+	if s.suspended || !keep {
+		s.releaseWakeLock()
+		return
+	}
+	if s.releaseDisplay != nil && s.wakeDisplay == display {
+		return
+	}
+	reason := s.hooks.wakeReason
+	if reason == "" {
+		reason = "饼干爱看电视 视频播放"
+	}
+	// Acquire the new level before dropping the old one so playback is never
+	// briefly unprotected while switching between display and system-only.
+	prev := s.releaseDisplay
+	s.releaseDisplay = s.hooks.power.KeepAwake(reason, display)
+	s.wakeDisplay = display
+	if prev != nil {
+		prev()
+	}
+}
+
+func (s *desktopMediaPowerState) releaseWakeLock() {
+	if release := s.releaseDisplay; release != nil {
+		s.releaseDisplay = nil
+		release()
+	}
+}
+
+func (s *desktopMediaPowerState) cancelResume() {
+	if resume := s.resume; resume != nil {
+		s.resume = nil
+		if resume.cancel != nil {
+			resume.cancel()
+		}
+	}
+	if resume := s.splitResume; resume != nil {
+		s.splitResume = nil
+		if resume.cancel != nil {
+			resume.cancel()
+		}
+	}
+}
+
+func (a *app) cancelDesktopPlaybackResume() {
+	if s := a.desktopMediaPower(); s != nil {
+		if resume := s.resume; resume != nil {
+			s.resume = nil
+			if resume.cancel != nil {
+				resume.cancel()
+			}
+		}
+	}
+}
+
+// isDesktopPowerSuspended reports whether system sleep has parked playback.
+// The state fields are only ever touched on the UI thread (suspend/wake arrive
+// through state.dispatch), so this is a plain read and needs no extra lock; the
+// sync.Map lookup is safe from any goroutine, and a missing state (headless
+// app) simply reports false.
+func (a *app) isDesktopPowerSuspended() bool {
+	if a == nil {
+		return false
+	}
+	s := a.desktopMediaPower()
+	return s != nil && s.suspended
+}
+
+// playerSleepProtected reports whether the single player's current load is
+// parked by system sleep and still owned by wake's delayed reconnect: the
+// machine is asleep, or it just woke and the reconnect for that same load is
+// still pending. Failure detection checks this so the network drop that follows
+// a sleep can never trip the relay fallback, advance loadReqID, or auto-skip
+// channels while the machine cannot reach the network — wake's timer reloads
+// the parked load instead.
+func (a *app) playerSleepProtected() bool {
+	return a.isDesktopPowerSuspended() || a.playerWakeReconnectPending()
+}
+
+func (a *app) playerWakeReconnectPending() bool {
+	if a == nil {
+		return false
+	}
+	s := a.desktopMediaPower()
+	return s != nil && s.resume != nil && s.resume.loadReqID == a.player.loadReqID
+}
+
+func (s *desktopMediaPowerState) suspend(a *app) {
+	if s.suspended {
+		return
+	}
+	// A second sleep can arrive while the live player is still paused for
+	// the first wake. Keep the load parked under a fresh timer identity.
+	reconnectOnWake := a.playerWakeReconnectPending()
+	s.cancelResume()
+	s.suspended = true
+	s.releaseWakeLock()
+	live := a.isDesktopLivePlayback(a.effectivePlayerDuration())
+	// A live EOF can arrive just before suspend, before the frame watchdog
+	// sees it. The play intent still belongs to this channel.
+	if a.player.sessionActive && a.player.channel != nil && a.player.playing &&
+		a.player.loadErr == "" && (live || !a.activePlayerEnded()) {
+		a.togglePlayerPlayPause()
+		reconnectOnWake = live
+	}
+	if reconnectOnWake {
+		s.resume = &desktopPlaybackResume{loadReqID: a.player.loadReqID}
+	}
+	// Split tiles are live streams too: pause them for sleep and reconnect
+	// them on wake, like the single player.
+	a.pauseSplitSlotsForSuspend()
+}
+
+// scheduleAfterFunc arms the wake reconnect delay through the injectable hook,
+// falling back to time.AfterFunc when the hook is nil. Every wake timer goes
+// through here so a partially populated hook set degrades to a plain timer
+// instead of panicking on a nil call.
+func (s *desktopMediaPowerState) scheduleAfterFunc(delay time.Duration, fn func()) func() {
+	if s.hooks.afterFunc != nil {
+		return s.hooks.afterFunc(delay, fn)
+	}
+	timer := time.AfterFunc(delay, fn)
+	return func() { timer.Stop() }
+}
+
+func (s *desktopMediaPowerState) wake(a *app) {
+	if !s.suspended {
+		return
+	}
+	s.suspended = false
+	a.syncDesktopDisplayAwake()
+	if a.splitHasPowerPausedSlots() {
+		resume := &desktopSplitResume{}
+		s.splitResume = resume
+		resume.cancel = s.scheduleAfterFunc(800*time.Millisecond, func() {
+			s.dispatch(a, winScopeSplit, func() {
+				if s.splitResume != resume {
+					return
+				}
+				s.splitResume = nil
+				a.resumeSplitSlotsAfterSuspend()
+			})
+		})
+	}
+	if resume := s.resume; resume != nil {
+		resume.cancel = s.scheduleAfterFunc(800*time.Millisecond, func() {
+			s.dispatch(a, winScopePlayer, func() {
+				if s.resume != resume {
+					return
+				}
+				// Suspend classified this load before the backend could report
+				// a stale seekable duration. The new load clears the resume.
+				if a.player.loadReqID == resume.loadReqID && !a.player.playing && a.player.sessionActive &&
+					a.player.channel != nil {
+					a.reconnectDesktopPlayer()
+				} else {
+					s.resume = nil
+				}
+			})
+		})
+	}
+}
+
+func (a *app) isDesktopLivePlayback(duration time.Duration) bool {
+	return a.player.lookback == nil && !a.player.isLocalFile && duration <= 0
+}
+
+func (a *app) reconnectDesktopPlayer() {
+	a.performPlayerTransportAction(playerTransportRetry)
+	if a.player.loadErr == "" {
+		a.setReceivedTransportState("PLAYING")
+	}
+}
+
+func (s *desktopMediaPowerState) networkChanged(a *app, status mygo.NetworkStatus) {
+	if s.online == status.Online {
+		return
+	}
+	s.online = status.Online
+	s.hooks.refreshNetwork()
+	if !s.online {
+		a.setBackgroundNotice(i18n.T(a.settings.language, "网络连接已断开"), true)
+		return
+	}
+	a.setBackgroundNotice(i18n.T(a.settings.language, "网络已恢复"), false)
+	if !a.playerSleepProtected() && !a.playerExtra().playbackRecoveryDeferred && a.player.sessionActive && a.player.channel != nil &&
+		a.player.loadErr != "" && a.isDesktopLivePlayback(a.effectivePlayerDuration()) {
+		a.reconnectDesktopPlayer()
+	}
+}
+
+func (a *app) shutdownDesktopMediaAndPower() {
+	value, loaded := desktopMediaPowerByApp.LoadAndDelete(a)
+	if !loaded {
+		return
+	}
+	s := value.(*desktopMediaPowerState)
+	s.cancelResume()
+	s.releaseWakeLock()
+	s.clearNowPlaying()
+	for _, off := range s.unsubscribe {
+		off()
+	}
+}

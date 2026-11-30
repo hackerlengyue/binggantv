@@ -9,7 +9,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func openBookmarkTestStore(t *testing.T) *Store {

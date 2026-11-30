@@ -1,0 +1,555 @@
+package main
+
+import (
+	"image"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+)
+
+func TestDesktopOSApplyNativeAppearanceMapping(t *testing.T) {
+	a := newTestAppWithStore(t)
+
+	prevHook := nativeSetThemeSource
+	t.Cleanup(func() { nativeSetThemeSource = prevHook })
+
+	var got []mygo.ThemeSource
+	nativeSetThemeSource = func(src mygo.ThemeSource) {
+		got = append(got, src)
+	}
+
+	cases := []struct {
+		appearance string
+		want       mygo.ThemeSource
+	}{
+		{"浅色", mygo.ThemeLight},
+		{"深色", mygo.ThemeDark},
+		{"跟随系统", mygo.ThemeSystem},
+		{"", mygo.ThemeSystem},
+		{"unknown", mygo.ThemeSystem},
+	}
+
+	for _, tc := range cases {
+		a.settings.appearance = tc.appearance
+		a.applyNativeAppearance()
+	}
+
+	if len(got) != len(cases) {
+		t.Fatalf("nativeSetThemeSource called %d times, want %d", len(got), len(cases))
+	}
+	for i, tc := range cases {
+		if got[i] != tc.want {
+			t.Errorf("appearance %q -> %q, want %q", tc.appearance, got[i], tc.want)
+		}
+	}
+
+	// Nil app and headless app without hook must be safe no-ops.
+	var nilApp *app
+	nilApp.applyNativeAppearance()
+
+	nativeSetThemeSource = nil
+	a.settings.appearance = "深色"
+	a.applyNativeAppearance()
+}
+
+func TestDesktopOSWindowProgressClampingAndRouting(t *testing.T) {
+	a := newTestAppWithStore(t)
+	wm := &windowManager{app: a}
+
+	mainWin := &mygo.Window{}
+	scanWin := &mygo.Window{}
+	playerWin := &mygo.Window{}
+	playerInfoWin := &mygo.Window{}
+	wm.mu.Lock()
+	wm.mainWin = mainWin
+	wm.scanWin = scanWin
+	wm.playerWin = playerWin
+	wm.playerInfoWin = playerInfoWin
+	wm.mu.Unlock()
+
+	prevTheme, prevDock, prevJump, prevProg := nativeSetThemeSource, nativeSetDockMenu, nativeSetJumpListTasks, windowProgressApplier
+	t.Cleanup(func() {
+		nativeSetThemeSource = prevTheme
+		nativeSetDockMenu = prevDock
+		nativeSetJumpListTasks = prevJump
+		windowProgressApplier = prevProg
+	})
+	nativeSetThemeSource = func(mygo.ThemeSource) {}
+	nativeSetDockMenu = func(*mygo.Menu) {}
+	nativeSetJumpListTasks = func([]mygo.JumpListTask) {}
+
+	type progressCall struct {
+		win *mygo.Window
+		pb  mygo.ProgressBar
+	}
+	var calls []progressCall
+	windowProgressApplier = func(w *mygo.Window, pb mygo.ProgressBar) {
+		calls = append(calls, progressCall{win: w, pb: pb})
+	}
+
+	// Before initDesktopOSIntegration, app.setWindowProgress is a no-op.
+	a.setWindowProgress(winScopeScan, 0.5, mygo.ProgressNormal)
+	if len(calls) != 0 {
+		t.Fatalf("expected no progress calls before init, got %d", len(calls))
+	}
+
+	cleanup1 := wm.initDesktopOSIntegration()
+	t.Cleanup(cleanup1)
+
+	// Clamping checks.
+	clampCases := []struct {
+		in   float64
+		want float64
+	}{
+		{-0.5, 0},
+		{0, 0},
+		{0.42, 0.42},
+		{1.0, 1.0},
+		{1.8, 1.0},
+		{math.NaN(), 0},
+		{math.Inf(-1), 0},
+		{math.Inf(1), 1},
+	}
+	for _, tc := range clampCases {
+		calls = nil
+		a.setWindowProgress(winScopeScan, tc.in, mygo.ProgressNormal)
+		if len(calls) != 1 || calls[0].win != scanWin {
+			t.Fatalf("input %v: expected 1 call to scanWin, got %+v", tc.in, calls)
+		}
+		if calls[0].pb.State != mygo.ProgressNormal || calls[0].pb.Value != tc.want {
+			t.Errorf("input %v: got %+v, want State=%q Value=%v", tc.in, calls[0].pb, mygo.ProgressNormal, tc.want)
+		}
+	}
+
+	// Multi-window scope routing (winScopePlayer includes companion windows).
+	calls = nil
+	a.setWindowProgress(winScopePlayer, 0.75, mygo.ProgressPaused)
+	if len(calls) != 2 {
+		t.Fatalf("winScopePlayer calls = %d, want 2 (playerWin + playerInfoWin)", len(calls))
+	}
+	if calls[0].win != playerWin || calls[1].win != playerInfoWin {
+		t.Fatalf("winScopePlayer targets = [%p, %p], want [%p, %p]", calls[0].win, calls[1].win, playerWin, playerInfoWin)
+	}
+	if calls[0].pb.State != mygo.ProgressPaused || calls[0].pb.Value != 0.75 {
+		t.Fatalf("unexpected progress bar payload: %+v", calls[0].pb)
+	}
+
+	// Indeterminate and clear states.
+	calls = nil
+	a.setWindowProgress(winScopeMain, 0, mygo.ProgressIndeterminate)
+	if len(calls) != 1 || calls[0].win != mainWin || calls[0].pb.State != mygo.ProgressIndeterminate || calls[0].pb.Value != 0 {
+		t.Fatalf("indeterminate call mismatch: %+v", calls)
+	}
+	calls = nil
+	a.setWindowProgress(winScopeMain, 0, mygo.ProgressNone)
+	if len(calls) != 1 || calls[0].pb != (mygo.ProgressBar{}) {
+		t.Fatalf("clear progress mismatch: %+v", calls)
+	}
+
+	// winScopeNone does nothing.
+	calls = nil
+	a.setWindowProgress(winScopeNone, 0.5, mygo.ProgressNormal)
+	if len(calls) != 0 {
+		t.Fatalf("winScopeNone should emit 0 calls, got %d", len(calls))
+	}
+
+	// Re-initializing registers a new token; running the old cleanup must not unregister the new handler.
+	cleanup2 := wm.initDesktopOSIntegration()
+	t.Cleanup(cleanup2)
+	cleanup1()
+	cleanup1() // idempotent
+
+	calls = nil
+	a.setWindowProgress(winScopeMain, 0.25, mygo.ProgressError)
+	if len(calls) != 1 || calls[0].pb.State != mygo.ProgressError || calls[0].pb.Value != 0.25 {
+		t.Fatalf("old cleanup should not remove newer registration, got %+v", calls)
+	}
+
+	// Running active cleanup unregisters cleanly and is idempotent.
+	cleanup2()
+	cleanup2()
+	calls = nil
+	a.setWindowProgress(winScopeMain, 0.9, mygo.ProgressNormal)
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 calls after cleanup, got %d", len(calls))
+	}
+}
+
+func TestDesktopOSFileDropRouting(t *testing.T) {
+	dir := t.TempDir()
+	playlistPath := filepath.Join(dir, "channels.m3u8")
+	txtPlaylistPath := filepath.Join(dir, "backup.txt")
+	videoPath := filepath.Join(dir, "movie.mkv")
+	video2Path := filepath.Join(dir, "clip.MP4")
+	subPath := filepath.Join(dir, "caption.srt")
+	unknownPath := filepath.Join(dir, "readme.pdf")
+	for _, p := range []string{playlistPath, txtPlaylistPath, videoPath, video2Path, subPath, unknownPath} {
+		if err := os.WriteFile(p, []byte("test"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	prevRecent := nativeAddRecentDocument
+	prevPlaylist := droppedPlaylistImporter
+	prevVideo := droppedLocalVideoOpener
+	prevSub := droppedSubtitleLoader
+	prevMain := droppedMainWindowOpener
+	t.Cleanup(func() {
+		nativeAddRecentDocument = prevRecent
+		droppedPlaylistImporter = prevPlaylist
+		droppedLocalVideoOpener = prevVideo
+		droppedSubtitleLoader = prevSub
+		droppedMainWindowOpener = prevMain
+	})
+
+	type playlistCall struct {
+		path   string
+		winGen uint64
+	}
+	type videoCall struct {
+		ch       model.Channel
+		playlist []model.Channel
+		idx      int
+	}
+	type subCall struct {
+		path  string
+		reqID uint64
+	}
+
+	var (
+		recentDocs    []string
+		playlistCalls []playlistCall
+		videoCalls    []videoCall
+		subCalls      []subCall
+		mainOpened    int
+	)
+	reset := func() {
+		recentDocs = nil
+		playlistCalls = nil
+		videoCalls = nil
+		subCalls = nil
+		mainOpened = 0
+	}
+
+	nativeAddRecentDocument = func(p string) { recentDocs = append(recentDocs, p) }
+	droppedPlaylistImporter = func(_ *app, path string, winGen uint64) {
+		playlistCalls = append(playlistCalls, playlistCall{path: path, winGen: winGen})
+	}
+	droppedLocalVideoOpener = func(a *app, ch model.Channel, playlist []model.Channel, idx int) {
+		a.player.loadReqID++
+		videoCalls = append(videoCalls, videoCall{ch: ch, playlist: playlist, idx: idx})
+	}
+	droppedSubtitleLoader = func(_ *app, path string, reqID uint64) {
+		subCalls = append(subCalls, subCall{path: path, reqID: reqID})
+	}
+	droppedMainWindowOpener = func(m *windowManager) {
+		mainOpened++
+		m.mu.Lock()
+		m.mainWinGen++
+		m.mu.Unlock()
+	}
+
+	a := newTestAppWithStore(t)
+	wm := &windowManager{app: a}
+	wm.bindAppHooks()
+	t.Cleanup(func() {
+		unregisterWindowManager(a)
+		wm.closeDispatch()
+	})
+	wm.mu.Lock()
+	wm.mainWinGen = 7
+	wm.mu.Unlock()
+
+	// 1. Main window: playlists import + recent, videos play + recent, unknown ignored.
+	reset()
+	wm.handleMainWindowFileDrop(&mygo.FileDropEvent{
+		Paths: []string{playlistPath, videoPath, unknownPath},
+	}, 7)
+	if len(playlistCalls) != 1 || playlistCalls[0].path != playlistPath || playlistCalls[0].winGen != 7 {
+		t.Fatalf("main drop playlistCalls = %+v, want [{%s 7}]", playlistCalls, playlistPath)
+	}
+	if len(videoCalls) != 1 || videoCalls[0].ch.Name() != "movie.mkv" || videoCalls[0].idx != 0 || len(videoCalls[0].playlist) != 1 {
+		t.Fatalf("main drop videoCalls = %+v", videoCalls)
+	}
+	if !reflect.DeepEqual(recentDocs, []string{playlistPath, videoPath}) {
+		t.Fatalf("main drop recentDocs = %v, want [%s %s]", recentDocs, playlistPath, videoPath)
+	}
+
+	// 2. Player window: video + subtitle dropped together opens video first then attaches subtitle to new loadReqID.
+	reset()
+	beforeReq := a.player.loadReqID
+	wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{
+		Paths: []string{subPath, videoPath, video2Path},
+	})
+	if len(videoCalls) != 1 || len(videoCalls[0].playlist) != 2 || videoCalls[0].ch.Name() != "movie.mkv" {
+		t.Fatalf("player drop videoCalls = %+v", videoCalls)
+	}
+	if len(subCalls) != 1 || subCalls[0].path != subPath || subCalls[0].reqID != beforeReq+1 {
+		t.Fatalf("player drop subCalls = %+v, want path=%s reqID=%d", subCalls, subPath, beforeReq+1)
+	}
+	if !reflect.DeepEqual(recentDocs, []string{videoPath, video2Path}) {
+		t.Fatalf("player drop recentDocs = %v", recentDocs)
+	}
+
+	// 3. Player window: playlist drop opens Main window and imports with its new generation.
+	reset()
+	wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{
+		Paths: []string{txtPlaylistPath},
+	})
+	if mainOpened != 1 {
+		t.Fatalf("player playlist drop mainOpened = %d, want 1", mainOpened)
+	}
+	if len(playlistCalls) != 1 || playlistCalls[0].path != txtPlaylistPath || playlistCalls[0].winGen != 8 {
+		t.Fatalf("player playlist drop calls = %+v, want gen=8", playlistCalls)
+	}
+	if !reflect.DeepEqual(recentDocs, []string{txtPlaylistPath}) {
+		t.Fatalf("player playlist drop recentDocs = %v", recentDocs)
+	}
+
+	// 4. QuickPlay window: video plays + recent; playlist & subtitle ignored.
+	reset()
+	wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{
+		Paths: []string{playlistPath, subPath, video2Path},
+	})
+	if len(videoCalls) != 1 || videoCalls[0].ch.Name() != "clip.MP4" {
+		t.Fatalf("quickplay drop videoCalls = %+v", videoCalls)
+	}
+	if len(playlistCalls) != 0 || len(subCalls) != 0 {
+		t.Fatalf("quickplay drop should ignore non-video files, got playlists=%v subs=%v", playlistCalls, subCalls)
+	}
+	if !reflect.DeepEqual(recentDocs, []string{video2Path}) {
+		t.Fatalf("quickplay drop recentDocs = %v", recentDocs)
+	}
+}
+
+func TestDesktopOSDockMenuAndJumpListLocalization(t *testing.T) {
+	a := newTestAppWithStore(t)
+	wm := &windowManager{app: a}
+	wm.bindAppHooks()
+	t.Cleanup(func() {
+		unregisterWindowManager(a)
+		wm.closeDispatch()
+	})
+
+	prevDock, prevJump, prevAbout := nativeSetDockMenu, nativeSetJumpListTasks, nativeShowAboutPanel
+	t.Cleanup(func() {
+		nativeSetDockMenu = prevDock
+		nativeSetJumpListTasks = prevJump
+		nativeShowAboutPanel = prevAbout
+	})
+
+	var (
+		gotDock  *mygo.Menu
+		gotTasks []mygo.JumpListTask
+		gotAbout *mygo.AboutPanelOptions
+	)
+	nativeSetDockMenu = func(m *mygo.Menu) { gotDock = m }
+	nativeSetJumpListTasks = func(tasks []mygo.JumpListTask) { gotTasks = tasks }
+	nativeShowAboutPanel = func(opts mygo.AboutPanelOptions) {
+		cp := opts
+		gotAbout = &cp
+	}
+
+	// Simplified Chinese.
+	a.settings.language = "简体中文"
+	wm.setupDockMenu()
+	wm.setupJumpList()
+
+	if gotDock == nil {
+		t.Fatal("setupDockMenu did not pass a menu")
+	}
+	items := gotDock.Items()
+	if len(items) != 6 {
+		t.Fatalf("dock menu item count = %d, want 6", len(items))
+	}
+	wantZhLabels := []string{"主窗口", "快速播放", "网页嗅探浏览器", "多画面分屏", "", "设置…"}
+	for i, want := range wantZhLabels {
+		if i == 4 {
+			if items[i].Type != mygo.MenuItemSeparator {
+				t.Errorf("dock item[%d].Type = %q, want separator", i, items[i].Type)
+			}
+			continue
+		}
+		if items[i].Label != want {
+			t.Errorf("zh dock item[%d].Label = %q, want %q", i, items[i].Label, want)
+		}
+	}
+
+	if len(gotTasks) != 4 {
+		t.Fatalf("jump list task count = %d, want 4", len(gotTasks))
+	}
+	wantZhTasks := []string{"快速播放", "网页嗅探浏览器", "多画面分屏", "设置"}
+	for i, want := range wantZhTasks {
+		if gotTasks[i].Title != want || gotTasks[i].Description != want || len(gotTasks[i].Args) == 0 {
+			t.Errorf("zh jump list task[%d] = %+v, want title %q with args", i, gotTasks[i], want)
+		}
+	}
+
+	// Switching language to English and calling setupMenu refreshes Dock menu & JumpList too.
+	gotDock = nil
+	gotTasks = nil
+	a.settings.language = "English"
+	wm.setupMenu()
+
+	if gotDock == nil {
+		t.Fatal("setupMenu did not refresh Dock menu when live")
+	}
+	enItems := gotDock.Items()
+	if enItems[1].Label != "Quick Play" || enItems[2].Label != "Web Stream Sniffer" ||
+		enItems[3].Label != "Multi-view Split Screen" || enItems[5].Label != "Settings…" {
+		t.Errorf("English dock labels = [%q, %q, %q, %q]",
+			enItems[1].Label, enItems[2].Label, enItems[3].Label, enItems[5].Label)
+	}
+	if len(gotTasks) != 4 || gotTasks[0].Title != "Quick Play" ||
+		gotTasks[1].Title != "Web Stream Sniffer" || gotTasks[2].Title != "Multi-view Split Screen" ||
+		gotTasks[3].Title != "Settings" || gotTasks[3].Description != "Settings" ||
+		!reflect.DeepEqual(gotTasks[3].Args, []string{"--settings"}) {
+		t.Errorf("English jump list tasks = %+v", gotTasks)
+	}
+
+	// About panel options follow the active language (English -> Cookie TV, Chinese -> 饼干TV).
+	wm.showAboutPanel()
+	if gotAbout == nil || gotAbout.ApplicationName != "Cookie TV" || gotAbout.ApplicationVersion != "0.1.0" || gotAbout.Copyright == "" {
+		t.Fatalf("unexpected English about panel options: %+v", gotAbout)
+	}
+	a.settings.language = "简体中文"
+	wm.showAboutPanel()
+	if gotAbout == nil || gotAbout.ApplicationName != "饼干TV" || gotAbout.ApplicationVersion != "0.1.0" || gotAbout.Copyright == "" {
+		t.Fatalf("unexpected Chinese about panel options: %+v", gotAbout)
+	}
+}
+
+func TestDesktopOSInitCleanupAndEventHandlers(t *testing.T) {
+	a := newTestAppWithStore(t)
+	wm := &windowManager{app: a}
+	wm.setDispatchRunner(func(fn func()) { fn() })
+
+	prevTheme, prevDock, prevJump, prevMenu := nativeSetThemeSource, nativeSetDockMenu, nativeSetJumpListTasks, rebuildOSMenuBar
+	t.Cleanup(func() {
+		nativeSetThemeSource = prevTheme
+		nativeSetDockMenu = prevDock
+		nativeSetJumpListTasks = prevJump
+		rebuildOSMenuBar = prevMenu
+	})
+
+	var (
+		themeCount int
+		dockCount  int
+		jumpCount  int
+		menuCount  int
+		scopes     []windowScope
+	)
+	nativeSetThemeSource = func(mygo.ThemeSource) { themeCount++ }
+	nativeSetDockMenu = func(*mygo.Menu) { dockCount++ }
+	nativeSetJumpListTasks = func([]mygo.JumpListTask) { jumpCount++ }
+	rebuildOSMenuBar = func(*windowManager) { menuCount++ }
+	wm.setScopeInvalidateObserver(func(s windowScope) { scopes = append(scopes, s) })
+
+	cleanup := wm.initDesktopOSIntegration()
+	if mygo.App.Version() != desktopAppVersion {
+		t.Fatalf("App.Version() = %q, want %q", mygo.App.Version(), desktopAppVersion)
+	}
+	if themeCount != 1 || dockCount != 1 || jumpCount != 1 {
+		t.Fatalf("init counts: theme=%d dock=%d jump=%d, want 1 each", themeCount, dockCount, jumpCount)
+	}
+
+	// Theme update invalidates all windows.
+	scopes = nil
+	wm.handleNativeThemeUpdated()
+	if len(scopes) != 1 || scopes[0] != winScopeAll {
+		t.Fatalf("theme updated scopes = %v, want [winScopeAll]", scopes)
+	}
+
+	// Locale change refreshes chrome only when language is 跟随系统.
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
+	a.settings.language = "English"
+	menuCount = 0
+	wm.handleNativeLocaleChanged("ja-JP")
+	if menuCount != 0 {
+		t.Fatalf("explicit language should ignore OS locale change, got %d rebuilds", menuCount)
+	}
+	a.settings.language = i18n.FollowSystem
+	wm.handleNativeLocaleChanged("ja-JP")
+	if menuCount != 1 {
+		t.Fatalf("follow-system language should refresh chrome on OS locale change, got %d rebuilds", menuCount)
+	}
+	if got := i18n.ResolveLanguage(i18n.FollowSystem); got != i18n.LangJa {
+		t.Fatalf("ResolveLanguage(FollowSystem) after ja-JP locale event = %q, want %q", got, i18n.LangJa)
+	}
+
+	// Memory warning trims thumbnail & logo caches safely and invalidates Main | Player.
+	bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2)))
+	a.thumbBitmaps["k1"] = bm
+	a.logoBitmaps["l1"] = bm
+	a.remoteLogoMu.Lock()
+	a.remoteLogoBitmaps = map[string]*ui.Bitmap{"r1": bm}
+	a.remoteLogoLastUsed = map[string]uint64{"r1": 1}
+	a.remoteLogoInFlight = map[string]bool{"r2": true}
+	a.remoteLogoAccessSeq = 1
+	prevRemoteEpoch := a.remoteLogoEpoch
+	a.remoteLogoMu.Unlock()
+	prevThumbGen := a.thumbBitmapGen
+
+	scopes = nil
+	wm.handleNativeMemoryWarning()
+	if len(a.thumbBitmaps) != 0 || a.thumbBitmapGen <= prevThumbGen {
+		t.Fatalf("memory warning did not clear thumbBitmaps: len=%d gen=%d->%d", len(a.thumbBitmaps), prevThumbGen, a.thumbBitmapGen)
+	}
+	if len(a.logoBitmaps) != 0 {
+		t.Fatalf("memory warning did not clear logoBitmaps: len=%d", len(a.logoBitmaps))
+	}
+	a.remoteLogoMu.Lock()
+	remLen := len(a.remoteLogoBitmaps)
+	remInFlight := len(a.remoteLogoInFlight)
+	remEpoch := a.remoteLogoEpoch
+	a.remoteLogoMu.Unlock()
+	if remLen != 0 || remInFlight != 0 || remEpoch <= prevRemoteEpoch {
+		t.Fatalf("memory warning did not clear remote logo cache: len=%d inFlight=%d epoch=%d->%d",
+			remLen, remInFlight, prevRemoteEpoch, remEpoch)
+	}
+	if len(scopes) != 1 || scopes[0] != (winScopeMain|winScopePlayer) {
+		t.Fatalf("memory warning scopes = %v, want [winScopeMain|winScopePlayer]", scopes)
+	}
+
+	// Cleanup is idempotent, and nil manager returns a safe no-op cleanup.
+	cleanup()
+	cleanup()
+	var nilWM *windowManager
+	nilCleanup := nilWM.initDesktopOSIntegration()
+	nilCleanup()
+	nilCleanup()
+}
+
+func TestDesktopOSRecordRecentDocumentValidation(t *testing.T) {
+	prevRecent := nativeAddRecentDocument
+	t.Cleanup(func() { nativeAddRecentDocument = prevRecent })
+
+	var recorded []string
+	nativeAddRecentDocument = func(p string) {
+		recorded = append(recorded, p)
+	}
+
+	dir := t.TempDir()
+	file := filepath.Join(dir, "sample.m3u")
+	if err := os.WriteFile(file, []byte("#EXTM3U\n"), 0o600); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+
+	recordRecentDocument("")
+	recordRecentDocument("   ")
+	recordRecentDocument(filepath.Join(dir, "missing.m3u"))
+	recordRecentDocument(dir) // directories are rejected
+	recordRecentDocument(file)
+
+	if len(recorded) != 1 || recorded[0] != file {
+		t.Fatalf("recorded = %v, want [%s]", recorded, file)
+	}
+}

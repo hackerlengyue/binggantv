@@ -2,12 +2,13 @@ package model
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // Additional channel dictionary keys for split audio/video fusion and delay calibration (APTV Ch. 3.3 & 7.4).
@@ -150,22 +151,33 @@ type ConfigDeepLink struct {
 // Any add form also accepts proxy, auto_refresh, refresh_interval, disable_preview and
 // disable_delay prefill parameters.
 //
-// The scheme and action are case-insensitive (KANKAN://PLAY works). Percent-decoded
-// parameter values have C0 control bytes and DEL stripped: deep links arrive from other
-// apps and browsers, and their values are persisted as channel names, URLs, user agents,
-// referers and headers, then re-exported into playlist files, so CR/LF/NUL smuggled via
-// %0D/%0A/%00 must not survive past the parser. Values consisting only of control
-// bytes or whitespace are treated as absent.
+// The scheme and action are case-insensitive (KANKAN://PLAY works). Header fields
+// are validated before trimming, and other prefill fields have C0 and DEL stripped
+// before they can be persisted or exported.
 func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return nil, fmt.Errorf("无效深链地址：%w", err)
+		// Never wrap the *url.Error or echo rawURL: its message repeats the whole
+		// link, and a link may carry credentials (userinfo, password parameters)
+		// that would then reach the notice shown to the user and its logs.
+		return nil, errors.New("无效深链地址：格式错误")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "aptv" && scheme != "kankan" {
-		return nil, fmt.Errorf("不支持的深链协议：%s", u.Scheme)
+	switch scheme {
+	case "aptv", "binggantv", "kankan":
+	case "http":
+		return nil, errors.New("不支持的深链协议：http")
+	case "https":
+		return nil, errors.New("不支持的深链协议：https")
+	case "mailto":
+		return nil, errors.New("不支持的深链协议：mailto")
+	default:
+		return nil, errors.New("不支持的深链协议")
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, errors.New("无效深链地址：参数格式错误")
+	}
 	action := strings.ToLower(strings.TrimSpace(u.Host))
 	if action == "" {
 		action = strings.ToLower(strings.Trim(u.Path, "/"))
@@ -178,9 +190,9 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 		Password:        strings.TrimSpace(firstQuery(q, "password", "pass")),
 		MAC:             strings.TrimSpace(firstQuery(q, "mac")),
 		EPGURL:          strings.TrimSpace(firstQuery(q, "epg", "epgUrl", "epg_url")),
-		UserAgent:       strings.TrimSpace(firstQuery(q, "ua", "userAgent", "user-agent")),
-		Referer:         strings.TrimSpace(firstQuery(q, "referer", "referrer")),
-		Headers:         strings.TrimSpace(firstQueryMultiline(q, "headers", "header")),
+		UserAgent:       sanitizeDeepLinkHeaderValue(firstRawDeepLinkQuery(q, "ua", "userAgent", "user-agent")),
+		Referer:         sanitizeDeepLinkHeaderValue(firstRawDeepLinkQuery(q, "referer", "referrer")),
+		Headers:         sanitizeDeepLinkHeaders(firstRawDeepLinkQuery(q, "headers", "header")),
 		Proxy:           strings.TrimSpace(firstQuery(q, "proxy", "httpProxy", "http_proxy", "socks5", "socks5Proxy", "socks5_proxy")),
 		AutoRefresh:     parseDeepLinkBool(firstQuery(q, "auto_refresh", "autoRefresh", "auto-refresh")),
 		RefreshInterval: parseDeepLinkMinutes(firstQuery(q, "refresh_interval", "refreshInterval", "refresh-interval")),
@@ -212,6 +224,16 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	}
 	if dl.URL == "" && dl.Action != "blank" {
 		return nil, errors.New("深链缺少目标地址 url")
+	}
+	// Playback validates stream URLs and shows its own fixed refusal message.
+	if dl.URL != "" && dl.Action != "play" {
+		target, err := url.Parse(dl.URL)
+		if err != nil {
+			return nil, errors.New("无效深链地址：目标地址格式错误")
+		}
+		if _, err := url.QueryUnescape(target.RawQuery); err != nil {
+			return nil, errors.New("无效深链地址：目标地址格式错误")
+		}
 	}
 	return dl, nil
 }
@@ -245,36 +267,94 @@ func firstQuery(q url.Values, keys ...string) string {
 	return ""
 }
 
-func firstQueryMultiline(q url.Values, keys ...string) string {
+func firstRawDeepLinkQuery(q url.Values, keys ...string) string {
 	for _, k := range keys {
-		if v := strings.TrimSpace(stripDeepLinkHeaderControls(q.Get(k))); v != "" {
+		if v := q.Get(k); strings.Trim(v, " ") != "" {
 			return v
 		}
 	}
 	return ""
 }
 
-// stripDeepLinkHeaderControls normalizes CRLF/CR line breaks to LF so multi-line
-// HTTP header blocks in deep links remain intact for ParseCustomHeaders, while
-// stripping NUL, other C0 control bytes (except LF and HTAB), and DEL (0x7F).
-func stripDeepLinkHeaderControls(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == '\r':
-			if i+1 < len(s) && s[i+1] == '\n' {
-				i++
-			}
-			b.WriteByte('\n')
-		case c == '\n' || c == '\t':
-			b.WriteByte(c)
-		case c >= 0x20 && c != 0x7f:
-			b.WriteByte(c)
-		}
+// deepLinkHeaderLimits bound the header block a deep link may prefill: a link arrives from
+// another app and its headers end up in plain-text exports, so it may not carry an
+// unbounded number of lines or bytes.
+const (
+	maxDeepLinkHeaders     = 16
+	maxDeepLinkHeaderBytes = 4096
+)
+
+// deepLinkForbiddenHeaders are dropped at the parser boundary. A deep link decides where a
+// request goes, so it must not be able to set Host, supply credentials (Authorization, Cookie,
+// proxy auth) or rewire the connection (hop-by-hop headers, Connection, Content-Length).
+var deepLinkForbiddenHeaders = map[string]struct{}{
+	"host":                {},
+	"authorization":       {},
+	"proxy-authorization": {},
+	"cookie":              {},
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+}
+
+// Deep links reject every control byte in header values, including HTAB, which
+// httpguts allows as HTTP whitespace.
+func sanitizeDeepLinkHeaderValue(v string) string {
+	if strings.Contains(v, "\t") || !httpguts.ValidHeaderFieldValue(v) {
+		return ""
 	}
-	return b.String()
+	return strings.Trim(v, " ")
+}
+
+// sanitizeDeepLinkHeaders filters a deep-link header block, keeping at most
+// maxDeepLinkHeaders well-formed lines and maxDeepLinkHeaderBytes bytes. Lines with an invalid
+// name or value, control bytes, or one of deepLinkForbiddenHeaders are dropped whole rather
+// than rewritten, so a rejected line never leaves a fragment behind.
+func sanitizeDeepLinkHeaders(raw string) string {
+	var headers strings.Builder
+	count := 0
+	for raw != "" && count < maxDeepLinkHeaders {
+		line, rest, separated := strings.Cut(raw, "\n")
+		raw = rest
+		if separated {
+			line = strings.TrimSuffix(line, "\r")
+		}
+		if line == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		name = strings.TrimRight(name, " ")
+		if !ok || !httpguts.ValidHeaderFieldName(name) {
+			continue
+		}
+		if _, forbidden := deepLinkForbiddenHeaders[strings.ToLower(name)]; forbidden {
+			continue
+		}
+		value = sanitizeDeepLinkHeaderValue(value)
+		if value == "" {
+			continue
+		}
+		separatorBytes := 0
+		if count > 0 {
+			separatorBytes = 1
+		}
+		if headers.Len()+separatorBytes+len(name)+len(": ")+len(value) > maxDeepLinkHeaderBytes {
+			break
+		}
+		if count > 0 {
+			headers.WriteByte('\n')
+		}
+		headers.WriteString(name)
+		headers.WriteString(": ")
+		headers.WriteString(value)
+		count++
+	}
+	return headers.String()
 }
 
 // stripDeepLinkControls removes raw C0 control bytes (0x00–0x1F) and DEL (0x7F) from a

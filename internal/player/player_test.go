@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/model"
-	"kankan/internal/preview"
+	"binggantv/internal/model"
+	"binggantv/internal/preview"
 )
 
 func TestHLSVariantPreselectDirectMiniMasterAndCookieFallback(t *testing.T) {

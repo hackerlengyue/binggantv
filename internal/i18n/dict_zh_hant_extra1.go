@@ -359,6 +359,8 @@ var dictZhHantExtra1 = map[string]string{
 	"正在解析...":                          "正在解析...",
 	"正在连接...":                          "正在連線...",
 	"正在验证...":                          "正在驗證...",
+	"正在处理...":                          "正在處理...",
+	"请稍候":                              "請稍候",
 	"每行一条 Key: Value":                  "每行一條 Key: Value",
 	"每行一条 Name: Value 或 Name=Value":    "每行一條 Name: Value 或 Name=Value",
 	"添加":                "新增",

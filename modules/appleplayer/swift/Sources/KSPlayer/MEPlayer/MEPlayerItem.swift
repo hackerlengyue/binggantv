@@ -10,6 +10,7 @@ import FFmpegKit
 import Libavcodec
 import Libavfilter
 import Libavformat
+import os
 
 public final class MEPlayerItem: Sendable {
     private let url: URL
@@ -17,7 +18,35 @@ public final class MEPlayerItem: Sendable {
     private let operationQueue = OperationQueue()
     private let condition = NSCondition()
     private let bytesLock = NSLock()
+    private let clockLock: UnsafeMutablePointer<os_unfair_lock> = {
+        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+        return lock
+    }()
+    /// Leaf lock for flags read from FFmpeg's interrupt callback and the
+    /// CoreAudio render thread, which must never block on `condition`.
+    private let flagsLock: UnsafeMutablePointer<os_unfair_lock> = {
+        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+        return lock
+    }()
+
+    private var ioInterruptRequested = false
+    private var codecFinishPending = false
+    /// Consecutive `av_read_frame` errors that have not been retried away yet.
+    /// Demux thread only: reset on open, on seek, and on any successful read.
+    private var consecutiveReadErrors = 0
+    /// Guarded by `condition`; computed once on the demux thread so the main
+    /// thread never dereferences `formatCtx` while close frees it.
+    private var cachedSeekable = false
+    /// Live streams: when the audio track fails or carries no data, buffering
+    /// follows video alone instead of waiting forever. Main thread only.
+    private var liveAudioSilentSince: CFTimeInterval?
+    private var isAudioIgnoredForBuffering = false
+    private var ioBytesRead: Int64 = 0
     private var packetBytesRead: Int64 = 0
+    private var pendingPacketBytes: Int64 = 0
+    private var pendingPacketCount: Int = 0
     private var formatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
@@ -26,6 +55,8 @@ public final class MEPlayerItem: Sendable {
     private var readOperation: BlockOperation?
     private var closeOperation: BlockOperation?
     private var seekingCompletionHandler: ((Bool) -> Void)?
+    private var seekRequestID: UInt64 = 0
+    private var seekFlushPending = false
     // 没有音频数据可以渲染
     private var isAudioStalled = true
     private var audioClock = KSClock()
@@ -38,13 +69,18 @@ public final class MEPlayerItem: Sendable {
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
     private(set) var assetTracks = [FFmpegAssetTrack]()
+    private var assetTrackMap = [Int32: FFmpegAssetTrack]()
     private var videoAdaptation: VideoAdaptationState?
     private var videoDisplayCount = 0
     private var seekByBytes = false
     private var lastVideoDisplayTime = CACurrentMediaTime()
     public private(set) var chapters: [Chapter] = []
     public var currentPlaybackTime: TimeInterval {
-        state == .seeking ? seekTime : (mainClock().time - startTime).seconds
+        condition.lock()
+        let isSeeking = (state == .seeking)
+        let targetSeek = seekTime
+        condition.unlock()
+        return isSeeking ? targetSeek : (mainClock().time - startTime).seconds
     }
 
     private var seekTime = TimeInterval(0)
@@ -52,29 +88,20 @@ public final class MEPlayerItem: Sendable {
     public private(set) var duration: TimeInterval = 0
     public private(set) var fileSize: Double = 0
     public private(set) var naturalSize = CGSize.zero
-    private var error: NSError? {
-        didSet {
-            if error != nil {
-                state = .failed
-            }
-        }
-    }
-
+    /// Always mutated with `condition` held. Mirrors the interrupt decision
+    /// into `ioInterruptRequested` for FFmpeg's interrupt callback.
     private var state = MESourceState.idle {
         didSet {
+            let interrupt: Bool
             switch state {
-            case .opened:
-                delegate?.sourceDidOpened()
-            case .reading:
-                timer.fireDate = Date.distantPast
-            case .closed:
-                timer.invalidate()
-            case .failed:
-                delegate?.sourceDidFailed(error: error)
-                timer.fireDate = Date.distantFuture
-            case .idle, .opening, .seeking, .paused, .finished:
-                break
+            case .finished, .closed, .failed:
+                interrupt = true
+            default:
+                interrupt = false
             }
+            os_unfair_lock_lock(flagsLock)
+            ioInterruptRequested = interrupt
+            os_unfair_lock_unlock(flagsLock)
         }
     }
 
@@ -87,11 +114,9 @@ public final class MEPlayerItem: Sendable {
         toDictionary(self?.formatCtx?.pointee.metadata)
     } bytesRead: { [weak self] in
         guard let self else { return 0 }
-        let pbBytes = self.formatCtx?.pointee.pb?.pointee.bytes_read ?? 0
         self.bytesLock.lock()
-        let pktBytes = self.packetBytesRead
-        self.bytesLock.unlock()
-        return max(pbBytes, pktBytes)
+        defer { self.bytesLock.unlock() }
+        return max(self.ioBytesRead, self.packetBytesRead)
     } audioBitrate: { [weak self] in
         Int(8 * (self?.audioTrack?.bitrate ?? 0))
     } videoBitrate: { [weak self] in
@@ -104,19 +129,37 @@ public final class MEPlayerItem: Sendable {
             guard let format else {
                 return
             }
-            var log = String(cString: format)
-            let arguments: CVaListPointer? = args
-            if let arguments {
-                log = NSString(format: log, arguments: arguments) as String
-            }
+            var isFilterLog = false
             if let ptr {
-                let avclass = ptr.assumingMemoryBound(to: UnsafePointer<AVClass>.self).pointee
-                if avclass == avfilter_get_class() {
-                    let context = ptr.assumingMemoryBound(to: AVFilterContext.self).pointee
-                    if let opaque = context.graph?.pointee.opaque {
-                        let options = Unmanaged<KSOptions>.fromOpaque(opaque).takeUnretainedValue()
-                        options.filter(log: log)
-                    }
+                // The first member of an AVClass-enabled struct is a
+                // `const AVClass *`, which may legitimately be NULL.
+                if let avclass = ptr.assumingMemoryBound(to: UnsafePointer<AVClass>?.self).pointee {
+                    isFilterLog = avclass == avfilter_get_class()
+                }
+            }
+            // Skip formatting on hot decode/demux threads when the log level is
+            // filtered out.
+            guard isFilterLog || level <= KSOptions.logLevel.rawValue else {
+                return
+            }
+            // Format with C printf semantics: FFmpeg format strings use C
+            // conversions (%s with char*, %"PRId64"...) that NSString(format:)
+            // misinterprets and can crash on.
+            let log: String = withUnsafeTemporaryAllocation(of: CChar.self, capacity: 1024) { buffer in
+                guard let base = buffer.baseAddress else {
+                    return String(cString: format)
+                }
+                base.initialize(to: 0)
+                guard let args, vsnprintf(base, buffer.count, format, args) >= 0 else {
+                    return String(cString: format)
+                }
+                return String(cString: base)
+            }
+            if isFilterLog, let ptr {
+                let context = ptr.assumingMemoryBound(to: AVFilterContext.self).pointee
+                if let opaque = context.graph?.pointee.opaque {
+                    let options = Unmanaged<KSOptions>.fromOpaque(opaque).takeUnretainedValue()
+                    options.filter(log: log)
                 }
             }
             // 找不到解码器
@@ -136,6 +179,13 @@ public final class MEPlayerItem: Sendable {
         operationQueue.maxConcurrentOperationCount = 1
         operationQueue.qualityOfService = .userInteractive
         _ = MEPlayerItem.onceInitial
+    }
+
+    deinit {
+        clockLock.deinitialize(count: 1)
+        clockLock.deallocate()
+        flagsLock.deinitialize(count: 1)
+        flagsLock.deallocate()
     }
 
     func select(track: some MediaPlayerTrack) -> Bool {
@@ -168,14 +218,100 @@ public final class MEPlayerItem: Sendable {
 // MARK: private functions
 
 extension MEPlayerItem {
-    private func openThread() {
+    private func fail(_ error: NSError, duringRead: Bool = false) {
+        condition.lock()
+        guard state != .closed, !(duringRead && state == .seeking) else {
+            condition.unlock()
+            return
+        }
+        state = .failed
+        condition.unlock()
+        delegate?.sourceDidFailed(error: error)
+        setTimerFireDate(.distantFuture)
+    }
+
+    private func isClosed() -> Bool {
+        condition.lock()
+        let closed = (state == .closed)
+        condition.unlock()
+        return closed
+    }
+
+    fileprivate func isIOInterrupted() -> Bool {
+        os_unfair_lock_lock(flagsLock)
+        defer { os_unfair_lock_unlock(flagsLock) }
+        return ioInterruptRequested
+    }
+
+    /// Snapshot of the track list; it is replaced on the open thread while the
+    /// main thread (seek/shutdown) and the close thread iterate it.
+    private func tracksSnapshot() -> [PlayerItemTrackProtocol] {
+        condition.lock()
+        defer { condition.unlock() }
+        return allPlayerItemTracks
+    }
+
+    /// The capacity timer is scheduled on the main run loop; Timer is not
+    /// thread-safe, so every fireDate change hops there.
+    private func setTimerFireDate(_ date: Date) {
+        runOnMainThread { [weak self] in
+            self?.timer.fireDate = date
+        }
+    }
+
+    private func readClocks() -> (video: KSClock, audio: KSClock) {
+        os_unfair_lock_lock(clockLock)
+        let v = videoClock
+        let a = audioClock
+        os_unfair_lock_unlock(clockLock)
+        return (v, a)
+    }
+
+    private func updateClocks(videoTime: CMTime, audioTime: CMTime) {
+        os_unfair_lock_lock(clockLock)
+        videoClock.time = videoTime
+        audioClock.time = audioTime
+        os_unfair_lock_unlock(clockLock)
+    }
+
+    private func setAudioStalled(_ stalled: Bool) {
+        os_unfair_lock_lock(clockLock)
+        isAudioStalled = stalled
+        os_unfair_lock_unlock(clockLock)
+    }
+
+    // The serial demux queue owns formatCtx and samples it while it is alive.
+    private func updateBytesRead(packetSize: Int64 = 0, force: Bool = true) {
+        pendingPacketBytes += packetSize
+        if packetSize > 0 {
+            pendingPacketCount += 1
+        }
+        guard force || pendingPacketCount >= 32 else { return }
+        let delta = pendingPacketBytes
+        pendingPacketBytes = 0
+        pendingPacketCount = 0
         bytesLock.lock()
+        let ioBytes = formatCtx?.pointee.pb?.pointee.bytes_read ?? 0
+        ioBytesRead = max(ioBytesRead, ioBytes)
+        packetBytesRead += delta
+        bytesLock.unlock()
+    }
+
+    private func openThread() {
+        pendingPacketBytes = 0
+        pendingPacketCount = 0
+        consecutiveReadErrors = 0
+        bytesLock.lock()
+        ioBytesRead = 0
         packetBytesRead = 0
         bytesLock.unlock()
         avformat_close_input(&self.formatCtx)
+        guard !isClosed() else {
+            return
+        }
         formatCtx = avformat_alloc_context()
         guard let formatCtx else {
-            error = NSError(errorCode: .formatCreate)
+            fail(NSError(errorCode: .formatCreate))
             return
         }
         var interruptCB = AVIOInterruptCB()
@@ -185,12 +321,7 @@ extension MEPlayerItem {
                 return 0
             }
             let formatContext = Unmanaged<MEPlayerItem>.fromOpaque(ctx).takeUnretainedValue()
-            switch formatContext.state {
-            case .finished, .closed, .failed:
-                return 1
-            default:
-                return 0
-            }
+            return formatContext.isIOInterrupted() ? 1 : 0
         }
         formatCtx.pointee.interrupt_callback = interruptCB
         // avformat_close_input这个函数会调用io_close2。但是自定义协议是不会调用io_close2这个函数
@@ -198,7 +329,7 @@ extension MEPlayerItem {
 //            0
 //        }
         setHttpProxy()
-        var avOptions = options.formatContextOptions.avOptions
+        var avOptions = options.inputFormatOptions(for: url).avOptions
         if let pb = options.process(url: url) {
             // 如果要自定义协议的话，那就用avio_alloc_context，对formatCtx.pointee.pb赋值
             formatCtx.pointee.pb = pb.getContext()
@@ -211,13 +342,25 @@ extension MEPlayerItem {
         }
         var result = avformat_open_input(&self.formatCtx, urlString, nil, &avOptions)
         av_dict_free(&avOptions)
+        updateBytesRead()
+        guard !isClosed() else {
+            avformat_close_input(&self.formatCtx)
+            return
+        }
         if result == AVError.eof.code {
-            state = .finished
-            delegate?.sourceDidFinished()
+            condition.lock()
+            let wasClosed = (state == .closed)
+            if !wasClosed {
+                state = .finished
+            }
+            condition.unlock()
+            if !wasClosed {
+                delegate?.sourceDidFinished()
+            }
             return
         }
         guard result == 0 else {
-            error = .init(errorCode: .formatOpenInput, avErrorCode: result)
+            fail(.init(errorCode: .formatOpenInput, avErrorCode: result))
             avformat_close_input(&self.formatCtx)
             return
         }
@@ -233,13 +376,22 @@ extension MEPlayerItem {
             formatCtx.pointee.max_analyze_duration = maxAnalyzeDuration
         }
         result = avformat_find_stream_info(formatCtx, nil)
+        updateBytesRead()
+        guard !isClosed() else {
+            avformat_close_input(&self.formatCtx)
+            return
+        }
         guard result == 0 else {
-            error = .init(errorCode: .formatFindStreamInfo, avErrorCode: result)
+            fail(.init(errorCode: .formatFindStreamInfo, avErrorCode: result))
             avformat_close_input(&self.formatCtx)
             return
         }
         // FIXME: hack, ffplay maybe should not use avio_feof() to test for the end
         formatCtx.pointee.pb?.pointee.eof_reached = 0
+        let isSeekable = formatCtx.pointee.pb.map { $0.pointee.seekable > 0 } ?? true
+        condition.lock()
+        cachedSeekable = isSeekable
+        condition.unlock()
         let flags = formatCtx.pointee.iformat.pointee.flags
         maxFrameDuration = flags & AVFMT_TS_DISCONT == AVFMT_TS_DISCONT ? 10.0 : 3600.0
         options.findTime = CACurrentMediaTime()
@@ -247,10 +399,10 @@ extension MEPlayerItem {
         seekByBytes = (flags & AVFMT_NO_BYTE_SEEK == 0) && (flags & AVFMT_TS_DISCONT != 0) && options.formatName != "ogg"
         if formatCtx.pointee.start_time != Int64.min {
             startTime = CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
-            videoClock.time = startTime
-            audioClock.time = startTime
+            updateClocks(videoTime: startTime, audioTime: startTime)
         }
         duration = TimeInterval(max(formatCtx.pointee.duration, 0) / Int64(AV_TIME_BASE))
+        options.isLiveStream = (duration == 0)
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
         if formatCtx.pointee.nb_chapters > 0 {
@@ -271,9 +423,30 @@ extension MEPlayerItem {
             startRecord(url: outputURL)
         }
         if videoTrack == nil, audioTrack == nil {
-            state = .failed
+            condition.lock()
+            let wasClosed = (state == .closed)
+            if !wasClosed {
+                state = .failed
+            }
+            condition.unlock()
+            if wasClosed {
+                avformat_close_input(&self.formatCtx)
+            } else {
+                delegate?.sourceDidFailed(error: nil)
+                setTimerFireDate(.distantFuture)
+            }
         } else {
-            state = .opened
+            condition.lock()
+            let wasClosed = (state == .closed)
+            if !wasClosed {
+                state = .opened
+            }
+            condition.unlock()
+            guard !wasClosed else {
+                avformat_close_input(&self.formatCtx)
+                return
+            }
+            delegate?.sourceDidOpened()
             read()
         }
     }
@@ -336,8 +509,9 @@ extension MEPlayerItem {
     }
 
     private func createCodec(formatCtx: UnsafeMutablePointer<AVFormatContext>) {
-        allPlayerItemTracks.removeAll()
+        var newPlayerItemTracks = [PlayerItemTrackProtocol]()
         assetTracks.removeAll()
+        assetTrackMap.removeAll(keepingCapacity: true)
         videoAdaptation = nil
         videoTrack = nil
         audioTrack = nil
@@ -349,13 +523,16 @@ extension MEPlayerItem {
                     if assetTrack.mediaType == .subtitle {
                         let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
                         assetTrack.subtitle = subtitle
-                        allPlayerItemTracks.append(subtitle)
+                        newPlayerItemTracks.append(subtitle)
                     }
                     assetTrack.seekByBytes = seekByBytes
                     return assetTrack
                 }
             }
             return nil
+        }
+        for track in assetTracks {
+            assetTrackMap[track.trackID] = track
         }
         var videoIndex: Int32 = -1
         if !options.videoDisable {
@@ -388,7 +565,7 @@ extension MEPlayerItem {
                 let frameCapacity = options.videoFrameMaxCount(fps: first.nominalFrameRate, naturalSize: naturalSize, isLive: duration == 0)
                 let track = options.syncDecodeVideo ? SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options)
                 track.delegate = self
-                allPlayerItemTracks.append(track)
+                newPlayerItemTracks.append(track)
                 videoTrack = track
                 if first.codecpar.codec_id != AV_CODEC_ID_MJPEG {
                     videoAudioTracks.append(track)
@@ -412,7 +589,7 @@ extension MEPlayerItem {
         }
         let index = av_find_best_stream(formatCtx, AVMEDIA_TYPE_AUDIO, wantedStreamNb, videoIndex, nil, 0)
         if let first = audios.first(where: {
-            index > 0 ? $0.trackID == index : true
+            index >= 0 ? $0.trackID == index : true
         }), first.codecpar.codec_id != AV_CODEC_ID_NONE {
             first.isEnabled = true
             options.process(assetTrack: first)
@@ -421,49 +598,75 @@ extension MEPlayerItem {
             let frameCapacity = options.audioFrameMaxCount(fps: fps, channelCount: Int(first.audioDescriptor?.audioFormat.channelCount ?? 2))
             let track = options.syncDecodeAudio ? SyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options)
             track.delegate = self
-            allPlayerItemTracks.append(track)
+            newPlayerItemTracks.append(track)
             audioTrack = track
             videoAudioTracks.append(track)
-            isAudioStalled = false
+            setAudioStalled(false)
         }
+        condition.lock()
+        allPlayerItemTracks = newPlayerItemTracks
+        condition.unlock()
     }
 
     private func read() {
-        readOperation = BlockOperation { [weak self] in
+        let operation = BlockOperation { [weak self] in
             guard let self else { return }
             Thread.current.name = (self.operationQueue.name ?? "") + "_read"
             Thread.current.stackSize = KSOptions.stackSize
             self.readThread()
         }
-        readOperation?.queuePriority = .veryHigh
-        readOperation?.qualityOfService = .userInteractive
-        if let readOperation {
-            operationQueue.addOperation(readOperation)
-        }
+        operation.queuePriority = .veryHigh
+        operation.qualityOfService = .userInteractive
+        // Publish and enqueue atomically with respect to shutdown(): either
+        // shutdown sees this operation (and makes close depend on it) or the
+        // read never starts on a closed item.
+        condition.lock()
+        defer { condition.unlock() }
+        guard state != .closed else { return }
+        readOperation = operation
+        operationQueue.addOperation(operation)
     }
 
     private func readThread() {
-        if state == .opened {
+        condition.lock()
+        let isOpened = (state == .opened)
+        condition.unlock()
+        if isOpened {
             if options.startPlayTime > 0 {
                 let timestamp = startTime + CMTime(seconds: options.startPlayTime)
                 let flags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
                 let seekStartTime = CACurrentMediaTime()
                 let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
-                audioClock.time = timestamp
-                videoClock.time = timestamp
-                KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime)")
+                updateClocks(videoTime: timestamp, audioTime: timestamp)
+                KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
             }
-            state = .reading
+            condition.lock()
+            let becameReading = (state == .opened)
+            if becameReading {
+                state = .reading
+            }
+            condition.unlock()
+            if becameReading {
+                setTimerFireDate(.distantPast)
+            }
         }
-        allPlayerItemTracks.forEach { $0.decode() }
-        while [MESourceState.paused, .seeking, .reading].contains(state) {
-            if state == .paused {
+        guard !isClosed() else { return }
+        tracksSnapshot().forEach { $0.decode() }
+        while true {
+            condition.lock()
+            while state == .paused || (state == .seeking && seekFlushPending) {
                 condition.wait()
             }
-            if state == .seeking {
-                let seekToTime = seekTime
+            let currentState = state
+            let seekToTime = seekTime
+            let requestID = seekRequestID
+            condition.unlock()
+            guard currentState == .seeking || currentState == .reading else {
+                break
+            }
+            if currentState == .seeking {
                 let time = mainClock().time
-                var increase = Int64(seekTime + startTime.seconds - time.seconds)
+                var increase = Int64(seekToTime + startTime.seconds - time.seconds)
                 var seekFlags = options.seekFlags
                 let timeStamp: Int64
                 if seekByBytes {
@@ -474,11 +677,12 @@ extension MEPlayerItem {
                         increase *= 180_000
                     }
                     var position = Int64(-1)
+                    let clocks = readClocks()
                     if position < 0 {
-                        position = videoClock.position
+                        position = clocks.video.position
                     }
                     if position < 0 {
-                        position = audioClock.position
+                        position = clocks.audio.position
                     }
                     if position < 0 {
                         position = avio_tell(formatCtx?.pointee.pb)
@@ -503,24 +707,42 @@ extension MEPlayerItem {
                     seekFlags &= ~AVSEEK_FLAG_BACKWARD
                     result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
                 }
+                updateBytesRead()
+                // A new position starts a clean slate for transient read errors.
+                consecutiveReadErrors = 0
                 KSLog("seek to \(seekToTime) spend Time: \(CACurrentMediaTime() - seekStartTime)")
-                if state == .closed {
+                condition.lock()
+                let isClosedNow = (state == .closed)
+                let seekChanged = (requestID != seekRequestID)
+                condition.unlock()
+                if isClosedNow {
                     break
                 }
-                if seekToTime != seekTime {
+                if seekChanged {
                     continue
                 }
                 isSeek = true
-                allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.seekingCompletionHandler?(result >= 0)
-                    self.seekingCompletionHandler = nil
+                tracksSnapshot().forEach { $0.seek(time: seekToTime) }
+                let soughtTime = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
+                condition.lock()
+                let becameReading = state == .seeking && requestID == seekRequestID
+                let completionHandler = becameReading ? seekingCompletionHandler : nil
+                if becameReading {
+                    seekingCompletionHandler = nil
+                    updateClocks(videoTime: soughtTime, audioTime: soughtTime)
+                    state = .reading
                 }
-                audioClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
-                videoClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
-                state = .reading
-            } else if state == .reading {
+                condition.unlock()
+                if let completionHandler {
+                    let succeeded = result >= 0
+                    DispatchQueue.main.async {
+                        completionHandler(succeeded)
+                    }
+                }
+                if becameReading {
+                    setTimerFireDate(.distantPast)
+                }
+            } else {
                 autoreleasepool {
                     _ = reading()
                 }
@@ -534,16 +756,15 @@ extension MEPlayerItem {
             return 0
         }
         let readResult = av_read_frame(formatCtx, corePacket)
-        if state == .closed {
-            return 0
+        if readResult >= 0 {
+            updateBytesRead(packetSize: Int64(max(0, corePacket.pointee.size)), force: false)
+        } else {
+            updateBytesRead(force: true)
         }
-        if readResult == 0 {
-            let pktSize = Int64(corePacket.pointee.size)
-            if pktSize > 0 {
-                bytesLock.lock()
-                packetBytesRead += pktSize
-                bytesLock.unlock()
-            }
+        let readStillCurrent = condition.withLock { state == .reading || state == .paused }
+        guard readStillCurrent else { return readResult }
+        if readResult >= 0 {
+            consecutiveReadErrors = 0
             if let outputFormatCtx, let formatCtx {
                 let index = Int(corePacket.pointee.stream_index)
                 if let outputIndex = streamMapping[index],
@@ -564,7 +785,7 @@ extension MEPlayerItem {
             if corePacket.pointee.size <= 0 {
                 return 0
             }
-            let first = assetTracks.first { $0.trackID == corePacket.pointee.stream_index }
+            let first = assetTrackMap[corePacket.pointee.stream_index]
             if let first, first.isEnabled {
                 packet.assetTrack = first
                 if first.mediaType == .video {
@@ -582,32 +803,96 @@ extension MEPlayerItem {
                 }
             }
         } else {
-            if readResult == AVError.eof.code || avio_feof(formatCtx?.pointee.pb) > 0 {
-                if options.isLoopPlay, allPlayerItemTracks.allSatisfy({ !$0.isLoopModel }) {
-                    allPlayerItemTracks.forEach { $0.isLoopModel = true }
+            let io = formatCtx?.pointee.pb
+            // FFmpeg can return EOF for AVIO EAGAIN. AVIO also sets eof_reached
+            // on read errors, and avio_feof() may issue another blocking read.
+            let readError = readResult == AVError.eof.code && io?.pointee.error == -Int32(EAGAIN)
+                ? -Int32(EAGAIN) : readResult
+            if retryTransientReadError(readError) {
+                return readResult
+            }
+            let ioReachedEOF = io?.pointee.eof_reached == 1 && io?.pointee.error == 0
+            if readError == AVError.eof.code || ioReachedEOF {
+                let tracks = tracksSnapshot()
+                if options.isLoopPlay, tracks.allSatisfy({ !$0.isLoopModel }) {
+                    guard condition.withLock({ state == .reading || state == .paused }) else { return readResult }
+                    tracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
-                    allPlayerItemTracks.forEach { $0.isEndOfFile = true }
-                    state = .finished
+                    condition.lock()
+                    let finished = state == .reading || state == .paused
+                    if finished {
+                        state = .finished
+                    }
+                    condition.unlock()
+                    if finished {
+                        tracks.forEach { $0.isEndOfFile = true }
+                    }
                 }
             } else {
-                //                        if IS_AVERROR_INVALIDDATA(readResult)
-                error = .init(errorCode: .readFrame, avErrorCode: readResult)
+                fail(.init(errorCode: .readFrame, avErrorCode: readError), duringRead: true)
             }
         }
         return readResult
     }
 
+    /// Decides whether a non-EOF `av_read_frame` failure is worth retrying.
+    /// Returns true when the caller should keep demuxing instead of failing.
+    ///
+    /// Live streams surface short network hiccups as EIO/ETIMEDOUT, and a
+    /// non-blocking protocol read surfaces EAGAIN. Treating those as fatal ends
+    /// playback on a blip that clears within a frame or two. Demux thread only.
+    private func retryTransientReadError(_ readResult: Int32) -> Bool {
+        let isNonBlocking = readResult == -Int32(EAGAIN) || readResult == -Int32(EINTR)
+        condition.lock()
+        defer { condition.unlock() }
+        guard state == .reading || state == .paused else { return true }
+        let isLiveIOError = (options.isLiveStream || !cachedSeekable)
+            && (readResult == -Int32(EIO) || readResult == -Int32(ETIMEDOUT))
+        let maxRetries: Int
+        let backoff: TimeInterval
+        if isNonBlocking {
+            maxRetries = 10
+            backoff = 0.010
+        } else if isLiveIOError {
+            maxRetries = 3
+            backoff = 0.030
+        } else {
+            return false
+        }
+        guard consecutiveReadErrors < maxRetries else { return false }
+        consecutiveReadErrors += 1
+        if let io = formatCtx?.pointee.pb, io.pointee.error == readResult {
+            io.pointee.error = 0
+            io.pointee.eof_reached = 0
+        }
+        // Wait releases the condition lock. Seek and shutdown broadcast so
+        // they can interrupt the backoff immediately.
+        let retryAt = Date(timeIntervalSinceNow: backoff)
+        while state == .reading || state == .paused {
+            guard condition.wait(until: retryAt) else { break }
+        }
+        return true
+    }
+
     private func pause() {
+        condition.lock()
         if state == .reading {
             state = .paused
         }
+        condition.unlock()
     }
 
     private func resume() {
-        if state == .paused {
+        condition.lock()
+        let becameReading = (state == .paused)
+        if becameReading {
             state = .reading
             condition.signal()
+        }
+        condition.unlock()
+        if becameReading {
+            setTimerFireDate(.distantPast)
         }
     }
 }
@@ -616,41 +901,62 @@ extension MEPlayerItem {
 
 extension MEPlayerItem: MediaPlayback {
     var seekable: Bool {
-        guard let formatCtx else {
-            return false
-        }
-        var seekable = true
-        if let ioContext = formatCtx.pointee.pb {
-            seekable = ioContext.pointee.seekable > 0
-        }
-        return seekable
+        condition.lock()
+        defer { condition.unlock() }
+        return cachedSeekable
     }
 
     public func prepareToPlay() {
-        state = .opening
-        openOperation = BlockOperation { [weak self] in
+        let operation = BlockOperation { [weak self] in
             guard let self else { return }
             Thread.current.name = (self.operationQueue.name ?? "") + "_open"
             Thread.current.stackSize = KSOptions.stackSize
             self.openThread()
         }
-        openOperation?.queuePriority = .veryHigh
-        openOperation?.qualityOfService = .userInteractive
-        if let openOperation {
-            operationQueue.addOperation(openOperation)
-        }
+        operation.queuePriority = .veryHigh
+        operation.qualityOfService = .userInteractive
+        condition.lock()
+        defer { condition.unlock() }
+        guard state != .closed else { return }
+        state = .opening
+        openOperation = operation
+        operationQueue.addOperation(operation)
     }
 
     public func shutdown() {
-        guard state != .closed else { return }
+        condition.lock()
+        guard state != .closed else {
+            condition.unlock()
+            return
+        }
         state = .closed
-        av_packet_free(&outputPacket)
-        stopRecord()
+        cachedSeekable = false
+        let readOperation = self.readOperation
+        let openOperation = self.openOperation
+        let tracks = allPlayerItemTracks
+        let pendingSeek = seekingCompletionHandler
+        seekingCompletionHandler = nil
+        condition.broadcast()
+        condition.unlock()
+        if let pendingSeek {
+            DispatchQueue.main.async {
+                pendingSeek(false)
+            }
+        }
+        let timer = self.timer
+        runOnMainThread {
+            timer.invalidate()
+        }
         // 故意循环引用。等结束了。才释放
         let closeOperation = BlockOperation {
             Thread.current.name = (self.operationQueue.name ?? "") + "_close"
-            self.allPlayerItemTracks.forEach { $0.shutdown() }
+            self.tracksSnapshot().forEach { $0.shutdown() }
+            // The read thread writes recorded packets; finish the recording
+            // only after it has exited (close depends on readOperation).
+            self.stopRecord()
+            av_packet_free(&self.outputPacket)
             KSLog("清空formatCtx")
+            self.updateBytesRead()
             // 自定义的协议才会av_class为空
             if let formatCtx = self.formatCtx, (formatCtx.pointee.flags & AVFMT_FLAG_CUSTOM_IO) != 0, let opaque = formatCtx.pointee.pb.pointee.opaque {
                 let value = Unmanaged<AbstractAVIOContext>.fromOpaque(opaque).takeRetainedValue()
@@ -671,18 +977,21 @@ extension MEPlayerItem: MediaPlayback {
         if let readOperation {
             readOperation.cancel()
             closeOperation.addDependency(readOperation)
-        } else if let openOperation {
+        }
+        if let openOperation {
             openOperation.cancel()
             closeOperation.addDependency(openOperation)
         }
-        operationQueue.addOperation(closeOperation)
-        condition.signal()
-        if options.syncDecodeVideo || options.syncDecodeAudio {
-            DispatchQueue.global().async { [weak self] in
-                self?.allPlayerItemTracks.forEach { $0.shutdown() }
-            }
-        }
+        // Must be stored before enqueueing: the operation clears it when done,
+        // and storing it afterwards would keep the self <-> closeOperation
+        // cycle alive forever (leaking the whole item).
         self.closeOperation = closeOperation
+        operationQueue.addOperation(closeOperation)
+        // Immediately wake and tear down track buffers so decode threads release
+        // 4K CVPixelBuffers right away instead of waiting for readOperation to exit.
+        DispatchQueue.global(qos: .userInitiated).async {
+            tracks.forEach { $0.shutdown() }
+        }
     }
 
     func stopRecord() {
@@ -693,28 +1002,68 @@ extension MEPlayerItem: MediaPlayback {
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
         resetVideoDisplayFPS()
+        var shouldFlushTracks = false
+        var shouldStartRead = false
+        var handled = true
+        var replacedHandler: ((Bool) -> Void)?
+        condition.lock()
         if state == .reading || state == .paused {
             seekTime = time
             state = .seeking
             seekingCompletionHandler = completion
+            seekFlushPending = true
             condition.broadcast()
-            allPlayerItemTracks.forEach { $0.seek(time: time) }
+            shouldFlushTracks = true
         } else if state == .finished {
             seekTime = time
             state = .seeking
             seekingCompletionHandler = completion
-            read()
+            shouldStartRead = true
         } else if state == .seeking {
             seekTime = time
+            replacedHandler = seekingCompletionHandler
             seekingCompletionHandler = completion
+        } else {
+            // idle/opening/opened/closed/failed: nothing will ever complete it.
+            handled = false
         }
-        isAudioStalled = audioTrack == nil
+        if handled {
+            seekRequestID &+= 1
+        }
+        let tracks = allPlayerItemTracks
+        condition.unlock()
+        if let replacedHandler {
+            // Superseded by a newer target: report it instead of dropping it.
+            DispatchQueue.main.async {
+                replacedHandler(false)
+            }
+        }
+        guard handled else {
+            completion(false)
+            return
+        }
+        if shouldFlushTracks {
+            tracks.forEach { $0.seek(time: time) }
+            condition.withLock {
+                seekFlushPending = false
+                condition.broadcast()
+            }
+        } else if shouldStartRead {
+            read()
+        }
+        setAudioStalled(audioTrack == nil || isAudioIgnoredForBuffering)
     }
 }
 
 extension MEPlayerItem: CodecCapacityDelegate {
     func codecDidChangeCapacity() {
-        let loadingState = options.playable(capacitys: videoAudioTracks, isFirst: isFirst, isSeek: isSeek)
+        let capacitys = bufferingCapacities()
+        var loadingState = options.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
+        if isFirst, loadingState.isPlayable, options.isLiveStream {
+            alignLiveTracksForStart()
+            // Trimming may have emptied a queue: only start when still playable.
+            loadingState = options.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
+        }
         delegate?.sourceDidChange(loadingState: loadingState)
         if loadingState.isPlayable {
             isFirst = false
@@ -731,19 +1080,133 @@ extension MEPlayerItem: CodecCapacityDelegate {
         }
     }
 
-    func codecDidFinished(track: some CapacityProtocol) {
-        if track.mediaType == .audio {
-            isAudioStalled = true
+    /// alignLiveTracksForStart trims pre-IDR audio (or stale video) accumulated
+    /// while waiting for the first decodable live HEVC/H.264 keyframe and snaps
+    /// both clocks to the aligned start timestamp. Without this, audio and video
+    /// start 0.4-1.2 s apart on live MPEG-TS streams, causing a visible ~1 s
+    /// shake/catch-up burst right after the first frame appears.
+    /// The tracks that gate buffering. On a live stream with video, an audio
+    /// track whose decoder failed, or that has delivered nothing for a few
+    /// seconds while video flows, would otherwise keep `playable` false forever
+    /// (endless buffering); drop it and drive the clock from video until audio
+    /// data shows up again.
+    private func bufferingCapacities() -> [CapacityProtocol] {
+        guard options.isLiveStream, let videoTrack, let audioTrack, !options.videoDisable else {
+            liveAudioSilentSince = nil
+            if isAudioIgnoredForBuffering {
+                isAudioIgnoredForBuffering = false
+            }
+            return videoAudioTracks
         }
+        let audioHasData = audioTrack.frameCount > 0 || audioTrack.packetCount > 0
+        let videoHasData = videoTrack.frameCount > 0 || videoTrack.packetCount > 0
+        var ignoreAudio = false
+        if audioTrack.isDecodeFailed {
+            ignoreAudio = true
+        } else if audioHasData {
+            liveAudioSilentSince = nil
+        } else if !audioTrack.isEndOfFile, videoHasData {
+            let now = CACurrentMediaTime()
+            if let since = liveAudioSilentSince {
+                ignoreAudio = isAudioIgnoredForBuffering || now - since >= 3.0
+            } else {
+                liveAudioSilentSince = now
+            }
+        }
+        if ignoreAudio != isAudioIgnoredForBuffering {
+            isAudioIgnoredForBuffering = ignoreAudio
+            KSLog("[audio] live audio \(ignoreAudio ? "failed/silent, buffering on video only" : "recovered")")
+            setAudioStalled(ignoreAudio)
+        }
+        if ignoreAudio {
+            return videoAudioTracks.filter { $0.mediaType != .audio }
+        }
+        return videoAudioTracks
+    }
+
+    private func alignLiveTracksForStart() {
+        guard let vTrack = videoTrack, let vFirst = vTrack.outputRenderQueue.peek() else {
+            return
+        }
+        let vTime = vFirst.cmtime
+        let vSec = vTime.seconds
+        guard vSec.isFinite else { return }
+        if let aTrack = audioTrack, let aFirst = aTrack.outputRenderQueue.peek() {
+            let aSec = aFirst.seconds
+            if aSec.isFinite {
+                let delta = vSec - aSec
+                if delta > 0.06, delta < 5.0 {
+                    // Audio started before the first video IDR: drop stale audio
+                    // frames up to the first video frame's timestamp.
+                    let threshold = vSec - 0.03
+                    while aTrack.outputRenderQueue.count > 1,
+                          let nextA = aTrack.outputRenderQueue.peek(),
+                          nextA.seconds < threshold
+                    {
+                        _ = aTrack.outputRenderQueue.pop(where: nil)
+                    }
+                    // Every decoded frame was stale: also drop the queued
+                    // packets from before the first video frame, otherwise
+                    // they are decoded next and audio still starts early.
+                    if let lastA = aTrack.outputRenderQueue.peek(), lastA.seconds < threshold,
+                       let asyncAudio = aTrack as? AsyncPlayerItemTrack<AudioFrame>
+                    {
+                        while asyncAudio.packetQueue.pop(where: { item, _ in item.seconds < threshold }) != nil {}
+                    }
+                } else if delta < -0.06, delta > -5.0 {
+                    // Video started ahead of audio: drop stale video frames up to
+                    // the first audio frame's timestamp.
+                    while vTrack.outputRenderQueue.count > 1,
+                          let nextV = vTrack.outputRenderQueue.peek(),
+                          nextV.seconds < aSec - 0.03
+                    {
+                        _ = vTrack.outputRenderQueue.pop(where: nil)
+                    }
+                }
+            }
+        }
+        if let alignedV = vTrack.outputRenderQueue.peek() {
+            let alignedA = audioTrack?.outputRenderQueue.peek()?.cmtime ?? alignedV.cmtime
+            updateClocks(videoTime: alignedV.cmtime, audioTime: alignedA)
+        }
+    }
+
+    func codecDidFinished(track: some CapacityProtocol) {
+        // Called from render threads (including the CoreAudio RT thread):
+        // never run the bookkeeping, delegate calls or seek there. Coalesce to
+        // one pending main-thread pass.
+        let isAudio = track.mediaType == .audio
+        os_unfair_lock_lock(flagsLock)
+        let alreadyPending = codecFinishPending
+        codecFinishPending = true
+        os_unfair_lock_unlock(flagsLock)
+        if isAudio {
+            // Leaf lock store; the clock switch must not wait for main.
+            setAudioStalled(true)
+        }
+        guard !alreadyPending else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            os_unfair_lock_lock(self.flagsLock)
+            self.codecFinishPending = false
+            os_unfair_lock_unlock(self.flagsLock)
+            self.handleCodecDidFinished()
+        }
+    }
+
+    private func handleCodecDidFinished() {
         let allSatisfy = videoAudioTracks.allSatisfy { $0.isEndOfFile && $0.frameCount == 0 && $0.packetCount == 0 }
         if allSatisfy {
             delegate?.sourceDidFinished()
             timer.fireDate = Date.distantFuture
             if options.isLoopPlay {
-                isAudioStalled = audioTrack == nil
+                setAudioStalled(audioTrack == nil)
                 audioTrack?.isLoopModel = false
                 videoTrack?.isLoopModel = false
-                if state == .finished {
+                condition.lock()
+                let isFinished = (state == .finished)
+                condition.unlock()
+                if isFinished {
                     seek(time: 0) { _ in }
                 }
             }
@@ -751,7 +1214,10 @@ extension MEPlayerItem: CodecCapacityDelegate {
     }
 
     private func adaptableVideo(loadingState: LoadingState) {
-        if options.videoDisable || videoAdaptation == nil || loadingState.isEndOfFile || loadingState.isSeek || state == .seeking {
+        condition.lock()
+        let isSeeking = (state == .seeking)
+        condition.unlock()
+        if options.videoDisable || videoAdaptation == nil || loadingState.isEndOfFile || loadingState.isSeek || isSeeking {
             return
         }
         guard let track = videoTrack else {
@@ -787,19 +1253,25 @@ extension MEPlayerItem: CodecCapacityDelegate {
 
 extension MEPlayerItem: OutputRenderSourceDelegate {
     func mainClock() -> KSClock {
-        isAudioStalled ? videoClock : audioClock
+        os_unfair_lock_lock(clockLock)
+        let clock = isAudioStalled ? videoClock : audioClock
+        os_unfair_lock_unlock(clockLock)
+        return clock
     }
 
     public func setVideo(time: CMTime, position: Int64) {
 //        print("[video] video interval \(CACurrentMediaTime() - videoClock.lastMediaTime) video diff \(time.seconds - videoClock.time.seconds)")
+        os_unfair_lock_lock(clockLock)
         videoClock.time = time
         videoClock.position = position
-        let diff = videoClock.lastMediaTime - lastVideoDisplayTime
+        let lastMediaTime = videoClock.lastMediaTime
+        os_unfair_lock_unlock(clockLock)
+        let diff = lastMediaTime - lastVideoDisplayTime
         videoDisplayCount += 1
         if diff > 1 {
             dynamicInfo.displayFPS = Double(videoDisplayCount) / diff
             videoDisplayCount = 0
-            lastVideoDisplayTime = videoClock.lastMediaTime
+            lastVideoDisplayTime = lastMediaTime
         }
     }
 
@@ -817,11 +1289,10 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
 
     public func setAudio(time: CMTime, position: Int64) {
 //        print("[audio] setAudio: \(time.seconds)")
-        // 切换到主线程的话，那播放起来会更顺滑
-        runOnMainThread {
-            self.audioClock.time = time
-            self.audioClock.position = position
-        }
+        os_unfair_lock_lock(clockLock)
+        audioClock.time = time
+        audioClock.position = position
+        os_unfair_lock_unlock(clockLock)
     }
 
     public func getVideoOutputRender(force: Bool) -> VideoVTBFrame? {

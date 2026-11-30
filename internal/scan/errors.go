@@ -179,12 +179,19 @@ func newProbeTransportError(err error) *ProbeError {
 	}
 }
 
-// newProbeContentError classifies a response that is not playable media.
+// newProbeContentError distinguishes a body-read timeout from other failures
+// to read or recognize the media sample.
 func newProbeContentError(err error) error {
 	if err == nil {
 		return nil
 	}
-	return &ProbeError{Reason: ProbeReasonRequestFailed, Detail: err.Error(), Err: err}
+	reason := ProbeReasonRequestFailed
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout()) {
+		reason = ProbeReasonTimeout
+	}
+	return &ProbeError{Reason: reason, Detail: err.Error(), Err: err}
 }
 
 // probeErrorReason maps a transport error onto the probe reason taxonomy.
@@ -200,14 +207,17 @@ func probeErrorReason(err error) ProbeErrorReason {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return ProbeReasonTimeout
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) {
+	if matchesSocketError(err, syscall.ECONNREFUSED) {
 		return ProbeReasonConnectionRefused
 	}
 	if isTLSError(err) {
 		return ProbeReasonTLSFailed
 	}
-	// Windows reports WSAECONNREFUSED with its own wording; keep the textual
-	// fallback for wrapped errors whose errno is not comparable.
+	if matchesSocketError(err, syscall.ECONNRESET) || matchesSocketError(err, syscall.ECONNABORTED) ||
+		matchesSocketError(err, syscall.EHOSTUNREACH) || matchesSocketError(err, syscall.ENETUNREACH) {
+		return ProbeReasonRequestFailed
+	}
+	// Some transports only forward a text description of the error.
 	lower := strings.ToLower(err.Error())
 	if strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused") {
 		return ProbeReasonConnectionRefused

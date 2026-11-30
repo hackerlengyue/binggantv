@@ -40,6 +40,7 @@ func readDarwinSystemLocale() string {
 }
 
 func parseDarwinDefaultsLocale(raw string) string {
+	var out []string
 	for _, line := range strings.Split(raw, "\n") {
 		s := strings.TrimSpace(line)
 		if s == "" || s == "(" || s == ")" {
@@ -49,8 +50,8 @@ func parseDarwinDefaultsLocale(raw string) string {
 		s = strings.Trim(s, `"`)
 		s = strings.TrimSpace(s)
 		if s != "" {
-			return s
+			out = append(out, s)
 		}
 	}
-	return ""
+	return strings.Join(out, ",")
 }

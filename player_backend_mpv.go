@@ -9,8 +9,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
-	"kankan/internal/player/mpvbackend"
+	"binggantv/internal/player"
+	"binggantv/internal/player/mpvbackend"
 )
 
 // mpvNativeSurface adapts the in-process libmpv backend to
@@ -20,6 +20,7 @@ type mpvNativeSurface struct {
 	backend       *mpvbackend.Backend
 	lastAspectIdx int
 	aspectSet     bool
+	frameServices ui.Services
 }
 
 var _ nativePlayerSurface = (*mpvNativeSurface)(nil)
@@ -48,6 +49,10 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 	if c == nil || s == nil || s.backend == nil {
 		return
 	}
+	if services := c.Services(); s.frameServices != services {
+		s.frameServices = services
+		s.backend.SetFrameListener(services.Invalidate)
+	}
 	if !s.aspectSet || s.lastAspectIdx != aspectIdx {
 		s.aspectSet = true
 		s.lastAspectIdx = aspectIdx
@@ -59,13 +64,11 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 		return
 	}
 	if aspectIdx == 1 || aspectIdx == 3 {
-		winW, winH := c.Size()
-		availW := max(float32(16), winW)
-		availH := max(float32(9), winH)
-		boxW, boxH := nativeAspectBox(availW, availH, aspectIdx)
-		ui.Box(c).Fill().Center().Children(func() {
-			ui.Image(c.Key(key), bmp).Size(boxW, boxH).Fit(ui.FillBox)
-		})
+		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
+			Draw(func(p *ui.Painter, tile ui.Rect) {
+				w, h := nativeAspectBox(tile.W, tile.H, aspectIdx)
+				p.Image(bmp, ui.Rect{X: tile.X + (tile.W-w)/2, Y: tile.Y + (tile.H-h)/2, W: w, H: h}, ui.FillBox)
+			})
 		return
 	}
 	// Auto: absorb codec macroblock padding. A 1080-line H.264 picture decodes

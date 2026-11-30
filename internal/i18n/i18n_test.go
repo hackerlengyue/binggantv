@@ -188,6 +188,54 @@ func TestResolveLanguageFromEnvironmentAndPlatform(t *testing.T) {
 	}
 }
 
+func TestSetRuntimeSystemLocaleOverride(t *testing.T) {
+	t.Cleanup(func() { SetRuntimeSystemLocale("") })
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANGUAGE", "")
+	t.Setenv("LANG", "en_US.UTF-8")
+
+	old := detectSystemLocale
+	detectSystemLocale = func() string { return "de-DE" }
+	t.Cleanup(func() { detectSystemLocale = old })
+
+	// Without runtime override, LANG wins over platformSystemLocale.
+	if got := ResolveLanguage(FollowSystem); got != LangEn {
+		t.Fatalf("baseline ResolveLanguage(FollowSystem) = %q, want %q", got, LangEn)
+	}
+
+	// Runtime override takes precedence for FollowSystem (both over LANG and cached platform locale).
+	SetRuntimeSystemLocale("ja-JP")
+	if got := RuntimeSystemLocale(); got != "ja-JP" {
+		t.Fatalf("RuntimeSystemLocale() = %q, want %q", got, "ja-JP")
+	}
+	if got := ResolveLanguage(FollowSystem); got != LangJa {
+		t.Fatalf("ResolveLanguage(FollowSystem) after ja-JP = %q, want %q", got, LangJa)
+	}
+	if got := ResolveLanguage(""); got != LangJa {
+		t.Fatalf("ResolveLanguage(\"\") after ja-JP = %q, want %q", got, LangJa)
+	}
+	// Explicit settings stay unaffected by the runtime system locale.
+	if got := ResolveLanguage("Deutsch"); got != LangDe {
+		t.Fatalf("ResolveLanguage(Deutsch) = %q, want %q", got, LangDe)
+	}
+
+	// Switching live override updates immediately.
+	SetRuntimeSystemLocale("zh-HK")
+	if got := ResolveLanguage(FollowSystem); got != LangZhHK {
+		t.Fatalf("ResolveLanguage(FollowSystem) after zh-HK = %q, want %q", got, LangZhHK)
+	}
+
+	// Clearing the override falls back to normal resolution.
+	SetRuntimeSystemLocale("")
+	if got := RuntimeSystemLocale(); got != "" {
+		t.Fatalf("RuntimeSystemLocale() after clear = %q, want empty", got)
+	}
+	if got := ResolveLanguage(FollowSystem); got != LangEn {
+		t.Fatalf("ResolveLanguage(FollowSystem) after clear = %q, want %q", got, LangEn)
+	}
+}
+
 func TestTranslationFallbacks(t *testing.T) {
 	if got := T("English", "进度"); got != "Progress" {
 		t.Errorf("T(English, 进度) = %q, want %q", got, "Progress")
@@ -348,6 +396,30 @@ func TestTranslationIdentityForZhHans(t *testing.T) {
 	}
 }
 
+func TestSettingsProgressAndExternalSubtitleTranslations(t *testing.T) {
+	keys := []string{
+		"正在删除模型：",
+		"正在切换投屏接收状态…",
+		"正在读取本地模型…",
+		"首次打开需要扫描模型目录，请稍候",
+		"外挂字幕",
+	}
+	for _, lang := range SupportedLanguages() {
+		t.Run(string(lang.Code), func(t *testing.T) {
+			for _, key := range keys {
+				value, ok := dictLookup(lang.Code, key)
+				if !ok {
+					t.Errorf("missing translation for %q", key)
+					continue
+				}
+				if got := T(lang.SettingValue, key); got != value {
+					t.Errorf("T(%q, %q) = %q, want %q", lang.SettingValue, key, got, value)
+				}
+			}
+		})
+	}
+}
+
 // TestAllCodebaseTranslationLiteralsCovered scans the repository for tr("...")
 // and i18n.T(setting, "...") literals and requires full en + zh-Hant coverage.
 func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
@@ -405,9 +477,14 @@ func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
 				break
 			}
 		}
-		if i18nAlias == "" {
-			return nil
-		}
+		// A file without a direct kankan/internal/i18n import can still translate: the
+		// package-wide convention is to inject a `tr func(string) string` helper (or a
+		// parameter of that name) from the caller, which player_polish.go and
+		// player_subtitles_native.go do for the player HUD and subtitle menu. Those
+		// literals used to escape every coverage check, so an untranslated
+		// tr("外挂字幕") reached the UI. Scan such files with the conventional helper
+		// names only; without the import there is no i18n.T form to match.
+		conventionalOnly := i18nAlias == ""
 
 		// Collect local helper identifiers that delegate to i18n.T (e.g. tr, tLang).
 		wrappers := map[string]bool{
@@ -451,8 +528,10 @@ func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
 					litArg = call.Args[0]
 				}
 			case *ast.SelectorExpr:
-				if pkgIdent, ok := fn.X.(*ast.Ident); ok && pkgIdent.Name == i18nAlias && fn.Sel.Name == "T" && len(call.Args) == 2 {
-					litArg = call.Args[1]
+				if !conventionalOnly && fn.Sel.Name == "T" && len(call.Args) == 2 {
+					if pkgIdent, ok := fn.X.(*ast.Ident); ok && pkgIdent.Name == i18nAlias {
+						litArg = call.Args[1]
+					}
 				}
 			}
 			basicLit, ok := litArg.(*ast.BasicLit)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/klauspost/compress/gzip"
@@ -31,21 +32,30 @@ var gzipReaderPool = sync.Pool{
 // consumed the payload's header bytes, so it is reported directly instead of retrying with
 // a fresh reader on an advanced stream; the error matches gzip.NewReader's.
 func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
-	if pooled, _ := gzipReaderPool.Get().(*gzip.Reader); pooled != nil {
-		if err := pooled.Reset(r); err != nil {
-			return nil, err
-		}
-		return pooled, nil
+	reader := gzipReaderPool.Get().(*gzip.Reader)
+	if err := reader.Reset(r); err != nil {
+		// Close requires an initialized decompressor. Reset onto an empty input
+		// to detach the failed body and retain the reader for the next borrow.
+		_ = reader.Reset(http.NoBody)
+		gzipReaderPool.Put(reader)
+		return nil, err
 	}
-	return gzip.NewReader(r)
+	return reader, nil
 }
 
-// releaseGzipReader closes a borrowed reader and returns it to the pool.
+// An empty gzip member lets Reset reach the inflater after reading the header.
+const emptyGzipMember = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+// releaseGzipReader closes a borrowed reader and detaches its input before pooling it.
 func releaseGzipReader(reader *gzip.Reader) {
 	if reader == nil {
 		return
 	}
 	_ = reader.Close()
+	// Reset(http.NoBody) resets gzip's buffer but returns at header EOF before
+	// resetting the inflater, which can still point directly at an io.ByteReader.
+	_ = reader.Reset(strings.NewReader(emptyGzipMember))
+	_ = reader.Reset(http.NoBody)
 	gzipReaderPool.Put(reader)
 }
 
@@ -59,7 +69,7 @@ func DecodeGzipResponse(resp *http.Response) error {
 	if err != nil {
 		return err
 	}
-	resp.Body = &gzipResponseBody{Reader: reader, upstream: resp.Body}
+	resp.Body = &gzipResponseBody{reader: reader, upstream: resp.Body}
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = -1
@@ -69,28 +79,40 @@ func DecodeGzipResponse(resp *http.Response) error {
 
 var errGzipBodyClosed = errors.New("netx: gzip response body closed")
 
-// gzipResponseBody owns a pooled decompressor until Close, then returns it to the pool. It
-// never hands a recycled reader a second body: Read after Close reports an error instead.
+// gzipResponseBody keeps the decompressor private so io.Copy uses the guarded Read.
 type gzipResponseBody struct {
-	*gzip.Reader
-	upstream io.ReadCloser
-	released bool
+	upstream  io.ReadCloser
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+
+	mu     sync.Mutex // guards the inflater for the duration of Read
+	reader *gzip.Reader
 }
 
 func (b *gzipResponseBody) Read(p []byte) (int, error) {
-	if b.released {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed.Load() {
 		return 0, errGzipBodyClosed
 	}
-	return b.Reader.Read(p)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return b.reader.Read(p)
 }
 
 func (b *gzipResponseBody) Close() error {
-	if b.released {
-		return b.upstream.Close()
-	}
-	b.released = true
-	releaseGzipReader(b.Reader)
-	return b.upstream.Close()
+	b.closeOnce.Do(func() {
+		b.closed.Store(true)
+		// Close the upstream first so a blocked Read can release mu.
+		b.closeErr = b.upstream.Close()
+		b.mu.Lock()
+		releaseGzipReader(b.reader)
+		b.reader = nil
+		b.mu.Unlock()
+	})
+	return b.closeErr
 }
 
 type PartialGzipHLSState uint8

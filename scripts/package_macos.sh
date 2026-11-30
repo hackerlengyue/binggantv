@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 #
-# package_macos.sh — build kankan.app and a distributable macOS .dmg.
+# package_macos.sh — build binggantv.app and a distributable macOS .dmg.
 #
 # The app is built with `go tool mygo build` when MyGo is available, which
 # produces the .app bundle declared by mygo.json (URL schemes aptv:// and
-# kankan://, .m3u/.m3u8/.txt document types and resources/icon.png). If MyGo
+# binggantv://, .m3u/.m3u8 document types and resources/icon.png). If MyGo
 # is missing or its build fails, the script falls back to a plain
 # `CGO_ENABLED=0 go build` and assembles an equivalent bundle by hand.
 #
 # With MyGo, modules/appleplayer (the Swift native player) is built into
-# kankan.app/Contents/Frameworks as libAppleplayer.dylib, together with the
+# binggantv.app/Contents/Frameworks as libAppleplayer.dylib, together with the
 # FFmpegKit and KSPlayer frameworks its Swift package brings. That native code
 # is signed from the inside out — every nested dylib and framework before the
 # .app bundle — because notarization rejects a bundle holding unsigned or
@@ -30,13 +30,15 @@
 #   ARCH                 arm64 | amd64 | universal (default: host architecture)
 #   OUTPUT_DIR           output directory (default: dist)
 #   BUNDLE_FFMPEG=1      copy ffmpeg and ffprobe into
-#                        kankan.app/Contents/Resources/bin/ (looked up on PATH)
+#                        binggantv.app/Contents/Resources/bin/ (looked up on PATH)
 #   FFMPEG_BIN           explicit ffmpeg binary to bundle (implies bundling)
 #   FFPROBE_BIN          explicit ffprobe binary to bundle (implies bundling)
 #   FORCE_GO_BUILD=1     skip MyGo and always use the plain go build fallback
-#   CODESIGN_IDENTITY    "Developer ID Application: ..." identity for codesigning;
-#                        also passed to `mygo build -sign`, which signs the
-#                        Swift module dylibs and frameworks it bundles
+#   CODESIGN_IDENTITY    "Developer ID Application: ..." identity (or its
+#                        SHA-1 fingerprint) for codesigning the .app and the
+#                        .dmg. MyGo itself signs its build output ad hoc; the
+#                        Developer ID signature is applied here, once, after
+#                        the doomed static frameworks are pruned
 #   REQUIRE_NATIVE_MODULE=1  fail when the .app has no
 #                        Contents/Frameworks/libAppleplayer*.dylib instead of
 #                        warning that the native player is unavailable
@@ -49,8 +51,8 @@
 #                        links to non-system libraries (not portable)
 #
 # Output:
-#   dist/kankan-<version>-macos-<arch>.dmg (+ .sha256)
-#   dist/kankan-<version>-macos-<arch>.zip (+ .sha256) when hdiutil is missing
+#   dist/binggantv-<version>-macos-<arch>.dmg (+ .sha256)
+#   dist/binggantv-<version>-macos-<arch>.zip (+ .sha256) when hdiutil is missing
 #
 set -euo pipefail
 shopt -s nullglob
@@ -58,8 +60,9 @@ shopt -s nullglob
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-APP_NAME="kankan"
-VERSION=""
+APP_NAME="binggantv"
+APP_DISPLAY_NAME="饼干TV"
+VERSION="${VERSION:-}"
 BUNDLE_ID=""
 ARCH="${ARCH:-}"
 DIST_DIR=""
@@ -112,7 +115,15 @@ load_manifest() {
 		BUNDLE_ID="$(read_json_string identifier)"
 	fi
 	VERSION="${VERSION:-0.0.0}"
-	BUNDLE_ID="${BUNDLE_ID:-com.example.kankan}"
+	BUNDLE_ID="${BUNDLE_ID:-com.example.binggantv}"
+	validate_version
+}
+
+# The version becomes part of the artifact name and Info.plist.
+validate_version() {
+	local LC_ALL=C
+	[[ "$VERSION" =~ ^[0-9A-Za-z._+-]{1,32}$ ]] ||
+		die "VERSION '$VERSION' is invalid: use 1-32 characters of [0-9A-Za-z._+-]"
 }
 
 normalize_arch() {
@@ -239,7 +250,7 @@ write_info_plist() {
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>${APP_NAME}</string>
+	<string>${APP_DISPLAY_NAME}</string>
 	<key>CFBundleExecutable</key>
 	<string>${APP_NAME}</string>
 	<key>CFBundleIconFile</key>
@@ -249,13 +260,31 @@ write_info_plist() {
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>${APP_NAME}</string>
+	<string>${APP_DISPLAY_NAME}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>${VERSION}</string>
 	<key>CFBundleVersion</key>
 	<string>${VERSION}</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+		<string>zh-Hant</string>
+		<string>zh-HK</string>
+		<string>en</string>
+		<string>ja</string>
+		<string>de</string>
+		<string>es</string>
+		<string>pt</string>
+		<string>ru</string>
+		<string>ar</string>
+		<string>th</string>
+		<string>tr</string>
+		<string>vi</string>
+	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -264,6 +293,7 @@ write_info_plist() {
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>aptv</string>
+				<string>binggantv</string>
 				<string>kankan</string>
 			</array>
 		</dict>
@@ -288,6 +318,31 @@ write_info_plist() {
 			<key>LSHandlerRank</key>
 			<string>Alternate</string>
 		</dict>
+		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mp4</string>
+				<string>m4v</string>
+				<string>mkv</string>
+				<string>mov</string>
+				<string>ts</string>
+				<string>flv</string>
+				<string>webm</string>
+				<string>avi</string>
+			</array>
+			<key>CFBundleTypeMIMETypes</key>
+			<array>
+				<string>video/mp4</string>
+				<string>video/quicktime</string>
+				<string>video/x-matroska</string>
+			</array>
+			<key>CFBundleTypeName</key>
+			<string>Video File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
@@ -301,7 +356,7 @@ write_info_plist() {
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>kankan 需要访问本地网络以播放局域网 IPTV 直播源和发现投屏设备。</string>
+	<string>饼干TV 需要访问本地网络以播放局域网 IPTV 直播源和发现投屏设备。</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 </dict>
@@ -311,20 +366,35 @@ PLIST
 
 assemble_app() {
 	local app="$1"
-	local arm_bin="$WORK_DIR/kankan-arm64"
-	local amd_bin="$WORK_DIR/kankan-amd64"
+	local arm_bin="$WORK_DIR/binggantv-arm64"
+	local amd_bin="$WORK_DIR/binggantv-amd64"
+	local tags="mygo_nodownload,mygo_noinspector"
+	local ldflags="-s -w -X github.com/egoist/mygo.production=1"
 
-	log "Building with go build (CGO_ENABLED=0, darwin/$ARCH)"
+	# The fallback must build what `mygo build` builds, or it ships a
+	# development binary: without mygo_noinspector the app carries the native
+	# UI inspector (a ~400 KB debug socket), and without the package -X flags
+	# it has no name, version, identifier, URL schemes or file extensions, so
+	# deep links and "open with" stop working. Both are set here by hand,
+	# from mygo.json, since this path never reads it through mygo.
+	ldflags="$ldflags -X github.com/egoist/mygo.packageName=$APP_DISPLAY_NAME"
+	ldflags="$ldflags -X github.com/egoist/mygo.packageVersion=$VERSION"
+	ldflags="$ldflags -X github.com/egoist/mygo.packageIdentifier=$BUNDLE_ID"
+	ldflags="$ldflags -X github.com/egoist/mygo.packageURLSchemes=aptv,binggantv,kankan"
+	ldflags="$ldflags -X github.com/egoist/mygo.packageFileExtensions=m3u,m3u8,txt,mp4,m4v,mkv,mov,ts,flv,webm,avi"
+	ldflags="${ldflags}${MYGO_LDFLAGS:+ $MYGO_LDFLAGS}"
+
+	log "Building with go build (CGO_ENABLED=0, darwin/$ARCH, tags: $tags)"
 	rm -rf "$app"
 	mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 	if [[ "$ARCH" == "universal" ]]; then
-		CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$arm_bin" .
-		CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$amd_bin" .
+		CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -tags "$tags" -ldflags="$ldflags" -o "$arm_bin" .
+		CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -tags "$tags" -ldflags="$ldflags" -o "$amd_bin" .
 		lipo -create -output "$app/Contents/MacOS/$APP_NAME" "$arm_bin" "$amd_bin"
 		rm -f "$arm_bin" "$amd_bin"
 	else
-		CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -trimpath -ldflags="-s -w" -o "$app/Contents/MacOS/$APP_NAME" .
+		CGO_ENABLED=0 GOOS=darwin GOARCH="$ARCH" go build -trimpath -tags "$tags" -ldflags="$ldflags" -o "$app/Contents/MacOS/$APP_NAME" .
 	fi
 	chmod 0755 "$app/Contents/MacOS/$APP_NAME"
 
@@ -384,28 +454,25 @@ build_app() {
 	local mygo_out="$WORK_DIR/mygo-out"
 	local log_file="$WORK_DIR/mygo-build.log"
 	local built
-	local -a sign_args
 
 	rm -rf "$app" "$mygo_out"
 	mkdir -p "$WORK_DIR"
 
 	if ((USE_MYGO)); then
-		sign_args=()
 		if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
 			sign_identity_available "$CODESIGN_IDENTITY" ||
 				die "codesigning identity not found in the keychain: $CODESIGN_IDENTITY"
-			# mygo bundles modules/appleplayer into Contents/Frameworks and signs
-			# that code (libAppleplayer.dylib, the FFmpegKit/KSPlayer frameworks)
-			# from the inside out with this identity. This script re-signs the
-			# bundle after editing Info.plist, but letting mygo sign it first keeps
-			# any entitlements it applies to the native code.
-			sign_args=(-sign "$CODESIGN_IDENTITY")
-			log "MyGo will sign bundled native code with: $CODESIGN_IDENTITY"
+		fi
+		# MyGo's ad-hoc signing skips the hardened runtime and secure timestamp.
+		# sign_app applies the Developer ID signature after pruning the static
+		# archives, so only the shipped code gets timestamped signatures.
+		if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+			log "MyGo signs its build output ad hoc; the Developer ID signature is applied after pruning: $CODESIGN_IDENTITY"
 		fi
 		prepare_native_module
 		log "Building with MyGo (darwin/$ARCH)"
-		if go tool mygo build -platform "darwin/$ARCH" -skip-dmg \
-			${sign_args[@]+"${sign_args[@]}"} -o "$mygo_out" >"$log_file" 2>&1; then
+		if go tool mygo build -platform "darwin/$ARCH" -skip-dmg -sign - \
+			-o "$mygo_out" >"$log_file" 2>&1; then
 			built="$(find "$mygo_out" -maxdepth 2 -type d -name '*.app' -print -quit)"
 			if [[ -n "$built" ]]; then
 				# Prune before copying: the static frameworks are dead weight in
@@ -452,11 +519,14 @@ build_app() {
 check_native_module() {
 	local app="$1"
 	local frameworks="$app/Contents/Frameworks"
-	local found=""
+	local found="" file
 
-	if [[ -d "$frameworks" ]]; then
-		found="$(find "$frameworks" -maxdepth 1 -name 'libAppleplayer*.dylib' -print -quit 2>/dev/null || true)"
-	fi
+	for file in "$frameworks"/libAppleplayer*.dylib; do
+		if [[ -f "$file" ]]; then
+			found="$file"
+			break
+		fi
+	done
 
 	if [[ -z "$found" ]]; then
 		if [[ "${REQUIRE_NATIVE_MODULE:-0}" == "1" ]]; then
@@ -523,26 +593,89 @@ ensure_url_schemes() {
 		-c "Add :CFBundleURLTypes:0:CFBundleURLName string $BUNDLE_ID" \
 		-c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
 		-c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string aptv" \
-		-c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string kankan" \
+		-c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:1 string binggantv" \
+		-c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:2 string kankan" \
 		"$plist"
 }
 
-ensure_document_types() {
-	local plist="$1"
-	if plist_has CFBundleDocumentTypes "$plist"; then
-		return
+add_document_type() {
+	local plist="$1" key="$2" name="$3"
+	/usr/libexec/PlistBuddy -c "Add :$key dict" "$plist"
+	plist_set_string "$key:CFBundleTypeName" "$name" "$plist"
+	plist_set_string "$key:LSHandlerRank" Alternate "$plist"
+	plist_set_string "$key:CFBundleTypeRole" Viewer "$plist"
+}
+
+ensure_document_extensions() {
+	local plist="$1" key="$2:CFBundleTypeExtensions"
+	shift 2
+	local index=0 extension existing=$'\n'
+	if ! plist_has "$key" "$plist"; then
+		/usr/libexec/PlistBuddy -c "Add :$key array" "$plist"
 	fi
-	/usr/libexec/PlistBuddy \
-		-c "Add :CFBundleDocumentTypes array" \
-		-c "Add :CFBundleDocumentTypes:0 dict" \
-		-c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string IPTV Playlist" \
-		-c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" \
-		-c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate" \
-		-c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" \
-		-c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string m3u" \
-		-c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:1 string m3u8" \
-		-c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:2 string txt" \
-		"$plist"
+	while extension="$(/usr/libexec/PlistBuddy -c "Print :$key:$index" "$plist" 2>/dev/null)"; do
+		existing+="$extension"$'\n'
+		index=$((index + 1))
+	done
+	for extension in "$@"; do
+		[[ "$existing" == *$'\n'"$extension"$'\n'* ]] && continue
+		/usr/libexec/PlistBuddy -c "Add :$key:$index string $extension" "$plist"
+		index=$((index + 1))
+	done
+}
+
+# MyGo writes LSHandlerRank=Default. Use Alternate and Viewer for every
+# association, and fill in missing entries or extensions from mygo.json.
+ensure_document_types() {
+	local plist="$1" types=CFBundleDocumentTypes
+	local playlist="" video="" key name index=0
+
+	if ! plist_has "$types" "$plist"; then
+		/usr/libexec/PlistBuddy -c "Add :$types array" "$plist"
+	fi
+	while plist_has "$types:$index" "$plist"; do
+		key="$types:$index"
+		name="$(/usr/libexec/PlistBuddy -c "Print :$key:CFBundleTypeName" "$plist" 2>/dev/null || true)"
+		case "$name" in
+		"IPTV Playlist") playlist="$key" ;;
+		"Video File") video="$key" ;;
+		esac
+		plist_set_string "$key:LSHandlerRank" Alternate "$plist"
+		plist_set_string "$key:CFBundleTypeRole" Viewer "$plist"
+		index=$((index + 1))
+	done
+	if [[ -z "$playlist" ]]; then
+		playlist="$types:$index"
+		add_document_type "$plist" "$playlist" "IPTV Playlist"
+		index=$((index + 1))
+	fi
+	if [[ -z "$video" ]]; then
+		video="$types:$index"
+		add_document_type "$plist" "$video" "Video File"
+	fi
+	ensure_document_extensions "$plist" "$playlist" m3u m3u8 txt
+	ensure_document_extensions "$plist" "$video" mp4 m4v mkv mov ts flv webm avi
+}
+
+# ensure_localizations writes CFBundleDevelopmentRegion and
+# CFBundleLocalizations when MyGo's Info.plist lacks them. Without them macOS
+# treats the bundle as English-only, so the app keeps its English menu bar and
+# system-provided strings on a Chinese, Japanese or Arabic system, and its own
+# translations are only reachable from inside the app.
+ensure_localizations() {
+	local plist="$1"
+	local locales=(zh-Hans zh-Hant zh-HK en ja de es pt ru ar th tr vi)
+	local i
+
+	if ! plist_has CFBundleDevelopmentRegion "$plist"; then
+		/usr/libexec/PlistBuddy -c "Add :CFBundleDevelopmentRegion string zh-Hans" "$plist"
+	fi
+	if ! plist_has CFBundleLocalizations "$plist"; then
+		/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations array" "$plist"
+		for i in "${!locales[@]}"; do
+			/usr/libexec/PlistBuddy -c "Add :CFBundleLocalizations:$i string ${locales[$i]}" "$plist"
+		done
+	fi
 }
 
 # apply_bundle_metadata completes the Info.plist MyGo generates: App Transport
@@ -556,6 +689,8 @@ apply_bundle_metadata() {
 	[[ -f "$plist" ]] || die "missing Info.plist in $app"
 
 	plist_set_string CFBundleIdentifier "$BUNDLE_ID" "$plist"
+	plist_set_string CFBundleShortVersionString "$VERSION" "$plist"
+	plist_set_string CFBundleVersion "$VERSION" "$plist"
 
 	if ! plist_has NSAppTransportSecurity "$plist"; then
 		/usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$plist"
@@ -567,10 +702,11 @@ apply_bundle_metadata() {
 	fi
 
 	plist_set_string NSLocalNetworkUsageDescription \
-		"kankan 需要访问本地网络以播放局域网 IPTV 直播源和发现投屏设备。" "$plist"
+		"饼干TV 需要访问本地网络以播放局域网 IPTV 直播源和发现投屏设备。" "$plist"
 
 	ensure_url_schemes "$plist"
 	ensure_document_types "$plist"
+	ensure_localizations "$plist"
 
 	plutil -lint "$plist" >/dev/null
 }
@@ -617,9 +753,41 @@ bundle_ffmpeg() {
 	fi
 }
 
+# codesigning_identities prints the keychain's code signing identities, one
+# "<40 hex SHA-1> <name>" line each, as `security find-identity` lists them.
+codesigning_identities() {
+	security find-identity -v -p codesigning 2>/dev/null |
+		sed -n 's/^[[:space:]]*[0-9]*) \([0-9A-Fa-f]\{40\}\) "\(.*\)"$/\1 \2/p'
+}
+
+codesigning_identity_name() {
+	local identity="$1" fingerprint="" sha name
+	if [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+		fingerprint="$(printf '%s' "$identity" | tr '[:lower:]' '[:upper:]')"
+	fi
+	while IFS=' ' read -r sha name; do
+		if [[ "$fingerprint" == "$sha" || ( -z "$fingerprint" && "$name" == *"$identity"* ) ]]; then
+			printf '%s\n' "$name"
+			return 0
+		fi
+	done < <(codesigning_identities)
+	return 1
+}
+
 sign_identity_available() {
-	local identity="$1"
-	security find-identity -v -p codesigning 2>/dev/null | grep -Fq -- "$identity"
+	[[ "$1" == "-" ]] || codesigning_identity_name "$1" >/dev/null
+}
+
+# developer_id_identity reports whether an identity names (or is the SHA-1
+# fingerprint of) a Developer ID Application certificate, which is the only
+# kind notarization accepts. A bare 40-hex fingerprint must be resolved
+# through the keychain listing: matching only the raw value would skip
+# notarization for the fingerprints people copy out of the same listing.
+developer_id_identity() {
+	local name
+	[[ -n "$1" && "$1" != "-" ]] || return 1
+	name="$(codesigning_identity_name "$1")" || return 1
+	[[ "$name" == "Developer ID Application:"* ]]
 }
 
 # sign_code signs one file or bundle. "-" signs ad hoc. A Developer ID
@@ -722,6 +890,39 @@ create_dmg() {
 	ln -s /Applications "$stage/Applications"
 	hdiutil create -quiet -volname "$APP_NAME $VERSION" -srcfolder "$stage" -ov -format UDZO "$dmg"
 	rm -rf "$stage"
+
+	# Sign the distribution image before sending it to the notary service.
+	sign_dmg "$dmg"
+}
+
+# sign_dmg signs the disk image with the Developer ID identity. No hardened
+# runtime option: that applies to executables, not to a disk image.
+sign_dmg() {
+	local dmg="$1" identity="${CODESIGN_IDENTITY:-}"
+
+	[[ -n "$identity" && "$identity" != "-" ]] || return 0
+	log "Signing disk image with: $identity"
+	codesign --force --timestamp --sign "$identity" "$dmg"
+	codesign --verify --verbose=2 "$dmg" || die "disk image signature verification failed: $dmg"
+}
+
+# staple_app submits and staples the .app bundle before it goes into the disk
+# image, so the copy a user drags to /Applications carries an offline
+# notarization ticket. Stapling only the .dmg leaves the extracted .app
+# unstapled: it then needs a network round trip to Apple's servers on first
+# launch, which fails on an offline Mac. The submission needs a zip, as
+# notarytool takes an archive and not a bundle.
+staple_app() {
+	local app="$1"
+	local zip="$WORK_DIR/$APP_NAME-notarize.zip"
+
+	ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+	notarize_submit "$zip" "$APP_NAME.app"
+	log "Stapling notarization ticket to the .app"
+	xcrun stapler staple "$app"
+	xcrun stapler validate "$app"
+	verify_app_signature "$app" "$CODESIGN_IDENTITY"
+	rm -f "$zip"
 }
 
 create_zip() {
@@ -751,48 +952,69 @@ notarization_credentials() {
 	return 1
 }
 
-maybe_notarize() {
-	local artifact="$1"
+# Read a top-level string from notarytool's JSON on standard input.
+notarytool_response_field() {
+	plutil -extract "$1" raw -expect string -o - - 2>/dev/null || true
+}
 
-	if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
-		log "Skipping notarization (CODESIGN_IDENTITY is not set)"
-		return
-	fi
-	case "$CODESIGN_IDENTITY" in
-	"Developer ID Application"*) ;;
-	*)
-		warn "Signing identity is not a Developer ID Application certificate; skipping notarization"
-		return
-		;;
-	esac
-	if ! notarization_credentials; then
-		warn "No notarization credentials (NOTARY_PROFILE or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD); skipping notarization"
-		return
-	fi
+# notarize_submit submits one artifact and waits for the verdict. It returns
+# 0 only for "Accepted": `xcrun notarytool submit ... --wait` exits 0 for an
+# Invalid submission too, so the status has to be read out of the response.
+# The submission id is logged for both outcomes, since it is what opens the
+# log of a rejected build in Xcode's organizer or `notarytool log`.
+notarize_submit() {
+	local artifact="$1" label="${2:-$1}"
+	local -a args=(submit "$artifact" --wait --output-format json --timeout 45m)
+	local status id output rc=0
 
 	if [[ -n "${NOTARY_PROFILE:-}" ]]; then
-		log "Submitting for notarization (keychain profile: $NOTARY_PROFILE)"
-		xcrun notarytool submit "$artifact" --keychain-profile "$NOTARY_PROFILE" --wait
+		log "Submitting $label for notarization (keychain profile: $NOTARY_PROFILE)"
+		args+=(--keychain-profile "$NOTARY_PROFILE")
 	else
-		log "Submitting for notarization (Apple ID: $APPLE_ID)"
+		log "Submitting $label for notarization (Apple ID: $APPLE_ID)"
 		local pw_flag="--pass""word"
-		xcrun notarytool submit "$artifact" \
-			--apple-id "$APPLE_ID" \
-			--team-id "$APPLE_TEAM_ID" \
-			"$pw_flag" "$APPLE_APP_PASSWORD" \
-			--wait
+		args+=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" "$pw_flag" "$APPLE_APP_PASSWORD")
 	fi
 
-	case "$artifact" in
-	*.zip)
-		warn "A notarized .zip cannot be stapled; the ticket is available online only"
-		;;
-	*)
-		log "Stapling notarization ticket"
-		xcrun stapler staple "$artifact"
-		xcrun stapler validate "$artifact"
-		;;
-	esac
+	# Keep diagnostics on stderr so the response remains valid JSON.
+	output="$(xcrun notarytool "${args[@]}")" || rc=$?
+	status="$(notarytool_response_field status <<<"$output")"
+	id="$(notarytool_response_field id <<<"$output")"
+	[[ -n "$id" ]] || id="(no submission id in the response)"
+	echo "$output"
+
+	if ((rc != 0)); then
+		die "notarytool failed for $label (exit $rc, submission $id); see the response above"
+	fi
+	if [[ "$status" != "Accepted" ]]; then
+		die "$label was not notarized: submission $id has status '${status:-unknown}', not 'Accepted'; run 'xcrun notarytool log $id' for the reason"
+	fi
+	log "$label notarized (submission $id, status $status)"
+}
+
+notarization_enabled() {
+	if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
+		log "Skipping notarization (CODESIGN_IDENTITY is not set)"
+		return 1
+	fi
+	if ! developer_id_identity "$CODESIGN_IDENTITY"; then
+		warn "Signing identity is not a Developer ID Application certificate; skipping notarization"
+		return 1
+	fi
+	if ! notarization_credentials; then
+		warn "No notarization credentials (NOTARY_PROFILE or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD); skipping notarization"
+		return 1
+	fi
+	return 0
+}
+
+notarize_dmg() {
+	local dmg="$1"
+	notarize_submit "$dmg" "$(basename "$dmg")"
+	log "Stapling notarization ticket to the .dmg"
+	xcrun stapler staple "$dmg"
+	xcrun stapler validate "$dmg"
+	codesign --verify --verbose=2 "$dmg" || die "stapled disk image signature verification failed: $dmg"
 }
 
 print_plan() {
@@ -800,38 +1022,40 @@ print_plan() {
 
 	log "Dry run: $APP_NAME $VERSION (macOS $ARCH)"
 	if ((USE_MYGO)); then
-		if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-			log "Would build with: go tool mygo build -platform darwin/$ARCH -skip-dmg -sign \"$CODESIGN_IDENTITY\" -o $WORK_DIR/mygo-out"
-		else
-			log "Would build with: go tool mygo build -platform darwin/$ARCH -skip-dmg -o $WORK_DIR/mygo-out"
-		fi
+		log "Would build with: go tool mygo build -platform darwin/$ARCH -skip-dmg -sign - -o $WORK_DIR/mygo-out"
+		log "  (ad hoc: the Developer ID signature is applied once, after the static frameworks are pruned)"
 		log "MyGo would bundle modules/appleplayer as Contents/Frameworks/libAppleplayer.dylib,"
 		log "  together with the FFmpegKit/KSPlayer frameworks its Swift package brings"
 		log "  (the read-only ones are made writable first, so codesign can sign them)"
 		log "Would prune the FFmpegKit frameworks holding static archives from"
 		log "  Contents/Frameworks: their code is already linked into libAppleplayer.dylib (~294 MB -> ~70 MB)"
 		if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-			log "MyGo would sign that nested code with: $CODESIGN_IDENTITY (hardened runtime + timestamp)"
+			log "Only after pruning, would sign that nested code with: $CODESIGN_IDENTITY (hardened runtime + timestamp)"
 		fi
 	else
-		log "MyGo is unavailable; would build with: CGO_ENABLED=0 GOOS=darwin GOARCH=$ARCH go build -trimpath -ldflags=\"-s -w\" ."
+		log "MyGo is unavailable; would build with: CGO_ENABLED=0 GOOS=darwin GOARCH=$ARCH go build -trimpath"
+		log "  -tags mygo_nodownload,mygo_noinspector -ldflags=\"-s -w -X github.com/egoist/mygo.production=1\" ."
 		warn "A plain go build cannot bundle modules/appleplayer: the .app would have no"
 		warn "  Contents/Frameworks/libAppleplayer.dylib and would fall back to external players"
 	fi
-	log "Would inject Info.plist keys: CFBundleIdentifier, CFBundleURLTypes (aptv, kankan),"
-	log "  CFBundleDocumentTypes (m3u, m3u8, txt), NSLocalNetworkUsageDescription,"
-	log "  NSAppTransportSecurity.NSAllowsArbitraryLoads=true, LSMinimumSystemVersion=13.0"
+	log "Would inject Info.plist keys: CFBundleIdentifier, CFBundleURLTypes (aptv, binggantv, kankan),"
+	log "  CFBundleDevelopmentRegion (zh-Hans), CFBundleLocalizations (13 locales),"
+	log "  NSLocalNetworkUsageDescription, NSAppTransportSecurity.NSAllowsArbitraryLoads=true,"
+	log "  LSMinimumSystemVersion=13.0"
+	log "Would set CFBundleDocumentTypes to IPTV Playlist (m3u, m3u8, txt) and"
+	log "  Video File (mp4, m4v, mkv, mov, ts, flv, webm, avi), all"
+	log "  LSHandlerRank=Alternate (never Default: no default-handler hijacking)"
 
 	if [[ -n "$FFMPEG_SRC" ]]; then
-		log "Would bundle ffmpeg:  $FFMPEG_SRC -> kankan.app/Contents/Resources/bin/ffmpeg"
+		log "Would bundle ffmpeg:  $FFMPEG_SRC -> binggantv.app/Contents/Resources/bin/ffmpeg"
 	else
 		log "ffmpeg: not bundled (set BUNDLE_FFMPEG=1 or FFMPEG_BIN/FFPROBE_BIN)"
 	fi
 	if [[ -n "$FFPROBE_SRC" ]]; then
-		log "Would bundle ffprobe: $FFPROBE_SRC -> kankan.app/Contents/Resources/bin/ffprobe"
+		log "Would bundle ffprobe: $FFPROBE_SRC -> binggantv.app/Contents/Resources/bin/ffprobe"
 	fi
 
-	if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+	if [[ -n "${CODESIGN_IDENTITY:-}" && "$CODESIGN_IDENTITY" != "-" ]]; then
 		log "Would codesign with: $CODESIGN_IDENTITY (hardened runtime + timestamp)"
 	else
 		log "Would apply an ad-hoc signature"
@@ -841,14 +1065,18 @@ print_plan() {
 	if [[ "${REQUIRE_NATIVE_MODULE:-0}" == "1" ]]; then
 		log "Would fail if the bundle has no libAppleplayer*.dylib (REQUIRE_NATIVE_MODULE=1)"
 	fi
-	if [[ -n "${CODESIGN_IDENTITY:-}" ]] && notarization_credentials; then
-		log "Would notarize the artifact with notarytool and staple the ticket"
+	if [[ -n "${CODESIGN_IDENTITY:-}" ]] && developer_id_identity "$CODESIGN_IDENTITY" && notarization_credentials; then
+		log "Would notarize the .app as a .zip and staple the .app before packaging"
+		log "  (each submission must come back 'Accepted'; a rejection fails the build)"
 	else
 		log "Would skip notarization"
 	fi
 
 	if command -v hdiutil >/dev/null 2>&1; then
 		log "Would create: $dmg (with /Applications symlink)"
+		if [[ -n "${CODESIGN_IDENTITY:-}" && "$CODESIGN_IDENTITY" != "-" ]]; then
+			log "Would sign the .dmg before any notarization submission"
+		fi
 	else
 		log "hdiutil is unavailable; would create: $zip"
 	fi
@@ -864,31 +1092,48 @@ main() {
 	DIST_DIR="${OUTPUT_DIR:-$ROOT/dist}"
 	WORK_DIR="$ROOT/build/package-macos-$ARCH"
 
-	local dmg="$DIST_DIR/kankan-$VERSION-macos-$ARCH.dmg"
-	local zip="$DIST_DIR/kankan-$VERSION-macos-$ARCH.zip"
-	local app="$WORK_DIR/kankan.app"
-	local artifact
+	local dmg="$DIST_DIR/binggantv-$VERSION-macos-$ARCH.dmg"
+	local zip="$DIST_DIR/binggantv-$VERSION-macos-$ARCH.zip"
+	local app="$WORK_DIR/binggantv.app"
+	local artifact notarize=0
 
 	if ((DRY_RUN)); then
 		print_plan "$dmg" "$zip"
 		return 0
 	fi
 
-	mkdir -p "$DIST_DIR" "$WORK_DIR"
+	mkdir -p "$DIST_DIR"
+	# Keep the staging root private without changing modes inside the archive.
+	(umask 077; mkdir -p "$WORK_DIR")
+	[[ ! -L "$WORK_DIR" && -O "$WORK_DIR" ]] || die "unsafe staging directory: $WORK_DIR"
+	chmod 0700 "$WORK_DIR"
+	umask 022
+
+	# Remove temporary copies of the app if packaging fails midway.
+	trap 'rm -f "$WORK_DIR/$APP_NAME-notarize.zip"; rm -rf "$WORK_DIR/dmg-stage"' EXIT
 
 	log "$APP_NAME $VERSION — macOS $ARCH"
 	build_app "$app"
 
+	# Staple the app before packaging so the installed copy carries its
+	# ticket offline. Staple the disk image after its own submission.
+	if notarization_enabled; then
+		notarize=1
+		staple_app "$app"
+	fi
+
 	if command -v hdiutil >/dev/null 2>&1; then
 		artifact="$dmg"
 		create_dmg "$app" "$artifact"
+		if ((notarize)); then
+			notarize_dmg "$artifact"
+		fi
 	else
 		warn "hdiutil is unavailable; falling back to a .zip archive"
 		artifact="$zip"
 		create_zip "$app" "$artifact"
 	fi
 
-	maybe_notarize "$artifact"
 	write_checksum "$artifact"
 
 	log "Done."

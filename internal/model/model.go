@@ -121,16 +121,18 @@ func (ch Channel) URL() string {
 
 // CatchupRule resolves the route's playback mode and template with playlist defaults.
 func (ch Channel) CatchupRule(defaultMode, defaultTemplate string) (mode, template string) {
+	defaultMode = strings.ToLower(strings.TrimSpace(defaultMode))
 	mode = strings.ToLower(strings.TrimSpace(ch[KeyCatchup]))
-	template = strings.TrimSpace(ch[KeyCatchupSource])
-	if template == "" {
-		switch mode {
-		case "", "default", "append", "vod":
-			template = strings.TrimSpace(defaultTemplate)
-		}
-	}
 	if mode == "" {
-		mode = strings.ToLower(strings.TrimSpace(defaultMode))
+		mode = defaultMode
+	}
+	switch mode {
+	case "none", "disabled", "off":
+		return mode, ""
+	}
+	template = strings.TrimSpace(ch[KeyCatchupSource])
+	if template == "" && (mode == defaultMode || mode == "default" || mode == "append" || mode == "vod") {
+		template = strings.TrimSpace(defaultTemplate)
 	}
 	return mode, template
 }
@@ -401,6 +403,9 @@ func (ch Channel) keyForIdentity(identity string) string {
 
 // EnsureKey populates KeyChannelKey and refreshes legacy split Fusion and header-scoped keys.
 func (ch Channel) EnsureKey() {
+	if ch == nil {
+		return
+	}
 	if strings.TrimSpace(ch[KeyChannelKey]) == "" || ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
 		ch[KeyChannelKey] = ch.Key()
 	}
@@ -408,6 +413,9 @@ func (ch Channel) EnsureKey() {
 
 // RecomputeKey recalculates KeyChannelKey from the current name and stream identity.
 func (ch Channel) RecomputeKey() string {
+	if ch == nil {
+		return ""
+	}
 	delete(ch, KeyChannelKey)
 	k := ch.Key()
 	ch[KeyChannelKey] = k
@@ -468,6 +476,9 @@ func (ch Channel) EntryIdentitySeed() string {
 
 // EnsureEntryID assigns a unique stable entry-id if absent.
 func (ch Channel) EnsureEntryID(fallback string) {
+	if ch == nil {
+		return
+	}
 	if strings.TrimSpace(ch[KeyEntryID]) == "" {
 		if fallback != "" {
 			ch[KeyEntryID] = fallback
@@ -487,6 +498,7 @@ func newFreshEntryID() string {
 // 1-to-1 unambiguously by stable provider identity or (name, url, group, tvg-id) fingerprint.
 // Ambiguous or brand-new entries receive globally fresh random IDs so multi-refresh aliasing
 // can never reuse an earlier generation's EntryID for a different duplicate.
+// Null elements are excluded from matching. Incoming nulls become empty channels with fresh IDs.
 func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 	if len(next) == 0 {
 		return
@@ -495,6 +507,9 @@ func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 	prevBySeed := make(map[string]string, len(prev))
 	used := make(map[string]bool, len(prev)+len(next))
 	for _, ch := range prev {
+		if ch == nil {
+			continue
+		}
 		if eid := strings.TrimSpace(ch[KeyEntryID]); eid != "" {
 			used[eid] = true
 		}
@@ -508,14 +523,19 @@ func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 	}
 	nextCounts := make(map[string]int, len(next))
 	for _, ch := range next {
-		nextCounts[ch.EntryIdentitySeed()]++
+		if ch != nil {
+			nextCounts[ch.EntryIdentitySeed()]++
+		}
 	}
 	for i := range next {
-		delete(next[i], KeyEntryID)
-		seed := next[i].EntryIdentitySeed()
-		if prevCounts[seed] == 1 && nextCounts[seed] == 1 {
-			if prevID := prevBySeed[seed]; prevID != "" {
-				next[i][KeyEntryID] = prevID
+		ch := next[i]
+		if ch == nil {
+			ch = Channel{}
+			next[i] = ch
+		} else {
+			seed := ch.EntryIdentitySeed()
+			if prevID := prevBySeed[seed]; prevID != "" && nextCounts[seed] == 1 {
+				ch[KeyEntryID] = prevID
 				continue
 			}
 		}
@@ -525,7 +545,7 @@ func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 			candidate = newFreshEntryID()
 		}
 		used[candidate] = true
-		next[i][KeyEntryID] = candidate
+		ch[KeyEntryID] = candidate
 	}
 }
 
@@ -554,6 +574,9 @@ func (ch Channel) SubChannels() []Channel {
 
 // SetSubChannels stores alternate routes and updates sub-channels-count.
 func (ch Channel) SetSubChannels(subs []Channel) {
+	if ch == nil {
+		return
+	}
 	if len(subs) == 0 {
 		delete(ch, KeySubChannels)
 		delete(ch, KeySubChannelsCount)
@@ -745,6 +768,9 @@ func MergeCategoriesPreservingExisting(existing []string, channels []Channel) []
 // Existing already-normalized channel maps are not written to, allowing worker goroutines
 // to share read-only slices of previously normalized channels without data races.
 func (c *Config) NormalizeDefaults() {
+	if c == nil {
+		return
+	}
 	if c.RefreshInterval <= 0 {
 		c.RefreshInterval = DefaultRefreshIntervalMinutes
 	}

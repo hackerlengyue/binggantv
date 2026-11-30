@@ -28,7 +28,7 @@ extension DisplayEnum {
         }
     }
 
-    func pipeline(planeCount: Int, bitDepth: Int32) -> MTLRenderPipelineState {
+    func pipeline(planeCount: Int, bitDepth: Int32) -> MTLRenderPipelineState? {
         switch self {
         case .plane:
             return DisplayEnum.planeDisplay.pipeline(planeCount: planeCount, bitDepth: bitDepth)
@@ -54,13 +54,15 @@ extension DisplayEnum {
 private class PlaneDisplayModel {
     private lazy var yuv = MetalRender.makePipelineState(fragmentFunction: "displayYUVTexture")
     private lazy var yuvp010LE = MetalRender.makePipelineState(fragmentFunction: "displayYUVTexture", bitDepth: 10)
+    private lazy var yuvp010LEHighDepth = MetalRender.makePipelineState(fragmentFunction: "displayYUVTexture", bitDepth: 16)
     private lazy var nv12 = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture")
     private lazy var p010LE = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", bitDepth: 10)
+    private lazy var p010LEHighDepth = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", bitDepth: 16)
     private lazy var bgra = MetalRender.makePipelineState(fragmentFunction: "displayTexture")
     let indexCount: Int
     let indexType = MTLIndexType.uint16
     let primitiveType = MTLPrimitiveType.triangleStrip
-    let indexBuffer: MTLBuffer
+    let indexBuffer: MTLBuffer?
     let posBuffer: MTLBuffer?
     let uvBuffer: MTLBuffer?
 
@@ -68,9 +70,9 @@ private class PlaneDisplayModel {
         let (indices, positions, uvs) = PlaneDisplayModel.genSphere()
         let device = MetalRender.device
         indexCount = indices.count
-        indexBuffer = device.makeBuffer(bytes: indices, length: MemoryLayout<UInt16>.size * indexCount)!
-        posBuffer = device.makeBuffer(bytes: positions, length: MemoryLayout<simd_float4>.size * positions.count)
-        uvBuffer = device.makeBuffer(bytes: uvs, length: MemoryLayout<simd_float2>.size * uvs.count)
+        indexBuffer = device?.makeBuffer(bytes: indices, length: MemoryLayout<UInt16>.size * indexCount)
+        posBuffer = device?.makeBuffer(bytes: positions, length: MemoryLayout<simd_float4>.size * positions.count)
+        uvBuffer = device?.makeBuffer(bytes: uvs, length: MemoryLayout<simd_float2>.size * uvs.count)
     }
 
     private static func genSphere() -> ([UInt16], [simd_float4], [simd_float2]) {
@@ -91,28 +93,27 @@ private class PlaneDisplayModel {
     }
 
     func set(encoder: MTLRenderCommandEncoder) {
+        guard let indexBuffer, let posBuffer, let uvBuffer else { return }
         encoder.setFrontFacing(.clockwise)
         encoder.setVertexBuffer(posBuffer, offset: 0, index: 0)
         encoder.setVertexBuffer(uvBuffer, offset: 0, index: 1)
         encoder.drawIndexedPrimitives(type: primitiveType, indexCount: indexCount, indexType: indexType, indexBuffer: indexBuffer, indexBufferOffset: 0)
     }
 
-    func pipeline(planeCount: Int, bitDepth: Int32) -> MTLRenderPipelineState {
-        switch planeCount {
-        case 3:
-            if bitDepth == 10 {
-                return yuvp010LE
-            } else {
-                return yuv
-            }
-        case 2:
-            if bitDepth == 10 {
-                return p010LE
-            } else {
-                return nv12
-            }
-        case 1:
-            return bgra
+    func pipeline(planeCount: Int, bitDepth: Int32) -> MTLRenderPipelineState? {
+        switch (planeCount, bitDepth) {
+        case (3, 11...):
+            return yuvp010LEHighDepth
+        case (3, 9 ... 10):
+            return yuvp010LE
+        case (3, _):
+            return yuv
+        case (2, 11...):
+            return p010LEHighDepth
+        case (2, 9 ... 10):
+            return p010LE
+        case (2, _):
+            return nv12
         default:
             return bgra
         }
@@ -123,8 +124,10 @@ private class PlaneDisplayModel {
 private class SphereDisplayModel {
     private lazy var yuv = MetalRender.makePipelineState(fragmentFunction: "displayYUVTexture", isSphere: true)
     private lazy var yuvp010LE = MetalRender.makePipelineState(fragmentFunction: "displayYUVTexture", isSphere: true, bitDepth: 10)
+    private lazy var yuvp010LEHighDepth = MetalRender.makePipelineState(fragmentFunction: "displayYUVTexture", isSphere: true, bitDepth: 16)
     private lazy var nv12 = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", isSphere: true)
     private lazy var p010LE = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", isSphere: true, bitDepth: 10)
+    private lazy var p010LEHighDepth = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", isSphere: true, bitDepth: 16)
     private lazy var bgra = MetalRender.makePipelineState(fragmentFunction: "displayTexture", isSphere: true)
     private var fingerRotationX = Float(0)
     private var fingerRotationY = Float(0)
@@ -132,7 +135,7 @@ private class SphereDisplayModel {
     let indexCount: Int
     let indexType = MTLIndexType.uint16
     let primitiveType = MTLPrimitiveType.triangle
-    let indexBuffer: MTLBuffer
+    let indexBuffer: MTLBuffer?
     let posBuffer: MTLBuffer?
     let uvBuffer: MTLBuffer?
     @MainActor
@@ -140,9 +143,9 @@ private class SphereDisplayModel {
         let (indices, positions, uvs) = SphereDisplayModel.genSphere()
         let device = MetalRender.device
         indexCount = indices.count
-        indexBuffer = device.makeBuffer(bytes: indices, length: MemoryLayout<UInt16>.size * indexCount)!
-        posBuffer = device.makeBuffer(bytes: positions, length: MemoryLayout<simd_float4>.size * positions.count)
-        uvBuffer = device.makeBuffer(bytes: uvs, length: MemoryLayout<simd_float2>.size * uvs.count)
+        indexBuffer = device?.makeBuffer(bytes: indices, length: MemoryLayout<UInt16>.size * indexCount)
+        posBuffer = device?.makeBuffer(bytes: positions, length: MemoryLayout<simd_float4>.size * positions.count)
+        uvBuffer = device?.makeBuffer(bytes: uvs, length: MemoryLayout<simd_float2>.size * uvs.count)
         #if canImport(UIKit) && canImport(CoreMotion)
         if KSOptions.enableSensor {
             MotionSensor.shared.start()
@@ -226,22 +229,20 @@ private class SphereDisplayModel {
         return (indices, positions, uvs)
     }
 
-    func pipeline(planeCount: Int, bitDepth: Int32) -> MTLRenderPipelineState {
-        switch planeCount {
-        case 3:
-            if bitDepth == 10 {
-                return yuvp010LE
-            } else {
-                return yuv
-            }
-        case 2:
-            if bitDepth == 10 {
-                return p010LE
-            } else {
-                return nv12
-            }
-        case 1:
-            return bgra
+    func pipeline(planeCount: Int, bitDepth: Int32) -> MTLRenderPipelineState? {
+        switch (planeCount, bitDepth) {
+        case (3, 11...):
+            return yuvp010LEHighDepth
+        case (3, 9 ... 10):
+            return yuvp010LE
+        case (3, _):
+            return yuv
+        case (2, 11...):
+            return p010LEHighDepth
+        case (2, 9 ... 10):
+            return p010LE
+        case (2, _):
+            return nv12
         default:
             return bgra
         }
@@ -253,7 +254,7 @@ private class VRDisplayModel: SphereDisplayModel {
 
     override required init() {
         let size = KSOptions.sceneSize
-        let aspect = Float(size.width / size.height)
+        let aspect = size.height > 0 ? Float(size.width / size.height) : 1
         let projectionMatrix = simd_float4x4(perspective: Float.pi / 3, aspect: aspect, nearZ: 0.1, farZ: 400.0)
         let viewMatrix = simd_float4x4(lookAt: SIMD3<Float>.zero, center: [0, 0, -1000], up: [0, 1, 0])
         modelViewProjectionMatrix = projectionMatrix * viewMatrix
@@ -261,10 +262,10 @@ private class VRDisplayModel: SphereDisplayModel {
     }
 
     override func set(encoder: MTLRenderCommandEncoder) {
+        guard let indexBuffer, posBuffer != nil, uvBuffer != nil else { return }
         super.set(encoder: encoder)
         var matrix = modelViewProjectionMatrix * modelViewMatrix
-        let matrixBuffer = MetalRender.device.makeBuffer(bytes: &matrix, length: MemoryLayout<simd_float4x4>.size)
-        encoder.setVertexBuffer(matrixBuffer, offset: 0, index: 2)
+        encoder.setVertexBytes(&matrix, length: MemoryLayout<simd_float4x4>.size, index: 2)
         encoder.drawIndexedPrimitives(type: primitiveType, indexCount: indexCount, indexType: indexType, indexBuffer: indexBuffer, indexBufferOffset: 0)
     }
 }
@@ -274,7 +275,7 @@ private class VRBoxDisplayModel: SphereDisplayModel {
     private let modelViewProjectionMatrixRight: simd_float4x4
     override required init() {
         let size = KSOptions.sceneSize
-        let aspect = Float(size.width / size.height) / 2
+        let aspect = (size.height > 0 ? Float(size.width / size.height) : 1) / 2
         let viewMatrixLeft = simd_float4x4(lookAt: [-0.012, 0, 0], center: [0, 0, -1000], up: [0, 1, 0])
         let viewMatrixRight = simd_float4x4(lookAt: [0.012, 0, 0], center: [0, 0, -1000], up: [0, 1, 0])
         let projectionMatrix = simd_float4x4(perspective: Float.pi / 3, aspect: aspect, nearZ: 0.1, farZ: 400.0)
@@ -284,6 +285,7 @@ private class VRBoxDisplayModel: SphereDisplayModel {
     }
 
     override func set(encoder: MTLRenderCommandEncoder) {
+        guard let indexBuffer, posBuffer != nil, uvBuffer != nil else { return }
         super.set(encoder: encoder)
         let layerSize = KSOptions.sceneSize
         let width = Double(layerSize.width / 2)
@@ -291,8 +293,7 @@ private class VRBoxDisplayModel: SphereDisplayModel {
          (modelViewProjectionMatrixRight, MTLViewport(originX: width, originY: 0, width: width, height: Double(layerSize.height), znear: 0, zfar: 0))].forEach { modelViewProjectionMatrix, viewport in
             encoder.setViewport(viewport)
             var matrix = modelViewProjectionMatrix * modelViewMatrix
-            let matrixBuffer = MetalRender.device.makeBuffer(bytes: &matrix, length: MemoryLayout<simd_float4x4>.size)
-            encoder.setVertexBuffer(matrixBuffer, offset: 0, index: 2)
+            encoder.setVertexBytes(&matrix, length: MemoryLayout<simd_float4x4>.size, index: 2)
             encoder.drawIndexedPrimitives(type: primitiveType, indexCount: indexCount, indexType: indexType, indexBuffer: indexBuffer, indexBufferOffset: 0)
         }
     }

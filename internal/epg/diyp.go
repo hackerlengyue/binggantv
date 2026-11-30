@@ -3,6 +3,7 @@ package epg
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 	var programs []Programme
 	var rowCount int
 	var capErr error
+	var previousStop time.Time
 	items.ForEach(func(_, row ojson.Result) bool {
 		rowCount++
 		if !row.IsObject() {
@@ -59,12 +61,11 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 		if !okStart || !okStop {
 			return true
 		}
-		endDay := day
-		if stopClock < startClock {
-			endDay = endDay.nextDay()
+		start := atClock(day, startClock, zone, previousStop)
+		stop := atClock(day, stopClock, zone, start)
+		if stopClock < startClock && !stop.After(start) {
+			stop = atClock(day.nextDay(), stopClock, zone)
 		}
-		start := atClock(day, startClock, zone)
-		stop := atClock(endDay, stopClock, zone)
 		if stop.Before(start) {
 			return true
 		}
@@ -74,9 +75,11 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 		}
 		programs = append(programs, Programme{
 			StartRaw: startRaw, StopRaw: stopRaw, Start: start, Stop: stop,
-			ChannelName: channelName, Title: strings.TrimSpace(jsonString(row.Get("title"))),
-			Desc: strings.TrimSpace(jsonString(row.Get("desc"))),
+			ChannelName: channelName,
+			Title:       strings.TrimSpace(html.UnescapeString(jsonString(row.Get("title")))),
+			Desc:        strings.TrimSpace(html.UnescapeString(jsonString(row.Get("desc")))),
 		})
+		previousStop = stop
 		return true
 	})
 	if capErr != nil {
@@ -153,12 +156,45 @@ func parseClockPart(s string, minLen, maxLen, maxVal int) (int, bool) {
 	return val, true
 }
 
-func atClock(day civilDate, seconds int, zone *time.Location) time.Time {
-	if seconds == 86400 {
-		next := day.nextDay()
-		return time.Date(next.year, next.month, next.day, 0, 0, 0, 0, zone)
+func atClock(day civilDate, seconds int, zone *time.Location, after ...time.Time) time.Time {
+	hour, minute, second := seconds/3600, seconds/60%60, seconds%60
+	wall := time.Date(day.year, day.month, day.day, hour, minute, second, 0, time.UTC)
+	candidate := time.Date(day.year, day.month, day.day, hour, minute, second, 0, zone)
+	_, offset := candidate.Zone()
+	delta := wall.Unix() - (candidate.Unix() + int64(offset))
+	if delta != 0 {
+		// Go may place a clock in a spring-forward gap before the transition.
+		// Move it forward by the gap so its minute and second are preserved.
+		if delta > 0 {
+			candidate = candidate.Add(time.Duration(delta) * time.Second)
+		}
+		return candidate
 	}
-	return time.Date(day.year, day.month, day.day, seconds/3600, seconds/60%60, seconds%60, 0, zone)
+	before, end := candidate.ZoneBounds()
+	var threshold time.Time
+	if len(after) != 0 {
+		threshold = after[0]
+	}
+	if !before.IsZero() {
+		before = before.Add(-time.Second)
+	}
+	for _, neighbor := range [2]time.Time{before, end} {
+		if neighbor.IsZero() {
+			continue
+		}
+		_, otherOffset := neighbor.Zone()
+		other := wall.Add(-time.Duration(otherOffset) * time.Second).In(zone)
+		if _, actual := other.Zone(); actual != otherOffset {
+			continue
+		}
+		// Prefer the first occurrence of a repeated wall clock, unless the
+		// preceding programme boundary gives a reason to use the second.
+		candidateAfter, otherAfter := !candidate.Before(threshold), !other.Before(threshold)
+		if (otherAfter && !candidateAfter) || (otherAfter == candidateAfter && other.Before(candidate)) {
+			candidate = other
+		}
+	}
+	return candidate
 }
 
 // FetchDIYP requests a channel's schedule for the calendar day in date's location.

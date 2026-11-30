@@ -1,0 +1,471 @@
+package main
+
+import (
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo"
+
+	"binggantv/internal/epg"
+	"binggantv/internal/model"
+	"binggantv/internal/player"
+)
+
+type desktopMediaPowerTestSystem struct {
+	set             []mygo.NowPlayingInfo
+	cleared         int
+	command         func(mygo.MediaCommand, time.Duration)
+	suspend         func()
+	resume          func()
+	network         func(mygo.NetworkStatus)
+	unsubscribed    int
+	awake           int
+	acquired        int
+	released        int
+	refreshes       int
+	resumeDelay     time.Duration
+	resumeTimer     func()
+	cancelledTimers int
+	t               *testing.T
+}
+
+func (s *desktopMediaPowerTestSystem) Set(info mygo.NowPlayingInfo) {
+	s.set = append(s.set, info)
+}
+
+func (s *desktopMediaPowerTestSystem) Clear() { s.cleared++ }
+
+func (s *desktopMediaPowerTestSystem) OnCommand(fn func(mygo.MediaCommand, time.Duration)) func() {
+	s.command = fn
+	return func() {
+		s.command = nil
+		s.unsubscribed++
+	}
+}
+
+func (s *desktopMediaPowerTestSystem) KeepAwake(reason string, display bool) func() {
+	if reason != "饼干爱看电视 视频播放" || !display {
+		s.t.Fatalf("KeepAwake(%q, %t)", reason, display)
+	}
+	s.awake++
+	s.acquired++
+	return func() {
+		s.awake--
+		s.released++
+	}
+}
+
+func (s *desktopMediaPowerTestSystem) OnSuspend(fn func()) func() {
+	s.suspend = fn
+	return func() {
+		s.suspend = nil
+		s.unsubscribed++
+	}
+}
+
+func (s *desktopMediaPowerTestSystem) OnResume(fn func()) func() {
+	s.resume = fn
+	return func() {
+		s.resume = nil
+		s.unsubscribed++
+	}
+}
+
+func (s *desktopMediaPowerTestSystem) Status() mygo.NetworkStatus {
+	return mygo.NetworkStatus{Online: true}
+}
+
+func (s *desktopMediaPowerTestSystem) OnChanged(fn func(mygo.NetworkStatus)) func() {
+	s.network = fn
+	return func() {
+		s.network = nil
+		s.unsubscribed++
+	}
+}
+
+func (s *desktopMediaPowerTestSystem) hooks() desktopMediaPowerHooks {
+	return desktopMediaPowerHooks{
+		nowPlaying: s,
+		power:      s,
+		network:    s,
+		refreshNetwork: func() {
+			s.refreshes++
+		},
+		afterFunc: func(delay time.Duration, fn func()) func() {
+			s.resumeDelay = delay
+			s.resumeTimer = fn
+			return func() {
+				s.resumeTimer = nil
+				s.cancelledTimers++
+			}
+		},
+	}
+}
+
+func (s *desktopMediaPowerTestSystem) latest() mygo.NowPlayingInfo {
+	s.t.Helper()
+	if len(s.set) == 0 {
+		s.t.Fatal("no Now Playing update")
+	}
+	return s.set[len(s.set)-1]
+}
+
+func newDesktopMediaPowerTestApp(t *testing.T) (*app, *desktopMediaPowerTestSystem) {
+	t.Helper()
+	a := &app{
+		disableVideoOpen: true,
+		settings:         uiSettings{language: "简体中文"},
+		configs:          []*model.Config{{ID: "source", Title: "Test Playlist"}},
+	}
+	a.player.rateIdx = 2
+	system := &desktopMediaPowerTestSystem{t: t}
+	t.Cleanup(a.initDesktopMediaAndPowerWithHooks(system.hooks(), func(fn func()) { fn() }))
+	return a, system
+}
+
+func openDesktopMediaPowerTestChannel(a *app, autoplay bool) {
+	channels := []model.Channel{
+		{model.KeyName: "First", model.KeyGroupTitle: "News", model.KeyURL: "https://example.test/first.m3u8"},
+		{model.KeyName: "Second", model.KeyGroupTitle: "News", model.KeyURL: "https://example.test/second.m3u8"},
+	}
+	a.openPlayerChannel("source", channels[0], channels, nil, 0, autoplay, nil)
+}
+
+func TestDesktopMediaPowerCommands(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	openDesktopMediaPowerTestChannel(a, false)
+
+	var pending func()
+	a.dispatchScopedFn = func(scope windowScope, fn func()) {
+		if scope != winScopePlayer || pending != nil {
+			t.Fatalf("unexpected player dispatch, scope=%v", scope)
+		}
+		pending = fn
+	}
+	runCommand := func(cmd mygo.MediaCommand, pos time.Duration) {
+		t.Helper()
+		system.command(cmd, pos)
+		if pending == nil {
+			t.Fatalf("media command %v skipped dispatch", cmd)
+		}
+		run := pending
+		pending = nil
+		run()
+	}
+
+	system.command(mygo.MediaPlay, 0)
+	if a.player.playing || pending == nil {
+		t.Fatal("media play must wait for the player dispatcher")
+	}
+	pending()
+	pending = nil
+	if !a.player.playing {
+		t.Fatal("media play did not resume the player")
+	}
+	runCommand(mygo.MediaPlay, 0)
+	if !a.player.playing {
+		t.Fatal("a second media play paused the player")
+	}
+	runCommand(mygo.MediaPause, 0)
+	runCommand(mygo.MediaPause, 0)
+	if a.player.playing || system.latest().State != mygo.PlaybackPaused {
+		t.Fatal("media pause did not leave the player paused")
+	}
+
+	a.settings.switchReversal = true
+	runCommand(mygo.MediaNext, 0)
+	if a.player.playlistIdx != 1 || system.latest().Title != "Second" {
+		t.Fatal("media next did not open the second channel")
+	}
+	runCommand(mygo.MediaPrevious, 0)
+	if a.player.playlistIdx != 0 || system.latest().Title != "First" {
+		t.Fatal("media previous did not return to the first channel")
+	}
+	a.player.playlist = a.player.playlist[:1]
+	reqID := a.player.loadReqID
+	runCommand(mygo.MediaNext, 0)
+	runCommand(mygo.MediaPrevious, 0)
+	runCommand(mygo.MediaSeek, 35*time.Second)
+	if a.player.loadReqID != reqID || a.player.pendingSeek != nil {
+		t.Fatal("single-channel navigation or live seeking changed playback")
+	}
+	a.player.knownDuration = time.Minute
+	runCommand(mygo.MediaSeek, 35*time.Second)
+	if pos := a.currentPlayerPosition(); pos != 35*time.Second || system.latest().Position != pos {
+		t.Fatalf("media seek did not update playback and Now Playing, position=%v", pos)
+	}
+	runCommand(mygo.MediaSeek, 2*time.Minute)
+	if pos := a.currentPlayerPosition(); pos != time.Minute {
+		t.Fatalf("media seek did not clamp to duration, position=%v", pos)
+	}
+	runCommand(mygo.MediaStop, 0)
+	if a.player.sessionActive || system.cleared != 1 || system.awake != 0 {
+		t.Fatal("media stop did not close the session and release its desktop state")
+	}
+}
+
+func TestDesktopMediaPowerNowPlaying(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	openDesktopMediaPowerTestChannel(a, true)
+	info := system.latest()
+	wantCommands := mygo.MediaPlay | mygo.MediaPause | mygo.MediaStop | mygo.MediaNext | mygo.MediaPrevious
+	if info.Title != "First" || info.Artist != "News" || info.Album != "Test Playlist" ||
+		info.Duration != 0 || info.Position != 0 || info.Rate != 1 ||
+		info.State != mygo.PlaybackPlaying || info.Commands != wantCommands {
+		t.Fatalf("live metadata = %+v", info)
+	}
+	for range 8 {
+		a.syncDesktopNowPlaying()
+	}
+	if len(system.set) != 1 {
+		t.Fatalf("unchanged live info was published %d times", len(system.set))
+	}
+
+	now := time.Now()
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
+		{Title: "Current show", Start: now.Add(-time.Minute), Stop: now.Add(time.Minute)},
+	}}
+	a.syncDesktopNowPlaying()
+	if info := system.latest(); info.Artist != "Current show" {
+		t.Fatalf("programme title was not published: %+v", info)
+	}
+
+	a.player.nativeSurf = newFakeNativePlayerSurface("test")
+	a.player.nativeActive = true
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", DurationSec: 100, PositionSec: 20}
+	a.player.rateIdx = 4
+	a.syncDesktopNowPlaying()
+	info = system.latest()
+	if info.Artist != "News" || info.Duration != 100*time.Second || info.Position != 20*time.Second ||
+		info.Rate != 1.5 || info.Commands != wantCommands|mygo.MediaSeek {
+		t.Fatalf("finite metadata = %+v", info)
+	}
+	published := len(system.set)
+	a.player.nativeSnap.PositionSec = 23
+	a.syncDesktopNowPlaying()
+	if len(system.set) != published {
+		t.Fatal("ordinary VOD progression sent a redundant Now Playing update")
+	}
+	a.setPlayerPlaying(false)
+	if info := system.latest(); info.Position != 23*time.Second || info.State != mygo.PlaybackPaused {
+		t.Fatalf("pause did not publish the current position: %+v", info)
+	}
+	a.closePlayerSession()
+	a.syncDesktopNowPlaying()
+	a.shutdownDesktopMediaAndPower()
+	if system.cleared != 1 {
+		t.Fatalf("closed session cleared Now Playing %d times", system.cleared)
+	}
+}
+
+func TestDesktopMediaPowerWakeLock(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	openDesktopMediaPowerTestChannel(a, true)
+	a.syncDesktopDisplayAwake()
+	a.syncDesktopDisplayAwake()
+	if system.acquired != 1 || system.awake != 1 {
+		t.Fatal("playing should acquire one display wake lock")
+	}
+	a.setPlayerPlaying(false)
+	if system.awake != 0 {
+		t.Fatal("pausing did not release the wake lock")
+	}
+	a.setPlayerPlaying(true)
+	a.enterTerminalPlaybackFailure("offline")
+	if system.awake != 0 || system.latest().State != mygo.PlaybackStopped {
+		t.Fatal("playback failure did not release the lock and report stopped")
+	}
+	openDesktopMediaPowerTestChannel(a, true)
+	a.closePlayerSession()
+	if system.awake != 0 {
+		t.Fatal("closing did not release the wake lock")
+	}
+
+	openDesktopMediaPowerTestChannel(a, true)
+	queuedCommand := system.command
+	a.shutdownDesktopMediaAndPower()
+	a.shutdownDesktopMediaAndPower()
+	queuedCommand(mygo.MediaPause, 0)
+	a.syncDesktopDisplayAwake()
+	if system.awake != 0 || system.acquired != 4 || system.released != system.acquired ||
+		system.unsubscribed != 4 || system.cleared != 2 || !a.player.playing {
+		t.Fatalf("shutdown got acquired=%d released=%d subscriptions removed=%d clears=%d playing=%t",
+			system.acquired, system.released, system.unsubscribed, system.cleared, a.player.playing)
+	}
+}
+
+func TestDesktopMediaPowerSuspendResume(t *testing.T) {
+	t.Run("reconnects live", func(t *testing.T) {
+		a, system := newDesktopMediaPowerTestApp(t)
+		openDesktopMediaPowerTestChannel(a, true)
+		reqID := a.player.loadReqID
+		system.suspend()
+		system.suspend()
+		if a.player.playing || system.awake != 0 || system.latest().State != mygo.PlaybackPaused {
+			t.Fatal("suspend did not pause live playback and release the wake lock")
+		}
+		system.resume()
+		if system.resumeTimer == nil || system.resumeDelay != 800*time.Millisecond ||
+			a.player.playing || reqID != a.player.loadReqID {
+			t.Fatal("resume must wait for the settle delay before reloading")
+		}
+		system.resumeTimer()
+		if !a.player.playing || system.awake != 1 || reqID == a.player.loadReqID {
+			t.Fatal("resume did not reconnect live playback")
+		}
+	})
+
+	t.Run("close cancels queued reconnect", func(t *testing.T) {
+		a, system := newDesktopMediaPowerTestApp(t)
+		openDesktopMediaPowerTestChannel(a, true)
+		system.suspend()
+		system.resume()
+		fireTimer := system.resumeTimer
+		a.closePlayerSession()
+		reqID := a.player.loadReqID
+		fireTimer()
+		if a.player.sessionActive || a.player.loadReqID != reqID || system.awake != 0 || system.cancelledTimers != 1 {
+			t.Fatal("a resume timer changed the closed player")
+		}
+	})
+
+	t.Run("finite and already paused sessions stay paused", func(t *testing.T) {
+		a, system := newDesktopMediaPowerTestApp(t)
+		openDesktopMediaPowerTestChannel(a, true)
+		a.player.knownDuration = time.Minute
+		system.suspend()
+		system.resume()
+		if a.player.playing || system.resumeTimer != nil || system.awake != 0 {
+			t.Fatal("finite playback should pause without arming a live reconnect")
+		}
+		openDesktopMediaPowerTestChannel(a, false)
+		system.suspend()
+		system.resume()
+		if a.player.playing || system.resumeTimer != nil {
+			t.Fatal("a user-paused live session should stay paused after wake")
+		}
+	})
+}
+
+func TestDesktopMediaPowerSplitResumeRejectsStaleCallback(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	slot := &a.splitState().slots[0]
+	t.Cleanup(func() { splitStates.Delete(a) })
+	slot.powerPaused = true
+	state := a.desktopMediaPower()
+	var queued func()
+	a.dispatchScopedFn = func(scope windowScope, fn func()) {
+		if scope != winScopeSplit || queued != nil {
+			t.Fatalf("unexpected split resume dispatch, scope=%v", scope)
+		}
+		queued = fn
+	}
+
+	state.suspend(a)
+	state.wake(a)
+	system.resumeTimer()
+	stale := queued
+	queued = nil
+	state.suspend(a)
+	state.wake(a)
+	stale()
+	if !slot.powerPaused {
+		t.Fatal("stale UI callback reconnected the split tile before the new wake delay")
+	}
+
+	system.resumeTimer()
+	queued()
+	if slot.powerPaused {
+		t.Fatal("current UI callback did not resume the split tile")
+	}
+	a.shutdownDesktopMediaAndPower()
+	if system.cancelledTimers != 1 {
+		t.Fatalf("cancelled %d timers, want 1", system.cancelledTimers)
+	}
+}
+
+func TestDesktopMediaPowerNetworkRecovery(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	openDesktopMediaPowerTestChannel(a, true)
+	reqID := a.player.loadReqID
+
+	system.network(mygo.NetworkStatus{Online: true, Metered: true})
+	system.network(mygo.NetworkStatus{})
+	system.network(mygo.NetworkStatus{Metered: true})
+	if system.refreshes != 1 || a.player.loadReqID != reqID || len(a.pendingToasts) != 1 ||
+		a.pendingToasts[0].Title != "网络连接已断开" {
+		t.Fatal("offline transition must refresh once and show one notice")
+	}
+
+	a.enterTerminalPlaybackFailure("offline")
+	reqID = a.player.loadReqID
+	system.network(mygo.NetworkStatus{Online: true})
+	system.network(mygo.NetworkStatus{Online: true})
+	if system.refreshes != 2 || !a.player.playing || a.player.loadErr != "" || a.player.loadReqID != reqID+1 ||
+		len(a.pendingToasts) != 2 || a.pendingToasts[1].Title != "网络已恢复" {
+		t.Fatal("online transition must refresh once, show a recovery notice and retry the failed live stream")
+	}
+
+	system.network(mygo.NetworkStatus{})
+	a.player.knownDuration = time.Minute
+	a.enterTerminalPlaybackFailure("offline")
+	reqID = a.player.loadReqID
+	system.network(mygo.NetworkStatus{Online: true})
+	if a.player.playing || a.player.loadReqID != reqID {
+		t.Fatal("online transition retried finite playback")
+	}
+}
+
+func TestDesktopMediaPowerHeadlessAndPreReadyShutdown(t *testing.T) {
+	a := &app{}
+	cleanup := a.initDesktopMediaAndPower()
+	openDesktopMediaPowerTestChannel(a, true)
+	a.closePlayerSession()
+	cleanup()
+	a.shutdownDesktopMediaAndPower()
+
+	var start func()
+	system := &desktopMediaPowerTestSystem{t: t}
+	cancel := a.initDesktopMediaAndPowerWithHooks(system.hooks(), func(fn func()) { start = fn })
+	cancel()
+	start()
+	if a.desktopMediaPower() != nil || system.command != nil || system.suspend != nil || system.resume != nil || system.network != nil {
+		t.Fatal("shutdown before readiness left callbacks registered")
+	}
+}
+
+// TestDesktopMediaPowerNilAfterFuncHooksWake covers a partially populated hook
+// set: without afterFunc the wake path must fall back to a plain time.AfterFunc
+// instead of calling a nil function.
+func TestDesktopMediaPowerNilAfterFuncHooksWake(t *testing.T) {
+	a := &app{
+		disableVideoOpen: true,
+		settings:         uiSettings{language: "简体中文"},
+		configs:          []*model.Config{{ID: "source", Title: "Test Playlist"}},
+	}
+	a.player.rateIdx = 2
+	system := &desktopMediaPowerTestSystem{t: t}
+	hooks := system.hooks()
+	hooks.afterFunc = nil
+	t.Cleanup(a.initDesktopMediaAndPowerWithHooks(hooks, func(fn func()) { fn() }))
+	openDesktopMediaPowerTestChannel(a, true)
+	a.splitState().slots[0].powerPaused = true
+	t.Cleanup(func() { splitStates.Delete(a) })
+
+	// Drive the UI transitions synchronously and keep real timer callbacks off
+	// the test goroutine's app state, even if a timer expires before cancellation.
+	a.dispatchScopedFn = func(windowScope, func()) {}
+	state := a.desktopMediaPower()
+	state.suspend(a)
+	state.wake(a)
+	if state.resume == nil || state.resume.cancel == nil {
+		t.Fatal("wake with a nil afterFunc hook did not arm the live reconnect")
+	}
+	if state.splitResume == nil || state.splitResume.cancel == nil {
+		t.Fatal("wake with a nil afterFunc hook did not arm the split reconnect")
+	}
+	state.cancelResume()
+	if state.resume != nil || state.splitResume != nil {
+		t.Fatal("cancelResume left a reconnect queued")
+	}
+}

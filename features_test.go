@@ -11,11 +11,11 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/dlna"
-	"kankan/internal/epg"
-	"kankan/internal/model"
-	"kankan/internal/netx"
-	"kankan/internal/subtitle"
+	"binggantv/internal/dlna"
+	"binggantv/internal/epg"
+	"binggantv/internal/model"
+	"binggantv/internal/netx"
+	"binggantv/internal/subtitle"
 )
 
 func drainDispatchUntil(t *testing.T, ch <-chan func(), timeout time.Duration, done func() bool) {

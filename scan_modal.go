@@ -20,12 +20,12 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"kankan/internal/i18n"
-	"kankan/internal/model"
-	"kankan/internal/parser/m3u"
-	"kankan/internal/scan"
-	"kankan/internal/source"
-	"kankan/internal/store"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/scan"
+	"binggantv/internal/source"
+	"binggantv/internal/store"
 )
 
 const defaultScanMaxCandidates = 2000
@@ -50,6 +50,7 @@ type scanStateSnapshot struct {
 	found     int
 	results   []scan.Result
 	saving    bool
+	exporting bool
 }
 
 func (a *app) snapshotScanState() scanStateSnapshot {
@@ -65,6 +66,7 @@ func (a *app) snapshotScanState() scanStateSnapshot {
 	// snapshot can never observe a row published after this frame (elements below len are
 	// never mutated, and the writer keeps the spare capacity for amortized appends).
 	s.results = a.scanResults[:len(a.scanResults):len(a.scanResults)]
+	s.exporting = scanExporting[a]
 	scanStateMu.Unlock()
 	s.saving = a.isScanSaving()
 	return s
@@ -187,12 +189,12 @@ var (
 	scanSaveCounter uint64
 )
 
-// beginScanSave claims the app's save slot and returns this save's token, or 0 when a save
-// is already in flight.
+// beginScanSave claims the app's save slot and returns its token. A busy or
+// shutting-down app rejects new saves.
 func (a *app) beginScanSave() uint64 {
 	scanSavingMu.Lock()
 	defer scanSavingMu.Unlock()
-	if scanSaveTokens[a] != 0 {
+	if scanSaveTokens[a] != 0 || a.isShuttingDown() {
 		return 0
 	}
 	scanSaveCounter++
@@ -232,11 +234,37 @@ func (a *app) isCurrentScanSave(token uint64) bool {
 	return current == token
 }
 
-// resetScanSave abandons the save slot, e.g. when the scan modal reopens.
+// resetScanSave abandons the save slot during app shutdown.
 func (a *app) resetScanSave() {
 	scanSavingMu.Lock()
 	delete(scanSaveTokens, a)
 	scanSavingMu.Unlock()
+}
+
+// dispatchScanSaveCompletion keeps the slot owned until the UI callback runs
+// or the window manager confirms that it was dropped.
+func (a *app) dispatchScanSaveCompletion(token uint64, fn func()) {
+	if a.isShuttingDown() {
+		a.endScanSave(token)
+		return
+	}
+	complete := func() {
+		if a.isShuttingDown() {
+			a.endScanSave(token)
+			return
+		}
+		fn()
+	}
+	a.dispatchMu.RLock()
+	dispatchSync := a.dispatchSyncFn
+	a.dispatchMu.RUnlock()
+	if dispatchSync == nil {
+		a.dispatch(complete)
+		return
+	}
+	if !dispatchSync(complete) {
+		a.endScanSave(token)
+	}
 }
 
 func (a *app) stopScanTool() {
@@ -245,22 +273,21 @@ func (a *app) stopScanTool() {
 	a.scanCancel = nil
 	a.scanRunning = false
 	a.resetScanSeenLocked()
+	// An in-flight save keeps its slot but no longer owns this window.
+	a.scanWinGen++
 	scanStateMu.Unlock()
 	if cancel != nil {
 		cancel()
+		a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
 	}
-	// Save ownership is deliberately NOT released here: a save still writing owns its slot
-	// until its goroutine finishes, so a second save cannot start behind its back. The window
-	// generation is bumped instead, so a completion that lands after Stop applies no UI effect
-	// (it must not close a scanner the user has already moved on from).
-	a.bumpScanWinGen()
+
 }
 
 func (a *app) startScanTool() {
 	scanStateMu.Lock()
 	running := a.scanRunning
 	scanStateMu.Unlock()
-	if running {
+	if running || a.isScanSaving() {
 		return
 	}
 	tpl := strings.TrimSpace(a.scanTemplate)
@@ -277,7 +304,7 @@ func (a *app) startScanTool() {
 	}
 	client, err := a.effectiveHTTPClient()
 	if err != nil {
-		a.scanErr = err.Error()
+		a.setScanErr(err.Error())
 		return
 	}
 	mode := scan.ModeHTTP
@@ -298,6 +325,10 @@ func (a *app) startScanTool() {
 	if toSec > 99 {
 		toSec = 99
 	}
+
+	timeout := time.Duration(toSec) * time.Second
+	scanClient := *client
+	scanClient.Timeout = timeout
 
 	scanUA := strings.TrimSpace(a.scanCustomUA)
 	hdrs := source.ParseCustomHeaders(a.settings.customHTTPHeaders)
@@ -357,14 +388,14 @@ func (a *app) startScanTool() {
 		Template:           tpl,
 		Mode:               mode,
 		Concurrency:        conc,
-		Timeout:            time.Duration(toSec) * time.Second,
+		Timeout:            timeout,
 		MaxCandidates:      defaultScanMaxCandidates,
 		UserAgent:          ua,
 		Headers:            hdrs,
 		ProxyURL:           scanProxyURL,
 		DisableSystemProxy: !a.settings.useSystemHTTPProxy,
 		RTSPOverTCP:        a.settings.rtspOverTCP,
-		Client:             client,
+		Client:             &scanClient,
 	}
 	// Resolve every localized completion string on the UI thread: the goroutine below (and
 	// a dispatch that runs inline when no dispatcher is wired) must never read a.settings.
@@ -378,6 +409,24 @@ func (a *app) startScanTool() {
 	if a.hasScanWindow() {
 		progressScope = winScopeScan
 	}
+	// Dock and launcher progress outlives the window on macOS and Linux.
+	// Clear it before the scanner's OnClosed handler removes the native window.
+	var offClose func()
+	if value, ok := windowManagers.Load(a); ok {
+		for _, win := range value.(*windowManager).windowsForScope(winScopeScan) {
+			if win != nil {
+				offClose = win.OnClose(func(*mygo.CloseEvent) {
+					scanStateMu.Lock()
+					active := a.scanGen == myGen && a.scanRunning
+					scanStateMu.Unlock()
+					if active {
+						a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
+					}
+				})
+			}
+		}
+	}
+	a.setWindowProgress(winScopeScan, 0, mygo.ProgressIndeterminate)
 
 	go func() {
 		var lastDispatch time.Time
@@ -398,8 +447,8 @@ func (a *app) startScanTool() {
 			}
 			a.dispatchTo(progressScope, func() {
 				scanStateMu.Lock()
-				defer scanStateMu.Unlock()
 				if a.scanGen != myGen || !a.scanRunning {
+					scanStateMu.Unlock()
 					return
 				}
 				a.scanPhase = snap.Phase
@@ -410,6 +459,12 @@ func (a *app) startScanTool() {
 					// O(1) dedup + amortized append: publishing N hits no longer copies
 					// the whole result slice once per hit.
 					a.appendScanReachLocked(*latestCopy)
+				}
+				scanStateMu.Unlock()
+				if snap.Total > 0 {
+					a.setWindowProgress(winScopeScan, float64(snap.Completed)/float64(snap.Total), mygo.ProgressNormal)
+				} else {
+					a.setWindowProgress(winScopeScan, 0, mygo.ProgressIndeterminate)
 				}
 			})
 		})
@@ -422,6 +477,9 @@ func (a *app) startScanTool() {
 			}
 		}
 		a.dispatchTo(progressScope, func() {
+			if offClose != nil {
+				offClose()
+			}
 			notice := ""
 			scanStateMu.Lock()
 			if a.scanGen != myGen {
@@ -443,6 +501,7 @@ func (a *app) startScanTool() {
 					a.scanErr = runErr.Error()
 				}
 				scanStateMu.Unlock()
+				a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
 				return
 			}
 			a.scanResults = reachable
@@ -452,6 +511,7 @@ func (a *app) startScanTool() {
 				notice = fmt.Sprintf(completedNotice, len(reachable))
 			}
 			scanStateMu.Unlock()
+			a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
 			a.setNotice(notice, false)
 		})
 	}()
@@ -562,12 +622,13 @@ func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
 		return
 	}
 	myWinGen := a.scanWinGeneration()
-	a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+	dispatchCompletion := func(fn func()) { a.dispatchScanSaveCompletion(token, fn) }
+	a.commitPreparedNewConfigAndDispatch(prepared, nil, dispatchCompletion, func(saved *model.Config) {
 		// Only the save that still owns the slot, for the scanner the user is still looking
 		// at, may close the window or report success. Stop (or a reopened scanner) invalidates
 		// the generation without releasing this save's ownership.
 		owned := a.isCurrentScanSave(token)
-		a.endScanSave(token)
+		defer a.endScanSave(token)
 		if !owned || a.scanWinGeneration() != myWinGen {
 			return
 		}
@@ -576,7 +637,7 @@ func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
 		a.setNotice(fmt.Sprintf(savedTemplate, saved.DisplayTitle(), saved.ChannelCount), false)
 	}, func(saveErr error) {
 		owned := a.isCurrentScanSave(token)
-		a.endScanSave(token)
+		defer a.endScanSave(token)
 		if !owned || a.scanWinGeneration() != myWinGen {
 			return
 		}
@@ -588,13 +649,29 @@ func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
 // and renames it into place so partial/failed writes never truncate an existing file.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".kankan-export-*.tmp")
+	ownerOnly := perm&0o077 == 0
+	var tmp *os.File
+	var err error
+	if ownerOnly {
+		tmp, err = store.CreatePrivateExportTemp(dir)
+	} else {
+		tmp, err = os.CreateTemp(dir, ".kankan-export-*.tmp")
+	}
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() {
 		_ = os.Remove(tmpPath)
+	}
+	// The Windows staging handle blocks other data opens until we close it.
+	// Set the protected DACL before writing any credentials or publishing the file.
+	if ownerOnly {
+		if err := store.RestrictFileToCurrentUser(tmpPath); err != nil {
+			_ = tmp.Close()
+			cleanup()
+			return err
+		}
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
@@ -622,9 +699,32 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// scanExporting tracks open save dialogs and pending export writes under scanStateMu.
+var scanExporting = map[*app]bool{}
+
+func (a *app) beginScanExport() bool {
+	scanStateMu.Lock()
+	defer scanStateMu.Unlock()
+	if scanExporting[a] || a.isShuttingDown() {
+		return false
+	}
+	scanExporting[a] = true
+	return true
+}
+
+func (a *app) endScanExport() {
+	scanStateMu.Lock()
+	delete(scanExporting, a)
+	scanStateMu.Unlock()
+}
+
 func (a *app) exportScanResultsM3UAsync() {
+	if !a.beginScanExport() {
+		return
+	}
 	content, ok := a.buildScanExportM3U()
 	if !ok {
+		a.endScanExport()
 		a.setScanErr(a.locText("暂无可导出的扫描结果"))
 		return
 	}
@@ -632,6 +732,15 @@ func (a *app) exportScanResultsM3UAsync() {
 	// worker starts: a language change while the save dialog is up must not race the worker's
 	// reads of a.settings, and the dialog keeps the title it opened with.
 	win := a.mainWindow()
+	if wm, ok := windowManagers.Load(a); ok {
+		for _, scanWin := range wm.(*windowManager).windowsForScope(winScopeScan) {
+			if scanWin != nil && !scanWin.IsDestroyed() {
+				win = scanWin
+				break
+			}
+		}
+	}
+	gen := a.scanWinGeneration()
 	title := a.locText("导出扫源结果 M3U")
 	defaultPath := a.locText("扫源结果.m3u")
 	filterName := a.locText("M3U 播放列表")
@@ -641,24 +750,47 @@ func (a *app) exportScanResultsM3UAsync() {
 	if a.testSaveM3UDialog != nil {
 		save = a.testSaveM3UDialog
 	}
+	const scope = winScopeScan | winScopeMain
+	a.invalidateWindowScope(scope)
 	go func() {
+		var complete func()
+		defer func() {
+			// Release before repainting so cancellation also re-enables the button.
+			a.endScanExport()
+			if a.isShuttingDown() {
+				return
+			}
+			a.dispatchTo(scope, func() {
+				if complete != nil {
+					complete()
+				}
+			})
+		}()
 		outPath, err := save(mygo.SaveDialogOptions{
 			Parent:      win,
 			Title:       title,
 			DefaultPath: defaultPath,
 			Filters:     []mygo.FileFilter{{Name: filterName, Extensions: []string{"m3u"}}},
 		})
-		if err != nil || strings.TrimSpace(outPath) == "" {
+		if err != nil {
+			complete = func() {
+				if a.scanWinGeneration() == gen {
+					a.setScanErr(exportErrPrefix + err.Error())
+				}
+			}
+			return
+		}
+		if strings.TrimSpace(outPath) == "" {
 			return
 		}
 		writeErr := writeFileAtomic(outPath, []byte(content), 0o644)
-		a.dispatchTo(winScopeScan, func() {
+		complete = func() {
 			if writeErr != nil {
 				a.setNotice(exportErrPrefix+writeErr.Error(), true)
 				return
 			}
 			a.setNotice(fmt.Sprintf(exportOKTemplate, outPath), false)
-		})
+		}
 	}()
 }
 
@@ -669,15 +801,18 @@ func (a *app) scanWindowView(c *ui.Context) {
 	c.Root().Background(tk.BgLayout)
 	// Esc stops a running scan; when the scanner is idle it closes the window.
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if a.isScanSaving() {
+			return
+		}
 		scanStateMu.Lock()
 		running := a.scanRunning
 		scanStateMu.Unlock()
-		a.bumpScanWinGen()
-		a.stopScanTool()
-		if !running {
-			a.scanModalOpen = false
-			a.closeScanWindow()
+		if running {
+			a.stopScanTool()
+			return
 		}
+		a.scanModalOpen = false
+		a.closeScanWindow()
 	})
 
 	ui.Column(c.Key("scan-win-root")).Fill().Padding(18, 22, 18, 22).Gap(12).Children(func() {
@@ -700,24 +835,24 @@ func (a *app) renderScanModal(c *ui.Context) {
 	if winH > 0 {
 		modalH = min(modalH, max(float32(280), winH-48))
 	}
-	m := lobeModalKeyed(c, "modal-scan-tool", &a.scanModalOpen, func() {
-		ui.Column(c).Width(modalW).Height(modalH).Gap(12).Children(func() {
+	open := a.scanModalOpen
+	m := lobeModalKeyed(c, "modal-scan-tool", &open, func() {
+		ui.Column(c).Width(modalW).Height(modalH).Gap(8).Children(func() {
 			lobeModalHeader(c, i18n.T(a.settings.language, "扫源工具"), a.isScanSaving(), "scan-close", i18n.T(a.settings.language, "关闭"), func() {
-				a.bumpScanWinGen()
 				a.stopScanTool()
 				a.scanModalOpen = false
 			})
 			// The body is the flex remainder of the fixed-height panel: the results area
 			// shrinks before the footer, so the action bar keeps its space at 720x480 even
 			// with Advanced Options expanded.
-			ui.Column(c).FillWidth().Grow(1).Shrink(1).MinHeight(0).Gap(12).Children(func() {
+			ui.Column(c).FillWidth().Grow(1).Shrink(1).MinHeight(0).Gap(8).Children(func() {
 				a.renderScanToolBody(c, false)
 			})
 		})
 	})
-	if m.Dismissed() {
-		a.bumpScanWinGen()
+	if m.Dismissed() && !a.isScanSaving() {
 		a.stopScanTool()
+		a.scanModalOpen = false
 	}
 }
 
@@ -729,7 +864,24 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	// shared fields directly.
 	snap := a.snapshotScanState()
 	winW, _ := c.Size()
+	if !standalone && winW > 0 {
+		winW = min(winW-48, 740)
+	} else if winW > 0 {
+		winW -= 44
+	}
 	compact := winW > 0 && winW < 620
+	advancedPadding, advancedGap, fieldGap := float32(12), float32(10), float32(12)
+	if compact {
+		advancedPadding, advancedGap, fieldGap = 8, 6, 6
+	}
+	playLabel := tr("试播")
+	playTextWidth, _ := c.MeasureText(0, ui.Span{Text: playLabel, Size: 12})
+	playWidth := max(float32(72), playTextWidth+24)
+	showName := winW <= 0 || winW >= playWidth+360
+	canStart := !snap.running && !snap.saving
+	if canStart {
+		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, a.startScanTool)
+	}
 	// APTV Ch. 5.9.2: the media probe also reports the audio layout. Show it beside
 	// 编码/帧率 only when a result actually carries one and the row has the width for it.
 	showAudio := !compact && (winW <= 0 || winW >= 720) && scanResultsHaveAudioLayout(snap.results)
@@ -742,7 +894,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 				if in.Changed() && snap.err != "" {
 					a.setScanErr("")
 				}
-				if in.Submitted() && !snap.running {
+				if in.Submitted() && canStart {
 					a.startScanTool()
 				}
 			})
@@ -755,7 +907,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			} else {
 				if action.Button(c.Key("scan-start"), tr("开始扫描"), action.ButtonProps{
 					Variant: action.Primary,
-				}).Clicked() {
+				}).Disabled(snap.saving).Clicked() {
 					a.startScanTool()
 				}
 			}
@@ -773,9 +925,12 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	})
 
 	// Collapsible Advanced Options disclosure (APTV 09-scan-advanced.png).
-	ui.Column(c).FillWidth().Gap(8).Shrink(0).Children(func() {
-		advBtn := ui.ButtonBase(c.Key("scan-adv-toggle")).Row().AlignItems(ui.Center).Gap(5).
+	ui.Column(c).FillWidth().Gap(4).Shrink(0).Children(func() {
+		advBtn := ui.ButtonBase(c.Key("scan-adv-toggle")).Row().AlignSelf(ui.Start).Justify(ui.Start).AlignItems(ui.Center).Gap(5).
 			Padding(2, 4).Radius(tk.BorderRadiusXS).Cursor(ui.CursorPointer).Label(tr("高级选项"))
+		if advBtn.Hovered() {
+			advBtn.Background(tk.FillQuaternary)
+		}
 		advBtn.Children(func() {
 			chev := lucide.ChevronRight()
 			if a.scanAdvancedOpen {
@@ -791,27 +946,42 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 		if a.scanAdvancedOpen {
 			layout.Block(c, layout.BlockProps{
 				Variant: layout.BlockOutlined,
-			}).FillWidth().Radius(tk.BorderRadius).Padding(12, 14).Gap(10).Children(func() {
-				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Field(c.Key("f-scan-ua"), "User-Agent", func() {
-						lobeInput(c.Key("scan-ua"), &a.scanCustomUA, tr("留空使用全局默认 User-Agent"), snap.running, false)
-					}).Grow(2)
-					ui.Field(c.Key("f-scan-conc"), tr("并发数"), func() {
-						lobeNumberInput(c.Key("scan-conc"), &a.scanConcurrency, 1, 99, 1, snap.running)
-					}).Shrink(0)
-					ui.Field(c.Key("f-scan-to"), tr("超时（秒）"), func() {
-						lobeNumberInput(c.Key("scan-to"), &a.scanTimeout, 1, 99, 1, snap.running)
-					}).Shrink(0)
-				})
-				enh := a.scanMode == 1
-				cb := choice.Checkbox(c.Key("scan-enhanced-cb"), &enh, tr("增强模式（支持组播/RTSP 探测与分辨率/编码识别）"), choice.CheckboxProps{}).Disabled(snap.running)
-				if cb.Changed() && !snap.running {
-					if enh {
-						a.scanMode = 1
-					} else {
-						a.scanMode = 0
-					}
+			}).FillWidth().Radius(tk.BorderRadius).Padding(advancedPadding, 14).Gap(advancedGap).Children(func() {
+				fields := ui.Row(c).FillWidth().Gap(fieldGap).AlignItems(ui.Start)
+				if compact {
+					fields.Column()
 				}
+				fields.Children(func() {
+					ua := ui.Field(c.Key("f-scan-ua"), "User-Agent", func() {
+						lobeInput(c.Key("scan-ua"), &a.scanCustomUA, tr("留空使用全局默认 User-Agent"), snap.running, false).MinWidth(0)
+					}).MinWidth(0)
+					if compact {
+						ua.FillWidth()
+					} else {
+						ua.Grow(1)
+					}
+					ui.Row(c).Gap(12).Wrap().Children(func() {
+						ui.Field(c.Key("f-scan-conc"), tr("并发数"), func() {
+							lobeNumberInput(c.Key("scan-conc"), &a.scanConcurrency, 1, 99, 1, snap.running)
+						}).MinWidth(0)
+						ui.Field(c.Key("f-scan-to"), tr("超时（秒）"), func() {
+							lobeNumberInput(c.Key("scan-to"), &a.scanTimeout, 1, 99, 1, snap.running)
+						}).MinWidth(0)
+					})
+				})
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					enh := a.scanMode == 1
+					label := tr("增强模式（支持组播/RTSP 探测与分辨率/编码识别）")
+					cb := choice.Checkbox(c.Key("scan-enhanced-cb"), &enh, "", choice.CheckboxProps{}).
+						Label(label).Disabled(snap.running).Shrink(0)
+					text := ui.Text(c, label).MinWidth(0).Grow(1)
+					cb.LabelledBy(text).OnChange(func() {
+						a.scanMode = 0
+						if enh {
+							a.scanMode = 1
+						}
+					})
+				})
 			})
 		}
 	})
@@ -821,7 +991,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	// and it also shrinks; the standalone window keeps the roomier floor.
 	resultsMinHeight := float32(140)
 	if !standalone {
-		resultsMinHeight = 80
+		resultsMinHeight = 72
 	}
 	layout.Block(c, layout.BlockProps{
 		Variant: layout.BlockOutlined,
@@ -829,7 +999,9 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 		// Table header row.
 		ui.Row(c).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).Background(tk.FillQuaternary).Shrink(0).Children(func() {
 			ui.Text(c, tr("序号")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(32).SingleLine().Shrink(0)
-			ui.Text(c, tr("名称")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(96).SingleLine().Shrink(0)
+			if showName {
+				ui.Text(c, tr("名称")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(96).SingleLine().Shrink(0)
+			}
 			if !compact {
 				// 编码 and 帧率 are the first columns to go when the window is narrow: the
 				// address keeps its room instead of being squeezed out of the row.
@@ -843,8 +1015,8 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 				ui.Text(c, tr("帧率")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
 			}
 			ui.Text(c, tr("延迟")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
-			ui.Text(c, tr("地址")).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine()
-			ui.Box(c).Width(72).Shrink(0)
+			ui.Text(c, tr("地址")).Font("monospace").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine()
+			ui.Box(c).Width(playWidth).Shrink(0)
 		})
 		layout.Divider(c, layout.DividerProps{})
 
@@ -887,10 +1059,16 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 					if i > 0 {
 						layout.Divider(c, layout.DividerProps{})
 					}
-					ui.Row(c.Key(fmt.Sprintf("scan-hit-%d", r.Candidate.Index))).FillWidth().
-						AlignItems(ui.Center).Gap(8).Padding(7, 12).Children(func() {
+					row := ui.Row(c.Key(fmt.Sprintf("scan-hit-%d", r.Candidate.Index))).FillWidth().
+						AlignItems(ui.Center).Gap(8).Padding(7, 12)
+					if row.Hovered() {
+						row.Background(tk.FillQuaternary)
+					}
+					row.Children(func() {
 						ui.Text(c, fmt.Sprintf("%02d", i+1)).FontSize(12).Font("monospace").TextColor(tk.TextDescription).Width(32).SingleLine().Shrink(0)
-						ui.Text(c, r.Candidate.Name).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Width(96).SingleLine().Shrink(0)
+						if showName {
+							ui.Text(c, r.Candidate.Name).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Width(96).SingleLine().Shrink(0)
+						}
 						if !compact {
 							ui.Text(c, codec).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
 						}
@@ -912,18 +1090,18 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 							ui.Text(c, fps).FontSize(11.5).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
 						}
 						ui.Text(c, lat).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
-						ui.Text(c, r.Candidate.URL).FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
-						if action.Button(c.Key(fmt.Sprintf("scan-play-%d", r.Candidate.Index)), tr("试播"), action.ButtonProps{
+						ui.Text(c, r.Candidate.URL).Font("monospace").FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
+						if action.Button(c.Key(fmt.Sprintf("scan-play-%d", r.Candidate.Index)), playLabel, action.ButtonProps{
 							Variant: action.Filled,
 							Size:    theme.Small,
-						}).Width(72).Shrink(0).Clicked() {
+						}).Width(playWidth).Shrink(0).Clicked() {
 							ch := a.scanResultChannel(r)
 							a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
 						}
 					})
 				})
 			})
-			lv.FillWidth().Grow(1)
+			lv.FillWidth().Grow(1).MinHeight(0)
 		}
 	})
 
@@ -955,23 +1133,20 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			})
 		}
 
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.End).Gap(8).Wrap().Children(func() {
 			// The idle all-zero strip (成功: 0 失败: 0 共: 0) said nothing and is gone; it
 			// stays once a scan has produced results. Its three counters come from the same
 			// snapshot as the progress line above, so the two can never disagree.
 			if standalone && (snap.running || snap.total > 0 || len(snap.results) > 0) {
 				found, failed, total := scanSnapshotCounters(snap)
-				ui.Text(c, scanSummaryText(a.settings.language, found, failed, total)).FontSize(12).TextColor(tk.TextDescription)
+				ui.Text(c, scanSummaryText(a.settings.language, found, failed, total)).FontSize(12).TextColor(tk.TextDescription).Grow(1).MinWidth(0)
 			}
-			ui.Spacer(c)
 			if len(snap.results) > 0 && !snap.running {
 				saving := snap.saving
-				if action.Button(c.Key("scan-export"), tr("导出 M3U"), action.ButtonProps{
+				action.Button(c.Key("scan-export"), tr("导出 M3U"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.exportScanResultsM3UAsync()
-				}
+				}).Disabled(snap.exporting).OnClick(a.exportScanResultsM3UAsync)
 				if hasScanMinHeight(snap.results, 1080) {
 					if action.Button(c.Key("scan-add-1080"), tr("仅 1080P+"), action.ButtonProps{
 						Variant: action.Default,

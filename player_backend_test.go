@@ -10,8 +10,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
-	"kankan/modules/appleplayer"
+	"binggantv/internal/player"
+	"binggantv/modules/appleplayer"
 )
 
 // fakeRenderCall records one Render invocation of the fake surface.

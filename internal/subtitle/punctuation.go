@@ -35,7 +35,8 @@ const (
 
 	// punctuationCLITimeout bounds a single external restoration so a hung
 	// helper can never stall live caption delivery.
-	punctuationCLITimeout = 2 * time.Second
+	punctuationCLITimeout      = 2 * time.Second
+	punctuationCLIFailureLimit = 3
 )
 
 // Package-level hooks for deterministic resolution-cache tests.
@@ -72,17 +73,17 @@ type PunctuationRestorer struct {
 	modelDir string
 	binPath  string
 
-	cacheMu sync.Mutex
-	cache   punctuationCLIInvocation
+	cliMu       sync.Mutex
+	cache       punctuationCLIInvocation
+	cliFailures int
 }
 
 // punctuationCLIInvocation is a cached (binary, model) lookup. Failures are
 // cached as well so a missing helper or model costs one lookup per
 // punctuationResolveTTL instead of one per finalized caption.
 type punctuationCLIInvocation struct {
-	bin, model string
-	ok         bool
-	checked    time.Time
+	bin, model, argModel string
+	checked              time.Time
 }
 
 // NewPunctuationRestorer creates a restorer for modelDir (falling back to
@@ -102,12 +103,16 @@ func (r *PunctuationRestorer) ModelInstalled() bool {
 	return ok
 }
 
-// Validate returns ErrPunctuationModelMissing when the model is absent.
+// Validate checks that the installed model is accessible to the helper.
 func (r *PunctuationRestorer) Validate() error {
-	if r.ModelInstalled() {
-		return nil
+	_, modelPath, _, ok := r.installation()
+	if !ok {
+		return ErrPunctuationModelMissing
 	}
-	return ErrPunctuationModelMissing
+	if _, err := narrowCLIPath(modelPath); err != nil {
+		return fmt.Errorf("%w: %w", ErrPunctuationCreationFailed, err)
+	}
+	return nil
 }
 
 // Restore cleans text and adds terminal punctuation to finalized captions.
@@ -126,7 +131,7 @@ func (r *PunctuationRestorer) Restore(ctx context.Context, text string, final bo
 	if !final {
 		return clean
 	}
-	if restored, ok := r.restoreWithCLI(ctx, clean); ok {
+	if restored, ok := r.restoreWithCLI(ctx, text, clean); ok {
 		if restored = normalizeCaptionText(restored); restored != "" {
 			clean = restored
 			if hasTerminalPunctuation(clean) {
@@ -150,14 +155,7 @@ func (r *PunctuationRestorer) Restore(ctx context.Context, text string, final bo
 // punctuationResolveTTL so per-sentence restoration never re-walks the model
 // directory or PATH. Every failure path returns ok == false so the caller
 // falls back to the deterministic punctuator.
-func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, text string) (string, bool) {
-	if r == nil {
-		return "", false
-	}
-	bin, modelPath, ok := r.invocation()
-	if !ok {
-		return "", false
-	}
+func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, raw, text string) (out string, ok bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -165,15 +163,49 @@ func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, text string) (
 		return "", false
 	}
 	// sherpa-onnx-offline-punctuation parses "--name=value" options and takes
-	// the text as its positional argument. A positional value starting with "-"
-	// would be mistaken for an unknown option, so such captions fall back to
-	// the deterministic punctuator instead of risking a parse error.
-	if strings.HasPrefix(text, "-") {
+	// the text as its positional argument. A positional value that a CLI parser
+	// reads as an option would otherwise be a free argument injection from
+	// caption text. Check the raw input before normalization can hide control
+	// characters, and check the argument the helper will actually receive.
+	if r == nil || !punctuationCLITextSafe(raw) ||
+		(raw != text && !punctuationCLITextSafe(text)) || !punctuationCLITextSupported(text) {
 		return "", false
 	}
+	// Allow only one external restoration at a time. Concurrent captions can
+	// use the local fallback immediately while the helper is busy.
+	if !r.cliMu.TryLock() {
+		return "", false
+	}
+	defer r.cliMu.Unlock()
+	if r.cliFailures >= punctuationCLIFailureLimit {
+		return "", false
+	}
+	inv := r.invocation()
+	if inv.bin == "" {
+		return "", false
+	}
+	// A cached model may have been deleted since the lookup. Pin the file
+	// before starting the helper so deletion waits for this invocation.
+	asrDirMu.Lock()
+	if isDeferredCleanupPathLocked(inv.model) || !regularModelFile(inv.model) {
+		asrDirMu.Unlock()
+		return "", false
+	}
+	asrPinnedDirs[canonicalPath(inv.model)]++
+	asrDirMu.Unlock()
+	defer unpinASRModelDir(inv.model)
+	defer func() {
+		if ok {
+			r.cliFailures = 0
+		} else if ctx.Err() == nil {
+			// A helper timeout counts. Cancelling playback does not.
+			r.cliFailures++
+		}
+	}()
+
 	runCtx, cancel := context.WithTimeout(ctx, punctuationCLITimeout)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, bin, "--ct-transformer="+modelPath, text)
+	cmd := exec.CommandContext(runCtx, inv.bin, "--ct-transformer="+inv.argModel, text)
 	configureSubprocess(cmd)
 	// Keep helper output bounded: a runaway process cannot balloon caption
 	// memory or starve live delivery.
@@ -188,36 +220,81 @@ func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, text string) (
 	if stdout.overflow {
 		return "", false
 	}
-	out := normalizeCaptionText(lastMeaningfulLine(stdout.String()))
+	out = normalizeCaptionText(lastMeaningfulLine(stdout.String()))
 	if out == "" || !sameCaptionContent(out, text) {
 		return "", false
 	}
 	return out, true
 }
 
-// invocation returns the helper binary together with the model weight path,
-// reusing a previous resolution for punctuationResolveTTL.
-func (r *PunctuationRestorer) invocation() (bin, modelPath string, ok bool) {
-	now := punctuationNowFn()
-	r.cacheMu.Lock()
-	cached := r.cache
-	r.cacheMu.Unlock()
-	if !cached.checked.IsZero() && now.Sub(cached.checked) < punctuationResolveTTL {
-		return cached.bin, cached.model, cached.ok
+// punctuationCLITextSupported reports whether the helper's narrow argv can carry
+// text; it is provided per platform (see acp_windows.go / acp_other.go).
+
+// punctuationCLITextSafe reports whether text may be handed to the punctuation
+// helper as its positional argument. The helper receives the text as argv, so a
+// value that a CLI parser reads as an option ("--help", "/?", "-v"), that
+// carries a control character, or that a Windows batch/shell layer could
+// reinterpret ("a & b", "x | y", "100%") must never reach it: Restore falls back
+// to the deterministic punctuator instead. Ordinary captions, including ones
+// containing "?", "!", ":", "," or brackets, still qualify.
+func punctuationCLITextSafe(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
 	}
-	_, modelPath, _, ok = r.installation()
-	bin = ""
-	if ok {
-		if p, err := lookPathOrStandardPaths(r.cliName()); err == nil {
-			bin = p
-		} else {
-			ok = false
+	for _, r := range text {
+		if unicode.IsControl(r) {
+			return false
 		}
 	}
-	r.cacheMu.Lock()
-	r.cache = punctuationCLIInvocation{bin: bin, model: modelPath, ok: ok, checked: now}
-	r.cacheMu.Unlock()
-	return bin, modelPath, ok
+	// Check the prefix after trimming so leading spaces cannot hide an option.
+	if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	// A leading "~", "=", "@" or "\" is parsed as a response-file or option
+	// prefix by many command line parsers (notably MSVC-style helpers).
+	switch trimmed[0] {
+	case '~', '=', '@', '\\', '\'':
+		return false
+	}
+	return !strings.ContainsAny(trimmed, "%^&|<>`$\x00")
+}
+
+// isBatchScriptPath reports whether path names a Windows batch shim. A .bat or
+// .cmd file re-parses whatever text it is handed, so caption text must never be
+// passed to one: the deterministic fallback punctuator runs instead.
+func isBatchScriptPath(path string) bool {
+	// Win32 path lookup can ignore trailing dots and spaces.
+	path = strings.TrimRight(strings.TrimSpace(path), ". ")
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".bat", ".cmd":
+		return true
+	}
+	return false
+}
+
+// invocation returns the helper binary together with the model weight path,
+// reusing a previous resolution for punctuationResolveTTL. The caller holds
+// cliMu, and the original model path stays available for model pinning.
+func (r *PunctuationRestorer) invocation() punctuationCLIInvocation {
+	now := punctuationNowFn()
+	if !r.cache.checked.IsZero() && now.Sub(r.cache.checked) < punctuationResolveTTL {
+		return r.cache
+	}
+	inv := punctuationCLIInvocation{checked: now}
+	_, modelPath, _, ok := r.installation()
+	if ok {
+		if argModel, err := narrowCLIPath(modelPath); err == nil {
+			bin, _ := lookPathOrStandardPaths(r.cliName())
+			// A batch shim re-parses the caption text it is given, so a
+			// resolved .bat/.cmd helper is treated as unavailable.
+			if !isBatchScriptPath(bin) {
+				inv.bin, inv.model, inv.argModel = bin, modelPath, argModel
+			}
+		}
+	}
+	r.cache = inv
+	return inv
 }
 
 func (r *PunctuationRestorer) cliName() string {
@@ -237,8 +314,13 @@ func (r *PunctuationRestorer) installation() (string, string, string, bool) {
 	if base == "" {
 		return "", "", "", false
 	}
+	asrDirMu.RLock()
+	defer asrDirMu.RUnlock()
 	for _, candidate := range punctuationModelDirs(base) {
-		if dir, modelPath, vocabPath, ok := punctuationFilesIn(candidate); ok {
+		if isDeferredCleanupPathLocked(candidate) {
+			continue
+		}
+		if dir, modelPath, vocabPath, ok := punctuationFilesIn(candidate); ok && !isDeferredCleanupPathLocked(modelPath) {
 			return dir, modelPath, vocabPath, true
 		}
 	}
@@ -522,6 +604,10 @@ func DeletePunctuationModelIn(modelDir string) error {
 			}
 			continue
 		}
+		if isPathPinnedLocked(candidate) {
+			markDeferredCleanupLocked(candidate)
+			continue
+		}
 		if info.IsDir() {
 			// Rename the live path away under the lock so a concurrent
 			// reinstall can never be deleted by the removal below.
@@ -538,13 +624,15 @@ func DeletePunctuationModelIn(modelDir string) error {
 			rmErr = asrRemoveFn(candidate)
 		}
 		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if pathExistsLstat(candidate) {
+				markDeferredCleanupLocked(candidate)
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("remove punctuation model path %q: %w", candidate, rmErr)
 			}
-			continue
-		}
-		if !pathExistsLstat(candidate) {
+		} else if !pathExistsLstat(candidate) {
 			removeRegularFileIfPresent(candidate + asrDeletePendingMarker)
+			delete(asrDeferredCleanup, candidate)
 		}
 	}
 	asrDirMu.Unlock()

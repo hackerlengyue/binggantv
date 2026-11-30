@@ -1,0 +1,259 @@
+package subtitle
+
+import (
+	"encoding/binary"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+)
+
+// captionSRTText is ASCII so it encodes identically in every charset, which
+// lets the timing assertions below focus on the decoder rather than the glyphs.
+const captionSRTText = "1\r\n00:00:01,000 --> 00:00:03,000\r\nHi\r\n"
+
+const captionSRTChinese = "1\r\n00:00:01,000 --> 00:00:03,000\r\n你好，世界\r\n"
+
+const captionASSChinese = "[Script Info]\nScriptType: v4.00+\n[Events]\n" +
+	"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
+	"Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,中文对白\n"
+
+func captionUTF16Bytes(t *testing.T, text string, order binary.ByteOrder) []byte {
+	t.Helper()
+	units := utf16Encode(t, text)
+	out := make([]byte, len(units)*2)
+	for i, unit := range units {
+		order.PutUint16(out[i*2:], unit)
+	}
+	return out
+}
+
+func utf16Encode(t *testing.T, text string) []uint16 {
+	t.Helper()
+	units := make([]uint16, 0, len(text))
+	for _, r := range text {
+		if r < 0x10000 {
+			units = append(units, uint16(r))
+			continue
+		}
+		high, low := utf16SurrogatePair(r)
+		units = append(units, high, low)
+	}
+	return units
+}
+
+func utf16SurrogatePair(r rune) (uint16, uint16) {
+	r -= 0x10000
+	return uint16(0xD800 + (r >> 10)), uint16(0xDC00 + (r & 0x3FF))
+}
+
+func TestDecodeCaptionBytesBOMlessUTF16(t *testing.T) {
+	oneCue := []Cue{{Start: time.Second, End: 3 * time.Second, Text: "Hi"}}
+	for _, tc := range []struct {
+		name  string
+		order binary.ByteOrder
+	}{
+		{"UTF-16LE", binary.LittleEndian},
+		{"UTF-16BE", binary.BigEndian},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := captionUTF16Bytes(t, captionSRTText, tc.order)
+			if strings.ContainsRune(string(raw), 0) == false {
+				t.Fatal("fixture carries no NUL bytes, so it is not BOM-less UTF-16 ASCII")
+			}
+			if got := DecodeCaptionBytes(raw); got != captionSRTText {
+				t.Fatalf("DecodeCaptionBytes = %q, want %q", got, captionSRTText)
+			}
+			for name, cues := range map[string][]Cue{
+				"ParseAutoBytes": ParseAutoBytes(raw),
+				"ParseAuto":      ParseAuto(string(raw)),
+			} {
+				if !slices.Equal(cues, oneCue) {
+					t.Fatalf("%s = %+v, want %+v", name, cues, oneCue)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeCaptionBytesBOMlessUTF16Chinese covers the Chinese case, where most
+// units are non-ASCII and only the ASCII timing lines produce NULs.
+func TestDecodeCaptionBytesBOMlessUTF16Chinese(t *testing.T) {
+	want := []Cue{{Start: time.Second, End: 3 * time.Second, Text: "你好，世界"}}
+	for _, tc := range []struct {
+		name  string
+		order binary.ByteOrder
+	}{
+		{"UTF-16LE", binary.LittleEndian},
+		{"UTF-16BE", binary.BigEndian},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := captionUTF16Bytes(t, captionSRTChinese, tc.order)
+			if cues := ParseAutoBytes(raw); !slices.Equal(cues, want) {
+				t.Fatalf("cues = %+v, want %+v", cues, want)
+			}
+		})
+	}
+}
+
+func TestDecodeCaptionBytesBOMlessUTF16EdgeCases(t *testing.T) {
+	const timing = "1\r\n00:00:01,000 --> 00:00:03,000\r\n"
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		t.Run(order.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name, text string
+				trailing   []byte
+			}{
+				{name: "dense CJK", text: strings.Repeat("一你好", 48)},
+				{name: "surrogate at sample boundary", text: strings.Repeat("x", maxCaptionEncodingSample/2-len(timing)-1) + "😀"},
+				{name: "truncated code unit", text: "你好", trailing: []byte{0x00}},
+				{name: "NUL terminator", text: "你好", trailing: []byte{0x00, 0x00}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					raw := append(captionUTF16Bytes(t, timing+tc.text, order), tc.trailing...)
+					want := []Cue{{Start: time.Second, End: 3 * time.Second, Text: tc.text}}
+					if got := DecodeCaptionBytes(raw); got != timing+tc.text {
+						t.Fatalf("DecodeCaptionBytes = %q, want %q", got, timing+tc.text)
+					}
+					for name, got := range map[string][]Cue{"ParseAutoBytes": ParseAutoBytes(raw), "ParseAuto": ParseAuto(string(raw))} {
+						if !slices.Equal(got, want) {
+							t.Errorf("%s = %+v, want %+v", name, got, want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDecodeCaptionBytesRejectsAmbiguousLegacyGuess(t *testing.T) {
+	for name, text := range map[string]string{
+		"Latin-1":                     "1\r\n00:00:01,000 --> 00:00:03,000\r\nUn \xe9lan",
+		"Windows-1252":                "1\r\n00:00:01,000 --> 00:00:03,000\r\n\x93Hello",
+		"UTF-8 BOM with damaged tail": "\xef\xbb\xbf" + captionSRTChinese + "\xff",
+		"binary":                      "\x80\x00\x81\x00\x82\x00",
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := strings.TrimPrefix(text, "\ufeff")
+			if got := DecodeCaptionBytes([]byte(text)); got != want {
+				t.Fatalf("DecodeCaptionBytes = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestDecodeCaptionBytesLegacyChinese(t *testing.T) {
+	encode := func(t *testing.T, text string) []byte {
+		t.Helper()
+		encoded, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte(text))
+		if err != nil {
+			t.Fatalf("encode GBK fixture: %v", err)
+		}
+		return encoded
+	}
+	t.Run("SRT", func(t *testing.T) {
+		want := []Cue{{Start: time.Second, End: 3 * time.Second, Text: "你好，世界"}}
+		raw := encode(t, captionSRTChinese)
+		if got := DecodeCaptionBytes(raw); got != captionSRTChinese {
+			t.Fatalf("DecodeCaptionBytes = %q, want %q", got, captionSRTChinese)
+		}
+		for name, cues := range map[string][]Cue{
+			"ParseAutoBytes": ParseAutoBytes(raw),
+			"ParseAuto":      ParseAuto(string(raw)),
+		} {
+			if !slices.Equal(cues, want) {
+				t.Fatalf("%s = %+v, want %+v", name, cues, want)
+			}
+		}
+	})
+	t.Run("ASS", func(t *testing.T) {
+		const text = "《中文》\t对白，　你好！"
+		ass := strings.ReplaceAll(strings.Replace(captionASSChinese, "中文对白", `{\an8}`+text, 1), "\n", "\r\n")
+		want := []Cue{{Start: time.Second, End: 3 * time.Second, Text: text}}
+		raw := encode(t, ass)
+		if got := DecodeCaptionBytes(raw); got != ass {
+			t.Fatalf("DecodeCaptionBytes = %q, want %q", got, ass)
+		}
+		for name, cues := range map[string][]Cue{
+			"ParseAutoBytes": ParseAutoBytes(raw),
+			"ParseAuto":      ParseAuto(string(raw)),
+		} {
+			if !slices.Equal(cues, want) {
+				t.Fatalf("%s = %+v, want %+v", name, cues, want)
+			}
+		}
+	})
+	t.Run("GBK pair with ASCII trail", func(t *testing.T) {
+		text := strings.Replace(captionSRTChinese, "你好，世界", "語", 1)
+		if got := DecodeCaptionBytes(encode(t, text)); got != text {
+			t.Fatalf("DecodeCaptionBytes = %q, want %q", got, text)
+		}
+	})
+	t.Run("GB18030 four-byte character", func(t *testing.T) {
+		text := strings.Replace(captionSRTChinese, "你好，世界", "𠀀", 1)
+		raw, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := DecodeCaptionBytes(raw); got != text {
+			t.Fatalf("DecodeCaptionBytes = %q, want %q", got, text)
+		}
+	})
+}
+
+// TestDecodeCaptionBytesKeepsValidUTF8 proves the new detection never rewrites
+// text that is already correct UTF-8, BOM or no BOM.
+func TestDecodeCaptionBytesKeepsValidUTF8(t *testing.T) {
+	want := []Cue{{Start: time.Second, End: 3 * time.Second, Text: "你好，世界"}}
+	for name, raw := range map[string][]byte{
+		"plain":   []byte(captionSRTChinese),
+		"withBOM": append([]byte("\xef\xbb\xbf"), captionSRTChinese...),
+	} {
+		if got := DecodeCaptionBytes(raw); got != captionSRTChinese {
+			t.Fatalf("%s: DecodeCaptionBytes = %q, want %q", name, got, captionSRTChinese)
+		}
+		if cues := ParseAuto(string(raw)); !slices.Equal(cues, want) {
+			t.Fatalf("%s: ParseAuto = %+v, want %+v", name, cues, want)
+		}
+		if cues := ParseAutoBytes(raw); !slices.Equal(cues, want) {
+			t.Fatalf("%s: ParseAutoBytes = %+v, want %+v", name, cues, want)
+		}
+	}
+}
+
+// TestDecodeCaptionBytesUTF16WithBOM keeps the pre-existing BOM behavior exact.
+func TestDecodeCaptionBytesUTF16WithBOM(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bom   []byte
+		order binary.ByteOrder
+	}{
+		{"UTF-16LE", []byte{0xff, 0xfe}, binary.LittleEndian},
+		{"UTF-16BE", []byte{0xfe, 0xff}, binary.BigEndian},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := append(tc.bom, captionUTF16Bytes(t, captionSRTText, tc.order)...)
+			if got := DecodeCaptionBytes(raw); got != captionSRTText {
+				t.Fatalf("DecodeCaptionBytes = %q, want %q", got, captionSRTText)
+			}
+		})
+	}
+}
+
+// TestDetectBOMlessCaptionUTF16RejectsAmbiguousInput pins the detection guards:
+// binary padding, UTF-8, and short input must all be left alone.
+func TestDetectBOMlessCaptionUTF16RejectsAmbiguousInput(t *testing.T) {
+	for name, raw := range map[string][]byte{
+		"short":            []byte{0x41, 0x00},
+		"zero padded":      {0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00},
+		"utf8":             []byte(captionSRTChinese),
+		"ascii":            []byte(captionSRTText),
+		"control chars LE": append([]byte{0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x41, 0x00}, make([]byte, 8)...),
+	} {
+		if order, ok := detectBOMlessCaptionUTF16(raw); ok {
+			t.Fatalf("%s: detected %v on %x", name, order, raw)
+		}
+	}
+}

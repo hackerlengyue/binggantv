@@ -21,9 +21,9 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/model"
-	"kankan/internal/source"
-	"kankan/internal/store"
+	"binggantv/internal/model"
+	"binggantv/internal/source"
+	"binggantv/internal/store"
 )
 
 func TestMain(m *testing.M) {
@@ -210,12 +210,12 @@ func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	tt.SetWindowActive(true)
 	tt.Frame()
 
-	// Filter via real-APTV toolbar category popover menu.
+	// Filter via bounded searchable toolbar category popover.
 	if err := tt.Click("频道分类筛选"); err != nil {
 		t.Fatalf("open category popover: %v", err)
 	}
-	if err := tt.ChooseMenuItem("分类一 (16)"); err != nil {
-		t.Fatalf("select category 分类一 from popover: %v (menu=%q)", err, tt.Menu())
+	if err := tt.Click("分类：分类一"); err != nil {
+		t.Fatalf("select category 分类一 from popover: %v (texts=%q)", err, tt.Texts())
 	}
 	texts := tt.Texts()
 	if a.selectedFilter != "分类一" || !slices.Contains(texts, "示例项目 1") || slices.Contains(texts, "示例项目 2") {
@@ -226,8 +226,8 @@ func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	if err := tt.Click("频道分类筛选"); err != nil {
 		t.Fatalf("reopen category popover: %v", err)
 	}
-	if err := tt.ChooseMenuItem("全部频道 (48)"); err != nil {
-		t.Fatalf("reset category to 全部频道: %v (menu=%q)", err, tt.Menu())
+	if err := tt.Click("分类：全部频道"); err != nil {
+		t.Fatalf("reset category to 全部频道: %v (texts=%q)", err, tt.Texts())
 	}
 	if err := tt.Click("搜索频道"); err != nil {
 		t.Fatalf("focus search field: %v", err)
@@ -236,6 +236,147 @@ func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("示例项目 12") || tt.HasText("示例项目 3") {
 		t.Fatalf("expected search '12' to match only item 12, texts=%q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	if a.searchQuery != "" || !tt.Focused("搜索频道") {
+		t.Fatalf("first Escape should clear the search and keep focus, query=%q", a.searchQuery)
+	}
+	tt.Key(0, ui.KeyEscape)
+	if active, _ := tt.TextInputActive(); active {
+		t.Fatal("second Escape should move focus out of the search field")
+	}
+}
+
+func TestShortcutCategoryPopoverSearch(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.previewPaused = true
+	a.busyMessage = "刷新中"
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	if err := tt.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open category popover: %v", err)
+	}
+	if !tt.Focused("搜索分类") {
+		t.Fatal("category search should take focus on open")
+	}
+	for _, key := range []ui.Key{ui.KeyF, ui.KeyR, ui.KeyN} {
+		tt.Key(ui.Cmd, key)
+	}
+	if !tt.Focused("搜索分类") || !a.previewPaused || a.addModalOpen {
+		t.Fatal("page shortcuts ran behind the category popover")
+	}
+	tt.Type("无匹配")
+	tt.Key(0, ui.KeyEnter)
+	if !tt.Focused("搜索分类") || a.selectedFilter != "" {
+		t.Fatal("submitting an unmatched search should leave the popover open")
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("分类")
+	tt.Key(0, ui.KeyEnter)
+	if a.selectedFilter != "分类一" || tt.HasText("搜索分类") {
+		t.Fatalf("Enter should select the first match and close the popover, filter=%q", a.selectedFilter)
+	}
+	tt.Key(ui.Cmd, ui.KeyF)
+	if !tt.Focused("搜索频道") {
+		t.Fatal("Cmd+F should focus the toolbar search after closing the popover")
+	}
+}
+
+func TestShortcutClearsConfigEditSelectionOnTabSwitch(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.activeTab = "configs"
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	selectConfig := func() {
+		a.configsEditMode = true
+		a.configsEditSelected["cfg-3"] = true
+		tt.Frame()
+	}
+	selectConfig()
+	tt.Key(ui.Cmd, ui.Key1)
+	if a.activeTab != "home" || a.configsEditMode || len(a.configsEditSelected) != 0 {
+		t.Fatal("switching tabs by shortcut should clear the config edit selection")
+	}
+	tt.Key(ui.Cmd, ui.Key3)
+	selectConfig()
+	if err := tt.Click("收藏"); err != nil {
+		t.Fatalf("switch to favorites through the sidebar: %v", err)
+	}
+	if a.activeTab != "favorites" || a.configsEditMode || len(a.configsEditSelected) != 0 {
+		t.Fatal("switching tabs through the sidebar should clear the config edit selection")
+	}
+}
+
+func TestRoundMainToolbarMenuWithoutChannels(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.activeConfigID = ""
+	tt := ui.NewTester(a.view, minWindowWidth, minWindowHeight)
+
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("open toolbar menu without a config: %v", err)
+	}
+	if got := tt.Menu(); !slices.Equal(got, []string{"快速播放", "嗅探浏览器", "多屏分屏"}) {
+		t.Fatalf("unexpected menu without a config: %q", got)
+	}
+	tt.CloseMenu()
+	a.activeConfigID = "cfg-3"
+	a.activeConfig().Channels = nil
+	tt.Frame()
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("open toolbar menu for empty config: %v", err)
+	}
+	if !slices.Contains(tt.Menu(), "批量选择频道") {
+		t.Fatal("expected the batch command to be visible for an empty config")
+	}
+	if err := tt.ChooseMenuItem("批量选择频道"); err == nil || a.batchSelectMode {
+		t.Fatal("batch command should be disabled for an empty config")
+	}
+}
+
+func TestRoundMainToolbarRefreshTooltip(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	refresh, ok := tt.Find("刷新")
+	if !ok {
+		t.Fatal("missing refresh button")
+	}
+	tt.Move(refresh.X+refresh.W/2, refresh.Y+refresh.H/2)
+	tt.Advance(time.Second)
+	refreshLabels := 0
+	for _, label := range tt.Texts() {
+		if label == "刷新" {
+			refreshLabels++
+		}
+	}
+	if refreshLabels != 1 || !slices.Contains(tt.Texts(), "刷新当前配置") || !slices.Contains(tt.Texts(), "R") {
+		t.Fatalf("expected one refresh tooltip with its shortcut, texts=%q", tt.Texts())
+	}
+}
+
+func TestRoundMainToastCanBeClosed(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.SetLocale("en")
+	a.setInfoNotice("Main window notice")
+	tt.Frame()
+	tt.Advance(500 * time.Millisecond)
+	if !tt.HasText("Main window notice") {
+		t.Fatal("main window did not render the notice")
+	}
+	if err := tt.Click("Close"); err != nil {
+		t.Fatalf("close main window notice: %v", err)
+	}
+	tt.Advance(500 * time.Millisecond)
+	if tt.HasText("Main window notice") {
+		t.Fatal("main window notice remained visible after clicking Close")
 	}
 }
 
@@ -282,6 +423,19 @@ func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	}
 	if qpRect.X+qpRect.W > maxRight {
 		t.Fatalf("quick play button overlaps Windows caption buttons: %.1f > %.1f", qpRect.X+qpRect.W, maxRight)
+	}
+	if slices.Contains(ttMin.Texts(), "F") {
+		t.Fatal("the narrow search should omit its shortcut cap")
+	}
+	ttMin.Key(ui.Cmd, ui.KeyF)
+	if !ttMin.Focused("搜索频道") {
+		t.Fatal("Cmd+F should still focus the narrow search")
+	}
+	if err := ttMin.Click("频道分类筛选"); err != nil {
+		t.Fatalf("open category popover beside a busy narrow toolbar: %v", err)
+	}
+	if !ttMin.Focused("搜索分类") {
+		t.Fatal("the narrow category trigger should open the popover at a usable position")
 	}
 
 	// Minimum supported player window width (640 DIP) on Windows with drawer open (bar.Right = 138).
@@ -1015,40 +1169,20 @@ func TestGridSingleClickPlayKeyboardMenuAndStableSelection(t *testing.T) {
 		t.Fatalf("expected single click to play 示例项目 1, opened=%d ch=%q", playerOpened, a.player.channel.Name())
 	}
 
-	// Keyboard Tab reaches the first card's ⋯ menu button; Space/Enter/Down open the PopoverMenu and Down+Enter activates an item.
-	for i := 0; i < 30; i++ {
-		if tt.Focused("更多操作：示例项目 1") {
-			break
-		}
-		tt.Key(0, ui.KeyTab)
-		tt.Frame()
+	// Right-clicking a grid card opens the streamlined APTV context menu and triggers 编辑.
+	if err := tt.RightClick("播放 示例项目 1"); err != nil {
+		t.Fatalf("right click first grid card: %v", err)
 	}
-	if !tt.Focused("更多操作：示例项目 1") {
-		t.Fatal("expected Tab to reach first card's actions menu button")
+	menu := tt.Menu()
+	if !slices.Contains(menu, "编辑") || !slices.Contains(menu, "拷贝频道链接") {
+		t.Fatalf("expected context menu on grid card to expose 编辑 & 拷贝频道链接, menu=%q", menu)
 	}
-	tt.Key(0, ui.KeySpace)
-	tt.Frame()
-	if !tt.HasText("编辑频道") || !tt.HasText("拷贝链接") {
-		t.Fatalf("expected Space on focused ⋯ menu button to open popover menu, texts=%q", tt.Texts())
+	if err := tt.ChooseMenuItem("编辑"); err != nil {
+		t.Fatalf("choose 编辑 from grid context menu: %v", err)
 	}
-	tt.Key(0, ui.KeyEscape)
-	tt.Frame()
-	tt.Key(0, ui.KeyEnter)
-	tt.Frame()
-	if !tt.HasText("编辑频道") || !tt.HasText("拷贝链接") {
-		t.Fatalf("expected Enter on focused ⋯ menu button to open popover menu, texts=%q", tt.Texts())
-	}
-	// Programmatically opened PopoverMenu starts unselected (-1): Down 1 -> 播放, Down 2 -> 取消收藏, Down 3 -> 编辑频道.
-	tt.Key(0, ui.KeyDown)
-	tt.Frame()
-	tt.Key(0, ui.KeyDown)
-	tt.Frame()
-	tt.Key(0, ui.KeyDown)
-	tt.Frame()
-	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
 	if !a.editChModalOpen || a.editChName != "示例项目 1" {
-		t.Fatalf("expected keyboard menu selection to open Edit Channel for 示例项目 1, open=%v name=%q", a.editChModalOpen, a.editChName)
+		t.Fatalf("expected context menu selection to open Edit Channel for 示例项目 1, open=%v name=%q", a.editChModalOpen, a.editChName)
 	}
 	a.editChModalOpen = false
 	tt.Frame()
@@ -1365,10 +1499,10 @@ func TestRealGroupNamedAllChannelsAndSmartAddValidation(t *testing.T) {
 		t.Fatalf("all-channels tab should show both channels, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("频道分类筛选"); err != nil {
-		t.Fatalf("open category filter menu: %v", err)
+		t.Fatalf("open category filter popover: %v", err)
 	}
-	if err := tt.ChooseMenuItem("全部频道（分组） (1)"); err != nil {
-		t.Fatalf("select real group 全部频道（分组）: %v (menu=%q)", err, tt.Menu())
+	if err := tt.Click("全部频道（分组）"); err != nil {
+		t.Fatalf("select real group 全部频道（分组）: %v (texts=%q)", err, tt.Texts())
 	}
 	if a.selectedFilter != "全部频道" || !tt.HasText("频道甲") || tt.HasText("频道乙") {
 		t.Fatalf("real group 全部频道 must show only 频道甲, filter=%q texts=%q", a.selectedFilter, tt.Texts())

@@ -12,25 +12,30 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/MoeForge/moego/regexp"
+
+	"binggantv/internal/winproc"
 )
 
 // ExternalPlayerKind identifies supported external desktop players (APTV Ch. 7.9).
 type ExternalPlayerKind string
 
 const (
-	ExternalIINA   ExternalPlayerKind = "IINA"
-	ExternalVLC    ExternalPlayerKind = "VLC"
-	ExternalInfuse ExternalPlayerKind = "Infuse"
+	ExternalIINA      ExternalPlayerKind = "IINA"
+	ExternalVLC       ExternalPlayerKind = "VLC"
+	ExternalInfuse    ExternalPlayerKind = "Infuse"
+	ExternalPotPlayer ExternalPlayerKind = "PotPlayer"
+	ExternalMPV       ExternalPlayerKind = "mpv"
 )
 
 var (
-	externalGOOS        = runtime.GOOS
-	externalStat        = os.Stat
-	externalLookPath    = exec.LookPath
-	externalUserHomeDir = os.UserHomeDir
-	externalGetenv      = os.Getenv
+	externalGOOS                 = runtime.GOOS
+	externalStat                 = os.Stat
+	externalUserHomeDir          = os.UserHomeDir
+	externalGetenv               = os.Getenv
+	externalWindowsRegistryPaths = readWindowsExternalRegistryPaths
 
 	// externalExecOutput runs a short-lived helper and captures what it printed.
 	externalExecOutput = func(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -80,6 +85,7 @@ var (
 			return nil
 		}
 		cmd := exec.Command(name, args...)
+		configureExternalCommand(cmd)
 		if err := cmd.Start(); err != nil {
 			return err
 		}
@@ -169,12 +175,57 @@ func fileURLToLocalPath(raw, goos string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		rest := raw[len("file://"):]
-		if len(rest) >= len("localhost/") && strings.EqualFold(rest[:len("localhost/")], "localhost/") {
-			rest = rest[len("localhost"):]
+		// Keep the authority when a backslash or an invalid path escape
+		// prevents URL parsing. The UNC guard still needs the share host.
+		if split := strings.IndexAny(rest, `/\`); split >= 0 {
+			return finalizeLocalPathFromFileURL(rest[:split], rest[split:], goos)
 		}
-		return finalizeLocalPathFromFileURL("", rest, goos)
+		return finalizeLocalPathFromFileURL(rest, "", goos)
 	}
 	return finalizeLocalPathFromFileURL(u.Host, u.Path, goos)
+}
+
+// uncHostOfLocalPath returns the server from a UNC path, including shareless
+// paths, extended paths (\\?\UNC), and device namespace paths (\\.\UNC).
+func uncHostOfLocalPath(localPath string) string {
+	norm := strings.ReplaceAll(localPath, `\`, "/")
+	if !strings.HasPrefix(norm, "//") {
+		return ""
+	}
+	// File URLs and namespace paths can introduce extra separators.
+	host, rest, _ := strings.Cut(strings.TrimLeft(norm, "/"), "/")
+	if host == "?" || host == "." {
+		namespace, rest, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
+		if !strings.EqualFold(namespace, "UNC") {
+			return ""
+		}
+		host, _, _ = strings.Cut(strings.TrimLeft(rest, "/"), "/")
+	}
+	return host
+}
+
+// fileURLRemoteShareHostRejected reports whether a file:// URL names a share
+// host a player would have to reach over the network. Handing such an address
+// to VLC, mpv, IINA or the built-in FFmpeg relay makes the player open an SMB
+// connection, and on Windows that connection offers the logged-in user's NTLM
+// hash to whoever answers the name.
+//
+// Local machine names and single-label LAN names stay allowed: this app has
+// always supported `file://nas/share/x.mp4`, and its own file-URL round trips
+// depend on it. Dotted names and IP literals can point to arbitrary hosts.
+func fileURLRemoteShareHostRejected(host string) bool {
+	host = strings.TrimSpace(host)
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return false
+	}
+	// Single-component legacy IPv4 literals can resemble LAN host names.
+	return strings.ContainsAny(host, ".:") || relayParseHostIP(strings.ToLower(host)).IsValid()
+}
+
+// RemoteShareLocalPath reports whether a filesystem path names a share host
+// blocked by the external launcher and the app's stream classifier.
+func RemoteShareLocalPath(localPath string) bool {
+	return fileURLRemoteShareHostRejected(uncHostOfLocalPath(localPath))
 }
 
 var (
@@ -192,7 +243,13 @@ var (
 func extractDeepLinkInnerURL(raw string) string {
 	lower := strings.ToLower(raw)
 	if strings.HasPrefix(lower, "vlc://") {
-		return raw[len("vlc://"):]
+		inner := raw[len("vlc://"):]
+		if !isRemoteTarget(inner) {
+			if decoded, err := url.QueryUnescape(inner); err == nil {
+				return decoded
+			}
+		}
+		return inner
 	}
 	if u, err := url.Parse(raw); err == nil {
 		if inner := u.Query().Get("url"); inner != "" {
@@ -246,11 +303,18 @@ func hasControlByte(s string) bool {
 	return false
 }
 
-// defuseLeadingDash stops a relative local path such as "-v" or
-// "--extraintf=rc" from being parsed as an option by `open` or by the player.
-// It prefixes the original relative spelling with "./" (or ".\" on Windows)
-// instead of calling filepath.Abs, which lexically collapses ".." across symlinks.
-func defuseLeadingDash(target, goos string) string {
+// defuseLeadingOption stops a local target from reaching the player as a
+// command-line option. A relative path such as "-v" or "--extraintf=rc" is
+// parsed as a switch by `open` or by the player, and on Windows a leading "/"
+// is one too: PotPlayer reads "/clipboard" or "/config=..." as its own
+// command switch. Neither spelling may reach a player.
+// It prefixes dash-led relative paths with "./" (or ".\" on Windows) so
+// their interpretation stays relative and any ".." components survive.
+func defuseLeadingOption(target, goos string) string {
+	if goos == "windows" && strings.HasPrefix(target, "/") {
+		// Backslashes preserve both drive-rooted paths and checked UNC paths.
+		return strings.ReplaceAll(target, "/", `\`)
+	}
 	if !strings.HasPrefix(target, "-") {
 		return target
 	}
@@ -276,16 +340,31 @@ func prepareExternalTarget(streamURL, goos string) (target string, isLocal bool,
 	if hasControlByte(streamURL) {
 		return "", false, errors.New("本地文件路径包含非法控制字符")
 	}
+	// Classify against the same spelling as before, so a local path keeps any
+	// leading or trailing spaces verbatim, but read the file:// scheme off a
+	// form that drops leading whitespace: `" file://attacker.example/share/x"`
+	// must resolve to the same share as the unprefixed spelling, while a
+	// trailing space stays part of the file name it belongs to.
 	localPath := streamURL
-	if len(streamURL) >= len("file://") && strings.EqualFold(streamURL[:len("file://")], "file://") {
-		if localPath = fileURLToLocalPath(streamURL, goos); localPath == "" {
-			localPath = streamURL
+	candidate := strings.TrimLeftFunc(streamURL, unicode.IsSpace)
+	if len(candidate) >= len("file://") && strings.EqualFold(candidate[:len("file://")], "file://") {
+		if resolved := fileURLToLocalPath(candidate, goos); resolved != "" {
+			localPath = resolved
 		}
+	}
+	// Every local path goes through the share check, not only the ones a file://
+	// URL produced: a raw UNC path (`\\attacker.example\share\x.mp4`,
+	// `//attacker.example/share/x.mp4`, `\\?\UNC\attacker.example\share\x.mp4`)
+	// opens the same SMB connection, and on Windows that hands the signed-in
+	// user's NTLM hash to whoever answers for the name. The reason must not
+	// echo the address, which can carry credentials.
+	if RemoteShareLocalPath(localPath) {
+		return "", false, errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
 	}
 	if hasControlByte(localPath) {
 		return "", false, errors.New("本地文件路径包含非法控制字符")
 	}
-	return defuseLeadingDash(localPath, goos), true, nil
+	return defuseLeadingOption(localPath, goos), true, nil
 }
 
 func externalAppExists(path string) bool {
@@ -320,33 +399,89 @@ func joinWindowsPath(parts ...string) string {
 	return strings.Join(cleaned, `\`)
 }
 
-func windowsVLCCandidates() []string {
-	var raw []string
-	if pf := strings.TrimSpace(externalGetenv("ProgramFiles")); pf != "" {
-		raw = append(raw, joinWindowsPath(pf, "VideoLAN", "VLC", "vlc.exe"))
+func windowsExternalNames(kind ExternalPlayerKind) []string {
+	switch kind {
+	case ExternalPotPlayer:
+		return []string{"PotPlayerMini64.exe", "PotPlayerMini.exe", "PotPlayer64.exe", "PotPlayer.exe"}
+	case ExternalMPV:
+		return []string{"mpv.exe", "mpvnet.exe"}
+	case ExternalVLC:
+		return []string{"vlc.exe"}
+	case ExternalIINA:
+		return []string{"iina.exe"}
+	case ExternalInfuse:
+		return []string{"infuse.exe"}
+	default:
+		return nil
 	}
-	if pf86 := strings.TrimSpace(externalGetenv("ProgramFiles(x86)")); pf86 != "" {
-		raw = append(raw, joinWindowsPath(pf86, "VideoLAN", "VLC", "vlc.exe"))
-	}
-	if localAppData := strings.TrimSpace(externalGetenv("LOCALAPPDATA")); localAppData != "" {
-		raw = append(raw, joinWindowsPath(localAppData, "Programs", "VideoLAN", "VLC", "vlc.exe"))
-	}
-	raw = append(raw,
-		`C:\Program Files\VideoLAN\VLC\vlc.exe`,
-		`C:\Program Files (x86)\VideoLAN\VLC\vlc.exe`,
-	)
+}
 
-	seen := make(map[string]struct{}, len(raw))
-	out := make([]string, 0, len(raw))
-	for _, candidate := range raw {
-		key := strings.ToLower(candidate)
-		if _, ok := seen[key]; ok {
-			continue
+func windowsExternalInstallPaths(kind ExternalPlayerKind) []string {
+	var paths []string
+	add := func(root string, parts ...string) {
+		root = strings.TrimSpace(root)
+		if !winproc.IsAbsoluteWindowsDrivePath(root) {
+			return
 		}
-		seen[key] = struct{}{}
-		out = append(out, candidate)
+		for _, part := range parts {
+			if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `:\`) {
+				return
+			}
+		}
+		paths = append(paths, joinWindowsPath(append([]string{root}, parts...)...))
 	}
-	return out
+	pf := externalGetenv("ProgramFiles")
+	pf86 := externalGetenv("ProgramFiles(x86)")
+	local := externalGetenv("LOCALAPPDATA")
+	addScoop := func(app, name string) {
+		add(externalGetenv("SCOOP"), "apps", app, "current", name)
+		add(externalGetenv("USERPROFILE"), "scoop", "apps", app, "current", name)
+	}
+	switch kind {
+	case ExternalVLC:
+		add(pf, "VideoLAN", "VLC", "vlc.exe")
+		add(pf86, "VideoLAN", "VLC", "vlc.exe")
+		add(local, "Programs", "VideoLAN", "VLC", "vlc.exe")
+		add(local, "Microsoft", "WinGet", "Links", "vlc.exe")
+		addScoop("vlc", "vlc.exe")
+		add(externalGetenv("ChocolateyInstall"), "bin", "vlc.exe")
+		add(externalGetenv("ProgramData"), "chocolatey", "bin", "vlc.exe")
+		paths = append(paths, `C:\Program Files\VideoLAN\VLC\vlc.exe`, `C:\Program Files (x86)\VideoLAN\VLC\vlc.exe`, `C:\ProgramData\chocolatey\bin\vlc.exe`)
+	case ExternalPotPlayer:
+		for _, name := range windowsExternalNames(kind) {
+			add(pf, "DAUM", "PotPlayer", name)
+			add(pf86, "DAUM", "PotPlayer", name)
+			add(local, "Programs", "DAUM", "PotPlayer", name)
+			addScoop("potplayer", name)
+		}
+	case ExternalMPV:
+		add(pf, "mpv", "mpv.exe")
+		add(pf, "mpv.net", "mpvnet.exe")
+		add(local, "Programs", "mpv.net", "mpvnet.exe")
+		addScoop("mpv", "mpv.exe")
+		addScoop("mpv-git", "mpv.exe")
+		addScoop("mpvnet", "mpvnet.exe")
+		add(local, "Microsoft", "WinGet", "Links", "mpv.exe")
+		add(local, "Microsoft", "WinGet", "Links", "mpvnet.exe")
+	}
+	return paths
+}
+
+// Check Windows path syntax even when running discovery tests on Unix.
+func isAbsoluteWindowsEXE(path string) bool {
+	path = strings.ReplaceAll(path, "/", `\`)
+	if !strings.HasSuffix(strings.ToLower(path), ".exe") {
+		return false
+	}
+	if len(path) >= 3 && isASCIIAlpha(path[0]) && path[1] == ':' && path[2] == '\\' {
+		return true
+	}
+	if unc, ok := strings.CutPrefix(path, `\\`); ok {
+		server, rest, hasShare := strings.Cut(unc, `\`)
+		share, _, hasFile := strings.Cut(rest, `\`)
+		return hasShare && hasFile && server != "" && server != "." && share != ""
+	}
+	return false
 }
 
 func launchDarwinApp(appName, bundleName, target string, isLocal bool, deepLink func(string) string) error {
@@ -372,39 +507,62 @@ func launchDarwinApp(appName, bundleName, target string, isLocal bool, deepLink 
 	return externalCommandRunner("open", dl)
 }
 
-func launchWindowsVLC(target string) error {
-	for _, bin := range []string{"vlc", "vlc.exe"} {
-		if p, err := externalLookPath(bin); err == nil && p != "" {
-			return externalCommandRunner(p, target)
+func findWindowsExternalPlayer(kind ExternalPlayerKind, names []string) string {
+	var fallback string
+	preferred := func(path string) bool {
+		// Prefer the 64-bit mini launcher across sources when both are installed.
+		base := path[strings.LastIndexAny(path, `/\`)+1:]
+		if kind != ExternalPotPlayer || strings.EqualFold(base, names[0]) {
+			return true
+		}
+		if fallback == "" {
+			fallback = path
+		}
+		return false
+	}
+	for _, name := range names {
+		if path, err := externalLookPath(name); err == nil && isAbsoluteWindowsEXE(path) && preferred(path) {
+			return path
 		}
 	}
-	for _, candidate := range windowsVLCCandidates() {
-		if externalFileExists(candidate) {
-			return externalCommandRunner(candidate, target)
+	for _, path := range append(externalWindowsRegistryPaths(kind), windowsExternalInstallPaths(kind)...) {
+		if isAbsoluteWindowsEXE(path) && externalFileExists(path) && preferred(path) {
+			return path
 		}
 	}
-	return errors.New("当前系统未安装 VLC")
+	return fallback
 }
 
 func launchUnixVLC(target string) error {
 	if p, err := externalLookPath("vlc"); err == nil && p != "" {
-		return externalCommandRunner(p, target)
+		return externalCommandRunner(p, "--", target)
 	}
 	if externalGOOS == "linux" {
 		if fp, err := externalLookPath("flatpak"); err == nil && fp != "" {
 			if err := externalCommandProbe(fp, "info", "org.videolan.VLC"); err == nil {
-				return externalCommandRunner(fp, "run", "org.videolan.VLC", target)
+				return externalCommandRunner(fp, "run", "org.videolan.VLC", "--", target)
 			}
 		}
 	}
 	return errors.New("当前系统未安装 VLC")
 }
 
-// LaunchExternalPlayer opens streamURL in IINA, VLC or Infuse on desktop platforms.
+// LaunchExternalPlayer opens streamURL in a supported external desktop player.
 func LaunchExternalPlayer(kind ExternalPlayerKind, streamURL string) error {
 	target, isLocal, err := prepareExternalTarget(streamURL, externalGOOS)
 	if err != nil {
 		return err
+	}
+	if externalGOOS == "windows" {
+		if names := windowsExternalNames(kind); len(names) > 0 {
+			if path := findWindowsExternalPlayer(kind, names); path != "" {
+				if kind == ExternalMPV && strings.EqualFold(path[strings.LastIndexAny(path, `/\`)+1:], "mpv.exe") {
+					return externalCommandRunner(path, "--", target)
+				}
+				return externalCommandRunner(path, target)
+			}
+			return fmt.Errorf("当前系统未安装 %s", kind)
+		}
 	}
 	switch kind {
 	case ExternalIINA:
@@ -429,13 +587,16 @@ func LaunchExternalPlayer(kind ExternalPlayerKind, streamURL string) error {
 		switch externalGOOS {
 		case "darwin":
 			return launchDarwinApp("VLC", "VLC.app", target, isLocal, func(u string) string {
-				return "vlc://" + u
+				return "vlc://" + url.QueryEscape(u)
 			})
-		case "windows":
-			return launchWindowsVLC(target)
 		default:
 			return launchUnixVLC(target)
 		}
+	case ExternalMPV:
+		if path, err := externalLookPath("mpv"); err == nil && path != "" {
+			return externalCommandRunner(path, "--", target)
+		}
+		return errors.New("当前系统未安装 mpv")
 	default:
 		return fmt.Errorf("不支持的外部播放器：%s", kind)
 	}

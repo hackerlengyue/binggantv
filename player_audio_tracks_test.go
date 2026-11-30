@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 // audioTracksTestState reads the fake surface's recorded live controls under

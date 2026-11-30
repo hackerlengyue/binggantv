@@ -3,7 +3,7 @@ package store
 import (
 	"testing"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func TestExtraTablesCRUDAndReordering(t *testing.T) {

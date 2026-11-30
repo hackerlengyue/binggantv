@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"kankan/internal/netx"
+	"binggantv/internal/netx"
 )
 
 // MediaSubprocessProxyEnv applies the HTTP client's proxy decision to FFmpeg
@@ -32,6 +32,10 @@ func MediaSubprocessProxyEnv(env []string, targetURL, proxyURL string, isHTTP, d
 				bridge := netx.NewDynamicProxyBridge(systemProxyResolverFromEnv(env))
 				// FFmpeg and FFprobe can mistake an interim response for the final one.
 				bridge.SuppressInterimResponses = true
+				// This bridge listens on loopback for the whole lifetime of a
+				// subprocess, so without credentials every local process could
+				// relay through the user's system proxy with it.
+				bridge.EnableLocalAuth()
 				addr, err := bridge.Start()
 				if err != nil {
 					return nil, noop, fmt.Errorf("start local system proxy bridge: %w", err)
@@ -93,7 +97,8 @@ func isLoopbackURL(rawURL string) bool {
 }
 
 func hasProxyEndpointEnv() bool {
-	return getEnvAny("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") != ""
+	return getEnvAny("HTTP_PROXY", "http_proxy", "Http_Proxy", "HTTPS_PROXY", "https_proxy", "Https_Proxy",
+		"ALL_PROXY", "all_proxy", "All_Proxy") != ""
 }
 
 func mediaNeedsDynamicProxy(noProxy, targetURL string) bool {
@@ -101,15 +106,15 @@ func mediaNeedsDynamicProxy(noProxy, targetURL string) bool {
 	if !hasAnyProxyEnv() {
 		return true
 	}
-	httpProxy := getEnvAny("HTTP_PROXY", "http_proxy")
-	httpsProxy := getEnvAny("HTTPS_PROXY", "https_proxy")
+	httpProxy := getEnvAny("HTTP_PROXY", "http_proxy", "Http_Proxy")
+	httpsProxy := getEnvAny("HTTPS_PROXY", "https_proxy", "Https_Proxy")
 	if httpProxy != httpsProxy {
 		return true
 	}
 	for rule := range strings.SplitSeq(noProxy, ",") {
 		_, port, _ := net.SplitHostPort(rule)
 		if port != "" || strings.HasPrefix(rule, ".") || strings.HasPrefix(rule, "*.") || strings.Contains(rule, "/") {
-			return httpProxy != "" || httpsProxy != "" || getEnvAny("ALL_PROXY", "all_proxy") != "" ||
+			return httpProxy != "" || httpsProxy != "" || getEnvAny("ALL_PROXY", "all_proxy", "All_Proxy") != "" ||
 				EffectiveSystemProxyForURL(targetURL) != "" ||
 				EffectiveSystemProxyForURL(httpProxyProbe) != "" || EffectiveSystemProxyForURL(httpsProxyProbe) != ""
 		}

@@ -152,12 +152,12 @@ const (
 	rankPrimaryPrivate = iota + 1
 	// rankNonVirtualPrivate is any other non-virtual adapter with an RFC 1918 address.
 	rankNonVirtualPrivate
-	// rankVirtualPrivate is a bridge/VM/container adapter with an RFC 1918 address.
-	rankVirtualPrivate
 	// rankPrimaryPublic is a physical LAN adapter with a public address.
 	rankPrimaryPublic
 	// rankNonVirtualPublic is any other non-virtual adapter with a public address.
 	rankNonVirtualPublic
+	// rankVirtualPrivate is a bridge/VM/container adapter with an RFC 1918 address.
+	rankVirtualPrivate
 	// rankVirtualPublic is a bridge/VM/container adapter with a public address.
 	rankVirtualPublic
 )
@@ -170,7 +170,7 @@ var primaryLANPrefixes = []string{"en", "eth", "wlan", "wi-fi", "wl"}
 // VM/container bridges and other adapters whose addresses are typically not
 // reachable from other devices on the household LAN.
 var virtualLANPrefixes = []string{
-	"bridge", "docker", "vmnet", "vboxnet", "virbr", "veth",
+	"bridge", "br-", "docker", "vmnet", "vboxnet", "virbr", "veth",
 	"utun", "tun", "tap", "wg", "tailscale", "awdl", "llw",
 }
 
@@ -181,8 +181,8 @@ var virtualLANPrefixes = []string{
 // outright, as are addresses that are not unicast IPv4 (IPv6, IPv4 loopback,
 // link-local 169.254/16, multicast, unspecified and broadcast). Physical LAN
 // adapters with multicast and an RFC 1918 address win, followed by other
-// non-virtual private addresses, virtual/bridge private addresses and finally
-// public addresses. Equal ranks keep the earliest candidate, i.e. the
+// non-virtual private addresses, non-virtual public addresses, then virtual
+// addresses. Equal ranks keep the earliest candidate, i.e. the
 // operating system's interface order.
 func selectLocalLANIPv4(candidates []lanCandidate) string {
 	best := ""

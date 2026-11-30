@@ -14,7 +14,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 const (
@@ -42,30 +42,30 @@ func normalizeIPv6ZoneLiteral(unwrapped string) string {
 func validateUserProxyDNSName(host string) error {
 	trimmed := strings.TrimSuffix(host, ".")
 	if trimmed == "" || len(trimmed) > 253 {
-		return fmt.Errorf("主机名无效：%q", host)
+		return errors.New("主机名无效")
 	}
 	for _, label := range strings.Split(trimmed, ".") {
 		if label == "" {
-			return fmt.Errorf("主机名包含空标签：%q", host)
+			return errors.New("主机名包含空标签")
 		}
 		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return fmt.Errorf("主机名标签不能以连字符开头或结尾：%q", host)
+			return errors.New("主机名标签不能以连字符开头或结尾")
 		}
 		isASCII := true
 		for _, r := range label {
 			if r <= 0x7f {
 				if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
-					return fmt.Errorf("主机名包含非法字符：%q", host)
+					return errors.New("主机名包含非法字符")
 				}
 			} else {
 				isASCII = false
 				if !(unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)) {
-					return fmt.Errorf("主机名包含非法字符：%q", host)
+					return errors.New("主机名包含非法字符")
 				}
 			}
 		}
 		if isASCII && len(label) > 63 {
-			return fmt.Errorf("主机名标签过长：%q", host)
+			return errors.New("主机名标签过长")
 		}
 	}
 	return nil
@@ -82,7 +82,7 @@ func validateCanonicalUserProxyHost(host string) (string, error) {
 func validateUserProxyHostInternal(host string, decodePercent25 bool) (string, error) {
 	for _, r := range host {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return "", fmt.Errorf("主机地址包含控制字符：%q", host)
+			return "", errors.New("主机地址包含控制字符")
 		}
 	}
 	trimmed := strings.Trim(host, " ")
@@ -92,25 +92,25 @@ func validateUserProxyHostInternal(host string, decodePercent25 bool) (string, e
 	hasOpen := strings.HasPrefix(trimmed, "[")
 	hasClose := strings.HasSuffix(trimmed, "]")
 	if hasOpen != hasClose {
-		return "", fmt.Errorf("主机地址括号不匹配：%q", host)
+		return "", errors.New("主机地址括号不匹配")
 	}
 	bracketed := hasOpen && hasClose
 	unwrapped := trimmed
 	if bracketed {
 		unwrapped = trimmed[1 : len(trimmed)-1]
 		if unwrapped == "" {
-			return "", fmt.Errorf("主机地址不能为空：%q", host)
+			return "", errors.New("主机地址不能为空")
 		}
 	}
 	if strings.ContainsAny(unwrapped, "[]") {
-		return "", fmt.Errorf("主机地址包含非法括号：%q", host)
+		return "", errors.New("主机地址包含非法括号")
 	}
 	if strings.Contains(unwrapped, "://") || strings.ContainsAny(unwrapped, "/\\?#@<>\"`{}|^") {
-		return "", fmt.Errorf("主机地址不能包含协议、路径或非法字符：%q", host)
+		return "", errors.New("主机地址不能包含协议、路径或非法字符")
 	}
 	for _, r := range unwrapped {
 		if unicode.IsSpace(r) {
-			return "", fmt.Errorf("主机地址包含空白字符：%q", host)
+			return "", errors.New("主机地址包含空白字符")
 		}
 	}
 	if bracketed || strings.Contains(unwrapped, ":") {
@@ -119,10 +119,10 @@ func validateUserProxyHostInternal(host string, decodePercent25 bool) (string, e
 		}
 		addr, err := netip.ParseAddr(unwrapped)
 		if err != nil || !addr.Is6() {
-			return "", fmt.Errorf("主机地址不是有效的 IPv6 地址：%q", host)
+			return "", errors.New("主机地址不是有效的 IPv6 地址")
 		}
 		if z := addr.Zone(); strings.ContainsAny(z, ":%") {
-			return "", fmt.Errorf("IPv6 区域标识无效：%q", host)
+			return "", errors.New("IPv6 区域标识无效")
 		}
 		if bracketed {
 			return "[" + unwrapped + "]", nil
@@ -130,7 +130,7 @@ func validateUserProxyHostInternal(host string, decodePercent25 bool) (string, e
 		return unwrapped, nil
 	}
 	if strings.Contains(unwrapped, "%") {
-		return "", fmt.Errorf("主机地址包含非法字符：%q", host)
+		return "", errors.New("主机地址包含非法字符")
 	}
 	if addr, err := netip.ParseAddr(unwrapped); err == nil && addr.Is4() {
 		return unwrapped, nil
@@ -157,12 +157,12 @@ func validateUserProxyPort(port string) (string, error) {
 	}
 	for i := 0; i < len(trimmed); i++ {
 		if trimmed[i] < '0' || trimmed[i] > '9' {
-			return "", fmt.Errorf("无效代理端口：%q", port)
+			return "", errors.New("无效代理端口")
 		}
 	}
 	n, err := strconv.Atoi(trimmed)
 	if err != nil || n <= 0 || n > 65535 || strconv.Itoa(n) != trimmed {
-		return "", fmt.Errorf("无效代理端口：%q", port)
+		return "", errors.New("无效代理端口")
 	}
 	return trimmed, nil
 }
@@ -179,24 +179,24 @@ func validateUserProxyURL(p model.UserProxy) error {
 	p.Port = port
 	u, err := url.Parse(p.URLString())
 	if err != nil {
-		return fmt.Errorf("代理地址解析失败：%w", err)
+		return errors.New("代理地址解析失败")
 	}
 	hostname := u.Hostname()
 	if strings.TrimSpace(hostname) == "" {
-		return fmt.Errorf("代理地址缺少主机名：%q", p.Host)
+		return errors.New("代理地址缺少主机名")
 	}
 	expectedHost := strings.TrimSpace(p.Host)
 	if strings.HasPrefix(expectedHost, "[") && strings.HasSuffix(expectedHost, "]") {
 		expectedHost = expectedHost[1 : len(expectedHost)-1]
 	}
 	if hostname != expectedHost {
-		return fmt.Errorf("代理地址主机名解析不一致：%q", p.Host)
+		return errors.New("代理地址主机名解析不一致")
 	}
 	portStr := u.Port()
 	// An empty port is legal and URLString omits it entirely, so both sides are ""; a written
 	// port must survive the round trip through url.Parse unchanged.
 	if portStr != port {
-		return fmt.Errorf("代理地址端口无效：%q", p.Port)
+		return errors.New("代理地址端口无效")
 	}
 	return nil
 }
@@ -380,46 +380,63 @@ func (s *Store) migrateCanonicalHistoryKeys() error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT key, channel_json FROM recently_play`)
+	rows, err := tx.Query(`SELECT key, config_id, channel_json, seq, played_at FROM recently_play ORDER BY key`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	type rekey struct{ oldKey, key, snapshot string }
-	var fixes []rekey
+
+	type historyRow struct {
+		oldKey, key, configID, snapshot string
+		seq, playedAt                   int64
+	}
+	winners := make(map[string]historyRow)
+	var oldKeys []string
 	for rows.Next() {
-		var oldKey, snapshot string
-		if err := rows.Scan(&oldKey, &snapshot); err != nil {
+		var row historyRow
+		if err := rows.Scan(&row.oldKey, &row.configID, &row.snapshot, &row.seq, &row.playedAt); err != nil {
 			return err
 		}
+		row.key = row.oldKey
 		var ch model.Channel
-		if json.Unmarshal([]byte(snapshot), &ch) != nil ||
-			(ch.FusionIdentity() == "" && ch.RequestHeaderIdentity() == "") ||
-			ch.Key() == oldKey {
-			continue
+		if json.Unmarshal([]byte(row.snapshot), &ch) == nil &&
+			(ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "") {
+			row.key = ch.RecomputeKey()
+			if row.key != row.oldKey {
+				data, err := json.Marshal(ch)
+				if err != nil {
+					return err
+				}
+				row.snapshot = string(data)
+				oldKeys = append(oldKeys, row.oldKey)
+			}
 		}
-		key := ch.RecomputeKey()
-		data, err := json.Marshal(ch)
-		if err != nil {
-			return err
+		winner, exists := winners[row.key]
+		if !exists || row.playedAt > winner.playedAt ||
+			(row.playedAt == winner.playedAt && (row.seq > winner.seq ||
+				(row.seq == winner.seq && row.key == row.oldKey))) {
+			winners[row.key] = row
 		}
-		fixes = append(fixes, rekey{oldKey, key, string(data)})
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, fix := range fixes {
-		if _, err := tx.Exec(
-			`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
-			 SELECT ?, config_id, ?, seq, played_at FROM recently_play WHERE key = ?
-			 ON CONFLICT(key) DO UPDATE SET config_id=excluded.config_id, channel_json=excluded.channel_json,
-			 seq=excluded.seq, played_at=excluded.played_at
-			 WHERE (excluded.played_at, excluded.seq) > (recently_play.played_at, recently_play.seq)`,
-			fix.key, fix.snapshot, fix.oldKey,
-		); err != nil {
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, key := range oldKeys {
+		if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ?`, key); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ?`, fix.oldKey); err != nil {
+	}
+	for _, row := range winners {
+		if row.key == row.oldKey {
+			continue
+		}
+		if _, err := tx.Exec(
+			`INSERT OR REPLACE INTO recently_play (key, config_id, channel_json, seq, played_at) VALUES (?, ?, ?, ?, ?)`,
+			row.key, row.configID, row.snapshot, row.seq, row.playedAt,
+		); err != nil {
 			return err
 		}
 	}
@@ -500,13 +517,13 @@ func (s *Store) RecordRecentlyPlayed(configID string, ch model.Channel, maxCount
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // ClearRecentlyPlayed removes all recently played entries.
 func (s *Store) ClearRecentlyPlayed() error {
 	_, err := s.db.Exec(`DELETE FROM recently_play`)
-	return err
+	return s.finishSensitiveWrite(err)
 }
 
 // ListUserProxies returns all saved user proxies ordered by seq ASC, created_at ASC.
@@ -603,7 +620,13 @@ func (s *Store) saveUserProxy(p model.UserProxy, canonicalHost bool) (model.User
 		p.ID, p.Name, p.Type, p.Host, p.Port,
 		p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
 	)
-	return p, err
+	if err != nil {
+		return model.UserProxy{}, err
+	}
+	// user_proxies holds proxy usernames and passwords in plaintext; keep the WAL sidecars
+	// owner-only even if something widened them after Open.
+	s.tightenSidecarPermissions()
+	return p, nil
 }
 
 // DeleteUserProxy deletes a UserProxy by ID and clears any Config or merged route referencing it.
@@ -615,7 +638,15 @@ func (s *Store) DeleteUserProxy(id string) error {
 // DeleteUserProxyWithRevs deletes a UserProxy by ID, clears every Config.ProxyID and merged
 // channel/sub-channel source-proxy-id referencing it in a single transaction, and returns the
 // incremented rev column for every modified config ID.
+//
+// A blank ID names no proxy: it would match the "%" + id + "%" LIKE patterns as "%%" (every row)
+// and bump the rev of every unbound config, so it is a no-op returning an empty map instead of
+// opening a transaction at all.
 func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return map[string]int64{}, nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -629,25 +660,39 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		cfgID        string
 		proxyID      string
 		channelsJSON string
+		lastPlayJSON string
 	}
 	// Escape LIKE metacharacters in the ID and declare ESCAPE so a proxy ID containing '%',
 	// '_' or '\' matches literally. JSON encodes a backslash as "\\", so the verbatim ID is
-	// not present in channels_json text; the JSON-encoded spelling is matched as well.
-	// channels_json is only loaded when it may embed the ID: rows bound solely through the
-	// proxy_id column get '', so large playlists are not decoded or copied just to clear a
-	// dangling binding.
+	// not present in channels_json text; the JSON-encoded spelling is matched as well. A
+	// channel's sub-channels are themselves stored as a JSON *string* inside the channel
+	// object, so their text is escaped twice: an ID containing '\' or '"' only appears in
+	// that doubly escaped spelling, which is matched by doubleJSONPattern too.
+	// channels_json and last_play_json are only loaded when they may embed the ID: rows bound
+	// solely through the proxy_id column get '', so large playlists are not decoded or copied
+	// just to clear a dangling binding.
 	rawPattern := "%" + escapeLikePattern(id) + "%"
 	jsonPattern := likePatternForJSONText(id)
 	if jsonPattern == "" {
 		jsonPattern = rawPattern
 	}
+	doubleJSONPattern := likePatternForDoubleJSONText(id)
+	if doubleJSONPattern == "" {
+		doubleJSONPattern = jsonPattern
+	}
+	const matchClause = `(channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\')`
+	const lastPlayClause = `(last_play_json LIKE ? ESCAPE '\' OR last_play_json LIKE ? ESCAPE '\' OR last_play_json LIKE ? ESCAPE '\')`
 	rows, err := tx.Query(
 		`SELECT id, proxy_id,
-		        CASE WHEN channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\'
-		             THEN channels_json ELSE '' END
+		        CASE WHEN `+matchClause+` THEN channels_json ELSE '' END,
+		        CASE WHEN `+lastPlayClause+` THEN last_play_json ELSE '' END
 		 FROM configs
-		 WHERE proxy_id = ? OR channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\'`,
-		rawPattern, jsonPattern, id, rawPattern, jsonPattern,
+		 WHERE proxy_id = ? OR `+matchClause+` OR `+lastPlayClause,
+		rawPattern, jsonPattern, doubleJSONPattern,
+		rawPattern, jsonPattern, doubleJSONPattern,
+		id,
+		rawPattern, jsonPattern, doubleJSONPattern,
+		rawPattern, jsonPattern, doubleJSONPattern,
 	)
 	if err != nil {
 		return nil, err
@@ -655,7 +700,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 	var items []rowItem
 	for rows.Next() {
 		var it rowItem
-		if err := rows.Scan(&it.cfgID, &it.proxyID, &it.channelsJSON); err != nil {
+		if err := rows.Scan(&it.cfgID, &it.proxyID, &it.channelsJSON, &it.lastPlayJSON); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -694,11 +739,29 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 				}
 			}
 		}
+		// last_play_json is only loaded for rows whose text might embed the ID, and a LIKE
+		// match can be a false positive (the ID is a substring of some other binding), so the
+		// column is rewritten only when stripping actually removed something. Otherwise it is
+		// left out of the UPDATE, exactly like channels_json, so a scrub never blanks the
+		// channel the user last played.
+		nextLastPlayJSON := it.lastPlayJSON
+		lastPlayChanged := false
+		if it.lastPlayJSON != "" {
+			var lastPlay model.Channel
+			if uErr := json.Unmarshal([]byte(it.lastPlayJSON), &lastPlay); uErr == nil && StripChannelProxyID(lastPlay, id) {
+				if raw, mErr := json.Marshal(lastPlay); mErr == nil {
+					nextLastPlayJSON = string(raw)
+					lastPlayChanged = true
+					changed = true
+				}
+			}
+		}
 		if !changed {
 			continue
 		}
 		var newRev int64
-		if it.channelsJSON == "" {
+		switch {
+		case it.channelsJSON == "" && !lastPlayChanged:
 			// The row matched only through proxy_id (or its channel list is already empty),
 			// so clearing the binding must not rewrite — and must never blank — channels_json.
 			if err := tx.QueryRow(
@@ -707,14 +770,28 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			).Scan(&newRev); err != nil {
 				return nil, err
 			}
-			updatedRevs[it.cfgID] = newRev
-			continue
-		}
-		if err := tx.QueryRow(
-			`UPDATE configs SET proxy_id = ?, channels_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-			nextProxyID, nextChannelsJSON, it.cfgID,
-		).Scan(&newRev); err != nil {
-			return nil, err
+		case it.channelsJSON == "":
+			// Matched through last_play_json: leave channels_json untouched.
+			if err := tx.QueryRow(
+				`UPDATE configs SET proxy_id = ?, last_play_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+				nextProxyID, nextLastPlayJSON, it.cfgID,
+			).Scan(&newRev); err != nil {
+				return nil, err
+			}
+		case !lastPlayChanged:
+			if err := tx.QueryRow(
+				`UPDATE configs SET proxy_id = ?, channels_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+				nextProxyID, nextChannelsJSON, it.cfgID,
+			).Scan(&newRev); err != nil {
+				return nil, err
+			}
+		default:
+			if err := tx.QueryRow(
+				`UPDATE configs SET proxy_id = ?, channels_json = ?, last_play_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+				nextProxyID, nextChannelsJSON, nextLastPlayJSON, it.cfgID,
+			).Scan(&newRev); err != nil {
+				return nil, err
+			}
 		}
 		updatedRevs[it.cfgID] = newRev
 	}
@@ -728,8 +805,8 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		}
 		sRows, qErr := tx.Query(
 			`SELECT key, channel_json FROM `+table+
-				` WHERE channel_json LIKE ? ESCAPE '\' OR channel_json LIKE ? ESCAPE '\'`,
-			rawPattern, jsonPattern,
+				` WHERE channel_json LIKE ? ESCAPE '\' OR channel_json LIKE ? ESCAPE '\' OR channel_json LIKE ? ESCAPE '\'`,
+			rawPattern, jsonPattern, doubleJSONPattern,
 		)
 		if qErr != nil {
 			return nil, qErr
@@ -778,7 +855,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		return nil, err
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return nil, err
 	}
 	return updatedRevs, nil
@@ -812,6 +889,32 @@ func likePatternForJSONText(raw string) string {
 		return ""
 	}
 	inner := string(encoded[1 : len(encoded)-1])
+	if inner == "" || inner == raw {
+		return ""
+	}
+	return "%" + escapeLikePattern(inner) + "%"
+}
+
+// likePatternForDoubleJSONText returns the LIKE pattern (used with ESCAPE '\') matching raw in
+// the twice-JSON-encoded spelling a JSON *string* member stores. model.Channel keeps its
+// sub-channels as a JSON document inside a string value, so the channel object's own
+// serialization escapes every quote and backslash of that inner document a second time: an ID
+// containing '\' or '"' only appears in this spelling and is missed by the single-level
+// pattern. It returns "" when that spelling is no different from raw.
+func likePatternForDoubleJSONText(raw string) string {
+	encoded, err := json.Marshal(raw)
+	if err != nil || len(encoded) < 2 {
+		return ""
+	}
+	inner := string(encoded[1 : len(encoded)-1])
+	if inner == "" {
+		return ""
+	}
+	encoded, err = json.Marshal(inner)
+	if err != nil || len(encoded) < 2 {
+		return ""
+	}
+	inner = string(encoded[1 : len(encoded)-1])
 	if inner == "" || inner == raw {
 		return ""
 	}
@@ -919,7 +1022,7 @@ func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 		 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, position_sec=excluded.position_sec, duration_sec=excluded.duration_sec, updated_at=excluded.updated_at`,
 		p.ID, p.Kind, p.PositionSec, p.DurationSec, p.UpdatedAt.Unix(),
 	)
-	return err
+	return s.finishSensitiveWrite(err)
 }
 
 // MigratePlaybackProgress moves a legacy checkpoint and removes duplicate legacy IDs
@@ -939,13 +1042,13 @@ func (s *Store) MigratePlaybackProgress(oldID, newID string, duplicateIDs ...str
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // DeletePlaybackProgress removes a saved playback position.
 func (s *Store) DeletePlaybackProgress(id string) error {
 	_, err := s.db.Exec(`DELETE FROM playback_progress WHERE id = ?`, id)
-	return err
+	return s.finishSensitiveWrite(err)
 }
 
 // GetFusionCalibration loads saved A/V sync offset for a channel key.
@@ -1000,7 +1103,7 @@ func (s *Store) ReorderConfigs(orderedIDs []string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // ReorderFavorites transactionally persists seq values matching orderedKeys.
@@ -1015,7 +1118,7 @@ func (s *Store) ReorderFavorites(orderedKeys []string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // UpdateConfigBanCategories atomically updates ban_category_list_json and increments rev.
@@ -1040,7 +1143,7 @@ func (s *Store) UpdateConfigBanCategories(id string, banList []string) (int64, e
 	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
 		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return 0, err
 	}
 	return newRev, nil
@@ -1091,7 +1194,7 @@ func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string,
 	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
 		return 0, nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return 0, nil, err
 	}
 	return newRev, next, nil
@@ -1125,7 +1228,7 @@ func (s *Store) UpdateConfigProxyID(id, proxyID string) (int64, error) {
 	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
 		return 0, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return 0, err
 	}
 	return newRev, nil

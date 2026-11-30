@@ -7,12 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/gzip"
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/unicode"
 )
 
 const (
@@ -25,7 +30,64 @@ const (
 	// RAM for the lenient fallback pass. Larger feeds spill to a temp file so a
 	// 256 MiB guide is never duplicated in memory just to support a rescan.
 	xmltvReplayMemoryLimit = 8 << 20
+	// maxLenientXMLTVBytes bounds the payload the tolerant scanner is allowed to
+	// materialize in RAM or retain for replay. The strict XML decoder can
+	// continue streaming up to maxXMLTVBytes after replay has been discarded.
+	maxLenientXMLTVBytes = 16 << 20
+	// maxHybridScanBytes bounds HybridScanner.Parse, which captures its whole
+	// decompressed input before scanning. It is deliberately larger than the
+	// fallback cap because the scanner is also invoked directly to salvage a
+	// complete guide, but it still refuses to hold anything near maxXMLTVBytes.
+	maxHybridScanBytes = 32 << 20
+
+	// maxParsedChannels, maxParsedChannelAliases, and maxParsedChannelTextBytes
+	// bound channel metadata accumulated by xmltvBuilder across both the strict
+	// XML decoder and the tolerant HybridScanner so a malicious feed packed with
+	// <channel>/<display-name> elements cannot exhaust memory.
+	maxParsedChannels               = 100_000
+	maxParsedChannelAliases         = 300_000
+	maxParsedChannelTextBytes int64 = 32 << 20
+
+	// maxProgrammeTitleBytes and maxProgrammeDescBytes bound the text retained
+	// for one <title>/<sub-title> and one <desc>. A real guide never needs more;
+	// a hostile one can otherwise turn a few KiB of gzip into hundreds of MiB of
+	// retained strings, since gzip amplifies XML text roughly 500x. The
+	// description cap is generous because streaming large feeds must still carry
+	// their long descriptions through intact.
+	maxProgrammeTitleBytes = 4 << 10
+	maxProgrammeDescBytes  = 12 << 20
+	// maxProgrammeTextSkipBytes bounds both the total decoded character data
+	// per <title>/<desc> and the raw input for any token inside the field.
+	maxProgrammeTextSkipBytes = 18 << 20
+	// maxXMLTVElementTextHeadroom is the raw-input allowance elementTextLimited
+	// adds on top of the decoded text budget for entity references, CDATA
+	// delimiters and skipped nested elements, so the token read stops as soon as
+	// the field cannot possibly fit instead of buffering the rest of the stream.
+	maxXMLTVElementTextHeadroom int64 = 64 << 10
 )
+
+var (
+	errTooManyChannels         = errors.New("EPG response exceeds maximum channel count")
+	errTooManyChannelAliases   = errors.New("EPG response exceeds maximum channel alias count")
+	errChannelMetadataTooLarge = errors.New("EPG response exceeds maximum channel metadata size")
+	// errProgrammeTextTooLarge aborts the feed without a tolerant fallback.
+	errProgrammeTextTooLarge = errors.New("EPG response exceeds maximum programme text length")
+	// errXMLTVLenientTooLarge reports a feed that the strict decoder could not
+	// parse and that is too large to rescan tolerantly within a bounded amount of
+	// memory. It is distinct from errXMLTVResponseTooLarge so a caller can tell
+	// "too big" from "too big to recover from".
+	errXMLTVLenientTooLarge = errors.New("malformed XMLTV feed exceeds 16 MiB lenient fallback limit")
+)
+
+func isXMLTVLimitError(err error) bool {
+	return errors.Is(err, errTooManyProgrammes) ||
+		errors.Is(err, errTooManyChannels) ||
+		errors.Is(err, errTooManyChannelAliases) ||
+		errors.Is(err, errChannelMetadataTooLarge) ||
+		errors.Is(err, errProgrammeTextTooLarge) ||
+		errors.Is(err, errXMLTVResponseTooLarge) ||
+		errors.Is(err, errXMLTVLenientTooLarge)
+}
 
 // ParseXMLTV parses an XMLTV feed, detecting gzip by its signature. Malformed
 // documents are replayed through the tolerant scanner. Seekable readers are
@@ -56,14 +118,52 @@ func openEPGReader(r io.Reader) (*bufio.Reader, func(), error) {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, nil, err
 	}
-	if len(magic) != 2 || magic[0] != 0x1f || magic[1] != 0x8b {
-		return reader, func() {}, nil
+	closeReader := func() {}
+	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open gzip EPG: %w", err)
+		}
+		closeReader = func() { _ = gz.Close() }
+		reader = bufio.NewReaderSize(gz, xmltvBufferSize)
 	}
-	gz, err := gzip.NewReader(reader)
-	if err != nil {
-		return nil, nil, fmt.Errorf("open gzip EPG: %w", err)
+
+	// encoding/xml reads the declaration as UTF-8 before calling CharsetReader.
+	// Normalize real UTF-16 streams first, including those without a BOM.
+	prefix, err := reader.Peek(4)
+	if err != nil && !errors.Is(err, io.EOF) {
+		closeReader()
+		return nil, nil, err
 	}
-	return bufio.NewReaderSize(gz, xmltvBufferSize), func() { _ = gz.Close() }, nil
+	var endian unicode.Endianness
+	switch {
+	case bytes.HasPrefix(prefix, []byte{0xfe, 0xff}), bytes.HasPrefix(prefix, []byte{0, '<'}):
+		endian = unicode.BigEndian
+	case bytes.HasPrefix(prefix, []byte{0xff, 0xfe}), bytes.HasPrefix(prefix, []byte{'<', 0}):
+		endian = unicode.LittleEndian
+	default:
+		return reader, closeReader, nil
+	}
+	decoder := unicode.UTF16(endian, unicode.UseBOM).NewDecoder()
+	return bufio.NewReaderSize(decoder.Reader(reader), xmltvBufferSize), closeReader, nil
+}
+
+func xmltvCharsetReader(label string, input io.Reader) (io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "gbk", "gb2312":
+		return simplifiedchinese.GBK.NewDecoder().Reader(input), nil
+	case "gb18030":
+		return simplifiedchinese.GB18030.NewDecoder().Reader(input), nil
+	case "utf-16", "utf-16be", "utf-16le", "utf16":
+		// openEPGReader has already converted the complete stream.
+		return input, nil
+	default:
+		encoding, err := htmlindex.Get(label)
+		if err != nil {
+			return nil, err
+		}
+		return encoding.NewDecoder().Reader(input), nil
+	}
 }
 
 // parseXMLTVSeekable decodes a rewindable feed in one streaming pass. Only a
@@ -78,8 +178,8 @@ func parseXMLTVSeekable(rs io.ReadSeeker, startPos, limit int64, started time.Ti
 	if strictErr == nil && len(builder.guide.ProgramsByChannel) > 0 {
 		return builder.finish(started), nil
 	}
-	if errors.Is(strictErr, errTooManyProgrammes) {
-		return nil, errTooManyProgrammes
+	if isXMLTVLimitError(strictErr) {
+		return nil, strictErr
 	}
 	if _, err := rs.Seek(startPos, io.SeekStart); err != nil {
 		// The reader cannot replay; report what the strict pass established.
@@ -116,8 +216,13 @@ func strictXMLTVPass(r io.Reader, limit int64) (*xmltvBuilder, error, error) {
 }
 
 // parseXMLTVLenient rescans a rewound feed with the tolerant scanner after the
-// strict pass failed or recovered no programmes.
+// strict pass failed or recovered no programmes. The rescan works from one
+// contiguous buffer, so the replayed payload is capped at maxLenientXMLTVBytes
+// rather than the full streaming limit.
 func parseXMLTVLenient(r io.Reader, limit int64, started time.Time, strictErr error, strict *xmltvBuilder) (*Guide, error) {
+	if limit > maxLenientXMLTVBytes {
+		limit = maxLenientXMLTVBytes
+	}
 	reader, closeReader, err := openEPGReader(r)
 	if err != nil {
 		return nil, err
@@ -133,14 +238,23 @@ func parseXMLTVLenient(r io.Reader, limit int64, started time.Time, strictErr er
 		return nil, fmt.Errorf("read XMLTV feed: %w", err)
 	}
 	if limited.N == 0 {
-		return nil, errXMLTVResponseTooLarge
+		return nil, lenientCaptureError(strictErr)
 	}
 	return finishLenientXMLTV(data, started, strictErr, strict)
 }
 
+// lenientCaptureError distinguishes a malformed feed that cannot be rescanned
+// from a feed that exceeded the size limit without a strict syntax error.
+func lenientCaptureError(strictErr error) error {
+	if strictErr == nil || errors.Is(strictErr, errXMLTVResponseTooLarge) {
+		return errXMLTVResponseTooLarge
+	}
+	return errXMLTVLenientTooLarge
+}
+
 // parseXMLTVWithLimit parses an already-decompressed, non-seekable stream. The
-// bytes are captured for the tolerant fallback pass up to
-// xmltvReplayMemoryLimit, spilling the rest to a temp file.
+// replay may spill to disk after xmltvReplayMemoryLimit and is discarded after
+// maxLenientXMLTVBytes. The strict decoder keeps its full streaming limit.
 func parseXMLTVWithLimit(r io.Reader, limit int64, started time.Time) (*Guide, error) {
 	if limit < 0 {
 		return nil, errXMLTVResponseTooLarge
@@ -159,32 +273,63 @@ func parseXMLTVWithLimit(r io.Reader, limit int64, started time.Time) (*Guide, e
 		return nil, errXMLTVResponseTooLarge
 	}
 	if strictErr == nil && len(builder.guide.ProgramsByChannel) > 0 {
+		// The strict pass stood on its own: drop the replay capture before
+		// returning so a successful guide never keeps a second copy alive.
+		replay.Close()
 		return builder.finish(started), nil
 	}
-	if errors.Is(strictErr, errTooManyProgrammes) {
-		return nil, errTooManyProgrammes
+	if isXMLTVLimitError(strictErr) {
+		return nil, strictErr
 	}
-	if _, err := io.Copy(io.Discard, stream); err != nil {
+	if replay.tooLarge {
+		return nil, lenientCaptureError(strictErr)
+	}
+	remaining := int64(maxLenientXMLTVBytes - replay.size + 1)
+	if _, err := io.CopyN(io.Discard, stream, remaining); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("read XMLTV feed: %w", err)
+	}
+	if tracked.err != nil {
+		return nil, fmt.Errorf("read XMLTV feed: %w", tracked.err)
 	}
 	if limited.N == 0 {
 		return nil, errXMLTVResponseTooLarge
 	}
 	reader, err := replay.Reader()
 	if err != nil {
+		if errors.Is(err, errXMLTVLenientTooLarge) {
+			return nil, lenientCaptureError(strictErr)
+		}
 		if strictErr != nil {
 			return nil, fmt.Errorf("parse XMLTV feed: %w", strictErr)
 		}
 		return builder.finish(started), nil
 	}
-	data, err := io.ReadAll(reader)
+	data, err := readLenientCapture(reader)
 	if err != nil {
+		if errors.Is(err, errXMLTVLenientTooLarge) {
+			return nil, err
+		}
 		if strictErr != nil {
 			return nil, fmt.Errorf("parse XMLTV feed: %w", strictErr)
 		}
 		return builder.finish(started), nil
 	}
+	// Release the spooled replay before the tolerant scanner walks the capture.
+	replay.Close()
 	return finishLenientXMLTV(data, started, strictErr, builder)
+}
+
+// readLenientCapture reads a replay into one buffer while refusing to hold more
+// than maxLenientXMLTVBytes.
+func readLenientCapture(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxLenientXMLTVBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxLenientXMLTVBytes {
+		return nil, errXMLTVLenientTooLarge
+	}
+	return data, nil
 }
 
 // finishLenientXMLTV classifies a fully captured feed and falls back to the
@@ -200,7 +345,7 @@ func finishLenientXMLTV(data []byte, started time.Time, strictErr error, strict 
 		}
 		return nil, errDIYPResponse
 	}
-	hybrid, hybridErr := (HybridScanner{}).scan(string(data))
+	hybrid, hybridErr := (HybridScanner{}).scan(data)
 	if hybridErr != nil {
 		return nil, hybridErr
 	}
@@ -217,17 +362,30 @@ func finishLenientXMLTV(data []byte, started time.Time, strictErr error, strict 
 }
 
 // xmltvReplay captures the decompressed feed for the lenient fallback pass.
-// Up to xmltvReplayMemoryLimit bytes stay in memory; larger feeds spill to a
-// temp file that is removed when parsing ends. Write never fails, so a replay
-// problem only disables the fallback pass instead of breaking a valid feed.
+// Larger captures spill to a temp file when possible. The replay is discarded
+// when the input crosses the lenient limit. Write never interrupts strict parsing.
 type xmltvReplay struct {
 	mem        bytes.Buffer
 	file       *os.File
+	size       int
 	spillTried bool
 	broken     bool
+	tooLarge   bool
 }
 
 func (r *xmltvReplay) Write(p []byte) (int, error) {
+	if r.tooLarge {
+		return len(p), nil
+	}
+	if len(p) > maxLenientXMLTVBytes-r.size {
+		r.tooLarge = true
+		r.Close()
+		return len(p), nil
+	}
+	r.size += len(p)
+	if r.broken {
+		return len(p), nil
+	}
 	if r.file == nil && !r.spillTried && r.mem.Len()+len(p) > xmltvReplayMemoryLimit {
 		r.spillTried = true
 		if file, err := os.CreateTemp("", "kankan-xmltv-*"); err == nil {
@@ -244,11 +402,7 @@ func (r *xmltvReplay) Write(p []byte) (int, error) {
 		if _, err := r.file.Write(p); err != nil {
 			// The capture is incomplete; the strict parser result still stands.
 			r.broken = true
-			name := r.file.Name()
-			_ = r.file.Close()
-			_ = os.Remove(name)
-			r.file = nil
-			return len(p), nil
+			r.Close()
 		}
 		return len(p), nil
 	}
@@ -259,6 +413,9 @@ func (r *xmltvReplay) Write(p []byte) (int, error) {
 }
 
 func (r *xmltvReplay) Reader() (io.Reader, error) {
+	if r.tooLarge {
+		return nil, errXMLTVLenientTooLarge
+	}
 	if r.broken {
 		return nil, errors.New("XMLTV replay is incomplete")
 	}
@@ -272,6 +429,7 @@ func (r *xmltvReplay) Reader() (io.Reader, error) {
 }
 
 func (r *xmltvReplay) Close() {
+	r.mem = bytes.Buffer{}
 	if r.file != nil {
 		name := r.file.Name()
 		_ = r.file.Close()
@@ -333,15 +491,54 @@ func (r *xmltvReader) Read(p []byte) (int, error) {
 // thousands of programmes no longer pays per-element reflection costs.
 type xmltvDecoder struct {
 	dec    *xml.Decoder
+	input  *xmltvTokenReader
 	buf    strings.Builder
-	values []string
 	titles []string
 	descs  []string
 }
 
+// xmltvTokenReader bounds token input before encoding/xml can buffer it.
+// A negative remaining count means there is no active token limit.
+//
+// limitErr is the error reported when the arming limit is reached. encoding/xml keeps
+// buffering a text token until it sees the closing tag, so a limit reached by running out of
+// input bytes must surface as that byte-count error even though ReadByte's own error is
+// further decorated by the decoder: the caller checks exhausted rather than the wrapped error.
+type xmltvTokenReader struct {
+	*bufio.Reader
+	remaining int
+	exhausted bool
+	limitErr  error
+}
+
+func (r *xmltvTokenReader) ReadByte() (byte, error) {
+	if r.remaining == 0 {
+		r.exhausted = true
+		if r.limitErr != nil {
+			return 0, r.limitErr
+		}
+		return 0, errProgrammeTextTooLarge
+	}
+	if r.remaining > 0 {
+		r.remaining--
+	}
+	return r.Reader.ReadByte()
+}
+
 func decodeXMLTV(r io.Reader) (*xmltvBuilder, error) {
 	builder := newXMLTVBuilder()
-	dec := xmltvDecoder{dec: xml.NewDecoder(r)}
+	dec := xmltvDecoder{input: &xmltvTokenReader{Reader: bufio.NewReader(r), remaining: -1}}
+	dec.dec = xml.NewDecoder(dec.input)
+	dec.dec.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
+		converted, err := xmltvCharsetReader(label, input)
+		if err != nil {
+			return nil, err
+		}
+		// The converter may still read from the original wrapper, so install
+		// a new wrapper around it instead of replacing the original reader.
+		dec.input = &xmltvTokenReader{Reader: bufio.NewReader(converted), remaining: -1}
+		return dec.input, nil
+	}
 	var root, closed bool
 	for {
 		token, err := dec.dec.Token()
@@ -368,11 +565,9 @@ func decodeXMLTV(r io.Reader) (*xmltvBuilder, error) {
 			}
 			switch token.Name.Local {
 			case "channel":
-				id, names, err := dec.channel(&token)
-				if err != nil {
+				if err := dec.channel(&token, builder); err != nil {
 					return nil, err
 				}
-				builder.addChannel(id, names)
 			case "programme":
 				start, stop, channelID, title, desc, err := dec.programme(&token)
 				if err != nil {
@@ -396,31 +591,41 @@ func decodeXMLTV(r io.Reader) (*xmltvBuilder, error) {
 	}
 }
 
-// channel consumes one <channel> element and returns its id attribute and the
-// text of its direct <display-name> children, in document order.
-func (dec *xmltvDecoder) channel(start *xml.StartElement) (string, []string, error) {
+// channel consumes one <channel> element and incrementally registers its id and
+// direct <display-name> children on builder so oversized channels fail before
+// unbounded slice or text buffering.
+func (dec *xmltvDecoder) channel(start *xml.StartElement, builder *xmltvBuilder) error {
 	id := xmltvAttr(start, "id")
-	dec.values = dec.values[:0]
+	if err := builder.addChannel(id, nil); err != nil {
+		return err
+	}
+	var singleName [1]string
 	for {
 		token, err := dec.dec.Token()
 		if err != nil {
-			return "", nil, err
+			return err
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
 			if token.Name.Local != "display-name" {
 				if err := dec.dec.Skip(); err != nil {
-					return "", nil, err
+					return err
 				}
 				continue
 			}
-			value, err := dec.elementText()
+			remaining := builder.remainingChannelTextBytes()
+			value, err := dec.elementTextLimited(remaining)
 			if err != nil {
-				return "", nil, err
+				return err
 			}
-			dec.values = append(dec.values, value)
+			if id != "" {
+				singleName[0] = value
+				if err := builder.addChannel(id, singleName[:]); err != nil {
+					return err
+				}
+			}
 		case xml.EndElement:
-			return id, dec.values, nil
+			return nil
 		}
 	}
 }
@@ -442,13 +647,13 @@ func (dec *xmltvDecoder) programme(start *xml.StartElement) (startRaw, stopRaw, 
 		case xml.StartElement:
 			switch token.Name.Local {
 			case "title":
-				value, err := dec.elementText()
+				value, err := dec.elementText(maxProgrammeTitleBytes)
 				if err != nil {
 					return "", "", "", "", "", err
 				}
 				dec.titles = append(dec.titles, value)
 			case "desc":
-				value, err := dec.elementText()
+				value, err := dec.elementText(maxProgrammeDescBytes)
 				if err != nil {
 					return "", "", "", "", "", err
 				}
@@ -465,25 +670,123 @@ func (dec *xmltvDecoder) programme(start *xml.StartElement) (startRaw, stopRaw, 
 }
 
 // elementText consumes the element after its start tag and returns the text
-// directly inside it. Nested elements are skipped, matching how encoding/xml
-// fills a string field.
-func (dec *xmltvDecoder) elementText() (string, error) {
+// directly inside it, truncated to maxBytes at a UTF-8 boundary. Nested elements
+// are skipped, matching how encoding/xml fills a string field.
+//
+// The raw token limit bounds decoder allocations. The decoded text limit
+// also covers fields whose text is spread across multiple tokens.
+func (dec *xmltvDecoder) elementText(maxBytes int) (string, error) {
 	dec.buf.Reset()
+	total, depth := 0, 0
 	for {
+		input := dec.input
+		// Allow the CDATA delimiters in addition to a full text token.
+		input.remaining = maxProgrammeTextSkipBytes + len("<![CDATA[]]>")
 		token, err := dec.dec.Token()
+		input.remaining = -1
+		// The decoder can return partial text or a syntax error after a
+		// read error. Always report the limit as soon as it is reached.
+		if input.exhausted {
+			return "", errProgrammeTextTooLarge
+		}
 		if err != nil {
 			return "", err
 		}
 		switch token := token.(type) {
 		case xml.CharData:
+			if depth != 0 {
+				continue
+			}
+			if len(token) > maxProgrammeTextSkipBytes-total {
+				return "", errProgrammeTextTooLarge
+			}
+			total += len(token)
+			if room := maxBytes - dec.buf.Len(); room > 0 {
+				// Keep enough lookahead to find the boundary at the cap.
+				if limit := room + utf8.UTFMax - 1; len(token) > limit {
+					token = token[:limit]
+				}
+				dec.buf.Write(token)
+			}
+		case xml.StartElement:
+			depth++
+		case xml.EndElement:
+			if depth == 0 {
+				return strings.Clone(cutUTF8(dec.buf.String(), maxBytes)), nil
+			}
+			depth--
+		}
+	}
+}
+
+// cutUTF8 returns the longest prefix of s that is at most max bytes and ends on
+// a UTF-8 rune boundary. The byte at max is available when a cut is needed.
+func cutUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// elementTextLimited consumes the element after its start tag while rejecting
+// text payloads whose total buffered size exceeds maxBytes.
+//
+// The raw input is armed for the same budget: gzip amplifies XML text hundreds of
+// times, so an unbounded token read would let a few KiB of compressed
+// <display-name> grow encoding/xml's token buffer to hundreds of MiB before the
+// decoded-size check below ever runs. The headroom covers entity references,
+// CDATA delimiters and the nested elements skipped inside the field; it is
+// capped so a caller asking for the whole remaining channel budget still stops
+// well before the decoder can buffer the stream's documented maximum.
+func (dec *xmltvDecoder) elementTextLimited(maxBytes int64) (string, error) {
+	dec.buf.Reset()
+	input := dec.input
+	limit := maxBytes
+	if limit < 0 {
+		limit = 0
+	}
+	rawLimit := limit + maxXMLTVElementTextHeadroom
+	if ceiling := maxParsedChannelTextBytes + 1<<20; rawLimit > ceiling {
+		rawLimit = ceiling
+	}
+	if rawLimit > math.MaxInt32 {
+		rawLimit = math.MaxInt32
+	}
+	input.remaining = int(rawLimit)
+	input.limitErr = errChannelMetadataTooLarge
+	defer func() {
+		input.remaining = -1
+		input.limitErr = nil
+	}()
+	for {
+		token, err := dec.dec.Token()
+		// The decoder can return partial text or a syntax error after a read
+		// error, so the limit is reported as soon as it is reached.
+		if input.exhausted {
+			return "", errChannelMetadataTooLarge
+		}
+		if err != nil {
+			return "", err
+		}
+		switch token := token.(type) {
+		case xml.CharData:
+			if int64(len(token)) > maxBytes-int64(dec.buf.Len()) {
+				return "", errChannelMetadataTooLarge
+			}
 			dec.buf.Write(token)
 		case xml.StartElement:
 			if err := dec.dec.Skip(); err != nil {
+				if input.exhausted {
+					return "", errChannelMetadataTooLarge
+				}
 				return "", err
 			}
 		case xml.EndElement:
-			// Builder.String aliases its buffer, which the next record reuses.
-			return strings.Clone(dec.buf.String()), nil
+			return strings.Clone(strings.TrimSpace(dec.buf.String())), nil
 		}
 	}
 }
@@ -510,9 +813,15 @@ func firstText(values []string) string {
 }
 
 type xmltvBuilder struct {
-	guide          Guide
-	channels       map[string]int
-	programmeCount int
+	guide            Guide
+	channels         map[string]int
+	programmeCount   int
+	aliasCount       int
+	channelTextBytes int64
+	channelErr       error
+	maxChannels      int
+	maxAliases       int
+	maxChannelBytes  int64
 }
 
 func newXMLTVBuilder() *xmltvBuilder {
@@ -520,30 +829,83 @@ func newXMLTVBuilder() *xmltvBuilder {
 		guide: Guide{
 			Format: formatXMLTV, ProgramsByChannel: make(map[string][]Programme),
 		},
-		channels: make(map[string]int),
+		channels:        make(map[string]int),
+		maxChannels:     maxParsedChannels,
+		maxAliases:      maxParsedChannelAliases,
+		maxChannelBytes: maxParsedChannelTextBytes,
 	}
 }
 
-func (b *xmltvBuilder) addChannel(id string, names []string) {
+func (b *xmltvBuilder) remainingChannelTextBytes() int64 {
+	limit := b.maxChannelBytes
+	if limit <= 0 {
+		limit = maxParsedChannelTextBytes
+	}
+	rem := limit - b.channelTextBytes
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func (b *xmltvBuilder) addChannel(id string, names []string) error {
+	if b.channelErr != nil {
+		return b.channelErr
+	}
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return
+		return nil
+	}
+	maxCh := b.maxChannels
+	if maxCh <= 0 {
+		maxCh = maxParsedChannels
+	}
+	maxAl := b.maxAliases
+	if maxAl <= 0 {
+		maxAl = maxParsedChannelAliases
+	}
+	maxBytes := b.maxChannelBytes
+	if maxBytes <= 0 {
+		maxBytes = maxParsedChannelTextBytes
 	}
 	i, ok := b.channels[id]
 	if !ok {
+		if len(b.guide.Channels) >= maxCh {
+			b.channelErr = errTooManyChannels
+			return b.channelErr
+		}
+		if b.channelTextBytes+int64(len(id)) > maxBytes {
+			b.channelErr = errChannelMetadataTooLarge
+			return b.channelErr
+		}
+		b.channelTextBytes += int64(len(id))
 		i = len(b.guide.Channels)
 		b.channels[id] = i
 		b.guide.Channels = append(b.guide.Channels, Channel{ID: id})
 	}
+	channel := &b.guide.Channels[i]
 	for _, name := range names {
 		if name = strings.TrimSpace(name); name != "" {
-			channel := &b.guide.Channels[i]
+			if b.aliasCount >= maxAl {
+				b.channelErr = errTooManyChannelAliases
+				return b.channelErr
+			}
+			if b.channelTextBytes+int64(len(name)) > maxBytes {
+				b.channelErr = errChannelMetadataTooLarge
+				return b.channelErr
+			}
+			b.aliasCount++
+			b.channelTextBytes += int64(len(name))
 			channel.Names = append(channel.Names, name)
 		}
 	}
+	return nil
 }
 
 func (b *xmltvBuilder) addProgramme(startRaw, stopRaw, channelID, title, desc string) error {
+	if b.channelErr != nil {
+		return b.channelErr
+	}
 	channelID = strings.TrimSpace(channelID)
 	if channelID == "" {
 		return nil
@@ -554,7 +916,7 @@ func (b *xmltvBuilder) addProgramme(startRaw, stopRaw, channelID, title, desc st
 	}
 	var stop time.Time
 	if strings.TrimSpace(stopRaw) != "" {
-		stop, ok = parseXMLTVTime(stopRaw)
+		stop, ok = parseXMLTVTimestamp(stopRaw, true)
 		if !ok || stop.Before(start) {
 			return nil
 		}
@@ -598,6 +960,10 @@ var xmltvNamedZoneOffsets = map[string]int{
 	"EEST": 3 * 3600,
 	"MSK":  3 * 3600,
 	"IST":  5*3600 + 30*60,
+	"CST":  8 * 3600, // China Standard Time
+	"ICT":  7 * 3600,
+	"WIB":  7 * 3600,
+	"AEST": 10 * 3600,
 	"HKT":  8 * 3600,
 	"SGT":  8 * 3600,
 	"JST":  9 * 3600,
@@ -611,8 +977,8 @@ var xmltvNamedZoneOffsets = map[string]int{
 	"PDT":  -7 * 3600,
 }
 
-// xmltvOffsetSeconds validates an XMLTV numeric offset (+HHMM, -HHMM, +HH:MM or
-// -HH:MM) and returns its offset in seconds. Hours must be 00..23 and minutes
+// xmltvOffsetSeconds validates an XMLTV numeric offset (±HH, ±HHMM or
+// ±HH:MM) and returns its offset in seconds. Hours must be 00..23 and minutes
 // 00..59, so malformed offsets such as +2400 or +0060 are rejected instead of
 // silently shifting the programme to another day.
 func xmltvOffsetSeconds(zone string) (int, bool) {
@@ -627,7 +993,7 @@ func xmltvOffsetSeconds(zone string) (int, bool) {
 	if len(digits) == 5 && digits[2] == ':' {
 		digits = digits[:2] + digits[3:]
 	}
-	if len(digits) != 4 {
+	if len(digits) != 2 && len(digits) != 4 {
 		return 0, false
 	}
 	for i := 0; i < len(digits); i++ {
@@ -636,7 +1002,10 @@ func xmltvOffsetSeconds(zone string) (int, bool) {
 		}
 	}
 	hour := int(digits[0]-'0')*10 + int(digits[1]-'0')
-	minute := int(digits[2]-'0')*10 + int(digits[3]-'0')
+	minute := 0
+	if len(digits) == 4 {
+		minute = int(digits[2]-'0')*10 + int(digits[3]-'0')
+	}
 	if hour > 23 || minute > 59 {
 		return 0, false
 	}
@@ -687,35 +1056,53 @@ func xmltvDaysIn(month int, year int) int {
 	}
 }
 
-// parseXMLTVTime parses the XMLTV timestamps accepted by the guide importer:
-// YYYYMMDDhhmm or YYYYMMDDhhmmss with an optional numeric or named zone. The
-// fast path reads ASCII digits directly and caches fixed-zone locations, while
-// offending values are rejected with exactly the same rules as time.Parse.
+// parseXMLTVTime parses YYYYMMDDhh[mm[ss[.fraction]]] with an optional numeric
+// or named zone. The fast path reads ASCII digits directly and caches zones.
 func parseXMLTVTime(value string) (time.Time, bool) {
+	return parseXMLTVTimestamp(value, false)
+}
+
+func parseXMLTVTimestamp(value string, allowMidnightRollover bool) (time.Time, bool) {
 	value = strings.TrimSpace(value)
 	end := 0
 	for end < len(value) && value[end] >= '0' && value[end] <= '9' {
 		end++
 	}
-	if end != 12 && end != 14 {
+	if end != 10 && end != 12 && end != 14 {
 		return time.Time{}, false
 	}
 	year := int(value[0]-'0')*1000 + int(value[1]-'0')*100 + int(value[2]-'0')*10 + int(value[3]-'0')
 	month := int(value[4]-'0')*10 + int(value[5]-'0')
 	day := int(value[6]-'0')*10 + int(value[7]-'0')
 	hour := int(value[8]-'0')*10 + int(value[9]-'0')
-	minute := int(value[10]-'0')*10 + int(value[11]-'0')
-	second := 0
+	minute, second, nanos := 0, 0, 0
+	if end >= 12 {
+		minute = int(value[10]-'0')*10 + int(value[11]-'0')
+	}
 	if end == 14 {
 		second = int(value[12]-'0')*10 + int(value[13]-'0')
+		if end < len(value) && value[end] == '.' {
+			end++
+			digits := end
+			scale := 100_000_000
+			for end < len(value) && value[end] >= '0' && value[end] <= '9' {
+				nanos += int(value[end]-'0') * scale
+				scale /= 10
+				end++
+			}
+			if end == digits {
+				return time.Time{}, false
+			}
+		}
 	}
+	midnight := allowMidnightRollover && hour == 24 && minute == 0 && second == 0 && nanos == 0
 	if month < 1 || month > 12 || day < 1 || day > xmltvDaysIn(month, year) ||
-		hour > 23 || minute > 59 || second > 59 {
+		(hour > 23 && !midnight) || minute > 59 || second > 59 {
 		return time.Time{}, false
 	}
 	zone := strings.TrimSpace(value[end:])
 	if zone == "" {
-		return time.Date(year, time.Month(month), day, hour, minute, second, 0, time.UTC), true
+		return time.Date(year, time.Month(month), day, hour, minute, second, nanos, time.UTC), true
 	}
 	offset := 0
 	if zone[0] == '+' || zone[0] == '-' {
@@ -733,7 +1120,7 @@ func parseXMLTVTime(value string) (time.Time, bool) {
 		}
 		offset = seconds
 	}
-	t := time.Date(year, time.Month(month), day, hour, minute, second, 0, xmltvFixedZone(offset))
+	t := time.Date(year, time.Month(month), day, hour, minute, second, nanos, xmltvFixedZone(offset))
 	// time.Parse prefers time.Local when the numeric offset matches the local
 	// zone at that instant; mirror it so Location and zone names stay identical.
 	if _, localOffset := t.In(time.Local).Zone(); localOffset == offset {

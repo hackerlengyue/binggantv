@@ -17,7 +17,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 const (
@@ -46,28 +46,27 @@ type Backend struct {
 	apiMu  sync.RWMutex
 	closed bool
 
-	// openMu serializes option application + loadfile so two quick channel
-	// switches cannot interleave their property plans.
-	openMu sync.Mutex
+	// openMu serializes Open and Stop with event handling. Events stay queued
+	// until loadfile has returned the new playlist entry ID.
+	openMu                sync.Mutex
+	activePlaylistEntries []playlistEntryRange
+	loadFileWithEntryID   func(handle uintptr, url string) (id int64, rc int32)
 
-	mu          sync.Mutex
-	snapshot    player.BackendSnapshot
-	listeners   map[uint64]func(player.BackendSnapshot)
-	nextSubID   uint64
-	lastReq     player.BackendOpenRequest
-	lastError   string
-	loadStarted time.Time
-	everStarted bool
-	stopped     bool
-	bytes       byteEstimator
+	mu            sync.Mutex
+	snapshot      player.BackendSnapshot
+	listeners     map[uint64]func(player.BackendSnapshot)
+	nextSubID     uint64
+	lastReq       player.BackendOpenRequest
+	lastError     string
+	loadStarted   time.Time
+	loadSubmitted bool
+	sawBusy       bool
+	everStarted   bool
+	stopped       bool
+	bytes         byteEstimator
 	// lastStatsAt is the previous stats poll's timestamp, used to integrate
 	// cache-speed over the real interval on live streams.
 	lastStatsAt time.Time
-	// pendingLogError is the last error-level mpv log message. mpv may deliver
-	// LOG_MESSAGE and END_FILE in different 100ms polls, so the text has to
-	// survive the tick boundary until END_FILE can attach it. It is reset on
-	// Open/Stop so one stream's error never labels the next one.
-	pendingLogError string
 	// propFailures records the property names whose set failure was already
 	// logged, so a property mpv rejects on every tick logs once.
 	propFailures map[string]bool
@@ -80,28 +79,49 @@ type Backend struct {
 	// is the newest completed frame; shownBuf is the buffer the ui.Bitmap
 	// references (UI thread only). No buffer is ever written while another
 	// goroutine may read it, which keeps the UI's pixel upload race-free.
-	frameMu   sync.Mutex
-	renderBuf *image.RGBA
-	readyBuf  *image.RGBA
-	shownBuf  *image.RGBA
-	freeBuf   *image.RGBA
-	readySeq  uint64
-	shownSeq  uint64
-	bitmap    *ui.Bitmap
+	frameMu       sync.Mutex
+	renderBuf     *image.RGBA
+	readyBuf      *image.RGBA
+	shownBuf      *image.RGBA
+	freeBuf       *image.RGBA
+	readySeq      uint64
+	shownSeq      uint64
+	bitmap        *ui.Bitmap
+	frameListener func()
 
 	stopCh       chan struct{}
 	renderDoneCh chan struct{}
 	doneCh       chan struct{}
-	notifyCh     chan player.BackendSnapshot
+	notifyCh     chan struct{}
 	stopOnce     sync.Once
 }
 
 var _ player.PlaybackBackend = (*Backend)(nil)
 
+type playlistEntryRange struct {
+	first int64
+	count int64
+}
+
 // Available reports whether libmpv is installed and loadable on this host.
 func Available() bool {
 	lib, err := loadMPV()
 	return err == nil && lib != nil
+}
+
+// ensureCLocaleNumericHook is the locale guard the backend invokes before every
+// libmpv context is created. It is a variable so tests can observe the call
+// ordering without a real libc.
+var ensureCLocaleNumericHook = ensureCLocaleNumeric
+
+// createMPVContext creates a libmpv handle. libmpv refuses to create a context
+// while LC_NUMERIC is a desktop locale, and loadMPV has already forced it to
+// "C"; anything that ran in between - GTK startup, a lazily loaded dependency,
+// another library's init - can set it again, so it is re-forced here immediately
+// before mpv_create. On Windows the guard is a no-op.
+func createMPVContext(lib *mpvLib) uintptr {
+	ensureCLocaleNumericHook()
+	return lib.create()
 }
 
 // New initializes a new in-process libmpv playback backend.
@@ -110,7 +130,7 @@ func New() (*Backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	handle := lib.create()
+	handle := createMPVContext(lib)
 	if handle == 0 {
 		return nil, errors.New("mpv_create failed")
 	}
@@ -123,7 +143,7 @@ func New() (*Backend, error) {
 		stopCh:       make(chan struct{}),
 		renderDoneCh: make(chan struct{}),
 		doneCh:       make(chan struct{}),
-		notifyCh:     make(chan player.BackendSnapshot, 1),
+		notifyCh:     make(chan struct{}, 1),
 	}
 
 	for _, opt := range baseOptions() {
@@ -288,11 +308,13 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		return errors.New("mpv backend closed")
 	}
 
+	b.activePlaylistEntries = b.activePlaylistEntries[:0]
 	b.mu.Lock()
 	b.lastReq = req
 	b.lastError = ""
-	b.pendingLogError = ""
 	b.loadStarted = time.Now()
+	b.loadSubmitted = false
+	b.sawBusy = false
 	b.lastStatsAt = time.Time{}
 	b.everStarted = false
 	b.stopped = false
@@ -302,15 +324,33 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		ActiveEngine:   player.EngineMPV,
 		HardwareDecode: req.HardwareDecode,
 	}
+	b.clearBitmap()
 	b.mu.Unlock()
 
 	for _, opt := range mediaOptions(req) {
 		b.setProp(opt.Name, opt.Value)
 	}
 
-	if rc := b.command("loadfile", req.URL, "replace"); rc < 0 {
+	var rc int32
+	if b.loadFileWithEntryID == nil {
+		rc = b.command("loadfile", req.URL, "replace")
+	} else {
+		rc = -1
+		b.withHandle(func(handle uintptr) {
+			var entryID int64
+			entryID, rc = b.loadFileWithEntryID(handle, req.URL)
+			if rc >= 0 && entryID > 0 {
+				b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: entryID, count: 1})
+			}
+		})
+	}
+	if rc < 0 {
+		b.emitSnapshot()
 		return fmt.Errorf("mpv loadfile failed (%d)", rc)
 	}
+	b.mu.Lock()
+	b.loadSubmitted = true
+	b.mu.Unlock()
 	b.emitSnapshot()
 	return nil
 }
@@ -322,11 +362,13 @@ func (b *Backend) Stop() {
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
 
+	b.activePlaylistEntries = b.activePlaylistEntries[:0]
 	b.mu.Lock()
 	b.stopped = true
+	b.loadSubmitted = false
+	b.sawBusy = false
 	b.everStarted = false
 	b.lastError = ""
-	b.pendingLogError = ""
 	b.lastStatsAt = time.Time{}
 	b.bytes.reset()
 	b.mu.Unlock()
@@ -334,6 +376,7 @@ func (b *Backend) Stop() {
 	b.command("stop")
 
 	b.mu.Lock()
+	b.clearBitmap()
 	b.snapshot = player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV}
 	b.mu.Unlock()
 	b.emitSnapshot()
@@ -444,6 +487,22 @@ func (b *Backend) OnUpdate(fn func(player.BackendSnapshot)) io.Closer {
 	return subCloser{b: b, id: id}
 }
 
+// SetFrameListener installs a redraw callback that can run on the render
+// goroutine. At most one notification is sent until Bitmap consumes a frame.
+func (b *Backend) SetFrameListener(fn func()) {
+	b.frameMu.Lock()
+	b.frameListener = fn
+	b.frameMu.Unlock()
+}
+
+func (b *Backend) clearBitmap() {
+	b.frameMu.Lock()
+	b.bitmap = nil
+	b.readyBuf = nil
+	b.shownBuf = nil
+	b.frameMu.Unlock()
+}
+
 // Bitmap materializes the newest completed video frame into a ui.Bitmap and
 // returns it for ui.Image. It must be called on the UI goroutine, as
 // ui.Bitmap.Update requires; rendering happens on the backend goroutine and
@@ -460,8 +519,9 @@ func (b *Backend) Bitmap() *ui.Bitmap {
 		} else {
 			b.bitmap.Update(frame)
 		}
-		// Update no longer references the buffer that was shown before.
-		if b.shownBuf != nil && b.freeBuf == nil {
+		// Update releases the previous displayed pixels. Prefer a freed buffer
+		// compatible with the new frame over any leftover from the old size.
+		if b.shownBuf != nil && (b.freeBuf == nil || b.freeBuf.Rect != frame.Rect) {
 			b.freeBuf = b.shownBuf
 		}
 		b.shownBuf = frame
@@ -506,24 +566,15 @@ func (b *Backend) Close() error {
 
 func (b *Backend) emitSnapshot() {
 	b.mu.Lock()
-	snap := b.snapshot
 	hasListeners := len(b.listeners) > 0
 	b.mu.Unlock()
 	if !hasListeners {
 		return
 	}
-	// Coalesce: a slow listener sees the newest state, never a backlog.
+	// The notification goroutine reads the latest snapshot once it wakes.
 	select {
-	case b.notifyCh <- snap:
+	case b.notifyCh <- struct{}{}:
 	default:
-		select {
-		case <-b.notifyCh:
-		default:
-		}
-		select {
-		case b.notifyCh <- snap:
-		default:
-		}
 	}
 }
 
@@ -532,8 +583,9 @@ func (b *Backend) notifyLoop() {
 		select {
 		case <-b.stopCh:
 			return
-		case snap := <-b.notifyCh:
+		case <-b.notifyCh:
 			b.mu.Lock()
+			snap := b.snapshot
 			fns := make([]func(player.BackendSnapshot), 0, len(b.listeners))
 			for _, fn := range b.listeners {
 				fns = append(fns, fn)
@@ -576,9 +628,10 @@ func (b *Backend) renderLoop(ready chan<- error) {
 			b.mu.Lock()
 			w, h := b.snapshot.Width, b.snapshot.Height
 			aspectMode := b.lastReq.AspectMode
+			loadStarted, canRender := b.loadStarted, b.sawBusy && !b.stopped
 			b.mu.Unlock()
-			if w > 0 && h > 0 {
-				b.renderOneFrame(w, h, aspectMode)
+			if canRender && w > 0 && h > 0 {
+				b.renderOneFrame(w, h, aspectMode, loadStarted)
 			}
 		}
 	}
@@ -608,6 +661,14 @@ func (b *Backend) pollLoop() {
 			return
 		case <-eventTick.C:
 			b.drainEvents()
+			// Sample startup more frequently so polling alone can observe a
+			// busy-to-idle transition on Windows.
+			b.mu.Lock()
+			starting := b.loadSubmitted && !b.everStarted && b.lastError == ""
+			b.mu.Unlock()
+			if starting {
+				b.pollStats()
+			}
 		case <-statsTick.C:
 			b.pollStats()
 		}
@@ -623,30 +684,38 @@ func (b *Backend) nextRenderBuffer(w, h int) *image.RGBA {
 	if b.renderBuf != nil && b.renderBuf.Rect.Dx() == w && b.renderBuf.Rect.Dy() == h {
 		return b.renderBuf
 	}
-	if b.renderBuf != nil {
-		if b.freeBuf == nil {
-			b.freeBuf = b.renderBuf
-		}
-		b.renderBuf = nil
-	}
-	if b.freeBuf != nil && b.freeBuf.Rect.Dx() == w && b.freeBuf.Rect.Dy() == h {
-		b.renderBuf = b.freeBuf
+	if b.freeBuf != nil {
+		free := b.freeBuf
 		b.freeBuf = nil
-	} else {
-		b.renderBuf = image.NewRGBA(image.Rect(0, 0, w, h))
+		if free.Rect.Dx() == w && free.Rect.Dy() == h {
+			b.renderBuf = free
+			return free
+		}
 	}
+	b.renderBuf = image.NewRGBA(image.Rect(0, 0, w, h))
 	return b.renderBuf
 }
 
-// publishFrame swaps a finished frame into readyBuf and recycles the previous
-// (not yet shown) ready frame as the next render target.
-func (b *Backend) publishFrame(frame *image.RGBA) {
+// publishFrame drops frames rendered during a load change and recycles the
+// previous unread frame. Notify the window only when it needs a redraw.
+func (b *Backend) publishFrame(frame *image.RGBA, loadStarted time.Time) {
+	b.mu.Lock()
+	if b.stopped || !b.sawBusy || b.loadStarted != loadStarted {
+		b.mu.Unlock()
+		return
+	}
 	b.frameMu.Lock()
 	previous := b.readyBuf
 	b.readyBuf = frame
 	b.readySeq++
 	b.renderBuf = previous
+	listener := b.frameListener
 	b.frameMu.Unlock()
+	b.mu.Unlock()
+
+	if previous == nil && listener != nil {
+		listener()
+	}
 }
 
 // rgbaPixelFormat is the sw renderer's target format. mpv only accepts a
@@ -654,7 +723,7 @@ func (b *Backend) publishFrame(frame *image.RGBA) {
 // no per-frame allocation or dangling pointer is involved.
 var rgbaPixelFormat = []byte("rgba\x00")
 
-func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int) {
+func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadStarted time.Time) {
 	renderCtx := b.renderCtx
 	if renderCtx == 0 {
 		return
@@ -685,7 +754,7 @@ func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int) {
 	runtime.KeepAlive(params)
 
 	if rc >= 0 {
-		b.publishFrame(frame)
+		b.publishFrame(frame, loadStarted)
 		return
 	}
 	// On error the buffer stays b.renderBuf and is simply reused next tick.
@@ -753,13 +822,77 @@ func (b *Backend) pollStats() {
 	}
 
 	b.mu.Lock()
+	if !b.loadSubmitted || b.stopped {
+		b.mu.Unlock()
+		return
+	}
 	loadStarted := b.loadStarted
 	everStarted := b.everStarted
-	stopped := b.stopped
+	sawBusy := b.sawBusy
 	lastErr := b.lastError
 	req := b.lastReq
 	b.mu.Unlock()
 
+	// loadfile replace removes the previous entry immediately, even while its
+	// properties still describe the old file. A playing entry in the new
+	// playlist confirms the new file has reached mpv's load path.
+	if !sawBusy && lastErr == "" {
+		pos, err := strconv.Atoi(b.getStringProp("playlist-playing-pos"))
+		sawBusy = err == nil && pos >= 0
+	}
+	flags := playbackFlags{
+		IdleActive:  b.getBool("idle-active"),
+		CoreIdle:    true,
+		SawBusy:     sawBusy,
+		EverStarted: everStarted,
+		LoadElapsed: time.Since(loadStarted),
+		LoadTimeout: time.Duration(req.TimeoutSec) * time.Second,
+	}
+	snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
+	var fwBytes, fileSize, cacheSpeed float64
+	if sawBusy && !flags.IdleActive && lastErr == "" {
+		snap = b.readPlaybackStats(req.HardwareDecode)
+		fwBytes = b.getFloat("demuxer-cache-state/fw-bytes")
+		fileSize = b.getFloat("file-size")
+		cacheSpeed = b.getFloat("cache-speed")
+		flags.CoreIdle = b.getBool("core-idle")
+		flags.PausedForCache = b.getBool("paused-for-cache")
+		flags.Pause = b.getBool("pause")
+		flags.EOF = b.getBool("eof-reached")
+		flags.Width = snap.Width
+		flags.EverStarted = everStarted || snap.Width > 0 || snap.PositionSec > 0 ||
+			snap.AudioCodec != "" || snap.AudioSampleRate > 0
+	}
+	state, failure := playbackState(flags)
+
+	b.mu.Lock()
+	if b.loadStarted != loadStarted || b.stopped || !b.loadSubmitted {
+		b.mu.Unlock()
+		return
+	}
+	b.sawBusy = flags.SawBusy
+	b.everStarted = flags.EverStarted
+	now := time.Now()
+	dtSec := 0.0
+	if !b.lastStatsAt.IsZero() {
+		dtSec = now.Sub(b.lastStatsAt).Seconds()
+	}
+	b.lastStatsAt = now
+	snap.BytesRead = b.bytes.observe(snap.PositionSec, snap.DurationSec, float64(snap.BitrateBps), fwBytes, fileSize, cacheSpeed, dtSec)
+	if b.lastError != "" {
+		state = "failed"
+	} else if failure != "" {
+		b.lastError = failure
+	}
+	snap.State = state
+	snap.Error = b.lastError
+	b.snapshot = snap
+	b.mu.Unlock()
+
+	b.emitSnapshot()
+}
+
+func (b *Backend) readPlaybackStats(hardwareDecode bool) player.BackendSnapshot {
 	// The display size (dw/dh) already includes the pixel aspect ratio, so an
 	// anamorphic 720x576 PAR 64:45 SD stream reports 1024x576; a quarter-turn
 	// rotation is applied as an axis swap so the rendered bitmap is upright.
@@ -773,13 +906,6 @@ func (b *Backend) pollStats() {
 	duration := b.getFloat("duration")
 	videoBitrate := b.getFloat("video-bitrate")
 	audioBitrate := b.getFloat("audio-bitrate")
-	fwBytes := b.getFloat("demuxer-cache-state/fw-bytes")
-	fileSize := b.getFloat("file-size")
-	cacheSpeed := b.getFloat("cache-speed")
-	pause := b.getBool("pause")
-	idleActive := b.getBool("idle-active")
-	coreIdle := b.getBool("core-idle")
-
 	snap := player.BackendSnapshot{
 		ActiveEngine:      player.EngineMPV,
 		PositionSec:       position,
@@ -795,7 +921,7 @@ func (b *Backend) pollStats() {
 		AudioChannels:     b.getInt("audio-params/channel-count"),
 		AudioSampleRate:   b.getInt("audio-params/samplerate"),
 		AudioLayout:       b.getStringProp("audio-params/hr-channels", "audio-channels"),
-		HardwareDecode:    req.HardwareDecode,
+		HardwareDecode:    hardwareDecode,
 	}
 	if hwdec := b.getStringProp("hwdec-current"); hwdec != "" {
 		snap.HardwareDecode = hwdec != "no"
@@ -812,77 +938,13 @@ func (b *Backend) pollStats() {
 		snap.AudioTracks, snap.SubtitleTracks = parseTrackList(raw)
 	}
 
-	flags := playbackFlags{
-		EOF:            b.getBool("eof-reached"),
-		IdleActive:     idleActive,
-		Stopped:        stopped,
-		PausedForCache: b.getBool("paused-for-cache"),
-		CoreIdle:       coreIdle,
-		Pause:          pause,
-		Width:          videoW,
-		EverStarted:    everStarted || videoW > 0 || position > 0,
-		LoadElapsed:    time.Since(loadStarted),
-	}
-	state, failure := playbackState(flags)
-	if lastErr != "" {
-		state = "failed"
-	}
-
-	b.mu.Lock()
-	b.everStarted = flags.EverStarted
-	now := time.Now()
-	dtSec := 0.0
-	if !b.lastStatsAt.IsZero() {
-		dtSec = now.Sub(b.lastStatsAt).Seconds()
-	}
-	b.lastStatsAt = now
-	snap.BytesRead = b.bytes.observe(position, duration, float64(snap.BitrateBps), fwBytes, fileSize, cacheSpeed, dtSec)
-	if failure != "" && b.lastError == "" {
-		b.lastError = failure
-	}
-	if state == "failed" && b.lastError == "" {
-		b.lastError = loadFailureMessage
-	}
-	snap.State = state
-	snap.Error = b.lastError
-	b.snapshot = snap
-	b.mu.Unlock()
-
-	b.emitSnapshot()
+	return snap
 }
 
 // notePlaybackError records a fatal load/playback error reported by the mpv
 // event queue (Linux). The next stats poll surfaces it in the snapshot.
 func (b *Backend) notePlaybackError(message string) {
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return
-	}
 	b.mu.Lock()
 	b.lastError = message
 	b.mu.Unlock()
-}
-
-// notePendingLogError stores an error-level mpv log message until END_FILE can
-// attach it. mpv does not guarantee both events arrive in the same drain tick,
-// so the text must live on the backend rather than in drainEvents' locals.
-func (b *Backend) notePendingLogError(message string) {
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return
-	}
-	b.mu.Lock()
-	b.pendingLogError = message
-	b.mu.Unlock()
-}
-
-// takePendingLogError returns and clears the stored log message. It is called
-// when END_FILE reports a failure, so the error is consumed exactly once and a
-// later, unrelated END_FILE cannot repeat stale text.
-func (b *Backend) takePendingLogError() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	message := b.pendingLogError
-	b.pendingLogError = ""
-	return message
 }

@@ -33,7 +33,8 @@ func ParseXtreamEPG(body []byte) ([]Programme, error) {
 		stopRaw := strings.TrimSpace(jsonString(row.Get("end")))
 		startUnix := strings.TrimSpace(jsonString(row.Get("start_timestamp")))
 		stopUnix := strings.TrimSpace(jsonString(row.Get("stop_timestamp")))
-		start, stop := xtreamTime(startUnix, startRaw), xtreamTime(stopUnix, stopRaw)
+		start := xtreamTime(startUnix, startRaw)
+		stop := xtreamTimeInLocation(stopUnix, stopRaw, start.Location())
 		if start.IsZero() || stop.IsZero() || stop.Before(start) {
 			return true
 		}
@@ -92,30 +93,63 @@ func decodeXtreamText(text string) string {
 }
 
 func xtreamTime(timestamp, clock string) time.Time {
+	return xtreamTimeInLocation(timestamp, clock, time.Local)
+}
+
+func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location) time.Time {
 	// Accept both string and number JSON representations, including fractional seconds.
+	var stamp time.Time
 	ts := strings.TrimSpace(timestamp)
 	if ts != "" && !strings.ContainsAny(ts, "_xXpP") {
 		if parsed, err := strconv.ParseFloat(ts, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) && parsed > 0 && parsed < 253402300800 {
 			seconds, fraction := math.Modf(parsed)
-			return time.Unix(int64(seconds), int64(math.Round(fraction*float64(time.Second)))).Local()
+			stamp = time.Unix(int64(seconds), int64(math.Round(fraction*float64(time.Second)))).In(fallback)
 		}
 	}
 	clock = strings.TrimSpace(clock)
 	if clock == "" {
-		return time.Time{}
+		return stamp
 	}
 	for _, layout := range []string{
 		time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05 -07:00",
-		"2006-01-02 15:04:05 -0700", time.DateTime, "2006-01-02 15:04",
+		"2006-01-02 15:04:05 -0700",
 	} {
-		if t, err := time.ParseInLocation(layout, clock, time.Local); err == nil {
+		if t, err := time.Parse(layout, clock); err == nil {
+			if !stamp.IsZero() {
+				_, offset := t.Zone()
+				return stamp.In(xmltvFixedZone(offset))
+			}
 			return t
 		}
+	}
+	for _, layout := range []string{time.DateTime, "2006-01-02 15:04"} {
+		if wall, err := time.Parse(layout, clock); err == nil {
+			if stamp.IsZero() {
+				local, _ := time.ParseInLocation(layout, clock, fallback)
+				return local
+			}
+			// The epoch is authoritative for the instant. Interpret the naive
+			// clock as UTC temporarily to recover the panel's wall offset.
+			reference := stamp
+			if layout != time.DateTime {
+				reference = stamp.Truncate(time.Minute)
+			}
+			offset := wall.Unix() - reference.Unix()
+			if offset > -24*3600 && offset < 24*3600 {
+				return stamp.In(xmltvFixedZone(int(offset)))
+			}
+			return stamp
+		}
+	}
+	if !stamp.IsZero() {
+		return stamp
 	}
 	t, _ := parseXMLTVTime(clock)
 	return t
 }
 
+// wrapBareIPv6Endpoint brackets a bare IPv6 host that carries no scheme, and truncates a
+// bare host at its first path, query or fragment separator.
 func wrapBareIPv6Endpoint(raw string) string {
 	if strings.HasPrefix(raw, "[") || !strings.Contains(raw, ":") {
 		return raw
@@ -132,6 +166,78 @@ func wrapBareIPv6Endpoint(raw string) string {
 		return "[" + strings.Replace(addr.String(), "%", "%25", 1) + "]" + rest
 	}
 	return raw
+}
+
+// bracketBareIPv6Host brackets an unbracketed IPv6 literal in the authority of a URL that
+// already carries a scheme, preserving the full address in URLs such as
+// `http://2001:db8::1/portal`. A numeric suffix after a zone ID is a port. An unzoned authority
+// that is itself a valid IPv6 address needs brackets to specify a port.
+func bracketBareIPv6Host(raw string) string {
+	sep := strings.Index(raw, "://")
+	if sep <= 0 {
+		return raw
+	}
+	rest := raw[sep+3:]
+	end := len(rest)
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		end = idx
+	}
+	authority := rest[:end]
+	userinfo, hostPort := "", authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userinfo, hostPort = authority[:at+1], authority[at+1:]
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		return raw
+	}
+	addr, suffix, ok := splitBareIPv6HostPort(hostPort)
+	if !ok {
+		return raw
+	}
+	hostURL := url.URL{Host: "[" + addr.String() + "]" + suffix}
+	return raw[:sep+3] + userinfo + strings.TrimPrefix(hostURL.String(), "//") + rest[end:]
+}
+
+// splitBareIPv6HostPort splits an unbracketed `ipv6` or `ipv6:port` authority remainder into
+// the address and the trailing `:port` (empty when absent).
+func splitBareIPv6HostPort(hostPort string) (netip.Addr, string, bool) {
+	parse := func(raw string) (netip.Addr, bool) {
+		if host, zone, ok := strings.Cut(raw, "%25"); ok && !strings.Contains(host, "%") {
+			decoded, err := url.PathUnescape(zone)
+			if err != nil {
+				return netip.Addr{}, false
+			}
+			raw = host + "%" + decoded
+		}
+		addr, err := netip.ParseAddr(raw)
+		return addr, err == nil && addr.Is6()
+	}
+	colon := strings.LastIndexByte(hostPort, ':')
+	hasPortSuffix := colon > 0 && isASCIIDigits(hostPort[colon+1:])
+	zone := strings.IndexByte(hostPort, '%')
+	if !hasPortSuffix || zone < 0 || colon < zone {
+		if addr, ok := parse(hostPort); ok {
+			return addr, "", true
+		}
+	}
+	if hasPortSuffix {
+		if addr, ok := parse(hostPort[:colon]); ok {
+			return addr, hostPort[colon:], true
+		}
+	}
+	return netip.Addr{}, "", false
+}
+
+func isASCIIDigits(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func hasExplicitSchemePrefix(raw string) bool {
@@ -162,20 +268,31 @@ func FetchXtreamEPG(ctx context.Context, client *http.Client, serverURL, usernam
 	if streamID == "" {
 		return nil, errors.New("missing Xtream stream ID")
 	}
-	if serverURL != "" && !hasExplicitSchemePrefix(serverURL) {
-		serverURL = "http://" + wrapBareIPv6Endpoint(serverURL)
+	if serverURL != "" {
+		if hasExplicitSchemePrefix(serverURL) {
+			serverURL = bracketBareIPv6Host(serverURL)
+		} else {
+			serverURL = "http://" + wrapBareIPv6Endpoint(serverURL)
+		}
 	}
 	endpoint, err := parseEndpoint(serverURL)
 	if err != nil {
 		return nil, err
 	}
+	// A panel URL often points at one of the provider's player scripts rather than at the
+	// portal root (`http://panel:8080/get.php`, `.../xmltv.php`). Strip that script before
+	// appending the API endpoint so the request never becomes /get.php/player_api.php.
 	escaped := strings.TrimRight(endpoint.EscapedPath(), "/")
-	lastSeg := escaped
-	if slash := strings.LastIndexByte(escaped, '/'); slash >= 0 {
-		lastSeg = escaped[slash+1:]
-	}
-	decodedLastSeg, unescapeErr := url.PathUnescape(lastSeg)
-	if unescapeErr != nil || !strings.EqualFold(decodedLastSeg, "player_api.php") {
+	lastSlash := strings.LastIndexByte(escaped, '/')
+	decodedLastSeg, unescapeErr := url.PathUnescape(escaped[lastSlash+1:])
+	switch {
+	case unescapeErr != nil:
+		escaped += "/player_api.php"
+	case strings.EqualFold(decodedLastSeg, "player_api.php"):
+		// Already the API endpoint: keep it and its existing casing untouched.
+	case lastSlash >= 0 && (strings.EqualFold(decodedLastSeg, "get.php") || strings.EqualFold(decodedLastSeg, "xmltv.php")):
+		escaped = escaped[:lastSlash] + "/player_api.php"
+	default:
 		escaped += "/player_api.php"
 	}
 	endpoint.Path, _ = url.PathUnescape(escaped)

@@ -7,16 +7,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	_ "github.com/ncruces/go-sqlite3/driver"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 // configRevSeqKey is the internal kv_settings key holding the persistent monotonic config
@@ -46,7 +49,8 @@ type Store struct {
 	// "not favorited" instead of scanning and decoding the whole favorites table. It is set
 	// by init: true when this database was already at storeSchemaVersion, otherwise the
 	// result of the one migration pass that just ran.
-	favKeysCanonical bool
+	favKeysCanonical        bool
+	restoredLegacyFavorites atomic.Bool
 }
 
 // IsInMemory reports whether this store was opened with ":memory:".
@@ -54,30 +58,114 @@ func (s *Store) IsInMemory() bool {
 	return s == nil || s.inMemory
 }
 
-// tightenDBPermissions restricts a filesystem SQLite database and its WAL/SHM/journal
-// sidecars to owner-only read/write (0600) so plaintext credentials are not world-readable.
-func tightenDBPermissions(dbPath string) {
+// SQLite creates sidecars itself. Restrict the containing directory before opening
+// SQLite so a new sidecar is private even before its file mode is tightened.
+func privateDBDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		if filepath.Dir(dir) == dir {
+			return errors.New("database requires a private data directory")
+		}
+		// The protected DACL propagates to the sidecars SQLite creates.
+		return restrictPathToCurrentUser(dir, true)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("database directory must be a real directory")
+	}
+	if info.Mode() == (os.ModeDir | 0o700) {
+		return nil
+	}
+	if filepath.Dir(dir) == dir || info.Mode()&os.ModeSticky != 0 {
+		return errors.New("database requires a private data directory")
+	}
+	return os.Chmod(dir, 0o700)
+}
+
+// The directory is private before these checks run. Use Lstat to reject links
+// and special files, including sidecars SQLite might otherwise reuse.
+func privateDBFile(path string) error {
+	if runtime.GOOS == "windows" {
+		// Legacy databases and sidecars can still have their original permissive ACLs.
+		err := restrictPathToCurrentUser(path, false)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("database and sidecars must be regular files")
+	}
+	if info.Mode() != 0o600 {
+		return os.Chmod(path, 0o600)
+	}
+	return nil
+}
+
+func tightenDBPermissions(dbPath string) error {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := privateDBFile(dbPath + suffix); err != nil {
+			return fmt.Errorf("secure database file %q: %w", filepath.Base(dbPath)+suffix, err)
+		}
+	}
+	return nil
+}
+
+// tightenSidecarPermissions re-restricts this store's WAL/SHM sidecars to 0600 mid-session.
+// tightenDBPermissions only runs on Open/Close, but SQLite creates -wal/-shm lazily on the
+// first write and legitimately re-creates them if they are removed; a sidecar that appears
+// (or is widened, e.g. by a backup tool or a permissive umask) after Open holds the same
+// plaintext credentials as the database and would stay group/other-readable until the next
+// restart. Callers run this after writing sensitive rows instead.
+//
+// On Unix this uses Lstat and changes the mode only on regular files. On Windows it
+// reapplies the owner-only DACL through a handle that rejects reparse points.
+func (s *Store) tightenSidecarPermissions() {
+	if s == nil || s.inMemory {
+		return
+	}
+	tightenSidecarPermissionsForPath(s.path)
+}
+
+func (s *Store) finishSensitiveWrite(err error) error {
+	if err == nil {
+		s.tightenSidecarPermissions()
+	}
+	return err
+}
+
+// tightenSidecarPermissionsForPath is the path-level half of tightenSidecarPermissions so
+// callers holding only a path (and the tests) can use it without a Store.
+func tightenSidecarPermissionsForPath(dbPath string) {
 	if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(dbPath, "file:") {
 		return
 	}
-	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"} {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			_ = os.Chmod(p, 0o600)
-		}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = privateDBFile(dbPath + suffix)
 	}
 }
 
-// DefaultDBPath returns the standard per-user database path for kankan.
 func DefaultDBPath() (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
 	}
 	appDir := filepath.Join(dir, "kankan")
-	if err := os.MkdirAll(appDir, 0o700); err != nil {
+	if err := privateDBDir(appDir); err != nil {
 		return "", err
 	}
-	_ = os.Chmod(appDir, 0o700)
 	return filepath.Join(appDir, "kankan.db"), nil
 }
 
@@ -89,34 +177,52 @@ func Open(dbPath string) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("empty db path")
 	}
-	dsn := dbPath
-	isFilePath := dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:")
-	if isFilePath {
-		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
-			return nil, fmt.Errorf("create db dir: %w", err)
-		}
-		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if strings.HasPrefix(dbPath, "file:") {
+		return nil, errors.New("database requires a filesystem path or :memory:")
+	}
+	inMem := dbPath == ":memory:"
+	if !inMem {
+		abs, err := filepath.Abs(dbPath)
 		if err != nil {
+			return nil, fmt.Errorf("resolve db path: %w", err)
+		}
+		dbPath = abs
+		if err := privateDBDir(filepath.Dir(dbPath)); err != nil {
+			return nil, fmt.Errorf("secure db dir: %w", err)
+		}
+		if err := tightenDBPermissions(dbPath); err != nil {
+			return nil, err
+		}
+		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err != nil && !errors.Is(err, os.ErrExist) {
 			return nil, fmt.Errorf("create db file: %w", err)
 		}
-		_ = f.Close()
-		tightenDBPermissions(dbPath)
+		if f != nil {
+			var modeErr error
+			if runtime.GOOS != "windows" {
+				modeErr = f.Chmod(0o600)
+			}
+			if err := errors.Join(modeErr, f.Close()); err != nil {
+				return nil, fmt.Errorf("secure new db file: %w", err)
+			}
+		}
 	}
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := sql.Open("sqlite3", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	// Single writer connection prevents SQLITE_BUSY under desktop concurrent refreshes.
 	db.SetMaxOpenConns(1)
 
-	inMem := dbPath == ":memory:"
 	s := &Store{db: db, path: dbPath, inMemory: inMem}
-	if err := s.init(inMem); err != nil {
+	initErr := s.init(inMem)
+	var permErr error
+	if !inMem {
+		permErr = tightenDBPermissions(dbPath)
+	}
+	if err := errors.Join(initErr, permErr); err != nil {
 		_ = db.Close()
 		return nil, err
-	}
-	if isFilePath {
-		tightenDBPermissions(dbPath)
 	}
 	return s, nil
 }
@@ -127,15 +233,22 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	if !s.inMemory {
-		// A checkpoint failure is not fatal: closing still returns the real close error below.
+	if s.inMemory {
+		return s.db.Close()
+	}
+	permErr := privateDBDir(filepath.Dir(s.path))
+	if permErr == nil {
+		permErr = tightenDBPermissions(s.path)
+	}
+	if permErr == nil {
+		// A checkpoint failure is not fatal if SQLite closes cleanly.
 		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
-	err := s.db.Close()
-	if !s.inMemory {
-		tightenDBPermissions(s.path)
+	closeErr := s.db.Close()
+	if permErr != nil {
+		return errors.Join(permErr, closeErr)
 	}
-	return err
+	return errors.Join(closeErr, tightenDBPermissions(s.path))
 }
 
 func (s *Store) init(inMemory bool) error {
@@ -368,9 +481,8 @@ func isSQLiteCorruptError(err error) bool {
 		strings.Contains(msg, "file is encrypted or is not a database")
 }
 
-// OpenOrRecover opens the SQLite store at path. If the existing file is corrupted or not
-// a valid SQLite database, it quarantines the file (along with -wal/-shm sidecars) to a
-// timestamped .corrupt backup and opens a fresh database, returning the backup path.
+// OpenOrRecover quarantines a corrupt SQLite database and its sidecars before
+// opening a fresh database. It returns the quarantined database path.
 func OpenOrRecover(path string) (*Store, string, error) {
 	st, err := Open(path)
 	if err == nil {
@@ -379,22 +491,70 @@ func OpenOrRecover(path string) (*Store, string, error) {
 	if path == "" || path == ":memory:" || !isSQLiteCorruptError(err) {
 		return nil, "", err
 	}
-	if _, statErr := os.Stat(path); statErr != nil {
-		return nil, "", err
+	backupPath, quarantineErr := quarantineDatabase(path)
+	if quarantineErr != nil {
+		return nil, backupPath, fmt.Errorf("quarantine corrupt db: %w (original: %w)", quarantineErr, err)
 	}
-	backupPath := fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102-150405"))
-	if renErr := os.Rename(path, backupPath); renErr != nil {
-		return nil, "", fmt.Errorf("quarantine corrupt db: %w (original: %w)", renErr, err)
-	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		_ = os.Rename(path+suffix, backupPath+suffix)
-	}
-	tightenDBPermissions(backupPath)
 	fresh, openErr := Open(path)
-	if openErr != nil {
-		return nil, backupPath, openErr
+	return fresh, backupPath, openErr
+}
+
+func quarantineDatabase(path string) (string, error) {
+	dir, err := os.MkdirTemp(filepath.Dir(path), filepath.Base(path)+".corrupt-*")
+	if err != nil {
+		return "", err
 	}
-	return fresh, backupPath, nil
+	backupPath := filepath.Join(dir, filepath.Base(path))
+	var moved []string
+	rollback := func(moveErr error) (string, error) {
+		var failures []error
+		for i := len(moved) - 1; i >= 0; i-- {
+			suffix := moved[i]
+			original := path + suffix
+			if _, err := os.Lstat(original); !errors.Is(err, os.ErrNotExist) {
+				failures = append(failures, fmt.Errorf("original path unavailable during quarantine rollback: %s", original))
+				continue
+			}
+			if err := renameQuarantinedFile(backupPath+suffix, original); err != nil {
+				failures = append(failures, fmt.Errorf("roll back quarantine of %s: %w", original, err))
+			}
+		}
+		if len(failures) != 0 {
+			return backupPath, errors.Join(moveErr, errors.Join(failures...))
+		}
+		_ = os.Remove(dir)
+		return "", moveErr
+	}
+
+	// Keep the database at its original path until every sidecar has moved.
+	sidecars := []string{"-wal", "-shm", "-journal"}
+	for _, suffix := range append(sidecars, "") {
+		info, err := os.Lstat(path + suffix)
+		if suffix != "" && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return rollback(err)
+		}
+		if !info.Mode().IsRegular() {
+			return rollback(fmt.Errorf("quarantine expected a regular file at %s", path+suffix))
+		}
+		if err := renameQuarantinedFile(path+suffix, backupPath+suffix); err != nil {
+			return rollback(err)
+		}
+		moved = append(moved, suffix)
+	}
+	for _, suffix := range sidecars {
+		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+			// A concurrent writer may have created a sidecar. Restore the database
+			// without replacing the new sidecar and stop recovery.
+			return rollback(fmt.Errorf("sidecar remains after quarantine: %s", path+suffix))
+		}
+	}
+	if err := tightenDBPermissions(backupPath); err != nil {
+		return rollback(err)
+	}
+	return backupPath, nil
 }
 
 // migrateFavoriteKeys transactionally canonicalizes any legacy favorite row whose SQL key
@@ -417,7 +577,13 @@ func (s *Store) migrateFavoriteKeys() (bool, error) {
 		seq       int
 		createdAt int64
 	}
-	rows, err := s.db.Query(`SELECT key, channel_json, seq, created_at FROM favorites ORDER BY key`)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT key, channel_json, seq, created_at FROM favorites ORDER BY key`)
 	if err != nil {
 		return false, fmt.Errorf("scan legacy favorites: %w", err)
 	}
@@ -461,21 +627,13 @@ func (s *Store) migrateFavoriteKeys() (bool, error) {
 	}
 	_ = rows.Close()
 
-	// Reserve every key that survives the migration, including the ones freed by moving rows:
-	// the update is two-phase (all deletes before all inserts), so a swapped legacy pair can
-	// safely target keys the other row releases.
-	occupant := make(map[string]*favMigrationRow, len(byKey))
-	for _, key := range order {
-		occupant[key] = byKey[key]
-	}
-	for _, key := range order {
-		if row := byKey[key]; row.newKey != "" && row.newKey != row.key {
-			delete(occupant, key)
-		}
-	}
-
-	canonical := true
-	var moves, refreshes, drops []*favMigrationRow
+	// Compute the actual movable/droppable set iteratively (fixed-point): a relocating row
+	// can vacate its current key only if its target is genuinely unoccupied (or itself
+	// vacated by a row that moves/drops), or if it deduplicates into an identical snapshot
+	// occupying its target. Any blocked row stays at its current key, which in turn blocks
+	// upstream rows targeting it (e.g. A->B, B->C with C occupied keeps both A and B intact).
+	leaving := make(map[string]bool, len(byKey))
+	var refreshes []*favMigrationRow
 	for _, key := range order {
 		row := byKey[key]
 		if row.newKey == "" {
@@ -486,32 +644,83 @@ func (s *Store) migrateFavoriteKeys() (bool, error) {
 			refreshes = append(refreshes, row)
 			continue
 		}
-		occ, taken := occupant[row.newKey]
-		if !taken {
-			occupant[row.newKey] = row
-			moves = append(moves, row)
+		leaving[key] = true
+	}
+
+	for {
+		changed := false
+		// Track the first leaving row claiming each vacated/free target key in deterministic order.
+		claimed := make(map[string]*favMigrationRow)
+		for _, key := range order {
+			if !leaving[key] {
+				continue
+			}
+			row := byKey[key]
+			target := row.newKey
+			if occ, exists := byKey[target]; exists && !leaving[target] {
+				// Target is held by a stationary or already-blocked row.
+				if occ.canonical != nil && favoriteChannelsEqual(occ.canonical, row.canonical) {
+					// Identical snapshot already owns target: this row can still drop.
+					continue
+				}
+				leaving[key] = false
+				changed = true
+				continue
+			}
+			if first, taken := claimed[target]; taken {
+				if first.canonical != nil && favoriteChannelsEqual(first.canonical, row.canonical) {
+					// Duplicate of the row moving into target: this row can still drop.
+					continue
+				}
+				leaving[key] = false
+				changed = true
+				continue
+			}
+			claimed[target] = row
+		}
+		if !changed {
+			break
+		}
+	}
+
+	canonical := true
+	var moves, drops []*favMigrationRow
+	claimed := make(map[string]*favMigrationRow)
+	for _, key := range order {
+		row := byKey[key]
+		if row.newKey == "" || row.newKey == row.key {
 			continue
 		}
-		if occ.canonical != nil && favoriteChannelsEqual(occ.canonical, row.canonical) {
-			// The same favorite was stored under two legacy keys; one canonical row is enough.
+		if !leaving[key] {
+			// Blocked by a distinct favorite occupying the canonical key (directly or via a chain).
+			canonical = false
+			continue
+		}
+		target := row.newKey
+		if occ, exists := byKey[target]; exists && !leaving[target] {
+			// Stationary identical occupant owns target; drop this duplicate legacy row.
+			if occ.canonical != nil && favoriteChannelsEqual(occ.canonical, row.canonical) {
+				drops = append(drops, row)
+				continue
+			}
+			canonical = false
+			continue
+		}
+		if _, taken := claimed[target]; taken {
+			// Another leaving row with an identical snapshot already moves into target.
 			drops = append(drops, row)
 			continue
 		}
-		// A different favorite owns the canonical key. Leave this row exactly as it is: two
-		// distinct snapshots must both survive a startup migration.
-		canonical = false
+		claimed[target] = row
+		moves = append(moves, row)
 	}
 	if len(moves) == 0 && len(refreshes) == 0 && len(drops) == 0 {
 		return canonical, nil
 	}
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-	// Two-phase update: delete all old keys first so swapped legacy keys (A->B, B->A)
-	// never delete a row inserted earlier in the same migration pass.
+	// Two-phase update: delete all vacated keys first so swapped legacy keys (A->B, B->A)
+	// and chains (A->B->C) never collide on insert. Plain INSERT fails and rolls back the
+	// transaction on any unexpected primary-key conflict instead of silently overwriting.
 	for _, row := range drops {
 		if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, row.key); err != nil {
 			return false, err
@@ -524,8 +733,7 @@ func (s *Store) migrateFavoriteKeys() (bool, error) {
 	}
 	for _, row := range moves {
 		if _, err := tx.Exec(
-			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET channel_json=excluded.channel_json`,
+			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)`,
 			row.newKey, row.chJSON, row.seq, row.createdAt,
 		); err != nil {
 			return false, err
@@ -808,6 +1016,8 @@ RETURNING rev;
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	// The committed WAL frames carry the source URL, Xtream credentials and headers.
+	s.tightenSidecarPermissions()
 	cfg.UpdatedAt = now
 	cfg.Rev = newRev
 	return newRev, nil
@@ -838,6 +1048,7 @@ func (s *Store) UpdateConfigLastPlay(configID string, ch model.Channel) error {
 	if err != nil {
 		return fmt.Errorf("update config last play %s: %w", id, err)
 	}
+	s.tightenSidecarPermissions()
 	n, err := res.RowsAffected()
 	if err != nil {
 		return err
@@ -918,6 +1129,10 @@ func (s *Store) SavePreparedConfigCASWithDeps(p *PreparedConfigSave, expectedRev
 		return 0, err
 	}
 
+	if expectedRev == math.MaxInt64 {
+		return 0, errors.New("config revision exhausted")
+	}
+
 	const q = `
 UPDATE configs SET
 	title=?,
@@ -943,47 +1158,72 @@ UPDATE configs SET
 	auto_refresh_preview=?,
 	no_preview=?,
 	hide_delay=?,
-	archive=?,
+	selected=CASE WHEN archive != 0 THEN 0 ELSE selected END,
 	invalid=?,
 	exp_date=?,
 	merge_source_ids_json=?,
 	proxy_id=?,
 	updated_at=?,
 	rev = rev + 1
-WHERE id = ? AND rev = ?;
+WHERE id = ? AND rev = ? RETURNING rev, archive;
 `
-	res, err := tx.Exec(q,
+	var nextRev int64
+	var archive bool
+	err = tx.QueryRow(q,
 		cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
 		p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
 		p.channelsJSON, p.catsJSON, p.banCatsJSON, p.categoryMapJSON, cfg.SelectedCategory,
 		cfg.ChannelCount, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
-		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
+		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Invalid),
 		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID,
 		cfg.UpdatedAt.Unix(),
 		cfg.ID, expectedRev,
-	)
+	).Scan(&nextRev, &archive)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrConfigConflict
+	}
 	if err != nil {
 		return 0, fmt.Errorf("save prepared config %s: %w", cfg.ID, err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if n == 0 {
-		return 0, ErrConfigConflict
-	}
-	nextRev := expectedRev + 1
 	if err := bumpConfigRevSeqTx(tx, nextRev); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	// Credential-bearing WAL frames were just committed; keep the sidecars owner-only
+	// even if something widened them after Open.
+	s.tightenSidecarPermissions()
 	cfg.Rev = nextRev
+	cfg.Archive = archive
+	if archive {
+		cfg.Selected = false
+	}
 	return nextRev, nil
 }
 
-// SavePreparedConfig atomically persists a pre-marshaled Config without overwriting an existing row's selected flag.
+// nextRankTx allocates an integer rank. Compact old ranks only when a legacy
+// store already has an out-of-range or non-integer value, preserving list order.
+func nextRankTx(tx *sql.Tx, table, tieOrder string) (int, error) {
+	var maxRank any
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), -1) FROM ` + table).Scan(&maxRank); err != nil {
+		return 0, err
+	}
+	if rank, ok := maxRank.(int64); ok && rank < math.MaxInt {
+		return int(max(-1, rank) + 1), nil
+	}
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&count); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`WITH ranks AS MATERIALIZED (
+		SELECT rowid, ROW_NUMBER() OVER (ORDER BY seq ASC, ` + tieOrder + `) - 1 AS rank FROM ` + table + `
+	) UPDATE ` + table + ` SET seq = (SELECT rank FROM ranks WHERE ranks.rowid = ` + table + `.rowid)`); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // SavePreparedConfig inserts or updates a pre-marshaled Config without changing the currently selected config.
 func (s *Store) SavePreparedConfig(p *PreparedConfigSave) error {
 	return s.SavePreparedConfigWithDeps(p, nil)
@@ -1013,8 +1253,8 @@ func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps m
 			return err
 		}
 		if exists == 0 {
-			var nextSeq int
-			if err := tx.QueryRow(`SELECT COALESCE(MAX(seq) + 1, 0) FROM configs`).Scan(&nextSeq); err != nil {
+			nextSeq, err := nextRankTx(tx, "configs", "created_at ASC, id ASC")
+			if err != nil {
 				return err
 			}
 			p.Config.Seq = nextSeq
@@ -1023,7 +1263,13 @@ func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps m
 	if err := execSaveConfig(tx, p, false); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// A config row carries the source URL, Xtream credentials and per-channel headers, so its
+	// WAL frames are credentials too.
+	s.tightenSidecarPermissions()
+	return nil
 }
 
 // SaveConfig inserts or updates a Config record without overwriting an existing row's selected flag.
@@ -1032,7 +1278,11 @@ func (s *Store) SaveConfig(cfg *model.Config) error {
 	if err != nil {
 		return err
 	}
-	return s.SavePreparedConfig(p)
+	if err := s.SavePreparedConfig(p); err != nil {
+		return err
+	}
+	// SavePreparedConfigWithDeps re-tightens the WAL/SHM sidecars after its commit.
+	return nil
 }
 
 func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) error {
@@ -1270,7 +1520,7 @@ FROM configs WHERE id = ?;
 // DeleteConfig removes a config by ID.
 func (s *Store) DeleteConfig(id string) error {
 	_, err := s.db.Exec(`DELETE FROM configs WHERE id = ?`, id)
-	return err
+	return s.finishSensitiveWrite(err)
 }
 
 // DeleteConfigAndReconcile atomically deletes a config and reconciles persisted selection
@@ -1291,7 +1541,7 @@ func (s *Store) DeleteConfigAndReconcile(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return "", err
 	}
 	return activeID, nil
@@ -1336,7 +1586,7 @@ func (s *Store) SetConfigArchiveAndReconcileWithRev(id string, archive bool) (st
 	if err != nil {
 		return "", 0, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return "", 0, err
 	}
 	return activeID, newRev, nil
@@ -1354,7 +1604,7 @@ func reconcileSelectionTx(tx *sql.Tx, allowFallback bool) (string, error) {
 	err := tx.QueryRow(`SELECT id FROM configs WHERE archive = 0 AND selected != 0 ORDER BY seq ASC, created_at ASC LIMIT 1`).Scan(&currentID)
 	if err == nil && currentID != "" {
 		// Enforce single selection invariant.
-		if _, err := tx.Exec(`UPDATE configs SET selected = CASE WHEN id = ? THEN 1 ELSE 0 END`, currentID); err != nil {
+		if err := setConfigSelectionTx(tx, currentID); err != nil {
 			return "", err
 		}
 		return currentID, nil
@@ -1373,7 +1623,7 @@ func reconcileSelectionTx(tx *sql.Tx, allowFallback bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(`UPDATE configs SET selected = CASE WHEN id = ? THEN 1 ELSE 0 END`, fallbackID); err != nil {
+	if err := setConfigSelectionTx(tx, fallbackID); err != nil {
 		return "", err
 	}
 	return fallbackID, nil
@@ -1413,20 +1663,26 @@ func (s *Store) SavePreparedAndSelectConfigWithDeps(p *PreparedConfigSave, expec
 			return err
 		}
 		if exists == 0 {
-			var nextSeq int
-			if err := tx.QueryRow(`SELECT COALESCE(MAX(seq) + 1, 0) FROM configs`).Scan(&nextSeq); err != nil {
+			nextSeq, err := nextRankTx(tx, "configs", "created_at ASC, id ASC")
+			if err != nil {
 				return err
 			}
 			p.Config.Seq = nextSeq
 		}
 	}
-	if _, err := tx.Exec(`UPDATE configs SET selected = 0`); err != nil {
+	if err := clearOtherConfigSelectionsTx(tx, p.Config.ID); err != nil {
 		return err
 	}
 	if err := execSaveConfig(tx, p, true); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// A config row carries the source URL, Xtream credentials and per-channel headers, so its
+	// WAL frames are credentials too.
+	s.tightenSidecarPermissions()
+	return nil
 }
 
 // SaveAndSelectConfig atomically saves cfg and marks it as the single selected config.
@@ -1455,29 +1711,42 @@ func (s *Store) SelectConfig(id string) error {
 	}
 	defer tx.Rollback()
 
-	if strings.TrimSpace(id) != "" {
-		var archive int
-		err := tx.QueryRow(`SELECT archive FROM configs WHERE id = ?`, id).Scan(&archive)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("配置不存在：%s", id)
-		}
-		if err != nil {
+	if strings.TrimSpace(id) == "" {
+		if _, err := tx.Exec(`UPDATE configs SET selected = 0 WHERE selected != 0`); err != nil {
 			return err
 		}
-		if archive != 0 {
-			return errors.New("已归档的配置不能应用")
-		}
+		return s.finishSensitiveWrite(tx.Commit())
 	}
 
-	if _, err := tx.Exec(`UPDATE configs SET selected = 0`); err != nil {
+	var archive int
+	err = tx.QueryRow(`SELECT archive FROM configs WHERE id = ?`, id).Scan(&archive)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("配置不存在：%s", id)
+	}
+	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(id) != "" {
-		if _, err := tx.Exec(`UPDATE configs SET selected = 1 WHERE id = ?`, id); err != nil {
-			return err
-		}
+	if archive != 0 {
+		return errors.New("已归档的配置不能应用")
 	}
-	return tx.Commit()
+
+	if err := setConfigSelectionTx(tx, id); err != nil {
+		return err
+	}
+	return s.finishSensitiveWrite(tx.Commit())
+}
+
+func clearOtherConfigSelectionsTx(tx *sql.Tx, id string) error {
+	_, err := tx.Exec(`UPDATE configs SET selected = 0 WHERE selected != 0 AND id IS NOT ?`, id)
+	return err
+}
+
+func setConfigSelectionTx(tx *sql.Tx, id string) error {
+	if err := clearOtherConfigSelectionsTx(tx, id); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE configs SET selected = 1 WHERE id = ? AND selected != 1`, id)
+	return err
 }
 
 // ListFavorites returns all saved standalone favorites ordered deterministically by seq ASC, created_at DESC, key ASC.
@@ -1500,10 +1769,12 @@ func (s *Store) ListFavorites() ([]model.Favorite, error) {
 		if fav.Channel == nil {
 			fav.Channel = model.Channel{}
 		}
-		// Enforce one canonical key & unique favorite-specific EntryID derived from current channel identity.
+		// The persisted key still addresses this row if legacy key migration failed.
 		canonicalKey := fav.Channel.RecomputeKey()
-		fav.Key = canonicalKey
-		fav.Channel[model.KeyEntryID] = canonicalKey
+		if s.favKeysCanonical && !s.restoredLegacyFavorites.Load() {
+			fav.Key = canonicalKey
+		}
+		fav.Channel[model.KeyEntryID] = fav.Key
 		fav.CreatedAt = time.Unix(created, 0)
 		out = append(out, fav)
 	}
@@ -1550,10 +1821,7 @@ func (s *Store) DeleteFavorites(keys []string) (int, error) {
 		}
 		deleted += int(n)
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return deleted, nil
+	return deleted, s.finishSensitiveWrite(tx.Commit())
 }
 
 // ToggleFavorite atomically adds or removes a channel snapshot from favorites.
@@ -1599,7 +1867,7 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 		matches[k] = struct{}{}
 		matchKeys = append(matchKeys, k)
 	}
-	if len(matchKeys) == 0 && !s.favKeysCanonical {
+	if len(matchKeys) == 0 && (!s.favKeysCanonical || s.restoredLegacyFavorites.Load()) {
 		rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
 		if err != nil {
 			return false, err
@@ -1628,7 +1896,7 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 				return false, err
 			}
 		}
-		if err := tx.Commit(); err != nil {
+		if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -1640,14 +1908,17 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 	// Append at the tail of the favorites order (APTV Ch. 3.3): seq is allocated from the
 	// current maximum inside this transaction, so the first favorite is 0 and every later one
 	// keeps a deterministic append order instead of colliding at 0.
+	seq, err := nextRankTx(tx, "favorites", "created_at DESC, key ASC")
+	if err != nil {
+		return false, err
+	}
 	if _, err := tx.Exec(
-		`INSERT INTO favorites (key, channel_json, seq, created_at)
-		 VALUES (?, ?, (SELECT COALESCE(MAX(seq), -1) + 1 FROM favorites), ?)`,
-		key, string(data), time.Now().Unix(),
+		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)`,
+		key, string(data), seq, time.Now().Unix(),
 	); err != nil {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1691,7 +1962,7 @@ func (s *Store) UpdateFavorite(oldKey string, fav model.Favorite) error {
 	); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // ErrFavoriteConflict indicates a favorite was modified or restored by another action after
@@ -1727,7 +1998,7 @@ func favoriteChannelsEqual(a, b model.Channel) bool {
 // matches the snapshot the editor started from, so a stale edit form can never overwrite a
 // row that a backup restore (or another edit) changed while it was open.
 //
-// originalKey names the row being edited (the canonical key ListFavorites returns). expected
+// originalKey names the row being edited (the row key ListFavorites returns). expected
 // must be the loaded snapshot: its channel is recanonicalized and compared field by field
 // against the stored channel, and Seq plus CreatedAt (when set) must match too. A missing
 // row returns ErrFavoriteNotFound; any snapshot mismatch returns ErrFavoriteConflict.
@@ -1814,7 +2085,7 @@ func (s *Store) UpdateFavoriteChecked(originalKey string, expected, updated mode
 	); err != nil {
 		return model.Favorite{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return model.Favorite{}, err
 	}
 
@@ -1924,7 +2195,7 @@ func (s *Store) MergeOrUpdateFavoriteChecked(originalKey string, expected, updat
 	); err != nil {
 		return model.Favorite{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return model.Favorite{}, err
 	}
 
@@ -1974,13 +2245,19 @@ func (s *Store) SetSetting(key, val string) error {
 		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
 		key, val,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	// kv_settings holds the settings blob with proxy credentials and API keys, so the write's
+	// WAL frames must not stay group/other-readable if the sidecar was widened mid-session.
+	s.tightenSidecarPermissions()
+	return nil
 }
 
 // DeleteSetting removes one key from kv_settings without touching other persisted keys.
 func (s *Store) DeleteSetting(key string) error {
 	_, err := s.db.Exec(`DELETE FROM kv_settings WHERE k = ?`, key)
-	return err
+	return s.finishSensitiveWrite(err)
 }
 
 // ResetSettings clears only kv_settings without touching configs or favorites. The internal
@@ -1988,7 +2265,7 @@ func (s *Store) DeleteSetting(key string) error {
 // write match a config revision issued earlier.
 func (s *Store) ResetSettings() error {
 	_, err := s.db.Exec(`DELETE FROM kv_settings WHERE k <> ?`, configRevSeqKey)
-	return err
+	return s.finishSensitiveWrite(err)
 }
 
 type rowScanner interface {

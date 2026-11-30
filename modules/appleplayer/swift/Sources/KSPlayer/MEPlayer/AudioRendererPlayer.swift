@@ -113,23 +113,24 @@ public class AudioRendererPlayer: AudioOutput {
 
     private func request() {
         while renderer.isReadyForMoreMediaData, !isPaused {
-            guard var render = renderSource?.getAudioOutputRender() else {
+            guard let render = renderSource?.getAudioOutputRender() else {
                 break
             }
+            guard render.numberOfSamples > 0 else { continue }
             var array = [render]
             let loopCount = Int32(render.audioFormat.sampleRate) / 20 / Int32(render.numberOfSamples) - 2
             if loopCount > 0 {
                 for _ in 0 ..< loopCount {
-                    if let render = renderSource?.getAudioOutputRender() {
-                        array.append(render)
-                    }
+                    guard let render = renderSource?.getAudioOutputRender() else { break }
+                    array.append(render)
                 }
             }
-            if array.count > 1 {
-                render = AudioFrame(array: array)
+            if array.count > 1, let merged = AudioFrame(array: array) {
+                array = [merged]
             }
-            if let sampleBuffer = render.toCMSampleBuffer() {
-                let channelCount = render.audioFormat.channelCount
+            for frame in array {
+                guard let sampleBuffer = frame.toCMSampleBuffer() else { continue }
+                let channelCount = frame.channelCount
                 renderer.audioTimePitchAlgorithm = channelCount > 2 ? .spectral : .timeDomain
                 renderer.enqueue(sampleBuffer)
                 #if !os(macOS)

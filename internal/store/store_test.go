@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func TestStoreConfigsFavoritesAndSettings(t *testing.T) {

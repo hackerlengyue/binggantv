@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // This file is the single authority for APTV Ch. 7.1 native playback policy:
@@ -33,11 +35,11 @@ const (
 	nativeRateMax     = 4.0
 	nativeRateDefault = 1.0
 
-	// MiniBufferSec is clamped into [0.2, 10.0]. A non-positive or NaN value
+	// MiniBufferSec is clamped into [0.2, 30.0]. A non-positive or NaN value
 	// means "not configured" and resolves to the standard live buffer, or to the
 	// shorter second-open buffer when the enhanced engine re-opens the stream.
 	nativeMiniBufferMin               = 0.2
-	nativeMiniBufferMax               = 10.0
+	nativeMiniBufferMax               = 30.0
 	nativeMiniBufferDefault           = 0.8
 	nativeMiniBufferDefaultSecondOpen = 0.5
 )
@@ -71,6 +73,9 @@ type NativeOpenConfig struct {
 	Referer   string
 	Headers   map[string]string
 
+	PreferredDPI          string
+	TimeoutSec            int
+	ForceAVSync           bool
 	HardwareDecode        bool
 	SecondOpen            bool
 	MiniBufferSec         float64
@@ -97,17 +102,19 @@ type NativeOpenConfig struct {
 // deterministic: a given NativeOpenConfig always yields the same request, and
 // invalid numeric inputs are clamped (or defaulted) rather than passed through.
 //
-// A nonzero audio delay also constrains the engine: 系统播放器 (AVPlayer) and
-// 自动 2 (AVPlayer first) have no audio-delay control, so the plan pins
-// KSPlayer, which applies the channel calibration and the HomePod advance.
+// A nonzero audio delay selects KSPlayer on macOS so the channel calibration
+// and HomePod advance survive initial engine selection and fallback.
 func PlanNativeOpenRequest(cfg NativeOpenConfig) BackendOpenRequest {
 	audioDelayMs := nativeAudioDelayMs(cfg.AudioOffsetMs, cfg.HomePodMode)
 	return BackendOpenRequest{
 		URL:                   cfg.PlayURL,
 		Engine:                nativeEngineForAudioDelay(nativeOpenEngine(cfg.DefaultPlayer, cfg.BackendKind), audioDelayMs),
-		UserAgent:             cfg.UserAgent,
-		Referer:               cfg.Referer,
+		UserAgent:             sanitizeNativeHeaderValue(cfg.UserAgent),
+		Referer:               sanitizeNativeHeaderValue(cfg.Referer),
 		Headers:               cloneNativeHeaders(cfg.Headers),
+		PreferredDPI:          cfg.PreferredDPI,
+		TimeoutSec:            cfg.TimeoutSec,
+		ForceAVSync:           cfg.ForceAVSync,
 		HardwareDecode:        cfg.HardwareDecode,
 		SecondOpen:            cfg.SecondOpen,
 		MiniBufferSec:         nativeMiniBufferSec(cfg.MiniBufferSec, cfg.SecondOpen),
@@ -135,17 +142,15 @@ func nativeOpenEngine(defaultPlayer, backendKind string) string {
 	return EnginePreferenceFromSetting(defaultPlayer)
 }
 
-// nativeEngineForAudioDelay keeps a nonzero audio offset on an engine that can
-// apply it. Full AVPlayer (系统播放器) exposes no audio-delay control, and
-// 自动 2 starts on it, so either choice would silently drop both the channel's
-// calibration and the HomePod advance. KSPlayer applies the delay; 自动 1 already
-// starts there, and libmpv has its own delay property.
+// nativeEngineForAudioDelay keeps a nonzero offset on an engine that can apply
+// it. Both Apple automatic modes can choose AVPlayer, which has no delay
+// control. libmpv has its own delay property.
 func nativeEngineForAudioDelay(engine string, audioDelayMs int) string {
 	if audioDelayMs == 0 {
 		return engine
 	}
 	switch engine {
-	case EngineAVPlayer, EngineAuto2:
+	case EngineAVPlayer, EngineAuto1, EngineAuto2:
 		return EngineKSPlayer
 	default:
 		return engine
@@ -197,15 +202,37 @@ func nativeClampValue(v, lo, hi, def float64) float64 {
 // cloneNativeHeaders copies the request headers so neither the config's map nor
 // the returned request can observe later edits of the other. An empty map is
 // normalized to nil, which every backend treats as "no extra headers".
+//
+// Every entry is also filtered before it reaches a native engine. The keys and
+// values come from a playlist and a portal, i.e. from whoever wrote the source
+// the user added, and the native engines hand them straight to FFmpeg/AVPlayer.
+// A malformed key or a value carrying CR/LF/NUL is a header-injection attempt,
+// and the framing/hop-by-hop headers below are owned by the HTTP stack, so an
+// upstream value must never be able to set them. Dropping the entry (rather than
+// forwarding a repaired one) keeps the rule total and easy to reason about.
 func cloneNativeHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(headers))
 	for k, v := range headers {
-		out[k] = v
+		if !httpguts.ValidHeaderFieldName(k) || isForbiddenFFmpegHeader(strings.ToLower(k)) {
+			continue
+		}
+		if value := sanitizeNativeHeaderValue(v); value != "" {
+			out[k] = value
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
+}
+
+// sanitizeNativeHeaderValue returns the validated value or an empty string.
+func sanitizeNativeHeaderValue(v string) string {
+	v, _ = sanitizeHeaderValue(v)
+	return v
 }
 
 // ShouldUseNativeBackend reports whether one stream load belongs on the

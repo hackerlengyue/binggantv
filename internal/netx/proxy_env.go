@@ -1,7 +1,6 @@
 package netx
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,7 +15,11 @@ import (
 func RedactProxyURL(raw string) string {
 	rest := raw
 	lead := 0
-	if i := strings.Index(rest, "://"); i >= 0 {
+	// Only a real RFC 3986 scheme may be skipped over. A schemeless address such as
+	// "alice:sec://ret@proxy.example:8080" carries the ':' of "alice:sec" before the
+	// "://", and treating that as a scheme delimiter would leave "sec://" outside the
+	// redacted userinfo and leak it.
+	if i := strings.Index(rest, "://"); i >= 0 && isURIScheme(rest[:i]) {
 		lead = i + 3
 		rest = rest[lead:]
 	}
@@ -29,6 +32,24 @@ func RedactProxyURL(raw string) string {
 		return raw[:lead] + "***" + raw[lead+at:]
 	}
 	return raw[:lead+colon] + ":***" + raw[lead+at:]
+}
+
+// isURIScheme reports whether s is an RFC 3986 scheme: an ASCII letter followed by ASCII
+// letters, digits, '+', '-' or '.'.
+func isURIScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // redactProxyURL masks the password of a proxy URL so a validation error never echoes it.
@@ -161,6 +182,9 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 			return &u, nil
 		})
 		bridge.SuppressInterimResponses = true
+		// The bridge is a local open relay unless it authenticates: any other
+		// process could otherwise ride the user's proxy through it.
+		bridge.EnableLocalAuth()
 		localProxy, bErr := bridge.Start()
 		if bErr != nil {
 			return nil, noop, fmt.Errorf("start local HTTPS proxy bridge: %w", bErr)
@@ -176,19 +200,22 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 		return out, func() { _ = bridge.Close() }, nil
 	case "socks5", "socks5h":
 		port, present, valid := proxyPort(pu.Host)
-		if !present {
-			return nil, noop, errors.New("SOCKS5 proxy URL requires an explicit port")
-		}
-		if !valid {
+		if present && !valid {
 			return nil, noop, fmt.Errorf("invalid SOCKS5 proxy port %q", port)
 		}
-		portInt, _ := strconv.Atoi(port)
+		portInt := 1080 // proxyTCPAddr's default for a portless socks5 URL
+		if present {
+			portInt, _ = strconv.Atoi(port)
+		}
 		user, pass := "", ""
 		if pu.User != nil {
 			user = pu.User.Username()
 			pass, _ = pu.User.Password()
 		}
 		bridge := NewSocksBridge(pu.Hostname(), uint16(portInt), user, pass)
+		// Same reasoning as the HTTPS bridge above: a loopback SOCKS5 bridge
+		// without credentials is a machine-wide open relay.
+		bridge.EnableLocalAuth()
 		localProxy, bErr := bridge.Start()
 		if bErr != nil {
 			return nil, noop, fmt.Errorf("start local SOCKS5 proxy bridge: %w", bErr)

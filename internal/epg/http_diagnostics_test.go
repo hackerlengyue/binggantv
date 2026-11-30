@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 
 	"github.com/klauspost/compress/gzip"
 )

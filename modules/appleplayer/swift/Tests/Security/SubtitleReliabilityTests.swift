@@ -1,0 +1,208 @@
+import Foundation
+import Libavformat
+import Testing
+@testable import KSPlayer
+
+struct SubtitleReliabilityTests {
+    @Test func truncatedASSStylePreservesAvailableFields() throws {
+        let source = """
+        [Script Info]
+        PlayResX: 640
+        PlayResY: 360
+        [V4+ Styles]
+        Format: Name, MarginL, Alignment, Fontname, Fontsize
+        Style:
+        Style: Default,25,7
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.000,0:00:02.000,Default,,0,0,0,,First, second
+        """
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data(source.utf8))
+        let part = try #require(subtitle.parts.first)
+        #expect(part.text?.string == "First, second")
+        #expect(part.textPosition?.leftMargin == 25)
+        #expect(part.textPosition?.verticalAlign == .top)
+    }
+
+    @Test(arguments: ["[Script Info]", "[Script Info]\r\nPlayResX: 640\r\n[V4+ Styles]\r\n  "])
+    func assHeaderWithoutFormatTerminates(_ source: String) throws {
+        let recognized = try completeWithinDeadline {
+            AssParse().canParse(scanner: Scanner(string: source))
+        }
+        #expect(!recognized)
+    }
+
+    @Test func assTruncatedDialogueCannotConsumeNextCue() {
+        let scanner = Scanner(string: """
+        Dialogue: 0,0:00:01.000
+        Dialogue: 0,0:00:02.000,0:00:03.000,Default,,0,0,0,,Valid cue
+        """)
+        let parts = AssParse().parse(scanner: scanner)
+        #expect(parts.map { $0.text?.string } == ["Valid cue"])
+        #expect(parts.map(\.start) == [2])
+    }
+
+    @Test(arguments: ["", "1\r\n"])
+    func srtCuesSurviveMissingIndicesAndTrailingCredits(_ firstIndex: String) throws {
+        let source = firstIndex + "00:00:01,125 --> 00:00:02,250\r\nFirst\r\nline\r\n\r\n"
+            + "00:00:03,000 --> 00:00:04,000\r\nSecond\r\n\r\nTranslated by volunteers"
+        let parts = try completeWithinDeadline {
+            let subtitle = KSSubtitle()
+            try subtitle.parse(data: Data(source.utf8))
+            return subtitle.parts
+        }
+        #expect(parts.map { $0.text?.string } == ["First\nline", "Second"])
+        #expect(parts.map(\.start) == [1.125, 3])
+        #expect(parts.map(\.end) == [2.250, 4])
+    }
+
+    @Test func webVTTCueAndTrailingMetadataTerminate() throws {
+        let source = "WEBVTT\n\ncue-id\n00:01.000 --> 00:02.000 align:start\nHello\n\nNOTE trailing metadata"
+        let parts = try completeWithinDeadline {
+            let subtitle = KSSubtitle()
+            try subtitle.parse(data: Data(source.utf8))
+            return subtitle.parts
+        }
+        #expect(parts.map { $0.text?.string } == ["Hello"])
+        #expect(parts.map(\.start) == [1])
+    }
+
+    @Test func parserThatDoesNotAdvanceTerminates() throws {
+        struct StalledParser: KSParseProtocol {
+            func canParse(scanner _: Scanner) -> Bool { true }
+            func parsePart(scanner _: Scanner) -> SubtitlePart? { nil }
+        }
+        let parts = try completeWithinDeadline {
+            StalledParser().parse(scanner: Scanner(string: "unrecognized input"))
+        }
+        #expect(parts.isEmpty)
+    }
+
+    @Test func concurrentASSParsesKeepStylesAndEventFormatsLocal() throws {
+        let mismatches = try completeWithinDeadline {
+            let lock = NSLock()
+            var mismatches: [Int] = []
+            DispatchQueue.concurrentPerform(iterations: 256) { index in
+                let position = index.isMultiple(of: 2) ? "Start, End" : "End, Start"
+                let times = index.isMultiple(of: 2) ? "0:00:01.000,0:00:02.000" : "0:00:02.000,0:00:01.000"
+                let source = """
+                [Script Info]
+                PlayResX: \(640 + index)
+                PlayResY: \(360 + index)
+                [V4+ Styles]
+                Format: Name, MarginL
+                Style: Default,\(index + 1)
+                [Events]
+                Format: Layer, \(position), Style, Text
+                Dialogue: 0,\(times),Default,cue \(index)
+                """
+                let subtitle = KSSubtitle()
+                do {
+                    try subtitle.parse(data: Data(source.utf8))
+                    if subtitle.parts.count == 1, let part = subtitle.parts.first,
+                       part.text?.string == "cue \(index)", part.textPosition?.leftMargin == CGFloat(index + 1),
+                       part.start == 1, part.end == 2
+                    {
+                        return
+                    }
+                } catch {}
+                lock.lock()
+                mismatches.append(index)
+                lock.unlock()
+            }
+            return mismatches
+        }
+        #expect(mismatches.isEmpty)
+    }
+
+    @Test func subtitleQueueEvictsWithoutAConsumer() throws {
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: KSOptions())
+        let queue = track.outputRenderQueue
+        defer { queue.shutdown() }
+        try completeWithinDeadline {
+            for timestamp in 0 ..< 4096 {
+                queue.push(frame(timestamp))
+            }
+        }
+        let oldestTimestamp: Int64 = 4096 - 256
+        #expect(queue.count == 256)
+        #expect(queue.maxCount == 256)
+        #expect(queue.peek()?.timestamp == oldestTimestamp)
+        queue.push(frame(8192)) { false }
+        #expect(queue.peek()?.timestamp == oldestTimestamp)
+    }
+
+    @Test func subtitleSearchClearsConsumedSlotsBeforeWraparound() throws {
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: KSOptions())
+        let queue = track.outputRenderQueue
+        defer { queue.shutdown() }
+        try completeWithinDeadline {
+            for timestamp in 0 ..< 256 {
+                queue.push(frame(timestamp))
+            }
+        }
+        #expect(queue.search { $0.timestamp == 254 }.map(\.timestamp) == [254])
+        #expect(queue.count == 1)
+        queue.push(frame(257))
+        queue.push(frame(256))
+        #expect(queue.pop()?.timestamp == 255)
+        #expect(queue.pop()?.timestamp == 256)
+        #expect(queue.pop()?.timestamp == 257)
+    }
+
+    @Test func immersivePlayerLookupFallsBackForMissingOrWrongClass() {
+        let options = KSOptions()
+        options.display = .vr
+        options.firstPlayerTypeOverride = KSAVPlayer.self
+        #expect(KSPlayerLayer.firstPlayerType(for: options, immersivePlayerClass: { nil }) == KSAVPlayer.self)
+        #expect(KSPlayerLayer.firstPlayerType(for: options, immersivePlayerClass: { NSObject.self }) == KSAVPlayer.self)
+        #expect(KSPlayerLayer.firstPlayerType(for: options, immersivePlayerClass: { KSMEPlayer.self }) == KSMEPlayer.self)
+        options.firstPlayerTypeOverride = nil
+        #expect(KSPlayerLayer.firstPlayerType(for: options, immersivePlayerClass: { nil }) == KSOptions.firstPlayerType)
+    }
+
+    @Test func subtitleDecoderContinuesAfterRejectedAndEmptyPackets() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+        let decoder = SubtitleDecode(assetTrack: track, options: KSOptions())
+        defer { decoder.shutdown() }
+
+        let packet = Packet()
+        packet.assetTrack = track
+        let core = try #require(packet.corePacket)
+        core.pointee.size = 1  // FFmpeg rejects a nonempty packet with nil data.
+        decoder.decodeFrame(from: packet) { _ in Issue.record("Unexpected output from a rejected packet") }
+        core.pointee.size = 0
+        decoder.decodeFrame(from: packet) { _ in Issue.record("Unexpected output from an empty packet") }
+
+        let payload = Array("decoded subtitle".utf8)
+        try #require(av_new_packet(core, Int32(payload.count)) == 0)
+        let data = try #require(core.pointee.data)
+        try payload.withUnsafeBufferPointer { bytes in
+            let start = try #require(bytes.baseAddress)
+            data.update(from: start, count: bytes.count)
+        }
+        var cues: [String?] = []
+        decoder.decodeFrame(from: packet) { result in
+            cues.append((try? result.get() as? SubtitleFrame)?.part.text?.string)
+        }
+        #expect(cues == ["decoded subtitle"])
+    }
+
+    private func frame(_ timestamp: Int) -> SubtitleFrame {
+        let frame = SubtitleFrame(part: SubtitlePart(0, 1, ""), timebase: .defaultValue)
+        frame.timestamp = Int64(timestamp)
+        return frame
+    }
+
+    private func completeWithinDeadline<T>(_ operation: @escaping () throws -> T) throws -> T {
+        var result: Result<T, Error>?
+        let work = DispatchWorkItem { result = Result(catching: operation) }
+        DispatchQueue.global().async(execute: work)
+        try #require(work.wait(timeout: .now() + 5) == .success, "Operation must finish without a consumer or further input")
+        return try #require(result).get()
+    }
+}

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/player"
+	"binggantv/internal/player"
 )
 
 func optionValues(t *testing.T, opts []option) map[string]string {
@@ -58,6 +58,9 @@ func TestMediaOptionsFullRequest(t *testing.T) {
 		UserAgent:       "VLC/3.0.20",
 		Referer:         "http://portal.test/",
 		Headers:         map[string]string{"X-Test": "a,b", "Cookie": "sid=42"},
+		PreferredDPI:    "高清优先",
+		TimeoutSec:      3,
+		ForceAVSync:     true,
 		HardwareDecode:  true,
 		SecondOpen:      true,
 		MiniBufferSec:   6,
@@ -80,6 +83,9 @@ func TestMediaOptionsFullRequest(t *testing.T) {
 		"referrer":               "http://portal.test/",
 		"http-header-fields":     `Cookie: sid=42,X-Test: a\,b`,
 		"rtsp-transport":         "tcp",
+		"hls-bitrate":            "max",
+		"network-timeout":        "3",
+		"video-sync":             "audio",
 		"cache-secs":             "6.000",
 		"demuxer-readahead-secs": "3.000",
 		"deinterlace":            "yes",
@@ -110,6 +116,8 @@ func TestMediaOptionsDefaults(t *testing.T) {
 		"referrer":               "",
 		"http-header-fields":     "",
 		"rtsp-transport":         "lavf",
+		"hls-bitrate":            "max",
+		"network-timeout":        "10",
 		"cache-secs":             "3.000",
 		"demuxer-readahead-secs": "3.000",
 		"deinterlace":            "no",
@@ -268,15 +276,16 @@ func TestHeaderFields(t *testing.T) {
 			want: "X-Keep: yes",
 		},
 		{
-			name: "invalid names dropped and CRLF sanitized",
+			name: "invalid names and values are dropped",
 			headers: map[string]string{
 				"Bad:Name":   "x",
 				"Bad Name":   "x",
 				" Bad\tName": "x",
-				"X-Ok":       "line1\r\nline2",
+				"X-CRLF":     "line1\r\nline2",
+				"X-NUL":      "line1\x00line2",
 				"X-Blank":    "   ",
 			},
-			want: "X-Ok: line1  line2",
+			want: "",
 		},
 		{
 			name:    "backslash escaped before comma",
@@ -563,6 +572,12 @@ func TestPlaybackState(t *testing.T) {
 		{
 			name:       "idle past the timeout fails",
 			flags:      playbackFlags{IdleActive: true, LoadElapsed: loadTimeout + time.Second},
+			wantState:  "failed",
+			wantFailed: true,
+		},
+		{
+			name:       "configured timeout expires during startup",
+			flags:      playbackFlags{CoreIdle: true, LoadElapsed: 3 * time.Second, LoadTimeout: 3 * time.Second},
 			wantState:  "failed",
 			wantFailed: true,
 		},

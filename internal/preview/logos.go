@@ -27,14 +27,24 @@ const (
 	maxDecodedLogoBytes int64 = 64 << 20
 )
 
+// logoEntry records one indexed logo asset together with the index of the
+// directory it was found in (0 = highest priority). The directory index is what
+// lets resolution tell a user-imported custom logo in a custom directory apart
+// from a lower-priority built-in asset, so a built-in `CCTV1-light.png` can
+// never shadow a higher-priority custom `cctv1.png`.
+type logoEntry struct {
+	path   string
+	dirIdx int
+}
+
 // LogoResolver resolves built-in channel logo PNGs by normalized channel name (APTV Ch. 13.5).
 // Supports both normal dark-friendly assets (`CCTV1.png`) and light-mode variants (`CCTV1-light.png`).
 type LogoResolver struct {
 	decodeMu sync.Mutex // serializes cold decodes of the same asset
 	mu       sync.RWMutex
-	normal   map[string]string // normalized key -> path
-	light    map[string]string // normalized key -> path (-light variant)
-	hashed   map[string]string // custom-logo hash stem ("h~...") -> path
+	normal   map[string]logoEntry // normalized key -> entry
+	light    map[string]logoEntry // normalized key -> entry (-light variant)
+	hashed   map[string]logoEntry // custom-logo hash stem ("h~...") -> entry
 	decoded  map[string]image.Image
 	// decodedBytes approximates the memory held by decoded, in RGBA bytes.
 	decodedBytes int64
@@ -63,7 +73,7 @@ type LogoResolver struct {
 // DefaultLogoDirs returns standard search paths for built-in channel logos.
 func DefaultLogoDirs() []string {
 	var dirs []string
-	if dir, err := DefaultCustomLogoDir(); err == nil && dir != "" {
+	if dir, err := customLogoDirFn(); err == nil && dir != "" {
 		dirs = append(dirs, dir)
 	}
 	if exe, err := executablePathFn(); err == nil {
@@ -77,15 +87,21 @@ func DefaultLogoDirs() []string {
 	return dirs
 }
 
+// customLogoDirFn resolves the highest-priority logo directory (the per-user
+// imported-logo dir). It is a package variable so tests can point DefaultLogoDirs
+// at a temp directory: the resolver's priority order puts a custom logo ahead of
+// the built-ins, and no test may read or write the real user profile.
+var customLogoDirFn = DefaultCustomLogoDir
+
 // NewLogoResolver creates a LogoResolver scanning dirs in priority order.
 func NewLogoResolver(dirs ...string) *LogoResolver {
 	if len(dirs) == 0 {
 		dirs = DefaultLogoDirs()
 	}
 	return &LogoResolver{
-		normal:   make(map[string]string),
-		light:    make(map[string]string),
-		hashed:   make(map[string]string),
+		normal:   make(map[string]logoEntry),
+		light:    make(map[string]logoEntry),
+		hashed:   make(map[string]logoEntry),
 		decoded:  make(map[string]image.Image),
 		lru:      list.New(),
 		lruIndex: make(map[string]*list.Element),
@@ -114,10 +130,10 @@ func (r *LogoResolver) Index() {
 
 // scanLocked rebuilds the normal/light filename indexes from r.dirs. Caller must hold r.mu.
 func (r *LogoResolver) scanLocked() {
-	normMap := make(map[string]string, 512)
-	lightMap := make(map[string]string, 128)
-	hashedMap := make(map[string]string, 8)
-	for _, dir := range r.dirs {
+	normMap := make(map[string]logoEntry, 512)
+	lightMap := make(map[string]logoEntry, 128)
+	hashedMap := make(map[string]logoEntry, 8)
+	for dirIdx, dir := range r.dirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
@@ -137,7 +153,7 @@ func (r *LogoResolver) scanLocked() {
 			// exact stem so two distinct channel names never collapse together.
 			if isCustomLogoHashStem(base) {
 				if _, exists := hashedMap[base]; !exists {
-					hashedMap[base] = full
+					hashedMap[base] = logoEntry{path: full, dirIdx: dirIdx}
 				}
 				continue
 			}
@@ -145,7 +161,7 @@ func (r *LogoResolver) scanLocked() {
 				key := NormalizeLogoKey(base[:len(base)-len("-light")])
 				if key != "" {
 					if _, exists := lightMap[key]; !exists {
-						lightMap[key] = full
+						lightMap[key] = logoEntry{path: full, dirIdx: dirIdx}
 					}
 				}
 				continue
@@ -153,7 +169,7 @@ func (r *LogoResolver) scanLocked() {
 			key := NormalizeLogoKey(base)
 			if key != "" {
 				if _, exists := normMap[key]; !exists {
-					normMap[key] = full
+					normMap[key] = logoEntry{path: full, dirIdx: dirIdx}
 				}
 			}
 		}
@@ -189,6 +205,17 @@ func (r *LogoResolver) Count() int {
 	return len(r.normal) + len(r.light) + len(r.hashed)
 }
 
+// CachedCount returns total indexed built-in logo assets without triggering or
+// blocking on an Index scan. Reports (0, false) before the index is published.
+func (r *LogoResolver) CachedCount() (int, bool) {
+	if r == nil || !r.indexed.Load() {
+		return 0, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.normal) + len(r.light) + len(r.hashed), true
+}
+
 // ResolvePath finds the best matching local logo PNG path for channelName.
 func (r *LogoResolver) ResolvePath(channelName string, lightTheme bool) string {
 	r.Index()
@@ -204,30 +231,16 @@ func (r *LogoResolver) ResolvePath(channelName string, lightTheme bool) string {
 // resolvePathLocked resolves an already-normalized channel key to its best
 // matching asset path without touching the filesystem. Caller must hold r.mu.
 func (r *LogoResolver) resolvePathLocked(key string, lightTheme bool) string {
-	stem := customLogoStem(key)
-	hashedStem := ""
-	lookupKey := stem
-	if isCustomLogoHashStem(stem) {
-		hashedStem = stem
-		lookupKey = key
+	// Directory priority applies across variants. Within a directory, the hash
+	// takes precedence over the plain name and light mode prefers the light asset.
+	best, found := r.normal[key]
+	if e, ok := r.hashed[customLogoStem(key)]; ok && (!found || e.dirIdx <= best.dirIdx) {
+		best, found = e, true
 	}
-	if lightTheme {
-		if p, ok := r.light[key]; ok {
-			return p
-		}
+	if e, ok := r.light[key]; ok && (!found || e.dirIdx < best.dirIdx || (lightTheme && e.dirIdx == best.dirIdx)) {
+		return e.path
 	}
-	if hashedStem != "" {
-		if p, ok := r.hashed[hashedStem]; ok {
-			return p
-		}
-	}
-	if p, ok := r.normal[lookupKey]; ok {
-		return p
-	}
-	if p, ok := r.light[key]; ok {
-		return p
-	}
-	return ""
+	return best.path
 }
 
 // GetCachedImage is the non-blocking render-path lookup: it resolves an
@@ -327,7 +340,7 @@ func decodeLogoAsset(path string) (image.Image, bool) {
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxLogoFileBytes {
 		return nil, false
 	}
-	f, err := os.Open(path)
+	f, err := openPreviewFile(path)
 	if err != nil {
 		return nil, false
 	}

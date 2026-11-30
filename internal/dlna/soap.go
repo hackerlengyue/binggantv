@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -97,20 +100,74 @@ func (f *SOAPFault) Error() string {
 	return fmt.Sprintf("UPnP error %d: %s", f.Code, f.Description)
 }
 
-// directLANClient reaches UPnP renderers on the local network. It deliberately
-// sets Proxy to nil instead of using http.DefaultClient, whose
-// ProxyFromEnvironment setting would route SOAP control and description
-// requests for LAN addresses through a system HTTP proxy and fail.
-var directLANClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy:               nil,
-		MaxIdleConnsPerHost: 16,
-		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-	},
+var remoteLANClient = NewLANHTTPClient()
+
+// Discovery keeps its own pool and can fetch explicitly selected loopback
+// descriptions. Resolved addresses still go through the LAN dial guard.
+var directLANClient = newLANHTTPClient(16, true)
+
+var (
+	errDisallowedLANHost = errors.New("UPnP HTTP target is not a LAN-reachable host")
+	errNoLANAddress      = errors.New("UPnP HTTP target has no LAN-reachable address")
+)
+
+type localSOAPHostKey struct{}
+
+// NewLANHTTPClient creates a pooled transport for discovered LAN renderers.
+// It bypasses environment proxies and filters DNS results at dial time.
+func NewLANHTTPClient() *http.Client {
+	return newLANHTTPClient(4, false)
 }
 
-// Client sends UPnP SOAP commands. The zero value uses a pooled direct-LAN
-// client that ignores proxy environment variables; set HTTPClient to override.
+func newLANHTTPClient(maxIdleConnsPerHost int, allowLoopbackLiteral bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 15 * time.Second}
+	return &http.Client{Transport: &http.Transport{
+		IdleConnTimeout:     30 * time.Second,
+		MaxIdleConnsPerHost: maxIdleConnsPerHost,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			localSOAPHost, _ := ctx.Value(localSOAPHostKey{}).(string)
+			ip, parseErr := netip.ParseAddr(host)
+			allowLocal := localSOAPHost == host || (allowLoopbackLiteral && ip.Unmap().IsLoopback())
+			if !dlnaHostAllowed(host, allowLocal) {
+				return nil, errDisallowedLANHost
+			}
+			if parseErr == nil {
+				return dialer.DialContext(ctx, network, address)
+			}
+			ctx, cancel := context.WithTimeout(ctx, dialer.Timeout)
+			defer cancel()
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			return dialLANIPs(ctx, network, port, ips, dialer.DialContext)
+		},
+	}}
+}
+
+func dialLANIPs(ctx context.Context, network, port string, ips []netip.Addr,
+	dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	lastErr := errNoLANAddress
+	for _, ip := range ips {
+		if !dlnaHostAllowed(ip.String(), false) {
+			continue
+		}
+		conn, err := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// Client sends UPnP SOAP commands. The zero value uses the dial-time checked
+// LAN transport. An explicit loopback IP can address a local receiver.
+// Set HTTPClient to supply a custom transport.
 type Client struct {
 	HTTPClient *http.Client
 }
@@ -329,11 +386,20 @@ func (c *Client) renderService(ctx context.Context, endpoint, serviceType, actio
 }
 
 func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXML string) (string, error) {
-	if _, err := parseHTTPURL(endpoint); err != nil {
+	controlURL, err := parseHTTPURL(endpoint)
+	if err != nil {
 		return "", fmt.Errorf("%s control URL: %w", action, err)
+	}
+	if !dlnaHostAllowed(controlURL.Hostname(), true) {
+		return "", fmt.Errorf("%s control URL is not a reachable host", action)
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
+	// A caller can explicitly control a local receiver. SSDP descriptions and
+	// redirects still reject loopback targets before issuing a request.
+	if ip, err := netip.ParseAddr(controlURL.Hostname()); err == nil && ip.Unmap().IsLoopback() {
+		ctx = context.WithValue(ctx, localSOAPHostKey{}, controlURL.Hostname())
+	}
 	body := BuildSOAPEnvelope(service, action, argumentXML)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -343,9 +409,12 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 	req.Header.Set("SOAPAction", `"`+service+"#"+action+`"`)
 	client := c.HTTPClient
 	if client == nil {
-		client = directLANClient
+		client = remoteLANClient
 	}
-	resp, err := client.Do(req)
+	checked := withDLNARedirectCheck(client, func(target *url.URL) bool {
+		return isHTTPURL(target) && dlnaHostAllowed(target.Hostname(), false)
+	})
+	resp, err := checked.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", action, err)
 	}

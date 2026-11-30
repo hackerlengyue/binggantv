@@ -6,14 +6,18 @@ package main
 // passes the current cue slice and playback position in.
 
 import (
+	"cmp"
+	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"kankan/internal/player"
-	"kankan/internal/subtitle"
+	"binggantv/internal/player"
+	"binggantv/internal/subtitle"
 )
 
 // subtitleTrackOffID is the backend track id that selects no embedded subtitle
@@ -245,4 +249,145 @@ func (b *nativeSubtitleBridge) Reset() {
 	b.idx = nil
 	b.first = nil
 	b.length = 0
+}
+
+// cueTranslationEnabled reports whether cue-based captions (an external
+// sidecar file or an extracted embedded track) are translated: always in the
+// bilingual AI mode, and in the plain track mode when Settings turned
+// translation on.
+func (a *app) cueTranslationEnabled() bool {
+	return a.player.subtitleMode == 3 || (a.player.subtitleMode == 1 && a.settings.enableSubTranslation)
+}
+
+// subtitleCueIndex returns the index of the cue p points into cues, or -1. A
+// binary search over Start narrows the candidates; an unsorted slice falls
+// back to a linear identity scan.
+func subtitleCueIndex(cues []subtitle.Cue, p *subtitle.Cue) int {
+	if p == nil || len(cues) == 0 {
+		return -1
+	}
+	lo := sort.Search(len(cues), func(i int) bool { return cues[i].Start >= p.Start })
+	for i := lo; i < len(cues) && cues[i].Start == p.Start; i++ {
+		if &cues[i] == p {
+			return i
+		}
+	}
+	for i := range cues {
+		if &cues[i] == p {
+			return i
+		}
+	}
+	return -1
+}
+
+// Embedded-track extraction emits one cue at a time. Publishing each cue as
+// its own UI dispatch repainted the player once per cue (thousands of times
+// for a feature-length track); the batcher coalesces them.
+const (
+	embeddedCueBatchInterval = 150 * time.Millisecond
+	embeddedCueBatchSize     = 32
+)
+
+// embeddedCueBatcher buffers extracted cues and publishes them in batches of
+// embeddedCueBatchSize, or embeddedCueBatchInterval after the first buffered
+// cue, whichever comes first. flush publishes the remainder (call it at EOF);
+// stop drops anything left and disarms the timer.
+type embeddedCueBatcher struct {
+	mu      sync.Mutex
+	pending []subtitle.Cue
+	timer   *time.Timer
+	stopped bool
+	publish func([]subtitle.Cue)
+}
+
+func newEmbeddedCueBatcher(publish func([]subtitle.Cue)) *embeddedCueBatcher {
+	return &embeddedCueBatcher{publish: publish}
+}
+
+func (b *embeddedCueBatcher) add(cue subtitle.Cue) {
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return
+	}
+	b.pending = append(b.pending, cue)
+	var batch []subtitle.Cue
+	if len(b.pending) >= embeddedCueBatchSize {
+		batch = b.takeLocked()
+	} else if b.timer == nil {
+		b.timer = time.AfterFunc(embeddedCueBatchInterval, b.flush)
+	}
+	b.mu.Unlock()
+	if len(batch) > 0 {
+		b.publish(batch)
+	}
+}
+
+func (b *embeddedCueBatcher) flush() {
+	b.mu.Lock()
+	var batch []subtitle.Cue
+	if !b.stopped {
+		batch = b.takeLocked()
+	}
+	b.mu.Unlock()
+	if len(batch) > 0 {
+		b.publish(batch)
+	}
+}
+
+func (b *embeddedCueBatcher) stop() {
+	b.mu.Lock()
+	b.stopped = true
+	b.pending = nil
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
+	b.mu.Unlock()
+}
+
+func (b *embeddedCueBatcher) takeLocked() []subtitle.Cue {
+	batch := b.pending
+	b.pending = nil
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
+	return batch
+}
+
+// mergeSortedCues inserts batch into the Start-sorted cues and returns the
+// sorted result. Extraction usually delivers in order, so the common case is
+// a plain append; an out-of-order batch (interleaved demuxing) is merged.
+func mergeSortedCues(cues, batch []subtitle.Cue) []subtitle.Cue {
+	if len(batch) == 0 {
+		return cues
+	}
+	slices.SortStableFunc(batch, func(x, y subtitle.Cue) int { return cmp.Compare(x.Start, y.Start) })
+	if len(cues) == 0 || cues[len(cues)-1].Start <= batch[0].Start {
+		return append(cues, batch...)
+	}
+	out := make([]subtitle.Cue, 0, len(cues)+len(batch))
+	i, j := 0, 0
+	for i < len(cues) && j < len(batch) {
+		if batch[j].Start < cues[i].Start {
+			out = append(out, batch[j])
+			j++
+		} else {
+			out = append(out, cues[i])
+			i++
+		}
+	}
+	out = append(out, cues[i:]...)
+	return append(out, batch[j:]...)
+}
+
+// applyEmbeddedCueBatch publishes one extraction batch on the UI thread,
+// rejecting batches from a superseded load or subtitle generation.
+func (a *app) applyEmbeddedCueBatch(reqID, subGen uint64, batch []subtitle.Cue) {
+	if a.player.loadReqID != reqID || a.player.subGen != subGen || len(batch) == 0 {
+		return
+	}
+	a.player.subCues = mergeSortedCues(a.player.subCues, batch)
+	a.player.subStatus = fmt.Sprintf(a.trPlayer("已载入内嵌字幕（%d 条）"), len(a.player.subCues))
 }

@@ -21,7 +21,7 @@ import (
 
 	"golang.org/x/net/http/httpguts"
 
-	"kankan/internal/netx"
+	"binggantv/internal/netx"
 )
 
 // CanonicalOrigin returns a normalized "scheme://host:port" origin string for HTTP(S) URLs,
@@ -118,7 +118,7 @@ func StripCredentialHeaders(headers map[string]string) map[string]string {
 // or bounces back after leaving the initial origin.
 func SameOriginClient(base *http.Client) *http.Client {
 	if base == nil {
-		base = DefaultHTTPClient(15 * time.Second)
+		base = DefaultHTTPClient(sourceRequestTimeout)
 	}
 	cp := *base
 	origCheck := base.CheckRedirect
@@ -173,28 +173,60 @@ func scrubURLError(err error) error {
 
 func redactURLForError(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u == nil {
+	if err != nil || u == nil || u.Opaque != "" {
 		return redactRawURLForError(raw)
 	}
 	u.User = nil
 	u.RawQuery = ""
 	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	if path := u.EscapedPath(); path != "" {
+		if masked := redactStreamPath(path); masked != path {
+			u.Path, _ = url.PathUnescape(masked)
+			u.RawPath = masked
+		}
+	}
 	return u.String()
 }
 
 // redactRawURLForError scrubs a URL that does not parse, without ever returning the
 // credential-bearing parts.
 func redactRawURLForError(raw string) string {
-	if i := strings.IndexByte(raw, '?'); i >= 0 {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
 		raw = raw[:i]
 	}
+	prefix, rest := "", raw
 	if i := strings.Index(raw, "://"); i >= 0 {
-		rest := raw[i+3:]
-		if at := strings.IndexByte(rest, '@'); at >= 0 {
-			raw = raw[:i+3] + rest[at+1:]
+		prefix, rest = raw[:i+3], raw[i+3:]
+	} else if strings.HasPrefix(raw, "//") {
+		prefix, rest = "//", raw[2:]
+	}
+	authority, path, hasPath := strings.Cut(rest, "/")
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if hasPath {
+		return prefix + authority + redactStreamPath("/"+path)
+	}
+	return prefix + authority
+}
+
+func redactStreamPath(path string) string {
+	segments := strings.Split(path, "/")
+	changed := false
+	for i := 1; i+2 < len(segments); i++ {
+		segment, _ := url.PathUnescape(segments[i])
+		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") {
+			segments[i+1], segments[i+2] = "REDACTED", "REDACTED"
+			changed = true
+			i += 2
 		}
 	}
-	return raw
+	if changed {
+		return strings.Join(segments, "/")
+	}
+	return path
 }
 
 func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
@@ -501,14 +533,229 @@ func (h *hopScopedProxyJar) Cookies(u *url.URL) []*http.Cookie {
 	return h.base.Cookies(u)
 }
 
-func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar) *http.Client {
+var errRestrictedMediaRedirect = errors.New("upstream media redirect to a restricted destination")
+
+// errRestrictedMediaDial reports a connection attempt whose resolved address is internal:
+// a public origin must not pivot the proxy onto loopback, RFC1918, link-local or cloud
+// metadata addresses through DNS.
+var errRestrictedMediaDial = errors.New("upstream media dial to a restricted destination")
+
+// publicPlaylistURIDisallowed reports whether a playlist served by a public origin may not
+// register absURL as a proxy target. It is the whole policy behind the manifest guard, so
+// the callback below and its regression test share one rule. isRestrictedMediaHost already
+// covers loopback names, cloud metadata hostnames and the IPv6 transition forms that embed
+// an internal IPv4 address.
+func publicPlaylistURIDisallowed(absURL string) bool {
+	u, err := url.Parse(absURL)
+	if err != nil || u == nil {
+		return true
+	}
+	host := u.Hostname()
+	if host == "" {
+		return true
+	}
+	return isRestrictedMediaHost(host)
+}
+
+// dialRestrictedMediaGuard verifies the entire DNS answer before dialing any address.
+// The dialer receives only verified IP literals, while http.Transport retains the
+// requested hostname for TLS verification and connection pooling.
+func dialRestrictedMediaGuard(
+	base func(context.Context, string, string) (net.Conn, error),
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error),
+) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if isRestrictedMediaHost(host) {
+			return nil, errRestrictedMediaDial
+		}
+		literal, err := netip.ParseAddr(host)
+		if err != nil {
+			literal = parseHostIP(normalizeHostName(host))
+		}
+		if literal.IsValid() {
+			if isRestrictedMediaAddr(literal.WithZone("")) {
+				return nil, errRestrictedMediaDial
+			}
+			return base(ctx, network, net.JoinHostPort(literal.String(), port))
+		}
+
+		family := "ip"
+		switch network {
+		case "tcp4":
+			family = "ip4"
+		case "tcp6":
+			family = "ip6"
+		}
+		resolved, err := lookupIP(ctx, family, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(resolved) == 0 {
+			return nil, errRestrictedMediaDial
+		}
+		for _, ip := range resolved {
+			if !ip.IsValid() || isRestrictedMediaAddr(ip.WithZone("")) {
+				return nil, errRestrictedMediaDial
+			}
+		}
+		for _, ip := range resolved {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var conn net.Conn
+			conn, err = base(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+		}
+		return nil, err
+	}
+}
+
+// restrictedDialTransport routes each request to the dial-guarded transport when it goes
+// directly to its origin, and to the untouched transport when a forward proxy is configured
+// for it. A forward proxy dials its own endpoint, so guarding that hop would reject a
+// deliberately configured loopback proxy that the user chose.
+type restrictedDialTransport struct {
+	policy  func(*http.Request) (*url.URL, error)
+	direct  http.RoundTripper
+	proxied http.RoundTripper
+	closers []func()
+}
+
+type selectedMediaProxyKey struct{}
+
+func (rt *restrictedDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.policy != nil {
+		proxy, err := rt.policy(req)
+		if err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
+		if proxy != nil {
+			ctx := context.WithValue(req.Context(), selectedMediaProxyKey{}, proxy)
+			return rt.proxied.RoundTrip(req.WithContext(ctx))
+		}
+	}
+	return rt.direct.RoundTrip(req)
+}
+
+func (rt *restrictedDialTransport) Unwrap() http.RoundTripper { return rt.proxied }
+
+func (rt *restrictedDialTransport) CloseIdleConnections() {
+	for _, closeIdle := range rt.closers {
+		closeIdle()
+	}
+}
+
+// WithRestrictedDialGuard copies client and clones its underlying *http.Transport
+// to limit direct connections to public addresses. Transport.Clone may initialize
+// the original transport's HTTP/2 defaults. Clients whose underlying transport
+// has no accessible dialer are returned as supplied.
+func WithRestrictedDialGuard(client *http.Client) *http.Client {
+	return withRestrictedDialGuard(client)
+}
+
+// IsRestrictedDialGuarded reports whether the client's transport already uses
+// the guard installed by WithRestrictedDialGuard, including under retry layers.
+func IsRestrictedDialGuarded(client *http.Client) bool {
+	if client == nil {
+		return false
+	}
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	for depth := 0; depth < 16; depth++ {
+		switch rt := transport.(type) {
+		case *restrictedDialTransport:
+			return rt != nil
+		case *retryingRoundTripper:
+			transport = rt.Unwrap()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// withRestrictedDialGuard returns a copy of client whose direct connections may only reach
+// public addresses. A client whose transport is not an *http.Transport (a custom round
+// tripper from a test or another caller) is returned unchanged, and has no dialer to guard.
+func withRestrictedDialGuard(client *http.Client) *http.Client {
+	if client == nil {
+		return client
+	}
+	// Already guarded: reuse the installed guard instead of unwrapping it. The guard's
+	// Unwrap exposes only the proxied half, whose Proxy policy always answers nil, so
+	// rebuilding from it would silently drop the caller's forward-proxy decision and
+	// clone two more transports on every wrap.
+	if IsRestrictedDialGuarded(client) {
+		cloned := *client
+		return &cloned
+	}
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	tr := BaseHTTPTransport(transport)
+	if tr == nil {
+		return client
+	}
+	direct := tr.Clone()
+	direct.Proxy = nil
+	baseDial := direct.DialContext
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	direct.DialContext = dialRestrictedMediaGuard(baseDial, net.DefaultResolver.LookupNetIP)
+	// Use the transport's TLS handshake so it verifies the original hostname on
+	// the socket opened by the guarded DialContext.
+	direct.DialTLSContext = nil
+	direct.DialTLS = nil
+	proxied := tr.Clone()
+	proxied.Proxy = func(req *http.Request) (*url.URL, error) {
+		proxy, _ := req.Context().Value(selectedMediaProxyKey{}).(*url.URL)
+		return proxy, nil
+	}
+	wrap := func(base *http.Transport) http.RoundTripper {
+		if retrying, ok := client.Transport.(*retryingRoundTripper); ok {
+			// Keep the AFRetrier policy on both connection setups.
+			clone := *retrying
+			clone.base = base
+			return &clone
+		}
+		return base
+	}
+	cloned := *client
+	cloned.Transport = &restrictedDialTransport{
+		policy:  tr.Proxy,
+		direct:  wrap(direct),
+		proxied: wrap(proxied),
+		closers: []func(){direct.CloseIdleConnections, proxied.CloseIdleConnections},
+	}
+	return &cloned
+}
+
+func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar, initial *url.URL) *http.Client {
 	cp := *base
 	origCheck := base.CheckRedirect
 	var leftOrigin atomic.Bool
 	if jar != nil {
 		cp.Jar = &hopScopedProxyJar{base: jar, leftOrigin: &leftOrigin}
 	}
+	initialRestricted := isRestrictedMediaHost(initial.Hostname())
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" ||
+			(!initialRestricted && isRestrictedMediaHost(req.URL.Hostname())) {
+			return errRestrictedMediaRedirect
+		}
 		if origCheck != nil {
 			if err := origCheck(req, via); err != nil {
 				return err
@@ -548,6 +795,76 @@ func rewriteLocalProxyPlaylist(text string, baseURL *url.URL, register func(absU
 	return RewriteProxyHLSPlaylist(text, baseURL, func(absURL, ext string) string {
 		return fmt.Sprintf("/p/%s%s", register(absURL), ext)
 	})
+}
+
+func rewriteSameOriginProxyPlaylist(text string, baseURL *url.URL, inherited HLSVariables, allowed *HLSProxyTargets, initialRestricted bool) (string, error) {
+	batch := allowed.NewBatch()
+	rewritten, err := RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, baseURL, inherited, MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars HLSVariables) (string, error) {
+		if !initialRestricted && publicPlaylistURIDisallowed(absURL) {
+			return "", ErrHLSDisallowedURI
+		}
+		token, err := batch.Register(absURL, vars)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("/p/%s%s", token, ext), nil
+	})
+	if err != nil {
+		batch.Abort()
+		return "", err
+	}
+	if err := batch.Commit(); err != nil {
+		batch.Abort()
+		return "", err
+	}
+	return rewritten, nil
+}
+
+const (
+	hlsProxyResponseHeaderTimeout = 20 * time.Second
+	hlsProxyTLSHandshakeTimeout   = 10 * time.Second
+)
+
+type hlsProxyHeaderDeadlines struct {
+	ResponseHeader time.Duration
+	TLSHandshake   time.Duration
+}
+
+// applyHLSSourceProxyHeaderDeadlines installs those deadlines on a copy of the
+// client's transport. The pooled transport is shared with every other caller of
+// the same proxy policy, so it must never be mutated: the copy is what the
+// caller then tracks for CloseIdleConnections. A round tripper with no accessible
+// *http.Transport (a test double, or another caller's custom stack) is left alone.
+func applyHLSSourceProxyHeaderDeadlines(client *http.Client, deadlines hlsProxyHeaderDeadlines) {
+	if client == nil {
+		return
+	}
+	rt := client.Transport
+	retrying, _ := rt.(*retryingRoundTripper)
+	if retrying != nil {
+		rt = retrying.Unwrap()
+	}
+	transport, ok := rt.(*http.Transport)
+	if !ok || transport == nil {
+		return
+	}
+	clone := transport.Clone()
+	if v := deadlines.ResponseHeader; v > 0 &&
+		(clone.ResponseHeaderTimeout <= 0 || clone.ResponseHeaderTimeout > v) {
+		clone.ResponseHeaderTimeout = v
+	}
+	if v := deadlines.TLSHandshake; v > 0 &&
+		(clone.TLSHandshakeTimeout <= 0 || clone.TLSHandshakeTimeout > v) {
+		clone.TLSHandshakeTimeout = v
+	}
+	if retrying != nil {
+		// Keep the AFRetrier policy on the replacement connection setup.
+		cloneRetrying := *retrying
+		cloneRetrying.base = clone
+		client.Transport = &cloneRetrying
+		return
+	}
+	client.Transport = clone
 }
 
 // SameOriginProxyOptions configures StartSameOriginHTTPProxyWithOptions.
@@ -598,6 +915,18 @@ func StartSameOriginHTTPProxyWithOptions(
 	rawURL string,
 	opts SameOriginProxyOptions,
 ) (localURL string, stop func(), err error) {
+	return startSameOriginHTTPProxy(ctx, rawURL, opts, hlsProxyHeaderDeadlines{
+		ResponseHeader: hlsProxyResponseHeaderTimeout,
+		TLSHandshake:   hlsProxyTLSHandshakeTimeout,
+	})
+}
+
+func startSameOriginHTTPProxy(
+	ctx context.Context,
+	rawURL string,
+	opts SameOriginProxyOptions,
+	deadlines hlsProxyHeaderDeadlines,
+) (localURL string, stop func(), err error) {
 	rawURL = strings.TrimSpace(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Hostname() == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
@@ -615,13 +944,13 @@ func StartSameOriginHTTPProxyWithOptions(
 	if err != nil {
 		return "", nil, err
 	}
-	baseClient.Timeout = 0 // Keep active media responses open until the subprocess or context stops.
-	blockingClient := HLSBlockingReloadClient(baseClient)
 	jar := newOriginScopedProxyJar()
 
 	hdrs := make(map[string]string, len(opts.Headers)+1)
 	for k, v := range opts.Headers {
-		hdrs[k] = v
+		if !strings.EqualFold(k, "Host") {
+			hdrs[k] = v
+		}
 	}
 	if r := strings.TrimSpace(opts.Referer); r != "" {
 		for k := range hdrs {
@@ -649,10 +978,23 @@ func StartSameOriginHTTPProxyWithOptions(
 	tcpAddr := ln.Addr().(*net.TCPAddr)
 	baseAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpAddr.Port))
 
+	sharedTransport := baseClient.Transport
+	baseClient.Timeout = 0 // Keep active media responses open until the subprocess or context stops.
+	// Ordinary media and blocking reloads use the same phase deadlines.
+	// Applying a reload minimum would widen a stricter transport deadline.
+	applyHLSSourceProxyHeaderDeadlines(baseClient, deadlines)
+	initialRestricted := isRestrictedMediaHost(parsed.Hostname())
+	if !initialRestricted {
+		baseClient = withRestrictedDialGuard(baseClient)
+	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	srvCtx, srvCancel := context.WithCancel(ctx)
+	// Handler requests inherit this context through srv.BaseContext, so cancelling it in
+	// closeProxy aborts every in-flight upstream fetch at once instead of leaving a
+	// stream body to finish reading from a hung CDN edge.
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if !strings.HasPrefix(req.URL.Path, "/p/") {
@@ -673,7 +1015,7 @@ func StartSameOriginHTTPProxyWithOptions(
 			http.Error(w, "forbidden target", http.StatusForbidden)
 			return
 		}
-		if srvCtx.Err() != nil {
+		if proxyCtx.Err() != nil {
 			http.Error(w, "proxy closed", http.StatusGone)
 			return
 		}
@@ -689,17 +1031,14 @@ func StartSameOriginHTTPProxyWithOptions(
 			if err != nil {
 				return nil, err
 			}
-			client := baseClient
-			if ForwardHLSDeliveryDirectives(upReq.URL, query) {
-				client = blockingClient
-			}
+			ForwardHLSDeliveryDirectives(upReq.URL, query)
 			ApplyHeaders(upReq, headers, ua)
 			if withoutRange {
 				upReq.Header.Del("Range")
 			} else if rng != "" {
 				upReq.Header.Set("Range", rng)
 			}
-			resp, err := sameOriginClientWithJar(client, jar).Do(upReq)
+			resp, err := sameOriginClientWithJar(baseClient, jar, parsed).Do(upReq)
 			if err == nil && resp.StatusCode == http.StatusOK {
 				if err = netx.DecodeGzipResponse(resp); err != nil {
 					resp.Body.Close()
@@ -710,7 +1049,13 @@ func StartSameOriginHTTPProxyWithOptions(
 		}
 		targetURL, err := url.Parse(target)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, "invalid upstream media URL", http.StatusBadGateway)
+			return
+		}
+		// Belt and braces for the playlist guard: nothing registered by a public origin may
+		// resolve to an internal destination, whichever path registered it.
+		if !initialRestricted && isRestrictedMediaHost(targetURL.Hostname()) {
+			http.Error(w, "forbidden target", http.StatusForbidden)
 			return
 		}
 		knownPlaylist := isKnownPlaylistPath(targetURL.Path)
@@ -723,7 +1068,7 @@ func StartSameOriginHTTPProxyWithOptions(
 			resp, err = fetch(withoutRange)
 		}
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
+			http.Error(w, "upstream media request failed", http.StatusBadGateway)
 			return
 		}
 		defer func() {
@@ -769,7 +1114,11 @@ func StartSameOriginHTTPProxyWithOptions(
 			if sErr == io.EOF {
 				sniffEOF = true
 			} else if sErr != nil {
-				http.Error(w, sErr.Error(), http.StatusBadGateway)
+				message := "upstream media read failed"
+				if errors.Is(sErr, io.ErrUnexpectedEOF) {
+					message = "unexpected EOF"
+				}
+				http.Error(w, message, http.StatusBadGateway)
 				return
 			}
 		}
@@ -779,7 +1128,7 @@ func StartSameOriginHTTPProxyWithOptions(
 				resp.Body.Close()
 				resp, err = fetch(true)
 				if err != nil {
-					http.Error(w, err.Error(), http.StatusBadGateway)
+					http.Error(w, "upstream media request failed", http.StatusBadGateway)
 					return
 				}
 				playlistRetried = true
@@ -797,53 +1146,41 @@ func StartSameOriginHTTPProxyWithOptions(
 			http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 			return
 		}
-		if isPlaylist && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" {
+		if isPlaylist && resp.StatusCode == http.StatusOK && (resp.Uncompressed || resp.Header.Get("Content-Encoding") == "") {
+			// Count the sniffed prefix and the decoded stream in one buffer. Read one
+			// extra byte to distinguish a full budget from an oversized playlist.
 			const maxPlaylistBytes = 8 << 20
-			var raw []byte
-			if sniffEOF {
-				raw = sniffed
-			} else {
+			var manifest strings.Builder
+			_, _ = manifest.Write(sniffed)
+			if !sniffEOF {
 				limit := int64(maxPlaylistBytes+1) - int64(len(sniffed))
-				rest, rErr := io.ReadAll(io.LimitReader(resp.Body, limit))
-				if rErr != nil {
-					http.Error(w, rErr.Error(), http.StatusBadGateway)
-					return
-				}
-				raw = append(sniffed, rest...)
-				if len(raw) > maxPlaylistBytes {
-					http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
+				if _, err := io.Copy(&manifest, io.LimitReader(resp.Body, limit)); err != nil {
+					http.Error(w, "upstream HLS playlist read failed", http.StatusBadGateway)
 					return
 				}
 			}
-			text := string(raw)
+			if manifest.Len() > maxPlaylistBytes {
+				http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
+				return
+			}
+			text := manifest.String()
 			hasPlaylistHeader := strings.Contains(text, "#EXTM3U")
-			if netx.LooksLikeHTML(raw) || (playlistRetried && !hasPlaylistHeader) {
+			sample := text[:min(len(text), netx.HTTPHTMLSampleSize)]
+			if netx.LooksLikeHTML([]byte(sample)) || (playlistRetried && !hasPlaylistHeader) {
 				http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 				return
 			}
 			if hasPlaylistHeader {
-				// Stage every rewritten URI of this response as one batch: the manifest either
-				// resolves completely or the proxy returns an error, so no segment URL handed
-				// to the player was already evicted by a later segment of the same manifest.
-				batch := allowed.NewBatch()
-				rewritten, rwErr := RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, resp.Request.URL, inherited, MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars HLSVariables) (string, error) {
-					token, regErr := batch.Register(absURL, vars)
-					if regErr != nil {
-						return "", regErr
-					}
-					return fmt.Sprintf("/p/%s%s", token, ext), nil
-				})
+				rewritten, rwErr := rewriteSameOriginProxyPlaylist(text, resp.Request.URL, inherited, &allowed, initialRestricted)
 				if rwErr != nil {
-					batch.Abort()
-					if errors.Is(rwErr, ErrHLSProxyBudgetExceeded) {
+					switch {
+					case errors.Is(rwErr, ErrHLSProxyBudgetExceeded):
 						http.Error(w, "upstream HLS playlist references too many segments", http.StatusBadGateway)
-						return
+					case errors.Is(rwErr, ErrHLSDisallowedURI):
+						http.Error(w, "upstream HLS playlist references a disallowed URI", http.StatusBadGateway)
+					default:
+						http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 					}
-					http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
-					return
-				}
-				if cErr := batch.Commit(); cErr != nil {
-					http.Error(w, "upstream HLS playlist references too many segments", http.StatusBadGateway)
 					return
 				}
 				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -857,7 +1194,7 @@ func StartSameOriginHTTPProxyWithOptions(
 				w.Header().Set("Content-Type", ct)
 			}
 			w.WriteHeader(resp.StatusCode)
-			_, _ = w.Write(raw)
+			_, _ = io.WriteString(w, text)
 			return
 		}
 
@@ -890,7 +1227,7 @@ func StartSameOriginHTTPProxyWithOptions(
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return srvCtx },
+		BaseContext:       func(net.Listener) context.Context { return proxyCtx },
 	}
 	go func() {
 		_ = srv.Serve(ln)
@@ -899,18 +1236,21 @@ func StartSameOriginHTTPProxyWithOptions(
 	var stopOnce sync.Once
 	closeProxy := func() {
 		stopOnce.Do(func() {
+			// Cancel first: every handler's request context, and therefore every
+			// upstream request it started, is released before the listener goes away.
+			proxyCancel()
 			_ = srv.Close()
 			_ = ln.Close()
 			allowed.Clear()
-			baseClient.CloseIdleConnections()
-			if blockingClient != baseClient {
-				blockingClient.CloseIdleConnections()
+			// The pool is shared with other clients.
+			if baseClient.Transport != sharedTransport {
+				baseClient.CloseIdleConnections()
 			}
 		})
 	}
-	context.AfterFunc(srvCtx, closeProxy)
+	stopOnParentCancel := context.AfterFunc(ctx, closeProxy)
 	stopFn := func() {
-		srvCancel()
+		stopOnParentCancel()
 		closeProxy()
 	}
 

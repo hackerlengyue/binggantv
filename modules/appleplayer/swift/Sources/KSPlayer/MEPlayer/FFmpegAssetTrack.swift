@@ -15,6 +15,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public var name: String = ""
     public private(set) var languageCode: String?
     public var nominalFrameRate: Float = 0
+    var sourceFrameRate: Float?
     /// hasMeasuredFrameRate is false when the container declared no frame rate
     /// (avg_frame_rate 0/0). nominalFrameRate then carries the 24 fps pacing
     /// guess the decoder needs, but telemetry reports 0 so the app can keep
@@ -57,12 +58,10 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             description += ", \(audioDescriptor.sampleRate)Hz"
             description += ", \(audioDescriptor.channel.description)"
         }
-        if let formatDescription {
-            if mediaType == .video {
-                let naturalSize = formatDescription.naturalSize
-                description += ", \(Int(naturalSize.width))x\(Int(naturalSize.height))"
-                description += String(format: ", %.2f fps", nominalFrameRate)
-            }
+        if mediaType == .video {
+            let size = naturalSize
+            description += ", \(Int(size.width))x\(Int(size.height))"
+            description += String(format: ", %.2f fps", nominalFrameRate)
         }
         if bitRate > 0 {
             description += ", \(bitRate.kmFormatted)bps"
@@ -100,7 +99,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             nominalFrameRate = max(Float(codecpar.sample_rate / frameSize), 48)
         } else {
             if stream.pointee.duration > 0, stream.pointee.nb_frames > 0, stream.pointee.nb_frames != stream.pointee.duration {
-                nominalFrameRate = Float(stream.pointee.nb_frames) * Float(timebase.den) / Float(stream.pointee.duration) * Float(timebase.num)
+                nominalFrameRate = Float(stream.pointee.nb_frames) * Float(timebase.den) / (Float(stream.pointee.duration) * Float(timebase.num))
                 hasMeasuredFrameRate = nominalFrameRate > 0
             } else if avgFrameRate.den > 0, avgFrameRate.num > 0 {
                 nominalFrameRate = Float(avgFrameRate.num) / Float(avgFrameRate.den)
@@ -190,15 +189,14 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             var extradataSize = Int32(0)
             var extradata = codecpar.extradata
             let atomsData: Data?
-            if let extradata {
+            if let extradata, codecpar.extradata_size > 0 {
                 extradataSize = codecpar.extradata_size
-                if extradataSize >= 5, extradata[4] == 0xFE {
-                    extradata[4] = 0xFF
-                    isConvertNALSize = true
-                } else {
-                    isConvertNALSize = false
+                var atoms = Data(bytes: extradata, count: Int(extradataSize))
+                isConvertNALSize = codecpar.codec_id == AV_CODEC_ID_H264 && atoms.count >= 5 && atoms[0] == 1 && atoms[4] == 0xFE
+                if isConvertNALSize {
+                    atoms[4] = 0xFF
                 }
-                atomsData = Data(bytes: extradata, count: Int(extradataSize))
+                atomsData = atoms
             } else {
                 if codecType.rawValue == kCMVideoCodecType_VP9 {
                     // ff_videotoolbox_vpcc_extradata_create
@@ -209,6 +207,11 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
                     ff_isom_write_vpcc(nil, ioContext, nil, 0, &self.codecpar)
                     extradataSize = avio_close_dyn_buf(ioContext, &extradata)
                     guard let extradata else {
+                        return nil
+                    }
+                    // avio_close_dyn_buf hands ownership of the buffer to us.
+                    defer { av_free(extradata) }
+                    guard extradataSize >= 0 else {
                         return nil
                     }
                     var data = Data()
@@ -222,12 +225,12 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
                 isConvertNALSize = false
             }
             let format = AVPixelFormat(rawValue: codecpar.format)
-            bitDepth = format.bitDepth
-            let fullRange = codecpar.color_range == AVCOL_RANGE_JPEG
+            bitDepth = max(format.bitDepth, codecpar.bits_per_raw_sample)
+            let fullRange = format.isFullRange(codecpar.color_range)
             let dic: NSMutableDictionary = [
                 kCVImageBufferChromaLocationBottomFieldKey: kCVImageBufferChromaLocation_Left,
                 kCVImageBufferChromaLocationTopFieldKey: kCVImageBufferChromaLocation_Left,
-                kCMFormatDescriptionExtension_Depth: format.bitDepth * Int32(format.planeCount),
+                kCMFormatDescriptionExtension_Depth: bitDepth * Int32(format.planeCount),
                 kCMFormatDescriptionExtension_FullRangeVideo: fullRange,
                 codecType.rawValue == kCMVideoCodecType_HEVC ? "EnableHardwareAcceleratedVideoDecoder" : "RequireHardwareAcceleratedVideoDecoder": true,
             ]
@@ -237,9 +240,15 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             }
             dic[kCVPixelBufferPixelFormatTypeKey] = format.osType(fullRange: fullRange)
             dic[kCVImageBufferPixelAspectRatioKey] = sar.aspectRatio
-            dic[kCVImageBufferColorPrimariesKey] = codecpar.color_primaries.colorPrimaries as String?
-            dic[kCVImageBufferTransferFunctionKey] = codecpar.color_trc.transferFunction as String?
-            dic[kCVImageBufferYCbCrMatrixKey] = codecpar.color_space.ycbcrMatrix as String?
+            let transferFunction = codecpar.color_trc.resolvedTransferFunction(
+                primaries: codecpar.color_primaries, space: codecpar.color_space, bitDepth: bitDepth
+            )
+            let inferredHLG = codecpar.color_trc != AVCOL_TRC_ARIB_STD_B67 && transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG
+            let primaries = inferredHLG ? kCVImageBufferColorPrimaries_ITU_R_2020 : codecpar.color_primaries.colorPrimaries
+            let matrix = inferredHLG ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : codecpar.color_space.ycbcrMatrix
+            dic[kCVImageBufferColorPrimariesKey] = primaries as String?
+            dic[kCVImageBufferTransferFunctionKey] = transferFunction as String?
+            dic[kCVImageBufferYCbCrMatrixKey] = matrix as String?
             // swiftlint:disable line_length
             _ = CMVideoFormatDescriptionCreate(allocator: kCFAllocatorDefault, codecType: codecType.rawValue, width: codecpar.width, height: codecpar.height, extensions: dic, formatDescriptionOut: &formatDescriptionOut)
             // swiftlint:enable line_length
@@ -265,8 +274,17 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         trackID = 0
     }
 
-    func createContext(options: KSOptions) throws -> UnsafeMutablePointer<AVCodecContext> {
-        try codecpar.createContext(options: options)
+    public var naturalSize: CGSize {
+        if let formatDescription {
+            return formatDescription.naturalSize
+        }
+        let sar = codecpar.sample_aspect_ratio.size
+        return CGSize(width: CGFloat(codecpar.width), height: CGFloat(codecpar.height) * sar.height / sar.width)
+    }
+
+    func createContext(options: KSOptions, hardwareDecode: Bool? = nil) throws -> UnsafeMutablePointer<AVCodecContext> {
+        var parameters = codecpar
+        return try parameters.createContext(options: options, hardwareDecode: hardwareDecode)
     }
 
     public var isEnabled: Bool {
@@ -286,6 +304,6 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
 extension FFmpegAssetTrack {
     var pixelFormatType: OSType? {
         let format = AVPixelFormat(codecpar.format)
-        return format.osType(fullRange: formatDescription?.fullRangeVideo ?? false)
+        return format.osType(fullRange: formatDescription?.fullRangeVideo ?? format.isFullRange(codecpar.color_range))
     }
 }

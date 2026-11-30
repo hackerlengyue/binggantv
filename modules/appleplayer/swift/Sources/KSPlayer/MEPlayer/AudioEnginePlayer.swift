@@ -7,6 +7,7 @@
 
 import AVFoundation
 import CoreAudio
+import os
 
 public protocol AudioOutput: FrameOutput {
     var playbackRate: Float { get set }
@@ -104,65 +105,106 @@ public class AudioEnginePlayer: AudioOutput {
     public let engine = AVAudioEngine()
     private var sourceNode: AVAudioSourceNode?
     private var sourceNodeAudioFormat: AVAudioFormat?
-
+    private var renderNotifyRegistration: (outputNode: AVAudioOutputNode, unit: AudioUnit)?
+    /// Guarded by `engineLock`: bounded retry while the hardware output format is
+    /// transiently invalid (AirPods / HDMI / HomePod route switches report 0 Hz / 0 ch).
+    private var pendingOutputRebuild: DispatchWorkItem?
+    private var outputRebuildAttempts = 0
+    private var outputRebuildGeneration: UInt64 = 0
+    private static let maxOutputRebuildAttempts = 5
+    private static let outputRebuildRetryDelay: TimeInterval = 0.2
 //    private let reverb = AVAudioUnitReverb()
 //    private let nbandEQ = AVAudioUnitEQ()
 //    private let distortion = AVAudioUnitDistortion()
 //    private let delay = AVAudioUnitDelay()
     private let timePitch = AVAudioUnitTimePitch()
-    private var sampleSize = UInt32(MemoryLayout<Float>.size)
-    private var currentRenderReadOffset = UInt32(0)
-    private var outputLatency = TimeInterval(0)
-    public weak var renderSource: OutputRenderSourceDelegate?
-    private var currentRender: AudioFrame? {
-        didSet {
-            if currentRender == nil {
-                currentRenderReadOffset = 0
-            }
-        }
+    private let renderState = AudioEngineRenderState()
+    private let engineLock = NSLock()
+    private var desiredVolume: Float = 1.0
+    private var isPlayingDesired = false
+    private var configurationChangeObserver: NSObjectProtocol?
+    public var renderSource: OutputRenderSourceDelegate? {
+        get { renderState.renderSource }
+        set { renderState.renderSource = newValue }
     }
 
     public var playbackRate: Float {
         get {
-            timePitch.rate
+            engineLock.withLock { timePitch.rate }
         }
         set {
-            timePitch.rate = min(32, max(1 / 32, newValue))
+            engineLock.lock()
+            defer { engineLock.unlock() }
+            let clamped = min(32, max(1 / 32, newValue))
+            timePitch.rate = clamped
+            timePitch.bypass = abs(clamped - 1.0) < 0.001
+            refreshOutputLatency()
         }
     }
 
     public var volume: Float {
         get {
-            sourceNode?.volume ?? 1
+            engineLock.withLock { sourceNode?.volume ?? desiredVolume }
         }
         set {
+            engineLock.lock()
+            defer { engineLock.unlock() }
+            desiredVolume = newValue
             sourceNode?.volume = newValue
         }
     }
 
     public var isMuted: Bool {
         get {
-            engine.mainMixerNode.outputVolume == 0.0
+            engineLock.withLock { engine.mainMixerNode.outputVolume == 0.0 }
         }
         set {
-            engine.mainMixerNode.outputVolume = newValue ? 0.0 : 1.0
+            engineLock.withLock { engine.mainMixerNode.outputVolume = newValue ? 0.0 : 1.0 }
         }
     }
 
     public required init() {
         engine.attach(timePitch)
-        if let audioUnit = engine.outputNode.audioUnit {
-            addRenderNotify(audioUnit: audioUnit)
+        timePitch.bypass = abs(timePitch.rate - 1.0) < 0.001
+        addRenderNotify(outputNode: engine.outputNode)
+        renderState.updateLatency(currentOutputLatency())
+        renderState.prepareAudioFormat = { [weak self] format in
+            guard let self else { return }
+            self.prepare(audioFormat: format)
+            self.renderState.finishPreparingFormat()
         }
-        #if !os(macOS)
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
+        #if os(macOS)
+        configurationChangeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                self?.rebuildAfterOutputFormatChange()
+            }
+        }
         #endif
     }
 
-    public func prepare(audioFormat: AVAudioFormat) {
-        if sourceNodeAudioFormat == audioFormat {
-            return
+    deinit {
+        if let configurationChangeObserver {
+            NotificationCenter.default.removeObserver(configurationChangeObserver)
         }
+        shutdown()
+    }
+
+    public func shutdown() {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard renderState.beginShutdown() else { return }
+        pendingOutputRebuild?.cancel()
+        pendingOutputRebuild = nil
+        isPlayingDesired = false
+        removeRenderNotify()
+        engine.stop()
+        engine.reset()
+    }
+
+    public func prepare(audioFormat: AVAudioFormat) {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !renderState.shuttingDown, sourceNodeAudioFormat != audioFormat else { return }
         sourceNodeAudioFormat = audioFormat
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
@@ -172,35 +214,118 @@ public class AudioEnginePlayer: AudioOutput {
         if let channelLayout = audioFormat.channelLayout {
             KSLog("[audio] outputFormat channelLayout \(channelLayout.channelDescriptions)")
         }
-        let isRunning = engine.isRunning
         engine.stop()
         engine.reset()
-        sourceNode = AVAudioSourceNode(format: audioFormat) { [weak self] _, timestamp, frameCount, audioBufferList in
-            if timestamp.pointee.mSampleTime == 0 {
+        if let oldSourceNode = sourceNode {
+            engine.detach(oldSourceNode)
+            sourceNode = nil
+        }
+        let newSourceNode = AVAudioSourceNode(format: audioFormat) { [renderState] isSilence, timestamp, frameCount, audioBufferList in
+            let ioData = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard timestamp.pointee.mSampleTime != 0 else {
+                // Never hand stale buffer contents to CoreAudio: emit explicit silence.
+                AudioEnginePlayer.fillSilence(ioData)
+                isSilence.pointee = true
                 return noErr
             }
-            self?.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer(audioBufferList), numberOfFrames: frameCount)
+            if !renderState.audioPlayerShouldInputData(ioData: ioData, numberOfFrames: frameCount) {
+                isSilence.pointee = true
+            }
             return noErr
         }
-        guard let sourceNode else {
+        newSourceNode.volume = desiredVolume
+        sourceNode = newSourceNode
+        KSLog("[audio] new sourceNode inputFormat: \(newSourceNode.inputFormat(forBus: 0))")
+        renderState.setFormat(audioFormat)
+        engine.attach(newSourceNode)
+        timePitch.bypass = abs(timePitch.rate - 1.0) < 0.001
+        rebuildOutputGraph()
+    }
+
+    /// Do not connect or start the graph while the route reports 0 Hz or 0 channels.
+    private func connectMainMixerToOutput(fallbackFormat: AVAudioFormat?) -> Bool {
+        let outputNode = engine.outputNode
+        let outputFormat = outputNode.outputFormat(forBus: 0)
+        guard outputFormat.sampleRate > 0, outputFormat.channelCount > 0 else { return false }
+        let connectionFormat: AVAudioFormat
+        if let fallbackFormat, fallbackFormat.channelCount > 2, fallbackFormat.sampleRate == outputFormat.sampleRate {
+            connectionFormat = fallbackFormat
+        } else {
+            connectionFormat = outputFormat
+        }
+        engine.connect(engine.mainMixerNode, to: outputNode, format: connectionFormat)
+        return true
+    }
+
+    private func scheduleOutputRebuild() {
+        guard pendingOutputRebuild == nil,
+              outputRebuildAttempts < AudioEnginePlayer.maxOutputRebuildAttempts
+        else { return }
+        outputRebuildAttempts += 1
+        outputRebuildGeneration &+= 1
+        let generation = outputRebuildGeneration
+        let work = DispatchWorkItem { [weak self] in
+            self?.rebuildAfterOutputFormatChange(retryGeneration: generation)
+        }
+        pendingOutputRebuild = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + AudioEnginePlayer.outputRebuildRetryDelay, execute: work)
+    }
+
+    private func rebuildAfterOutputFormatChange(retryGeneration: UInt64? = nil) {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !renderState.shuttingDown else { return }
+        if let retryGeneration {
+            guard pendingOutputRebuild != nil, outputRebuildGeneration == retryGeneration else { return }
+            pendingOutputRebuild = nil
+        }
+        engine.stop()
+        engine.reset()
+        rebuildOutputGraph()
+    }
+
+    private func rebuildOutputGraph() {
+        let outputNode = engine.outputNode
+        if renderNotifyRegistration?.unit != outputNode.audioUnit {
+            removeRenderNotify()
+            addRenderNotify(outputNode: outputNode)
+        }
+        guard connectMainMixerToOutput(fallbackFormat: sourceNodeAudioFormat) else {
+            scheduleOutputRebuild()
             return
         }
-        KSLog("[audio] new sourceNode inputFormat: \(sourceNode.inputFormat(forBus: 0))")
-        sampleSize = audioFormat.sampleSize
-        engine.attach(sourceNode)
-        var nodes: [AVAudioNode] = [sourceNode]
-        nodes.append(contentsOf: audioNodes())
-        if audioFormat.channelCount > 2 {
-            nodes.append(engine.outputNode)
+        pendingOutputRebuild?.cancel()
+        pendingOutputRebuild = nil
+        outputRebuildAttempts = 0
+        if let sourceNode, let sourceNodeAudioFormat {
+            engine.connect(nodes: [sourceNode] + audioNodes(), format: sourceNodeAudioFormat)
         }
-        // 一定要传入format，这样多音轨音响才不会有问题。
-        engine.connect(nodes: nodes, format: audioFormat)
         engine.prepare()
-        if isRunning {
-            try? engine.start()
-            // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以
-            DispatchQueue.main.async { [weak self] in
-                self?.play()
+        refreshOutputLatency()
+        if isPlayingDesired {
+            startEngine()
+        }
+    }
+
+    private func currentOutputLatency() -> TimeInterval {
+        #if os(macOS)
+        let deviceLatency = engine.outputNode.presentationLatency
+        #else
+        // 这个要在主线程执行，如果在音频的线程，那就会有中断杂音
+        let deviceLatency = AVAudioSession.sharedInstance().outputLatency
+        #endif
+        let pitchLatency = timePitch.bypass ? 0 : timePitch.auAudioUnit.latency
+        return deviceLatency + pitchLatency
+    }
+
+    private func refreshOutputLatency() {
+        renderState.updateLatency(currentOutputLatency())
+    }
+
+    private static func fillSilence(_ ioData: UnsafeMutableAudioBufferListPointer) {
+        for buffer in ioData {
+            if let destination = buffer.mData, buffer.mDataByteSize > 0 {
+                memset(destination, 0, Int(buffer.mDataByteSize))
             }
         }
     }
@@ -210,117 +335,282 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public func play() {
-        if !engine.isRunning {
-            do {
-                try engine.start()
-            } catch {
-                KSLog(error)
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !renderState.shuttingDown else { return }
+        isPlayingDesired = true
+        guard !engine.isRunning else { return }
+        if pendingOutputRebuild != nil || outputRebuildAttempts != 0 {
+            rebuildOutputGraph()
+        } else {
+            let format = engine.outputNode.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                scheduleOutputRebuild()
+                return
             }
+            startEngine()
+        }
+    }
+
+    private func startEngine() {
+        do {
+            try engine.start()
+        } catch {
+            KSLog(error)
         }
     }
 
     public func pause() {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        isPlayingDesired = false
         if engine.isRunning {
             engine.pause()
         }
     }
 
     public func flush() {
-        currentRender = nil
-        #if !os(macOS)
-        // 这个要在主线程执行，如果在音频的线程，那就会有中断杂音
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
-        #endif
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard !renderState.shuttingDown else { return }
+        timePitch.reset()
+        renderState.flush(latency: currentOutputLatency())
     }
 
-    private func addRenderNotify(audioUnit: AudioUnit) {
-        AudioUnitAddRenderNotify(audioUnit, { refCon, ioActionFlags, inTimeStamp, _, _, _ in
-            let `self` = Unmanaged<AudioEnginePlayer>.fromOpaque(refCon).takeUnretainedValue()
-            autoreleasepool {
-                if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
-                    self.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
-                }
-            }
+    private static let renderNotifyCallback: AURenderCallback = { refCon, ioActionFlags, inTimeStamp, _, _, _ in
+        guard ioActionFlags.pointee.contains(.unitRenderAction_PostRender) else {
             return noErr
-        }, Unmanaged.passUnretained(self).toOpaque())
+        }
+        let renderState = Unmanaged<AudioEngineRenderState>.fromOpaque(refCon).takeUnretainedValue()
+        renderState.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
+        return noErr
     }
 
-//    private func addRenderCallback(audioUnit: AudioUnit, streamDescription: UnsafePointer<AudioStreamBasicDescription>) {
-//        _ = AudioUnitSetProperty(audioUnit,
-//                                 kAudioUnitProperty_StreamFormat,
-//                                 kAudioUnitScope_Input,
-//                                 0,
-//                                 streamDescription,
-//                                 UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
-//        var inputCallbackStruct = AURenderCallbackStruct()
-//        inputCallbackStruct.inputProcRefCon = Unmanaged.passUnretained(self).toOpaque()
-//        inputCallbackStruct.inputProc = { refCon, _, _, _, inNumberFrames, ioData in
-//            guard let ioData else {
-//                return noErr
-//            }
-//            let `self` = Unmanaged<AudioEnginePlayer>.fromOpaque(refCon).takeUnretainedValue()
-//            self.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer(ioData), numberOfFrames: inNumberFrames)
-//            return noErr
-//        }
-//        _ = AudioUnitSetProperty(audioUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &inputCallbackStruct, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
-//    }
+    private func addRenderNotify(outputNode: AVAudioOutputNode) {
+        guard let unit = outputNode.audioUnit,
+              AudioUnitAddRenderNotify(unit, AudioEnginePlayer.renderNotifyCallback, Unmanaged.passUnretained(renderState).toOpaque()) == noErr
+        else { return }
+        renderNotifyRegistration = (outputNode, unit)
+    }
 
-    private func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
+    /// Symmetric with `addRenderNotify`; always targets the unit the callback was
+    /// registered on. Idempotent so `rebuildOutputGraph`, `shutdown()`
+    /// and `deinit` can all call it.
+    private func removeRenderNotify() {
+        guard let registration = renderNotifyRegistration else { return }
+        AudioUnitRemoveRenderNotify(registration.unit, AudioEnginePlayer.renderNotifyCallback, Unmanaged.passUnretained(renderState).toOpaque())
+        renderNotifyRegistration = nil
+    }
+
+}
+
+// Render callbacks share this state without retaining the player. Releasing the
+// last player reference can therefore stop the engine without running its deinit
+// on the render thread.
+private final class AudioEngineRenderState {
+    private let renderLock: UnsafeMutablePointer<os_unfair_lock> = {
+        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
+        lock.initialize(to: os_unfair_lock())
+        return lock
+    }()
+    private var isShuttingDown = false
+    private var sampleSize = UInt32(MemoryLayout<Float>.size)
+    private var cachedSampleRate: Double = 0
+    private var cachedChannelCount: AVAudioChannelCount = 0
+    private var cachedCommonFormat: AVAudioCommonFormat = .otherFormat
+    private var cachedIsInterleaved = false
+    private var currentRenderReadOffset: UInt32 = 0
+    private var outputLatency: TimeInterval = 0
+    private var pendingFormatPrepare = false
+    private weak var source: OutputRenderSourceDelegate?
+    private var currentRender: AudioFrame?
+    var prepareAudioFormat: ((AVAudioFormat) -> Void)?
+
+    deinit {
+        renderLock.deinitialize(count: 1)
+        renderLock.deallocate()
+    }
+
+    var renderSource: OutputRenderSourceDelegate? {
+        get {
+            os_unfair_lock_lock(renderLock)
+            defer { os_unfair_lock_unlock(renderLock) }
+            return source
+        }
+        set {
+            os_unfair_lock_lock(renderLock)
+            defer { os_unfair_lock_unlock(renderLock) }
+            source = newValue
+        }
+    }
+
+    var shuttingDown: Bool {
+        os_unfair_lock_lock(renderLock)
+        defer { os_unfair_lock_unlock(renderLock) }
+        return isShuttingDown
+    }
+
+    func beginShutdown() -> Bool {
+        os_unfair_lock_lock(renderLock)
+        let wasShuttingDown = isShuttingDown
+        isShuttingDown = true
+        let oldRender = currentRender
+        currentRender = nil
+        currentRenderReadOffset = 0
+        os_unfair_lock_unlock(renderLock)
+        withExtendedLifetime(oldRender) {}
+        return !wasShuttingDown
+    }
+
+    func setFormat(_ format: AVAudioFormat) {
+        os_unfair_lock_lock(renderLock)
+        sampleSize = format.sampleSize
+        cachedSampleRate = format.sampleRate
+        cachedChannelCount = format.channelCount
+        cachedCommonFormat = format.commonFormat
+        cachedIsInterleaved = format.isInterleaved
+        os_unfair_lock_unlock(renderLock)
+    }
+
+    func finishPreparingFormat() {
+        os_unfair_lock_lock(renderLock)
+        pendingFormatPrepare = false
+        os_unfair_lock_unlock(renderLock)
+    }
+
+    func updateLatency(_ latency: TimeInterval) {
+        os_unfair_lock_lock(renderLock)
+        outputLatency = latency
+        os_unfair_lock_unlock(renderLock)
+    }
+
+    func flush(latency: TimeInterval) {
+        os_unfair_lock_lock(renderLock)
+        let oldRender = currentRender
+        currentRender = nil
+        currentRenderReadOffset = 0
+        outputLatency = latency
+        os_unfair_lock_unlock(renderLock)
+        withExtendedLifetime(oldRender) {}
+    }
+
+    func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) -> Bool {
         var ioDataWriteOffset = 0
         var numberOfSamples = numberOfFrames
+        var lastSampleSize = UInt32(MemoryLayout<Float>.size)
         while numberOfSamples > 0 {
-            if currentRender == nil {
-                currentRender = renderSource?.getAudioOutputRender()
-            }
-            guard let currentRender else {
+            os_unfair_lock_lock(renderLock)
+            guard !isShuttingDown else {
+                os_unfair_lock_unlock(renderLock)
                 break
             }
-            let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
+            var render = currentRender
+            var readOffset = currentRenderReadOffset
+            let expectedSampleRate = cachedSampleRate
+            let expectedChannelCount = cachedChannelCount
+            let expectedCommonFormat = cachedCommonFormat
+            let expectedIsInterleaved = cachedIsInterleaved
+            let expectedSampleSize = sampleSize
+            os_unfair_lock_unlock(renderLock)
+            lastSampleSize = expectedSampleSize
+
+            if render == nil {
+                guard let next = renderSource?.getAudioOutputRender() else {
+                    break
+                }
+                os_unfair_lock_lock(renderLock)
+                guard !isShuttingDown else {
+                    os_unfair_lock_unlock(renderLock)
+                    break
+                }
+                if currentRender == nil {
+                    currentRender = next
+                    currentRenderReadOffset = 0
+                    render = next
+                    readOffset = 0
+                } else {
+                    render = currentRender
+                    readOffset = currentRenderReadOffset
+                }
+                os_unfair_lock_unlock(renderLock)
+            }
+            guard let activeRender = render else {
+                break
+            }
+            let residueLinesize = activeRender.numberOfSamples - readOffset
             guard residueLinesize > 0 else {
-                self.currentRender = nil
+                os_unfair_lock_lock(renderLock)
+                if currentRender === activeRender {
+                    currentRender = nil
+                    currentRenderReadOffset = 0
+                }
+                os_unfair_lock_unlock(renderLock)
                 continue
             }
-            if sourceNodeAudioFormat != currentRender.audioFormat {
-                runOnMainThread { [weak self] in
-                    guard let self else {
-                        return
+            if expectedSampleRate != activeRender.sampleRate
+                || expectedChannelCount != activeRender.channelCount
+                || expectedCommonFormat != activeRender.commonFormat
+                || expectedIsInterleaved != activeRender.isInterleaved
+            {
+                os_unfair_lock_lock(renderLock)
+                let shouldSchedule = !pendingFormatPrepare
+                pendingFormatPrepare = true
+                os_unfair_lock_unlock(renderLock)
+                if shouldSchedule {
+                    let format = activeRender.audioFormat
+                    DispatchQueue.main.async { [prepareAudioFormat] in
+                        prepareAudioFormat?(format)
                     }
-                    self.prepare(audioFormat: currentRender.audioFormat)
                 }
-                return
+                break
             }
             let framesToCopy = min(numberOfSamples, residueLinesize)
-            let bytesToCopy = Int(framesToCopy * sampleSize)
-            let offset = Int(currentRenderReadOffset * sampleSize)
-            for i in 0 ..< min(ioData.count, currentRender.data.count) {
-                if let source = currentRender.data[i], let destination = ioData[i].mData {
+            let bytesToCopy = Int(framesToCopy * expectedSampleSize)
+            let offset = Int(readOffset * expectedSampleSize)
+            for i in 0 ..< min(ioData.count, activeRender.data.count) {
+                if let source = activeRender.data[i], let destination = ioData[i].mData {
                     (destination + ioDataWriteOffset).copyMemory(from: source + offset, byteCount: bytesToCopy)
                 }
             }
             numberOfSamples -= framesToCopy
             ioDataWriteOffset += bytesToCopy
-            currentRenderReadOffset += framesToCopy
+            let newReadOffset = readOffset + framesToCopy
+            os_unfair_lock_lock(renderLock)
+            if currentRender === activeRender {
+                currentRenderReadOffset = newReadOffset
+            }
+            os_unfair_lock_unlock(renderLock)
         }
-        let sizeCopied = (numberOfFrames - numberOfSamples) * sampleSize
+        let sizeCopied = (numberOfFrames - numberOfSamples) * lastSampleSize
         for i in 0 ..< ioData.count {
-            let sizeLeft = Int(ioData[i].mDataByteSize - sizeCopied)
-            if sizeLeft > 0 {
-                memset(ioData[i].mData! + Int(sizeCopied), 0, sizeLeft)
+            let sizeLeft = Int(ioData[i].mDataByteSize) - Int(sizeCopied)
+            if sizeLeft > 0, let destination = ioData[i].mData {
+                memset(destination + Int(sizeCopied), 0, sizeLeft)
             }
         }
+        return numberOfSamples < numberOfFrames
     }
 
-    private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        if let currentRender {
-            let currentPreparePosition = currentRender.timestamp + currentRender.duration * Int64(currentRenderReadOffset) / Int64(currentRender.numberOfSamples)
+    func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
+        os_unfair_lock_lock(renderLock)
+        guard !isShuttingDown else {
+            os_unfair_lock_unlock(renderLock)
+            return
+        }
+        let render = currentRender
+        let readOffset = currentRenderReadOffset
+        let latency = outputLatency
+        os_unfair_lock_unlock(renderLock)
+        if let render, render.numberOfSamples > 0 {
+            let currentPreparePosition = render.timestamp + render.duration * Int64(readOffset) / Int64(render.numberOfSamples)
             if currentPreparePosition > 0 {
-                var time = currentRender.timebase.cmtime(for: currentPreparePosition)
-                if outputLatency != 0 {
+                var time = render.timebase.cmtime(for: currentPreparePosition)
+                if latency != 0 {
                     /// AVSampleBufferAudioRenderer不需要处理outputLatency。其他音频输出的都要处理。
                     /// 没有蓝牙的话，outputLatency为0.015，有蓝牙耳机的话为0.176
-                    time = time - CMTime(seconds: outputLatency, preferredTimescale: time.timescale)
+                    time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
                 }
-                renderSource?.setAudio(time: time, position: currentRender.position)
+                renderSource?.setAudio(time: time, position: render.position)
             }
         }
     }

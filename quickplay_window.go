@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -12,16 +17,17 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"kankan/internal/i18n"
-	"kankan/internal/model"
-	"kankan/internal/parser/m3u"
-	"kankan/internal/source"
-	"kankan/internal/store"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/source"
+	"binggantv/internal/store"
 )
 
 // quickPlayWindowView renders the independent Quick Play window using Lobe MyGo components.
@@ -30,7 +36,20 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
-	c.OnWindowShortcut(0, ui.KeyEscape, a.closeQuickPlayWindow)
+	confirmation := quickPlayClearConfirmation(c)
+	if *confirmation != a.quickPlayTab+1 {
+		*confirmation = 0
+	}
+	// Esc first stands the armed clear-history confirmation down; only with
+	// nothing armed does it close the window, so one key press can never both
+	// cancel a confirmation and throw the whole Quick Play window away.
+	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if *confirmation != 0 {
+			*confirmation = 0
+			return
+		}
+		a.closeQuickPlayWindow()
+	})
 	// Mod+Enter plays the typed address, Mod+1 / Mod+2 switch the playback tabs. The
 	// shortcuts stay inert on the Local tab, which has no URL to submit.
 	c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, func() {
@@ -41,26 +60,33 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 	c.OnWindowShortcut(ui.Cmd, ui.Key1, func() { a.quickPlayTab = 0 })
 	c.OnWindowShortcut(ui.Cmd, ui.Key2, func() { a.quickPlayTab = 1 })
 
-	layout.ScrollArea(c.Key("qp-win-scroll"), layout.ScrollAreaProps{}, func() {
-		ui.Column(c).FillWidth().Padding(14, 20, 20, 20).Gap(12).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Grow(1).Children(func() {
-					ui.Icon(c, lucide.Tv()).FontSize(18).TextColor(tk.TextHeading)
-					ui.Text(c, tr("快速播放")).FontSize(18).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-				})
-				action.Segmented(c.Key("qp-win-seg"), &a.quickPlayTab, []string{tr("网络播放"), tr("本地播放")}, action.SegmentedProps{
-					Variant: action.SegmentedFilled,
-					Size:    theme.Small,
-				}).Label(tr("快速播放模式"))
-			})
-
-			if a.quickPlayTab == 0 {
-				a.renderQuickPlayNetworkTab(c)
-			} else {
-				a.renderQuickPlayLocalTab(c)
-			}
+	bar := c.TitleBar()
+	padL, padR := titleBarEdgeInsets(c, bar, true)
+	padL = max(max(padL, bar.Left)+8, 16)
+	padR = max(max(padR, bar.Right)+8, 16)
+	ui.Column(c.Key("qp-win-root")).Fill().Children(func() {
+		ui.Row(c.Key("qp-win-titlebar")).FillWidth().Height(max(resolvedTitleBarHeight(bar), 42)).Shrink(0).
+			Background(tk.BgContainer).AlignItems(ui.Center).Padding(0, padR, 0, padL).
+			Gap(10).DragWindow().Children(func() {
+			ui.Text(c, tr("快速播放")).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).
+				SingleLine().Grow(1).MinWidth(0)
+			action.Segmented(c.Key("qp-win-seg"), &a.quickPlayTab, []string{tr("网络播放"), tr("本地播放")}, action.SegmentedProps{
+				Variant: action.SegmentedFilled,
+				Size:    theme.Small,
+			}).Label(tr("快速播放模式")).Shrink(0)
 		})
-	}).Fill()
+		layout.Divider(c, layout.DividerProps{}).Shrink(0)
+
+		layout.ScrollArea(c.Key("qp-win-scroll"), layout.ScrollAreaProps{}, func() {
+			ui.Column(c).FillWidth().Padding(14, 20, 20, 20).Gap(12).Children(func() {
+				if a.quickPlayTab == 0 {
+					a.renderQuickPlayNetworkTab(c)
+				} else {
+					a.renderQuickPlayLocalTab(c)
+				}
+			})
+		}).FillWidth().Grow(1).MinHeight(0)
+	})
 
 	a.flushToasts(c)
 }
@@ -87,6 +113,9 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 				})
 				clearOnChange(urlIn, &a.quickPlayError)
 				if urlIn.Changed() {
+					// Editing the address supersedes (and cancels) an in-flight
+					// probe of the previous one.
+					a.nextQuickProbeSeq()
 					a.setQuickLinkProbe(modalLinkProbe{})
 				}
 				if urlIn.Submitted() {
@@ -96,6 +125,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 					Variant: action.Default,
 				}).Clicked() {
 					if clip := strings.TrimSpace(mygo.Clipboard.ReadText()); clip != "" {
+						a.nextQuickProbeSeq()
 						a.quickPlayURL = clip
 						a.quickPlayError = ""
 						a.setQuickLinkProbe(modalLinkProbe{})
@@ -131,43 +161,40 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 
 		ui.Row(c).FillWidth().Gap(12).Children(func() {
 			ui.Field(c.Key("qp-ua-field"), "User-Agent", func() {
-				lobeInput(c.Key("qp-ua"), &a.quickPlayUA, tr("Mozilla/5.0（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-ua"), &a.quickPlayUA, tr("Mozilla/5.0（可选）"), false, false))
 			}).Grow(1)
 			ui.Field(c.Key("qp-ref-field"), "Referer", func() {
-				lobeInput(c.Key("qp-ref"), &a.quickPlayReferer, tr("https://example.com（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-ref"), &a.quickPlayReferer, tr("https://example.com（可选）"), false, false))
 			}).Grow(1)
 		})
 
 		ui.Field(c.Key("qp-headers-field"), tr("HTTP 请求头"), func() {
-			lobeTextArea(c.Key("qp-headers"), &a.quickPlayHeaders, tr("HTTP 请求头（可选，每行 Key: Value）"), 2, 4, false, false)
+			a.cancelQuickPlayProbeOnEdit(lobeTextArea(c.Key("qp-headers"), &a.quickPlayHeaders, tr("HTTP 请求头（可选，每行 Key: Value）"), 2, 4, false, false))
 		})
 
 		ui.Row(c).FillWidth().Gap(12).Children(func() {
 			ui.Field(c.Key("qp-http-field"), tr("HTTP 代理"), func() {
-				lobeInput(c.Key("qp-http-proxy"), &a.quickPlayHTTPProxy, tr("host:port（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-http-proxy"), &a.quickPlayHTTPProxy, tr("host:port（可选）"), false, false))
 			}).Grow(1)
 			ui.Field(c.Key("qp-socks5-field"), tr("SOCKS5 代理"), func() {
-				lobeInput(c.Key("qp-socks5-proxy"), &a.quickPlaySOCKS5Proxy, tr("host:port（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-socks5-proxy"), &a.quickPlaySOCKS5Proxy, tr("host:port（可选）"), false, false))
 			}).Grow(1)
 		})
 
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Margin(2, 0, 0, 0).Children(func() {
-			if action.Button(c.Key("qp-cancel"), tr("取消"), action.ButtonProps{
-				Variant: action.Default,
-			}).Clicked() {
-				a.closeQuickPlayWindow()
-			}
 			kc := c.Key("qp-play")
 			playBtn := action.StyleButton(kc, ui.ButtonBase(kc), "", action.ButtonProps{
 				Variant: action.Primary,
-			}).Label(tr("立即播放"))
+			}).Label(tr("立即播放")).Disabled(probe.checking)
 			playBtn.Children(func() {
-				ui.Icon(c, lucide.Play()).FontSize(13)
+				if probe.checking {
+					feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center)
+				} else {
+					ui.Icon(c, lucide.Play()).FontSize(13)
+				}
 				ui.Text(c, tr("立即播放")).SingleLine()
 			})
-			if playBtn.Clicked() {
-				a.submitQuickPlayNetwork()
-			}
+			playBtn.OnClick(a.submitQuickPlayNetwork)
 		})
 	})
 
@@ -175,17 +202,15 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tr("播放历史")).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).Grow(1)
 			if len(a.quickPlayHistory) > 0 {
-				if action.Button(c.Key("qp-clear-hist"), tr("清空"), action.ButtonProps{
-					Variant: action.Text,
-					Size:    theme.Small,
-				}).Clicked() {
+				a.renderQuickPlayClearButton(c, "qp-clear-hist", 1, func() {
 					prev := a.quickPlayHistory
 					a.quickPlayHistory = nil
-					if err := a.persistQuickPlayHistory(); err != nil {
+					failure := tr("清空播放历史失败：")
+					if err := a.saveQuickPlayHistory(failure); err != nil {
 						a.quickPlayHistory = prev
-						a.setNotice(tr("清空播放历史失败：")+err.Error(), true)
+						a.setNotice(failure+err.Error(), true)
 					}
-				}
+				})
 			}
 		})
 		ui.Column(c).FillWidth().Children(func() {
@@ -223,31 +248,16 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 			if rowID == "" {
 				rowID = rec.dedupeKey()
 			}
-			row := ui.Row(c.Key("qp-hist-"+rowID)).FillWidth().Padding(10, 14).AlignItems(ui.Center).Gap(8)
-			switch {
-			case row.Pressed():
-				row.Background(tk.FillSecondary)
-			case row.Hovered():
-				row.Background(tk.FillQuaternary)
-			}
-			row.Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Row(c.Key("qp-hist-"+rowID)).FillWidth().Padding(4, 14, 4, 8).AlignItems(ui.Center).Gap(8).Children(func() {
+				fill := func() { a.fillQuickPlayRecord(rec) }
+				quickPlayHistoryRowButton(c.Key("qp-hist-name-"+rowID), rec.Name, fill, func() {
 					ui.Text(c, rec.Name).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
 					ui.Text(c, rec.URL).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
-				if action.Button(c.Key("qp-hist-fill-"+rowID), tr("填入"), action.ButtonProps{
+				action.Button(c.Key("qp-hist-fill-"+rowID), tr("填入"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.quickPlayURL = rec.URL
-					a.quickPlayName = rec.Name
-					a.quickPlayUA = rec.UA
-					a.quickPlayReferer = rec.Referer
-					a.quickPlayHeaders = rec.Headers
-					a.quickPlayHTTPProxy = rec.HTTPProxy
-					a.quickPlaySOCKS5Proxy = rec.SOCKS5Proxy
-					a.quickPlayError = ""
-				}
+				}).OnClick(fill)
 				if action.Button(c.Key("qp-hist-play-"+rowID), tr("播放"), action.ButtonProps{
 					Variant: action.Filled,
 					Size:    theme.Small,
@@ -266,6 +276,84 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 	})
 }
 
+func quickPlayHistoryRowButton(c *ui.Context, label string, onClick, content func()) {
+	tk := lobeTokens(c)
+	row := ui.ButtonBase(c).Column().Grow(1).MinWidth(0).AlignItems(ui.Start).
+		Padding(6).Gap(2).Radius(tk.BorderRadiusXS).Cursor(ui.CursorPointer).Label(label)
+	switch {
+	case row.Pressed():
+		row.Background(tk.FillSecondary)
+	case row.Hovered():
+		row.Background(tk.FillQuaternary)
+	}
+	row.Children(content)
+	row.OnClick(onClick)
+}
+
+func quickPlayClearConfirmation(c *ui.Context) *int {
+	return ui.Local(c.Root(), "qp-clear-confirmation", func() int { return 0 })
+}
+
+// cancelQuickPlayProbeOnEdit supersedes an in-flight link probe as soon as one of
+// the routing/auth fields it was started with is edited: the probe would answer
+// for the old proxy, header or agent, so it is cancelled and 立即播放 becomes
+// available again at once instead of staying disabled until the stale probe
+// times out. The address field does the same inline, through urlIn.Changed().
+//
+// The edit also drops the previous probe's verdict. quickPlayError carries the
+// reason the last probe or play attempt failed, and it red-wraps the address
+// field through `invalid`; leaving it set after the proxy, headers, UA or
+// Referer changed would keep a verdict on screen that was never reached with the
+// new routing, and keep the field red until the next submit (BUG-063). Clearing
+// it needs no probe in flight: a stale banner outlives the probe that posted it.
+func (a *app) cancelQuickPlayProbeOnEdit(in ui.Element) {
+	if !in.Changed() {
+		return
+	}
+	a.quickPlayError = ""
+	if !a.quickLinkProbeSnapshot().checking {
+		return
+	}
+	a.nextQuickProbeSeq()
+	a.setQuickLinkProbe(modalLinkProbe{})
+}
+
+func (a *app) renderQuickPlayClearButton(c *ui.Context, key string, scope int, clear func()) {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	confirmation := quickPlayClearConfirmation(c)
+	if *confirmation == scope {
+		action.Button(c.Key(key+"-cancel"), tr("取消"), action.ButtonProps{
+			Variant: action.Text,
+			Size:    theme.Small,
+		}).OnClick(func() { *confirmation = 0 })
+		action.Button(c.Key(key+"-confirm"), tr("清空全部"), action.ButtonProps{
+			Variant: action.Default,
+			Size:    theme.Small,
+		}).TextColor(lobeTokens(c).Error).OnClick(func() {
+			*confirmation = 0
+			clear()
+		})
+		return
+	}
+	action.Button(c.Key(key), tr("清空"), action.ButtonProps{
+		Variant: action.Text,
+		Size:    theme.Small,
+	}).OnClick(func() { *confirmation = scope })
+}
+
+func (a *app) fillQuickPlayRecord(rec quickPlayRecord) {
+	a.nextQuickProbeSeq()
+	a.setQuickLinkProbe(modalLinkProbe{})
+	a.quickPlayURL = rec.URL
+	a.quickPlayName = rec.Name
+	a.quickPlayUA = rec.UA
+	a.quickPlayReferer = rec.Referer
+	a.quickPlayHeaders = rec.Headers
+	a.quickPlayHTTPProxy = rec.HTTPProxy
+	a.quickPlaySOCKS5Proxy = rec.SOCKS5Proxy
+	a.quickPlayError = ""
+}
+
 func (a *app) deleteQuickPlayRecord(target quickPlayRecord) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	idx := -1
@@ -282,11 +370,12 @@ func (a *app) deleteQuickPlayRecord(target quickPlayRecord) {
 	if idx < 0 {
 		return
 	}
-	prev := slices.Clone(a.quickPlayHistory)
+	prev := a.quickPlayHistory
 	a.quickPlayHistory = slices.Delete(slices.Clone(a.quickPlayHistory), idx, idx+1)
-	if err := a.persistQuickPlayHistory(); err != nil {
+	failure := tr("删除播放历史失败：")
+	if err := a.saveQuickPlayHistory(failure); err != nil {
 		a.quickPlayHistory = prev
-		a.setNotice(tr("删除播放历史失败：")+err.Error(), true)
+		a.setNotice(failure+err.Error(), true)
 	}
 }
 
@@ -295,6 +384,13 @@ func (a *app) playQuickRecord(rec quickPlayRecord) {
 	// clears its checking banner so the old probe cannot replace this stream.
 	a.nextQuickProbeSeq()
 	a.setQuickLinkProbe(modalLinkProbe{})
+	// History entries predate today's validation and the form fields can be
+	// edited freely: never hand a malformed proxy or header line to playback.
+	if msg := a.quickPlayRecordInputError(rec); msg != "" {
+		a.quickPlayError = msg
+		a.setNotice(msg, true)
+		return
+	}
 	ch := model.Channel{
 		model.KeyName:          rec.Name,
 		model.KeyURL:           rec.URL,
@@ -328,7 +424,7 @@ func (a *app) updateLocalVideoPlaybackPosition(localPath string, posSec float64)
 		return
 	}
 	a.localVideoHistory[idx].LastPlaybackPosition = posSec
-	_ = a.persistLocalVideoHistory()
+	_ = a.saveLocalVideoHistory("")
 }
 
 func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
@@ -336,10 +432,10 @@ func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
 	if rec.ID == "" {
 		rec.ID = store.NewID("qp")
 	}
-	if rec.LastPlayedAt.IsZero() {
-		rec.LastPlayedAt = time.Now()
-	}
-	prev := slices.Clone(a.quickPlayHistory)
+	// Every play — including a replay from history — moves the entry to the
+	// top as the most recent; keeping the stored timestamp misdated replays.
+	rec.LastPlayedAt = time.Now()
+	prev := a.quickPlayHistory
 	dk := rec.dedupeKey()
 	next := slices.DeleteFunc(slices.Clone(a.quickPlayHistory), func(existing quickPlayRecord) bool {
 		return existing.dedupeKey() == dk
@@ -349,13 +445,93 @@ func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
 		next = next[:maxQuickPlayHistory]
 	}
 	a.quickPlayHistory = next
-	if err := a.persistQuickPlayHistory(); err != nil {
+	failure := tr("保存播放历史失败：")
+	if err := a.saveQuickPlayHistory(failure); err != nil {
 		a.quickPlayHistory = prev
-		a.setNotice(tr("保存播放历史失败：")+err.Error(), true)
+		a.setNotice(failure+err.Error(), true)
+	}
+}
+
+type quickPlayHistoryWrite struct {
+	key     string
+	value   string
+	failure string
+}
+
+var (
+	quickPlayHistoryMu     sync.Mutex
+	quickPlayHistoryWrites = make(map[*app][]quickPlayHistoryWrite)
+)
+
+func (a *app) saveQuickPlayHistory(failure string) error {
+	if a.store == nil || !a.hasDispatcher() {
+		return a.persistQuickPlayHistory()
+	}
+	return a.queueQuickPlayHistory(kvKeyQuickPlayHist, a.quickPlayHistory, failure)
+}
+
+func (a *app) saveLocalVideoHistory(failure string) error {
+	if a.store == nil || !a.hasDispatcher() {
+		return a.persistLocalVideoHistory()
+	}
+	return a.queueQuickPlayHistory(kvKeyLocalVideoHist, a.localVideoHistory, failure)
+}
+
+// Snapshot on the UI thread. One worker per app serializes the writes, with
+// at most one pending snapshot per key so newer actions supersede queued saves.
+func (a *app) queueQuickPlayHistory(key string, history any, failure string) error {
+	st := a.store
+	data, err := json.Marshal(history)
+	if err != nil {
+		return err
+	}
+	if !a.beginStoreWrite() {
+		return errors.New("store is closing")
+	}
+	quickPlayHistoryMu.Lock()
+	pending, running := quickPlayHistoryWrites[a]
+	idx := slices.IndexFunc(pending, func(w quickPlayHistoryWrite) bool { return w.key == key })
+	if idx >= 0 {
+		pending = slices.Delete(pending, idx, idx+1)
+	}
+	quickPlayHistoryWrites[a] = append(pending, quickPlayHistoryWrite{key: key, value: string(data), failure: failure})
+	quickPlayHistoryMu.Unlock()
+	if idx >= 0 {
+		a.endStoreWrite()
+	}
+	if !running {
+		go a.drainQuickPlayHistory(st)
+	}
+	return nil
+}
+
+func (a *app) drainQuickPlayHistory(st *store.Store) {
+	for {
+		quickPlayHistoryMu.Lock()
+		pending := quickPlayHistoryWrites[a]
+		if len(pending) == 0 {
+			delete(quickPlayHistoryWrites, a)
+			quickPlayHistoryMu.Unlock()
+			return
+		}
+		write := pending[0]
+		pending[0] = quickPlayHistoryWrite{}
+		quickPlayHistoryWrites[a] = pending[1:]
+		quickPlayHistoryMu.Unlock()
+
+		if err := st.SetSetting(write.key, write.value); err != nil && write.failure != "" {
+			a.dispatchTo(winScopeQuick, func() {
+				a.setNotice(write.failure+err.Error(), true)
+			})
+		}
+		a.endStoreWrite()
 	}
 }
 
 func (a *app) submitQuickPlayNetwork() {
+	if a.quickLinkProbeView().checking {
+		return
+	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	raw := strings.TrimSpace(a.quickPlayURL)
 	// APTV Ch. 14.2 QuickPlayInputError: an empty address and an unsupported protocol
@@ -370,6 +546,15 @@ func (a *app) submitQuickPlayNetwork() {
 		return
 	}
 	a.quickPlayError = ""
+	if msg := a.quickPlayRecordInputError(quickPlayRecord{
+		URL:         raw,
+		Headers:     strings.TrimSpace(a.quickPlayHeaders),
+		HTTPProxy:   strings.TrimSpace(a.quickPlayHTTPProxy),
+		SOCKS5Proxy: strings.TrimSpace(a.quickPlaySOCKS5Proxy),
+	}); msg != "" {
+		a.quickPlayError = msg
+		return
+	}
 	// .m3u / .txt can only be a subscription list: offer the import banner instead of
 	// handing a list to the player.
 	if isSubscriptionListURL(raw) {
@@ -411,7 +596,79 @@ func (a *app) nextQuickProbeSeq() uint64 {
 	p.quickSeq++
 	seq := p.quickSeq
 	p.mu.Unlock()
+	// A newer submission, an edit or the window closing supersedes the old
+	// probe: cancel its network request instead of letting it run to timeout.
+	cancelQuickProbe(a)
 	return seq
+}
+
+// quickProbeCancels holds the cancel func of each app's in-flight Quick Play
+// link probe, keyed by the probe sequence that owns it.
+var (
+	quickProbeCancelMu sync.Mutex
+	quickProbeCancels  = map[*app]quickProbeCancel{}
+)
+
+type quickProbeCancel struct {
+	seq    uint64
+	cancel context.CancelFunc
+}
+
+func cancelQuickProbe(a *app) {
+	quickProbeCancelMu.Lock()
+	entry, ok := quickProbeCancels[a]
+	delete(quickProbeCancels, a)
+	quickProbeCancelMu.Unlock()
+	if ok && entry.cancel != nil {
+		entry.cancel()
+	}
+}
+
+func registerQuickProbe(a *app, seq uint64, cancel context.CancelFunc) {
+	quickProbeCancelMu.Lock()
+	prev, ok := quickProbeCancels[a]
+	quickProbeCancels[a] = quickProbeCancel{seq: seq, cancel: cancel}
+	quickProbeCancelMu.Unlock()
+	if ok && prev.cancel != nil {
+		prev.cancel()
+	}
+}
+
+func releaseQuickProbe(a *app, seq uint64) {
+	quickProbeCancelMu.Lock()
+	if entry, ok := quickProbeCancels[a]; ok && entry.seq == seq {
+		delete(quickProbeCancels, a)
+	}
+	quickProbeCancelMu.Unlock()
+}
+
+// quickPlayRecordInputError validates the optional fields of a Quick Play
+// submission: every non-empty header line must be "Key: Value", and a
+// configured HTTP or SOCKS5 proxy must parse. It returns the user-facing error
+// or "".
+func (a *app) quickPlayRecordInputError(rec quickPlayRecord) string {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	for _, line := range strings.Split(rec.Headers, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, _, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(key) == "" {
+			return tr("自定义请求头 (每行 Key: Value)") + "：" + line
+		}
+	}
+	if s5 := strings.TrimSpace(rec.SOCKS5Proxy); s5 != "" {
+		if _, err := source.ParseProxyURL("SOCKS5", s5); err != nil {
+			return tr("代理配置无效：") + err.Error()
+		}
+	}
+	if hp := strings.TrimSpace(rec.HTTPProxy); hp != "" {
+		if _, err := source.ParseProxyURL("HTTP", hp); err != nil {
+			return tr("代理配置无效：") + err.Error()
+		}
+	}
+	return ""
 }
 
 func (a *app) currentQuickProbeSeq() uint64 {
@@ -422,11 +679,95 @@ func (a *app) currentQuickProbeSeq() uint64 {
 	return seq
 }
 
+// quickPlayAutoSniffDeniedHosts are the well-known instance-metadata names. They resolve to a
+// link-local address on the platform that defines them, so an automatic sniff must never reach one.
+var quickPlayAutoSniffDeniedHosts = map[string]struct{}{
+	"metadata":                   {},
+	"metadata.google.internal":   {},
+	"metadata.goog":              {},
+	"metadata.azure.internal":    {},
+	"instance-data":              {},
+	"instance-data.ec2.internal": {},
+}
+
+// quickPlayMetadataAddrs are the metadata endpoints that are neither link-local nor unspecified:
+// Alibaba Cloud answers on a carrier-grade-NAT address and AWS IMDS on an IPv6 ULA. An automatic
+// sniff is a blind probe for instance credentials, so both are refused by literal value.
+var quickPlayMetadataAddrs = []netip.Addr{
+	netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud metadata
+	netip.MustParseAddr("fd00:ec2::254"),   // AWS IMDS over IPv6
+}
+
+var quickPlayTeredo = netip.MustParsePrefix("2001::/32")
+
+// quickPlayAutoSniffAllowed reports whether Quick Play may probe raw on its own initiative.
+// Automatic sniffing needs no user confirmation: the address is followed the moment it is pasted,
+// so known metadata names and restricted IP literals are refused before creating a request.
+func quickPlayAutoSniffAllowed(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return false
+	}
+	if _, denied := quickPlayAutoSniffDeniedHosts[host]; denied {
+		return false
+	}
+	return !quickPlayAutoSniffDeniedAddr(parseLogoIP(host))
+}
+
+// quickPlayAutoSniffDeniedAddr classifies a literal address that automatic sniffing must not touch.
+// Loopback is deliberately allowed: a user who types their own machine's staging server expects it
+// to work, and the metadata, link-local and multicast ranges below are the destinations an
+// untrusted paste can turn into a blind probe.
+func quickPlayAutoSniffDeniedAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if quickPlayDeniedProbeAddr(addr) {
+		return true
+	}
+	// A transition address reaches an IPv4 host, so the IPv4 it names is what matters.
+	inner, ok := unwrapLogoEmbeddedIPv4(addr)
+	return ok && quickPlayDeniedProbeAddr(inner)
+}
+
+// quickPlayDeniedProbeAddr is the single destination test shared by a literal host and the IPv4
+// address an IPv6 transition wrapper carries.
+func quickPlayDeniedProbeAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	// 0.0.0.0 and :: reach the local host on every platform; fe80::/10 and 169.254.0.0/16
+	// reach the local link, which is where the cloud metadata endpoints live. A multicast
+	// group is never a stream a user typed on purpose.
+	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || quickPlayTeredo.Contains(addr) {
+		return true
+	}
+	for _, meta := range quickPlayMetadataAddrs {
+		if addr == meta {
+			return true
+		}
+	}
+	return false
+}
+
 // sniffQuickPlayURLAsync classifies an extensionless address before playback: a playlist
 // raises the import banner, a direct stream plays, and rejected content reports the
 // sniffer's sanitized detail instead of failing silently in the player.
 func (a *app) sniffQuickPlayURLAsync(raw string) {
 	failurePrefix := i18n.T(a.settings.language, "链接检测失败：")
+	if !quickPlayAutoSniffAllowed(raw) {
+		// No request is issued: automatic sniffing follows the address without asking, so a
+		// link-local, metadata or local-file destination is refused before the socket opens.
+		a.quickPlayError = failurePrefix + i18n.T(a.settings.language, "不支持自动检测该地址")
+		return
+	}
 	qGen := a.currentQuickWinGen()
 	probeSeq := a.nextQuickProbeSeq()
 	name := strings.TrimSpace(a.quickPlayName)
@@ -451,14 +792,17 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	client, clientErr := a.httpClientForChannel(nil, probeCh)
 	if clientErr != nil {
 		a.setQuickLinkProbe(modalLinkProbe{})
-		a.quickPlayError = failurePrefix + clientErr.Error()
+		a.quickPlayError = failurePrefix + scrubModalErrorCredentials(clientErr.Error())
 		return
 	}
 	sniffer := a.playlistSnifferForChannelRequest(probeCh, raw, client)
-	ctx := a.baseContext()
+	ctx, cancel := context.WithCancel(a.baseContext())
+	registerQuickProbe(a, probeSeq, cancel)
 	headers := combineStandardHeaders(submittedRec.UA, submittedRec.Referer, submittedRec.Headers)
 	a.setQuickLinkProbe(modalLinkProbe{checking: true, url: raw})
 	go func() {
+		defer releaseQuickProbe(a, probeSeq)
+		defer cancel()
 		out := sniffer.Sniff(ctx, raw, headers, "")
 		a.dispatchTo(winScopeQuick, func() {
 			if a.currentQuickWinGen() != qGen || a.currentQuickProbeSeq() != probeSeq {
@@ -547,15 +891,13 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 	ui.Row(c).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tr("已添加视频")).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).Grow(1)
 		if len(a.localVideoHistory) > 0 {
-			if action.Button(c.Key("qp-clear-local"), tr("清空"), action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).Clicked() {
+			a.renderQuickPlayClearButton(c, "qp-clear-local", 2, func() {
 				prev := a.localVideoHistory
 				a.localVideoHistory = nil
-				if err := a.persistLocalVideoHistory(); err != nil {
+				failure := tr("清空已添加视频失败：")
+				if err := a.saveLocalVideoHistory(failure); err != nil {
 					a.localVideoHistory = prev
-					a.setNotice(tr("清空已添加视频失败：")+err.Error(), true)
+					a.setNotice(failure+err.Error(), true)
 				} else {
 					cleared := make([]string, len(prev))
 					for i, v := range prev {
@@ -563,7 +905,7 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 					}
 					evictLocalVideoSizeCache(cleared...)
 				}
-			}
+			})
 		}
 	})
 
@@ -582,43 +924,30 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 				layout.Divider(c, layout.DividerProps{})
 			}
 			sizeLabel := a.localVideoFileSizeLabel(v.Path)
-			row := ui.Row(c.Key("qp-local-"+v.Path)).FillWidth().Padding(10, 14).AlignItems(ui.Center).Gap(10)
-			switch {
-			case row.Pressed():
-				row.Background(tk.FillSecondary)
-			case row.Hovered():
-				row.Background(tk.FillQuaternary)
-			}
-			row.Children(func() {
-				ui.Icon(c, lucide.Film()).FontSize(15).TextColor(tk.TextTertiary)
-				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-					ui.Text(c, v.Name).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, v.Path).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(1).MinWidth(0)
-						if sizeLabel != "" {
-							ui.Text(c, "·").FontSize(11).TextColor(tk.TextTertiary).SingleLine().Shrink(0)
-							ui.Text(c, sizeLabel).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(0)
-						}
+			// Capture the path, not the row index: the history can be
+			// reordered or shrunk (delete, re-add) before the click lands.
+			path := v.Path
+			play := func() { a.playQuickLocalVideoPath(path) }
+			ui.Row(c.Key("qp-local-"+v.Path)).FillWidth().Padding(4, 14, 4, 8).AlignItems(ui.Center).Gap(8).Children(func() {
+				quickPlayHistoryRowButton(c.Key("qp-local-name-"+v.Path), v.Name, play, func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Icon(c, lucide.Film()).FontSize(15).TextColor(tk.TextTertiary).Shrink(0)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Text(c, v.Name).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, v.Path).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(1).MinWidth(0)
+								if sizeLabel != "" {
+									ui.Text(c, "·").FontSize(11).TextColor(tk.TextTertiary).SingleLine().Shrink(0)
+									ui.Text(c, sizeLabel).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(0)
+								}
+							})
+						})
 					})
 				})
-				if action.Button(c.Key("qp-local-play-"+v.Path), tr("播放"), action.ButtonProps{
+				action.Button(c.Key("qp-local-play-"+v.Path), tr("播放"), action.ButtonProps{
 					Variant: action.Filled,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.nextQuickProbeSeq()
-					a.setQuickLinkProbe(modalLinkProbe{})
-					playlist := make([]model.Channel, len(a.localVideoHistory))
-					for j, item := range a.localVideoHistory {
-						ch := model.Channel{
-							model.KeyName:       item.Name,
-							model.KeyURL:        filePathToURL(item.Path),
-							model.KeyGroupTitle: tr("本地视频"),
-						}
-						ch.EnsureKey()
-						playlist[j] = ch
-					}
-					a.openTrustedLocalVideo(playlist[i], playlist, i)
-				}
+				}).OnClick(play)
 				action.ActionIcon(c.Key("qp-local-del-"+v.Path), lucide.X(), action.ActionIconProps{
 					Variant: action.ActionIconBorderless,
 					Size:    theme.Small,
@@ -631,6 +960,36 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 	})
 }
 
+// playQuickLocalVideoPath plays the history entry for path, or does nothing
+// when it has left the list since the row was built.
+func (a *app) playQuickLocalVideoPath(path string) {
+	idx := slices.IndexFunc(a.localVideoHistory, func(v localVideoRecord) bool { return v.Path == path })
+	if idx < 0 {
+		return
+	}
+	a.playQuickLocalVideo(idx)
+}
+
+func (a *app) playQuickLocalVideo(index int) {
+	if index < 0 || index >= len(a.localVideoHistory) {
+		return
+	}
+	a.nextQuickProbeSeq()
+	a.setQuickLinkProbe(modalLinkProbe{})
+	group := i18n.T(a.settings.language, "本地视频")
+	playlist := make([]model.Channel, len(a.localVideoHistory))
+	for i, item := range a.localVideoHistory {
+		ch := model.Channel{
+			model.KeyName:       item.Name,
+			model.KeyURL:        filePathToURL(item.Path),
+			model.KeyGroupTitle: group,
+		}
+		ch.EnsureKey()
+		playlist[i] = ch
+	}
+	a.openTrustedLocalVideo(playlist[index], playlist, index)
+}
+
 func (a *app) deleteLocalVideoRecord(path string) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	idx := slices.IndexFunc(a.localVideoHistory, func(v localVideoRecord) bool {
@@ -639,11 +998,12 @@ func (a *app) deleteLocalVideoRecord(path string) {
 	if idx < 0 {
 		return
 	}
-	prev := slices.Clone(a.localVideoHistory)
+	prev := a.localVideoHistory
 	a.localVideoHistory = slices.Delete(slices.Clone(a.localVideoHistory), idx, idx+1)
-	if err := a.persistLocalVideoHistory(); err != nil {
+	failure := tr("移除视频失败：")
+	if err := a.saveLocalVideoHistory(failure); err != nil {
 		a.localVideoHistory = prev
-		a.setNotice(tr("移除视频失败：")+err.Error(), true)
+		a.setNotice(failure+err.Error(), true)
 		return
 	}
 	// Drop the cached size label so a re-added video is re-probed instead of

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"kankan/internal/source"
+	"binggantv/internal/source"
 )
 
 type Provider string
@@ -53,17 +53,16 @@ type TranslatorConfig struct {
 	HasCustomGoogle    bool
 	DeepLAuthKey       string
 	DeepLEndpoint      string
-	// DeepLCustom selects the user's own DeepL key/endpoint. When false (the
-	// default) an empty DeepLAuthKey keeps using the keyless DeepL web
-	// fallback; a configured key still takes the documented REST path.
+	// DeepLCustom selects the user's DeepL key and REST endpoint. The default
+	// uses the keyless DeepL web endpoint.
 	DeepLCustom        bool
 	TencentSecretID    string
 	TencentSecretKey   string
 	TencentRegion      string
 	MTranServerBaseURL string
 	MTranServerAPIKey  string
-	// MTranCustom selects a user-hosted MTranServer. When false (the default)
-	// an empty MTranServerBaseURL uses the built-in https://mt.aptv.app.
+	// MTranCustom selects a user-hosted MTranServer and its optional API key.
+	// The default uses https://mt.aptv.app without credentials.
 	MTranCustom        bool
 	LLMBaseURL         string
 	LLMAPIKey          string
@@ -76,14 +75,15 @@ type TranslatorConfig struct {
 	// when Apple Translation is unavailable.
 	SystemFallback Provider
 
-	// EndpointOverride replaces the full translation endpoint. For Edge free
+	// EndpointOverride replaces the full translation endpoint, except for
+	// built-in DeepL and MTranServer. For Edge free
 	// translation it also uses /translate/auth on that host unless the auth
 	// endpoint is set explicitly.
 	EndpointOverride         string
 	EdgeAuthEndpointOverride string
 
 	// deeplWebEndpointOverride redirects the keyless DeepL web JSON-RPC
-	// fallback used when no authentication key is configured. It is
+	// endpoint used in built-in mode. It is
 	// unexported so that only tests and in-package callers can point it at a
 	// local server.
 	deeplWebEndpointOverride string
@@ -150,6 +150,8 @@ type TranslationRequestError struct {
 	StatusCode int
 	Message    string
 	Err        error
+	// RetryAfter is the server's Retry-After hint for HTTP failures, or zero.
+	RetryAfter time.Duration
 }
 
 func (e *TranslationRequestError) Error() string {
@@ -225,15 +227,71 @@ type Translator struct {
 	configVersion uint64
 	cache         map[string]string
 	cacheOrder    []string // insertion order of cache keys, for age-based eviction
-	failureCache  map[string]time.Time
+	failureCache  map[string]failureEntry
 	inFlight      map[string]*inFlightCall
 	edge          *edgeTokenCache
+	breakers      map[Provider]*providerBreaker
+	sem           chan struct{} // bounds concurrent provider requests
 
 	// customProxyClient is built once per configuration and reused by every
 	// request; UpdateConfig and Close release the previous client's idle
 	// connections.
 	customProxyClient *http.Client
 	customProxyErr    error
+}
+
+// failureEntry remembers when a translation failed and why, so a cached
+// failure still tells the caller the real cause (for example an invalid key).
+type failureEntry struct {
+	at  time.Time
+	err error
+}
+
+// providerBreaker backs a provider off after an authentication, quota, or
+// rate-limit rejection so a live subtitle stream does not hammer an endpoint
+// that will keep refusing it (and risk an account ban).
+type providerBreaker struct {
+	until    time.Time
+	failures int
+	err      error
+}
+
+const (
+	breakerMinBackoff = 30 * time.Second
+	breakerMaxBackoff = 5 * time.Minute
+
+	// maxConcurrentProviderRequests bounds simultaneous provider calls from
+	// one Translator.
+	maxConcurrentProviderRequests = 4
+)
+
+// breakerTripsOn reports whether err is a provider rejection that should open
+// the circuit breaker.
+func breakerTripsOn(err error) bool {
+	code, ok := providerStatusCode(err)
+	if !ok {
+		return false
+	}
+	switch code {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
+// breakerDelay returns how long to back off after the failures-th consecutive
+// rejection: the server's Retry-After when it sent one, otherwise 30s doubling
+// up to 5m.
+func breakerDelay(err error, failures int) time.Duration {
+	var reqErr *TranslationRequestError
+	if errors.As(err, &reqErr) && reqErr.RetryAfter > 0 {
+		return max(reqErr.RetryAfter, time.Second)
+	}
+	delay := breakerMinBackoff
+	for i := 1; i < failures && delay < breakerMaxBackoff; i++ {
+		delay *= 2
+	}
+	return min(delay, breakerMaxBackoff)
 }
 
 type inFlightCall struct {
@@ -268,7 +326,11 @@ func (t *Translator) UpdateConfig(config TranslatorConfig) {
 	t.configVersion++
 	t.cache = make(map[string]string)
 	t.cacheOrder = nil
-	t.failureCache = make(map[string]time.Time)
+	t.failureCache = make(map[string]failureEntry)
+	t.breakers = make(map[Provider]*providerBreaker)
+	if t.sem == nil {
+		t.sem = make(chan struct{}, maxConcurrentProviderRequests)
+	}
 	t.inFlight = make(map[string]*inFlightCall)
 	t.edge = &edgeTokenCache{gate: make(chan struct{}, 1)}
 	previous := t.customProxyClient
@@ -386,12 +448,16 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 		t.mu.Unlock()
 		return result, nil
 	}
-	if failedAt, ok := t.failureCache[key]; ok {
-		if time.Since(failedAt) < failureCacheTTL {
+	if failed, ok := t.failureCache[key]; ok {
+		if time.Since(failed.at) < failureCacheTTL {
 			t.mu.Unlock()
-			return "", ErrTranslationRecentlyFailed
+			return "", recentFailure(failed.err)
 		}
 		delete(t.failureCache, key)
+	}
+	if breaker := t.breakers[config.Provider]; breaker != nil && time.Now().Before(breaker.until) {
+		t.mu.Unlock()
+		return "", recentFailure(breaker.err)
 	}
 
 	version := t.configVersion
@@ -403,7 +469,7 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 		requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &inFlightCall{done: make(chan struct{}), cancel: cancel}
 		t.inFlight[key] = call
-		go t.translateShared(requestCtx, call, version, config, t.edge, proxyClient, proxyErr, text, key)
+		go t.translateShared(requestCtx, call, version, config, t.edge, proxyClient, proxyErr, t.sem, text, key)
 	}
 	call.waiters++
 	t.mu.Unlock()
@@ -425,12 +491,41 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 	}
 }
 
-func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, version uint64, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, text, key string) {
+// recentFailure wraps the cached cause so callers can match
+// ErrTranslationRecentlyFailed and still see why the translation failed.
+func recentFailure(cause error) error {
+	if cause == nil {
+		return ErrTranslationRecentlyFailed
+	}
+	return fmt.Errorf("%w: %w", ErrTranslationRecentlyFailed, cause)
+}
+
+func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, version uint64, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, sem chan struct{}, text, key string) {
+	// close(call.done) must run on every path (it is registered first, so it
+	// runs last): a waiter blocked on done would otherwise hang forever.
+	defer close(call.done)
 	defer call.cancel()
-	call.result, call.err = requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, key)
+	defer func() {
+		// Last-resort guard for a panic in the bookkeeping below. The
+		// deferred Unlock registered there has already run.
+		if r := recover(); r != nil {
+			if call.err == nil {
+				call.result, call.err = "", fmt.Errorf("translation failed unexpectedly: %v", r)
+			}
+			t.mu.Lock()
+			if t.inFlight[key] == call {
+				delete(t.inFlight, key)
+			}
+			t.mu.Unlock()
+		}
+	}()
+	call.result, call.err = t.runProviderRequest(ctx, config, edge, proxyClient, proxyErr, sem, text, key)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.configVersion == version {
+		t.recordBreakerLocked(config.Provider, call.err)
+	}
 	if t.configVersion == version && t.inFlight[key] == call {
 		delete(t.inFlight, key)
 		if call.err == nil {
@@ -438,18 +533,54 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 		} else if ctx.Err() == nil {
 			now := time.Now()
 			if len(t.failureCache) >= maxCacheEntries {
-				for key, failedAt := range t.failureCache {
-					if now.Sub(failedAt) >= failureCacheTTL {
+				for key, failed := range t.failureCache {
+					if now.Sub(failed.at) >= failureCacheTTL {
 						delete(t.failureCache, key)
 					}
 				}
 			}
 			if len(t.failureCache) < maxCacheEntries {
-				t.failureCache[key] = now
+				t.failureCache[key] = failureEntry{at: now, err: call.err}
 			}
 		}
 	}
-	close(call.done)
+}
+
+// runProviderRequest waits for a free provider slot, runs the request, and
+// converts a provider panic into an error so it can never crash the app.
+func (t *Translator) runProviderRequest(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, sem chan struct{}, text, key string) (result string, err error) {
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			result, err = "", fmt.Errorf("%s translation: provider panic: %v", config.Provider, r)
+		}
+	}()
+	return requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, key)
+}
+
+// recordBreakerLocked opens, extends, or clears the provider's circuit breaker
+// from one request outcome. Callers hold t.mu.
+func (t *Translator) recordBreakerLocked(provider Provider, err error) {
+	switch {
+	case err == nil:
+		delete(t.breakers, provider)
+	case breakerTripsOn(err):
+		breaker := t.breakers[provider]
+		if breaker == nil {
+			breaker = &providerBreaker{}
+			t.breakers[provider] = breaker
+		}
+		breaker.failures++
+		breaker.until = time.Now().Add(breakerDelay(err, breaker.failures))
+		breaker.err = err
+	}
 }
 
 // cacheTranslationLocked stores a translation and evicts the oldest quarter of
@@ -508,6 +639,8 @@ func requestTranslation(ctx context.Context, config TranslatorConfig, edge *edge
 		client: proxyClient,
 		err:    proxyErr,
 	})
+	text = truncateRunes(text, maxTranslateTextRunes)
+	ctx = withRedactions(ctx, translationSecrets(config, text, llmMessage)...)
 	var result string
 	var err error
 	switch config.Provider {
@@ -527,6 +660,10 @@ func requestTranslation(ctx context.Context, config TranslatorConfig, edge *edge
 		return "", fmt.Errorf("unknown translation provider %q", config.Provider)
 	}
 	if err != nil {
+		var reqErr *TranslationRequestError
+		if errors.As(err, &reqErr) && reqErr.Provider == "" {
+			reqErr.Provider = config.Provider
+		}
 		return "", fmt.Errorf("%s translation: %w", config.Provider, err)
 	}
 	result = strings.TrimSpace(result)
@@ -534,4 +671,22 @@ func requestTranslation(ctx context.Context, config TranslatorConfig, edge *edge
 		return "", fmt.Errorf("%s translation: empty translation response", config.Provider)
 	}
 	return result, nil
+}
+
+// translationSecrets lists the credentials and request text of one translation
+// so provider error bodies that echo them back can be scrubbed.
+func translationSecrets(config TranslatorConfig, text, llmMessage string) []string {
+	secrets := []string{
+		config.MicrosoftAPIKey, config.GoogleAPIKey, config.DeepLAuthKey, config.TencentSecretID,
+		config.TencentSecretKey, config.MTranServerAPIKey, config.LLMAPIKey, text,
+	}
+	if config.Provider == ProviderLLM {
+		secrets = append(secrets, llmMessage)
+		for line := range strings.SplitSeq(llmMessage, "\n") {
+			if line = strings.TrimSpace(line); len([]rune(line)) >= 4 {
+				secrets = append(secrets, line)
+			}
+		}
+	}
+	return secrets
 }

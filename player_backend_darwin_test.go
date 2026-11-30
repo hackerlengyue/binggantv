@@ -14,8 +14,8 @@ import (
 	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 
-	"kankan/internal/player"
-	"kankan/modules/appleplayer"
+	"binggantv/internal/player"
+	"binggantv/modules/appleplayer"
 )
 
 // fakeAppleEngine implements appleplayer.Player in memory: it records every

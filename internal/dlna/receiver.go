@@ -11,10 +11,12 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +25,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 
-	"kankan/internal/parser/m3u"
+	"binggantv/internal/parser/m3u"
 )
 
 const (
@@ -46,6 +48,13 @@ const (
 	// maxConcurrentUploads bounds simultaneous POST /media/upload handlers so a
 	// burst cannot fill the disk or pin every request goroutine.
 	maxConcurrentUploads = 2
+	// maxConcurrentDownloads bounds simultaneous GET /media/<token> handlers so
+	// a local burst cannot exhaust file descriptors or the server's write path.
+	maxConcurrentDownloads = 32
+	// maxMetadataTitleRunes caps the title copied out of DIDL-Lite metadata. A
+	// renderer may send megabytes of DIDL, so the stored and re-emitted title
+	// must be bounded instead of forwarded verbatim.
+	maxMetadataTitleRunes = 512
 	// defaultUploadIdleTimeout bounds a single body read of an upload, so a
 	// stalled sender is dropped instead of pinning the handler forever.
 	defaultUploadIdleTimeout = 30 * time.Second
@@ -128,6 +137,9 @@ type Receiver struct {
 	// notifyInterval overrides the alive refresh interval; zero selects half
 	// the advertised CACHE-CONTROL max-age (15 minutes).
 	notifyInterval time.Duration
+	// removeFile overrides os.Remove for uploaded media cleanup so tests on
+	// non-Windows hosts can simulate Windows sharing-violation failures.
+	removeFile func(string) error
 
 	mu  sync.Mutex
 	id  string
@@ -156,8 +168,6 @@ type receiverRun struct {
 	positionProvider      func() (position, duration time.Duration)
 	mediaDurationProvider func(mediaGen uint64) time.Duration
 
-	// lanIP is the interface address handed to senders for pushed media.
-	lanIP          net.IP
 	mediaDir       string
 	maxUploadBytes int64
 
@@ -167,13 +177,16 @@ type receiverRun struct {
 	uploadIdleTimeout   time.Duration
 	uploadTotalTimeout  time.Duration
 	downloadIdleTimeout time.Duration
+	// downloadSem is a capacity-maxConcurrentDownloads semaphore: a burst of
+	// /media/<token> requests past the cap is answered 503 instead of pinning
+	// unbounded file descriptors and handler goroutines.
+	downloadSem chan struct{}
 
 	// SSDP NOTIFY announcements (APTV Ch. 9.1.1): the run broadcasts an
 	// ssdp:alive burst on Start and every notifyInterval, and one ssdp:byebye
-	// burst on Stop. notifyLocation is the LOCATION advertised in alive packets.
+	// burst on Stop. Each burst uses the address of its sending interface.
 	notifySender   func(packets [][]byte, byebye bool) error
 	notifyInterval time.Duration
-	notifyLocation string
 	notifyStarted  bool
 	notifyDone     chan struct{}
 
@@ -185,6 +198,13 @@ type receiverRun struct {
 	// publishMu serializes install-and-notify of pushed media, so an older
 	// upload can never announce a URL a newer upload already replaced.
 	publishMu sync.Mutex
+
+	// pendingRemoveMu guards pendingRemovals, paths whose os.Remove failed
+	// (such as on Windows while a reader still held a handle). They are retried
+	// whenever a download reader closes, on subsequent uploads, and on Stop.
+	pendingRemoveMu sync.Mutex
+	pendingRemovals []string
+	removeFile      func(string) error
 
 	// cmdLock is a capacity-1 semaphore paired with commands so waiting SOAP
 	// requests can abort on context cancellation while all SOAP actions,
@@ -271,6 +291,8 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 		uploadIdleTimeout:     uploadIdle,
 		uploadTotalTimeout:    uploadTotal,
 		downloadIdleTimeout:   downloadIdle,
+		downloadSem:           make(chan struct{}, maxConcurrentDownloads),
+		removeFile:            r.removeFile,
 		cmdLock:               make(chan struct{}, 1),
 		media:                 ReceivedMedia{Volume: 100, HasRenderingState: true},
 		transport:             "NO_MEDIA_PRESENT",
@@ -288,16 +310,6 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	if !r.DisableSSDP {
 		run.ssdp, err = listenSSDP(r.SSDPAddr, interfaces)
 	}
-	var lanIP net.IP
-	if len(run.ssdp) > 0 {
-		lanIP = run.ssdp[0].ip
-	}
-	if lanIP == nil && len(interfaces) > 0 {
-		lanIP = net.IP(interfaces[0].ip[:])
-	}
-	// Publish the LAN address before serving so upload handlers never race
-	// with the assignment.
-	run.lanIP = lanIP
 	r.run = run
 	run.workers.Go(func() { _ = run.server.Serve(listener) })
 	for _, socket := range run.ssdp {
@@ -307,23 +319,19 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	// waiting for an M-SEARCH, matching APTV Ch. 9.1.1. The sender override in
 	// tests both captures the packets and enables announcements for a unicast
 	// SSDPAddr without touching the multicast group.
-	if !r.DisableSSDP && (r.notifySender != nil || (len(run.ssdp) > 0 && lanIP != nil && ssdpAddrIsMulticast(r.SSDPAddr))) {
+	if !r.DisableSSDP && (r.notifySender != nil || (len(run.ssdp) > 0 && ssdpAddrIsMulticast(r.SSDPAddr))) {
 		run.notifySender = r.notifySender
-		if run.notifySender == nil {
-			run.notifySender = broadcastSSDPNotify
-		}
 		run.notifyInterval = r.notifyInterval
 		if run.notifyInterval <= 0 {
 			run.notifyInterval = ssdpAliveRefreshInterval
 		}
-		run.notifyLocation = "http://" + run.addressFor(lanIP, nil) + descriptionPath
 		run.notifyDone = make(chan struct{})
 		run.notifyStarted = true
 		run.workers.Go(func() { run.ssdpNotifyLoop() })
 	}
 	run.unwatch = context.AfterFunc(lifetime, func() { _ = r.stop(run) })
 
-	return run.addressFor(lanIP, nil), err
+	return run.addressFor(firstSSDPInterfaceIP(interfaces), nil), err
 }
 
 // SetMaxUploadBytes caps the body of POST /media/upload. A non-positive value
@@ -463,7 +471,7 @@ func (r *Receiver) stop(expected *receiverRun) error {
 	// this device immediately instead of waiting for the max-age to lapse.
 	if run.notifyStarted && run.notifyDone != nil {
 		<-run.notifyDone
-		_ = run.notifySender(run.notifyPackets(true), true)
+		_ = run.sendSSDPNotify(true)
 	}
 	for _, socket := range run.ssdp {
 		_ = socket.conn.Close()
@@ -480,6 +488,7 @@ func (r *Receiver) stop(expected *receiverRun) error {
 	// before deleting the media directory they may still be writing.
 	run.closeHandlers()
 	run.clearPushedMedia()
+	run.retryPendingRemovals()
 	if run.mediaDir != "" {
 		_ = os.RemoveAll(run.mediaDir)
 	}
@@ -571,6 +580,22 @@ func (run *receiverRun) addressFor(ip net.IP, peer *net.UDPAddr) string {
 	return addr.String()
 }
 
+func firstSSDPInterfaceIP(interfaces []ssdpInterface) net.IP {
+	if len(interfaces) == 0 {
+		return nil
+	}
+	return net.IP(interfaces[0].ip[:])
+}
+
+func (run *receiverRun) uploadAddress(r *http.Request) string {
+	// The accepted socket identifies the address the sender already reached.
+	// Never derive it from Host or forwarding headers supplied by the sender.
+	if addr, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok && !addr.IP.IsUnspecified() {
+		return addr.String()
+	}
+	return run.addressFor(firstSSDPInterfaceIP(ssdpInterfaces()), nil)
+}
+
 // pushedMedia is a local file a sender streamed to the receiver, served back
 // on /media/<token>.
 type pushedMedia struct {
@@ -592,6 +617,13 @@ type mediaUploadResponse struct {
 // reports the LAN URL the receiver serves it on. The media callback then
 // starts playback of that URL.
 func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request) {
+	// The upload endpoint is for native senders. Refuse browser Origin and
+	// Fetch Metadata headers by presence, before reserving an upload slot.
+	if browserHeadersPresent(r) {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "跨站上传已被拒绝", http.StatusForbidden)
+		return
+	}
 	release, ok := run.acquireUploadSlot()
 	if !ok {
 		w.Header().Set("Connection", "close")
@@ -625,6 +657,7 @@ func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request
 		http.Error(w, "DLNA 媒体目录不可用", http.StatusInternalServerError)
 		return
 	}
+	run.retryPendingRemovals()
 
 	file, err := os.CreateTemp(run.mediaDir, "upload-*"+ext)
 	if err != nil {
@@ -644,7 +677,7 @@ func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request
 		copyErr = closeErr
 	}
 	if copyErr != nil {
-		_ = os.Remove(tempPath)
+		run.removeOrDefer(tempPath)
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(copyErr, &maxBytesErr) {
 			http.Error(w, "媒体文件超过上传大小限制", http.StatusRequestEntityTooLarge)
@@ -658,30 +691,30 @@ func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if written == 0 {
-		_ = os.Remove(tempPath)
+		run.removeOrDefer(tempPath)
 		http.Error(w, "上传内容为空", http.StatusBadRequest)
 		return
 	}
 	token, err := mediaUploadToken()
 	if err != nil {
-		_ = os.Remove(tempPath)
+		run.removeOrDefer(tempPath)
 		http.Error(w, "生成媒体地址失败", http.StatusInternalServerError)
 		return
 	}
 	path := filepath.Join(run.mediaDir, token+ext)
 	if err := os.Rename(tempPath, path); err != nil {
-		_ = os.Remove(tempPath)
+		run.removeOrDefer(tempPath)
 		http.Error(w, "保存上传文件失败", http.StatusInternalServerError)
 		return
 	}
 
 	pushed := &pushedMedia{token: token, path: path, ext: ext, title: title, size: written}
-	mediaURL := "http://" + run.addressFor(run.lanIP, nil) + mediaServePrefix + token
+	mediaURL := "http://" + run.uploadAddress(r) + mediaServePrefix + token
 	// Installing the file and notifying the app are one serialized step: until
 	// this upload's callback has run, no later upload can replace and unlink
 	// the file the callback is about to announce.
 	if !run.publishPushedMedia(pushed, mediaURL) {
-		_ = os.Remove(path)
+		run.removeOrDefer(path)
 		http.Error(w, "接收服务已停止", http.StatusServiceUnavailable)
 		return
 	}
@@ -707,11 +740,79 @@ func (run *receiverRun) publishPushedMedia(pushed *pushedMedia, mediaURL string)
 	run.pushed = pushed
 	run.pushedMu.Unlock()
 	// One pushed file at a time: the replaced file and its URL are gone.
+	// Retry any earlier deferred removals first, then remove (or defer) previous.
+	run.retryPendingRemovals()
 	if previous != nil {
-		_ = os.Remove(previous.path)
+		run.removeOrDefer(previous.path)
 	}
 	run.notifyPushedMedia(pushed, mediaURL)
 	return true
+}
+
+func (run *receiverRun) doRemove(path string) error {
+	if run.removeFile != nil {
+		return run.removeFile(path)
+	}
+	return os.Remove(path)
+}
+
+// removeOrDefer deletes path immediately when possible; if removal fails for
+// any reason other than already-nonexistent (for example a Windows sharing
+// violation), path is recorded in pendingRemovals for retry once active readers
+// close, on subsequent uploads, or on Stop.
+func (run *receiverRun) removeOrDefer(path string) {
+	if path == "" {
+		return
+	}
+	err := run.doRemove(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	run.pendingRemoveMu.Lock()
+	defer run.pendingRemoveMu.Unlock()
+	for _, existing := range run.pendingRemovals {
+		if existing == path {
+			return
+		}
+	}
+	run.pendingRemovals = append(run.pendingRemovals, path)
+}
+
+// retryPendingRemovals retries deleting every queued path outside the mutex so
+// filesystem operations never block concurrent handlers.
+func (run *receiverRun) retryPendingRemovals() {
+	run.pendingRemoveMu.Lock()
+	if len(run.pendingRemovals) == 0 {
+		run.pendingRemoveMu.Unlock()
+		return
+	}
+	pending := run.pendingRemovals
+	run.pendingRemovals = nil
+	run.pendingRemoveMu.Unlock()
+
+	var stillPending []string
+	for _, path := range pending {
+		if err := run.doRemove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			stillPending = append(stillPending, path)
+		}
+	}
+	if len(stillPending) == 0 {
+		return
+	}
+	run.pendingRemoveMu.Lock()
+	defer run.pendingRemoveMu.Unlock()
+	for _, path := range stillPending {
+		dup := false
+		for _, existing := range run.pendingRemovals {
+			if existing == path {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			run.pendingRemovals = append(run.pendingRemovals, path)
+		}
+	}
 }
 
 // acquireUploadSlot reserves one of the run's upload slots. It reports false
@@ -782,6 +883,13 @@ func (run *receiverRun) handleMediaServe(w http.ResponseWriter, r *http.Request)
 	if !allowHTTPMethod(w, r, http.MethodGet) {
 		return
 	}
+	release, ok := run.acquireDownloadSlot()
+	if !ok {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "下载并发数已达上限", http.StatusServiceUnavailable)
+		return
+	}
+	defer release()
 	token := strings.TrimPrefix(r.URL.Path, mediaServePrefix)
 	if token == "" || strings.ContainsAny(token, `/\`) {
 		http.NotFound(w, r)
@@ -794,12 +902,15 @@ func (run *receiverRun) handleMediaServe(w http.ResponseWriter, r *http.Request)
 		http.NotFound(w, r)
 		return
 	}
-	file, err := os.Open(pushed.path)
+	file, err := openMediaReadShareDelete(pushed.path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	defer file.Close()
+	defer func() {
+		_ = file.Close()
+		run.retryPendingRemovals()
+	}()
 	info, err := file.Stat()
 	if err != nil {
 		http.NotFound(w, r)
@@ -822,6 +933,21 @@ func (run *receiverRun) handleMediaServe(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", mediaContentType(pushed.ext))
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(writer, r, pushed.title+pushed.ext, info.ModTime(), file)
+}
+
+// acquireDownloadSlot reserves one of the run's download slots. It reports
+// false when the concurrency cap is already reached; release must run when the
+// handler returns.
+func (run *receiverRun) acquireDownloadSlot() (release func(), ok bool) {
+	if run.downloadSem == nil {
+		return func() {}, true
+	}
+	select {
+	case run.downloadSem <- struct{}{}:
+		return func() { <-run.downloadSem }, true
+	default:
+		return nil, false
+	}
 }
 
 // downloadIdle returns the run's download write idle window.
@@ -869,8 +995,9 @@ func (run *receiverRun) clearPushedMedia() {
 	run.pushed = nil
 	run.pushedMu.Unlock()
 	if pushed != nil {
-		_ = os.Remove(pushed.path)
+		run.removeOrDefer(pushed.path)
 	}
+	run.retryPendingRemovals()
 }
 
 // notifyPushedMedia publishes the pushed file as the receiver's current media
@@ -933,13 +1060,13 @@ func normalizeMediaUploadExt(raw string) (string, bool) {
 	return ext, true
 }
 
-// sanitizeMediaUploadTitle strips control characters and caps the displayed
-// title, falling back to a generic name when nothing usable remains.
+// sanitizeMediaUploadTitle applies the metadata control filter and caps the
+// displayed title, falling back to a generic name when nothing usable remains.
 func sanitizeMediaUploadTitle(raw string) string {
 	var title strings.Builder
 	count := 0
 	for _, r := range strings.TrimSpace(raw) {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if isMetadataControlRune(r) {
 			continue
 		}
 		title.WriteRune(r)
@@ -1009,11 +1136,12 @@ func (run *receiverRun) ssdpNotifyTargets() []string {
 }
 
 // notifyPackets formats one NOTIFY announcement per advertised target.
-func (run *receiverRun) notifyPackets(byebye bool) [][]byte {
+func (run *receiverRun) notifyPackets(ip net.IP, byebye bool) [][]byte {
 	kind := SSDPAlive
 	if byebye {
 		kind = SSDPByebye
 	}
+	location := "http://" + run.addressFor(ip, nil) + descriptionPath
 	targets := run.ssdpNotifyTargets()
 	packets := make([][]byte, 0, len(targets))
 	for _, target := range targets {
@@ -1021,7 +1149,7 @@ func (run *receiverRun) notifyPackets(byebye bool) [][]byte {
 		if target != run.udn {
 			usn += "::" + target
 		}
-		packets = append(packets, BuildSSDPNotifyPacket(kind, target, usn, run.notifyLocation, "UPnP/1.0 kankan/1.0", defaultSSDPMaxAge))
+		packets = append(packets, BuildSSDPNotifyPacket(kind, target, usn, location, "UPnP/1.0 kankan/1.0", defaultSSDPMaxAge))
 	}
 	return packets
 }
@@ -1031,7 +1159,7 @@ func (run *receiverRun) notifyPackets(byebye bool) [][]byte {
 // this loop exits.
 func (run *receiverRun) ssdpNotifyLoop() {
 	defer close(run.notifyDone)
-	_ = run.notifySender(run.notifyPackets(false), false)
+	_ = run.sendSSDPNotify(false)
 	ticker := time.NewTicker(run.notifyInterval)
 	defer ticker.Stop()
 	for {
@@ -1039,7 +1167,7 @@ func (run *receiverRun) ssdpNotifyLoop() {
 		case <-run.ctx.Done():
 			return
 		case <-ticker.C:
-			_ = run.notifySender(run.notifyPackets(false), false)
+			_ = run.sendSSDPNotify(false)
 		}
 	}
 }
@@ -1054,12 +1182,14 @@ func ssdpAddrIsMulticast(addr string) bool {
 	return err == nil && parsed.IP.IsMulticast()
 }
 
-// broadcastSSDPNotify sends prepared NOTIFY packets to the SSDP multicast group
-// from every usable LAN interface, falling back to the default route when no
-// interface accepted the multicast interface option.
-func broadcastSSDPNotify(packets [][]byte, byebye bool) error {
-	_ = byebye
-	if len(packets) == 0 {
+// sendSSDPNotify discovers current interfaces for each burst. The location in
+// each packet must match the source address of that interface's multicast.
+func (run *receiverRun) sendSSDPNotify(byebye bool) error {
+	interfaces := ssdpInterfaces()
+	if run.notifySender != nil {
+		return run.notifySender(run.notifyPackets(firstSSDPInterfaceIP(interfaces), byebye), byebye)
+	}
+	if len(interfaces) == 0 {
 		return nil
 	}
 	target, err := net.ResolveUDPAddr("udp4", ssdpGroup)
@@ -1071,33 +1201,20 @@ func broadcastSSDPNotify(packets [][]byte, byebye bool) error {
 		return err
 	}
 	defer conn.Close()
-	send := func() error {
-		var lastErr error
-		for _, packet := range packets {
-			if _, err := conn.WriteToUDP(packet, target); err != nil {
-				lastErr = err
-			}
-		}
-		return lastErr
-	}
-	sent := false
 	var lastErr error
-	for _, iface := range ssdpInterfaces() {
+	for _, iface := range interfaces {
+		ip := net.IP(iface.ip[:])
+		if !run.httpAddr.IP.IsUnspecified() && !run.httpAddr.IP.Equal(ip) {
+			continue
+		}
 		if err := configureMulticast(conn, iface.ip); err != nil {
 			lastErr = err
 			continue
 		}
-		sent = true
-		if err := send(); err != nil {
-			lastErr = err
-		}
-	}
-	if !sent {
-		if err := configureMulticast(conn, [4]byte{}); err != nil {
-			lastErr = err
-		}
-		if err := send(); err != nil {
-			lastErr = err
+		for _, packet := range run.notifyPackets(ip, byebye) {
+			if _, err := conn.WriteToUDP(packet, target); err != nil {
+				lastErr = err
+			}
 		}
 	}
 	return lastErr
@@ -1110,6 +1227,15 @@ func (run *receiverRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer run.endHandler()
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// A DNS-rebinding page reaches this socket under its own attacker hostname
+	// but resolves it to the receiver's LAN IP, so Origin cannot be trusted to
+	// name the victim: the Host header itself must name the address the request
+	// actually arrived on. Every endpoint, including the description and SCPD
+	// documents a rebinding page reads to learn the control URLs and the
+	// /media/<token> download, is gated before dispatch.
+	if !run.requestHostAllowed(w, r) {
+		return
+	}
 	switch {
 	case r.URL.Path == mediaUploadPath:
 		if allowHTTPMethod(w, r, http.MethodPost) {
@@ -1142,6 +1268,103 @@ func (run *receiverRun) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.NotFound(w, r)
+}
+
+// maxReceiverHostLen bounds the Host value parsed for a request. It is far
+// longer than any legitimate receiver address and stops a huge header from
+// reaching the parsing helpers.
+const maxReceiverHostLen = 255
+
+// requestHostAllowed enforces the DNS-rebinding defense for every receiver
+// endpoint. A native UPnP/DLNA control point always addresses the receiver by
+// the literal LAN address (or localhost) it was advertised on, while a rebound
+// page keeps its attacker hostname in Host and so identifies itself here.
+//
+// The accepted forms are, after stripping an optional port:
+//   - the literal IP of the socket the request arrived on (from
+//     http.LocalAddrContextKey), compared after unmapping IPv4-in-IPv6 and
+//     dropping IPv6 zones;
+//   - "localhost", but only when both that socket address and the peer are
+//     loopback, so a remote peer can never reach the receiver under a name
+//     browsers treat as local.
+//
+// The Host port defaults to 80 per UPnP Device Architecture. The connection
+// supplies a concrete local IP even when the TCP listener binds a wildcard.
+func (run *receiverRun) requestHostAllowed(w http.ResponseWriter, r *http.Request) bool {
+	ctx := r.Context()
+	local, _ := ctx.Value(http.LocalAddrContextKey).(*net.TCPAddr)
+	// net/http always provides ServerContextKey on accepted connections.
+	// Direct calls to this private handler can supply a literal without a socket.
+	directCall := ctx.Value(http.ServerContextKey) == nil && ctx.Value(http.LocalAddrContextKey) == nil
+	if hostMatchesReceiver(r.Host, local, r.RemoteAddr, directCall) {
+		return true
+	}
+	w.Header().Set("Connection", "close")
+	http.Error(w, "请求的 Host 不是本接收服务地址", http.StatusForbidden)
+	return false
+}
+
+func hostMatchesReceiver(host string, local *net.TCPAddr, peerAddr string, directCall bool) bool {
+	name, port, ok := splitReceiverHost(host)
+	if !ok {
+		return false
+	}
+	socketMatchesPort := local != nil && local.Port == port
+	if strings.ToLower(name) == "localhost" {
+		return socketMatchesPort && local.IP.IsLoopback() && remoteAddrIsLoopback(peerAddr)
+	}
+	ip, err := netip.ParseAddr(name)
+	if err != nil || ip.Unmap().IsUnspecified() {
+		return false
+	}
+	return directCall || (socketMatchesPort && sameReceiverIP(ip, local.IP))
+}
+
+// splitReceiverHost parses the host and port of an HTTP authority.
+func splitReceiverHost(host string) (name string, port int, ok bool) {
+	if host == "" || len(host) > maxReceiverHostLen || hasControlRune(host) {
+		return "", 0, false
+	}
+	name, port = host, 80
+	bracketed := strings.HasPrefix(host, "[")
+	switch {
+	case bracketed && strings.HasSuffix(host, "]"):
+		name = host[1 : len(host)-1]
+	case strings.Contains(host, ":"):
+		var rawPort string
+		var err error
+		name, rawPort, err = net.SplitHostPort(host)
+		if err != nil {
+			return "", 0, false
+		}
+		number, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || number == 0 {
+			return "", 0, false
+		}
+		port = int(number)
+	}
+	if name == "" || bracketed != strings.Contains(name, ":") {
+		return "", 0, false
+	}
+	if _, zone, scoped := strings.Cut(name, "%"); scoped {
+		if zone == "" || strings.IndexFunc(zone, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
+				r >= '0' && r <= '9' || strings.ContainsRune("-._~", r))
+		}) >= 0 {
+			return "", 0, false
+		}
+	}
+	return name, port, true
+}
+
+// sameReceiverIP reports whether a parsed Host address names the socket address
+// ip, after unmapping IPv4-in-IPv6 forms and ignoring IPv6 zones.
+func sameReceiverIP(host netip.Addr, ip net.IP) bool {
+	local, isAddr := netip.AddrFromSlice(ip)
+	if !isAddr {
+		return false
+	}
+	return host.Unmap().WithZone("") == local.Unmap().WithZone("")
 }
 
 // beginHandler registers an active HTTP handler and reports false once Stop
@@ -1188,11 +1411,14 @@ func (run *receiverRun) description() []byte {
 	}
 	return []byte(xml.Header + `<root xmlns="` + upnpDeviceNamespace + `"><specVersion><major>1</major><minor>0</minor></specVersion><device>` +
 		soapArgument("deviceType", mediaRendererType) + soapArgument("friendlyName", run.friendlyName) +
-		"<manufacturer>kankan</manufacturer><modelName>DLNA MediaRenderer</modelName>" +
+		"<manufacturer>binggantv</manufacturer><modelName>DLNA MediaRenderer</modelName>" +
 		soapArgument("UDN", run.udn) + "<serviceList>" + services.String() + "</serviceList></device></root>")
 }
 
 func (run *receiverRun) handleSOAP(w http.ResponseWriter, r *http.Request, service rendererService) {
+	if !soapRequestAllowed(w, r) {
+		return
+	}
 	if r.ContentLength > maxXMLSize {
 		w.Header().Set("Connection", "close")
 		writeSOAPFaultStatus(w, http.StatusRequestEntityTooLarge, 402, "Request Entity Too Large")
@@ -1235,6 +1461,14 @@ func (run *receiverRun) handleSOAP(w http.ResponseWriter, r *http.Request, servi
 		return
 	}
 
+	if action == "SetAVTransportURI" && !localLoopbackSOAPCaller(r) {
+		raw := strings.TrimSpace(args["CurrentURI"])
+		if raw != "" && !remoteMediaURIAllowed(r.Context(), raw) {
+			writeSOAPFault(w, 714, "Illegal MIME-type")
+			return
+		}
+	}
+
 	response, fault, aborted := run.executeSOAPAction(r.Context(), action, args)
 	if aborted {
 		return
@@ -1244,6 +1478,63 @@ func (run *receiverRun) handleSOAP(w http.ResponseWriter, r *http.Request, servi
 		return
 	}
 	writeXML(w, http.StatusOK, BuildSOAPEnvelope(service.serviceType, action+"Response", response))
+}
+
+// soapRequestAllowed checks the SOAP media type before rejecting browser
+// requests by header presence, as the media upload endpoint does.
+func soapRequestAllowed(w http.ResponseWriter, r *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || len(r.Header.Values("Content-Type")) != 1 ||
+		(mediaType != "text/xml" && mediaType != "application/xml" && mediaType != "application/soap+xml") {
+		http.Error(w, "不支持的 SOAP Content-Type", http.StatusUnsupportedMediaType)
+		return false
+	}
+	if browserHeadersPresent(r) {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "跨站 SOAP 请求已被拒绝", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// browserHeadersPresent reports whether the request carries any header only a
+// browser adds: a CORS Origin or a Fetch Metadata Sec-Fetch-* header. Presence
+// alone is enough, including an empty value, because no native DLNA sender sets
+// either.
+func browserHeadersPresent(r *http.Request) bool {
+	for name := range r.Header {
+		name = http.CanonicalHeaderKey(name)
+		if name == "Origin" || strings.HasPrefix(name, "Sec-Fetch-") {
+			return true
+		}
+	}
+	return false
+}
+
+// localLoopbackSOAPCaller reports whether the request is a genuine local
+// integration, which may cast loopback and link-local URIs the receiver would
+// otherwise refuse from the LAN. The peer and Host must be loopback addresses,
+// and browser origin and fetch metadata must be absent.
+func localLoopbackSOAPCaller(r *http.Request) bool {
+	return remoteAddrIsLoopback(r.RemoteAddr) &&
+		!browserHeadersPresent(r) &&
+		hostIsLoopback(r.Host)
+}
+
+// hostIsLoopback reports whether an HTTP Host header names a loopback address.
+// A hostname other than localhost is never treated as loopback.
+func hostIsLoopback(host string) bool {
+	name, _, err := net.SplitHostPort(host)
+	if err != nil {
+		name = host
+		if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+			return net.ParseIP(name[1 : len(name)-1]).IsLoopback()
+		}
+	}
+	if strings.EqualFold(strings.TrimSuffix(name, "."), "localhost") {
+		return true
+	}
+	return net.ParseIP(name).IsLoopback()
 }
 
 func (run *receiverRun) lockCommands() {
@@ -1422,6 +1713,31 @@ func hasControlRune(value string) bool {
 	return false
 }
 
+func remoteAddrIsLoopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	return err == nil && net.ParseIP(host).IsLoopback()
+}
+
+func remoteMediaURIAllowed(ctx context.Context, raw string) bool {
+	if !canReceiveURI(raw) {
+		return false
+	}
+	uri, _ := url.Parse(raw)
+	host := uri.Hostname()
+	if !dlnaHostAllowed(host, false) {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	return err == nil && len(ips) > 0 && !slices.ContainsFunc(ips, func(ip netip.Addr) bool {
+		return !dlnaHostAllowed(ip.String(), false)
+	})
+}
+
 func canReceiveURI(value string) bool {
 	if value == "" || len(value) > maxURILength || hasControlRune(value) {
 		return false
@@ -1516,6 +1832,9 @@ func (run *receiverRun) positionInfoLocked() string {
 }
 
 func metadataTitle(metadata string) string {
+	if len(metadata) > maxXMLSize {
+		return ""
+	}
 	var didl struct {
 		ItemTitle      string `xml:"item>title"`
 		ContainerTitle string `xml:"container>title"`
@@ -1524,9 +1843,44 @@ func metadataTitle(metadata string) string {
 		return ""
 	}
 	if didl.ItemTitle != "" {
-		return didl.ItemTitle
+		return clampMetadataTitle(didl.ItemTitle)
 	}
-	return didl.ContainerTitle
+	return clampMetadataTitle(didl.ContainerTitle)
+}
+
+// clampMetadataTitle strips control and bidi-control runes from a title decoded
+// out of sender-supplied DIDL-Lite, then caps it at maxMetadataTitleRunes runes.
+// A renderer may send a megabyte of metadata, and the title is stored,
+// re-emitted in GetPositionInfo, and shown by the app, so it must stay bounded
+// and must never carry C0/C1 controls, DEL or bidi overrides — XML numeric
+// entities such as &#x9B; or &#x202E; decode straight into those runes.
+func clampMetadataTitle(title string) string {
+	if strings.IndexFunc(title, isMetadataControlRune) >= 0 {
+		title = strings.Map(func(r rune) rune {
+			if isMetadataControlRune(r) {
+				return -1
+			}
+			return r
+		}, title)
+	}
+	runes := 0
+	for end := range title {
+		if runes == maxMetadataTitleRunes {
+			return strings.Clone(strings.TrimSpace(title[:end]))
+		}
+		runes++
+	}
+	return title
+}
+
+// isMetadataControlRune reports whether a rune is a control character or a
+// bidirectional formatting rune that must never reach now-playing metadata.
+func isMetadataControlRune(r rune) bool {
+	return r < 0x20 ||
+		(r >= 0x7f && r <= 0x9f) ||
+		r == 0x061c || r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x206f)
 }
 
 func writeSOAPFault(w http.ResponseWriter, code int, description string) {

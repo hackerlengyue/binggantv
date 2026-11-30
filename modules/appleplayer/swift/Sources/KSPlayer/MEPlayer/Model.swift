@@ -86,56 +86,35 @@ public extension KSOptions {
     static var videoPlayerType: (VideoOutput & UIView).Type = MetalPlayView.self
     static var yadifMode = 1
     static var deInterlaceAddIdet = false
-    static func colorSpace(ycbcrMatrix: CFString?, transferFunction: CFString?) -> CGColorSpace? {
-        switch ycbcrMatrix {
-        case kCVImageBufferYCbCrMatrix_ITU_R_709_2:
-            return CGColorSpace(name: CGColorSpace.itur_709)
-        case kCVImageBufferYCbCrMatrix_ITU_R_601_4:
-            return CGColorSpace(name: CGColorSpace.sRGB)
-        case kCVImageBufferYCbCrMatrix_ITU_R_2020:
-            if transferFunction == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
-                if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
-                    return CGColorSpace(name: CGColorSpace.itur_2100_PQ)
-                } else if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, *) {
-                    return CGColorSpace(name: CGColorSpace.itur_2020_PQ)
-                } else {
-                    return CGColorSpace(name: CGColorSpace.itur_2020_PQ_EOTF)
-                }
-            } else if transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG {
-                if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
-                    return CGColorSpace(name: CGColorSpace.itur_2100_HLG)
-                } else {
-                    return CGColorSpace(name: CGColorSpace.itur_2020)
-                }
-            } else {
-                return CGColorSpace(name: CGColorSpace.itur_2020)
+    static func colorSpace(ycbcrMatrix: CFString?, transferFunction: CFString?, colorPrimaries: CFString? = nil) -> CGColorSpace? {
+        let isP3 = colorPrimaries == kCVImageBufferColorPrimaries_P3_D65 ||
+            colorPrimaries == kCVImageBufferColorPrimaries_DCI_P3
+        if transferFunction == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
+            if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
+                return CGColorSpace(name: isP3 ? CGColorSpace.displayP3_PQ : CGColorSpace.itur_2100_PQ)
             }
-        default:
-            return CGColorSpace(name: CGColorSpace.sRGB)
+            return CGColorSpace(name: CGColorSpace.itur_2020_PQ_EOTF)
         }
+        if transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG {
+            if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
+                return CGColorSpace(name: isP3 ? CGColorSpace.displayP3_HLG : CGColorSpace.itur_2100_HLG)
+            }
+            return CGColorSpace(name: CGColorSpace.itur_2020)
+        }
+        if isP3 {
+            return CGColorSpace(name: CGColorSpace.displayP3)
+        }
+        if colorPrimaries == kCVImageBufferColorPrimaries_ITU_R_2020 || ycbcrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 {
+            return CGColorSpace(name: CGColorSpace.itur_2020)
+        }
+        if colorPrimaries == kCVImageBufferColorPrimaries_ITU_R_709_2 || ycbcrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 {
+            return CGColorSpace(name: CGColorSpace.itur_709)
+        }
+        return CGColorSpace(name: CGColorSpace.sRGB)
     }
 
     static func colorSpace(colorPrimaries: CFString?) -> CGColorSpace? {
-        switch colorPrimaries {
-        case kCVImageBufferColorPrimaries_ITU_R_709_2:
-            return CGColorSpace(name: CGColorSpace.sRGB)
-        case kCVImageBufferColorPrimaries_DCI_P3:
-            if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, *) {
-                return CGColorSpace(name: CGColorSpace.displayP3_PQ)
-            } else {
-                return CGColorSpace(name: CGColorSpace.displayP3_PQ_EOTF)
-            }
-        case kCVImageBufferColorPrimaries_ITU_R_2020:
-            if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
-                return CGColorSpace(name: CGColorSpace.itur_2100_PQ)
-            } else if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, *) {
-                return CGColorSpace(name: CGColorSpace.itur_2020_PQ)
-            } else {
-                return CGColorSpace(name: CGColorSpace.itur_2020_PQ_EOTF)
-            }
-        default:
-            return CGColorSpace(name: CGColorSpace.sRGB)
-        }
+        colorSpace(ycbcrMatrix: nil, transferFunction: nil, colorPrimaries: colorPrimaries)
     }
 
     static func pixelFormat(planeCount: Int, bitDepth: Int32) -> [MTLPixelFormat] {
@@ -157,7 +136,9 @@ public extension KSOptions {
     }
 
     static func colorPixelFormat(bitDepth: Int32) -> MTLPixelFormat {
-        if bitDepth == 10 {
+        if bitDepth > 10 {
+            return .rgba16Float
+        } else if bitDepth > 8 {
             return .bgr10a2Unorm
         } else {
             return .bgra8Unorm
@@ -180,7 +161,12 @@ public struct Timebase {
     public let den: Int32
     func getPosition(from seconds: TimeInterval) -> Int64 { Int64(seconds * TimeInterval(den) / TimeInterval(num)) }
 
-    func cmtime(for timestamp: Int64) -> CMTime { CMTime(value: timestamp * Int64(num), timescale: den) }
+    func cmtime(for timestamp: Int64) -> CMTime {
+        guard timestamp != Int64.min else { return .invalid }
+        let (value, overflow) = timestamp.multipliedReportingOverflow(by: Int64(num))
+        guard !overflow else { return .invalid }
+        return CMTime(value: value, timescale: den)
+    }
 }
 
 extension Timebase {
@@ -242,8 +228,16 @@ final class SubtitleFrame: MEFrame {
 }
 
 public final class AudioFrame: MEFrame {
+    /// Maximum payload across all planes. The renderer typically merges about
+    /// 50 ms of audio per call, or about 300 KiB at 192 kHz with 8 float channels.
+    public static let maxDataSize = 8 << 20
+
     public let dataSize: Int
     public let audioFormat: AVAudioFormat
+    public let sampleRate: Double
+    public let channelCount: AVAudioChannelCount
+    public let commonFormat: AVAudioCommonFormat
+    public let isInterleaved: Bool
     public internal(set) var timebase = Timebase.defaultValue
     public var timestamp: Int64 = 0
     public var duration: Int64 = 0
@@ -252,46 +246,77 @@ public final class AudioFrame: MEFrame {
     public var data: [UnsafeMutablePointer<UInt8>?]
     public var numberOfSamples: UInt32 = 0
     public init(dataSize: Int, audioFormat: AVAudioFormat) {
-        self.dataSize = dataSize
         self.audioFormat = audioFormat
-        let count = audioFormat.isInterleaved ? 1 : audioFormat.channelCount
-        data = (0 ..< count).map { _ in
-            UnsafeMutablePointer<UInt8>.allocate(capacity: dataSize)
+        sampleRate = audioFormat.sampleRate
+        channelCount = audioFormat.channelCount
+        commonFormat = audioFormat.commonFormat
+        isInterleaved = audioFormat.isInterleaved
+        let planeCount = isInterleaved ? 1 : Int(channelCount)
+        let clamped = AudioFrame.clampedDataSize(dataSize, planeCount: planeCount)
+        self.dataSize = clamped
+        data = clamped == 0 ? [] : (0 ..< planeCount).map { _ in
+            UnsafeMutablePointer<UInt8>.allocate(capacity: clamped)
         }
     }
 
-    init(array: [AudioFrame]) {
-        audioFormat = array[0].audioFormat
-        timebase = array[0].timebase
-        timestamp = array[0].timestamp
-        position = array[0].position
-        var dataSize = 0
+    static func clampedDataSize(_ dataSize: Int, planeCount: Int) -> Int {
+        guard dataSize > 0, planeCount > 0, dataSize <= maxDataSize / planeCount else { return 0 }
+        return dataSize
+    }
+
+    private var bytesPerSampleFrame: Int { Int(audioFormat.streamDescription.pointee.mBytesPerFrame) }
+
+    private var sampleByteCount: Int? {
+        let sampleSize = bytesPerSampleFrame
+        let sampleCount = Int(numberOfSamples)
+        let planeCount = isInterleaved ? 1 : Int(channelCount)
+        guard sampleSize > 0, sampleCount > 0, sampleCount <= dataSize / sampleSize,
+              data.count == planeCount, data.allSatisfy({ $0 != nil })
+        else { return nil }
+        return sampleCount * sampleSize
+    }
+
+    convenience init?(array: [AudioFrame]) {
+        guard let first = array.first, !first.data.isEmpty else { return nil }
+        let perPlaneLimit = AudioFrame.maxDataSize / first.data.count
+        var totalBytes = 0
+        var totalDuration: Int64 = 0
+        var totalPacketSize: Int32 = 0
         for frame in array {
-            duration += frame.duration
-            dataSize += frame.dataSize
-            size += frame.size
-            numberOfSamples += frame.numberOfSamples
+            guard frame.audioFormat == first.audioFormat,
+                  let bytes = frame.sampleByteCount, bytes <= perPlaneLimit - totalBytes
+            else { return nil }
+            let (duration, durationOverflow) = totalDuration.addingReportingOverflow(frame.duration)
+            let (packetSize, sizeOverflow) = totalPacketSize.addingReportingOverflow(frame.size)
+            guard !durationOverflow, !sizeOverflow else { return nil }
+            totalDuration = duration
+            totalPacketSize = packetSize
+            totalBytes += bytes
         }
-        self.dataSize = dataSize
-        let count = audioFormat.isInterleaved ? 1 : audioFormat.channelCount
-        data = (0 ..< count).map { _ in
-            UnsafeMutablePointer<UInt8>.allocate(capacity: dataSize)
-        }
+
+        self.init(dataSize: totalBytes, audioFormat: first.audioFormat)
+        timebase = first.timebase
+        timestamp = first.timestamp
+        position = first.position
+        duration = totalDuration
+        size = totalPacketSize
+        let sampleSize = bytesPerSampleFrame
+        numberOfSamples = UInt32(totalBytes / sampleSize)
         var offset = 0
         for frame in array {
-            for i in 0 ..< data.count {
-                data[i]?.advanced(by: offset).initialize(from: frame.data[i]!, count: frame.dataSize)
+            let bytes = Int(frame.numberOfSamples) * sampleSize
+            for (i, source) in frame.data.enumerated() {
+                guard let source else { return nil }
+                data[i]?.advanced(by: offset).initialize(from: source, count: bytes)
             }
-            offset += frame.dataSize
+            offset += bytes
         }
     }
 
     deinit {
-        for i in 0 ..< data.count {
-            data[i]?.deinitialize(count: dataSize)
-            data[i]?.deallocate()
+        for plane in data {
+            plane?.deallocate()
         }
-        data.removeAll()
     }
 
     public func toFloat() -> [ContiguousArray<Float>] {
@@ -331,24 +356,26 @@ public final class AudioFrame: MEFrame {
     }
 
     public func toPCMBuffer() -> AVAudioPCMBuffer? {
-        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: numberOfSamples) else {
+        guard let bytes = sampleByteCount,
+              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: audioFormat, frameCapacity: numberOfSamples)
+        else {
             return nil
         }
         pcmBuffer.frameLength = pcmBuffer.frameCapacity
         for i in 0 ..< min(Int(pcmBuffer.format.channelCount), data.count) {
             switch audioFormat.commonFormat {
             case .pcmFormatInt16:
-                let capacity = dataSize / MemoryLayout<Int16>.size
+                let capacity = bytes / MemoryLayout<Int16>.size
                 data[i]?.withMemoryRebound(to: Int16.self, capacity: capacity) { src in
                     pcmBuffer.int16ChannelData?[i].update(from: src, count: capacity)
                 }
             case .pcmFormatInt32:
-                let capacity = dataSize / MemoryLayout<Int32>.size
+                let capacity = bytes / MemoryLayout<Int32>.size
                 data[i]?.withMemoryRebound(to: Int32.self, capacity: capacity) { src in
                     pcmBuffer.int32ChannelData?[i].update(from: src, count: capacity)
                 }
             default:
-                let capacity = dataSize / MemoryLayout<Float>.size
+                let capacity = bytes / MemoryLayout<Float>.size
                 data[i]?.withMemoryRebound(to: Float.self, capacity: capacity) { src in
                     pcmBuffer.floatChannelData?[i].update(from: src, count: capacity)
                 }
@@ -358,18 +385,16 @@ public final class AudioFrame: MEFrame {
     }
 
     public func toCMSampleBuffer() -> CMSampleBuffer? {
+        guard let dataByteSize = sampleByteCount else { return nil }
         var outBlockListBuffer: CMBlockBuffer?
         CMBlockBufferCreateEmpty(allocator: kCFAllocatorDefault, capacity: UInt32(data.count), flags: 0, blockBufferOut: &outBlockListBuffer)
         guard let outBlockListBuffer else {
             return nil
         }
-        let sampleSize = Int(audioFormat.sampleSize)
+        let sampleSize = bytesPerSampleFrame
         let sampleCount = CMItemCount(numberOfSamples)
-        let dataByteSize = sampleCount * sampleSize
-        if dataByteSize > dataSize {
-            assertionFailure("dataByteSize: \(dataByteSize),render.dataSize: \(dataSize)")
-        }
-        for i in 0 ..< data.count {
+        for plane in data {
+            guard let plane else { return nil }
             var outBlockBuffer: CMBlockBuffer?
             CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault,
@@ -384,7 +409,7 @@ public final class AudioFrame: MEFrame {
             )
             if let outBlockBuffer {
                 CMBlockBufferReplaceDataBytes(
-                    with: data[i]!,
+                    with: plane,
                     blockBuffer: outBlockBuffer,
                     offsetIntoDestination: 0,
                     dataLength: dataByteSize
@@ -417,6 +442,18 @@ public final class AudioFrame: MEFrame {
     }
 }
 
+public struct VideoFormatSignature: Equatable {
+    let width: Int32
+    let height: Int32
+    let pixelFormat: OSType
+    let sarNum: Int32
+    let sarDen: Int32
+    let colorPrimaries: UInt32
+    let colorTransfer: UInt32
+    let colorSpace: UInt32
+    let hasHDRVivid: Bool
+}
+
 public final class VideoVTBFrame: MEFrame {
     public var timebase = Timebase.defaultValue
     // 交叉视频的duration会不准，直接减半了
@@ -427,6 +464,7 @@ public final class VideoVTBFrame: MEFrame {
     public let fps: Float
     public let isDovi: Bool
     public var edrMetaData: EDRMetaData? = nil
+    var formatSignature: VideoFormatSignature?
     var corePixelBuffer: PixelBufferProtocol?
     init(fps: Float, isDovi: Bool) {
         self.fps = fps
@@ -438,25 +476,29 @@ extension VideoVTBFrame {
     #if !os(tvOS)
     @available(iOS 16, *)
     var edrMetadata: CAEDRMetadata? {
-        if var contentData = edrMetaData?.contentData, var displayData = edrMetaData?.displayData {
-            let data = Data(bytes: &displayData, count: MemoryLayout<MasteringDisplayMetadata>.stride)
-            let data2 = Data(bytes: &contentData, count: MemoryLayout<ContentLightMetadata>.stride)
-            return CAEDRMetadata.hdr10(displayInfo: data, contentInfo: data2, opticalOutputScale: 10000)
-        }
-        if var ambientViewingEnvironment = edrMetaData?.ambientViewingEnvironment {
-            let data = Data(bytes: &ambientViewingEnvironment, count: MemoryLayout<AmbientViewingEnvironment>.stride)
-            if #available(macOS 14.0, iOS 17.0, *) {
+        let transfer = corePixelBuffer?.transferFunction
+        if transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG || edrMetaData?.ambientViewingEnvironment != nil && transfer == nil {
+            if #available(macOS 14.0, iOS 17.0, *),
+               let data = edrMetaData?.ambientInfo ?? attachedMetadata(kCVImageBufferAmbientViewingEnvironmentKey)
+            {
                 return CAEDRMetadata.hlg(ambientViewingEnvironment: data)
-            } else {
-                return CAEDRMetadata.hlg
             }
-        }
-        if corePixelBuffer?.transferFunction == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
-            return CAEDRMetadata.hdr10(minLuminance: 0.1, maxLuminance: 1000, opticalOutputScale: 10000)
-        } else if corePixelBuffer?.transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG {
             return CAEDRMetadata.hlg
         }
+
+        let displayData = edrMetaData?.displayInfo ?? attachedMetadata(kCVImageBufferMasteringDisplayColorVolumeKey)
+        let contentData = edrMetaData?.contentInfo ?? attachedMetadata(kCVImageBufferContentLightLevelInfoKey)
+        if displayData != nil || contentData != nil {
+            return CAEDRMetadata.hdr10(displayInfo: displayData, contentInfo: contentData, opticalOutputScale: 10_000)
+        }
+        if transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
+            return CAEDRMetadata.hdr10(minLuminance: 0.1, maxLuminance: 1000, opticalOutputScale: 10_000)
+        }
         return nil
+    }
+    private func attachedMetadata(_ key: CFString) -> Data? {
+        guard let buffer = corePixelBuffer?.cvPixelBuffer else { return nil }
+        return CVBufferGetAttachment(buffer, key, nil)?.takeUnretainedValue() as? Data
     }
     #endif
 }
@@ -465,19 +507,36 @@ public struct EDRMetaData {
     var displayData: MasteringDisplayMetadata?
     var contentData: ContentLightMetadata?
     var ambientViewingEnvironment: AmbientViewingEnvironment?
+
+    var displayInfo: Data? { displayData.map { withUnsafeBytes(of: $0) { Data($0) } } }
+    var contentInfo: Data? { contentData.map { withUnsafeBytes(of: $0) { Data($0) } } }
+    var ambientInfo: Data? { ambientViewingEnvironment.map { withUnsafeBytes(of: $0) { Data($0) } } }
+
+    func attachMissingMetadata(to pixelBuffer: CVPixelBuffer) {
+        func attach(_ data: Data?, key: CFString) {
+            if let data, CVBufferGetAttachment(pixelBuffer, key, nil) == nil {
+                CVBufferSetAttachment(pixelBuffer, key, data as CFData, .shouldPropagate)
+            }
+        }
+        attach(displayInfo, key: kCVImageBufferMasteringDisplayColorVolumeKey)
+        attach(contentInfo, key: kCVImageBufferContentLightLevelInfoKey)
+        if #available(macOS 12.0, iOS 15.0, tvOS 15.0, *) {
+            attach(ambientInfo, key: kCVImageBufferAmbientViewingEnvironmentKey)
+        }
+    }
 }
 
 public struct MasteringDisplayMetadata {
-    let display_primaries_r_x: UInt16
-    let display_primaries_r_y: UInt16
     let display_primaries_g_x: UInt16
     let display_primaries_g_y: UInt16
     let display_primaries_b_x: UInt16
     let display_primaries_b_y: UInt16
+    let display_primaries_r_x: UInt16
+    let display_primaries_r_y: UInt16
     let white_point_x: UInt16
     let white_point_y: UInt16
-    let minLuminance: UInt32
     let maxLuminance: UInt32
+    let minLuminance: UInt32
 }
 
 public struct ContentLightMetadata {

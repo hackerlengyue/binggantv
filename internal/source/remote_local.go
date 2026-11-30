@@ -10,11 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"kankan/internal/model"
-	"kankan/internal/netx"
-	"kankan/internal/parser/m3u"
+	"binggantv/internal/model"
+	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
 )
 
 const maxPlaylistBytes = 64 << 20 // 64 MiB hard cap
@@ -22,43 +21,71 @@ const maxPlaylistBytes = 64 << 20 // 64 MiB hard cap
 // errPlaylistTooLarge indicates an input exceeded maxPlaylistBytes instead of silently truncating.
 var errPlaylistTooLarge = errors.New("播放列表体积超过上限")
 
+// readLimitedReadChunk is the initial buffer size for a bounded playlist read.
+const readLimitedReadChunk = 32 << 10
+
+// readLimitedStrict uses the playlist size cap when no positive limit is supplied.
 func readLimitedStrict(r io.Reader, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		limit = maxPlaylistBytes
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
-	if err != nil {
-		return nil, err
+	return readLimitedAtMost(r, limit)
+}
+
+// readLimitedAtMost accepts a zero budget and keeps buffer capacity at or below
+// the limit. A separate one-byte probe avoids growing a full buffer or
+// overflowing the limit when checking for extra data.
+func readLimitedAtMost(r io.Reader, limit int64) ([]byte, error) {
+	buf := make([]byte, 0, min(int64(readLimitedReadChunk), limit))
+	for int64(len(buf)) < limit {
+		if len(buf) == cap(buf) {
+			capacity := int64(cap(buf))
+			grown := capacity + min(capacity, limit-capacity)
+			next := make([]byte, len(buf), grown)
+			copy(next, buf)
+			buf = next
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buf, nil
+			}
+			return nil, err
+		}
 	}
-	if int64(len(raw)) > limit {
-		return nil, fmt.Errorf("%w（最大 %d MiB）", errPlaylistTooLarge, limit>>20)
+	var extra [1]byte
+	for {
+		n, err := r.Read(extra[:])
+		if n > 0 {
+			return nil, fmt.Errorf("%w（最大 %d MiB）", errPlaylistTooLarge, limit>>20)
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return raw, nil
 }
 
 // FetchRemote downloads and parses a remote M3U/TXT subscription URL.
 func FetchRemote(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (*model.PlaylistResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx, cancel := playlistDownloadContext(ctx)
+	defer cancel()
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "请先输入直播源地址"}
 	}
-	if client == nil {
-		client = DefaultHTTPClient(15 * time.Second)
-	}
-	client = SameOriginClient(client)
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "直播源地址格式不正确", Err: err}
+		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "直播源地址格式不正确", Err: scrubURLError(err)}
 	}
 	ApplyHeaders(req, headers, "")
 
-	resp, err := client.Do(req)
+	resp, err := doSourceRequest(client, req, true)
 	if err != nil {
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Err: err}
+		return nil, downloadError("", "", scrubURLError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -68,7 +95,7 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 		return nil, &model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: resp.StatusCode}
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Err: err}
+		return nil, downloadError("", "", scrubURLError(err))
 	}
 
 	raw, err := readLimitedStrict(resp.Body, maxPlaylistBytes)
@@ -76,18 +103,22 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 		if errors.Is(err, errPlaylistTooLarge) {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: err.Error(), Err: err}
 		}
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Err: err}
+		return nil, downloadError("", "", scrubURLError(err))
 	}
 
-	res, err := m3u.ParseBytes(raw)
+	if isHLSSingleStreamPlaylist(raw) {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "返回内容为单个 HLS 流而非频道列表"}
+	}
+
+	base := req.URL
+	if resp.Request != nil && resp.Request.URL != nil {
+		base = resp.Request.URL
+	}
+	res, err := m3u.ParseBytesWithBase(raw, base)
 	if err != nil {
 		return nil, err
 	}
 	if len(res.URLTvgs) > 0 {
-		base := req.URL
-		if resp.Request != nil && resp.Request.URL != nil {
-			base = resp.Request.URL
-		}
 		res.URLTvgs = resolvePlaylistURLTvgs(base, res.URLTvgs)
 	}
 	return res, nil

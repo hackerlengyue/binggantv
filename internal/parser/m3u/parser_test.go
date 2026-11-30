@@ -10,7 +10,7 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/transform"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 )
 
 func TestParseM3UFullAttributesAndRoundTrip(t *testing.T) {

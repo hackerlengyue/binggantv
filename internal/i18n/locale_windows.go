@@ -4,38 +4,30 @@ package i18n
 
 import (
 	"strings"
-	"sync"
 	"syscall"
 	"unsafe"
 )
 
-var (
-	windowsLocaleOnce sync.Once
-	windowsLocaleVal  string
-)
+var kernel32DLL = syscall.NewLazyDLL("kernel32.dll")
 
 // platformSystemLocale queries kernel32 GetUserPreferredUILanguages (display UI language,
 // falling back to GetUserDefaultLocaleName) without CGO so Windows desktop launches honor
-// the Windows Display Language rather than regional formatting when LC_ALL/LANG are unset.
+// the Windows Display Language and observe runtime display language changes.
 func platformSystemLocale() string {
-	windowsLocaleOnce.Do(func() {
-		kernel32 := syscall.NewLazyDLL("kernel32.dll")
-		if langs := readWindowsPreferredUILanguages(kernel32); langs != "" {
-			windowsLocaleVal = langs
-			return
-		}
-		const localeNameMaxLength = 85
-		buf := make([]uint16, localeNameMaxLength)
-		proc := kernel32.NewProc("GetUserDefaultLocaleName")
-		if err := proc.Find(); err != nil {
-			return
-		}
-		r1, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if r1 > 0 {
-			windowsLocaleVal = syscall.UTF16ToString(buf[:r1])
-		}
-	})
-	return windowsLocaleVal
+	if langs := readWindowsPreferredUILanguages(kernel32DLL); langs != "" {
+		return langs
+	}
+	const localeNameMaxLength = 85
+	buf := make([]uint16, localeNameMaxLength)
+	proc := kernel32DLL.NewProc("GetUserDefaultLocaleName")
+	if err := proc.Find(); err != nil {
+		return ""
+	}
+	r1, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if r1 > 0 {
+		return syscall.UTF16ToString(buf[:r1])
+	}
+	return ""
 }
 
 func readWindowsPreferredUILanguages(kernel32 *syscall.LazyDLL) string {

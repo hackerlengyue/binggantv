@@ -23,20 +23,22 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/egoist/mygo/netproxy"
+	"golang.org/x/net/http/httpguts"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
 )
 
 // ProxyConfig configures proxy behavior for live-TV source HTTP requests.
 type ProxyConfig struct {
 	UseSystemProxy  bool
 	UseCustomProxy  bool
-	CustomProxyType string // "HTTP" or "SOCKS5"
+	CustomProxyType string // "HTTP", "HTTPS", "SOCKS5", or "SOCKS5H"
 	CustomProxyAddr string // "host:port" or full URL
 }
 
-// ParseProxyURL validates and builds a proxy URL for HTTP or SOCKS5 custom proxy settings.
-// When proxyType is explicitly "HTTP" or "SOCKS5", conflicting URL schemes are rejected.
+// ParseProxyURL validates and builds a proxy URL for HTTP(S) or SOCKS5(H) settings.
+// When a supported proxyType is specified, conflicting protocol families are rejected.
 // When proxyType is empty (e.g. environment proxy variables), any supported scheme is accepted.
 func ParseProxyURL(proxyType, rawAddr string) (*url.URL, error) {
 	addr := strings.TrimSpace(rawAddr)
@@ -48,8 +50,9 @@ func ParseProxyURL(proxyType, rawAddr string) (*url.URL, error) {
 	}
 	pt := strings.ToUpper(strings.TrimSpace(proxyType))
 	defaultScheme := "http"
-	if pt == "SOCKS5" {
-		defaultScheme = "socks5"
+	switch pt {
+	case "HTTPS", "SOCKS5", "SOCKS5H":
+		defaultScheme = strings.ToLower(pt)
 	}
 	full := addr
 	if !strings.Contains(full, "://") {
@@ -67,13 +70,13 @@ func ParseProxyURL(proxyType, rawAddr string) (*url.URL, error) {
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("不支持的代理协议：%s", u.Scheme)}
 	}
 	switch pt {
-	case "SOCKS5":
+	case "SOCKS5", "SOCKS5H":
 		if schemeLower != "socks5" && schemeLower != "socks5h" {
-			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 SOCKS5 代理，地址协议与所选类型冲突：%s", u.Scheme)}
+			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 %s 代理，地址协议与所选类型冲突：%s", pt, u.Scheme)}
 		}
-	case "HTTP":
+	case "HTTP", "HTTPS":
 		if schemeLower != "http" && schemeLower != "https" {
-			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 HTTP 代理，地址协议与所选类型冲突：%s", u.Scheme)}
+			return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: fmt.Sprintf("当前已选择 %s 代理，地址协议与所选类型冲突：%s", pt, u.Scheme)}
 		}
 	}
 	if port := u.Port(); port != "" {
@@ -213,8 +216,27 @@ func (rt *retryingRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	return nil, lastErr
 }
 
-// Unwrap exposes the underlying RoundTripper for transport inspection helpers.
-func (rt *retryingRoundTripper) Unwrap() http.RoundTripper { return rt.base }
+// Unwrap exposes the effective RoundTripper for transport inspection helpers.
+func (rt *retryingRoundTripper) Unwrap() http.RoundTripper {
+	if rt == nil {
+		return nil
+	}
+	if rt.base == nil {
+		return http.DefaultTransport
+	}
+	return rt.base
+}
+
+// CloseIdleConnections forwards teardown to the explicitly wrapped transport.
+// For clients built by NewHTTPClient, this closes the shared pool for the proxy policy.
+func (rt *retryingRoundTripper) CloseIdleConnections() {
+	if rt == nil || rt.base == nil {
+		return
+	}
+	if closer, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
 
 func (rt *retryingRoundTripper) backoffDelays() []time.Duration {
 	if rt.backoff != nil {
@@ -298,7 +320,7 @@ func retryableTransportError(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+	if matchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || matchesSocketError(err, syscall.ECONNABORTED) {
 		return true
 	}
 	var netErr net.Error
@@ -458,9 +480,9 @@ func newBaseHTTPTransport() *http.Transport {
 }
 
 var proxyEnvNames = [...]string{
-	"HTTP_PROXY", "http_proxy",
-	"HTTPS_PROXY", "https_proxy",
-	"ALL_PROXY", "all_proxy",
+	"HTTP_PROXY", "http_proxy", "Http_Proxy",
+	"HTTPS_PROXY", "https_proxy", "Https_Proxy",
+	"ALL_PROXY", "all_proxy", "All_Proxy",
 	"NO_PROXY", "no_proxy",
 }
 
@@ -552,17 +574,151 @@ func systemNoProxyEnv(env []string) (rules string, found bool) {
 }
 
 func isLoopbackHost(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = normalizeHostName(host)
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.IsLoopback()
+	return parseHostIP(host).IsLoopback()
+}
+
+func normalizeHostName(host string) string {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
+	return strings.ToLower(host)
+}
+
+// parseHostIP also recognizes legacy IPv4 spellings accepted by native resolvers.
+func parseHostIP(host string) netip.Addr {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap()
+	}
+	if host == "" || host[0] < '0' || host[0] > '9' {
+		return netip.Addr{}
+	}
+	var addr [4]byte
+	parts := strings.SplitN(host, ".", 5)
+	if len(parts) > len(addr) {
+		return netip.Addr{}
+	}
+	for i, part := range parts {
+		if part == "" || part[0] < '0' || part[0] > '9' {
+			return netip.Addr{}
+		}
+		last := i == len(parts)-1
+		bits := 8
+		if last {
+			bits = 8 * (len(addr) - i)
+		}
+		base := 10
+		if strings.HasPrefix(part, "0x") {
+			part, base = part[2:], 16
+		} else if len(part) > 1 && part[0] == '0' {
+			base = 8
+		}
+		value, err := strconv.ParseUint(part, base, bits)
+		if err != nil {
+			return netip.Addr{}
+		}
+		if last {
+			for j := len(addr) - 1; j >= i; j-- {
+				addr[j] = byte(value)
+				value >>= 8
+			}
+		} else {
+			addr[i] = byte(value)
+		}
+	}
+	return netip.AddrFrom4(addr)
+}
+
+var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
+
+var (
+	// The well-known NAT64 prefix carries an IPv4 address in the low 32 bits (RFC 6052).
+	nat64WellKnownNAT64 = netip.MustParsePrefix("64:ff9b::/96")
+	// The local-use prefix permits operator-defined layouts (RFC 8215).
+	nat64LocalUse = netip.MustParsePrefix("64:ff9b:1::/48")
+	// Deprecated IPv4-compatible addresses carry IPv4 in the low 32 bits (RFC 4291).
+	ipv4Compatible = netip.MustParsePrefix("::/96")
+	// sixToFourNAT64 embeds an IPv4 address in bits 16-47 (RFC 3056).
+	sixToFourNAT64 = netip.MustParsePrefix("2002::/16")
+	// teredoNAT64 embeds the client's IPv4 address inverted in the last 32 bits (RFC 4380).
+	teredoNAT64 = netip.MustParsePrefix("2001::/32")
+)
+
+// cloudMetadataHostNames are the well-known instance-metadata names. They answer from a
+// link-local address on the platform that defines them, so a media URL must never reach
+// one, even though the name itself resolves through ordinary DNS.
+var cloudMetadataHostNames = map[string]struct{}{
+	"metadata.google.internal":   {},
+	"metadata.goog":              {},
+	"metadata.azure.internal":    {},
+	"instance-data":              {},
+	"instance-data.ec2.internal": {},
+}
+
+// embeddedMediaIPv4 returns the IPv4 host carried by a transition address with a fixed layout.
+func embeddedMediaIPv4(addr netip.Addr) (netip.Addr, bool) {
+	if !addr.Is6() || addr.Is4In6() {
+		return netip.Addr{}, false
+	}
+	b := addr.As16()
+	switch {
+	case nat64WellKnownNAT64.Contains(addr), ipv4Compatible.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFourNAT64.Contains(addr):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	case teredoNAT64.Contains(addr):
+		// Teredo stores the client's IPv4 inverted.
+		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}), true
+	}
+	return netip.Addr{}, false
+}
+
+// isRestrictedMediaAddr reports whether addr reaches a host the media proxy must not
+// contact: loopback, RFC1918 / ULA, link-local (including cloud metadata), unspecified,
+// multicast, carrier-grade NAT or the local-use NAT64 prefix. It also checks the IPv4 host
+// embedded in transition addresses with a fixed layout.
+func isRestrictedMediaAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if !addr.IsValid() {
+		return false
+	}
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() ||
+		carrierGradeNAT.Contains(addr) || nat64LocalUse.Contains(addr) {
+		return true
+	}
+	if embedded, ok := embeddedMediaIPv4(addr); ok {
+		return isRestrictedMediaAddr(embedded)
 	}
 	return false
+}
+
+func isRestrictedMediaHost(host string) bool {
+	if isLoopbackHost(host) {
+		return true
+	}
+	name := normalizeHostName(host)
+	if _, metadata := cloudMetadataHostNames[name]; metadata {
+		return true
+	}
+	return isRestrictedMediaAddr(parseHostIP(name))
+}
+
+// isRestrictedMediaTarget reports whether host names or is a destination the media proxy
+// must never contact. It is the one rule behind both a playlist URI and a redirect target.
+func isRestrictedMediaTarget(host string) bool {
+	return isRestrictedMediaHost(host)
+}
+
+// IsRestrictedMediaHost classifies host without a DNS lookup. It covers loopback
+// names, cloud metadata hostnames, and restricted IP literals, including IPv6
+// transition addresses that embed an internal IPv4 address.
+func IsRestrictedMediaHost(host string) bool {
+	return isRestrictedMediaHost(host)
 }
 
 // systemProxyDynamic resolves the proxy for req when "系统 HTTP 代理" is enabled:
@@ -587,7 +743,7 @@ func systemProxyDynamic(req *http.Request) (*url.URL, error) {
 }
 
 // SystemProxyDynamic resolves the proxy for req using dynamic environment evaluation
-// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY in upper or lower case, NO_PROXY in any case, plus native OS proxy).
+// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY in upper, lower or title case, plus NO_PROXY and native OS proxy).
 func SystemProxyDynamic(req *http.Request) (*url.URL, error) {
 	return systemProxyDynamic(req)
 }
@@ -662,11 +818,12 @@ func proxyForScheme(scheme string, getenv func(string) string) (*url.URL, error)
 	var raw string
 	switch strings.ToLower(scheme) {
 	case "https":
-		raw = firstProxyEnv(getenv, "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+		raw = firstProxyEnv(getenv, "HTTPS_PROXY", "https_proxy", "Https_Proxy")
 	case "http":
-		raw = firstProxyEnv(getenv, "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
-	default:
-		raw = firstProxyEnv(getenv, "ALL_PROXY", "all_proxy")
+		raw = firstProxyEnv(getenv, "HTTP_PROXY", "http_proxy", "Http_Proxy")
+	}
+	if raw == "" {
+		raw = firstProxyEnv(getenv, "ALL_PROXY", "all_proxy", "All_Proxy")
 	}
 	if raw == "" {
 		return nil, nil
@@ -748,122 +905,13 @@ func DefaultHTTPClient(timeout time.Duration) *http.Client {
 	return c
 }
 
-// splitHeaderKV splits a single header assignment at the earliest valid '=' or ':' delimiter.
-// Returns key, value, delimiter ('=' or ':'), ok.
-func splitHeaderKV(seg string) (string, string, byte, bool) {
-	eqIdx := strings.IndexByte(seg, '=')
-	colIdx := strings.IndexByte(seg, ':')
-	var delim byte
-	idx := -1
-	switch {
-	case eqIdx >= 0 && (colIdx < 0 || eqIdx < colIdx):
-		idx = eqIdx
-		delim = '='
-	case colIdx >= 0:
-		idx = colIdx
-		delim = ':'
-	default:
-		return "", "", 0, false
-	}
-	k := strings.TrimSpace(seg[:idx])
-	v := strings.TrimSpace(seg[idx+1:])
-	if k == "" || strings.ContainsAny(k, " \t") {
-		return "", "", 0, false
-	}
-	return k, v, delim, true
-}
-
-// semicolonValueHeaders are HTTP headers whose standard syntax natively uses ';' inside a single
-// header value (cookie pairs, media-type parameters, link params, etc.).
-var semicolonValueHeaders = map[string]struct{}{
-	"cookie":                    {},
-	"content-type":              {},
-	"content-disposition":       {},
-	"accept":                    {},
-	"accept-language":           {},
-	"accept-encoding":           {},
-	"cache-control":             {},
-	"link":                      {},
-	"forwarded":                 {},
-	"prefer":                    {},
-	"strict-transport-security": {},
-}
-
-// ParseCustomHeaders parses APTV-style custom headers ("Name=Value" or "Name: Value" separated
-// by newline, or ';' on single-line '=' notation).
-//   - Standard "Name: Value" lines always treat the entire remainder of the line as the header value,
-//     preserving any semicolon parameters (e.g. Content-Type: application/ld+json; profile="...").
-//   - Semicolon-parameterized headers (Cookie, Content-Type, Accept*, etc.) also consume the entire
-//     remainder of their line when written with '='.
+// ParseCustomHeaders parses APTV-style custom header assignments.
 func ParseCustomHeaders(raw string) map[string]string {
-	out := make(map[string]string)
-	if strings.TrimSpace(raw) == "" {
-		return out
-	}
-	normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(raw)
-	keyByLower := make(map[string]string)
-	setHeader := func(k, v string) {
-		lk := strings.ToLower(k)
-		if prev, ok := keyByLower[lk]; ok && prev != k {
-			delete(out, prev)
-		}
-		keyByLower[lk] = k
-		out[k] = v
-	}
-
-	for _, line := range strings.Split(normalized, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		// Standard RFC 9110 "Name: Value" syntax is always one header per line; never split on ';'.
-		if firstK, firstV, delim, ok := splitHeaderKV(line); ok && delim == ':' {
-			setHeader(firstK, firstV)
-			continue
-		}
-		var curKey string
-		rest := line
-		for rest != "" {
-			var seg string
-			if idx := strings.IndexByte(rest, ';'); idx >= 0 {
-				seg = strings.TrimSpace(rest[:idx])
-				rest = strings.TrimSpace(rest[idx+1:])
-			} else {
-				seg = strings.TrimSpace(rest)
-				rest = ""
-			}
-			if seg == "" {
-				continue
-			}
-			k, v, _, ok := splitHeaderKV(seg)
-			if !ok {
-				if curKey != "" {
-					out[curKey] = out[curKey] + "; " + seg
-				}
-				continue
-			}
-			if _, wholeLine := semicolonValueHeaders[strings.ToLower(k)]; wholeLine {
-				// Semicolon-delimited header value: consume the rest of this line verbatim.
-				val := v
-				if rest != "" {
-					if val != "" {
-						val = val + "; " + rest
-					} else {
-						val = rest
-					}
-				}
-				setHeader(k, val)
-				break
-			}
-			setHeader(k, v)
-			curKey = k
-		}
-	}
-	return out
+	return m3u.ParseCustomHeaders(raw)
 }
 
-// ApplyHeaders merges defaults and config-level headers onto an HTTP request.
-// Host overrides are applied via req.Host because net/http ignores req.Header["Host"].
+// ApplyHeaders merges defaults and validated config-level headers onto a request.
+// Explicit local Host overrides use req.Host. Playlist headers cannot supply Host.
 //
 // Raw map keys are applied in sorted order so that case-insensitive duplicates
 // ("User-Agent" and "user-agent" with different values) always resolve to the
@@ -872,7 +920,7 @@ func ParseCustomHeaders(raw string) map[string]string {
 // example the sniffer's cache-key digest and its outgoing request, which each
 // resolve the same map independently).
 func ApplyHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
-	if strings.TrimSpace(fallbackUA) == "" {
+	if !httpguts.ValidHeaderFieldValue(fallbackUA) || strings.TrimSpace(fallbackUA) == "" {
 		fallbackUA = DefaultUserAgent()
 	}
 	req.Header.Set("User-Agent", strings.TrimSpace(fallbackUA))
@@ -883,18 +931,21 @@ func ApplyHeaders(req *http.Request, headers map[string]string, fallbackUA strin
 	}
 	slices.Sort(keys)
 	for _, rawKey := range keys {
-		k := strings.TrimSpace(rawKey)
-		if k == "" {
+		value := headers[rawKey]
+		if !httpguts.ValidHeaderFieldName(rawKey) || !httpguts.ValidHeaderFieldValue(value) {
 			continue
 		}
-		val := strings.TrimSpace(headers[rawKey])
-		if strings.EqualFold(k, "Host") {
-			if val != "" {
-				req.Host = val
+		name := http.CanonicalHeaderKey(rawKey)
+		value = strings.Trim(value, " \t")
+		if name == "Host" {
+			if value != "" && httpguts.ValidHostHeader(value) {
+				req.Host = value
 			}
 			continue
 		}
-		req.Header.Set(k, val)
+		if !m3u.IsBlockedRequestHeader(name) {
+			req.Header.Set(name, value)
+		}
 	}
 }
 

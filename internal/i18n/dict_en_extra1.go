@@ -359,6 +359,8 @@ var dictEnExtra1 = map[string]string{
 	"正在解析...":                          "Parsing...",
 	"正在连接...":                          "Connecting...",
 	"正在验证...":                          "Verifying...",
+	"正在处理...":                          "Working...",
+	"请稍候":                              "Please wait",
 	"每行一条 Key: Value":                  "One Key: Value per line",
 	"每行一条 Name: Value 或 Name=Value":    "One Name: Value or Name=Value per line",
 	"添加":                "Add",

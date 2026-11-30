@@ -6,202 +6,316 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const windowsTaskkillTimeout = 2 * time.Second
 
 const (
-	jobObjectExtendedLimitInformationClass = 9
-	jobObjectLimitKillOnJobClose           = 0x00002000
-	processTerminate                       = 0x0001
-	processSetQuota                        = 0x0100
-
 	// createSuspended makes CreateProcess create the helper's primary thread
 	// suspended, so not a single user-mode instruction runs before the process
 	// is assigned to the kill-on-close Job Object.
 	createSuspended = 0x00000004
+	createNoWindow  = 0x08000000
 
-	// Toolhelp snapshot and thread constants used to resume the suspended
-	// primary thread. os/exec does not expose the thread handle CreateProcess
-	// returns, so the thread is found by PID and resumed explicitly.
-	th32csSnapThread      = 0x00000004
-	threadSuspendResume   = 0x0002
-	resumeThreadFailure   = 0xFFFFFFFF
-	threadLookupAttempts  = 50
-	threadLookupRetryWait = time.Millisecond
+	// suspendedThreadAttempts bounds how many snapshots are taken while waiting
+	// for the freshly created primary thread to become visible and resumable.
+	suspendedThreadAttempts = 50
+	// suspendedThreadRetryWait spaces those snapshots out.
+	suspendedThreadRetryWait = time.Millisecond
 )
 
-// jobObjectBasicLimitInformation, jobObjectIOCounters, and
-// jobObjectExtendedLimitInformation mirror the Win32 structures for 64-bit
-// Windows (the only Windows targets this project builds for). Go's automatic
-// alignment reproduces the C layout exactly.
-type jobObjectBasicLimitInformation struct {
-	PerProcessUserTimeLimit int64
-	PerJobUserTimeLimit     int64
-	LimitFlags              uint32
-	MinimumWorkingSetSize   uintptr
-	MaximumWorkingSetSize   uintptr
-	ActiveProcessLimit      uint32
-	Affinity                uintptr
-	PriorityClass           uint32
-	SchedulingClass         uint32
-}
-
-type jobObjectIOCounters struct {
-	ReadOperationCount  uint64
-	WriteOperationCount uint64
-	OtherOperationCount uint64
-	ReadTransferCount   uint64
-	WriteTransferCount  uint64
-	OtherTransferCount  uint64
-}
-
-type jobObjectExtendedLimitInformation struct {
-	BasicLimitInformation jobObjectBasicLimitInformation
-	IoInfo                jobObjectIOCounters
-	ProcessMemoryLimit    uintptr
-	JobMemoryLimit        uintptr
-	PeakProcessMemoryUsed uintptr
-	PeakJobMemoryUsed     uintptr
-}
-
-// threadEntry32 mirrors THREADENTRY32 for 64-bit Windows. Go's automatic
-// alignment reproduces the C layout exactly (28 bytes).
-type threadEntry32 struct {
-	Size           uint32
-	Usage          uint32
-	ThreadID       uint32
-	OwnerProcessID uint32
-	BasePriority   int32
-	DeltaPriority  int32
-	Flags          uint32
-}
-
-var (
-	kernel32DLL                  = syscall.NewLazyDLL("kernel32.dll")
-	procCreateJobObjectW         = kernel32DLL.NewProc("CreateJobObjectW")
-	procSetInformationJobObject  = kernel32DLL.NewProc("SetInformationJobObject")
-	procAssignProcessToJobObject = kernel32DLL.NewProc("AssignProcessToJobObject")
-	procOpenProcess              = kernel32DLL.NewProc("OpenProcess")
-	procCloseHandle              = kernel32DLL.NewProc("CloseHandle")
-	procCreateToolhelp32Snapshot = kernel32DLL.NewProc("CreateToolhelp32Snapshot")
-	procThread32First            = kernel32DLL.NewProc("Thread32First")
-	procThread32Next             = kernel32DLL.NewProc("Thread32Next")
-	procOpenThread               = kernel32DLL.NewProc("OpenThread")
-	procResumeThread             = kernel32DLL.NewProc("ResumeThread")
+// threadSuspendResume and threadQueryLimitedInformation are the access rights
+// openSuspendedThread asks for. Querying the owner is what defends against TID
+// recycling between the snapshot and the open.
+const (
+	threadSuspendResume           = windows.THREAD_SUSPEND_RESUME
+	threadQueryLimitedInformation = windows.THREAD_QUERY_LIMITED_INFORMATION
 )
+
+// getProcessIDOfThread is resolved from the system DLL rather than as a
+// threadId-carrying raw call: the value it returns is the only proof that the
+// thread a snapshot named still belongs to the helper.
+var getProcessIDOfThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIdOfThread")
+
+func asrCommandContext(ctx context.Context, bin string, args []string) (*exec.Cmd, error) {
+	if !isBatchScriptPath(bin) {
+		return exec.CommandContext(ctx, bin, args...), nil
+	}
+	if !isWhisperBatchFile(bin) {
+		return nil, errors.New("only Whisper batch shims are supported")
+	}
+	shimArgs := append([]string{bin}, args...)
+	for _, arg := range shimArgs {
+		// The shim can reparse its arguments after the initial cmd.exe
+		// expansion. Apply the same guard to every value, including paths.
+		if strings.ContainsAny(arg, `"%^&|<>()!`) || strings.ContainsFunc(arg, unicode.IsControl) {
+			return nil, errors.New("Whisper batch shim arguments must not contain shell metacharacters or control characters")
+		}
+	}
+	systemDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(systemDir, "cmd.exe"))
+	// CmdLine bypasses Args, so the shim's own environment must start from a
+	// complete environment. Callers set cmd.Env through this path and
+	// configureSubprocess never touches Env, so the appended KANKAN_WHISPER_ARG_*
+	// entries always survive to the child.
+	cmd.Env = os.Environ()
+	// cmd.exe has different quoting rules from regular Windows executables.
+	// Expand the validated arguments inside quotes to retain paths with spaces.
+	var line strings.Builder
+	line.WriteString(`cmd.exe /d /v:off /s /c "`)
+	for i, arg := range shimArgs {
+		if i > 0 {
+			line.WriteByte(' ')
+		}
+		key := "KANKAN_WHISPER_ARG_" + strconv.Itoa(i)
+		cmd.Env = append(cmd.Env, key+"="+arg)
+		line.WriteString(`"%` + key + `%"`)
+	}
+	line.WriteByte('"')
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line.String()}
+	return cmd, nil
+}
 
 // createKillOnCloseJob creates a Job Object that terminates every process still
 // assigned to it when the last handle closes. A zero return means the job could
 // not be created and callers fall back to taskkill /T cancellation.
-func createKillOnCloseJob() uintptr {
-	handle, _, _ := procCreateJobObjectW.Call(0, 0)
-	if handle == 0 {
-		return 0
+func createKillOnCloseJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, fmt.Errorf("create subprocess job: %w", err)
 	}
-	var info jobObjectExtendedLimitInformation
-	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
-	ok, _, _ := procSetInformationJobObject.Call(
-		handle,
-		jobObjectExtendedLimitInformationClass,
-		uintptr(unsafe.Pointer(&info)),
-		unsafe.Sizeof(info),
-	)
-	if ok == 0 {
-		procCloseHandle.Call(handle)
-		return 0
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	// The x/sys wrapper takes the pointer as a uintptr across the call boundary,
+	// which the garbage collector does not follow.
+	var pin runtime.Pinner
+	pin.Pin(&limits)
+	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	pin.Unpin()
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, fmt.Errorf("set subprocess job limits: %w", err)
 	}
-	return handle
+	return job, nil
 }
 
-// assignProcessToJob puts pid into the job. Hosts that forbid the assignment
-// (for example an outer job without breakaway) report false and keep relying on
-// the taskkill /T cancellation installed by configureSubprocess.
-func assignProcessToJob(job uintptr, pid int) bool {
-	if job == 0 || pid <= 0 {
-		return false
+// assignProcessToJob puts the started helper into the job. The process handle
+// os/exec already owns is reused through Process.WithHandle, so the PID can
+// never be recycled between a fresh OpenProcess and this call, and an outer job
+// that forbids the assignment reports an error the caller handles by falling
+// back to taskkill /T.
+func assignProcessToJob(job windows.Handle, cmd *exec.Cmd) error {
+	if job == 0 || cmd == nil || cmd.Process == nil {
+		return errors.New("assign subprocess to job: no job or process")
 	}
-	process, _, _ := procOpenProcess.Call(processSetQuota|processTerminate, 0, uintptr(uint32(pid)))
-	if process == 0 {
-		return false
+	var assignErr error
+	handleErr := cmd.Process.WithHandle(func(handle uintptr) {
+		assignErr = windows.AssignProcessToJobObject(job, windows.Handle(handle))
+	})
+	if err := errors.Join(handleErr, assignErr); err != nil {
+		return fmt.Errorf("assign subprocess to job: %w", err)
 	}
-	defer procCloseHandle.Call(process)
-	ok, _, _ := procAssignProcessToJobObject.Call(job, process)
-	return ok != 0
+	return nil
 }
 
-func closeJobHandle(job uintptr) {
+func closeJobHandle(job windows.Handle) {
 	if job != 0 {
-		procCloseHandle.Call(job)
+		_ = windows.CloseHandle(job)
 	}
 }
 
-// findProcessThread returns the thread ID of the helper's primary thread. While
-// the process is suspended it owns exactly one thread, so any snapshot hit for
-// this PID is the thread whose execution ResumeThread re-enables. The lookup is
-// retried briefly in case the kernel has not published the freshly created
-// thread to a snapshot yet.
-func findProcessThread(pid int) uint32 {
-	if pid <= 0 {
-		return 0
-	}
-	for attempt := 0; attempt < threadLookupAttempts; attempt++ {
-		if threadID := snapshotProcessThread(uint32(pid)); threadID != 0 {
-			return threadID
-		}
-		time.Sleep(threadLookupRetryWait)
-	}
-	return 0
+// threadHandle is one thread of the suspended helper. Windows opens
+// THREAD_SUSPEND_RESUME and calls ResumeThread; the sweep logic itself is
+// platform independent so it can be tested without a live process.
+type threadHandle interface {
+	// Resume decrements the suspend count and reports the count it had before
+	// the call: zero means the thread was already running.
+	Resume() (previous uint32, err error)
+	Close()
 }
 
-func snapshotProcessThread(pid uint32) uint32 {
-	snapshot, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapThread, 0)
-	if snapshot == 0 || syscall.Handle(snapshot) == syscall.InvalidHandle {
-		return 0
+// snapshotProcessThreads lists every thread Toolhelp32 reports for pid, in
+// snapshot order. The list is not reduced to one entry: an antivirus or EDR shim
+// can inject a running thread that appears ahead of the suspended primary one.
+func snapshotProcessThreads(pid uint32) ([]uint32, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return nil, err
 	}
-	defer procCloseHandle.Call(snapshot)
-	entry := threadEntry32{Size: uint32(unsafe.Sizeof(threadEntry32{}))}
-	ok, _, _ := procThread32First.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
-	for ok != 0 {
-		if entry.OwnerProcessID == pid {
-			return entry.ThreadID
+	defer windows.CloseHandle(snapshot)
+	var threadIDs []uint32
+	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
+	const ownerFieldEnd = uint32(unsafe.Offsetof(entry.OwnerProcessID) + unsafe.Sizeof(entry.OwnerProcessID))
+	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
+		// A driver-provided entry can be shorter than THREADENTRY32; only trust
+		// the owner once the field is actually present.
+		if entry.Size >= ownerFieldEnd && entry.OwnerProcessID == pid {
+			threadIDs = append(threadIDs, entry.ThreadID)
 		}
 		entry.Size = uint32(unsafe.Sizeof(entry))
-		ok, _, _ = procThread32Next.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
 	}
-	return 0
+	if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return threadIDs, nil
+	}
+	return nil, err
 }
 
-// resumeProcessThread resumes the suspended primary thread. A zero previous
-// suspend count or the 0xFFFFFFFF failure value means the thread could not be
-// resumed; the caller must then terminate the suspended helper.
-func resumeProcessThread(threadID uint32) bool {
-	if threadID == 0 {
-		return false
+// winThread is a helper thread opened for resuming.
+type winThread struct{ handle windows.Handle }
+
+func (t winThread) Resume() (uint32, error) { return windows.ResumeThread(t.handle) }
+
+func (t winThread) Close() { _ = windows.CloseHandle(t.handle) }
+
+// openSuspendedThread opens one thread of pid. The owner is re-checked through
+// the thread handle itself because the thread could have exited and its ID been
+// recycled by another process between the snapshot and this open.
+func openSuspendedThread(pid, threadID uint32) (threadHandle, error) {
+	thread, err := windows.OpenThread(threadSuspendResume|threadQueryLimitedInformation, false, threadID)
+	if err != nil {
+		return nil, err
 	}
-	thread, _, _ := procOpenThread.Call(threadSuspendResume, 0, uintptr(threadID))
-	if thread == 0 {
-		return false
+	owner, _, ownerErr := getProcessIDOfThread.Call(uintptr(thread))
+	if owner == 0 {
+		_ = windows.CloseHandle(thread)
+		return nil, fmt.Errorf("query owner of thread %d: %w", threadID, ownerErr)
 	}
-	defer procCloseHandle.Call(thread)
-	previous, _, _ := procResumeThread.Call(thread)
-	return uint32(previous) != resumeThreadFailure
+	if uint32(owner) != pid {
+		_ = windows.CloseHandle(thread)
+		return nil, fmt.Errorf("thread %d belongs to process %d", threadID, owner)
+	}
+	return winThread{handle: thread}, nil
+}
+
+// threadSweep is what one pass over the helper's threads achieved.
+type threadSweep struct {
+	observed int // threads the snapshot listed
+	resumed  int // startup suspend counts removed (zero or one)
+	running  int // threads that were already running
+	skipped  int // threads that could not be opened or resumed
+}
+
+// resumeSuspendedThreads looks for the startup suspension CREATE_SUSPENDED added
+// to the primary thread.
+//
+// A suspend count of zero means the thread is already running. An injected
+// thread may appear ahead of the primary thread, so the sweep keeps going until
+// it releases one count. Any further counts belong to their respective owners.
+//
+// A pass that found only running or unreadable threads reports an error so the
+// caller takes a fresh snapshot: the primary thread may simply not have been
+// published yet.
+func resumeSuspendedThreads(threadIDs []uint32, open func(threadID uint32) (threadHandle, error)) (threadSweep, error) {
+	sweep := threadSweep{observed: len(threadIDs)}
+	for _, id := range threadIDs {
+		thread, err := open(id)
+		if err != nil {
+			sweep.skipped++
+			continue
+		}
+		previous, err := func() (uint32, error) {
+			defer thread.Close()
+			return thread.Resume()
+		}()
+		switch {
+		case err != nil:
+			// Exited between the snapshot and the open, or refused the resume:
+			// neither says anything about the startup suspension.
+			sweep.skipped++
+		case previous == 0:
+			// Already running. This is an injected thread listed ahead of the
+			// primary one, or the primary thread's suspension was already
+			// released, so keep sweeping instead of reporting success.
+			sweep.running++
+		default:
+			// Release exactly one count and stop. Any further count belongs to
+			// a debugger or shim that owns it.
+			sweep.resumed++
+			return sweep, nil
+		}
+	}
+	return sweep, fmt.Errorf("startup suspension not found: %d threads listed, %d already running, %d could not be opened or resumed",
+		sweep.observed, sweep.running, sweep.skipped)
+}
+
+// resumeHelperThreads sweeps the helper's threads until the startup suspension is
+// released. Running injected threads and recycled IDs are skipped by the sweep,
+// and a snapshot that missed the primary thread is simply retried.
+func resumeHelperThreads(pid uint32) error {
+	open := func(id uint32) (threadHandle, error) { return openSuspendedThread(pid, id) }
+	var lastErr error
+	for attempt := 0; attempt < suspendedThreadAttempts; attempt++ {
+		threadIDs, err := snapshotProcessThreads(pid)
+		if err != nil {
+			return fmt.Errorf("find suspended subprocess thread: %w", err)
+		}
+		if _, lastErr = resumeSuspendedThreads(threadIDs, open); lastErr == nil {
+			return nil
+		}
+		time.Sleep(suspendedThreadRetryWait)
+	}
+	return fmt.Errorf("resume subprocess %d: %w", pid, lastErr)
 }
 
 // abortSuspendedSubprocess terminates a helper that can never be resumed and
-// reaps its os.Process handle so no resources leak.
-func abortSuspendedSubprocess(cmd *exec.Cmd) {
-	if cmd.Process == nil {
-		return
-	}
-	_ = cmd.Process.Kill()
+// reaps it so no handle or zombie leaks.
+//
+// Wait needs the cancellation watcher to finish. Release it after Kill,
+// allowing the original Cancel as a fallback only if Kill failed.
+func abortSuspendedSubprocess(cmd *exec.Cmd, finishStartup func(runCancel bool)) {
+	err := cmd.Process.Kill()
+	finishStartup(err != nil && !errors.Is(err, os.ErrProcessDone))
 	_ = cmd.Wait()
+}
+
+// gateCancelUntilStarted keeps context cancellation from running while the helper
+// is still suspended. os/exec enables its cancellation watcher inside Start, so a
+// context cancelled right after cmd.Start() would otherwise race
+// assignProcessToJob, the resume sweep, and abortSuspendedSubprocess's own
+// cmd.Wait. The returned function publishes whether the watcher still needs to
+// call the original Cancel, then opens the gate.
+//
+// A Cancel function can only exist when the command was built with
+// exec.CommandContext; Start rejects the combination otherwise, so a nil Cancel
+// means there is nothing to gate.
+func gateCancelUntilStarted(cmd *exec.Cmd) (finish func(runCancel bool)) {
+	if cmd == nil || cmd.Cancel == nil {
+		return func(bool) {}
+	}
+	startDone := make(chan struct{})
+	var once sync.Once
+	var runCancel bool
+	cancel := cmd.Cancel
+	cmd.Cancel = func() error {
+		<-startDone
+		if !runCancel {
+			return os.ErrProcessDone
+		}
+		return cancel()
+	}
+	return func(allowCancel bool) {
+		once.Do(func() {
+			runCancel = allowCancel
+			close(startDone)
+		})
+	}
 }
 
 // startSubprocess starts cmd inside a kill-on-close Job Object. Closing the job
@@ -213,15 +327,17 @@ func abortSuspendedSubprocess(cmd *exec.Cmd) {
 //
 // The helper is created suspended: CreateProcess returns before its primary
 // thread executes a single instruction, the process is assigned to the Job
-// Object, and only then is the thread resumed. No child the helper spawns on
-// startup can therefore escape the job. When the job cannot be created the
-// helper starts unsuspended and relies on taskkill /T exactly as before.
+// Object through the handle os/exec already owns, and only then is the thread
+// resumed. No child the helper spawns on startup can therefore escape the job.
+// When the job cannot be created the helper starts unsuspended and relies on
+// taskkill /T exactly as before.
 func startSubprocess(cmd *exec.Cmd) (func(), error) {
 	if cmd == nil {
 		return nil, errors.New("nil subprocess")
 	}
-	job := createKillOnCloseJob()
-	if job == 0 {
+	job, jobErr := createKillOnCloseJob()
+	if jobErr != nil {
+		// No job: start normally and rely on taskkill /T for the process tree.
 		if err := cmd.Start(); err != nil {
 			return nil, err
 		}
@@ -231,26 +347,30 @@ func startSubprocess(cmd *exec.Cmd) (func(), error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.CreationFlags |= createSuspended
+
+	// The gate must be armed before Start: that is where os/exec launches its
+	// cancellation watcher.
+	finishStartup := gateCancelUntilStarted(cmd)
 	if err := cmd.Start(); err != nil {
+		finishStartup(false)
 		closeJobHandle(job)
 		return nil, err
 	}
-	assigned := assignProcessToJob(job, cmd.Process.Pid)
-	threadID := findProcessThread(cmd.Process.Pid)
-	if threadID == 0 {
-		abortSuspendedSubprocess(cmd)
+
+	// The helper is stalled on CreateProcess's initial suspend count. Assignment
+	// can be refused by host policy (an outer job without breakaway); that does
+	// not block the resume, it only costs the job teardown, and the helper keeps
+	// relying on the taskkill /T cancellation installed by configureSubprocess.
+	assigned := assignProcessToJob(job, cmd) == nil
+	if resumeErr := resumeHelperThreads(uint32(cmd.Process.Pid)); resumeErr != nil {
+		// The helper never ran, so nothing it could have spawned needs the job.
+		// Kill and reap it before the job handle goes away.
+		abortSuspendedSubprocess(cmd, finishStartup)
 		closeJobHandle(job)
-		return nil, errors.New("start subprocess: cannot locate the suspended primary thread")
+		return nil, fmt.Errorf("start subprocess: %w", resumeErr)
 	}
-	if !resumeProcessThread(threadID) {
-		abortSuspendedSubprocess(cmd)
-		closeJobHandle(job)
-		return nil, fmt.Errorf("start subprocess: cannot resume suspended thread %d", threadID)
-	}
+	finishStartup(true)
 	if !assigned {
-		// The host forbids the assignment (for example an outer job without
-		// breakaway). The resumed helper keeps relying on the taskkill /T
-		// cancellation installed by configureSubprocess.
 		closeJobHandle(job)
 		return func() {}, nil
 	}
@@ -277,6 +397,7 @@ func configureSubprocess(cmd *exec.Cmd) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= createNoWindow
 	// Windows has no signalable process groups, so the default Cancel only
 	// terminates the direct child and can leak the process tree it spawned.
 	// Tear the whole tree down with taskkill /T under a bounded timeout so a
@@ -284,17 +405,30 @@ func configureSubprocess(cmd *exec.Cmd) {
 	// direct child (os/exec treats an error wrapping os.ErrProcessDone as an
 	// already-exited process, so a racing exit stays clean).
 	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+		process := cmd.Process
+		if process == nil || process.Pid <= 0 {
 			return nil
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), windowsTaskkillTimeout)
-		defer cancel()
-		kill := exec.CommandContext(ctx, "taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F")
-		kill.WaitDelay = 500 * time.Millisecond
-		kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		if err := kill.Run(); err == nil {
+		systemDir, err := windows.GetSystemDirectory()
+		if err != nil {
+			return process.Kill()
+		}
+		// Hold the process handle throughout taskkill's PID lookup. Wait can
+		// otherwise close the handle and let Windows recycle the PID.
+		var killErr error
+		if err := process.WithHandle(func(uintptr) {
+			ctx, cancel := context.WithTimeout(context.Background(), windowsTaskkillTimeout)
+			defer cancel()
+			kill := exec.CommandContext(ctx, filepath.Join(systemDir, "taskkill.exe"), "/PID", strconv.Itoa(process.Pid), "/T", "/F")
+			kill.WaitDelay = 500 * time.Millisecond
+			kill.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+			killErr = kill.Run()
+		}); err != nil {
+			return err
+		}
+		if killErr == nil {
 			return nil
 		}
-		return cmd.Process.Kill()
+		return process.Kill()
 	}
 }

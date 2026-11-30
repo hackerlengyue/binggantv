@@ -13,7 +13,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"kankan/internal/i18n"
+	"binggantv/internal/i18n"
 )
 
 // kankanLobeTheme configures Lobe MyGo's authentic light and dark design tokens once for the app lifetime.
@@ -22,7 +22,13 @@ var kankanLobeTheme = buildKankanLobeTheme()
 func buildKankanLobeTheme() *theme.Config {
 	light := *theme.Light()
 	dark := *theme.Dark()
-	return theme.NewConfig(light, dark)
+	cfg := theme.NewConfig(light, dark)
+	// Override the default yellow selection tint in place (preserving *ui.Theme
+	// pointer identity for theme.TokensOf) so text selection remains legible in
+	// both light and dark modes.
+	cfg.Theme(false).Selection = light.Info.Alpha(0.24)
+	cfg.Theme(true).Selection = dark.Info.Alpha(0.38)
+	return cfg
 }
 
 // applyAPTVTheme applies Lobe MyGo's light or dark theme to the frame so every Lobe component
@@ -69,6 +75,60 @@ func applyLanguageDirection(c *ui.Context, lang string) ui.Direction {
 // used by the window wrappers, so a language change reaches every window.
 func lobeApplyLangDirection(c *ui.Context, lang string) ui.Direction {
 	return applyLanguageDirection(c, lang)
+}
+
+// lobeIsRTLLang reports whether a language setting reads right to left. It goes
+// through the same resolution the layout direction uses, so an icon mirrored by
+// this predicate and a row laid out by applyLanguageDirection never disagree.
+func lobeIsRTLLang(lang string) bool {
+	return i18n.IsRTL(i18n.ResolveLanguage(lang))
+}
+
+// lobeDirectionalIcon returns either icon depending on the reading direction of
+// the element being built: forward is right in an LTR window and left in an RTL
+// one, so an affordance that points along the line never points backwards.
+// A nil context (no element, as in a pure helper probe) reads as left to right.
+func lobeDirectionalIcon(c *ui.Context, ltr, rtl *ui.SVG) *ui.SVG {
+	if c != nil && c.Direction() == ui.RightToLeft {
+		return rtl
+	}
+	return ltr
+}
+
+// lobeDisclosureChevron returns the horizontal chevron that points the way a
+// disclosure row opens in the element's reading direction (BUG-065): forward is
+// left in an Arabic window, so the collapsed affordance flips with it.
+func lobeDisclosureChevron(c *ui.Context) *ui.SVG {
+	return lobeDirectionalIcon(c, lucide.ChevronRight(), lucide.ChevronLeft())
+}
+
+// lobeBackIcon and lobeForwardIcon are the browser's history arrows in the
+// reading direction of the window: Back goes toward the start of the line and
+// Forward away from it, so RTL swaps the two glyphs (BUG-065).
+func lobeBackIcon(c *ui.Context) *ui.SVG {
+	return lobeDirectionalIcon(c, lucide.ArrowLeft(), lucide.ArrowRight())
+}
+
+func lobeForwardIcon(c *ui.Context) *ui.SVG {
+	return lobeDirectionalIcon(c, lucide.ArrowRight(), lucide.ArrowLeft())
+}
+
+// titleBarEdgeInsets returns the physical (left, right) OS titlebar button insets
+// that intrude on either the leading (sidebar) or trailing (content) pane of a
+// split window. MyGo's Padding(top, right, bottom, left) uses physical edges while
+// ui.Split flips leading/trailing horizontally in RTL, so RTL swaps which pane
+// sits against bar.Left (macOS traffic lights) and bar.Right (Windows captions).
+func titleBarEdgeInsets(c *ui.Context, bar ui.TitleBar, isLeadingPane bool) (left, right float32) {
+	if c != nil && c.Direction() == ui.RightToLeft {
+		if isLeadingPane {
+			return 0, bar.Right
+		}
+		return bar.Left, 0
+	}
+	if isLeadingPane {
+		return bar.Left, 0
+	}
+	return 0, bar.Right
 }
 
 // lobeActionIcon renders a compact Lobe ActionIcon (28x28) suitable for window titlebars and toolbars.
@@ -271,6 +331,9 @@ func lobeSelectOptions(c *ui.Context, selected *string, options []field.SelectOp
 		Size:     theme.Middle,
 		Disabled: disabled,
 	})
+	if disabled {
+		sel.DimDisabled(false).Opacity(0.65).Cursor(ui.CursorDefault)
+	}
 	if width > 0 {
 		sel.Width(width)
 	} else {
@@ -315,14 +378,14 @@ func lobeModalKeyed(c *ui.Context, key string, open *bool, fn func()) ui.Element
 func lobeModalHeader(c *ui.Context, title string, busy bool, closeKey, closeLabel string, onClose func()) {
 	tk := lobeTokens(c)
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
-		ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(tk.TextHeading).Grow(1).SingleLine()
+		ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(tk.TextHeading).Grow(1).MinWidth(0).Shrink(1).SingleLine()
 		if busy {
-			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
+			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center).Shrink(0)
 		}
 		if action.Button(c.Key(closeKey), closeLabel, action.ButtonProps{
 			Variant: action.Text,
 			Size:    theme.Small,
-		}).Clicked() {
+		}).Shrink(0).Clicked() {
 			onClose()
 		}
 	})
@@ -360,7 +423,7 @@ func lobeSettingsGroup(c *ui.Context, title string, body func()) {
 	tk := lobeTokens(c)
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		if title != "" {
-			ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(tk.TextDescription).Margin(0, 0, 0, 12)
+			ui.Text(c, title).FontSize(12).FontWeight(600).TextColor(tk.TextDescription).PaddingX(12)
 		}
 		layout.Block(c, layout.BlockProps{
 			Variant: layout.BlockOutlined,
@@ -392,24 +455,52 @@ func lobeSettingsRow(c *ui.Context, label, desc string, showDivider bool, traili
 
 // lobeSettingsSwitchRow renders a Settings row whose label and trailing Switch both toggle *val cleanly.
 func lobeSettingsSwitchRow(c *ui.Context, key, label, desc string, val *bool, showDivider bool) bool {
+	return lobeSettingsSwitchRowWithLabel(c, key, label, desc, label, val, showDivider, false)
+}
+
+// lobeSettingsSwitchRowDisabled is lobeSettingsSwitchRow with an explicit disabled state.
+func lobeSettingsSwitchRowDisabled(c *ui.Context, key, label, desc string, val *bool, showDivider, disabled bool) bool {
+	return lobeSettingsSwitchRowWithLabel(c, key, label, desc, label, val, showDivider, disabled)
+}
+
+// lobeSettingsSwitchRowWithLabel renders a single-tab-stop Settings switch row whose label and
+// trailing Switch both toggle *val while preserving a distinct accessible switchLabel when needed.
+func lobeSettingsSwitchRowWithLabel(c *ui.Context, key, label, desc, switchLabel string, val *bool, showDivider, disabled bool) bool {
 	tk := lobeTokens(c)
 	if showDivider {
 		layout.Divider(c, layout.DividerProps{})
 	}
+	if switchLabel == "" {
+		switchLabel = label
+	}
 	prev := *val
-	ui.Row(c).FillWidth().Padding(11, 14).AlignItems(ui.Center).Gap(12).Children(func() {
+	row := ui.Row(c.Key(key+"-row")).FillWidth().Padding(11, 14).AlignItems(ui.Center).Gap(12)
+	if disabled {
+		row.DimDisabled(false).Opacity(0.65).Cursor(ui.CursorDefault)
+	} else if row.Hovered() {
+		row.Background(tk.FillTertiary)
+	}
+	row.Children(func() {
 		lblBtn := ui.ButtonBase(c.Key(key + "-row-lbl")).Column().Grow(1).MinWidth(0).AlignItems(ui.Start).Gap(2).
-			Cursor(ui.CursorPointer).Label(label)
+			TabStop(false).Label(label).Disabled(disabled).DimDisabled(false)
+		if disabled {
+			lblBtn.Cursor(ui.CursorDefault)
+		} else {
+			lblBtn.Cursor(ui.CursorPointer)
+		}
 		lblBtn.Children(func() {
 			ui.Text(c, label).FontSize(13.5).FontWeight(500).TextColor(tk.Text).SingleLine()
 			if desc != "" {
 				ui.Text(c, desc).FontSize(11.5).TextColor(tk.TextDescription)
 			}
 		})
-		if lblBtn.Clicked() {
+		if !disabled && lblBtn.Clicked() {
 			*val = !*val
 		}
-		choice.Switch(c.Key(key), val, choice.SwitchProps{}).Label(label)
+		sw := choice.Switch(c.Key(key), val, choice.SwitchProps{}).Label(switchLabel).Disabled(disabled).DimDisabled(false)
+		if disabled {
+			sw.Cursor(ui.CursorDefault)
+		}
 	})
 	return *val != prev
 }
@@ -426,7 +517,7 @@ func lobeSettingsLinkRow(c *ui.Context, key, label, desc, value string, showDivi
 	case btn.Pressed():
 		btn.Background(tk.FillSecondary)
 	case btn.Hovered():
-		btn.Background(tk.FillQuaternary)
+		btn.Background(tk.FillTertiary)
 	}
 	btn.Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
@@ -439,7 +530,7 @@ func lobeSettingsLinkRow(c *ui.Context, key, label, desc, value string, showDivi
 			ui.Text(c, value).FontSize(12.5).TextColor(tk.TextDescription).SingleLine().
 				MaxWidth(160).MinWidth(0).Shrink(1)
 		}
-		ui.Icon(c, lucide.ChevronRight()).FontSize(14).TextColor(tk.TextQuaternary)
+		ui.Icon(c, lobeDisclosureChevron(c)).FontSize(14).TextColor(tk.TextQuaternary)
 	})
 	return btn.Clicked()
 }
@@ -450,7 +541,8 @@ func lobeSettingsNavRow(c *ui.Context, key string, icon *ui.SVG, badgeBg ui.Colo
 	btn := ui.ButtonBase(c.Key(key)).Row().FillWidth().Padding(6, 10).AlignItems(ui.Center).Justify(ui.Start).Gap(10).
 		Radius(tk.BorderRadius).Cursor(ui.CursorPointer).Label(title)
 	// The active row uses the native Lobe/macOS selection fill, not the brand color: every badge keeps
-	// its own hue, and the title stays legible in both appearances.
+	// its own hue, and the title stays legible in both appearances. Hover uses a subtler FillTertiary
+	// so the hovered item stays visually distinct from the selected category.
 	switch {
 	case active && btn.Pressed():
 		btn.Background(tk.Fill)
@@ -459,7 +551,7 @@ func lobeSettingsNavRow(c *ui.Context, key string, icon *ui.SVG, badgeBg ui.Colo
 	case btn.Pressed():
 		btn.Background(tk.Fill)
 	case btn.Hovered():
-		btn.Background(tk.FillSecondary)
+		btn.Background(tk.FillTertiary)
 	}
 	btn.Children(func() {
 		iconBg := badgeBg

@@ -108,6 +108,10 @@ func TestClassifyStreamURL(t *testing.T) {
 		{name: "hls with token", url: "https://cdn.example.com/live/index.m3u8?token=abc", format: "hls", kind: StreamPrimary, ok: true},
 		{name: "hls uppercase ext", url: "https://cdn.example.com/live/stream.M3U8", format: "hls", kind: StreamPrimary, ok: true},
 		{name: "hls trailing slash", url: "https://cdn.example.com/live/play.m3u8/", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "hls encoded path", url: "https://cdn.example.com/live/a%2Em3u8", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "hls matrix parameters", url: "https://cdn.example.com/live.m3u8;jsessionid=abc", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "hls embedded query URL", url: "https://cdn.example.com/play?u=https%3A%2F%2Fother%2Fa.m3u8%3Ftoken%3Dx", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "hls encoded query pair", url: "https://cdn.example.com/get?file%3Dindex.m3u8", format: "hls", kind: StreamPrimary, ok: true},
 		{name: "dash manifest", url: "https://cdn.example.com/dash/manifest.mpd", format: "dash", kind: StreamPrimary, ok: true},
 		{name: "flv", url: "https://cdn.example.com/live/stream.flv", format: "flv", kind: StreamPrimary, ok: true},
 		{name: "mp4", url: "https://cdn.example.com/vod/movie.mp4", format: "mp4", kind: StreamPrimary, ok: true},
@@ -118,12 +122,21 @@ func TestClassifyStreamURL(t *testing.T) {
 		{name: "mov", url: "https://cdn.example.com/vod/clip.mov", format: "mov", kind: StreamBackup, ok: true},
 		{name: "rtmp", url: "rtmp://live.example.com/app/stream", format: "rtmp", kind: StreamPrimary, ok: true},
 		{name: "rtsp", url: "rtsp://cam.example.com/stream", format: "rtsp", kind: StreamPrimary, ok: true},
+		{name: "rtmps", url: "rtmps://live.example.com/app/stream", format: "rtmps", kind: StreamPrimary, ok: true},
+		{name: "rtsps", url: "rtsps://cam.example.com/stream", format: "rtsps", kind: StreamPrimary, ok: true},
 		{name: "mime hls no ext", url: "https://cdn.example.com/play?id=7", mime: "application/vnd.apple.mpegurl", format: "hls", kind: StreamPrimary, ok: true},
 		{name: "mime dash with charset", url: "https://cdn.example.com/play?id=7", mime: "application/dash+xml; charset=utf-8", format: "dash", kind: StreamPrimary, ok: true},
 		{name: "mime ts segment", url: "https://cdn.example.com/play?id=7", mime: "video/mp2t", format: "ts", kind: StreamBackup, ok: true},
 		{name: "mime flv", url: "https://cdn.example.com/play?id=7", mime: "video/x-flv", format: "flv", kind: StreamPrimary, ok: true},
+		{name: "flv octet MIME", url: "https://cdn.example.com/play?id=7", mime: "flv-application/octet-stream", format: "flv", kind: StreamPrimary, ok: true},
+		{name: "binary with media hint", url: "https://cdn.example.com/play?format=flv", mime: "binary/octet-stream", format: "flv", kind: StreamPrimary, ok: true},
+		{name: "binary with MIME hint", url: "https://cdn.example.com/play?format=unknown&mime=video%2Fx-flv", mime: "binary/octet-stream", format: "flv", kind: StreamPrimary, ok: true},
+		{name: "binary without a media hint", url: "https://cdn.example.com/play?id=7", mime: "binary/octet-stream"},
 		{name: "ad media", url: "https://cdn.example.com/ads/preroll.m3u8", format: "hls", kind: StreamAd, ok: true},
 		{name: "ad host media", url: "https://ads.doubleclick.net/master.m3u8", format: "hls", kind: StreamAd, ok: true},
+		{name: "ad keyword inside hostname", url: "https://devast-cdn.example.com/master.m3u8", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "tracking section with media", url: "https://cdn.example.com/live/tracking/", mime: "application/vnd.apple.mpegurl", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "ad keyword in query token", url: "https://cdn.example.com/master.m3u8?token=preroll", format: "hls", kind: StreamPrimary, ok: true},
 		{name: "tracking pixel", url: "https://doubleclick.net/pixel.js", kind: StreamAd, ok: false},
 		{name: "beacon", url: "https://analytics.example.com/beacon?e=1", kind: StreamAd, ok: false},
 		{name: "stat host", url: "https://stat.example.com/ping", kind: StreamAd, ok: false},
@@ -246,7 +259,7 @@ func TestStreamCollectorConcurrent(t *testing.T) {
 func TestSnifferScripts(t *testing.T) {
 	preload := SnifferPreloadScript()
 	for _, marker := range []string{
-		"window.__kankanSniffed",
+		`defineProperty(pageWindow, "kb-bridge-`,
 		"postMessage",
 		"MutationObserver",
 		"HTMLMediaElement",
@@ -269,7 +282,7 @@ func TestSnifferScripts(t *testing.T) {
 	}
 
 	drain := DrainSniffedJS()
-	for _, marker := range []string{"__kankanSniffed", "JSON.stringify", "return \"[]\""} {
+	for _, marker := range []string{`page["kb-bridge-`, `, "drain", `, "return \"[]\""} {
 		if !strings.Contains(drain, marker) {
 			t.Errorf("drain script missing %q", marker)
 		}

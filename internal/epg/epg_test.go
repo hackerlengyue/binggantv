@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"kankan/internal/model"
+	"binggantv/internal/model"
 
 	"github.com/MoeForge/moego/base64"
 )
@@ -347,9 +347,9 @@ func TestLookupDIYPDetection(t *testing.T) {
 		name, path, kind string
 		wantRequests     int32
 	}{
-		{"extensionless", "/guide", "", 2},
-		{"explicit", "/guide.xml", "diyp", 2},
-		{"XML returning JSON", "/guide.xml", "", 3},
+		{"extensionless", "/guide", "", 3},
+		{"explicit", "/guide.xml", "diyp", 3},
+		{"XML returning JSON", "/guide.xml", "", 4},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var requests atomic.Int32
@@ -364,7 +364,7 @@ func TestLookupDIYPDetection(t *testing.T) {
 			defer server.Close()
 			ch := model.Channel{model.KeyTvgName: "Bad alias", model.KeyName: "Channel+"}
 			result := NewManager("", time.Hour).Lookup(t.Context(), server.Client(), ch,
-				[]SourceSpec{{URL: server.URL + test.path, Kind: test.kind}}, time.Now())
+				[]SourceSpec{{URL: server.URL + test.path, Kind: test.kind}}, time.Date(2026, 1, 1, 8, 30, 0, 0, time.UTC))
 			if len(result.Programs) != 1 || result.MatchField != "name" || result.MatchValue != "Channel+" || requests.Load() != test.wantRequests {
 				t.Fatalf("lookup = %+v, requests = %d", result, requests.Load())
 			}
