@@ -3369,8 +3369,12 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 						if m.Item(a.locText("编辑配置")).Chosen() {
 							a.openEditConfigModal(cfg)
 						}
-						if canRefresh && m.Item(a.locText("刷新配置")).Chosen() {
-							a.refreshConfigAsync(cfg)
+						if !cfg.Archive && m.Item(a.locText("刷新配置")).Chosen() {
+							if canRefresh {
+								a.refreshConfigAsync(cfg)
+							} else {
+								a.refreshLocalConfigAssets(cfg)
+							}
 						}
 						if m.Item(a.locText("分类管理...")).Chosen() {
 							a.openCategoryManageModal(cfg)
@@ -3535,11 +3539,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 										a.openEditConfigModal(cfg)
 									}
 								} else {
-									if active {
-										ui.Icon(c, lucide.Check()).FontSize(15).TextColor(tk.Info).Shrink(0)
-										ui.Box(c).Width(1).Height(14).Margin(0, 4, 0, 4).Background(tk.InfoBorder).Shrink(0)
-									}
-									if canRefresh {
+									if !cfg.Archive {
 										refreshBtn := action.ActionIcon(c.Key("cfg-refresh-"+cfg.ID), lucide.RefreshCw(), action.ActionIconProps{
 											Variant:   action.ActionIconBorderless,
 											BlockSize: 28,
@@ -3550,7 +3550,11 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 											trailingActionHandled = true
 										}
 										if refreshBtn.Clicked() {
-											a.refreshConfigAsync(cfg)
+											if canRefresh {
+												a.refreshConfigAsync(cfg)
+											} else {
+												a.refreshLocalConfigAssets(cfg)
+											}
 										}
 									}
 									editBtn := action.ActionIcon(c.Key("cfg-edit-"+cfg.ID), lucide.Pencil(), action.ActionIconProps{
@@ -3612,6 +3616,20 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 			}
 		}
 	})
+}
+
+// refreshLocalConfigAssets refreshes thumbnails, latency probes, and active EPG
+// for local or blank configs that have no upstream playlist URL to re-fetch.
+func (a *app) refreshLocalConfigAssets(cfg *model.Config) {
+	if cfg == nil || cfg.Archive {
+		return
+	}
+	a.previewPaused = false
+	a.invalidateConfigThumbnailsMaybeAsync(cfg)
+	if cfg.ID == a.activeConfigID {
+		_ = a.refreshActiveEPGOnForeground()
+	}
+	a.setNoticeFor(winScopeMain, a.locText("已刷新频道预览图"), false)
 }
 
 // listPadTop leaves a small gap under the archived toggle row, instead of stacking its padding
