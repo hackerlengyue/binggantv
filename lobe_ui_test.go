@@ -271,19 +271,19 @@ func TestLobeSettingsNavRowActiveSelectionFill(t *testing.T) {
 			tt := ui.NewTester(func(c *ui.Context) {
 				_ = applyAPTVTheme(c, dark, "")
 				ui.Column(c).Width(240).Children(func() {
-					lobeSettingsNavRow(c, "nav-active", lucide.Settings(), ui.Hex("#3B82F6"), "外观", "外观与语言", true, false)
-					lobeSettingsNavRow(c, "nav-idle", lucide.Play(), ui.Hex("#22C55E"), "播放", "播放与画面", false, false)
+					lobeSettingsNavRow(c, "nav-active", lucide.Settings(), ui.Hex("#3B82F6"), "Appearance", "Theme and language", true, false)
+					lobeSettingsNavRow(c, "nav-idle", lucide.Play(), ui.Hex("#22C55E"), "Playback", "Video and audio", false, false)
 				})
 			}, 240, 130)
 			tt.Frame()
-			if !tt.HasText("外观与语言") || !tt.HasText("播放与画面") {
+			if !tt.HasText("Theme and language") || !tt.HasText("Video and audio") {
 				t.Fatalf("%s nav rows missing their subtitles, texts=%q", name, tt.Texts())
 			}
-			activeRect, ok := tt.Find("外观与语言")
+			activeRect, ok := tt.Find("Theme and language")
 			if !ok {
 				t.Fatalf("%s active nav row not found", name)
 			}
-			idleRect, ok := tt.Find("播放与画面")
+			idleRect, ok := tt.Find("Video and audio")
 			if !ok {
 				t.Fatalf("%s idle nav row not found", name)
 			}
@@ -312,7 +312,7 @@ func TestLobeSettingsNavRowActiveSelectionFill(t *testing.T) {
 			// The title stays high-contrast against that fill: dark on the light tint, light on the
 			// dark one. Find may name the row or just its title, so start past the icon badge when
 			// the box is the whole row.
-			titleRect, ok := tt.Find("外观")
+			titleRect, ok := tt.Find("Appearance")
 			if !ok {
 				t.Fatalf("%s active nav row title not found", name)
 			}

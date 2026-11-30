@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -235,13 +236,21 @@ func TestRTSPRedirectDetectionAndFusionSyncEngine(t *testing.T) {
 	// 3. External player launcher uses injectable command runner cleanly.
 	var ranName string
 	var ranArgs []string
-	saved := externalCommandRunner
+	savedRunner := externalCommandRunner
+	savedGOOS := externalGOOS
+	savedStat := externalStat
+	externalGOOS = "darwin"
+	externalStat = func(string) (os.FileInfo, error) { return nil, nil }
 	externalCommandRunner = func(name string, args ...string) error {
 		ranName = name
 		ranArgs = args
 		return nil
 	}
-	t.Cleanup(func() { externalCommandRunner = saved })
+	t.Cleanup(func() {
+		externalCommandRunner = savedRunner
+		externalGOOS = savedGOOS
+		externalStat = savedStat
+	})
 	if err := LaunchExternalPlayer(ExternalIINA, "http://live.example/1.m3u8"); err != nil || ranName == "" || len(ranArgs) == 0 {
 		t.Fatalf("LaunchExternalPlayer failed: name=%q args=%v err=%v", ranName, ranArgs, err)
 	}
