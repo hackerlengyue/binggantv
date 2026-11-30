@@ -18,7 +18,7 @@
 
 **Cookie TV (饼干TV)** is a cross-platform desktop IPTV player written in pure Go (`CGO_ENABLED=0`) and MyGo. It manages remote M3U subscriptions, local playlists, merged configs, Xtream Codes, and Stalker Portal sources, with live thumbnail previews, latency probes, EPG & catchup, multi-view split screen, built-in stream sniffing, DLNA casting, and local AI subtitles. Playlists, favorites, and settings stay in local SQLite, with 13 UI languages (including Arabic RTL) and light/dark/system themes.
 
-> **Notice**: This project learns from and emulates **APTV** in interface and feature design. Sincere thanks to **APTV** and its author for their work and contribution to the IPTV experience. It was also built as a sample repository to test a full-lifecycle automated development workflow. **For personal learning and technical research only; commercial use is strictly prohibited.** No channel sources are bundled—use it only with streams you are authorized to access.
+> I really like **APTV**—this project draws inspiration and learns a lot from its interface and feature ideas, and I'm grateful to the APTV author for building such a great app. This repo is also a personal experiment to test an end-to-end automated development workflow. Code and builds are for learning and discussion only (no commercial use). No channel sources are bundled; please play only content you are authorized to access.
 
 ## Preview
 
@@ -89,9 +89,7 @@ Cookie TV is licensed under the [GNU General Public License v3.0 (GPL-3.0)](../L
 
 ## Acknowledgements
 
-Special thanks to **APTV** and its author for the inspiration and product reference; this repository exists strictly for learning and validating an automated development workflow, not for commercial use.
-
-Thanks as well to the open-source projects powering Cookie TV:
+Thanks to **APTV** and its author for the inspiration, and to the open-source projects powering Cookie TV:
 
 | Project | Role in Cookie TV | Link |
 | --- | --- | --- |
