@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tests and vet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Vet
+        run: |
+          CGO_ENABLED=0 go tool mygo vet .
+          CGO_ENABLED=0 go vet ./...
+
+      - name: Test
+        run: CGO_ENABLED=0 go test -count=1 ./...
+
+      - name: Cross-compile check
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
+          bash -n scripts/package_macos.sh scripts/package_linux.sh
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+          - arch: amd64
+            runner: macos-26-intel
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test macOS and Swift suites
+        run: |
+          swift test --package-path modules/appleplayer/swift
+          CGO_ENABLED=0 go test -count=1 ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
+          CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin' .
+
+      - name: Package macOS (${{ matrix.arch }})
+        env:
+          ARCH: ${{ matrix.arch }}
+          REQUIRE_NATIVE_MODULE: "1"
+        run: ./scripts/package_macos.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binggantv-macos-${{ matrix.arch }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  linux:
+    name: Linux amd64
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install appimagetool
+        shell: bash
+        env:
+          APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
+        run: |
+          tools="$RUNNER_TEMP/tools"
+          install -d -m 0700 "$tools"
+          curl -fsSL -o "$tools/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          if [[ -n "${APPIMAGETOOL_SHA256:-}" ]]; then
+            if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] ||
+              ! printf '%s  appimagetool\n' "$APPIMAGETOOL_SHA256" | (cd "$tools" && sha256sum --check --status); then
+              echo '::error::appimagetool SHA-256 verification failed' >&2
+              rm -f "$tools/appimagetool"
+              exit 1
+            fi
+          fi
+          chmod +x "$tools/appimagetool"
+          echo "$tools" >> "$GITHUB_PATH"
+
+      - name: Package Linux (amd64)
+        run: ./scripts/package_linux.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binggantv-linux-amd64
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  windows:
+    name: Windows amd64
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Test Windows-specific packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -count=1 ./internal/epg/... ./internal/dlna/... ./internal/subtitle/... ./internal/winproc/... ./internal/store/... ./internal/player/mpvbackend/...
+        env:
+          CGO_ENABLED: '0'
+
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.6 --allow-roll-forward
+          if ($LASTEXITCODE -ne 0) { throw "WiX installation failed with exit code $LASTEXITCODE" }
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Package Windows (amd64)
+        shell: pwsh
+        run: ./scripts/package_windows.ps1 -Arch amd64 -RequireMsi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binggantv-windows-amd64
+          path: |
+            dist/*.msi
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

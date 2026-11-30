@@ -19,9 +19,6 @@ on:
         type: boolean
         default: false
 
-# Least privilege by default: the build jobs only read the repository. The
-# write scope is granted per job below (release:) instead of workflow-wide, so a
-# compromised build step cannot push to the repository or publish a release.
 permissions:
   contents: read
 
@@ -35,54 +32,54 @@ env:
 jobs:
   test:
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
-          # The job never pushes; keeping the token out of .git/config stops a
-          # build step from reusing it through the git credential helper.
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
-
-      - name: Download modules
-        run: go mod download
+          cache-dependency-path: go.sum
 
       - name: Vet
         run: |
-          go tool mygo vet .
-          go vet ./...
+          CGO_ENABLED=0 go tool mygo vet .
+          CGO_ENABLED=0 go vet ./...
 
       - name: Test
         run: CGO_ENABLED=0 go test -count=1 ./...
 
   package-macos:
-    name: Package macOS
+    name: Package macOS (${{ matrix.arch }})
     needs: test
-    runs-on: macos-latest
-    # The Apple signing/notarization secrets are NOT job-level env: they are
-    # handed only to the two steps that actually consume them, so earlier steps
-    # (checkout, setup-go, brew install ffmpeg) never see them in their
-    # environment. All that stays here is a boolean derived from a secret, for
-    # the certificate-import step's `if` condition.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-26
+          - arch: amd64
+            runner: macos-26-intel
     env:
       HAS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache-dependency-path: go.sum
 
       - name: Install ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
@@ -111,10 +108,9 @@ jobs:
             -k "$KEYCHAIN_PASSWORD" build.keychain
           security list-keychains -d user -s build.keychain
 
-      # package_macos.sh needs CODESIGN_IDENTITY while it builds and signs, and
-      # the notarization credentials when it submits the finished artifact.
       - name: Build package
         env:
+          ARCH: ${{ matrix.arch }}
           REQUIRE_NATIVE_MODULE: "1"
           CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
           NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
@@ -129,31 +125,33 @@ jobs:
           ./scripts/package_macos.sh
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: binggantv-macos
+          name: binggantv-macos-${{ matrix.arch }}
           path: |
             dist/*.dmg
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   package-linux:
     name: Package Linux
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache-dependency-path: go.sum
 
       - name: Install ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
@@ -164,12 +162,6 @@ jobs:
       - name: Install appimagetool
         shell: bash
         env:
-          # Optional SHA-256 of the downloaded AppImage, set as the repository
-          # variable APPIMAGETOOL_SHA256. Unset is allowed so releases keep
-          # working out of the box, but pinning is strongly recommended: the
-          # `continuous` tag below moves, so without a checksum the build runs
-          # whatever AppImage that URL serves at build time. Pinning also means
-          # pinning a release tag URL instead of `continuous`.
           APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
         run: |
           tools="$RUNNER_TEMP/tools"
@@ -197,7 +189,7 @@ jobs:
           ./scripts/package_linux.sh
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binggantv-linux
           path: |
@@ -206,34 +198,30 @@ jobs:
             dist/*.deb
             dist/*.sha256
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   package-windows:
     name: Package Windows
     needs: test
-    runs-on: windows-latest
+    runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache-dependency-path: go.sum
 
       - name: Install ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
         shell: pwsh
         env:
-          # Optional pin, set as the repository variable FFMPEG_WIN_SHA256: when
-          # present the download must hash to this value or the job fails rather
-          # than executing an unverified binary. Unset is allowed so releases
-          # keep working out of the box, but pin it, and pin the URL to a fixed
-          # release build instead of `ffmpeg-release-essentials.zip`, which is
-          # rebuilt in place over time.
           FFMPEG_WIN_SHA256: ${{ vars.FFMPEG_WIN_SHA256 }}
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
@@ -262,11 +250,6 @@ jobs:
           "FFPROBE_BIN=$ffprobe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Test Windows-specific packages
-        # The workflow-level `test` job runs on ubuntu-latest, so every
-        # `//go:build windows` security test (EPG calendar/open, DLNA receiver
-        # delete, winproc proc handling, store perms, mpv backend) is compiled
-        # out there. Run those packages natively before packaging so a
-        # Windows-only regression fails the release instead of shipping.
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -290,7 +273,7 @@ jobs:
           ./scripts/package_windows.ps1 @params
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binggantv-windows
           path: |
@@ -298,6 +281,7 @@ jobs:
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   release:
@@ -306,19 +290,17 @@ jobs:
       - package-macos
       - package-linux
       - package-windows
-    runs-on: ubuntu-latest
-    # The only job that needs to write: it publishes the GitHub Release. The
-    # workflow-level permission stays read-only.
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: binggantv-*
@@ -357,10 +339,14 @@ jobs:
           echo "Publishing as $tag"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.tag.outputs.tag }}
-          name: ${{ steps.tag.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "Cookie TV $RELEASE_TAG" --generate-notes
+          fi
