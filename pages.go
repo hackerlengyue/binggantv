@@ -3345,14 +3345,16 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 
 					card := layout.Block(c.Key("cfg-manage-"+cfg.ID), layout.BlockProps{
 						Variant: layout.BlockOutlined,
-					}).FillWidth().MinHeight(68).Radius(12).Padding(13, 16)
+					}).FillWidth().MinHeight(68).Radius(tk.BorderRadiusLG).Padding(13, 16)
 					switch {
 					case cfgChecked:
-						card.Background(tk.InfoFillTertiary).Border(1, tk.InfoBorder)
+						card.Background(tk.InfoFillTertiary).Border(1.5, tk.Info)
 					case active && !a.configsEditMode:
-						card.Border(1, tk.Border).Shadow(0, 1, 2, 0, tk.BorderSecondary)
+						card.Border(1.5, tk.Info)
 						if card.Hovered() {
-							card.Background(tk.FillQuaternary)
+							card.Background(tk.InfoBgHover)
+						} else {
+							card.Background(tk.InfoBg)
 						}
 					case card.Hovered():
 						card.Background(tk.FillQuaternary).Border(1, tk.Border)
@@ -3422,10 +3424,10 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 							iconBg = tk.ErrorFillTertiary
 							iconColor = tk.Error
 						case active:
-							iconBg = tk.Primary
-							iconColor = tk.PrimaryForeground
+							iconBg = tk.InfoFillTertiary
+							iconColor = tk.Info
 						}
-						ui.Box(c).Size(36, 36).Radius(9).Center().Shrink(0).
+						ui.Box(c).Size(36, 36).Radius(tk.BorderRadius).Center().Shrink(0).
 							Background(iconBg).
 							Children(func() {
 								ui.Icon(c, configTypeIcon(cfg.Type)).FontSize(16).TextColor(iconColor)
@@ -3438,10 +3440,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 									ui.Text(c, fmt.Sprintf("#%d", i+1)).FontSize(11).Font("monospace").TextColor(tk.TextQuaternary).SingleLine().Shrink(0)
 								}
 								if active {
-									ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
-										ui.Box(c).Size(6, 6).Radius(3).Background(tk.Success).Shrink(0)
-										ui.Text(c, a.locText("使用中")).FontSize(11.5).FontWeight(500).TextColor(tk.Success).SingleLine()
-									})
+									lobeTag(c, a.locText("使用中"), display.TagInfo, display.TagFilled).Shrink(0)
 								}
 								if cfg.Invalid {
 									lobeTag(c, a.locText("已失效"), display.TagError, display.TagFilled).Shrink(0)
@@ -3537,8 +3536,8 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 									}
 								} else {
 									if active {
-										ui.Icon(c, lucide.Check()).FontSize(15).TextColor(tk.Primary).Shrink(0)
-										ui.Box(c).Width(1).Height(14).Margin(0, 4, 0, 4).Background(tk.BorderSecondary).Shrink(0)
+										ui.Icon(c, lucide.Check()).FontSize(15).TextColor(tk.Info).Shrink(0)
+										ui.Box(c).Width(1).Height(14).Margin(0, 4, 0, 4).Background(tk.InfoBorder).Shrink(0)
 									}
 									if canRefresh {
 										refreshBtn := action.ActionIcon(c.Key("cfg-refresh-"+cfg.ID), lucide.RefreshCw(), action.ActionIconProps{
