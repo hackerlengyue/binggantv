@@ -181,8 +181,12 @@ func ownerOnlyDACL(isDir bool) (*windows.ACL, *windows.SID, error) {
 	if isDir {
 		inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	}
+	// FILE_ALL_ACCESS (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x1FF) keeps one
+	// single inheritable ACE (OI|CI) on directories rather than NTFS splitting
+	// GENERIC_ALL into a non-inheriting folder ACE plus an INHERIT_ONLY ACE.
+	const fileAllAccess = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1FF
 	entries := []windows.EXPLICIT_ACCESS{{
-		AccessPermissions: windows.GENERIC_ALL,
+		AccessPermissions: fileAllAccess,
 		AccessMode:        windows.GRANT_ACCESS,
 		Inheritance:       inheritance,
 		Trustee: windows.TRUSTEE{

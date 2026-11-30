@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -370,7 +371,13 @@ func indexSubstr(s, sub string) int {
 
 func TestOpenLiteralSpecialCharsPath(t *testing.T) {
 	dir := t.TempDir()
-	dbPath := filepath.Join(dir, "kan?kan#1%20.db")
+	dbName := "kan?kan#1%20.db"
+	if runtime.GOOS == "windows" {
+		// '?' is not a valid filename character on Windows NTFS; '#' and '%20'
+		// still exercise SQLite URI escaping and fragment truncation.
+		dbName = "kan#1%20.db"
+	}
+	dbPath := filepath.Join(dir, dbName)
 	st, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("open special-char path: %v", err)

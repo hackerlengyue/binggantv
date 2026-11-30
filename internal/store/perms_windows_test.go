@@ -126,6 +126,7 @@ func TestRedTeam16WindowsDBDirAndSidecarsOwnerOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	defer st.Close()
 	// A write forces SQLite to materialise the -wal/-shm sidecars that carry the same
 	// plaintext credentials as the database.
 	if err := st.SetSetting("k", "v"); err != nil {
