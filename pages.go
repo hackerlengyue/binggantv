@@ -3443,9 +3443,6 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 								if a.configsEditMode {
 									ui.Text(c, fmt.Sprintf("#%d", i+1)).FontSize(11).Font("monospace").TextColor(tk.TextQuaternary).SingleLine().Shrink(0)
 								}
-								if active {
-									lobeTag(c, a.locText("使用中"), display.TagInfo, display.TagFilled).Shrink(0)
-								}
 								if cfg.Invalid {
 									lobeTag(c, a.locText("已失效"), display.TagError, display.TagFilled).Shrink(0)
 								}
