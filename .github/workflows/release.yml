@@ -64,9 +64,9 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-26
+            runner: macos-15
           - arch: amd64
-            runner: macos-26-intel
+            runner: macos-15-intel
     env:
       HAS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
     steps:

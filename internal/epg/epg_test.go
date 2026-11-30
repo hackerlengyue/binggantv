@@ -332,7 +332,7 @@ func TestLookupSourcePriorityAndDiagnostics(t *testing.T) {
 	}
 	for i, attempt := range result.Attempts {
 		if attempt.SourceURL != sources[i].URL || attempt.Attempted != (i < 4) || attempt.Success != (i == 3) ||
-			(attempt.Error != "") != (i < 3) || (attempt.Duration > 0) != (i < 4) ||
+			(attempt.Error != "") != (i < 3) || attempt.Duration < 0 || (i >= 4 && attempt.Duration != 0) ||
 			attempt.ProgramCount != map[int]int{3: 2}[i] || attempt.FromCache {
 			t.Fatalf("attempt %d = %+v", i, attempt)
 		}

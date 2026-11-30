@@ -456,6 +456,11 @@ func TestSecFixCalendarPrunesOnlyGeneratedFiles(t *testing.T) {
 	if err := os.Mkdir(shared, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		if err := restrictCalendarDir(shared); err != nil {
+			t.Fatal(err)
+		}
+	}
 	stale := filepath.Join(shared, icsFilenamePrefix+"old-00000000.ics")
 	secWriteStaleCalendar(t, stale, icsHeader)
 	const foreignICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:Example\r\nEND:VCALENDAR\r\n"

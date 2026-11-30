@@ -73,10 +73,20 @@ func restrictPathToCurrentUser(path string, isDir bool) (err error) {
 	}
 	// A metadata-only open can coexist with the exclusive export writer. Inspect and
 	// update the same handle so a replacement of the final path component cannot
-	// redirect the security update.
-	handle, err := windows.CreateFile(name, windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	// redirect the security update. READ_CONTROL is required alongside WRITE_DAC
+	// when applying a protected DACL via SetSecurityInfo, and WRITE_OWNER lets an
+	// elevated process normalize ownership from BUILTIN\Administrators to the user SID.
+	const baseAccess = windows.WRITE_DAC | windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES
+	open := func(access uint32) (windows.Handle, error) {
+		return windows.CreateFile(name, access,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	}
+	handle, err := open(baseAccess | windows.WRITE_OWNER)
+	hasWriteOwner := err == nil
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		handle, err = open(baseAccess)
+	}
 	if err != nil {
 		return err
 	}
@@ -106,13 +116,21 @@ func restrictPathToCurrentUser(path string, isDir bool) (err error) {
 		return windows.ERROR_NOT_SUPPORTED
 	}
 
-	dacl, err := ownerOnlyDACL(isDir)
+	dacl, sid, err := ownerOnlyDACL(isDir)
 	if err != nil {
 		return fmt.Errorf("build owner-only ACL: %w", err)
 	}
-	return windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil, nil, dacl, nil)
+	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	var newOwner *windows.SID
+	if hasWriteOwner {
+		if sd, sdErr := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION); sdErr == nil {
+			if owner, _, ownerErr := sd.Owner(); ownerErr == nil && (owner == nil || !owner.Equals(sid)) {
+				secInfo |= windows.OWNER_SECURITY_INFORMATION
+				newOwner = sid
+			}
+		}
+	}
+	return windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, secInfo, newOwner, nil, dacl, nil)
 }
 
 func securityPath(path string) (*uint16, error) {
@@ -140,19 +158,19 @@ func securityPath(path string) (*uint16, error) {
 // resulting security descriptor names exactly one trustee: no Administrators, no SYSTEM, no
 // Authenticated Users. Either way the process's own account can still open the object, which
 // is all SQLite and the exporters need.
-func ownerOnlyDACL(isDir bool) (*windows.ACL, error) {
+func ownerOnlyDACL(isDir bool) (*windows.ACL, *windows.SID, error) {
 	token, err := windows.OpenCurrentProcessToken()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer token.Close()
 	user, err := token.GetTokenUser()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sid := user.User.Sid
 	if sid == nil {
-		return nil, errors.New("current user token has no sid")
+		return nil, nil, errors.New("current user token has no sid")
 	}
 	// TrusteeValue stores the SID address as a uintptr. Pin its backing buffer
 	// until ACLFromEntries has copied the SID.
@@ -174,5 +192,9 @@ func ownerOnlyDACL(isDir bool) (*windows.ACL, error) {
 		},
 	}}
 	// ACLFromEntries frees the Win32 allocation and returns a copy on the Go heap.
-	return windows.ACLFromEntries(entries, nil)
+	acl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return acl, sid, nil
 }

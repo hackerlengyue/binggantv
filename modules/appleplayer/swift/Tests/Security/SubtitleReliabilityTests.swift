@@ -199,10 +199,20 @@ struct SubtitleReliabilityTests {
     }
 
     private func completeWithinDeadline<T>(_ operation: @escaping () throws -> T) throws -> T {
-        var result: Result<T, Error>?
-        let work = DispatchWorkItem { result = Result(catching: operation) }
-        DispatchQueue.global().async(execute: work)
-        try #require(work.wait(timeout: .now() + 5) == .success, "Operation must finish without a consumer or further input")
-        return try #require(result).get()
+        let box = SubtitleDeadlineBox<T>()
+        let done = DispatchSemaphore(value: 0)
+        // Run on a dedicated OS thread instead of DispatchQueue.global() so
+        // concurrent Swift Testing suites cannot starve the deadline probe on
+        // low-core CI runners.
+        Thread.detachNewThread {
+            box.result = Result(catching: operation)
+            done.signal()
+        }
+        try #require(done.wait(timeout: .now() + 15) == .success, "Operation must finish without a consumer or further input")
+        return try #require(box.result).get()
     }
+}
+
+private final class SubtitleDeadlineBox<T>: @unchecked Sendable {
+    var result: Result<T, Error>?
 }

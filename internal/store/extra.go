@@ -502,6 +502,14 @@ func (s *Store) RecordRecentlyPlayed(configID string, ch model.Channel, maxCount
 		}
 	}
 
+	var maxSeq int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM recently_play`).Scan(&maxSeq); err != nil {
+		return err
+	}
+	if now <= maxSeq {
+		now = maxSeq + 1
+	}
+
 	if _, err := tx.Exec(
 		`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at) VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(key) DO UPDATE SET config_id=excluded.config_id, channel_json=excluded.channel_json, seq=excluded.seq, played_at=excluded.played_at`,

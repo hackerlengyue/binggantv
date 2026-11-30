@@ -18,6 +18,9 @@ func TestBundledSubtitleBinaryDiscovery(t *testing.T) {
 
 	for _, goos := range []string{"darwin", "windows"} {
 		t.Run(goos, func(t *testing.T) {
+			if goos == "darwin" && runtime.GOOS == "windows" {
+				t.Skip("POSIX execute bits are not represented on Windows NTFS")
+			}
 			exeDir := t.TempDir()
 			ext := ".exe"
 			if goos == "darwin" {

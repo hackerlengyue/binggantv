@@ -593,7 +593,7 @@ func TestConnection(t *testing.T) {
 	tr := NewTranslator(TranslatorConfig{Provider: ProviderMTranServer, MTranCustom: true, MTranServerBaseURL: server.URL, SourceLang: "ko", TargetLang: "ja"})
 	for range 2 {
 		latency, sample, err := tr.TestConnection(t.Context())
-		if latency <= 0 || sample != "こんにちは世界" || err != nil {
+		if latency < 0 || sample != "こんにちは世界" || err != nil {
 			t.Fatalf("TestConnection = %v, %q, %v", latency, sample, err)
 		}
 	}

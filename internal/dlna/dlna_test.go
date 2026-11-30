@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -548,6 +549,9 @@ func TestDiscoverOnSelectedMulticastInterface(t *testing.T) {
 		receive(t, done)
 	}()
 	devices, err := discoverAt(t.Context(), nil, time.Second, destination, interfaces)
+	if runtime.GOOS == "windows" && err == nil && len(devices) == 0 {
+		t.Skip("Windows loopback adapter does not loop back IPv4 multicast")
+	}
 	if err != nil || len(devices) != 1 || devices[0].ID != dev.ID {
 		t.Fatalf("multicast discovery on %s: %+v, %v", interfaces[0].device.Name, devices, err)
 	}
