@@ -124,6 +124,14 @@ func (b *lengthCheckedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func requestCompleteResponse(req *http.Request) {
+	req.Header.Del("Range")
+	// Decode gzip here so Content-Range can be checked against the wire bytes.
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
+}
+
 // FetchRemote downloads and parses a remote M3U/TXT subscription URL.
 func FetchRemote(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (*model.PlaylistResult, error) {
 	ctx, cancel := playlistDownloadContext(ctx)
@@ -137,11 +145,7 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "直播源地址格式不正确", Err: scrubURLError(err)}
 	}
 	ApplyHeaders(req, headers, "")
-	req.Header.Del("Range")
-	// Decode gzip here so Content-Range can be checked against the wire bytes.
-	if req.Header.Get("Accept-Encoding") == "" {
-		req.Header.Set("Accept-Encoding", "gzip")
-	}
+	requestCompleteResponse(req)
 
 	resp, err := doSourceRequest(client, req, true)
 	if err != nil {

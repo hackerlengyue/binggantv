@@ -603,13 +603,13 @@ func looksLikeHTML(upper string) bool {
 	return false
 }
 
-func hasHLSDirective(upper string) bool {
-	for upper != "" {
-		line := upper
+func hasHLSDirective(text string) bool {
+	for text != "" {
+		line := text
 		if end := strings.IndexAny(line, "\r\n"); end >= 0 {
-			line, upper = line[:end], line[end+1:]
+			line, text = line[:end], line[end+1:]
 		} else {
-			upper = ""
+			text = ""
 		}
 		if IsHLSDirective(line) {
 			return true
@@ -636,12 +636,10 @@ func IsHLSDirective(line string) bool {
 // isHLSSingleStreamPlaylist reports whether raw looks like an HLS media or
 // master playlist (a single playable stream, never an IPTV channel subscription).
 func isHLSSingleStreamPlaylist(raw []byte) bool {
-	prefix := raw
-	if len(prefix) > maxSniffPrefixBytes {
-		prefix = prefix[:maxSniffPrefixBytes]
-	}
-	upper := strings.ToUpper(strings.TrimSpace(sniffText(prefix)))
-	return strings.HasPrefix(upper, "#EXTM3U") && hasHLSDirective(upper)
+	// Importers have the whole playlist. The network sniffer bounds its own read.
+	text := strings.TrimSpace(m3u.DecodeToUTF8(raw))
+	const header = "#EXTM3U"
+	return len(text) >= len(header) && strings.EqualFold(text[:len(header)], header) && hasHLSDirective(text)
 }
 
 // sniffText decodes a body prefix into UTF-8. BOM-prefixed UTF-8/UTF-16 lists,

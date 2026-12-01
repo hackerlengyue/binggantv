@@ -394,6 +394,7 @@ func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) 
 		return nil, newXtreamError(model.ErrKindValidation, stage, XtreamReasonInvalidURL, "", scrubURLError(err))
 	}
 	ApplyHeaders(req, x.Headers, "")
+	requestCompleteResponse(req)
 
 	resp, err := doSourceRequest(client, req, catalog)
 	if err != nil {
@@ -410,6 +411,10 @@ func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
 		return nil, newXtreamStatusError(stage, resp.StatusCode)
+	}
+	if err := CheckCompleteResponseBody(resp); err != nil {
+		_ = resp.Body.Close()
+		return nil, newXtreamError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, err.Error(), err)
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
 		_ = resp.Body.Close()

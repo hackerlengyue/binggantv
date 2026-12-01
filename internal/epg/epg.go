@@ -30,6 +30,8 @@ type Channel struct {
 
 // Programme is a scheduled broadcast and its original timing fields.
 type Programme struct {
+	// HasXtreamClock means Start carries a wall-clock offset supplied by the panel.
+	HasXtreamClock         bool
 	StartRaw, StopRaw      string
 	Start, Stop            time.Time
 	ChannelID, ChannelName string

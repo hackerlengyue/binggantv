@@ -41,8 +41,8 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 		stopRaw := jsonProgrammeTime(row.Get("end"))
 		startUnix := jsonProgrammeTime(row.Get("start_timestamp"))
 		stopUnix := jsonProgrammeTime(row.Get("stop_timestamp"))
-		start := xtreamTimeInLocation(startUnix, startRaw, zone, time.Time{})
-		stop := xtreamTimeInLocation(stopUnix, stopRaw, start.Location(), start)
+		start, hasXtreamClock := xtreamTimeInLocation(startUnix, startRaw, zone, time.Time{})
+		stop, _ := xtreamTimeInLocation(stopUnix, stopRaw, start.Location(), start)
 		if start.IsZero() || stop.IsZero() || stop.Before(start) {
 			return true
 		}
@@ -57,7 +57,8 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 			id = strings.TrimSpace(jsonString(row.Get("stream_id")))
 		}
 		programs = append(programs, Programme{
-			StartRaw: strings.Clone(startRaw), StopRaw: strings.Clone(stopRaw), Start: start, Stop: stop,
+			HasXtreamClock: hasXtreamClock,
+			StartRaw:       strings.Clone(startRaw), StopRaw: strings.Clone(stopRaw), Start: start, Stop: stop,
 			ChannelID:   cloneProgrammeText(id, maxXMLTVChannelIDBytes),
 			ChannelName: cloneProgrammeText(jsonString(row.Get("channel_name")), maxXMLTVChannelIDBytes),
 			Title:       decodeXtreamText(jsonString(row.Get("title")), maxProgrammeTitleBytes),
@@ -111,7 +112,7 @@ func decodeXtreamText(text string, limit int) string {
 	return cloneProgrammeText(value, limit)
 }
 
-func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earliest time.Time) time.Time {
+func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earliest time.Time) (time.Time, bool) {
 	// Accept both string and number JSON representations, including fractional seconds.
 	var stamp time.Time
 	ts := strings.TrimSpace(timestamp)
@@ -123,7 +124,7 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 	}
 	clock = strings.TrimSpace(clock)
 	if clock == "" {
-		return stamp
+		return stamp, false
 	}
 	for _, layout := range []string{
 		time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05 -07:00",
@@ -132,9 +133,9 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 		if t, err := time.Parse(layout, clock); err == nil {
 			if !stamp.IsZero() {
 				_, offset := t.Zone()
-				return stamp.In(xmltvFixedZone(offset))
+				return stamp.In(xmltvFixedZone(offset)), true
 			}
-			return t
+			return t, true
 		}
 	}
 	for _, layout := range []string{time.DateTime, "2006-01-02 15:04"} {
@@ -145,7 +146,7 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 				date := civilDate{year: wall.Year(), month: wall.Month(), day: wall.Day()}
 				seconds := wall.Hour()*3600 + wall.Minute()*60 + wall.Second()
 				fraction := time.Duration(wall.Nanosecond())
-				return atClock(date, seconds, fallback, earliest.Add(-fraction)).Add(fraction)
+				return atClock(date, seconds, fallback, earliest.Add(-fraction)).Add(fraction), false
 			}
 			// The epoch is authoritative for the instant. Interpret the naive
 			// clock as UTC temporarily to recover the panel's wall offset.
@@ -155,16 +156,17 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 			}
 			offset := wall.Unix() - reference.Unix()
 			if offset > -24*3600 && offset < 24*3600 {
-				return stamp.In(xmltvFixedZone(int(offset)))
+				return stamp.In(xmltvFixedZone(int(offset))), true
 			}
-			return stamp
+			return stamp, false
 		}
 	}
 	if !stamp.IsZero() {
-		return stamp
+		return stamp, false
 	}
-	t, _ := parseXMLTVTime(clock)
-	return t
+	t, ok := parseXMLTVTime(clock)
+	// The compact XMLTV form defaults to UTC when the clock has no zone.
+	return t, ok && strings.TrimLeft(clock, "0123456789.") != ""
 }
 
 // wrapBareIPv6Endpoint brackets a bare IPv6 host that carries no scheme, and truncates a

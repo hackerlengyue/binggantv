@@ -144,7 +144,7 @@ func TestXtreamCatchupUsesProgrammeTimeZoneAndCoversEnd(t *testing.T) {
 	// EPG wall-time plus epoch provides the per-programme offset even if
 	// the original Xtream importer stored only its current offset.
 	start = start.In(time.FixedZone("", -5*60*60))
-	raw, ok = BuildCatchupURL(ch, "", "", start, end, false)
+	raw, ok = (LookBackProgram{Start: start, End: end, HasXtreamClock: true}).CatchupURL(ch, "", "", false)
 	if !ok {
 		t.Fatal("Xtream portal URL rejected")
 	}

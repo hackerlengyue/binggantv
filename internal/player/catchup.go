@@ -16,9 +16,10 @@ import (
 // (APTV Ch. 7.7). Sessions carry the programmes that follow the active one so
 // continuous catchup playback can roll forward without going back to the guide.
 type LookBackProgram struct {
-	Title string
-	Start time.Time
-	End   time.Time
+	HasXtreamClock bool
+	Title          string
+	Start          time.Time
+	End            time.Time
 }
 
 // LookBackSession tracks an active catchup/timeshift playback window (APTV Ch. 7.7).
@@ -140,7 +141,7 @@ func (s *LookBackSession) AdvanceToNextProgram(
 		// is already stale and the caller should re-resolve the programme.
 		return nil, false, false
 	}
-	catchupURL, built := buildCatchupURLAt(ch, cfgCatchup, cfgCatchupSource, prog.Start, prog.End, now, replacePLTV)
+	catchupURL, built := prog.catchupURLAt(ch, cfgCatchup, cfgCatchupSource, now, replacePLTV)
 	if !built {
 		return nil, false, false
 	}
@@ -230,6 +231,16 @@ func BuildCatchupURL(
 }
 
 func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, start, end, now time.Time, replacePLTVWithTVOD bool) (string, bool) {
+	return LookBackProgram{Start: start, End: end}.catchupURLAt(ch, cfgCatchup, cfgCatchupSource, now, replacePLTVWithTVOD)
+}
+
+// CatchupURL expands the channel template using this programme's guide timing.
+func (p LookBackProgram) CatchupURL(ch model.Channel, cfgCatchup, cfgCatchupSource string, replacePLTVWithTVOD bool) (string, bool) {
+	return p.catchupURLAt(ch, cfgCatchup, cfgCatchupSource, time.Now(), replacePLTVWithTVOD)
+}
+
+func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, now time.Time, replacePLTVWithTVOD bool) (string, bool) {
+	start, end := p.Start, p.End
 	baseURL := ch.URL()
 	mode, tpl := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
 	switch mode {
@@ -250,7 +261,7 @@ func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, st
 	switch {
 	case tpl != "":
 		if xtream {
-			tpl = prepareXtreamCatchupTemplate(tpl, start, end, ch[model.KeyStreamID] != "")
+			tpl = prepareXtreamCatchupTemplate(tpl, start, end, ch[model.KeyStreamID] != "", p.HasXtreamClock)
 		}
 		expanded := m3u.ExpandCatchupURL(tpl, start, end)
 		target, _, _ := strings.Cut(expanded, "#")
@@ -332,16 +343,14 @@ func xtreamCatchupMinutes(start, end time.Time) int64 {
 	return max(1, minutes)
 }
 
-func prepareXtreamCatchupTemplate(tpl string, start, end time.Time, imported bool) string {
+func prepareXtreamCatchupTemplate(tpl string, start, end time.Time, imported, hasXtreamClock bool) string {
 	const startField = "&start=${(b)yyyy-MM-dd:HH-mm"
 	endpoint, _, _ := strings.Cut(tpl, "?")
 	before, after, hasStart := strings.Cut(tpl, startField)
 	zone, rest, hasFormatEnd := strings.Cut(after, "}")
 	if imported && strings.HasSuffix(endpoint, "/streaming/timeshift.php") && hasStart && hasFormatEnd {
-		// Xtream EPG attaches the provider's wall-clock offset to each
-		// programme. It may differ from the panel offset recorded at import.
-		// Bare UTC or Local timestamps cannot identify the provider's zone.
-		if start.Location() != time.UTC && start.Location() != time.Local {
+		// A clock supplied by the panel may differ from its offset at import.
+		if hasXtreamClock {
 			offset, numeric := strings.CutPrefix(zone, "|")
 			_, offsetErr := time.Parse("-07:00", offset)
 			if zone == ":utc" || (numeric && offsetErr == nil) {

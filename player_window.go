@@ -5586,6 +5586,10 @@ func catchupConfigDefaults(cfg *model.Config, ch model.Channel) (mode, template 
 	return "", ""
 }
 
+func lookBackProgram(prog epg.Programme, end time.Time) player.LookBackProgram {
+	return player.LookBackProgram{Title: prog.Title, Start: prog.Start, End: end, HasXtreamClock: prog.HasXtreamClock}
+}
+
 func (a *app) startCatchupPlayback(prog epg.Programme) {
 	a.startCatchupPlaybackWithEffectiveStop(prog, prog.Stop)
 }
@@ -5606,7 +5610,7 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 	if urlEnd.IsZero() {
 		urlEnd = now
 	}
-	u, ok := player.BuildCatchupURL(ch, cfgCatchup, cfgSource, prog.Start, urlEnd, a.settings.lookBackReplacePLTV)
+	u, ok := lookBackProgram(prog, urlEnd).CatchupURL(ch, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV)
 	if !ok {
 		a.setNotice(i18n.T(a.settings.language, "当前频道未配置回看规则 (catchup-source)"), true)
 		return false
@@ -5653,7 +5657,7 @@ func (a *app) followingCatchupPrograms(prog epg.Programme) []player.LookBackProg
 		if stop.IsZero() {
 			stop = epg.EffectiveStopSorted(progs, i)
 		}
-		out = append(out, player.LookBackProgram{Title: p.Title, Start: p.Start, End: stop})
+		out = append(out, lookBackProgram(p, stop))
 	}
 	slices.SortStableFunc(out, func(x, y player.LookBackProgram) int { return x.Start.Compare(y.Start) })
 	return out
@@ -12198,7 +12202,7 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 									if copyEnd.IsZero() {
 										copyEnd = now
 									}
-									if u, ok := player.BuildCatchupURL(activeCh, cfgCatchup, cfgSource, prog.Start, copyEnd, a.settings.lookBackReplacePLTV); ok {
+									if u, ok := lookBackProgram(prog, copyEnd).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
 										mygo.Clipboard.WriteText(u)
 										a.setNotice(tr("已拷贝回看链接"), false)
 									}
