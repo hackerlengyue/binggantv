@@ -1345,8 +1345,9 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	}
 	a.setPlayerWindowTitle(playerChannelWindowTitle(a.player.channel))
 
+	route := a.player.activeRoute
 	a.loadPlayerPlaybackAttempt(false, true, initial)
-	if a.isLiveUI() && a.player.loadReqID == loadReqID {
+	if a.isLiveUI() && a.player.loadReqID == loadReqID && a.player.activeRoute == route {
 		a.loadPlayerEPGAsync()
 	}
 }
@@ -2450,13 +2451,70 @@ func (a *app) loadPlayerPlayback(restarting bool) {
 }
 
 func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initial playerStartPoint) {
+	a.loadPlayerPlaybackRoutes(restarting, alreadyDetached, initial, -1)
+}
+
+// loadPlayerPlaybackRoutes tries synchronous setup failures in place. Only a
+// route that gets past setup can start playback work and refresh the guide.
+func (a *app) loadPlayerPlaybackRoutes(restarting, alreadyDetached bool, initial playerStartPoint, next int) {
 	defer a.syncDesktopPlaybackState()
+	switchedRoute := false
+	hadEPG := a.player.epgResult != nil
+	for {
+		if next >= 0 {
+			if !switchedRoute {
+				switchedRoute = true
+				a.clearLivePlayerEPG()
+				a.player.epgSelectedDay = ""
+				a.resetPlayerEPGDateSelection()
+				a.resetPlayerEngineFallback()
+			}
+			a.player.activeRoute = next
+			a.playerExtra().routeFailoverHops++
+		}
+		route := a.player.activeRoute
+		failure := a.preparePlayerPlaybackAttempt(restarting, alreadyDetached, initial, switchedRoute)
+		if failure == "" {
+			if a.player.activeRoute != route {
+				return
+			}
+			break
+		}
+		var ok bool
+		next, ok = a.nextPlayerRoute()
+		if !ok || a.playerSleepProtected() {
+			if switchedRoute {
+				a.syncActiveRouteFusionOffset()
+			}
+			a.enterTerminalPlaybackFailure(failure)
+			return
+		}
+		// No pipeline started, but the rejected route may have seeded a
+		// duration or seek target. Those values belong to that route.
+		a.player.pendingSeek = nil
+		a.player.knownDuration = 0
+		a.player.appliedResume = false
+		restarting, alreadyDetached, initial = false, true, playerStartPoint{}
+	}
+	if !switchedRoute || a.player.loadErr != "" {
+		return
+	}
+	if a.player.loading {
+		a.player.statusHint = i18n.Tf(a.settings.language, "当前线路异常，自动切换至线路 %d/%d...",
+			a.player.activeRoute+1, len(a.currentPlayerRoutes()))
+	}
+	if a.isLiveUI() || (hadEPG && a.hasDispatcher()) {
+		a.loadPlayerEPGAsync()
+	}
+}
+
+func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, initial playerStartPoint, switchedRoute bool) string {
 	ch := a.player.channel
 	if ch == nil {
 		a.stopPlayerPlaybackHandles(true)
 		a.player.isLocalFile = false
 		a.player.localPath = ""
-		return
+		return ""
 	}
 	rawURL := a.activePlayerURL()
 	if a.player.lookback != nil && strings.TrimSpace(a.player.lookback.CatchupURL) != "" {
@@ -2539,6 +2597,9 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 	refuseLocalOrigin := func() {
 		a.player.isLocalFile = false
 		a.player.localPath = ""
+		if switchedRoute {
+			a.syncActiveRouteFusionOffset()
+		}
 		a.enterTerminalPlaybackFailure(remoteLocalPlaybackError)
 	}
 	// Explicit picker/OS provenance belongs to the selected route only.
@@ -2548,7 +2609,7 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 	isFile := rawIsLocal && allowLocalOrigin
 	if rawIsLocal && !allowLocalOrigin && stalkerCmd == "" {
 		refuseLocalOrigin()
-		return
+		return ""
 	}
 	playTarget := rawURL
 	if isFile {
@@ -2582,7 +2643,7 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 			playTarget, isFile, ok = resolveFusionTarget(fv)
 			if !ok {
 				refuseLocalOrigin()
-				return
+				return ""
 			}
 		}
 		if fa := strings.TrimSpace(activeCh[model.KeyFusionAudio]); fa != "" {
@@ -2590,7 +2651,7 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 			fusionAudioURL, fusionAudioLocal, ok = resolveFusionTarget(fa)
 			if !ok {
 				refuseLocalOrigin()
-				return
+				return ""
 			}
 		}
 	}
@@ -2598,14 +2659,33 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 	if rawURL == "" && stalkerCmd == "" {
 		a.player.isLocalFile = false
 		a.player.localPath = ""
-		a.enterTerminalPlaybackFailure("播放地址为空")
-		return
+		return "播放地址为空"
 	}
 	if isFile {
 		localPath = playTarget
 	}
 	a.player.isLocalFile = isFile
 	a.player.localPath = localPath
+	// Validate before canceling background jobs or looking up resume data. A
+	// playlist-level proxy error can affect every route in a merged channel.
+	trHint := func(s string) string { return i18n.T(a.settings.language, s) }
+	canOpen := !a.disableVideoOpen && a.isLiveUI()
+	var proxyURL string
+	var client *http.Client
+	if canOpen {
+		var err error
+		proxyURL, err = a.resolveProxyURLForChannel(cfg, activeCh)
+		if err != nil {
+			return trHint("代理配置无效：") + err.Error()
+		}
+		client, err = a.httpClientForChannel(cfg, activeCh)
+		if err != nil {
+			return trHint("代理配置无效：") + err.Error()
+		}
+	}
+	if switchedRoute {
+		a.syncActiveRouteFusionOffset()
+	}
 	if !isFile && a.previewMgr != nil {
 		// Release router/LAN bandwidth from in-flight background thumbnail or
 		// latency captures before opening a live stream (e.g. 4K udpxy).
@@ -2635,7 +2715,6 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 
 	// User-facing hints are localized at the source: the concatenated forms can
 	// never match a translation key at render time (APTV Ch. 7.8).
-	trHint := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.player.lookback != nil {
 		a.player.statusHint = trHint("正在加载回看：") + a.player.lookback.ProgramTitle
 	} else if activeCh != nil && activeCh.IsMediaVOD() {
@@ -2644,22 +2723,17 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 		a.player.statusHint = trHint("正在连接直播流...")
 	}
 
-	if a.disableVideoOpen || !a.isLiveUI() {
+	if !canOpen {
 		a.player.loading = false
 		if a.player.lookback != nil {
 			a.player.statusHint = trHint("回看就绪：") + a.player.lookback.ProgramTitle
 		} else {
 			a.player.statusHint = trHint("播放就绪")
 		}
-		return
+		return ""
 	}
 
 	ua, ref, hdrs := a.resolveChannelHeaders(cfg, activeCh)
-	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, activeCh)
-	if proxyErr != nil {
-		a.failPlayerRouteSetup(trHint("代理配置无效：") + proxyErr.Error())
-		return
-	}
 	engine := a.playerEngineDecision()
 	forceTransmux, transcodeVideo, secondOpen := engine.ForceTransmux, engine.TranscodeVideo, engine.SecondOpen
 	effectiveAudioDelay := a.player.audioOffsetM
@@ -2677,11 +2751,6 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
 
 	start := func() {
-		client, clientErr := a.httpClientForChannel(cfg, activeCh)
-		if clientErr != nil {
-			a.failPlayerRouteSetup(trHint("代理配置无效：") + clientErr.Error())
-			return
-		}
 		timeoutSec := max(2, int(a.settings.playTimeout))
 		loadCtx, cancel := context.WithTimeout(a.baseContext(), time.Duration(timeoutSec+12)*time.Second)
 		a.player.loadCancel = cancel
@@ -2914,7 +2983,7 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 	}
 	if !isFile && lookupProgressID == "" {
 		start()
-		return
+		return ""
 	}
 	ctx, cancelLookup := context.WithCancel(a.baseContext())
 	a.player.loadCancel = cancelLookup
@@ -2970,6 +3039,7 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 	} else {
 		go lookup()
 	}
+	return ""
 }
 
 // A load opened for paused preloading can try another engine or route while
@@ -3414,6 +3484,12 @@ func noteNativeFirstFrame(ex *playerExtraState, reqID uint64, snap player.Backen
 	}
 }
 
+// A backend can report playing before its first picture or audio samples.
+func nativeSnapshotPlaybackStarted(snap player.BackendSnapshot) bool {
+	return snap.State == "playing" &&
+		((snap.Width > 0 && snap.Height > 0) || nativeLiveSanitizePosition(snap.PositionSec, 0) > 0)
+}
+
 // attachNativePlayer publishes one successfully opened native surface as the
 // live picture path and starts its telemetry subscription. a.player.video is
 // deliberately left nil: hasCurrentAttachedVideo keeps reporting false exactly
@@ -3467,6 +3543,9 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	a.player.nativeSnap = surf.Snapshot()
 	a.maybeProbeNativeHLS(ex)
 	noteNativeFirstFrame(ex, reqID, a.player.nativeSnap)
+	if nativeSnapshotPlaybackStarted(a.player.nativeSnap) && !a.playerSleepProtected() {
+		ex.routeFailoverHops = 0
+	}
 	a.player.videoReqID = 0
 	a.player.videoAttachedURL = a.activePlayerURL()
 	a.player.activeProbeURL = probeTarget
@@ -3647,6 +3726,9 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	a.reapplyNativeSubtitleTrack(surf, prev, snap)
 	ex := a.playerExtra()
 	noteNativeFirstFrame(ex, reqID, snap)
+	if nativeSnapshotPlaybackStarted(snap) && !a.playerSleepProtected() {
+		ex.routeFailoverHops = 0
+	}
 	ex.nativeSpeedTracker.Sample(time.Now(), reqID, a.preferredNativeSpeedBytes(snap))
 	// Bitrate: prime from the probe's estimate, then smooth the engine's live
 	// estimate on its one-second cadence so the HUD 码率 does not jitter at
@@ -4407,35 +4489,20 @@ func (a *app) failPlayerRouteSetup(message string) {
 }
 
 func (a *app) tryNextPlayerRoute() bool {
-	if a.player.lookback != nil {
-		return false
-	}
-	ex := a.playerExtra()
-	routes := a.currentPlayerRoutes()
-	next, ok := nextPlaybackRoute(a.player.activeRoute, ex.routeFailoverHops, len(routes))
+	next, ok := a.nextPlayerRoute()
 	if !ok {
 		return false
 	}
 	a.saveActivePlaybackProgress()
-	a.player.activeRoute = next
-	ex.routeFailoverHops++
-	a.syncActiveRouteFusionOffset()
-	a.resetPlayerEngineFallback()
-	hadEPG := a.player.epgResult != nil
-	a.clearLivePlayerEPG()
-	a.player.epgSelectedDay = ""
-	a.resetPlayerEPGDateSelection()
-	a.startPlayerPlayback()
-	if a.player.activeRoute != next {
-		return true // A synchronous setup error already advanced to another route.
-	}
-	if a.player.loading {
-		a.player.statusHint = i18n.Tf(a.settings.language, "当前线路异常，自动切换至线路 %d/%d...", next+1, len(routes))
-	}
-	if a.isLiveUI() || (hadEPG && a.hasDispatcher()) {
-		a.loadPlayerEPGAsync()
-	}
+	a.loadPlayerPlaybackRoutes(false, false, playerStartPoint{}, next)
 	return true
+}
+
+func (a *app) nextPlayerRoute() (int, bool) {
+	if a.player.lookback != nil {
+		return 0, false
+	}
+	return nextPlaybackRoute(a.player.activeRoute, a.playerExtra().routeFailoverHops, len(a.currentPlayerRoutes()))
 }
 
 // systemFallbackWouldRepeatFFmpeg reports whether the "自动 1" system retry
@@ -5607,7 +5674,7 @@ func (a *app) handleCatchupPlaybackEnded() {
 			a.player.autoNextHops = 0
 			a.player.seekPos = 0
 			a.startPlayerPlayback()
-			if a.isLiveUI() {
+			if a.isLiveUI() && a.player.loadErr == "" {
 				a.loadPlayerEPGAsync()
 			}
 			return
@@ -7292,8 +7359,9 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	if !isAutoFailover {
 		a.claimMainPlayerAudio()
 	}
+	route := a.player.activeRoute
 	a.startPlayerPlayback()
-	if a.isLiveUI() {
+	if a.isLiveUI() && a.player.loadErr == "" && a.player.activeRoute == route {
 		a.loadPlayerEPGAsync()
 	}
 }
@@ -8881,6 +8949,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			if attached && vp != nil {
 				if vp.Ready() {
 					a.player.autoNextHops = 0
+					if canRecover && vp.Playing() && !vp.Buffering() {
+						ex.routeFailoverHops = 0
+					}
 				}
 				liveDur = vp.Duration()
 				if liveDur > 0 {

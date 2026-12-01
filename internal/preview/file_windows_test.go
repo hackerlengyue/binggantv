@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -99,4 +100,63 @@ func TestWindowsThumbnailReplacesBrieflyLockedDestination(t *testing.T) {
 	if data, err := os.ReadFile(dest); err != nil || string(data) != "new" {
 		t.Fatalf("published data %q, %v", data, err)
 	}
+}
+
+func TestWindowsStoreMemThumbRetriesSharingViolation(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir, "", 1, time.Second)
+	t.Cleanup(m.CancelAll)
+	m.WaitDiskIndexReady()
+	const key = "locked-thumbnail"
+	dest := m.diskPath(key)
+	staged := filepath.Join(dir, ".tmp-locked.jpg")
+	for path, data := range map[string]string{dest: "old", staged: "new"} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name, err := windows.UTF16PtrFromString(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold a reader that refuses deletion of the staged file. This also
+	// blocks rename on NTFS volumes supporting POSIX replacement of dest.
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if handle != windows.InvalidHandle {
+			_ = windows.CloseHandle(handle)
+		}
+	}()
+	if err := os.Rename(staged, dest); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("rename with held reader = %v, want a transient sharing error", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+		done := make(chan struct{})
+		go func() {
+			m.storeMemThumb(key, img, staged)
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("thumbnail publication gave up on the first sharing error")
+		default:
+		}
+		if err := windows.CloseHandle(handle); err != nil {
+			t.Fatal(err)
+		}
+		handle = windows.InvalidHandle
+		<-done
+		if data, err := os.ReadFile(dest); err != nil || string(data) != "new" {
+			t.Fatalf("published disk thumbnail = %q, %v", data, err)
+		}
+		if got, ok := m.GetMemoryThumbnail(key); !ok || got != img {
+			t.Fatal("replacement thumbnail missing from memory")
+		}
+	})
 }

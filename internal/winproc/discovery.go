@@ -24,6 +24,14 @@ func isAbsoluteDiscoveryRoot(path string) bool {
 	return filepath.IsAbs(path)
 }
 
+func trimDiscoveryPath(path string) string {
+	path = strings.TrimSpace(path)
+	if len(path) >= 2 && path[0] == '"' && path[len(path)-1] == '"' {
+		path = strings.TrimSpace(path[1 : len(path)-1])
+	}
+	return path
+}
+
 // LookPathEXE searches absolute Windows PATH entries for the exact .exe name.
 // Unlike exec.LookPath, it skips the working directory and ignores PATHEXT.
 func LookPathEXE(name string) (string, error) {
@@ -32,6 +40,7 @@ func LookPathEXE(name string) (string, error) {
 	}
 	cwd, _ := os.Stat(".")
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		dir = trimDiscoveryPath(dir)
 		if !isAbsoluteDiscoveryRoot(dir) {
 			continue
 		}
@@ -76,14 +85,22 @@ func FindMediaTool(name, override string, bundled ...string) string {
 // directory would let an unprivileged directory next to whatever CWD happened to
 // be win the lookup, so such an override is rejected instead of absolutised.
 func resolveEXEOverride(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	path = trimDiscoveryPath(path)
+	if path == "" || strings.HasSuffix(path, "/") || strings.HasSuffix(path, `\`) {
 		return ""
 	}
-	if filepath.Ext(path) == "" {
+	ext := filepath.Ext(path)
+	if !strings.EqualFold(ext, ".exe") {
+		// Only an omitted suffix or a numeric version component may gain
+		// ".exe". In particular, a script name remains invalid.
+		if ext != "" && (len(ext) == 1 || strings.ContainsFunc(ext[1:], func(r rune) bool {
+			return r < '0' || r > '9'
+		})) {
+			return ""
+		}
 		path += ".exe"
 	}
-	if filepath.Base(path) == path {
+	if !strings.ContainsAny(path, `/\:`) {
 		resolved, _ := LookPathEXE(path)
 		return resolved
 	}

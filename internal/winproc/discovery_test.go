@@ -139,3 +139,45 @@ func TestIsAbsoluteWindowsDrivePath(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoveryNormalizesQuotedPathsAndVersionedOverrides(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	install := filepath.Join(t.TempDir(), "ffmpeg.7.1", "Program Files")
+	for _, path := range []string{
+		filepath.Join(cwd, "ffmpeg-7.1.exe"),
+		filepath.Join(cwd, "sub", "ffmpeg-7.1.exe"),
+		filepath.Join(install, "ffmpeg-7.1.EXE"),
+		filepath.Join(install, "ffmpeg-7.1.exe"),
+		filepath.Join(install, "ffmpeg.bat.exe"),
+		filepath.Join(install, "ffmpeg.cmd.exe"),
+		filepath.Join(install, "ffmpeg.com.exe"),
+	} {
+		writeTestEXE(t, path)
+	}
+	quoted := func(path string) string { return "  \"" + path + "\"  " }
+	t.Setenv("PATH", strings.Join([]string{quoted(cwd), "sub", quoted(install)}, string(os.PathListSeparator)))
+	pathVersion := filepath.Join(install, "ffmpeg-7.1.exe")
+	if got, err := LookPathEXE("ffmpeg-7.1.exe"); got != pathVersion || err != nil {
+		t.Errorf("quoted PATH lookup = %q, %v, want %q", got, err, pathVersion)
+	}
+	for _, tc := range []struct{ override, want string }{
+		{quoted(filepath.Join(install, "ffmpeg-7.1.EXE")), filepath.Join(install, "ffmpeg-7.1.EXE")},
+		{quoted(filepath.Join(install, "ffmpeg-7.1")), pathVersion},
+		{quoted("ffmpeg-7.1"), pathVersion},
+		{quoted(install + string(os.PathSeparator)), ""},
+		{quoted(`sub\ffmpeg-7.1`), ""},
+		{quoted(filepath.Join("sub", "ffmpeg-7.1.exe")), ""},
+		{quoted("ffmpeg.bat"), ""},
+		{quoted(filepath.Join(install, "ffmpeg.cmd")), ""},
+		{quoted(filepath.Join(install, "ffmpeg.com")), ""},
+	} {
+		if got := resolveEXEOverride(tc.override); got != tc.want {
+			t.Errorf("resolveEXEOverride(%q) = %q, want %q", tc.override, got, tc.want)
+		}
+	}
+	t.Setenv("PATH", quoted(cwd))
+	if got := resolveEXEOverride(quoted("ffmpeg-7.1")); got != "" {
+		t.Fatalf("quoted working directory resolved to %q", got)
+	}
+}

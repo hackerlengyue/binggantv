@@ -1632,8 +1632,46 @@ func (a *app) startSlotPlayback(idx int) {
 
 func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 	slot := &s.slots[idx]
+	for {
+		failure := a.prepareSplitSlotPlayback(s, idx)
+		if failure == "" {
+			return
+		}
+		if !advanceSplitSlotRoute(slot) {
+			a.finishSplitSlotRouteFailure(idx, slot, failure)
+			return
+		}
+	}
+}
+
+// prepareSplitSlotPlayback returns route setup errors before starting a pipeline.
+func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
+	slot := &s.slots[idx]
 	if slot.channel == nil {
-		return
+		return ""
+	}
+
+	tr := func(text string) string { return i18n.T(a.settings.language, text) }
+	ch := slot.routeChannel()
+	rawURL := splitSlotRawURL(slot)
+	cfg := a.findConfigByID(slot.configID)
+	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL); refused {
+		a.refuseSplitLocalOrigin(slot)
+		return ""
+	}
+	switch {
+	case strings.TrimSpace(ch[model.KeyStalkerCmd]) != "":
+		return tr("分屏暂不支持动态解析频道")
+	case rawURL == "":
+		return tr("播放地址为空")
+	}
+	opts, optsErr := a.splitSlotStreamOptions(cfg, ch, rawURL)
+	if optsErr != nil {
+		if errors.Is(optsErr, errSplitLocalOrigin) {
+			a.refuseSplitLocalOrigin(slot)
+			return ""
+		}
+		return tr("代理配置无效：") + optsErr.Error()
 	}
 	if !s.pollHealth {
 		s.nextHealthCheck = time.Time{}
@@ -1646,51 +1684,22 @@ func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 	// Each attempt begins with no engine evidence; startup records what it
 	// actually reached so the one-shot engine fallback judges real modes.
 	slot.lastRelayMode = ""
-
-	tr := func(text string) string { return i18n.T(a.settings.language, text) }
-	ch := slot.routeChannel()
-	rawURL := splitSlotRawURL(slot)
-	cfg := a.findConfigByID(slot.configID)
-	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL); refused {
-		a.refuseSplitLocalOrigin(slot)
-		return
-	}
-	var setupFailure string
-	switch {
-	case strings.TrimSpace(ch[model.KeyStalkerCmd]) != "":
-		setupFailure = tr("分屏暂不支持动态解析频道")
-	case rawURL == "":
-		setupFailure = tr("播放地址为空")
-	}
-	if setupFailure != "" {
-		a.failSplitSlotRoute(idx, setupFailure)
-		return
-	}
-	opts, optsErr := a.splitSlotStreamOptions(cfg, ch, rawURL)
-	if optsErr != nil {
-		if errors.Is(optsErr, errSplitLocalOrigin) {
-			a.refuseSplitLocalOrigin(slot)
-		} else {
-			a.failSplitSlotRoute(idx, tr("代理配置无效：")+optsErr.Error())
-		}
-		return
-	}
 	if splitSlotPlaybackFn != nil {
 		// The hook stands in for a pipeline and may attach a relay-backed player.
 		a.releaseSplitSlotNativeSurface(slot)
 		a.claimSplitSlotAudio(s, idx)
 		splitSlotPlaybackFn(a, idx, ch)
 		a.applySplitAudioFocus()
-		return
+		return ""
 	}
 	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL) {
-		return
+		return ""
 	}
 	a.releaseSplitSlotNativeSurface(slot)
 	if a.relaySrv == nil || !a.hasDispatcher() {
 		slot.loading = false
 		slot.errMsg = tr("播放运行时未就绪")
-		return
+		return ""
 	}
 	a.claimSplitSlotAudio(s, idx)
 	// The slot's own fallback state decides which APTV Ch. 7.1 engine this
@@ -1714,6 +1723,7 @@ func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 			a.finishSplitStartup(startID, winGen, sess, err)
 		})
 	}()
+	return ""
 }
 
 // splitSlotNativeEligible reports whether one split tile may open rawURL in the
@@ -1836,9 +1846,15 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		}
 		return false
 	}
-	a.claimSplitSlotAudio(s, idx)
 	slot.nativeSurf = surf
 	slot.aspectIdx = req.AspectMode
+	slot.loading = false
+	slot.errMsg = ""
+	if slot.claimAudioOnStart {
+		a.claimSplitSlotAudio(s, idx)
+	} else {
+		a.applySplitAudioFocus()
+	}
 	// A reused surface was detached before this open; a leftover subscription can
 	// therefore only be a stale closer, never the live one.
 	if slot.nativeUnsub != nil {
@@ -1846,12 +1862,6 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		slot.nativeUnsub = nil
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
-	slot.loading = false
-	slot.errMsg = ""
-	// The request already carries this tile's mute state; applying the window's
-	// audio focus again keeps every other tile consistent if focus moved while
-	// the engine was opening.
-	a.applySplitAudioFocus()
 	a.syncDesktopDisplayAwake()
 	return true
 }
@@ -1926,7 +1936,11 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 		// during a warm reopen. Open resets the backend's cached snapshot.
 		snap = surf.Snapshot()
 	}
+	wasPlaying := splitSlotActivelyPlaying(slot)
 	slot.nativeSnap = snap
+	if wasPlaying != splitSlotActivelyPlaying(slot) {
+		a.syncDesktopDisplayAwake()
+	}
 	if slot.powerPaused || a.isDesktopPowerSuspended() {
 		// A tile paused for system sleep keeps its wake-reconnect contract: the
 		// network loss sleep causes can surface as a "failed" or "ended" engine
@@ -1938,6 +1952,9 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 	if snap.State == "failed" {
 		a.handleSplitNativeSnapshotFailure(cur, owner, surf, snap)
 		return
+	}
+	if nativeSnapshotPlaybackStarted(snap) {
+		slot.routeFailoverHops = 0
 	}
 	if nativeSnapshotReady(snap) && slot.wakePosition > 0 {
 		position := slot.wakePosition
@@ -2389,16 +2406,28 @@ func (a *app) failSplitSlotRoute(idx int, failure string) {
 		return
 	}
 	slot := &s.slots[idx]
-	if next, ok := nextPlaybackRoute(slot.activeRoute, slot.routeFailoverHops, len(slot.routes)); ok {
-		slot.activeRoute = next
-		slot.routeFailoverHops++
-		slot.streamURL = strings.TrimSpace(slot.routeChannel().URL())
-		slot.triedAltEngine = false
-		slot.nativeFallbackToRelay = false
-		slot.liveReconnects = 0
+	if advanceSplitSlotRoute(slot) {
 		a.startSlotPlayback(idx)
 		return
 	}
+	a.finishSplitSlotRouteFailure(idx, slot, failure)
+}
+
+func advanceSplitSlotRoute(slot *splitSlot) bool {
+	next, ok := nextPlaybackRoute(slot.activeRoute, slot.routeFailoverHops, len(slot.routes))
+	if !ok {
+		return false
+	}
+	slot.activeRoute = next
+	slot.routeFailoverHops++
+	slot.streamURL = strings.TrimSpace(slot.routeChannel().URL())
+	slot.triedAltEngine = false
+	slot.nativeFallbackToRelay = false
+	slot.liveReconnects = 0
+	return true
+}
+
+func (a *app) finishSplitSlotRouteFailure(idx int, slot *splitSlot, failure string) {
 	a.stopSplitSlotResources(idx)
 	slot.claimAudioOnStart = false
 	slot.errMsg = failure
@@ -2520,18 +2549,23 @@ func (a *app) handleSplitRelayTerminal(idx int, slot *splitSlot, pollDue bool) b
 		return true
 	}
 	ended := vp.Ended()
-	firstEOF := ended && !slot.relayEnded
+	endedChanged := ended != slot.relayEnded
 	slot.relayEnded = ended
-	if !pollDue && !firstEOF {
-		return false
+	if pollDue || (ended && endedChanged) {
+		if err := slot.relaySess.ExitErr(); err != nil {
+			a.failSplitRelaySlot(idx, slot, i18n.T(a.settings.language, "增强引擎异常退出：")+err.Error())
+			return true
+		}
+		if ended && (!splitSlotFinite(slot) || slot.relaySess.LiveEOFAfterEndList()) {
+			a.reconnectSplitLiveSlot(idx, slot, "直播流已中断 (EOF)")
+			return true
+		}
 	}
-	if err := slot.relaySess.ExitErr(); err != nil {
-		a.failSplitRelaySlot(idx, slot, i18n.T(a.settings.language, "增强引擎异常退出：")+err.Error())
-		return true
+	if endedChanged {
+		a.syncDesktopDisplayAwake()
 	}
-	if ended && (!splitSlotFinite(slot) || slot.relaySess.LiveEOFAfterEndList()) {
-		a.reconnectSplitLiveSlot(idx, slot, "直播流已中断 (EOF)")
-		return true
+	if !ended && slot.routeFailoverHops != 0 && vp.Playing() && vp.Ready() && !vp.Buffering() {
+		slot.routeFailoverHops = 0
 	}
 	return false
 }
@@ -2853,7 +2887,7 @@ func splitSlotActivelyPlaying(slot *splitSlot) bool {
 		return false
 	}
 	if slot.vp != nil {
-		return !slot.relayEnded
+		return !slot.relayEnded && !slot.vp.Ended()
 	}
 	if slot.nativeSurf != nil {
 		switch strings.ToLower(strings.TrimSpace(slot.nativeSnap.State)) {
@@ -2909,6 +2943,9 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 		connecting := slot.loading && slot.cancel != nil
 		liveEnded := slot.channel != nil && slot.errMsg == "" && slot.nativeSurf != nil &&
 			!splitSlotFinite(slot) && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended")
+		if slot.channel != nil && slot.errMsg == "" && slot.vp != nil && slot.vp.Ended() {
+			liveEnded = !splitSlotFinite(slot) || slot.relaySess.LiveEOFAfterEndList()
+		}
 		if slot.powerPaused || (!connecting && !splitSlotActivelyPlaying(slot) && !liveEnded) {
 			continue
 		}

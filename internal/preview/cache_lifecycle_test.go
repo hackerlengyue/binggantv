@@ -1,6 +1,7 @@
 package preview
 
 import (
+	"context"
 	"image"
 	"image/color"
 	"io"
@@ -246,4 +247,56 @@ func TestInvalidationWhileWarmupDeliversSkipsOldCapture(t *testing.T) {
 			t.Fatalf("queued %q after invalidation", got)
 		}
 	})
+}
+
+func TestRefreshLatencyWaitsForCapacityAndHonorsCancellation(t *testing.T) {
+	for _, action := range []string{"release capacity", "cancel parent", "cancel manager"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := NewManager("", "", 1, time.Second)
+				defer m.CancelAll()
+				m.latencySem = make(chan struct{}, 1)
+				m.latencySem <- struct{}{}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const stream = "http://127.0.0.1/stream"
+				var probes int
+				client := &http.Client{Transport: latencyTransportFunc(func(*http.Request) (*http.Response, error) {
+					probes++
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("media"))}, nil
+				})}
+				var results []LatencyEntry
+				done := func(entry LatencyEntry) { results = append(results, entry) }
+				m.RequestLatency(ctx, client, "automatic", stream, "", nil, done)
+				m.RefreshLatency(ctx, client, "manual", stream, "", nil, done)
+				synctest.Wait()
+				_, pending := m.IsPendingOrCooling("manual")
+				_, autoPending := m.IsPendingOrCooling("automatic")
+				if !pending || autoPending || probes != 0 || len(results) != 0 {
+					t.Fatalf("saturated probes: manual pending=%t, automatic pending=%t, probes=%d, results=%d",
+						pending, autoPending, probes, len(results))
+				}
+				// Waiting in the queue must not consume the HTTP probe timeout.
+				time.Sleep(5 * time.Second)
+				switch action {
+				case "cancel parent":
+					cancel()
+				case "cancel manager":
+					m.CancelAll()
+				}
+				synctest.Wait()
+				<-m.latencySem
+				synctest.Wait()
+
+				if action == "release capacity" {
+					if probes != 1 || len(results) != 1 || !results[0].Reachable {
+						t.Fatalf("manual request was lost: probes=%d, results=%+v", probes, results)
+					}
+				} else if _, pending := m.IsPendingOrCooling("manual"); pending || probes != 0 || len(results) != 0 {
+					t.Fatalf("cancelled request survived: pending=%t, probes=%d, results=%+v", pending, probes, results)
+				}
+			})
+		})
+	}
 }

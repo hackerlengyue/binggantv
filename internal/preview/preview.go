@@ -36,6 +36,7 @@ import (
 
 	"binggantv/internal/netx"
 	"binggantv/internal/source"
+	"binggantv/internal/store/fileops"
 	"binggantv/internal/winproc"
 )
 
@@ -1635,20 +1636,22 @@ func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes i
 func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
-	m.mu.Lock()
 	var committedPath string
 	var maxFiles int
 	var maxBytes int64
 	if path != "" && m.cacheDir != "" && strings.HasPrefix(filepath.Base(path), ".tmp-") {
 		dest := m.diskPath(key)
-		if err := os.Rename(path, dest); err == nil {
+		if err := fileops.Replace(path, dest); err == nil {
 			committedPath = dest
-			maxFiles = m.maxDiskFiles
-			maxBytes = m.maxDiskBytes
-			m.addDiskKeyLocked(filepath.Base(dest))
 		} else {
-			_ = os.Remove(path)
+			_ = winproc.RetrySharingViolation(func() error { return os.Remove(path) })
 		}
+	}
+	m.mu.Lock()
+	if committedPath != "" {
+		maxFiles = m.maxDiskFiles
+		maxBytes = m.maxDiskBytes
+		m.addDiskKeyLocked(filepath.Base(committedPath))
 	}
 	m.bumpThumbVerLocked(thumbDiskName(key))
 	m.storeMemThumbLocked(key, img, time.Now(), false)
@@ -3301,15 +3304,16 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 		return
 	}
 	sem := m.ensureLatencySemLocked()
-	select {
-	case sem <- struct{}{}:
-	default:
-		// All probe slots are occupied; skip without marking unreachable or
-		// in-flight so the next render pass retries once a slot frees.
-		m.mu.Unlock()
-		return
+	if !force {
+		select {
+		case sem <- struct{}{}:
+		default:
+			// Automatic probes can retry on the next render pass.
+			m.mu.Unlock()
+			return
+		}
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
+	ctx, cancel := context.WithCancel(parentCtx)
 	job := &latencyProbeJob{cancel: cancel}
 	m.latInFlight[key] = job
 	mgrCtx := m.ensureRunCtxLocked()
@@ -3318,6 +3322,7 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	m.mu.Unlock()
 
 	go func() {
+		acquired := !force
 		defer stopMgrCancel()
 		defer cancel()
 		defer func() {
@@ -3325,10 +3330,25 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 			if m.latInFlight[key] == job {
 				delete(m.latInFlight, key)
 			}
-			<-sem
 			m.mu.Unlock()
+			if acquired {
+				<-sem
+			}
 		}()
-		entry := ProbeStreamLatency(ctx, client, streamURL, ua, headers)
+		if force {
+			select {
+			case sem <- struct{}{}:
+				acquired = true
+			case <-ctx.Done():
+				return
+			}
+		}
+		if ctx.Err() != nil || mgrCtx.Err() != nil {
+			return
+		}
+		probeCtx, stopProbe := context.WithTimeout(ctx, 4*time.Second)
+		entry := ProbeStreamLatency(probeCtx, client, streamURL, ua, headers)
+		stopProbe()
 		m.mu.Lock()
 		stale := m.latInFlight[key] != job || mgrCtx.Err() != nil || parentCtx.Err() != nil
 		if !stale {
