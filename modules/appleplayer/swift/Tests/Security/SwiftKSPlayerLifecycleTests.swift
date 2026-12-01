@@ -38,6 +38,54 @@ struct SwiftKSPlayerLifecycleTests {
         #expect(probe.errors[0] != nil)
     }
 
+    @Test func shutdownClearsTheQueueAfterLoopingIsTurnedOff() async throws {
+        let options = KSOptions()
+        options.isLoopPlay = true
+        let player = KSAVPlayer(url: fixture("silent.mp4"), options: options)
+        defer { player.shutdown() }
+        try await prepareLoopingPlayer(player)
+
+        options.isLoopPlay = false
+        player.shutdown()
+
+        #expect(player.player.items().isEmpty)
+        #expect(player.player.currentItem == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func preparingAfterLoopingIsTurnedOffLeavesOnlyTheNewItem(changesURL: Bool) async throws {
+        let options = KSOptions()
+        options.isLoopPlay = true
+        let originalURL = fixture("silent.mp4")
+        let player = KSAVPlayer(url: originalURL, options: options)
+        defer { player.shutdown() }
+        try await prepareLoopingPlayer(player)
+        let replicas = player.player.items()
+
+        options.isLoopPlay = false
+        let expectedURL = changesURL ? fixture("variants.mp4") : originalURL
+        if changesURL {
+            player.replace(url: expectedURL, options: options)
+        }
+        player.prepareToPlay()
+
+        let currentItem = try #require(player.player.currentItem)
+        #expect((currentItem.asset as? AVURLAsset)?.url == expectedURL)
+        #expect(player.player.items() == [currentItem])
+        #expect(!replicas.contains { $0 === currentItem })
+    }
+
+    private func prepareLoopingPlayer(_ player: KSAVPlayer) async throws {
+        player.prepareToPlay()
+        player.play()
+
+        let deadline = ContinuousClock.now + .seconds(20)
+        while player.player.items().count < 2 {
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for AVPlayerLooper replicas")
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     @Test(arguments: [false, true])
     func capacityTimerRunsInCommonModes(createdInBackground: Bool) async throws {
         let url = fixture("german.ts")

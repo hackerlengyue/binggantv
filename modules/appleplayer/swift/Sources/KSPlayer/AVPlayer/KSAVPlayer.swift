@@ -534,19 +534,22 @@ extension KSAVPlayer {
     }
 
     private func replaceCurrentItem(playerItem: AVPlayerItem?) {
+        let hadLooper = playerLooper != nil
+        loopCountObservation?.invalidate()
+        loopCountObservation = nil
+        loopStatusObservation?.invalidate()
+        loopStatusObservation = nil
+        playerLooper?.disableLooping()
+        playerLooper = nil
+
         alternateSubtitleTracks.removeAll()
         player.currentItem?.cancelPendingSeeks()
+        guard let playerItem else {
+            player.removeAllItems()
+            return
+        }
+
         if options.isLoopPlay {
-            loopCountObservation?.invalidate()
-            loopCountObservation = nil
-            loopStatusObservation?.invalidate()
-            loopStatusObservation = nil
-            playerLooper?.disableLooping()
-            guard let playerItem else {
-                playerLooper = nil
-                player.removeAllItems()
-                return
-            }
             playerLooper = AVPlayerLooper(player: player, templateItem: playerItem)
             loopCountObservation = playerLooper?.observe(\.loopCount) { [weak self] playerLooper, _ in
                 let loopCount = playerLooper.loopCount
@@ -564,6 +567,9 @@ extension KSAVPlayer {
                 }
             }
         } else {
+            if hadLooper {
+                player.removeAllItems()
+            }
             player.replaceCurrentItem(with: playerItem)
         }
     }
