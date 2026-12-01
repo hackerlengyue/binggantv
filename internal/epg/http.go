@@ -1,6 +1,7 @@
 package epg
 
 import (
+	"bufio"
 	"bytes"
 	"compress/flate"
 	"compress/zlib"
@@ -866,6 +867,7 @@ func (d *deflateFallbackReader) Close() error {
 
 func parseContentEncodings(values []string) ([]string, error) {
 	var encodings []string
+	var hasXZ bool
 	for _, raw := range values {
 		for _, part := range strings.Split(raw, ",") {
 			token := strings.ToLower(strings.TrimSpace(part))
@@ -874,6 +876,12 @@ func parseContentEncodings(values []string) ([]string, error) {
 			}
 			switch token {
 			case "gzip", "x-gzip", "deflate", "x-deflate", "xz", "x-xz":
+				if token == "xz" || token == "x-xz" {
+					if hasXZ {
+						return nil, errMultipleXZLayers
+					}
+					hasXZ = true
+				}
 				encodings = append(encodings, token)
 				if len(encodings) > maxContentEncodingLayers {
 					return nil, errors.New("too many Content-Encoding layers")
@@ -909,7 +917,8 @@ func closeAllReverse(closers []io.Closer) {
 
 func openResponse(ctx context.Context, client *http.Client, endpoint *url.URL, headers map[string]string) (io.ReadCloser, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxXMLTVBytes+maxCompressedOverheadBytes, maxXMLTVBytes, errXMLTVResponseTooLarge, source.HTTPDownloadIdleTimeout)
+	xzBudget := xzLimits{inputBytes: maxGuideBytes, dictBytes: xzMaxDictSize}
+	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxXMLTVBytes+maxCompressedOverheadBytes, maxXMLTVBytes, xzBudget, errXMLTVResponseTooLarge, source.HTTPDownloadIdleTimeout)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -984,6 +993,7 @@ func openResponseWithLimits(
 	endpoint *url.URL,
 	headers map[string]string,
 	maxCompressed, maxDecompressed int64,
+	xzBudget xzLimits,
 	tooLargeErr error,
 	idleTimeout time.Duration,
 ) (io.ReadCloser, error) {
@@ -1066,6 +1076,7 @@ func openResponseWithLimits(
 	}
 	closers := make([]io.Closer, 0, len(encodings)+1)
 	closers = append(closers, resp.Body)
+	var decodedXZ bool
 	for i := len(encodings) - 1; i >= 0; i-- {
 		enc := encodings[i]
 		var decoder io.ReadCloser
@@ -1090,7 +1101,7 @@ func openResponseWithLimits(
 				return nil, fmt.Errorf("open deflate EPG response: %w", scrubEPGError(decErr, endpoint))
 			}
 		case "xz", "x-xz":
-			reader, decErr := newXZReader(current)
+			reader, decErr := newXZReaderWithLimit(current, xzBudget.inputBytes, xzBudget.dictBytes, tooLargeErr)
 			if decErr != nil {
 				closeAllReverse(closers)
 				if tooLargeErr != nil && errors.Is(decErr, tooLargeErr) {
@@ -1099,6 +1110,7 @@ func openResponseWithLimits(
 				return nil, fmt.Errorf("open XZ EPG response: %w", scrubEPGError(decErr, endpoint))
 			}
 			decoder = io.NopCloser(reader)
+			decodedXZ = true
 		}
 		closers = append(closers, decoder)
 		current = decoder
@@ -1114,6 +1126,21 @@ func openResponseWithLimits(
 			current = &cappedReader{r: current, remaining: layerCap, err: tooLargeErr}
 		}
 	}
+	if decodedXZ {
+		// Downloaded guides may be spooled to disk before format detection.
+		// Check the decoded body here, while its transport encodings are known.
+		reader := bufio.NewReaderSize(current, len(xzMagic))
+		prefix, err := reader.Peek(len(xzMagic))
+		if bytes.Equal(prefix, []byte(xzMagic)) {
+			closeAllReverse(closers)
+			return nil, errMultipleXZLayers
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			closeAllReverse(closers)
+			return nil, fmt.Errorf("read XZ EPG response: %w", scrubEPGError(err, endpoint))
+		}
+		current = reader
+	}
 	// Close decoders from innermost to outermost, ending with resp.Body.
 	for l, r := 0, len(closers)-1; l < r; l, r = l+1, r-1 {
 		closers[l], closers[r] = closers[r], closers[l]
@@ -1124,12 +1151,13 @@ func openResponseWithLimits(
 var defaultHTTPClient = source.DefaultHTTPClient(0)
 
 func fetchJSON(ctx context.Context, client *http.Client, endpoint *url.URL, headers map[string]string) ([]byte, error) {
-	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxJSONBytes+maxCompressedOverheadBytes, maxJSONBytes, errJSONResponseTooLarge, 0)
+	xzBudget := xzLimits{inputBytes: maxJSONBytes, dictBytes: maxJSONBytes}
+	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxJSONBytes+maxCompressedOverheadBytes, maxJSONBytes, xzBudget, errJSONResponseTooLarge, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer body.Close()
-	reader, closeReader, err := openEPGReader(body)
+	reader, closeReader, err := openEPGReaderWithXZLimits(body, xzBudget, errJSONResponseTooLarge)
 	if err != nil {
 		if errors.Is(err, errJSONResponseTooLarge) {
 			return nil, errJSONResponseTooLarge

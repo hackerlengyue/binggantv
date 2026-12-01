@@ -16,13 +16,20 @@ const (
 	xzMaxDictSize = 64 << 20 // the dictionary used by the standard xz -9 preset
 )
 
-func newXZReader(r io.Reader) (io.Reader, error) {
+var errMultipleXZLayers = errors.New("EPG response uses multiple XZ layers")
+
+type xzLimits struct {
+	inputBytes int64
+	dictBytes  int
+}
+
+func newXZReaderWithLimit(r io.Reader, maxInputBytes int64, maxDictBytes int, tooLargeErr error) (io.Reader, error) {
 	// xz.ReaderConfig.DictCap is a minimum. In v0.5.15 a block can request
 	// a larger dictionary, including nearly 4 GiB, before producing any data.
 	// Inspect block framing on the way in so the output size limit cannot be
 	// bypassed by an oversized dictionary allocation.
-	limited := &cappedReader{r: r, remaining: maxGuideBytes, err: errXMLTVResponseTooLarge}
-	source := &xzDictionaryGuard{r: bufio.NewReaderSize(limited, xmltvBufferSize)}
+	limited := &cappedReader{r: r, remaining: maxInputBytes, err: tooLargeErr}
+	source := &xzDictionaryGuard{r: bufio.NewReaderSize(limited, xmltvBufferSize), maxDictBytes: maxDictBytes}
 	return (xz.ReaderConfig{DictCap: lzma.MinDictCap}).NewReader(source)
 }
 
@@ -39,14 +46,15 @@ const (
 // LZMA2 framing to find every dictionary property, including in concatenated
 // streams. The xz decoder checks CRCs, contents, padding and the index.
 type xzDictionaryGuard struct {
-	r           *bufio.Reader
-	phase       xzPhase
-	pending     int
-	checkBytes  int
-	blockBytes  int
-	blocks      int
-	indexFields int
-	indexBytes  int
+	r            *bufio.Reader
+	maxDictBytes int
+	phase        xzPhase
+	pending      int
+	checkBytes   int
+	blockBytes   int
+	blocks       int
+	indexFields  int
+	indexBytes   int
 }
 
 func (r *xzDictionaryGuard) Read(p []byte) (int, error) {
@@ -116,7 +124,7 @@ func (r *xzDictionaryGuard) advance() error {
 		if err != nil {
 			return err
 		}
-		if err := checkXZDictionary(header); err != nil {
+		if err := checkXZDictionary(header, r.maxDictBytes); err != nil {
 			return err
 		}
 		r.pending, r.blockBytes, r.phase = len(header), 0, xzChunkHeader
@@ -157,7 +165,7 @@ func (r *xzDictionaryGuard) advance() error {
 	return nil
 }
 
-func checkXZDictionary(header []byte) error {
+func checkXZDictionary(header []byte, maxDictBytes int) error {
 	flags := header[1]
 	// The installed decoder supports a single LZMA2 filter. The block header
 	// optionally starts with compressed and uncompressed VLIs.
@@ -178,8 +186,8 @@ func checkXZDictionary(header []byte) error {
 	if err != nil {
 		return err
 	}
-	if size > xzMaxDictSize {
-		return fmt.Errorf("xz: dictionary exceeds %d MiB", xzMaxDictSize>>20)
+	if size > int64(maxDictBytes) {
+		return fmt.Errorf("xz: dictionary exceeds %d MiB", maxDictBytes>>20)
 	}
 	return nil
 }
