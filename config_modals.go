@@ -831,7 +831,12 @@ func (a *app) saveSmartSingleStreamConfig() {
 	}
 	a.setAddLinkProbe(modalLinkProbe{})
 	a.closeAddConfigModal()
-	a.setNotice(tr("已添加单频道配置「")+cfg.DisplayTitle()+"」", false)
+	prefix := tr("已添加单频道配置「")
+	closing := playerClosingQuote(prefix)
+	if strings.HasSuffix(prefix, "„") {
+		closing = "“"
+	}
+	a.setNotice(prefix+cfg.DisplayTitle()+closing, false)
 }
 
 func (a *app) addProbeRequestFields() [6]string {
@@ -1954,6 +1959,8 @@ func (a *app) editChannelModalWriteInFlight() bool {
 func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.Favorite, editGen uint64) {
 	lang := a.settings.language
 	st := a.store
+	epoch := a.storeEpoch.Load()
+	beforeWrite := a.testBeforeStoreWrite
 	var destExpected *model.Favorite
 	if updated.Key != "" && updated.Key != expected.Key {
 		destExpected = a.favoriteEditDestinationSnapshot(updated.Key)
@@ -1971,16 +1978,27 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 		var err error
 		func() {
 			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
+			if beforeWrite != nil {
+				beforeWrite()
+			}
 			_, err = st.MergeOrUpdateFavoriteChecked(origKey, expected, updated, destExpected)
 			if err == nil {
 				preserveRenamedChannelCalibration(st, "", expected.Channel, updated.Channel)
 			}
 		}()
 		a.dispatchTo(winScopeAll, func() {
+			a.endModalWrite(modalWriteEditChannel, editGen)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			if err == nil {
 				a.preserveRenamedChannelASR("", expected.Channel, updated.Channel)
 			}
-			a.endModalWrite(modalWriteEditChannel, editGen)
 			formCurrent := a.editChModalOpen && a.editChOrigKey == origKey &&
 				a.editChannelModalGen() == editGen
 			if !formCurrent {
@@ -2007,7 +2025,8 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 			a.favSelectedID = updated.Key
 			a.editChModalOpen = false
 			a.clearFavoriteEditSnapshot()
-			a.setNotice(i18n.T(lang, "已更新收藏频道「")+updated.Channel.Name()+"」", false)
+			prefix := i18n.T(lang, "已更新收藏频道「")
+			a.setNotice(prefix+updated.Channel.Name()+playerClosingQuote(prefix), false)
 		})
 	}()
 }
@@ -2729,7 +2748,8 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 										return
 									}
 									a.closeAddConfigModal()
-									a.setNotice(tr("已添加空白配置「")+cfg.DisplayTitle()+"」", false)
+									prefix := tr("已添加空白配置「")
+									a.setNotice(prefix+cfg.DisplayTitle()+playerClosingQuote(prefix), false)
 								}
 							})
 						})
@@ -2904,7 +2924,8 @@ func (a *app) submitBlankConfig() {
 		return
 	}
 	a.closeAddConfigModal()
-	a.setNotice(tr("已创建空白配置「")+cfg.DisplayTitle()+"」", false)
+	prefix := tr("已创建空白配置「")
+	a.setNotice(prefix+cfg.DisplayTitle()+playerClosingQuote(prefix), false)
 }
 
 func (a *app) renderAddMergeForm(c *ui.Context, maxBodyH float32) {
@@ -4108,6 +4129,7 @@ func (a *app) reloadEditedConfigEPG(cfg *model.Config, prevEPGURL string) {
 
 func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 	st := a.store
+	epoch := a.storeEpoch.Load()
 	id, expectedRev, formGen := cur.ID, cur.Rev, a.addModalGen
 	origin, hasOrigin := a.editConfigOrigin()
 	lang := a.settings.language
@@ -4134,6 +4156,11 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 	a.editCfgError = ""
 	rebuildAndSave := func() error {
 		defer a.endStoreWrite()
+		a.storeRestoreMu.RLock()
+		defer a.storeRestoreMu.RUnlock()
+		if a.storeEpoch.Load() != epoch {
+			return store.ErrConfigConflict
+		}
 		var expectedDeps map[string]store.ExpectedDepState
 		if st != nil {
 			fresh, err := st.GetConfig(id)
@@ -4187,6 +4214,9 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			// Only the sequence that started this save may release it: a reopen has already
 			// dropped the stale slot, and a newer save on the reopened form owns its own.
 			a.releaseEditConfigSave(formGen, id)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			formCurrent := a.editCfgModalOpen && a.editCfgID == id && a.addModalGen == formGen
 			if err != nil {
 				if formCurrent {
@@ -4224,7 +4254,7 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			prefix := tr("已更新聚合配置「")
 			a.setNotice(prefix+current.DisplayTitle()+playerClosingQuote(prefix), false)
 			a.invalidateOtherWindows()
-			if andRefresh {
+			if formCurrent && andRefresh {
 				a.refreshConfigInScopeAsync(current, configLoadForTarget)
 			}
 		})
@@ -4437,6 +4467,7 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 	origin, hasOrigin := a.editConfigOrigin()
 	edit := stalkerConnectionEdit{id: id, selected: cur.Selected, origin: origin, hasOrigin: hasOrigin, meta: meta}
 	st := a.store
+	epoch := a.storeEpoch.Load()
 	if !a.beginModalWrite(modalWriteEditConfig, formGen) {
 		return
 	}
@@ -4452,6 +4483,11 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 		var err error
 		func() {
 			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			if beforeWrite != nil {
 				beforeWrite()
 			}
@@ -4459,6 +4495,9 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteEditConfig, formGen)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			formCurrent := a.editCfgModalOpen && a.editCfgID == id && a.addModalGen == formGen
 			if err != nil {
 				if !formCurrent {
@@ -4954,6 +4993,7 @@ func (a *app) submitFusionChannel() {
 
 func (a *app) commitAddedChannelToConfig(cur *model.Config, ch model.Channel) bool {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	prefix := tr("已添加频道「")
 	if a.store != nil {
 		if !a.beginStoreWrite() {
 			a.channelFormError = tr("应用正在退出")
@@ -4980,7 +5020,7 @@ func (a *app) commitAddedChannelToConfig(cur *model.Config, ch model.Channel) bo
 			*cur = *cp
 			a.markConfigChannelsLoaded(cur.ID)
 			a.bumpConfigRev(cur.ID)
-			a.setNotice(tr("已添加频道「")+ch.Name()+"」", false)
+			a.setNotice(prefix+ch.Name()+playerClosingQuote(prefix), false)
 			return true
 		}
 		prep, prepErr := store.PrepareConfigSaveNormalized(cp)
@@ -4995,7 +5035,7 @@ func (a *app) commitAddedChannelToConfig(cur *model.Config, ch model.Channel) bo
 			*cur = *cp
 			a.markConfigChannelsLoaded(cur.ID)
 			a.bumpConfigRev(cur.ID)
-			a.setNotice(tr("已添加频道「")+ch.Name()+"」", false)
+			a.setNotice(prefix+ch.Name()+playerClosingQuote(prefix), false)
 			return true
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
@@ -5109,6 +5149,7 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 	}
 	a.channelFormError = ""
 	st := a.store
+	epoch := a.storeEpoch.Load()
 	beforeWrite := a.testBeforeStoreWrite
 	if !a.beginStoreWrite() {
 		a.endModalWrite(modalWriteAddChannel, w.formGen)
@@ -5120,6 +5161,11 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 		var err error
 		func() {
 			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			if beforeWrite != nil {
 				beforeWrite()
 			}
@@ -5127,6 +5173,9 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteAddChannel, w.formGen)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			target := a.findConfigByID(w.cfgID)
 			formCurrent := a.channelModalOpen && a.channelModalCfgID == w.cfgID &&
 				a.channelModalGen == w.formGen
@@ -5155,7 +5204,8 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 					a.closeAddChannelModal()
 				}
 			}
-			a.setNotice(tr("已添加频道「")+name+"」", false)
+			prefix := tr("已添加频道「")
+			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
 		})
 	}()
 	return true
@@ -5426,7 +5476,8 @@ func (a *app) renderDeleteConfirmDialog(c *ui.Context) {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	title := tr("删除配置「") + a.deleteConfirmCfgTitle + "」"
+	prefix := tr("删除配置「")
+	title := prefix + a.deleteConfirmCfgTitle + playerClosingQuote(prefix)
 	if configConfirmationDialog(c, "modal-delete-cfg", &a.deleteConfirmOpen, title,
 		tr("删除后无法恢复，请问您确定删除该配置吗？"), tr("确认删除"), tr("取消")) == 0 {
 		if err := a.confirmConfigDelete(a.deleteConfirmTarget); err != nil {
@@ -6041,7 +6092,8 @@ func (a *app) saveEditedChannel() {
 		a.favSelectedID = newKey
 		a.editChModalOpen = false
 		a.clearFavoriteEditSnapshot()
-		a.setNotice(tr("已更新收藏频道「")+name+"」", false)
+		prefix := tr("已更新收藏频道「")
+		a.setNotice(prefix+name+playerClosingQuote(prefix), false)
 		return
 	}
 
@@ -6169,7 +6221,8 @@ func (a *app) saveEditedChannel() {
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
 			a.editChModalOpen = false
-			a.setNotice(tr("已更新频道「")+name+"」", false)
+			prefix := tr("已更新频道「")
+			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
 			return
 		}
 		prep, prepErr := store.PrepareConfigSaveNormalized(cp)
@@ -6186,7 +6239,8 @@ func (a *app) saveEditedChannel() {
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
 			a.editChModalOpen = false
-			a.setNotice(tr("已更新频道「")+name+"」", false)
+			prefix := tr("已更新频道「")
+			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
 			return
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
@@ -6432,6 +6486,7 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 	}
 	a.editChError = ""
 	st := a.store
+	epoch := a.storeEpoch.Load()
 	if !a.beginStoreWrite() {
 		a.endModalWrite(modalWriteEditChannel, w.editGen)
 		a.editChError = tr("应用正在退出")
@@ -6443,6 +6498,11 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 		var err error
 		func() {
 			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			if beforeWrite != nil {
 				beforeWrite()
 			}
@@ -6450,6 +6510,9 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteEditChannel, w.editGen)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			formCurrent := a.editChModalOpen && a.editChCfgID == w.cfgID &&
 				a.editChannelModalGen() == w.editGen
 			target := a.findConfigByID(w.cfgID)
@@ -6480,7 +6543,8 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 			if formCurrent {
 				a.editChModalOpen = false
 			}
-			a.setNotice(w.msgs.updatedPrefix+form.name+"」", false)
+			prefix := w.msgs.updatedPrefix
+			a.setNotice(prefix+form.name+playerClosingQuote(prefix), false)
 		})
 	}()
 }
