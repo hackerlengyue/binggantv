@@ -147,6 +147,9 @@ type ConfigDeepLink struct {
 	HasDisableDelay   bool
 }
 
+// ErrUnknownDeepLinkAction identifies a deep link with an unsupported action.
+var ErrUnknownDeepLinkAction = errors.New("不支持的深链操作")
+
 // ParseDeepLink parses an aptv:// or kankan:// deep link URL into prefill parameters.
 // Supported forms:
 //   - aptv://add?url=https://...&title=...&epg=...
@@ -188,6 +191,11 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	action := strings.ToLower(strings.TrimSpace(u.Host))
 	if action == "" {
 		action = strings.ToLower(strings.Trim(u.Path, "/"))
+	}
+	switch action {
+	case "", "add", "remote", "subscribe", "play", "blank", "xtream", "stalker":
+	default:
+		return nil, ErrUnknownDeepLinkAction
 	}
 	dl := &ConfigDeepLink{
 		Action:          action,

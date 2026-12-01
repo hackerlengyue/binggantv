@@ -93,7 +93,7 @@ func isXMLTVLimitError(err error) bool {
 		errors.Is(err, errXMLTVLenientTooLarge)
 }
 
-// ParseXMLTV parses an XMLTV feed, detecting gzip by its signature. Malformed
+// ParseXMLTV parses an XMLTV feed, detecting gzip and XZ by signature. Malformed
 // documents are replayed through the tolerant scanner. Seekable readers are
 // rewound for the tolerant pass instead of copied, so valid guides stream
 // through the strict parser without a second in-memory copy.
@@ -118,18 +118,25 @@ func ParseXMLTV(r io.Reader) (*Guide, error) {
 
 func openEPGReader(r io.Reader) (*bufio.Reader, func(), error) {
 	reader := bufio.NewReaderSize(r, xmltvBufferSize)
-	magic, err := reader.Peek(2)
+	magic, err := reader.Peek(len(xzMagic))
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, nil, err
 	}
 	closeReader := func() {}
-	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+	switch {
+	case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
 		gz, err := gzip.NewReader(reader)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open gzip EPG: %w", err)
 		}
 		closeReader = func() { _ = gz.Close() }
 		reader = bufio.NewReaderSize(gz, xmltvBufferSize)
+	case bytes.Equal(magic, []byte(xzMagic)):
+		decoder, err := newXZReader(reader)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open XZ EPG: %w", err)
+		}
+		reader = bufio.NewReaderSize(decoder, xmltvBufferSize)
 	}
 
 	// encoding/xml reads the declaration as UTF-8 before calling CharsetReader.

@@ -67,8 +67,11 @@ func NormalizeAddressInput(raw string) (string, error) {
 	}
 	// Explorer's “Copy as path” may include quotes, spaces or a UNC share.
 	// Keep local filenames out of the search query.
-	path := strings.TrimSuffix(strings.TrimPrefix(cleaned, `"`), `"`)
-	if winproc.IsAbsoluteWindowsDrivePath(path) || strings.HasPrefix(path, `\\`) {
+	path := strings.Trim(cleaned, `"'`)
+	homeRelative := strings.HasPrefix(path, "~") && strings.ContainsRune(path, '/')
+	if winproc.IsAbsoluteWindowsDrivePath(path) || strings.HasPrefix(path, `\\`) ||
+		strings.HasPrefix(path, "/") || homeRelative ||
+		strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") {
 		return "", errors.New("不支持本地文件地址")
 	}
 	lower := strings.ToLower(cleaned)

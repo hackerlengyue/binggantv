@@ -144,7 +144,7 @@ const (
 	// configured with -1 ("不限", APTV Ch. 7.5). It is high enough to feel
 	// uncapped for a visible grid while still bounding concurrent FFmpeg
 	// processes on modest machines.
-	maxUnlimitedConcurrency = 16
+	maxUnlimitedConcurrency = 32
 	// maxStderrBytes bounds the FFmpeg stderr retained per thumbnail grab so a
 	// chatty or hostile stream cannot grow memory without limit.
 	maxStderrBytes = 256 << 10
@@ -773,19 +773,19 @@ type diskThumbEntry struct {
 
 // resolvePreviewConcurrency maps the user-facing preview concurrency preference
 // to the active capture cap. APTV Ch. 7.5: -1 means unlimited, 0 disables
-// previews; every other value is taken literally.
+// previews; explicit limits use the same process ceiling as unlimited mode.
 func resolvePreviewConcurrency(concurrency int) int {
 	if concurrency < 0 {
 		return maxUnlimitedConcurrency
 	}
-	return concurrency
+	return min(concurrency, maxUnlimitedConcurrency)
 }
 
 // NewManager creates a preview & latency manager storing JPEG thumbnails in cacheDir (memory-only if empty).
 // The stale-temp sweep and the disk-cache index snapshot run on a background
 // goroutine, so constructing a manager at startup never blocks the UI thread on
 // directory I/O; call WaitDiskIndexReady for a deterministic sync point.
-// A negative concurrency selects the uncapped (-1 "不限") limit.
+// A negative concurrency selects the high cap for the "不限" setting.
 func NewManager(cacheDir, ffmpegPath string, concurrency int, timeout time.Duration) *Manager {
 	concurrency = resolvePreviewConcurrency(concurrency)
 	if timeout <= 0 {
@@ -2807,7 +2807,7 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 
 	stderr := newBoundedStderrWriter()
 	cmd.Stderr = stderr
-	if err := winproc.RunInKillOnCloseJob(cmd); err != nil {
+	if err := winproc.RunInProcessGroup(cmd); err != nil {
 		msg := summarizeFFmpegError(stderr.String())
 		if msg != "" {
 			return nil, "", StreamMeta{}, fmt.Errorf("ffmpeg 抓帧失败：%s (%w)", msg, err)

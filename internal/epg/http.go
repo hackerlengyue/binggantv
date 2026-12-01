@@ -873,7 +873,7 @@ func parseContentEncodings(values []string) ([]string, error) {
 				continue
 			}
 			switch token {
-			case "gzip", "x-gzip", "deflate", "x-deflate":
+			case "gzip", "x-gzip", "deflate", "x-deflate", "xz", "x-xz":
 				encodings = append(encodings, token)
 				if len(encodings) > maxContentEncodingLayers {
 					return nil, errors.New("too many Content-Encoding layers")
@@ -1089,6 +1089,16 @@ func openResponseWithLimits(
 				}
 				return nil, fmt.Errorf("open deflate EPG response: %w", scrubEPGError(decErr, endpoint))
 			}
+		case "xz", "x-xz":
+			reader, decErr := newXZReader(current)
+			if decErr != nil {
+				closeAllReverse(closers)
+				if tooLargeErr != nil && errors.Is(decErr, tooLargeErr) {
+					return nil, tooLargeErr
+				}
+				return nil, fmt.Errorf("open XZ EPG response: %w", scrubEPGError(decErr, endpoint))
+			}
+			decoder = io.NopCloser(reader)
 		}
 		closers = append(closers, decoder)
 		current = decoder

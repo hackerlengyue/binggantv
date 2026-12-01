@@ -45,3 +45,48 @@ func TestOlderFrameCannotUpgradeNewerObservation(t *testing.T) {
 		t.Fatal("current frame could not upgrade capture")
 	}
 }
+
+func TestCollectorKeepsStreamUntilLastFrameNavigates(t *testing.T) {
+	const url = "https://cdn.example/live.m3u8"
+	drain := ParseSnifferDrain(`[
+		{"url":"https://cdn.example/live.m3u8","frame":"first","epoch":1,"href":"https://first.example/"},
+		{"url":"https://cdn.example/live.m3u8","frame":"second","epoch":4,"href":"https://second.example/"},
+		{"__kankanPage":{"href":"https://top.example/"},"__kankanFrameOrigins":{"first":"https://first.example","second":"https://second.example"}}
+	]`)
+	c := NewStreamCollector()
+	for _, stream := range drain.Streams("https://top.example/", "", "") {
+		c.Add(stream)
+	}
+	if got := c.Count(); got != 1 {
+		t.Fatalf("duplicate stream count = %d, want 1", got)
+	}
+	c.RetireFrameEpochs(map[string]uint64{"first": 2, "second": 4})
+	if got := c.List(); len(got) != 1 || got[0].Referer != "https://second.example/" {
+		t.Fatalf("after first frame navigated: %+v", got)
+	}
+	c.Add(SniffedStream{URL: url, Format: "hls", Kind: StreamPrimary, frame: "second", frameEpoch: 5})
+	c.RetireFrameEpochs(map[string]uint64{"second": 5})
+	if c.Count() != 1 {
+		t.Fatal("the current epoch was retired with the previous capture")
+	}
+	c.RetireFrameEpochs(map[string]uint64{"second": 6})
+	if c.Count() != 0 {
+		t.Fatal("the stream remained after both frames navigated")
+	}
+}
+
+func TestCollectorSuppressionKeepsOtherFrameCapture(t *testing.T) {
+	const url = "https://cdn.example/live.m3u8"
+	c := NewStreamCollector()
+	c.Add(SniffedStream{URL: url, frame: "first", frameEpoch: 1})
+	c.Add(SniffedStream{URL: url, frame: "second", frameEpoch: 1})
+	c.Add(SniffedStream{URL: url, frame: "first", frameEpoch: 1, suppressed: true})
+	c.Add(SniffedStream{URL: url, frame: "first", frameEpoch: 1})
+	if got := c.List(); len(got) != 1 || got[0].frame != "second" {
+		t.Fatalf("frame-scoped suppression left %+v", got)
+	}
+	c.RetireFrameEpochs(map[string]uint64{"second": 2})
+	if c.Count() != 0 {
+		t.Fatal("suppressed frame reclaimed the stream")
+	}
+}

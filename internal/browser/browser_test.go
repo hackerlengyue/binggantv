@@ -417,3 +417,43 @@ func TestMediaRefererPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestHTMLResponsesAreNotMedia(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://example.test/login?next=trailer.mp4",
+		"https://example.test/trailer.mp4",
+	} {
+		if f, k, ok := ClassifyStreamURL(endpoint, "Text/HTML; charset=UTF-8"); ok || f != "" || k != "" {
+			t.Errorf("HTML response classified as media: %q, %q, %v", f, k, ok)
+		}
+		if f, _, ok := ClassifyStreamURL(endpoint, "video/mp4"); !ok || f != "mp4" {
+			t.Errorf("same URL with video/mp4 classified as %q, %v", f, ok)
+		}
+	}
+}
+
+func TestAddressBarKeepsPOSIXPathsOutOfSearch(t *testing.T) {
+	for _, input := range []string{"/Users/Local User/private.mp4", "~/secret/list.m3u", "~local/secret/list.m3u", "'/tmp/A B.m3u'", "./playlist.m3u"} {
+		if got, err := NormalizeAddressInput(input); err == nil || got != "" {
+			t.Errorf("local path %q produced %q, %v", input, got, err)
+		}
+	}
+	if got, err := NormalizeAddressInput("film trailer"); err != nil || got != "https://www.bing.com/search?q=film+trailer" {
+		t.Fatalf("ordinary search = %q, %v", got, err)
+	}
+}
+
+func TestBrowserKeysStripDefaultPorts(t *testing.T) {
+	for raw, want := range map[string]string{
+		"HTTP://EXAMPLE.test:80/Live?Sig=Ab": "http://example.test/Live?Sig=Ab",
+		"https://[2001:db8::1]:0443/a":       "https://[2001:db8::1]/a",
+		"https://example.test:8443/a":        "https://example.test:8443/a",
+	} {
+		if got, err := NormalizeAddressInput(raw); err != nil || got != want {
+			t.Errorf("address %q = %q, %v, want %q", raw, got, err, want)
+		}
+		if got := normalizeStreamKey(raw); got != want {
+			t.Errorf("stream key %q = %q, want %q", raw, got, want)
+		}
+	}
+}

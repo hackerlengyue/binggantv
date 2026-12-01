@@ -29,7 +29,7 @@ type BrowserBookmark struct {
 // with access to the app or the local disk. Backslashes are rejected because browsers treat
 // them as slashes while net/url does not, so "https://a.com\@b.com" would otherwise parse to a
 // different host than the browser visits. The returned string is the canonical u.String() form
-// with a lowercase scheme, which is what the store compares URLs by.
+// with a lowercase scheme and host and no default HTTP(S) port.
 func ValidateBookmarkURL(raw string) (string, error) {
 	cleaned := strings.TrimSpace(stripDeepLinkControls(raw))
 	if cleaned == "" {
@@ -58,9 +58,19 @@ func ValidateBookmarkURL(raw string) (string, error) {
 	if strings.TrimSpace(u.Hostname()) == "" {
 		return "", errors.New("网页地址缺少主机名")
 	}
-	// Scheme and host are case-insensitive (RFC 3986 §3.1, §3.2.2), while path and query may
-	// not be, so only these two are folded; the result is the key the store deduplicates by.
-	u.Scheme = scheme
-	u.Host = strings.ToLower(u.Host)
+	NormalizeURLSchemeHost(u)
 	return u.String(), nil
+}
+
+// NormalizeURLSchemeHost lowercases the scheme and host and removes an explicit
+// default HTTP or HTTPS port. It leaves the path, query and fragment intact.
+func NormalizeURLSchemeHost(u *url.URL) {
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	port := u.Port()
+	switch {
+	case u.Scheme == "http" && strings.TrimLeft(port, "0") == "80",
+		u.Scheme == "https" && strings.TrimLeft(port, "0") == "443":
+		u.Host = strings.TrimSuffix(u.Host, ":"+port)
+	}
 }

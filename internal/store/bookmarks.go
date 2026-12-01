@@ -41,6 +41,42 @@ CREATE TABLE IF NOT EXISTS browser_bookmarks (
 	if _, err := tx.Exec(schema); err != nil {
 		return fmt.Errorf("init browser_bookmarks schema: %w", err)
 	}
+	return normalizeStoredBookmarkURLs(tx)
+}
+
+// Upgrade older active bookmarks that were stored with an explicit default
+// port. Reuse backup reconciliation so collisions select the same winner as
+// a restore, and retain the losing record as a tombstone.
+func normalizeStoredBookmarkURLs(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT record_id, url FROM browser_bookmarks WHERE is_removed = 0`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var updates []struct{ id, url string }
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		if normalized, err := model.ValidateBookmarkURL(raw); err == nil && raw != normalized {
+			updates = append(updates, struct{ id, url string }{id, normalized})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	if err := reconcileBrowserBookmarksTx(tx); err != nil {
+		return err
+	}
+	for _, update := range updates {
+		if _, err := tx.Exec(`UPDATE browser_bookmarks SET url = ? WHERE record_id = ?`, update.url, update.id); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

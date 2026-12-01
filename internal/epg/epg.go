@@ -499,7 +499,8 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 func inferredFormat(endpoint string) string {
 	if u, err := url.Parse(endpoint); err == nil {
 		p := strings.ToLower(strings.TrimSuffix(u.Path, "/"))
-		if strings.HasSuffix(p, ".xml") || strings.HasSuffix(p, ".gz") || path.Base(p) == "xmltv.php" {
+		if strings.HasSuffix(p, ".xml") || strings.HasSuffix(p, ".gz") ||
+			strings.HasSuffix(p, ".xml.xz") || path.Base(p) == "xmltv.php" {
 			return formatXMLTV
 		}
 	}

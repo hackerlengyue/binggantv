@@ -80,6 +80,10 @@ const (
 	// stopShutdownTimeout bounds the graceful drain in Stop so a stalled peer
 	// cannot delay teardown; remaining connections are closed right after.
 	stopShutdownTimeout = time.Second
+
+	receiverMediaTempPrefix = "kankan-dlna-media-"
+	legacyUploadMaxAge      = time.Hour
+	ssdpRejoinInterval      = 5 * time.Second
 )
 
 // mediaUploadExtensions whitelists the file types a sender may push. The
@@ -166,13 +170,15 @@ type receiverShutdown struct {
 }
 
 type receiverRun struct {
-	ctx      context.Context
-	server   *http.Server
-	httpAddr *net.TCPAddr
-	ssdp     []ssdpListener
-	cancel   context.CancelFunc
-	unwatch  func() bool
-	workers  sync.WaitGroup
+	ctx         context.Context
+	server      *http.Server
+	httpAddr    *net.TCPAddr
+	ssdpMu      sync.Mutex
+	ssdp        []ssdpListener
+	ssdpChanged chan struct{}
+	cancel      context.CancelFunc
+	unwatch     func() bool
+	workers     sync.WaitGroup
 
 	// httpWG tracks active HTTP handlers. handlerMu guards handlersClosed so
 	// Stop can freeze new handler registrations before waiting on httpWG,
@@ -243,6 +249,17 @@ type receiverRun struct {
 type ssdpListener struct {
 	conn *net.UDPConn
 	ip   net.IP
+	key  ssdpInterfaceKey
+}
+
+type ssdpInterfaceKey struct {
+	index int
+	name  string
+	ip    [4]byte
+}
+
+func (iface ssdpInterfaceKey) matches(candidate ssdpInterface) bool {
+	return iface.index == candidate.device.Index && iface.name == candidate.device.Name && iface.ip == candidate.ip
 }
 
 // Start returns the receiver's HTTP host:port. If SSDP fails, Start returns
@@ -282,7 +299,9 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	}
 	// Uploaded media lives in a private temp directory owned by this run, so
 	// every upload disappears when the receiver stops.
-	mediaDir, err := os.MkdirTemp("", "kankan-dlna-media-")
+	tempRoot := os.TempDir()
+	cleanupReceiverUploads(tempRoot, time.Now())
+	mediaDir, err := os.MkdirTemp(tempRoot, fmt.Sprintf("%s%d-", receiverMediaTempPrefix, os.Getpid()))
 	if err != nil {
 		_ = listener.Close()
 		return "", fmt.Errorf("创建 DLNA 媒体上传目录: %w", err)
@@ -329,6 +348,7 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 		MaxHeaderBytes:    16 << 10,
 	}
 	interfaces := ssdpInterfaces()
+	multicast := !r.DisableSSDP && ssdpAddrIsMulticast(r.SSDPAddr)
 	if !r.DisableSSDP {
 		run.ssdp, err = listenSSDP(r.SSDPAddr, interfaces)
 	}
@@ -337,11 +357,16 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	for _, socket := range run.ssdp {
 		run.workers.Go(func() { run.serveSSDP(socket) })
 	}
+	if multicast {
+		run.ssdpChanged = make(chan struct{}, 1)
+		addr := r.SSDPAddr
+		run.workers.Go(func() { run.watchSSDPInterfaces(addr) })
+	}
 	// Announce the renderer with ssdp:alive so renderer lists populate without
 	// waiting for an M-SEARCH, matching APTV Ch. 9.1.1. The sender override in
 	// tests both captures the packets and enables announcements for a unicast
 	// SSDPAddr without touching the multicast group.
-	if !r.DisableSSDP && (r.notifySender != nil || (len(run.ssdp) > 0 && ssdpAddrIsMulticast(r.SSDPAddr))) {
+	if !r.DisableSSDP && (r.notifySender != nil || multicast) {
 		run.notifySender = r.notifySender
 		run.notifyInterval = r.notifyInterval
 		if run.notifyInterval <= 0 {
@@ -370,7 +395,12 @@ func (r *Receiver) SetMaxUploadBytes(limit int64) {
 func (r *Receiver) SSDPAddress() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.run == nil || len(r.run.ssdp) == 0 {
+	if r.run == nil {
+		return ""
+	}
+	r.run.ssdpMu.Lock()
+	defer r.run.ssdpMu.Unlock()
+	if len(r.run.ssdp) == 0 {
 		return ""
 	}
 	return r.run.ssdp[0].conn.LocalAddr().String()
@@ -501,9 +531,12 @@ func (r *Receiver) stop(expected *receiverRun) error {
 	if run.notifyDone != nil {
 		<-run.notifyDone
 	}
+	run.ssdpMu.Lock()
 	for _, socket := range run.ssdp {
 		_ = socket.conn.Close()
 	}
+	run.ssdp = nil
+	run.ssdpMu.Unlock()
 	var err error
 	if run.server != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), stopShutdownTimeout)
@@ -559,6 +592,37 @@ func receiverUDN() string {
 	return fmt.Sprintf("uuid:%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
 }
 
+// cleanupReceiverUploads removes run directories left by dead processes. The
+// legacy format has no owner PID, so only sweep those directories once stale.
+func cleanupReceiverUploads(root string, now time.Time) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), receiverMediaTempPrefix)
+		if !ok || !entry.IsDir() {
+			continue
+		}
+		if owner, unique, hasOwner := strings.Cut(suffix, "-"); hasOwner {
+			pid, pidErr := strconv.ParseInt(owner, 10, 32)
+			_, suffixErr := strconv.ParseUint(unique, 10, 64)
+			if pidErr != nil || suffixErr != nil || pid <= 0 || winproc.ProcessIsAlive(int(pid)) {
+				continue
+			}
+		} else {
+			if _, err := strconv.ParseUint(suffix, 10, 64); err != nil {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil || now.Sub(info.ModTime()) < legacyUploadMaxAge {
+				continue
+			}
+		}
+		_ = winproc.RetrySharingViolation(func() error { return os.RemoveAll(filepath.Join(root, entry.Name())) })
+	}
+}
+
 func listenSSDP(addr string, interfaces []ssdpInterface) ([]ssdpListener, error) {
 	if addr == "" {
 		addr = ssdpGroup
@@ -575,7 +639,8 @@ func listenSSDP(addr string, interfaces []ssdpInterface) ([]ssdpListener, error)
 				err = listenErr
 				continue
 			}
-			listeners = append(listeners, ssdpListener{conn: conn, ip: net.IP(iface.ip[:])})
+			key := ssdpInterfaceKey{index: iface.device.Index, name: iface.device.Name, ip: iface.ip}
+			listeners = append(listeners, ssdpListener{conn: conn, ip: net.IP(iface.ip[:]), key: key})
 		}
 		if len(listeners) > 0 {
 			return listeners, nil
@@ -598,6 +663,60 @@ func listenSSDP(addr string, interfaces []ssdpInterface) ([]ssdpListener, error)
 		return nil, fmt.Errorf("%w: %w", ErrSSDPPortInUse, err)
 	}
 	return nil, fmt.Errorf("启动 SSDP 监听失败: %w", err)
+}
+
+func (run *receiverRun) watchSSDPInterfaces(addr string) {
+	ticker := time.NewTicker(ssdpRejoinInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-run.ctx.Done():
+			return
+		case <-ticker.C:
+			if run.refreshSSDP(addr, ssdpInterfaces(), listenSSDP) {
+				select {
+				case run.ssdpChanged <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
+}
+
+// refreshSSDP keeps unchanged memberships live and retries unavailable
+// interfaces on the next pass. No-interface hosts retain the default bind.
+func (run *receiverRun) refreshSSDP(addr string, interfaces []ssdpInterface, listen func(string, []ssdpInterface) ([]ssdpListener, error)) bool {
+	run.ssdpMu.Lock()
+	defer run.ssdpMu.Unlock()
+	if run.stopped() {
+		return false
+	}
+	run.ssdp = slices.DeleteFunc(run.ssdp, func(socket ssdpListener) bool {
+		if len(interfaces) == 0 && socket.key == (ssdpInterfaceKey{}) || slices.ContainsFunc(interfaces, socket.key.matches) {
+			return false
+		}
+		_ = socket.conn.Close()
+		return true
+	})
+	add := func(on []ssdpInterface) bool {
+		listeners, _ := listen(addr, on)
+		for _, socket := range listeners {
+			run.ssdp = append(run.ssdp, socket)
+			run.workers.Go(func() { run.serveSSDP(socket) })
+		}
+		return len(listeners) != 0
+	}
+	if len(interfaces) == 0 {
+		return len(run.ssdp) == 0 && add(nil)
+	}
+	changed := false
+	for _, iface := range interfaces {
+		exists := slices.ContainsFunc(run.ssdp, func(socket ssdpListener) bool { return socket.key.matches(iface) })
+		if !exists && add([]ssdpInterface{iface}) {
+			changed = true
+		}
+	}
+	return changed
 }
 
 func isAddressInUse(err error) bool {
@@ -1229,6 +1348,8 @@ func (run *receiverRun) ssdpNotifyLoop(previous <-chan struct{}) {
 		case <-run.ctx.Done():
 			return
 		case <-ticker.C:
+			_ = run.sendSSDPNotify(false)
+		case <-run.ssdpChanged:
 			_ = run.sendSSDPNotify(false)
 		}
 	}

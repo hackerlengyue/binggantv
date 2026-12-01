@@ -9,6 +9,7 @@ import (
 	"github.com/wlynxg/chardet"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 	"golang.org/x/text/encoding/unicode"
@@ -50,6 +51,18 @@ func decodeToUTF8Bytes(raw []byte) []byte {
 	}
 
 	if utf8.Valid(raw) {
+		// These stateful seven-bit encodings also pass the UTF-8 validator.
+		if bytes.Contains(raw, []byte("\x1b$B")) || bytes.Contains(raw, []byte("\x1b$@")) ||
+			bytes.Contains(raw, []byte("\x1b(I")) {
+			if out, err := japanese.ISO2022JP.NewDecoder().Bytes(raw); err == nil && !bytes.ContainsRune(out, utf8.RuneError) {
+				return out
+			}
+		}
+		if hasHZShift(raw) {
+			if out, err := simplifiedchinese.HZGB2312.NewDecoder().Bytes(raw); err == nil && !bytes.ContainsRune(out, utf8.RuneError) {
+				return out
+			}
+		}
 		return raw
 	}
 	if mostlyUTF8Multibyte(raw) {
@@ -102,6 +115,42 @@ func decodeToUTF8Bytes(raw []byte) []byte {
 		}
 	}
 	return bytes.ToValidUTF8(raw, nil)
+}
+
+// hasHZShift looks for a nonempty GB2312 shift, skipping escaped tildes.
+func hasHZShift(raw []byte) bool {
+	if !bytes.Contains(raw, []byte("~{")) || !bytes.Contains(raw, []byte("~}")) ||
+		bytes.IndexFunc(raw, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0 {
+		return false
+	}
+	inShift, hasPair := false, false
+	for len(raw) >= 2 {
+		if !inShift {
+			start := bytes.IndexByte(raw, '~')
+			if start == -1 || start+1 == len(raw) {
+				return false
+			}
+			inShift = raw[start+1] == '{'
+			raw = raw[start+2:]
+			continue
+		}
+		first, second := raw[0], raw[1]
+		raw = raw[2:]
+		switch {
+		case first == '~' && second == '}':
+			if hasPair {
+				return true
+			}
+			inShift = false
+		case first == '~' && (second == '\n' || second == '~'):
+			// Line continuation and escaped tildes do not encode a GB pair.
+		case first >= 0x21 && first < 0x7e && second >= 0x21 && second <= 0x7e:
+			hasPair = true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // Short GBK names can be too sparse for the detector. Look for at least two

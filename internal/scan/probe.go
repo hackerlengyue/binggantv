@@ -550,7 +550,7 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 	cmd.Stderr = &diagnostic
 	cmd.Stdout = &output
 	started := time.Now()
-	err := winproc.RunInKillOnCloseJob(cmd)
+	err := winproc.RunInProcessGroup(cmd)
 	meta := ProbeMetadata{Latency: time.Since(started)}
 	if output.truncated {
 		return meta, errFFprobeOutputLimit

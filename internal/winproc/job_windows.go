@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -103,19 +102,19 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		close(startDone)
 		return nil, err
 	}
-	var assignErr error
+	var setupErr error
 	handleErr := cmd.Process.WithHandle(func(handle uintptr) {
-		assignErr = windows.AssignProcessToJobObject(job, windows.Handle(handle))
-	})
-	err = errors.Join(handleErr, assignErr)
-	if err == nil || !required {
-		if err != nil {
+		process := windows.Handle(handle)
+		if err := windows.AssignProcessToJobObject(job, process); err != nil {
+			if required {
+				setupErr = fmt.Errorf("assign subprocess to job: %w", err)
+				return
+			}
 			release() // host policy may forbid nesting
 		}
-		err = resumeHelperThreads(uint32(cmd.Process.Pid))
-	} else {
-		err = fmt.Errorf("assign subprocess to job: %w", err)
-	}
+		setupErr = resumeHelperThread(process)
+	})
+	err = errors.Join(handleErr, setupErr)
 	if err != nil {
 		release()
 		killErr := cmd.Process.Kill()
@@ -129,69 +128,38 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 	return release, nil
 }
 
-// os/exec closes CreateProcess's primary thread handle, so locate the
-// suspended thread by owner PID and a positive suspend count.
-func resumeHelperThreads(pid uint32) error {
-	openThread := func(id uint32) (threadHandle, error) { return openSuspendedThread(pid, id) }
-	var resumeErr error
-	for attempt := 0; attempt < 50; attempt++ {
-		threadIDs, err := snapshotProcessThreads(pid)
-		if err != nil {
-			return fmt.Errorf("find suspended subprocess thread: %w", err)
+var ntGetNextThread = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtGetNextThread")
+
+// os/exec closes the initial thread handle returned by CreateProcess. Query
+// the still-suspended child directly through its process handle. A running
+// injected thread may also be present, so look for the startup suspend count.
+func resumeHelperThread(process windows.Handle) error {
+	if err := ntGetNextThread.Find(); err != nil {
+		return fmt.Errorf("locate subprocess thread API: %w", err)
+	}
+	var thread windows.Handle
+	for {
+		var next windows.Handle
+		var pin runtime.Pinner
+		pin.Pin(&next)
+		result, _, _ := ntGetNextThread.Call(uintptr(process), uintptr(thread),
+			uintptr(windows.THREAD_SUSPEND_RESUME), 0, 0, uintptr(unsafe.Pointer(&next)))
+		pin.Unpin()
+		if thread != 0 {
+			_ = windows.CloseHandle(thread)
 		}
-		if _, resumeErr = resumeSuspendedThreads(threadIDs, openThread); resumeErr == nil {
+		status := windows.NTStatus(result)
+		if status == windows.STATUS_NO_MORE_ENTRIES {
+			return errors.New("subprocess startup suspension not found")
+		}
+		if status != 0 {
+			return fmt.Errorf("find suspended subprocess thread: %w", status)
+		}
+		thread = next
+		previous, err := windows.ResumeThread(thread)
+		if err == nil && previous > 0 {
+			_ = windows.CloseHandle(thread)
 			return nil
 		}
-		time.Sleep(time.Millisecond)
 	}
-	return fmt.Errorf("resume subprocess %d: %w", pid, resumeErr)
 }
-
-// snapshotProcessThreads lists every thread Toolhelp32 reports for pid, in
-// snapshot order.
-func snapshotProcessThreads(pid uint32) ([]uint32, error) {
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer windows.CloseHandle(snapshot)
-	var threadIDs []uint32
-	entry := windows.ThreadEntry32{Size: uint32(unsafe.Sizeof(windows.ThreadEntry32{}))}
-	const ownerFieldEnd = uint32(unsafe.Offsetof(entry.OwnerProcessID) + unsafe.Sizeof(entry.OwnerProcessID))
-	for err = windows.Thread32First(snapshot, &entry); err == nil; err = windows.Thread32Next(snapshot, &entry) {
-		if entry.Size >= ownerFieldEnd && entry.OwnerProcessID == pid {
-			threadIDs = append(threadIDs, entry.ThreadID)
-		}
-		entry.Size = uint32(unsafe.Sizeof(entry))
-	}
-	if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return threadIDs, nil
-	}
-	return nil, err
-}
-
-// winThread is a thread of the subprocess opened for resuming.
-type winThread struct{ handle windows.Handle }
-
-var getProcessIDOfThread = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIdOfThread")
-
-func openSuspendedThread(pid, threadID uint32) (threadHandle, error) {
-	thread, err := windows.OpenThread(windows.THREAD_SUSPEND_RESUME|windows.THREAD_QUERY_LIMITED_INFORMATION, false, threadID)
-	if err != nil {
-		return nil, err
-	}
-	// The thread could have exited and its ID been recycled since the snapshot.
-	owner, _, ownerErr := getProcessIDOfThread.Call(uintptr(thread))
-	if uint32(owner) != pid || owner == 0 {
-		_ = windows.CloseHandle(thread)
-		if owner == 0 {
-			return nil, fmt.Errorf("query owner of thread %d: %w", threadID, ownerErr)
-		}
-		return nil, fmt.Errorf("thread %d belongs to process %d", threadID, owner)
-	}
-	return winThread{handle: thread}, nil
-}
-
-func (t winThread) Resume() (uint32, error) { return windows.ResumeThread(t.handle) }
-
-func (t winThread) Close() { _ = windows.CloseHandle(t.handle) }

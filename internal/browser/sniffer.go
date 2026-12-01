@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"binggantv/internal/model"
+
 	"github.com/MoeForge/moego/json"
 	"golang.org/x/net/idna"
 )
@@ -22,6 +24,9 @@ const MaxTabs = 8
 // MaxStreamsPerTab bounds how many candidate streams one tab keeps, so a long-running player
 // page that rotates segment URLs cannot grow the collector without limit.
 const MaxStreamsPerTab = 64
+
+// The preload keeps at most 128 iframe identities, plus the top document.
+const maxStreamFrameOwners = 129
 
 // SnifferDrainPayloadLimit is the largest raw drain response Go will parse.
 const SnifferDrainPayloadLimit = 512 << 10
@@ -164,6 +169,12 @@ func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 		return scheme, StreamPrimary, true
 	}
 
+	if mime == "text/html" || mime == "application/xhtml+xml" {
+		if isAd {
+			return "", StreamAd, false
+		}
+		return "", "", false
+	}
 	format := streamExtFormat[pathExtension(u.Path)]
 	if format == "" && mimeIsMedia {
 		format = mimeFormat
@@ -287,6 +298,7 @@ type StreamCollector struct {
 	mu      sync.Mutex
 	streams []SniffedStream
 	keys    []string
+	owners  [][]SniffedStream // latest observation per frame, parallel to streams
 	index   map[string]int
 	blocked map[streamCaptureKey]struct{}
 }
@@ -351,6 +363,7 @@ func (c *StreamCollector) removeStream(victim int) {
 	delete(c.index, c.keys[victim])
 	c.streams = slices.Delete(c.streams, victim, victim+1)
 	c.keys = slices.Delete(c.keys, victim, victim+1)
+	c.owners = slices.Delete(c.owners, victim, victim+1)
 	for i := victim; i < len(c.keys); i++ {
 		c.index[c.keys[i]] = i
 	}
@@ -389,7 +402,7 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	// canonicalization before it can match an existing entry.
 	c.mu.Lock()
 	if idx, exists := c.index[rawURL]; !s.suppressed && companionKey == "" && len(c.blocked) == 0 && exists && c.streams[idx].URL == rawURL {
-		changed := mergeSniffedStream(&c.streams[idx], s)
+		changed := c.mergeCapture(idx, s)
 		c.mu.Unlock()
 		return changed
 	}
@@ -412,7 +425,7 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	removed := companionKey != "" && companionKey != key &&
 		c.blockStream(streamCaptureKey{companionKey, s.frame, s.frameEpoch})
 	if idx, exists := c.index[key]; exists {
-		return mergeSniffedStream(&c.streams[idx], s) || removed
+		return c.mergeCapture(idx, s) || removed
 	}
 	if len(c.streams) >= MaxStreamsPerTab && !c.evictLowerPriority(s) {
 		return removed
@@ -420,7 +433,56 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	c.index[key] = len(c.streams)
 	c.streams = append(c.streams, s)
 	c.keys = append(c.keys, key)
+	c.owners = append(c.owners, []SniffedStream{s})
 	return true
+}
+
+// mergeCapture keeps per-frame playback context for when the selected frame
+// navigates away. A newer epoch replaces the old owner of that frame.
+func (c *StreamCollector) mergeCapture(idx int, incoming SniffedStream) bool {
+	owners := c.owners[idx]
+	for i := range owners {
+		owner := &owners[i]
+		if owner.frame != incoming.frame {
+			continue
+		}
+		if owner.frameEpoch > incoming.frameEpoch {
+			return false
+		}
+		if owner.frameEpoch < incoming.frameEpoch {
+			*owner = incoming
+		} else {
+			mergeSniffedStream(owner, incoming)
+		}
+		return mergeSniffedStream(&c.streams[idx], incoming)
+	}
+	if len(owners) == maxStreamFrameOwners {
+		// Keep the top document and replace the oldest known iframe. This
+		// also bounds captures left behind by discarded preload frame IDs.
+		oldest := 0
+		if owners[0].frame == "" {
+			oldest = 1
+		}
+		owners = append(slices.Delete(owners, oldest, oldest+1), incoming)
+		c.owners[idx] = owners
+		before := c.streams[idx]
+		c.streams[idx] = chooseStreamOwner(owners)
+		return c.streams[idx] != before
+	}
+	c.owners[idx] = append(owners, incoming)
+	return mergeSniffedStream(&c.streams[idx], incoming)
+}
+
+func sameStreamOwner(a, b SniffedStream) bool {
+	return a.frame == b.frame && a.frameEpoch == b.frameEpoch
+}
+
+func chooseStreamOwner(owners []SniffedStream) SniffedStream {
+	stream := owners[0]
+	for _, owner := range owners[1:] {
+		mergeSniffedStream(&stream, owner)
+	}
+	return stream
 }
 
 // blockStream retires a known ad or companion URL for its owning route.
@@ -431,10 +493,19 @@ func (c *StreamCollector) blockStream(key streamCaptureKey) bool {
 	if len(c.blocked) < 512 {
 		c.blocked[key] = struct{}{}
 	}
-	if idx, exists := c.index[key.url]; exists &&
-		c.streams[idx].frame == key.frame && c.streams[idx].frameEpoch == key.epoch {
-		c.removeStream(idx)
-		return true
+	if idx, exists := c.index[key.url]; exists {
+		c.owners[idx] = slices.DeleteFunc(c.owners[idx], func(owner SniffedStream) bool {
+			return owner.frame == key.frame && owner.frameEpoch == key.epoch
+		})
+		if len(c.owners[idx]) == 0 {
+			c.removeStream(idx)
+			return true
+		}
+		stream := &c.streams[idx]
+		if stream.frame == key.frame && stream.frameEpoch == key.epoch {
+			*stream = chooseStreamOwner(c.owners[idx])
+			return true
+		}
 	}
 	return false
 }
@@ -550,6 +621,7 @@ func (c *StreamCollector) Clear() {
 	defer c.mu.Unlock()
 	c.streams = nil
 	c.keys = nil
+	c.owners = nil
 	c.index = make(map[string]int)
 	c.blocked = nil
 }
@@ -567,20 +639,32 @@ func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 		}
 	}
 	before := len(c.streams)
+	changed := false
 	keptStreams := c.streams[:0]
 	keptKeys := c.keys[:0]
+	keptOwners := c.owners[:0]
 	for i, stream := range c.streams {
-		if stream.frame != "" && epochs[stream.frame] > stream.frameEpoch {
+		owners := slices.DeleteFunc(c.owners[i], func(owner SniffedStream) bool {
+			return owner.frame != "" && epochs[owner.frame] > owner.frameEpoch
+		})
+		if len(owners) == 0 {
 			continue
+		}
+		if !slices.ContainsFunc(owners, func(owner SniffedStream) bool { return sameStreamOwner(owner, stream) }) {
+			stream = chooseStreamOwner(owners)
+			changed = true
 		}
 		keptStreams = append(keptStreams, stream)
 		keptKeys = append(keptKeys, c.keys[i])
+		keptOwners = append(keptOwners, owners)
 	}
+	c.owners = keptOwners
 	if len(keptStreams) == before {
-		return false
+		return changed
 	}
 	clear(c.streams[len(keptStreams):])
 	clear(c.keys[len(keptKeys):])
+	clear(c.owners[len(keptOwners):before])
 	c.streams, c.keys = keptStreams, keptKeys
 	// Stream order survives, so the index rebuilds in one pass over the stored keys: no URL is
 	// re-normalized and keys, streams and index stay aligned.
@@ -610,15 +694,7 @@ func canonicalStreamKey(raw string) string {
 	if err != nil {
 		return raw
 	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Host)
-	switch {
-	case u.Scheme == "http" && strings.HasSuffix(host, ":80"):
-		host = strings.TrimSuffix(host, ":80")
-	case u.Scheme == "https" && strings.HasSuffix(host, ":443"):
-		host = strings.TrimSuffix(host, ":443")
-	}
-	u.Host = host
+	model.NormalizeURLSchemeHost(u)
 	return u.String()
 }
 
@@ -1289,11 +1365,17 @@ func SniffTargetAllowed(pageURL, streamURL string) bool {
 // with pageURL as a fallback. Non-media and tracking-only entries are dropped, and
 // duplicate URLs are emitted once (a primary classification wins over a backup one).
 func ParseSniffedJSON(rawJSON, pageURL, pageTitle, userAgent string) []SniffedStream {
-	return ParseSnifferDrain(rawJSON).Streams(pageURL, pageTitle, userAgent)
+	return ParseSnifferDrain(rawJSON).streams(pageURL, pageTitle, userAgent, false)
 }
 
-// Streams classifies the drain's media captures using the given fallback request context.
+// Streams classifies the drain's media captures using the given fallback
+// request context. Keep one observation per URL and frame route so the
+// collector can retire each owner independently.
 func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []SniffedStream {
+	return drain.streams(pageURL, pageTitle, userAgent, true)
+}
+
+func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame bool) []SniffedStream {
 	out := make([]SniffedStream, 0, len(drain.items))
 	pageURL = strings.TrimSpace(stripControlBytes(pageURL))
 	pageTitle = strings.TrimSpace(stripControlBytes(pageTitle))
@@ -1301,7 +1383,7 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 	base, baseErr := url.Parse(pageURL)
 	pageOrigin, _ := webOrigin(pageURL)
 	now := time.Now()
-	seen := make(map[string]int, len(drain.items))
+	seen := make(map[streamCaptureKey]int, len(drain.items))
 	for _, item := range drain.items {
 		if (item.TopFrame && drain.Page.Href != "" && item.Epoch != drain.Page.Epoch) ||
 			(item.Frame != "" && drain.FrameEpochs[item.Frame] > item.Epoch) {
@@ -1409,7 +1491,10 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 			out = append(out, stream)
 			continue
 		}
-		key := normalizeStreamKey(rawURL)
+		key := streamCaptureKey{url: normalizeStreamKey(rawURL)}
+		if perFrame {
+			key.frame, key.epoch = item.Frame, item.Epoch
+		}
 		if idx, dup := seen[key]; dup {
 			mergeSniffedStream(&out[idx], stream)
 			continue

@@ -450,7 +450,22 @@ func vacateASRPathLocked(path string) (string, bool) {
 	if err := asrRenameFn(clean, reapPath); err != nil {
 		return "", false
 	}
+	asrActiveTempPaths[reapPath]++
 	return reapPath, true
+}
+
+func isASRReapDirName(name string) bool {
+	value, ok := strings.CutPrefix(name, asrReapPrefix)
+	if !ok {
+		return false
+	}
+	pid, seq, ok := strings.Cut(value, "-")
+	if !ok {
+		return false
+	}
+	p, pidErr := strconv.ParseUint(pid, 10, 32)
+	s, seqErr := strconv.ParseUint(seq, 10, 64)
+	return pidErr == nil && seqErr == nil && p > 0 && s > 0
 }
 
 // reapASRDir removes a directory previously vacated by vacateASRPathLocked. It
@@ -464,6 +479,9 @@ func reapASRDir(dir string) {
 	if pathExistsLstat(dir) {
 		_ = writeTombstoneFile(filepath.Join(dir, asrDeletePendingMarker))
 	}
+	asrDirMu.Lock()
+	delete(asrActiveTempPaths, dir)
+	asrDirMu.Unlock()
 }
 
 func isStaleASRStageDir(dir string) bool {
@@ -644,9 +662,8 @@ func asrStageSweepDue(modelDir string) bool {
 	return true
 }
 
-// CleanupStaleASRTempDirs sweeps leftover .tmp-asr-stage-* staging directories,
-// *.active.tmp-* pointer temp files, and any unpinned model directories or
-// files marked with a .kankan-delete-pending tombstone.
+// CleanupStaleASRTempDirs sweeps stale staging directories, abandoned reap
+// directories, pointer temp files and unpinned deletion tombstones.
 func CleanupStaleASRTempDirs(modelsDir string) {
 	cleanupStaleASRTempDirs(modelsDir, true)
 }
@@ -675,7 +692,7 @@ func (p *asrCleanupPlan) markLocked(path string) {
 }
 
 func (p *asrCleanupPlan) run() {
-	if p == nil || len(p.marked) == 0 {
+	if p == nil || len(p.marked)+len(p.reap) == 0 {
 		return
 	}
 	for _, cand := range p.stages {
@@ -756,6 +773,11 @@ func collectStaleASRTempDirsLocked(modelsDir string, sweepStages bool) *asrClean
 			}
 			continue
 		}
+		if isASRReapDirName(name) && info.IsDir() {
+			asrActiveTempPaths[cand]++
+			plan.reap = append(plan.reap, cand)
+			continue
+		}
 		if isValidActivePointerTempName(name) {
 			if info.Mode().IsRegular() {
 				_ = asrRemoveFn(cand)
@@ -798,7 +820,6 @@ func collectStaleASRTempDirsLocked(modelsDir string, sweepStages bool) *asrClean
 				// model at this exact path afterwards can never be caught by
 				// the background deletion, which now targets a private name.
 				if reapPath, ok := vacateASRPathLocked(cand); ok {
-					plan.markLocked(reapPath)
 					plan.reap = append(plan.reap, reapPath)
 					delete(asrDeferredCleanup, cand)
 					continue
@@ -1613,13 +1634,13 @@ func readASRCompleteSizes(dir string) map[string]int64 {
 
 func weightFileMatches(sizes map[string]int64, path string) bool {
 	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() < minVerifiedModelWeightBytes {
 		return false
 	}
 	if recorded, ok := sizes[filepath.Base(path)]; ok {
 		return info.Size() == recorded
 	}
-	return info.Size() >= minVerifiedModelWeightBytes
+	return true
 }
 
 func regularWeightFile(dir, path string) bool {
@@ -2333,7 +2354,7 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("下载模型失败：HTTP %d", resp.StatusCode)
 	}
 
@@ -2899,7 +2920,7 @@ func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir str
 		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("下载模型文件 %s 失败：HTTP %d", name, resp.StatusCode)
 	}
 	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
@@ -2930,6 +2951,13 @@ func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir str
 	if written > maxASRModelFileBytes {
 		_ = os.Remove(dest)
 		return 0, fmt.Errorf("模型文件 %s 超出大小限制", name)
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".onnx", ".bin", ".pt":
+		if written < minVerifiedModelWeightBytes {
+			_ = os.Remove(dest)
+			return 0, fmt.Errorf("模型权重文件 %s 不完整：收到 %d 字节，至少需要 %d 字节", name, written, minVerifiedModelWeightBytes)
+		}
 	}
 	if file.Size > 0 && written != file.Size {
 		_ = os.Remove(dest)

@@ -163,3 +163,35 @@ func TestRunInJobDrainsInheritedOutput(t *testing.T) {
 		t.Fatalf("root output %q, wait error %v", output.String(), err)
 	}
 }
+
+func TestResumeHelperThreadUsesSuspendedChildHandle(t *testing.T) {
+	path := SystemToolPath("cmd.exe")
+	application, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{path, "/d", "/c", "exit 37"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info windows.ProcessInformation
+	startup := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	err = windows.CreateProcess(application, args, nil, nil, false, windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW, nil, nil, &startup, &info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mirror os/exec by closing the primary-thread handle before resuming.
+	_ = windows.CloseHandle(info.Thread)
+	defer windows.CloseHandle(info.Process)
+	defer windows.TerminateProcess(info.Process, 1)
+	if err := resumeHelperThread(info.Process); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := windows.WaitForSingleObject(info.Process, 5000); err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Fatalf("resumed child did not exit: wait status %d, error %v", status, err)
+	}
+	var exitCode uint32
+	if err := windows.GetExitCodeProcess(info.Process, &exitCode); err != nil || exitCode != 37 {
+		t.Fatalf("resumed child exit code %d, error %v", exitCode, err)
+	}
+}

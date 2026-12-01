@@ -215,9 +215,6 @@ func ImportLocalFile(filePath, title string) (*model.Config, error) {
 	if err != nil {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: err.Error(), Err: err}
 	}
-	if isHLSSingleStreamPlaylist(raw) {
-		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "所选文件为单个 HLS 流而非频道列表"}
-	}
 	if strings.TrimSpace(title) == "" {
 		base := filepath.Base(filePath)
 		title = strings.TrimSuffix(base, filepath.Ext(base))
@@ -231,6 +228,9 @@ func ImportLocalBytes(title string, raw []byte) (*model.Config, error) {
 }
 
 func importLocalPlaylist(title string, raw []byte, base *url.URL) (*model.Config, error) {
+	if isHLSSingleStreamPlaylist(raw) {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "所选文件为单个 HLS 流而非频道列表"}
+	}
 	res, err := m3u.ParseBytesWithBase(raw, base)
 	if err != nil {
 		return nil, err
@@ -305,6 +305,9 @@ func AddSingleChannel(cfg *model.Config, ch model.Channel) error {
 func AddBatchChannels(cfg *model.Config, snippet string) (int, error) {
 	if cfg == nil {
 		return 0, &model.SourceError{Kind: model.ErrKindValidation, Detail: "配置为空"}
+	}
+	if isHLSSingleStreamPlaylist([]byte(snippet)) {
+		return 0, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "输入内容为单个 HLS 流而非频道列表"}
 	}
 	res, err := m3u.ParseString(snippet)
 	if err != nil {

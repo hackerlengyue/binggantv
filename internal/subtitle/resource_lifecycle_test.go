@@ -129,7 +129,7 @@ func TestShortIDModelUpdatePublishesNewWeights(t *testing.T) {
 		{RelativePath: model.id + "/model.int8.onnx", URL: "https://models.example/weights"},
 	}}
 	for i, rootName := range []string{model.id, model.id, model.directory, model.id} {
-		payload = fmt.Sprintf("revision-%d", i)
+		payload = fmt.Sprintf("revision-%d", i) + strings.Repeat("w", int(minVerifiedModelWeightBytes))
 		spec.Files[0].RelativePath = rootName + "/tokens.txt"
 		spec.Files[1].RelativePath = rootName + "/model.int8.onnx"
 		if _, err := DownloadASRModel(t.Context(), client, spec, dir); err != nil {
@@ -314,7 +314,7 @@ func TestDuplicateModelFileKeepsPreviousInstallation(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &http.Client{Transport: providerTestTransport(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("replacement"))}, nil
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(strings.Repeat("w", int(minVerifiedModelWeightBytes))))}, nil
 	})}
 	file := ASRDownloadFile{RelativePath: name, URL: "https://models.example/weights"}
 	spec := ASRModelSpec{ID: "custom", Files: []ASRDownloadFile{file, file}}

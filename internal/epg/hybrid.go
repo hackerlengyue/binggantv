@@ -24,7 +24,7 @@ type HybridScanner struct {
 	IDAttr, StartAttr, StopAttr, ChannelAttr string
 }
 
-// Parse scans a plain or gzip-compressed feed using this scanner's tag names.
+// Parse scans a plain, gzip or XZ feed using this scanner's tag names.
 // The whole decompressed feed is captured before scanning, so the capture is
 // capped at maxHybridScanBytes: a hostile gzip bomb is rejected instead of
 // being expanded into hundreds of MiB of heap.
