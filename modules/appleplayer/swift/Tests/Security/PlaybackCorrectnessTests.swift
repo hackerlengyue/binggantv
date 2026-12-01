@@ -24,12 +24,22 @@ private final class SourceProbe: MEPlayerDelegate {
     private var finished = false
     private var failure: NSError?
     private var adaptations = 0
+    private let openGate: DispatchSemaphore?
     var isOpen: Bool { lock.withLock { opened } }
     var isFinished: Bool { lock.withLock { finished } }
     var error: NSError? { lock.withLock { failure } }
     var bitrateChanges: Int { lock.withLock { adaptations } }
 
-    func sourceDidOpened(_ item: MEPlayerItem) { lock.withLock { opened = true } }
+    init(holdOpen: Bool = false) {
+        openGate = holdOpen ? DispatchSemaphore(value: 0) : nil
+    }
+
+    func releaseOpen() { openGate?.signal() }
+
+    func sourceDidOpened(_ item: MEPlayerItem) {
+        lock.withLock { opened = true }
+        _ = openGate?.wait(timeout: .now() + 30)
+    }
     func sourceDidFinished(_: MEPlayerItem) { lock.withLock { finished = true } }
     func sourceDidFailed(_: MEPlayerItem, error: NSError) { lock.withLock { failure = error } }
     func sourceDidChange(_: MEPlayerItem, loadingState: LoadingState) {}
@@ -338,10 +348,13 @@ struct PlaybackCorrectnessTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let item = MEPlayerItem(url: try makeWave34HLSFixture(in: directory), options: options)
         defer { item.shutdown() }
-        let probe = SourceProbe()
+        let probe = SourceProbe(holdOpen: true)
+        defer { probe.releaseOpen() }
         item.delegate = probe
         item.prepareToPlay()
         try await eventually { probe.isOpen }
+        // Hold demux before EOF while avoiding a seek queued behind sourceDidOpened.
+        options.isLiveStream = true
         let audio = item.assetTracks.filter { $0.mediaType == .audio }
         let manual = try #require(audio.first(where: { !$0.isEnabled }))
         #expect(item.select(track: manual))
