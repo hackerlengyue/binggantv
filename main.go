@@ -2048,18 +2048,30 @@ func (a *app) beginStoreWrite() bool {
 	return true
 }
 
-// runStoreMutation keeps SQLite work inside the shutdown write barrier and
-// publishes its completion on the UI dispatcher.
+// runStoreMutation tracks SQLite work for shutdown and serializes it against
+// backup restore. Only the store epoch that started the mutation may publish it.
 func (a *app) runStoreMutation(work func(*store.Store) func()) {
+	epoch := a.storeEpoch.Load()
 	st := a.store
 	if !a.beginStoreWrite() {
 		return
 	}
 	run := func() {
 		var complete func()
-		func() { defer a.endStoreWrite(); complete = work(st) }()
+		func() {
+			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() == epoch {
+				complete = work(st)
+			}
+		}()
 		if complete != nil && !a.isShuttingDown() {
-			a.dispatch(complete)
+			a.dispatch(func() {
+				if a.storeEpoch.Load() == epoch {
+					complete()
+				}
+			})
 		}
 	}
 	if a.hasDispatcher() {
@@ -4525,8 +4537,6 @@ func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDelet
 		removed[id] = true
 	}
 	a.runStoreMutation(func(st *store.Store) func() {
-		a.storeRestoreMu.RLock()
-		defer a.storeRestoreMu.RUnlock()
 		if a.storeEpoch.Load() != storeEpoch {
 			return nil
 		}
@@ -4558,9 +4568,6 @@ func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDelet
 			}
 		}
 		return func() {
-			if a.storeEpoch.Load() != storeEpoch {
-				return
-			}
 			if err != nil {
 				a.setNotice(a.locText("删除配置失败：")+err.Error(), true)
 				return

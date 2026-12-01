@@ -5050,6 +5050,9 @@ func (a *app) rejectDeepLinkPlayURL() {
 
 // handleDeepLink handles aptv:// and kankan:// URLs (APTV Ch. 4.10).
 func (a *app) handleDeepLink(rawURL string) {
+	if a.isShuttingDown() {
+		return
+	}
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
 		// The parser can reject the target before returning a play action.
@@ -5090,12 +5093,12 @@ func (a *app) handleDeepLink(rawURL string) {
 		}
 		name := dl.Title
 		if name == "" {
-			name = "深链播放"
+			name = a.locText("深链播放")
 		}
 		ch := model.Channel{
 			model.KeyName:          name,
 			model.KeyURL:           dl.URL,
-			model.KeyGroupTitle:    "快速播放",
+			model.KeyGroupTitle:    a.locText("快速播放"),
 			model.KeyHTTPUserAgent: ua,
 			model.KeyHTTPReferrer:  referer,
 			model.KeyHTTPHeader:    headerBlock,
@@ -5112,25 +5115,35 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.focusMainWindow()
 	a.stopLANUploadServer()
 	a.closeAddChannelModal()
-	a.editCfgModalOpen = false
 	a.deleteConfirmOpen = false
-	a.editChModalOpen = false
+	a.deleteConfirmTarget = configDeleteTarget{}
+	a.deleteConfirmCfgTitle = ""
+	if a.editChModalOpen {
+		a.editChModalOpen = false
+		a.bumpEditChannelModalGen()
+	}
+	a.clearModalWrites(modalWriteEditChannel)
+	a.clearFavoriteEditSnapshot()
 	a.detailChModalOpen = false
 	a.catModalOpen = false
+	a.catRenameOrig, a.catRenameNew, a.catModalError = "", "", ""
 	a.batchMoveModalOpen = false
+	a.batchMoveGroup = ""
 	a.configsBatchDeleteOpen = false
 	a.configsBatchDeleteIDs = nil
+	a.configsBatchDeleteTargets = nil
 	a.guideModalOpen = false
 	a.channelMenuOpenKey = ""
 	a.batchSelectMode = false
 	a.clearBatchSelection()
 	extra := a.pagesExtra()
-	extra.batchDeleteConfirmOpen = false
-	extra.batchDeleteIDs = nil
+	a.clearBatchDeleteConfirm(extra)
 	extra.catDeleteConfirmName = ""
-	a.activeTab = "configs"
-	// Opening the form only copies values. Its Detect and Submit actions
-	// start requests after the user acts on the prefilled address.
+	if a.settings.showConfigTab {
+		a.activeTab = "configs"
+	}
+	// openAddConfigModal resets the previous config form's transient state.
+	// Detect and Submit start requests after the user acts on the prefilled address.
 	switch dl.Type {
 	case model.ConfigTypeBlank:
 		// A blank config needs no source URL, so the Remote Subscription tab the default

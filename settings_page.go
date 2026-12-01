@@ -2362,6 +2362,8 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	}
 	a.stopLANUploadServer()
 	clear(a.localPlaylistImports)
+	a.browserCreatingConfig = false
+	a.browserPendingAdds = nil
 	if mode == store.BackupRestoreReplace {
 		a.settings = defaultUISettings()
 		a.sidebarWidth = a.resetWidth()
@@ -2392,6 +2394,15 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.player.channel = nil
 		a.player.playlist = nil
 	}
+	if mode == store.BackupRestoreReplace {
+		a.clearSplitSlots()
+	} else if s, ok := a.lookupSplitState(); ok {
+		for i := range s.slots {
+			if id := s.slots[i].configID; id != "" && a.findConfigByID(id) == nil {
+				a.closeSplitSlot(i)
+			}
+		}
+	}
 	// Named proxies can change even when the managed global route stays the same.
 	a.closePooledProxyClients(false)
 	validProxyIDs := make(map[string]struct{}, len(a.userProxies))
@@ -2409,6 +2420,10 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	}
 	if v, ok := browserStates.Load(a); ok {
 		if st, ok := v.(*browserWindowState); ok && st != nil {
+			// A bookmark mutation from the previous store epoch no longer completes.
+			st.mu.Lock()
+			st.bookmarkWriting = false
+			st.mu.Unlock()
 			a.refreshBrowserBookmarks(st)
 		}
 	}
