@@ -460,11 +460,20 @@ type quickPlayHistoryWrite struct {
 	key     string
 	value   string
 	failure string
+	epoch   uint64
+}
+
+type quickPlayHistoryQueue struct {
+	pending []*quickPlayHistoryWrite
+	// A failed write stays current until its UI callback runs or a newer
+	// snapshot of the same history replaces it.
+	latest  map[string]*quickPlayHistoryWrite
+	running bool
 }
 
 var (
 	quickPlayHistoryMu     sync.Mutex
-	quickPlayHistoryWrites = make(map[*app][]quickPlayHistoryWrite)
+	quickPlayHistoryWrites = make(map[*app]*quickPlayHistoryQueue)
 )
 
 func (a *app) saveQuickPlayHistory(failure string) error {
@@ -485,6 +494,7 @@ func (a *app) saveLocalVideoHistory(failure string) error {
 // at most one pending snapshot per key so newer actions supersede queued saves.
 func (a *app) queueQuickPlayHistory(key string, history any, failure string) error {
 	st := a.store
+	epoch := a.storeEpoch.Load()
 	data, err := json.Marshal(history)
 	if err != nil {
 		return err
@@ -492,43 +502,107 @@ func (a *app) queueQuickPlayHistory(key string, history any, failure string) err
 	if !a.beginStoreWrite() {
 		return errors.New("store is closing")
 	}
+	write := &quickPlayHistoryWrite{key: key, value: string(data), failure: failure, epoch: epoch}
 	quickPlayHistoryMu.Lock()
-	pending, running := quickPlayHistoryWrites[a]
-	idx := slices.IndexFunc(pending, func(w quickPlayHistoryWrite) bool { return w.key == key })
-	if idx >= 0 {
-		pending = slices.Delete(pending, idx, idx+1)
+	queue := quickPlayHistoryWrites[a]
+	if queue == nil {
+		queue = &quickPlayHistoryQueue{latest: make(map[string]*quickPlayHistoryWrite)}
+		quickPlayHistoryWrites[a] = queue
 	}
-	quickPlayHistoryWrites[a] = append(pending, quickPlayHistoryWrite{key: key, value: string(data), failure: failure})
+	idx := slices.IndexFunc(queue.pending, func(w *quickPlayHistoryWrite) bool { return w.key == key })
+	if idx >= 0 {
+		queue.pending = slices.Delete(queue.pending, idx, idx+1)
+	}
+	queue.pending = append(queue.pending, write)
+	queue.latest[key] = write
+	start := !queue.running
+	queue.running = true
 	quickPlayHistoryMu.Unlock()
 	if idx >= 0 {
 		a.endStoreWrite()
 	}
-	if !running {
-		go a.drainQuickPlayHistory(st)
+	if start {
+		go a.drainQuickPlayHistory(st, queue)
 	}
 	return nil
 }
 
-func (a *app) drainQuickPlayHistory(st *store.Store) {
+func (a *app) drainQuickPlayHistory(st *store.Store, queue *quickPlayHistoryQueue) {
 	for {
 		quickPlayHistoryMu.Lock()
-		pending := quickPlayHistoryWrites[a]
-		if len(pending) == 0 {
-			delete(quickPlayHistoryWrites, a)
+		if len(queue.pending) == 0 {
+			queue.running = false
+			if len(queue.latest) == 0 {
+				delete(quickPlayHistoryWrites, a)
+			}
 			quickPlayHistoryMu.Unlock()
 			return
 		}
-		write := pending[0]
-		pending[0] = quickPlayHistoryWrite{}
-		quickPlayHistoryWrites[a] = pending[1:]
+		write := queue.pending[0]
+		queue.pending[0] = nil
+		queue.pending = queue.pending[1:]
 		quickPlayHistoryMu.Unlock()
 
-		if err := st.SetSetting(write.key, write.value); err != nil && write.failure != "" {
+		reconcile := a.writeQuickPlayHistory(st, write)
+		if reconcile == nil {
+			a.finishQuickPlayHistoryWrite(queue, write)
+		} else {
 			a.dispatchTo(winScopeQuick, func() {
-				a.setNotice(write.failure+err.Error(), true)
+				if a.finishQuickPlayHistoryWrite(queue, write) && a.storeEpoch.Load() == write.epoch && !a.isShuttingDown() {
+					reconcile()
+				}
 			})
 		}
 		a.endStoreWrite()
+	}
+}
+
+func (a *app) finishQuickPlayHistoryWrite(queue *quickPlayHistoryQueue, write *quickPlayHistoryWrite) bool {
+	quickPlayHistoryMu.Lock()
+	defer quickPlayHistoryMu.Unlock()
+	if queue.latest[write.key] != write {
+		return false
+	}
+	delete(queue.latest, write.key)
+	if !queue.running && len(queue.latest) == 0 {
+		delete(quickPlayHistoryWrites, a)
+	}
+	return true
+}
+
+func (a *app) writeQuickPlayHistory(st *store.Store, write *quickPlayHistoryWrite) func() {
+	a.storeRestoreMu.RLock()
+	defer a.storeRestoreMu.RUnlock()
+	if a.storeEpoch.Load() != write.epoch {
+		return nil
+	}
+	err := st.SetSetting(write.key, write.value)
+	if err == nil || a.isShuttingDown() {
+		return nil
+	}
+	raw, _, readErr := st.GetSetting(write.key)
+	if strings.TrimSpace(raw) == "" {
+		raw = "null" // Missing and blank history settings both load as empty.
+	}
+	return func() {
+		if readErr == nil {
+			switch write.key {
+			case kvKeyQuickPlayHist:
+				var history []quickPlayRecord
+				if json.Unmarshal([]byte(raw), &history) == nil {
+					a.quickPlayHistory = history
+				}
+			case kvKeyLocalVideoHist:
+				var history []localVideoRecord
+				if json.Unmarshal([]byte(raw), &history) == nil {
+					a.localVideoHistory = history
+					a.pruneLocalVideoSizeCache()
+				}
+			}
+		}
+		if write.failure != "" {
+			a.setNotice(write.failure+err.Error(), true)
+		}
 	}
 }
 

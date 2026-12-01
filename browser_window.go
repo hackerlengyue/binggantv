@@ -3829,7 +3829,7 @@ func (a *app) renderBrowserHome(c *ui.Context, st *browserWindowState, tab *brow
 							Size:    theme.Small,
 						}).Clicked() {
 							st.showBookmarks = true
-							st.showSniffer = false
+							st.setShowSniffer(false)
 						}
 					})
 					a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
@@ -4263,7 +4263,9 @@ func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, 
 				})
 				return
 			}
-			ui.List(c.Key("rows"), state, len(cards)).FillWidth().Grow(1).Padding(8, 12, 8, 10).Gap(8).ItemKey(func(i int) any { return cards[i].stream.URL }).Rows(func(row ui.ListRow) { a.renderBrowserStreamCard(c, tab, row.Index, cards[row.Index], tk, lang, tr) })
+			ui.List(c.Key("rows"), state, len(cards)).FillWidth().Grow(1).Padding(8, 12, 8, 10).Gap(8).
+				ItemKey(func(i int) any { return cards[i].key }).
+				Rows(func(row ui.ListRow) { a.renderBrowserStreamCard(c, tab, row.Index, cards[row.Index], tk, lang, tr) })
 		})
 	})
 }

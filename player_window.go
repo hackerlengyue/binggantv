@@ -8002,8 +8002,12 @@ func playerCinemaActionPill(c *ui.Context, label string, primary bool) bool {
 }
 
 func playerCinemaBluePill(c *ui.Context, label string, active, disabled bool) ui.Element {
+	cursor := ui.CursorPointer
+	if disabled {
+		cursor = ui.CursorDefault
+	}
 	btn := ui.ButtonBase(c).Height(22).Padding(0, 9).Radius(11).Center().
-		Cursor(ui.CursorPointer).Label(label).Disabled(disabled)
+		Cursor(cursor).Label(label).Disabled(disabled)
 	fill := ui.RGBA(255, 255, 255, 0.10)
 	switch {
 	case disabled:
@@ -12661,10 +12665,15 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 						a.runDLNACommandAsync("投屏暂停", a.dlnaCtrl.Pause)
 					}
 					muteLabel := tr("静音")
+					muteVariant := action.Default
 					if a.player.dlnaMuted {
 						muteLabel = tr("取消静音")
+						muteVariant = action.Primary
 					}
-					if playerCinemaBluePill(c.Key("dlna-mute"), muteLabel, a.player.dlnaMuted, controlsDisabled).Clicked() {
+					if action.Button(c.Key("dlna-mute"), muteLabel, action.ButtonProps{
+						Variant: muteVariant,
+						Size:    theme.Small,
+					}).Disabled(controlsDisabled).Clicked() && !controlsDisabled {
 						nextMuted := !a.player.dlnaMuted
 						a.player.dlnaMuted = nextMuted
 						a.queueDLNAMuteAsync(nextMuted)
