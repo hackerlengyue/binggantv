@@ -297,6 +297,7 @@ func wave5LaneCMacPackager(t *testing.T, body string) *exec.Cmd {
 	}
 	cmd := exec.Command("bash", fixture)
 	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	return cmd
 }
 
@@ -312,10 +313,14 @@ while IFS= read -r -d '' item; do
 	printf '%s\n' "${item#"$frameworks/"}"
 done < <(nested_code_paths "$ROOT/Fixture.app")
 `)
-	output, err := cmd.CombinedOutput()
+	output, err := cmd.Output()
 	want := []string{"Real.framework/Versions/A/libfoo.1.dylib", "Real.framework"}
 	if err != nil || !slices.Equal(strings.Fields(string(output)), want) {
-		t.Fatalf("expected only real nested code, deepest first: %v\n%s", err, output)
+		var stderr []byte
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = ee.Stderr
+		}
+		t.Fatalf("expected only real nested code, deepest first: %v\nstdout:\n%s\nstderr:\n%s", err, output, stderr)
 	}
 }
 
