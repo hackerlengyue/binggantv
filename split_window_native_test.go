@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -32,6 +33,68 @@ func TestSplitDASHVODRelayOptions(t *testing.T) {
 	if opts.URL != ch[model.KeyFusionVideo] || opts.FusionAudioURL != ch[model.KeyFusionAudio] ||
 		opts.FusionAudioOffsetMs != 350 || !opts.IsFinite {
 		t.Fatalf("unexpected split relay options: %+v", opts)
+	}
+}
+
+func TestSplitFusionLocalAudioUsesConfigOrigin(t *testing.T) {
+	a := newTestAppWithStore(t)
+	ch := model.Channel{
+		model.KeyFusionVideo: "https://cdn.example.test/video.m4s",
+		model.KeyFusionAudio: "file:///tmp/local-audio.m4a",
+	}
+	for _, tc := range []struct {
+		name string
+		kind model.ConfigType
+	}{
+		{"remote", model.ConfigTypeRemote},
+		{"local", model.ConfigTypeLocal},
+		{"blank", model.ConfigTypeBlank},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &model.Config{ID: tc.name, Type: tc.kind}
+			opts, err := a.splitSlotStreamOptions(cfg, ch, ch.URL())
+			if tc.kind == model.ConfigTypeRemote {
+				if !errors.Is(err, errSplitLocalOrigin) {
+					t.Fatalf("remote playlist with local audio returned %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opts.URL != ch[model.KeyFusionVideo] || opts.FusionAudioURL != ch[model.KeyFusionAudio] ||
+				!opts.AllowLocalFile || !opts.IsFinite {
+				t.Fatalf("local audio did not carry relay permissions and finite metadata: %+v", opts)
+			}
+		})
+	}
+}
+
+func TestSplitNativeHandoffSanitizesPosition(t *testing.T) {
+	ch := splitNativeTestChannel("VOD", 1)
+	slot := &splitSlot{
+		channel:     &ch,
+		nativeSurf:  newFakeNativePlayerSurface("test-native"),
+		nativeSnap:  player.BackendSnapshot{State: "paused", DurationSec: 100},
+		activeRoute: 0,
+	}
+	for _, tc := range []struct {
+		name    string
+		seconds float64
+		want    time.Duration
+	}{
+		{"nan", math.NaN(), 0},
+		{"negative", -8, 0},
+		{"infinite", math.Inf(1), 0},
+		{"valid", 24.5, 24500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slot.nativeSnap.PositionSec = tc.seconds
+			got := splitSlotPlayerStartPoint(slot)
+			if got.position != tc.want || got.duration != 100*time.Second || !got.finite {
+				t.Fatalf("handoff start point = %+v, want position %v and duration 100s", got, tc.want)
+			}
+		})
 	}
 }
 

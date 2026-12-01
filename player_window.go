@@ -59,7 +59,23 @@ var (
 
 type playbackSeek struct {
 	target, duration, from time.Duration
+	appliedAt              time.Time
 	needsApply             bool
+}
+
+const playerSeekKeyframeGrace = time.Second
+
+func (s *playbackSeek) reached(pos time.Duration, now time.Time) bool {
+	if s.needsApply {
+		return false
+	}
+	if s.target < s.from {
+		return pos < s.from
+	}
+	// A forward seek can land on a keyframe short of the requested position.
+	// Give the decoder time to settle, then follow a playhead that moved forward.
+	return pos >= s.target || (pos > s.from && !s.appliedAt.IsZero() &&
+		now.Sub(s.appliedAt) >= playerSeekKeyframeGrace)
 }
 
 const playerControlsIdleTimeout = 3 * time.Second
@@ -145,6 +161,7 @@ type playerExtraState struct {
 	nativeSpeedTracker          nativeSpeedTracker
 	nativeStallDetector         nativeLiveStallDetector
 	nativeSubBridge             nativeSubtitleBridge
+	subCuesGen                  uint64 // Cue timing and slice changes. Translations leave the index intact.
 	nativePausedBeforeBuffering bool
 	nativeFittedReqID           uint64
 	nativeFirstFrameShownReqID  uint64
@@ -348,6 +365,15 @@ func (s *relayWindowChrome) sync(window *mygo.Window, opacity float32, fullscree
 		return
 	}
 	*s = target
+}
+
+func (s *relayWindowChrome) restore(fullscreen bool) {
+	// The native surface can deduplicate a show request while the relay's
+	// opacity and hidden state are still applied to the actual buttons.
+	if s.window != nil && s.opacity < 1 {
+		s.sync(s.window, 1, fullscreen)
+	}
+	*s = relayWindowChrome{}
 }
 
 // The UI clock owns the deadline. Input handlers may run between frames, so
@@ -1306,9 +1332,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 			a.player.subtitleMode = 2
 		}
 	}
-	if strings.TrimSpace(ch.URL()) != "" || strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" {
-		a.recordRecentlyPlayed(cfgID, ch)
-	}
+	a.recordPlayerChannelVisit(cfgID, ch)
 
 	a.dispatchMu.RLock()
 	openFn := a.openPlayerFn
@@ -1324,6 +1348,13 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.loadPlayerPlaybackAttempt(false, true, initial)
 	if a.isLiveUI() && a.player.loadReqID == loadReqID {
 		a.loadPlayerEPGAsync()
+	}
+}
+
+func (a *app) recordPlayerChannelVisit(cfgID string, ch model.Channel) {
+	if strings.TrimSpace(ch.URL()) != "" || strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" ||
+		strings.TrimSpace(ch[model.KeyFusionVideo]) != "" {
+		a.recordRecentlyPlayed(cfgID, ch)
 	}
 }
 
@@ -1578,7 +1609,8 @@ func (a *app) hasCurrentRelaySession() bool {
 
 func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	a.cancelDesktopPlaybackResume()
-	a.playerExtra().playbackRecoveryDeferred = false
+	ex := a.playerExtra()
+	ex.playbackRecoveryDeferred = false
 	a.player.loadReqID++
 	a.player.pendingSeek = nil
 	a.player.knownDuration = 0
@@ -1597,6 +1629,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	if closeVideo {
 		a.closeActiveVideosAndRelays()
 	} else {
+		ex.relayChrome.restore(a.player.fullScreen)
 		if a.player.video != nil {
 			a.player.video.Pause()
 		}
@@ -1629,6 +1662,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 }
 
 func (a *app) closeActiveVideosAndRelays() {
+	a.playerExtra().relayChrome.restore(a.player.fullScreen)
 	if a.player.video != nil {
 		a.player.video.Close()
 		a.player.video = nil
@@ -1955,12 +1989,11 @@ func (a *app) stopPlayerSubtitles() {
 		a.player.subEmbedCancel = nil
 	}
 	a.stopLiveASRCapture(true)
-	a.player.subCues = nil
+	a.replacePlayerSubtitleCues(nil)
 	a.player.subFromEmbedded = false
 	a.player.lastCueAttempt = subtitle.Cue{}
 	a.player.lastCueTriedAt = time.Time{}
 	ex := a.playerExtra()
-	ex.nativeSubBridge.Reset()
 	// A stopped subtitle track takes its translation warning with it; the
 	// pill must not linger over the next track or channel.
 	ex.subTransError = ""
@@ -2468,7 +2501,7 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool, initia
 		}
 	}
 	if preserveCues {
-		a.player.subCues = cues
+		a.replacePlayerSubtitleCues(cues)
 		a.player.subStatus = subStatus
 	}
 	reqID := a.player.loadReqID
@@ -4725,7 +4758,7 @@ func (a *app) loadSidecarSubtitleFile(ctx context.Context, path string, reqID, s
 			return
 		}
 		a.stopPlayerSubtitles()
-		a.player.subCues = cues
+		a.replacePlayerSubtitleCues(cues)
 		if a.player.subtitleMode == 0 {
 			a.player.subtitleMode = 1
 		}
@@ -7255,9 +7288,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 			a.player.subtitleMode = 2
 		}
 	}
-	if strings.TrimSpace(a.player.channel.URL()) != "" || strings.TrimSpace(a.player.channel[model.KeyStalkerCmd]) != "" {
-		a.recordRecentlyPlayed(a.player.configID, a.player.channel)
-	}
+	a.recordPlayerChannelVisit(a.player.configID, a.player.channel)
 	if !isAutoFailover {
 		a.claimMainPlayerAudio()
 	}
@@ -7534,34 +7565,39 @@ func (a *app) setPlayerPlaying(playing bool) {
 }
 
 func (a *app) currentPlayerPosition() time.Duration {
+	return a.currentPlayerPositionAt(time.Now())
+}
+
+func (a *app) currentPlayerPositionAt(now time.Time) time.Duration {
 	seek := a.player.pendingSeek
-	if a.hasCurrentAttachedVideo() {
-		pos := a.player.video.Position()
-		// The native player may still report its old position while a seek is pending.
-		if seek == nil || (!seek.needsApply && ((seek.target < seek.from && pos < seek.from) ||
-			(seek.target >= seek.from && pos >= seek.target))) {
-			if seek != nil && (seek.duration <= 0 || a.player.video.Duration() > 0) {
-				a.player.pendingSeek = nil
-			}
-			return pos
+	var pos time.Duration
+	switch {
+	case a.hasCurrentAttachedVideo():
+		pos = a.player.video.Position()
+	case a.hasNativePlayer():
+		pos = a.activePlayerPosition()
+	default:
+		if seek != nil {
+			return seek.target
 		}
+		return 0
 	}
-	if surf := a.activeNativeSurface(); surf != nil {
-		pos := a.activePlayerPosition()
-		// The engine may still report its old position while a seek is pending;
-		// mirror the ui/video rules above so catch-up seeking stays responsive.
-		if seek == nil || (!seek.needsApply && ((seek.target < seek.from && pos < seek.from) ||
-			(seek.target >= seek.from && pos >= seek.target))) {
-			if seek != nil && (seek.duration <= 0 || a.activePlayerDuration() > 0) {
-				a.player.pendingSeek = nil
-			}
-			return pos
-		}
+	if seek == nil {
+		return pos
 	}
-	if seek != nil {
+	if !seek.reached(pos, now) {
 		return seek.target
 	}
-	return 0
+	if dur := a.effectivePlayerDuration(); seek.duration <= 0 || dur > 0 {
+		if a.player.knownDuration <= 0 {
+			a.player.knownDuration = dur
+		}
+		if seek.from < pos && pos < seek.target {
+			a.player.videoStartPos = pos
+		}
+		a.player.pendingSeek = nil
+	}
+	return pos
 }
 
 func (a *app) queuePlayerSeek(pos time.Duration) {
@@ -7611,7 +7647,6 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		if a.player.fusionAudioVideo != nil {
 			a.player.fusionAudioVideo.Seek(a.fusionAudioPosition(seek.target))
 		}
-		seek.needsApply = false
 	} else if surf := a.activeNativeSurface(); surf != nil {
 		seek.from = a.activePlayerPosition()
 		a.player.videoStartPos = seek.target
@@ -7625,11 +7660,15 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		// the seek to the first ready snapshot (applyNativeSnapshot applies it
 		// there), and currentPlayerPosition keeps reporting the target in the
 		// meantime instead of the engine's stale playhead.
-		if a.activePlayerReady() {
-			surf.Seek(seek.target.Seconds())
-			seek.needsApply = false
+		if !a.activePlayerReady() {
+			return
 		}
+		surf.Seek(seek.target.Seconds())
+	} else {
+		return
 	}
+	seek.appliedAt = time.Now()
+	seek.needsApply = false
 }
 
 func (a *app) seekPlayerTo(pos, dur time.Duration) {
@@ -8751,7 +8790,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 
 	vp := a.player.video
 	attached := a.activePlayerAttached()
-	pos := a.currentPlayerPosition()
+	now := c.Now()
+	pos := a.currentPlayerPositionAt(now)
 	// APTV Ch. 7.4: tick the FusionSync dual-ready gate. While it holds, the
 	// loader counts down and the frame clock keeps the countdown live.
 	if attached && vp != nil && a.player.fusionAudioVideo != nil && a.playerExtra().fusionSyncHoldActive {
@@ -8762,7 +8802,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	relayStallObserved := false
 	if a.hasNativePlayer() {
 		liveDur = a.updateNativePlaybackWatchdogs(c, ex, pos)
-		pos = a.currentPlayerPosition()
+		pos = a.currentPlayerPositionAt(now)
 	} else if attached {
 		var audioErr error
 		if audio := a.player.fusionAudioVideo; audio != nil {
@@ -8795,7 +8835,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.player.statusHint = a.player.loadErr
 			a.handlePlaybackFailure(a.player.loadReqID)
 		default:
-			if canRecover && a.player.lookback != nil && (vp.Ended() || a.catchupShouldHandOverToLive(vp, a.currentPlayerPosition())) {
+			if canRecover && a.player.lookback != nil && (vp.Ended() || a.catchupShouldHandOverToLive(vp, pos)) {
 				if !ex.catchupEndedHandled || ex.catchupEndedReqID != a.player.loadReqID || ex.catchupEndedVP != vp {
 					ex.catchupEndedHandled = true
 					ex.catchupEndedReqID = a.player.loadReqID
@@ -8803,7 +8843,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 					a.handleCatchupPlaybackEnded()
 					vp = a.player.video
 					attached = a.hasCurrentAttachedVideo()
-					pos = a.currentPlayerPosition()
+					pos = a.currentPlayerPositionAt(now)
 				}
 			} else if !vp.Ended() {
 				ex.catchupEndedHandled = false
@@ -8848,7 +8888,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				}
 				if seek := a.player.pendingSeek; seek != nil && seek.needsApply && vp.Ready() {
 					a.applyPlayerSeek(seek, a.effectivePlayerDuration())
-					pos = a.currentPlayerPosition()
+					pos = a.currentPlayerPositionAt(now)
 				}
 				// Live playback stall watchdog: if a live stream stops advancing
 				// mid-playback (e.g. upstream hiccup or dropped CDN connection),
@@ -8907,6 +8947,12 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	}
 	if !relayStallObserved {
 		ex.relayProgressSince = time.Time{}
+	}
+	// A paused native backend may publish the keyframe once and then go quiet.
+	if seek := a.player.pendingSeek; seek != nil && !seek.appliedAt.IsZero() && seek.target > seek.from {
+		if wait := seek.appliedAt.Add(playerSeekKeyframeGrace).Sub(now); wait > 0 {
+			c.After(wait)
+		}
 	}
 	if attached {
 		// Sample the speed window every frame, not only while the HUD happens to
@@ -9058,7 +9104,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				pictureSurface = a.player.nativeSurf
 			}
 			if ch, ok := pictureSurface.(nativeChromeHider); ok {
-				ex.relayChrome = relayWindowChrome{}
+				ex.relayChrome.restore(a.player.fullScreen)
 				ch.SetChromeHidden(hideChrome)
 			} else if applyRelayWindowChrome != nil {
 				ex.relayChrome.sync(a.currentPlayerWindow(), fade, a.player.fullScreen)
@@ -10684,11 +10730,11 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 			// translation can be written back to exactly this cue.
 			var nextChange time.Duration
 			var hasNext bool
-			cueIdx, cue, nextChange, hasNext, found = ex.nativeSubBridge.ActiveCue(a.player.subCues, pos, 0)
+			cueIdx, cue, nextChange, hasNext, found = ex.nativeSubBridge.ActiveCue(a.player.subCues, ex.subCuesGen, pos, 0)
 			if hasNext && nextChange > pos {
 				c.After(nextChange - pos)
 			}
-		} else if active := ex.nativeSubBridge.SortedCueAt(a.player.subCues, pos); active != nil {
+		} else if active := ex.nativeSubBridge.SortedCueAt(a.player.subCues, ex.subCuesGen, pos); active != nil {
 			sidecarCue = active
 			cue = *active
 			found = true

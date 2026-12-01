@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -143,6 +144,48 @@ type recordingChromeSurface struct {
 }
 
 func (s *recordingChromeSurface) SetChromeHidden(hidden bool) { s.hidden = hidden }
+
+func TestPlayerRelayChromeRestoredWhenOwnershipEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		transition func(*app)
+	}{
+		{"native handoff", func(a *app) {
+			a.player.nativeSurf = &recordingChromeSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer)}
+			a.player.nativeActive = true
+			a.player.nativeSnap.State = "paused"
+			ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+		}},
+		{"player close", func(a *app) { a.closePlayerSession() }},
+		{"relay teardown", func(a *app) { a.closeActiveVideosAndRelays() }},
+		{"relay teardown with retained picture", func(a *app) { a.stopPlayerPlaybackHandles(false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			win := new(mygo.Window)
+			previous := applyRelayWindowChrome
+			t.Cleanup(func() { applyRelayWindowChrome = previous })
+			var opacity float32
+			var calls int
+			applyRelayWindowChrome = func(window *mygo.Window, alpha float32) bool {
+				if window != win {
+					t.Fatal("chrome update targeted a different window")
+				}
+				opacity = alpha
+				calls++
+				return true
+			}
+			a.playerExtra().relayChrome.sync(win, 0, false)
+			tc.transition(a)
+			if calls != 2 || opacity != 1 {
+				t.Fatalf("traffic-light opacity = %g after %d updates, want 1 after hide and restore", opacity, calls)
+			}
+			if a.playerExtra().relayChrome != (relayWindowChrome{}) {
+				t.Fatal("relay retained ownership of the traffic lights")
+			}
+		})
+	}
+}
 
 func TestPlayerChromePlaybackTransitions(t *testing.T) {
 	a := newTestAppWithStore(t)

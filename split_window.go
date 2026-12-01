@@ -2118,7 +2118,7 @@ func (a *app) refuseSplitLocalOrigin(slot *splitSlot) {
 }
 
 // splitSlotLocalOriginGate checks every target before the tile hands it to an
-// engine. allowLocal applies to the route itself and is forwarded to the relay.
+// engine. allowLocal reports whether any authorized target needs local access.
 func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgID, rawURL string) (allowLocal, refused bool) {
 	check := func(u string) (local, ok bool) {
 		u = strings.TrimSpace(u)
@@ -2133,9 +2133,11 @@ func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgI
 		return false, true
 	}
 	for _, member := range []string{ch[model.KeyFusionVideo], ch[model.KeyFusionAudio]} {
-		if _, ok := check(member); !ok {
+		local, ok := check(member)
+		if !ok {
 			return false, true
 		}
+		allowLocal = allowLocal || local
 	}
 	return allowLocal, false
 }
@@ -3067,19 +3069,7 @@ func (a *app) setSplitLayoutMode(mode string) {
 	}
 }
 
-// openSplitSlotInPlayer opens slot idx in the single-channel player with the other live slots
-// as its playlist. The handoff is silent-safe: the tile's own playback stops in place while its
-// channel metadata stays, so the tile falls back to its idle Play card, and every remaining
-// tile is muted so the single player is the only sound source.
-func (a *app) openSplitSlotInPlayer(idx int) {
-	s, ok := a.lookupSplitState()
-	if !ok || idx < 0 || idx >= maxSplitSlots {
-		return
-	}
-	slot := &s.slots[idx]
-	if slot.channel == nil {
-		return
-	}
+func splitSlotPlayerStartPoint(slot *splitSlot) playerStartPoint {
 	initial := playerStartPoint{route: slot.activeRoute}
 	if splitSlotFinite(slot) {
 		initial.finite = true
@@ -3094,12 +3084,30 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 			case slot.wakePosition > 0:
 				initial.position = slot.wakePosition
 			case slot.nativeSurf != nil:
-				initial.position = time.Duration(slot.nativeSnap.PositionSec * float64(time.Second))
+				pos := nativeLiveSanitizePosition(slot.nativeSnap.PositionSec, 0)
+				initial.position = time.Duration(pos * float64(time.Second))
 			case slot.vp != nil:
 				initial.position = slot.vp.Position()
 			}
 		}
 	}
+	return initial
+}
+
+// openSplitSlotInPlayer opens slot idx in the single-channel player with the other live slots
+// as its playlist. The handoff is silent-safe: the tile's own playback stops in place while its
+// channel metadata stays, so the tile falls back to its idle Play card, and every remaining
+// tile is muted so the single player is the only sound source.
+func (a *app) openSplitSlotInPlayer(idx int) {
+	s, ok := a.lookupSplitState()
+	if !ok || idx < 0 || idx >= maxSplitSlots {
+		return
+	}
+	slot := &s.slots[idx]
+	if slot.channel == nil {
+		return
+	}
+	initial := splitSlotPlayerStartPoint(slot)
 	a.stopSplitSlotResources(idx)
 	slot.loading = false
 	slot.errMsg = ""

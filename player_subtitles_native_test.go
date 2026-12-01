@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"binggantv/internal/player"
 	"binggantv/internal/subtitle"
 )
@@ -15,6 +17,60 @@ func nativeSubtitleTestCues() []subtitle.Cue {
 		{Start: 0, End: time.Second, Text: "one"},
 		{Start: time.Second, End: 2 * time.Second, Text: "two"},
 		{Start: 4 * time.Second, End: 6 * time.Second, Text: "four"},
+	}
+}
+
+func TestSubtitleLiveEmbeddedCuesKeepRenderingAfterTrim(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.player.subtitleMode = 1
+	a.player.subFromEmbedded = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive = true
+
+	const limit = 1024
+	a.player.subCues = make([]subtitle.Cue, 0, limit+1)
+	batch := make([]subtitle.Cue, limit)
+	for i := range batch {
+		start := time.Duration(i) * time.Second
+		batch[i] = subtitle.Cue{Start: start, End: start + time.Second, Text: "initial cue"}
+	}
+	publish := func(batch []subtitle.Cue) {
+		a.applyEmbeddedCueBatch(a.player.loadReqID, a.player.subGen, batch)
+	}
+	publish(batch)
+	first := &a.player.subCues[0]
+	pos := batch[limit-1].Start
+	view := ui.NewTester(func(c *ui.Context) { a.renderPlayerSubtitleOverlay(c, pos) }, 640, 420)
+	if _, ok := view.Find("initial cue"); !ok {
+		t.Fatal("initial cue did not render")
+	}
+
+	for _, label := range []string{"cue 1025", "cue 1026"} {
+		pos += time.Second
+		gen := a.playerExtra().subCuesGen
+		publish([]subtitle.Cue{{Start: pos, End: pos + time.Second, Text: label}})
+		if len(a.player.subCues) != limit || &a.player.subCues[0] != first {
+			t.Fatal("test did not reuse the same backing array and length")
+		}
+		if got := a.playerExtra().subCuesGen; got != gen+1 {
+			t.Fatalf("cue generation = %d, want %d", got, gen+1)
+		}
+		view.Frame()
+		if _, ok := view.Find(label); !ok {
+			t.Fatalf("%q missing after trim. Overlay texts: %v", label, view.Texts())
+		}
+	}
+}
+
+func TestSubtitleBridgeRebindsOnGenerationChange(t *testing.T) {
+	cues := []subtitle.Cue{{Start: 0, End: time.Second, Text: "initial cue"}}
+	var bridge nativeSubtitleBridge
+	if _, _, _, _, found := bridge.ActiveCue(cues, 1, 0, 0); !found {
+		t.Fatal("initial cue not found")
+	}
+	cues[0] = subtitle.Cue{Start: time.Second, End: 3 * time.Second, Text: "updated cue"}
+	if _, cue, _, _, found := bridge.ActiveCue(cues, 2, 2*time.Second, 0); !found || cue != cues[0] {
+		t.Fatalf("cue after generation change = %+v, found=%t", cue, found)
 	}
 }
 
@@ -41,7 +97,7 @@ func TestNativeSubtitleBridgeActiveTextAndNextChange(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			text, next, has := b.ActiveText(cues, tc.pos, tc.offsetMs)
+			text, next, has := b.ActiveText(cues, 0, tc.pos, tc.offsetMs)
 			if text != tc.wantText {
 				t.Fatalf("ActiveText(pos=%v, offset=%d) text = %q, want %q", tc.pos, tc.offsetMs, text, tc.wantText)
 			}
@@ -65,7 +121,7 @@ func TestNativeSubtitleBridgeNextChangeAfterPos(t *testing.T) {
 		0, 250 * time.Millisecond, 900 * time.Millisecond, 1100 * time.Millisecond,
 		2 * time.Second, 3999 * time.Millisecond, 4500 * time.Millisecond, 5900 * time.Millisecond,
 	} {
-		_, next, has := b.ActiveText(cues, pos, 250)
+		_, next, has := b.ActiveText(cues, 0, pos, 250)
 		if has && next <= pos {
 			t.Fatalf("pos %v: next change %v is not after pos", pos, next)
 		}
@@ -80,14 +136,14 @@ func TestNativeSubtitleBridgeCachesBySlice(t *testing.T) {
 	)
 	var b nativeSubtitleBridge
 
-	if text, _, _ := b.ActiveText(cues, 500*time.Millisecond, 0); text != "one" {
+	if text, _, _ := b.ActiveText(cues, 0, 500*time.Millisecond, 0); text != "one" {
 		t.Fatalf("first lookup = %q, want %q", text, "one")
 	}
 	first := b.idx
 	if first == nil {
 		t.Fatal("bridge did not build an index")
 	}
-	if text, _, _ := b.ActiveText(cues, 1500*time.Millisecond, 0); text != "two" {
+	if text, _, _ := b.ActiveText(cues, 0, 1500*time.Millisecond, 0); text != "two" {
 		t.Fatalf("second lookup = %q, want %q", text, "two")
 	}
 	if b.idx != first {
@@ -99,7 +155,7 @@ func TestNativeSubtitleBridgeCachesBySlice(t *testing.T) {
 	if &grown[0] != &cues[0] {
 		t.Fatal("fixture bug: append must reuse the backing array")
 	}
-	if text, _, _ := b.ActiveText(grown, 2500*time.Millisecond, 0); text != "three" {
+	if text, _, _ := b.ActiveText(grown, 0, 2500*time.Millisecond, 0); text != "three" {
 		t.Fatalf("after append, lookup = %q, want %q", text, "three")
 	}
 	if b.idx == first {
@@ -111,7 +167,7 @@ func TestNativeSubtitleBridgeCachesBySlice(t *testing.T) {
 	replaced := make([]subtitle.Cue, len(grown))
 	copy(replaced, grown)
 	replaced[2].Text = "trois"
-	if text, _, _ := b.ActiveText(replaced, 2500*time.Millisecond, 0); text != "trois" {
+	if text, _, _ := b.ActiveText(replaced, 0, 2500*time.Millisecond, 0); text != "trois" {
 		t.Fatalf("after replacement, lookup = %q, want %q", text, "trois")
 	}
 	if b.idx == second {
@@ -119,14 +175,14 @@ func TestNativeSubtitleBridgeCachesBySlice(t *testing.T) {
 	}
 
 	// Re-selecting the original slice must rebuild again, not reuse the old text.
-	if text, _, _ := b.ActiveText(grown, 2500*time.Millisecond, 0); text != "three" {
+	if text, _, _ := b.ActiveText(grown, 0, 2500*time.Millisecond, 0); text != "three" {
 		t.Fatalf("after going back, lookup = %q, want %q", text, "three")
 	}
 }
 
 func TestNativeSubtitleBridgeEmptyCues(t *testing.T) {
 	var b nativeSubtitleBridge
-	text, next, has := b.ActiveText(nil, time.Second, 500)
+	text, next, has := b.ActiveText(nil, 0, time.Second, 500)
 	if text != "" || next != 0 || has {
 		t.Fatalf("empty cues = (%q, %v, %v), want (\"\", 0, false)", text, next, has)
 	}
@@ -134,7 +190,7 @@ func TestNativeSubtitleBridgeEmptyCues(t *testing.T) {
 	if first == nil {
 		t.Fatal("empty cue slice should still cache an (empty) index")
 	}
-	b.ActiveText(nil, time.Second, 500)
+	b.ActiveText(nil, 0, time.Second, 500)
 	if b.idx != first {
 		t.Fatal("empty cue slice rebuilt the index")
 	}
@@ -143,7 +199,7 @@ func TestNativeSubtitleBridgeEmptyCues(t *testing.T) {
 	if b.idx != nil || b.first != nil || b.length != 0 {
 		t.Fatal("Reset did not clear the cached index")
 	}
-	if text, _, _ := b.ActiveText(nativeSubtitleTestCues(), 500*time.Millisecond, 0); text != "one" {
+	if text, _, _ := b.ActiveText(nativeSubtitleTestCues(), 0, 500*time.Millisecond, 0); text != "one" {
 		t.Fatalf("lookup after Reset = %q, want %q", text, "one")
 	}
 }
@@ -153,10 +209,10 @@ func TestNativeSubtitleBridgeEmptyCues(t *testing.T) {
 func TestNativeSubtitleBridgeNoAllocs(t *testing.T) {
 	cues := nativeSubtitleTestCues()
 	var b nativeSubtitleBridge
-	b.ActiveText(cues, 500*time.Millisecond, 0) // build the index outside the measurement
+	b.ActiveText(cues, 0, 500*time.Millisecond, 0) // build the index outside the measurement
 
 	allocs := testing.AllocsPerRun(100, func() {
-		if text, _, _ := b.ActiveText(cues, 500*time.Millisecond, 0); text != "one" {
+		if text, _, _ := b.ActiveText(cues, 0, 500*time.Millisecond, 0); text != "one" {
 			t.Fatalf("lookup = %q, want %q", text, "one")
 		}
 	})
@@ -193,7 +249,7 @@ func TestNativeSubtitleBridgeActiveCue(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			idx, cue, next, has, found := b.ActiveCue(cues, tc.pos, tc.offsetMs)
+			idx, cue, next, has, found := b.ActiveCue(cues, 0, tc.pos, tc.offsetMs)
 			if found != tc.wantFound || idx != tc.wantIdx {
 				t.Fatalf("ActiveCue(pos=%v, offset=%d) = (idx %d, found %v), want (%d, %v)",
 					tc.pos, tc.offsetMs, idx, found, tc.wantIdx, tc.wantFound)
@@ -214,7 +270,7 @@ func TestNativeSubtitleBridgeActiveCue(t *testing.T) {
 	}
 
 	// An empty track is a cheap miss with no scheduled change.
-	if idx, cue, next, has, found := b.ActiveCue(nil, time.Second, 0); found || idx != -1 || cue.Text != "" || has || next != 0 {
+	if idx, cue, next, has, found := b.ActiveCue(nil, 0, time.Second, 0); found || idx != -1 || cue.Text != "" || has || next != 0 {
 		t.Fatalf("empty cues = (idx %d, %+v, next %v, has %v, found %v), want a zero miss", idx, cue, next, has, found)
 	}
 
@@ -225,15 +281,15 @@ func TestNativeSubtitleBridgeActiveCue(t *testing.T) {
 		{Start: 0, End: 5 * time.Second, Text: "long"},
 		{Start: time.Second, End: 2 * time.Second, Text: "short"},
 	}
-	if idx, cue, _, _, found := b.ActiveCue(overlap, 1500*time.Millisecond, 0); !found || idx != 1 || cue.Text != "short" {
+	if idx, cue, _, _, found := b.ActiveCue(overlap, 0, 1500*time.Millisecond, 0); !found || idx != 1 || cue.Text != "short" {
 		t.Fatalf("overlap = (idx %d, %+v, found %v), want the later-started short cue", idx, cue, found)
 	}
 
 	// Saturating offsets never wrap the lookup timeline.
-	if _, _, _, _, found := b.ActiveCue(cues, 0, math.MaxInt64); found {
+	if _, _, _, _, found := b.ActiveCue(cues, 0, 0, math.MaxInt64); found {
 		t.Fatal("huge positive offset wrapped back into the cue range")
 	}
-	if _, _, _, _, found := b.ActiveCue(cues, 0, math.MinInt64); found {
+	if _, _, _, _, found := b.ActiveCue(cues, 0, 0, math.MinInt64); found {
 		t.Fatal("huge negative offset wrapped back into the cue range")
 	}
 }
@@ -300,7 +356,7 @@ func TestNativeCaptionSchedulesRepeatedDialogueByCue(t *testing.T) {
 		{time.Second, 2 * time.Second, "Turn right"},
 		{2 * time.Second, 3 * time.Second, "Correct"},
 	} {
-		_, cue, next, has, found := b.ActiveCue(cues, tc.pos, 0)
+		_, cue, next, has, found := b.ActiveCue(cues, 0, tc.pos, 0)
 		if !found || !has || cue.Translated != tc.translation || next != tc.next {
 			t.Errorf("at %v, translation=%q next=%v, want %q until %v", tc.pos, cue.Translated, next, tc.translation, tc.next)
 		}
@@ -323,10 +379,10 @@ func BenchmarkNativeCaptionLookup(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var bridge nativeSubtitleBridge
-			bridge.ActiveCue(cues, tc.pos, 0)
+			bridge.ActiveCue(cues, 0, tc.pos, 0)
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, _, _, _, found := bridge.ActiveCue(cues, tc.pos, 0); found != tc.found {
+				if _, _, _, _, found := bridge.ActiveCue(cues, 0, tc.pos, 0); found != tc.found {
 					b.Fatal("unexpected caption")
 				}
 			}

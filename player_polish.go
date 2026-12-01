@@ -498,9 +498,8 @@ func playerAudioDelayOSDLabel(tr func(string) string, delayMs int) string {
 // 5% and the result is quantized to whole percent to avoid float drift. Deltas
 // within the deadzone are ignored so trackpad jitter does not move the volume.
 //
-// Scrolling while muted unmutes the player and then applies the delta. changed
-// is false when the request was filtered or the clamped result is identical,
-// so callers can skip persisting and showing the OSD.
+// Scrolling up can unmute the player. A filtered or unchanged result lets
+// callers skip persisting and showing the OSD.
 func applyWheelVolumeDelta(currentVol float64, muted bool, deltaY float32) (newVol float64, newMuted bool, changed bool) {
 	newVol = polishClamp01(currentVol)
 	newMuted = muted
@@ -509,7 +508,7 @@ func applyWheelVolumeDelta(currentVol float64, muted bool, deltaY float32) (newV
 	}
 	delta := float64(deltaY) / playerWheelVolumeNotchDIPs * playerWheelVolumeStep
 	newVol = math.Round(polishClamp01(newVol-delta)*100) / 100
-	if newMuted && newVol > 0 {
+	if newMuted && delta < 0 && newVol > 0 {
 		newMuted = false
 	}
 	return newVol, newMuted, math.Abs(newVol-currentVol) > 1e-9 || newMuted != muted
@@ -575,7 +574,7 @@ func (a *playerWheelVolumeAccumulator) Apply(now time.Time, currentVol float64, 
 	}
 	a.accumDIPs += steps * playerWheelVolumePercentDIPs
 	newVol = math.Round(polishClamp01(newVol+steps*0.01)*100) / 100
-	if newMuted && newVol > 0 {
+	if newMuted && steps > 0 && newVol > 0 {
 		newMuted = false
 	}
 	if math.Abs(newVol-currentVol) <= 1e-9 && newMuted == muted {
@@ -614,8 +613,8 @@ type playerGestureOSDOverlays struct {
 }
 
 // renderPlayerGestureOSD paints the top gesture pill. It is a no-op
-// once the OSD expires. While visible it schedules the next frame, so the fade
-// runs at 60 fps even when the video is paused and nothing else invalidates.
+// once the OSD expires. The fades request animation frames and the plateau
+// requests one wakeup at the start of fade-out.
 //
 // Call it after the video canvas and before the bottom dock so the pill stays
 // unobstructed; topOffset is the usual titlebar offset used by the other
@@ -625,7 +624,16 @@ func renderPlayerGestureOSD(c *ui.Context, topOffset float32, osd *playerGesture
 	if osd == nil || !osd.Active(now) {
 		return
 	}
-	c.After(playerPolishFrameInterval)
+	elapsed := now.Sub(osd.startedAt)
+	fadeOutStart := playerGestureOSDDuration - playerGestureOSDFadeOut
+	switch {
+	case elapsed < playerGestureOSDFadeIn:
+		c.After(min(playerPolishFrameInterval, playerGestureOSDFadeIn-elapsed))
+	case elapsed < fadeOutStart:
+		c.After(fadeOutStart - elapsed)
+	default:
+		c.After(min(playerPolishFrameInterval, playerGestureOSDDuration-elapsed))
+	}
 	alpha := osd.Opacity(now)
 	if alpha <= playerControlsFadeSkipThreshold {
 		return

@@ -331,9 +331,9 @@ func TestWheelVolumeDeltaClampingAndUnmute(t *testing.T) {
 		{"at max", 1.00, false, -40, 1.00, false, false},
 		{"clamp low", 0.02, false, 40, 0.00, false, true},
 		{"at min", 0.00, false, 40, 0.00, false, false},
-		// Scrolling while muted unmutes and applies the change.
+		// Only wheel-up can unmute.
 		{"unmute up", 0.50, true, -40, 0.55, false, true},
-		{"unmute down", 0.50, true, 40, 0.45, false, true},
+		{"stay muted down", 0.50, true, 40, 0.45, true, true},
 		{"unmute from zero", 0.00, true, -40, 0.05, false, true},
 		{"muted at zero wheel down", 0.00, true, 40, 0.00, true, false},
 		// Deadzone.
@@ -354,6 +354,57 @@ func TestWheelVolumeDeltaClampingAndUnmute(t *testing.T) {
 					tc.vol, tc.muted, tc.deltaY, vol, muted, changed, tc.wantVol, tc.wantMuted, tc.wantChg)
 			}
 		})
+	}
+}
+
+func TestWheelVolumeAccumulatorStaysMutedWhenVolumeDrops(t *testing.T) {
+	var wheel playerWheelVolumeAccumulator
+	vol, muted, changed := wheel.Apply(polishTestTime, 0.7, true, 40)
+	if vol != 0.65 || !muted || !changed {
+		t.Fatalf("wheel-down = (%v, %t, %t), want (0.65, true, true)", vol, muted, changed)
+	}
+	vol, muted, changed = wheel.Apply(polishTestTime.Add(time.Millisecond), vol, muted, -40)
+	if vol != 0.7 || muted || !changed {
+		t.Fatalf("wheel-up = (%v, %t, %t), want (0.7, false, true)", vol, muted, changed)
+	}
+}
+
+func TestGestureOSDRepaintsOnlyDuringFades(t *testing.T) {
+	var osd playerGestureOSD
+	builds := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		builds++
+		renderPlayerGestureOSD(c, 24, &osd, c.Now())
+	}, 480, 280)
+	osd.ShowMute(view.Now(), true, polishTestIdentity)
+	view.Frame()
+
+	beforeFadeIn := builds
+	view.Advance(playerGestureOSDFadeIn)
+	if builds <= beforeFadeIn {
+		t.Fatal("no repaint during fade-in")
+	}
+	atPlateau := builds
+	plateau := playerGestureOSDDuration - playerGestureOSDFadeOut - playerGestureOSDFadeIn
+	view.Advance(plateau - time.Millisecond)
+	if builds != atPlateau {
+		t.Fatalf("plateau requested %d redraws before fade-out", builds-atPlateau)
+	}
+	view.Advance(time.Millisecond)
+	if builds != atPlateau+1 {
+		t.Fatalf("fade-out start requested %d redraws, want 1", builds-atPlateau)
+	}
+	view.Advance(playerGestureOSDFadeOut)
+	if builds <= atPlateau+1 {
+		t.Fatal("no repaint during fade-out")
+	}
+	if _, ok := view.Find("静音"); ok {
+		t.Fatal("gesture OSD still visible after expiry")
+	}
+	afterExpiry := builds
+	view.Advance(playerGestureOSDDuration)
+	if builds != afterExpiry {
+		t.Fatal("expired OSD still requested redraws")
 	}
 }
 

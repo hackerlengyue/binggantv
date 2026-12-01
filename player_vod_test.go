@@ -13,6 +13,7 @@ import (
 
 	"binggantv/internal/model"
 	"binggantv/internal/player"
+	"binggantv/internal/subtitle"
 )
 
 type zeroDurationVODDecoder struct{ round58SplitDecoder }
@@ -80,6 +81,119 @@ func TestPlayerVODProgressUsesPageDurationForSaveAndResume(t *testing.T) {
 				t.Fatalf("resume seek = %v, applied = %v", got, a.player.appliedResume)
 			}
 		})
+	}
+}
+
+func TestPlayerVODSeekClearsWithZeroDecoderDuration(t *testing.T) {
+	for _, backend := range []string{"relay", "native"} {
+		t.Run(backend, func(t *testing.T) {
+			a := testVODPlayer(t)
+			const target = 42 * time.Second
+			if backend == "relay" {
+				vp, err := ui.NewVideoPlayer(&zeroDurationVODDecoder{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				a.player.video, a.player.videoReqID = vp, a.player.loadReqID
+			} else {
+				a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+				a.player.nativeActive = true
+				a.player.nativeSnap.State = "paused"
+			}
+			if got := a.activePlayerDuration(); got != 0 {
+				t.Fatalf("fixture reports a decoder duration of %v", got)
+			}
+			a.queuePlayerSeek(target)
+			a.applyPlayerSeek(a.player.pendingSeek, a.effectivePlayerDuration())
+			if backend == "native" {
+				a.player.nativeSnap.PositionSec = target.Seconds()
+			}
+			if got := a.currentPlayerPosition(); got != target || a.player.pendingSeek != nil {
+				t.Fatalf("position = %v, pending seek = %+v, want %v and no pending seek", got, a.player.pendingSeek, target)
+			}
+			if got := a.effectivePlayerDuration(); got != 185*time.Second {
+				t.Fatalf("duration after seek = %v, want 185s", got)
+			}
+		})
+	}
+}
+
+func TestPlayerForwardSeekReleasesAtEarlierKeyframe(t *testing.T) {
+	a := testVODPlayer(t)
+	a.player.playing = false
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive = true
+	a.player.nativeSnap = player.BackendSnapshot{State: "paused", PositionSec: 10}
+	const target, keyframe = 120 * time.Second, 95 * time.Second
+	a.player.subtitleMode = 1
+	a.replacePlayerSubtitleCues([]subtitle.Cue{
+		{Start: keyframe, End: keyframe + time.Second, Text: "Keyframe caption"},
+		{Start: target, End: target + 3*time.Second, Text: "Pending target caption"},
+	})
+	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	a.queuePlayerSeek(target)
+	seek := a.player.pendingSeek
+	a.applyPlayerSeek(seek, a.effectivePlayerDuration())
+	if seek.needsApply || seek.appliedAt.IsZero() {
+		t.Fatalf("applied seek has no grace deadline: %+v", seek)
+	}
+
+	seek.appliedAt = view.Now()
+	if got := a.currentPlayerPositionAt(view.Now().Add(playerSeekKeyframeGrace)); got != target || a.player.pendingSeek != seek {
+		t.Fatalf("stale pre-seek position replaced pending target: position=%v, seek=%+v", got, a.player.pendingSeek)
+	}
+	a.player.nativeSnap.PositionSec = keyframe.Seconds()
+	view.Frame()
+	view.Advance(playerSeekKeyframeGrace - time.Millisecond)
+	if _, ok := view.Find("Pending target caption"); !ok || a.player.pendingSeek != seek {
+		t.Fatal("seek settled before the grace period")
+	}
+	view.Advance(time.Millisecond)
+	if got := a.currentPlayerPosition(); got != keyframe || a.player.pendingSeek != nil {
+		t.Fatalf("position = %v, pending seek = %+v, want %v and no pending seek", got, a.player.pendingSeek, keyframe)
+	}
+	if got, want := a.player.seekPos, keyframe.Seconds()/185; got != want {
+		t.Fatalf("progress after keyframe seek = %v, want %v", got, want)
+	}
+	if _, ok := view.Find("Keyframe caption"); !ok {
+		t.Fatal("subtitles did not follow the keyframe")
+	}
+	a.player.nativeSnap.PositionSec++
+	view.Frame()
+	if got := a.currentPlayerPosition(); got != keyframe+time.Second {
+		t.Fatalf("playhead after keyframe = %v, want %v", got, keyframe+time.Second)
+	}
+}
+
+func TestPlayerRecentlyPlayedRecordsFusionWithoutPrimaryURL(t *testing.T) {
+	a := newTestAppWithStore(t)
+	channels := []model.Channel{
+		{
+			model.KeyName:        "First split stream",
+			model.KeyFusionVideo: "https://example.test/first-video.m4s",
+			model.KeyFusionAudio: "https://example.test/first-audio.m4s",
+		},
+		{
+			model.KeyName:        "Second split stream",
+			model.KeyFusionVideo: "https://example.test/second-video.m4s",
+			model.KeyFusionAudio: "https://example.test/second-audio.m4s",
+		},
+	}
+	a.openPlayerChannelBuiltin("", channels[0], channels, nil, 0, true, nil, false, playerStartPoint{})
+	a.switchPlayerChannel(1, false)
+
+	recents, err := a.store.ListRecentlyPlayed(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recents) != 2 {
+		t.Fatalf("opening and switching recorded %d entries, want 2: %+v", len(recents), recents)
+	}
+	for i, recent := range recents {
+		want := channels[1-i]
+		if recent.Channel[model.KeyFusionVideo] != want[model.KeyFusionVideo] || recent.Channel[model.KeyFusionAudio] != want[model.KeyFusionAudio] {
+			t.Fatalf("recent %d = %v, want %v", i, recent.Channel, want)
+		}
 	}
 }
 

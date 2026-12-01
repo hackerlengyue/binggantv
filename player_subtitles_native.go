@@ -134,6 +134,7 @@ func nativeSubtitleTrackLabel(trk player.BackendTrack) string {
 type nativeSubtitleBridge struct {
 	idx       *subtitle.LiveCueIndex
 	sortedIdx *subtitle.SortedCueIndex
+	gen       uint64
 	first     *subtitle.Cue
 	length    int
 	maxEnd    []time.Duration // latest end among cues through each index
@@ -142,8 +143,8 @@ type nativeSubtitleBridge struct {
 // ActiveCue reports the most recently started active cue and the next instant
 // its identity can change. Even consecutive cues with matching original text
 // can have different translations. Equal starts retain input order.
-func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, pos time.Duration, offsetMs int64) (idx int, cue subtitle.Cue, nextChange time.Duration, hasNext bool, found bool) {
-	b.bindCues(cues)
+func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, gen uint64, pos time.Duration, offsetMs int64) (idx int, cue subtitle.Cue, nextChange time.Duration, hasNext bool, found bool) {
+	b.bindCues(cues, gen)
 	if len(b.maxEnd) != len(cues) {
 		b.maxEnd = slices.Grow(b.maxEnd, len(cues)-len(b.maxEnd))
 		for i := len(b.maxEnd); i < len(cues); i++ {
@@ -185,8 +186,8 @@ func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, pos time.Duration,
 // The caller keeps the current overlay until nextChange and schedules a
 // repaint there instead of polling; hasNext is false when the text never
 // changes again.
-func (b *nativeSubtitleBridge) ActiveText(cues []subtitle.Cue, pos time.Duration, offsetMs int) (text string, nextChange time.Duration, hasNext bool) {
-	b.bindCues(cues)
+func (b *nativeSubtitleBridge) ActiveText(cues []subtitle.Cue, gen uint64, pos time.Duration, offsetMs int) (text string, nextChange time.Duration, hasNext bool) {
+	b.bindCues(cues, gen)
 	if b.idx == nil {
 		b.idx = subtitle.NewLiveCueIndex(cues)
 	}
@@ -215,8 +216,8 @@ func nativeSubtitleOffsetTime(pos time.Duration, offsetMs int64) time.Duration {
 
 // SortedCueAt returns the latest active cue at pos using a cached prefix-max-end
 // index so dialogue gaps do not scan the preceding track.
-func (b *nativeSubtitleBridge) SortedCueAt(cues []subtitle.Cue, pos time.Duration) *subtitle.Cue {
-	b.bindCues(cues)
+func (b *nativeSubtitleBridge) SortedCueAt(cues []subtitle.Cue, gen uint64, pos time.Duration) *subtitle.Cue {
+	b.bindCues(cues, gen)
 	if len(cues) == 0 {
 		return nil
 	}
@@ -226,22 +227,31 @@ func (b *nativeSubtitleBridge) SortedCueAt(cues []subtitle.Cue, pos time.Duratio
 	return b.sortedIdx.At(pos)
 }
 
-// Extraction appends in-order batches in place or replaces the slice on merge.
-func (b *nativeSubtitleBridge) bindCues(cues []subtitle.Cue) {
+// An in-place append can extend the cached prefix. Trims and replacements reset
+// the bridge, and the generation also catches edits with the same slice bounds.
+func (b *nativeSubtitleBridge) bindCues(cues []subtitle.Cue, gen uint64) {
 	var first *subtitle.Cue
 	if len(cues) > 0 {
 		first = &cues[0]
 	}
-	if b.first != first || b.length != len(cues) {
-		if b.first != first || len(cues) < b.length {
+	if b.gen != gen || b.first != first || b.length != len(cues) {
+		if b.first != first || len(cues) <= b.length {
 			b.maxEnd = b.maxEnd[:0]
 		}
-		b.first, b.length, b.idx, b.sortedIdx = first, len(cues), nil, nil
+		b.gen, b.first, b.length = gen, first, len(cues)
+		b.idx, b.sortedIdx = nil, nil
 	}
 }
 
 func (b *nativeSubtitleBridge) Reset() {
 	*b = nativeSubtitleBridge{}
+}
+
+func (a *app) replacePlayerSubtitleCues(cues []subtitle.Cue) {
+	a.player.subCues = cues
+	ex := a.playerExtra()
+	ex.subCuesGen++
+	ex.nativeSubBridge.Reset()
 }
 
 // cueTranslationEnabled reports whether cue-based captions (an external
@@ -381,14 +391,21 @@ func (a *app) applyEmbeddedCueBatch(reqID, subGen uint64, batch []subtitle.Cue) 
 	if a.player.loadReqID != reqID || a.player.subGen != subGen || len(batch) == 0 {
 		return
 	}
-	a.player.subCues = mergeSortedCues(a.player.subCues, batch)
+	previous := a.player.subCues
+	cues := mergeSortedCues(previous, batch)
 	const liveCueLimit = 1024
 	rolling := !a.isCurrentMediaFinite(0)
 	if lb := a.player.lookback; lb != nil {
 		rolling = !lb.IsFinite(time.Now())
 	}
-	if len(a.player.subCues) > liveCueLimit && rolling {
-		a.player.subCues = slices.Delete(a.player.subCues, 0, len(a.player.subCues)-liveCueLimit)
+	switch {
+	case len(cues) > liveCueLimit && rolling:
+		a.replacePlayerSubtitleCues(slices.Delete(cues, 0, len(cues)-liveCueLimit))
+	case len(previous) == 0 || &previous[0] != &cues[0]:
+		a.replacePlayerSubtitleCues(cues)
+	default:
+		a.player.subCues = cues
+		a.playerExtra().subCuesGen++
 	}
 	a.player.subStatus = fmt.Sprintf(a.trPlayer("已载入内嵌字幕（%d 条）"), len(a.player.subCues))
 }
