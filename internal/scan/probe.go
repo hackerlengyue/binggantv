@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -192,6 +193,7 @@ func httpProbeWithClient(ctx context.Context, client *http.Client, rawURL, userA
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
+		err = source.ScrubURLError(err)
 		return meta, &ProbeError{Reason: ProbeReasonRequestFailed, Detail: err.Error(), Err: err}
 	}
 	source.ApplyHeaders(req, headers, userAgent)
@@ -506,7 +508,7 @@ func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *u
 		ProxyURL:           probeOpts.proxyURL,
 		DisableSystemProxy: probeOpts.disableSystemProxy,
 	}
-	useProxyUpstream := isHTTP && source.HasCredentialHeaders(headers)
+	useProxyUpstream := isHTTP && (source.HasCredentialHeaders(headers) || !source.IsRestrictedMediaHost(streamURL.Hostname()) || streamURL.User != nil)
 	meta, err := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, useProxyUpstream, probeOpts.rtspOverTCP, probeOpts.fast)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) && !errors.Is(err, errDefinitiveProbeHTTP) {
@@ -524,6 +526,13 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 	isHTTP := scheme == "http" || scheme == "https"
 	inputTarget := streamURL.String()
 	if useProxyUpstream {
+		// ApplyHeaders ignores padded User-Agent names. Run passes the resolved
+		// value separately, so omit those names before the proxy validates headers.
+		opts.Headers = maps.Clone(opts.Headers)
+		maps.DeleteFunc(opts.Headers, func(name, _ string) bool {
+			trimmed := strings.TrimSpace(name)
+			return name != trimmed && strings.EqualFold(trimmed, "User-Agent")
+		})
 		localURL, stopProxy, err := source.StartSameOriginHTTPProxyWithOptions(ctx, inputTarget, opts)
 		if err != nil {
 			return ProbeMetadata{}, err

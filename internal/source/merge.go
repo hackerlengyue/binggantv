@@ -419,6 +419,9 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 	}
 
 	appendRoute := func(e *mergedEntry, route model.Channel) {
+		if len(e.subs) >= m3u.MaxSubChannelsPerChannel {
+			return
+		}
 		if len(e.subs) == 0 {
 			url, primaryURL := route.URL(), e.primary.URL()
 			// A different URL already distinguishes the routes unless it
@@ -557,6 +560,7 @@ func NewMergeConfig(title string, sourceIDs []string, allConfigs []*model.Config
 		if c, ok := byID[id]; ok && !c.Archive && c.Type != model.ConfigTypeMerge {
 			selected = append(selected, c)
 			validIDs = append(validIDs, id)
+			delete(byID, id)
 		}
 	}
 	res, err := BuildMergeResult(selected)

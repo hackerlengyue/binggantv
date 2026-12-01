@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode"
 
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
@@ -130,6 +131,9 @@ func resolvePlaylistURLTvgs(base *url.URL, rawURLs []string) []string {
 	resolved := make([]string, 0, len(rawURLs))
 	seen := make(map[string]struct{}, len(rawURLs))
 	for _, entry := range rawURLs {
+		if strings.ContainsRune(entry, '\\') || strings.IndexFunc(entry, unicode.IsControl) >= 0 {
+			continue
+		}
 		trimmed := strings.TrimSpace(entry)
 		if trimmed == "" {
 			continue
@@ -143,12 +147,9 @@ func resolvePlaylistURLTvgs(base *url.URL, rawURLs []string) []string {
 			if !canResolve {
 				continue
 			}
-			resolvedURL := base.ResolveReference(endpoint)
-			if resolvedURL.Hostname() == "" {
-				continue
-			}
-			out = resolvedURL.String()
-		} else if endpoint.Hostname() == "" {
+			out = base.ResolveReference(endpoint).String()
+		}
+		if !m3u.IsValidHTTPURL(out) {
 			continue
 		}
 		if _, dup := seen[out]; dup {
@@ -160,10 +161,36 @@ func resolvePlaylistURLTvgs(base *url.URL, rawURLs []string) []string {
 	return resolved
 }
 
+func isRemotePlaylistShareHost(host string) bool {
+	host = strings.TrimSpace(host)
+	return host != "" && !strings.EqualFold(host, "localhost") &&
+		(strings.ContainsAny(host, ".:") || parseHostIP(strings.ToLower(host)).IsValid())
+}
+
+func isRemotePlaylistSharePath(filePath string) bool {
+	normalized := strings.ReplaceAll(filePath, `\`, "/")
+	if !strings.HasPrefix(normalized, "//") {
+		return false
+	}
+	host, rest, _ := strings.Cut(strings.TrimLeft(normalized, "/"), "/")
+	if host == "?" || host == "." {
+		namespace, rest, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
+		if !strings.EqualFold(namespace, "UNC") {
+			return false
+		}
+		host, _, _ = strings.Cut(strings.TrimLeft(rest, "/"), "/")
+	}
+	return isRemotePlaylistShareHost(host)
+}
+
 // ImportLocalFile reads and parses a local .m3u / .m3u8 / .txt file into a Config.
 func ImportLocalFile(filePath, title string) (*model.Config, error) {
+	const remoteShareDetail = "不支持从远程共享主机导入播放列表"
 	if len(filePath) >= 5 && strings.EqualFold(filePath[:5], "file:") {
 		u, ok := model.LocalFileURL(filePath, nil)
+		if ok && isRemotePlaylistShareHost(u.Host) {
+			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: remoteShareDetail}
+		}
 		if !ok || (u.Host != "" && runtime.GOOS != "windows") {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "无效的本地播放列表地址"}
 		}
@@ -174,6 +201,9 @@ func ImportLocalFile(filePath, title string) (*model.Config, error) {
 			filePath = filePath[1:]
 		}
 		filePath = filepath.FromSlash(filePath)
+	}
+	if isRemotePlaylistSharePath(filePath) {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: remoteShareDetail}
 	}
 	filePath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -192,6 +222,9 @@ func ImportLocalFile(filePath, title string) (*model.Config, error) {
 	base, ok := model.LocalFileURL(playlistPath, nil)
 	if !ok {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "无效的本地播放列表路径"}
+	}
+	if isRemotePlaylistShareHost(base.Host) {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: remoteShareDetail}
 	}
 	info, err := os.Stat(filePath)
 	if err != nil {

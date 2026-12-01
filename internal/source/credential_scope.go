@@ -157,10 +157,12 @@ func SameOriginClient(base *http.Client) *http.Client {
 	return &cp
 }
 
-// scrubURLError strips userinfo and query strings from the URL carried by a *url.Error so
-// provider credentials (Xtream username/password, Stalker token=) never reach a
-// SourceError message. Only the URL text is replaced, so the error chain, net.Error
-// classification, and context/timeout detection still work on the returned value.
+// ScrubURLError redacts userinfo, query strings, and provider credentials in the
+// path of a *url.Error while preserving the underlying error for classification.
+func ScrubURLError(err error) error {
+	return scrubURLError(err)
+}
+
 func scrubURLError(err error) error {
 	uerr, ok := err.(*url.Error)
 	if !ok || uerr == nil {

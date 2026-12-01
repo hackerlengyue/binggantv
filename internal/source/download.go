@@ -30,14 +30,63 @@ func playlistDownloadContext(ctx context.Context) (context.Context, context.Canc
 
 func doSourceRequest(client *http.Client, req *http.Request, catalog bool) (*http.Response, error) {
 	client = SameOriginClient(client)
-	if !catalog {
+	ownsGuard := false
+	initialRestricted := isRestrictedMediaHost(req.URL.Hostname())
+	if !initialRestricted {
+		checkRedirect := client.CheckRedirect
+		client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if isRestrictedSourceRedirect(next) {
+				return errRestrictedMediaRedirect
+			}
+			if err := checkRedirect(next, via); err != nil {
+				return err
+			}
+			if isRestrictedSourceRedirect(next) {
+				return errRestrictedMediaRedirect
+			}
+			return nil
+		}
+		if !IsRestrictedDialGuarded(client) {
+			client = withRestrictedDialGuard(client)
+			ownsGuard = IsRestrictedDialGuarded(client)
+		}
+	}
+
+	var resp *http.Response
+	var err error
+	if catalog {
+		client.Timeout = 0
+		resp, err = DoWithBodyIdle(client, req, HTTPDownloadIdleTimeout)
+	} else {
 		if client.Timeout <= 0 {
 			client.Timeout = sourceRequestTimeout
 		}
-		return client.Do(req)
+		resp, err = client.Do(req)
 	}
-	client.Timeout = 0
-	return DoWithBodyIdle(client, req, HTTPDownloadIdleTimeout)
+	if ownsGuard {
+		if err != nil {
+			client.CloseIdleConnections()
+		} else {
+			resp.Body = &sourceResponseBody{ReadCloser: resp.Body, closeIdle: client.CloseIdleConnections}
+		}
+	}
+	return resp, err
+}
+
+func isRestrictedSourceRedirect(req *http.Request) bool {
+	return req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") ||
+		isRestrictedMediaHost(req.URL.Hostname())
+}
+
+type sourceResponseBody struct {
+	io.ReadCloser
+	closeIdle func()
+}
+
+func (b *sourceResponseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.closeIdle()
+	return err
 }
 
 // DoWithBodyIdle cancels a request if headers or an individual body read

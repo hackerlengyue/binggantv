@@ -14,9 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"golang.org/x/net/http/httpguts"
 
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
@@ -289,9 +291,29 @@ func (s *StalkerClient) SeedSession(endpoint, token string) {
 	gate <- struct{}{}
 	defer func() { <-gate }()
 
-	s.resolvedEndpoint = strings.TrimSpace(endpoint)
-	s.token = strings.TrimSpace(token)
-	s.seededSession = s.resolvedEndpoint != "" && s.token != ""
+	endpoint = strings.TrimSpace(endpoint)
+	token = validStalkerToken(token)
+	portalOrigin, _, err := normalizeHTTPServerURL(s.PortalURL)
+	if err != nil || !m3u.IsValidHTTPURL(endpoint) || CanonicalOrigin(endpoint) != CanonicalOrigin(portalOrigin) || token == "" {
+		s.resolvedEndpoint, s.token, s.seededSession = "", "", false
+		return
+	}
+	s.resolvedEndpoint, s.token, s.seededSession = endpoint, token, true
+}
+
+func validStalkerToken(token string) string {
+	if !httpguts.ValidHeaderFieldValue(token) || strings.IndexFunc(token, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return strings.TrimSpace(token)
+}
+
+func stalkerResponseToken(raw []byte) string {
+	v := ojson.ParseBytes(raw).Get("js.token")
+	if v.Type != ojson.String && v.Type != ojson.Number {
+		return ""
+	}
+	return validStalkerToken(v.String())
 }
 
 // CreateLink resolves a Stalker channel's internal cmd string into a playable stream URL.
@@ -833,7 +855,7 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 				continue
 			}
 		}
-		handshakeTok := xtreamText(ojson.ParseBytes(raw).Get("js.token"))
+		handshakeTok := stalkerResponseToken(raw)
 		tok := handshakeTok
 
 		// Step 2: get_profile with the MAG250 metrics fingerprint. APTV Ch. 4.7
@@ -847,7 +869,7 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 		}
 		profileTok := ""
 		if pRaw, pErr := s.doRequest(ctx, profileURL); pErr == nil {
-			profileTok = xtreamText(ojson.ParseBytes(pRaw).Get("js.token"))
+			profileTok = stalkerResponseToken(pRaw)
 			if profileTok != "" {
 				tok = profileTok
 			}
@@ -857,7 +879,7 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 		case tok == "":
 			// Neither call produced a token: try the token-less handshake variant once.
 			if raw2, err2 := s.doRequest(ctx, ep+"?token=&JsHttpRequest=1-xml&action=handshake&type=stb"); err2 == nil {
-				tok = xtreamText(ojson.ParseBytes(raw2).Get("js.token"))
+				tok = stalkerResponseToken(raw2)
 			}
 		case handshakeTok == "" && profileTok != "":
 			// Profile-first portals authenticate the other way around: get_profile
@@ -868,7 +890,7 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 			raw2, err2 := s.requestSessionData(ctx, ep, "?action=handshake&type=stb&JsHttpRequest=1-xml")
 			if err2 != nil {
 				tok = ""
-			} else if hTok := xtreamText(ojson.ParseBytes(raw2).Get("js.token")); hTok != "" {
+			} else if hTok := stalkerResponseToken(raw2); hTok != "" {
 				tok = hTok
 			}
 		}

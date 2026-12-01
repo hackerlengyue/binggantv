@@ -309,7 +309,7 @@ func TestMediaProbe(t *testing.T) {
 	ffprobe := fakeFFprobe(t, `{"streams":[{"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
 {"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"avg_frame_rate":"0/0","r_frame_rate":"30000/1001"},
 {"codec_type":"audio","codec_name":"aac","channel_layout":"5.1","channels":6}]}`)
-	if meta, err := MediaProbe(t.Context(), ffprobe, "https://example.test/live", "ScanAgent", map[string]string{
+	if meta, err := MediaProbe(t.Context(), ffprobe, "https://127.0.0.1/live", "ScanAgent", map[string]string{
 		"Accept-Language": "en-US",
 	}, true); err != nil || meta.Codec != "hevc" || meta.Width != 3840 || meta.Height != 2160 || meta.DPI != "4K" ||
 		math.Abs(meta.FPS-30000.0/1001) > 0.0001 || meta.AudioLayout != "5.1" || meta.Latency <= 0 {
@@ -317,7 +317,7 @@ func TestMediaProbe(t *testing.T) {
 	}
 	base := []string{"-v", "warning", "-print_format", "json", "-show_entries", probeEntries}
 	wantHTTP := append(slices.Clone(base), "-user_agent", "ScanAgent", "-headers",
-		"Accept: */*\r\nAccept-Language: en-US\r\n", "-protocol_whitelist", probeProtocolWhitelist, "-i", "https://example.test/live")
+		"Accept: */*\r\nAccept-Language: en-US\r\n", "-protocol_whitelist", probeProtocolWhitelist, "-i", "https://127.0.0.1/live")
 	if got := readArgs(); !slices.Equal(got, wantHTTP) {
 		t.Errorf("HTTP args = %q, want %q", got, wantHTTP)
 	}
@@ -616,7 +616,7 @@ func TestRound56CodexEnhancedScanSupportsRTSPS(t *testing.T) {
 func TestRunResolvesHeaderUserAgentOnceForAllCandidates(t *testing.T) {
 	const expr = "Scan/RANDOM(16)"
 	cfg := Config{
-		Template: "http://example.test/(1-4)", Concurrency: 4, Timeout: 2 * time.Second, MaxCandidates: 4,
+		Template: "http://127.0.0.1/(1-4)", Concurrency: 4, Timeout: 2 * time.Second, MaxCandidates: 4,
 		UserAgent: "unused/[]", Headers: map[string]string{" user-agent ": expr},
 	}
 	check := func(t *testing.T, results []Result, agents []string, phase Phase, err error) {
@@ -694,7 +694,7 @@ func TestProxyProbeRetryHTTPStatus(t *testing.T) {
 		calls int
 	}{{"401", 1}, {"403", 1}, {"404", 1}, {"410", 1}, {"416", 2}} {
 		t.Setenv("KANKAN_SCAN_TEST_STDERR", "[http] HTTP error "+test.code+" response")
-		_, err := MediaProbe(t.Context(), binary, "http://example.test/playlist", "", nil, false)
+		_, err := MediaProbe(t.Context(), binary, "http://127.0.0.1/playlist", "", nil, false)
 		if err == nil || len(calls()) != test.calls {
 			t.Fatalf("HTTP %s: want %d calls and a failure", test.code, test.calls)
 		}

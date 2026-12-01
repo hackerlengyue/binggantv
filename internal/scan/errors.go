@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"binggantv/internal/source"
 )
 
 // scanTemplateErrorMessage is the localized hint APTV shows for a malformed
@@ -172,6 +174,7 @@ func newProbeTransportError(err error) *ProbeError {
 	if err == nil {
 		return nil
 	}
+	err = source.ScrubURLError(err)
 	return &ProbeError{
 		Reason: probeErrorReason(err),
 		Detail: fmt.Sprintf("HTTP media probe: %v", err),
