@@ -14,3 +14,29 @@ func init() {
 	dictTr[key] = "Genişletilen bağlantıların toplam uzunluğu sınırı aşıyor (%d bayt)"
 	dictVi[key] = "Tổng độ dài các liên kết sau khi mở rộng vượt quá giới hạn (%d byte)"
 }
+
+func init() {
+	const proxy = "请先在设置中添加与快速播放相同的代理，再导入订阅。"
+	dictEn[proxy] = "Before importing the subscription, add the same proxy in Settings that you use for Quick Play."
+	dictZhHant[proxy] = "請先在設定中加入與快速播放相同的代理伺服器，再匯入訂閱。"
+	dictAr[proxy] = "قبل استيراد الاشتراك، أضِف في الإعدادات نفس الخادم الوكيل المستخدم في التشغيل السريع."
+	dictDe[proxy] = "Füge vor dem Import des Abonnements in den Einstellungen denselben Proxy hinzu, den du für die Schnellwiedergabe verwendest."
+	dictEs[proxy] = "Antes de importar la suscripción, añade en los ajustes el mismo proxy que usas para la reproducción rápida."
+	dictJa[proxy] = "設定でクイック再生と同じプロキシを追加してから、サブスクリプションをインポートしてください。"
+	dictPt[proxy] = "Antes de importar a assinatura, adicione nas configurações o mesmo proxy usado na reprodução rápida."
+	dictRu[proxy] = "Перед импортом подписки добавьте в настройках тот же прокси, что и для быстрого воспроизведения."
+	dictTh[proxy] = "ก่อนนำเข้าการสมัครรับข้อมูล ให้เพิ่มพร็อกซีเดียวกับที่ใช้ในการเล่นด่วนในการตั้งค่า"
+	dictTr[proxy] = "Aboneliği içe aktarmadan önce Ayarlar bölümüne hızlı oynatma için kullandığınız proxy sunucusunu ekleyin."
+	dictVi[proxy] = "Trước khi nhập gói đăng ký, hãy thêm proxy đang dùng cho Phát nhanh vào phần Cài đặt."
+
+	const dataStore = "数据存储未初始化"
+	dictAr[dataStore] = "لم تتم تهيئة مخزن البيانات"
+	dictDe[dataStore] = "Der Datenspeicher wurde noch nicht initialisiert"
+	dictEs[dataStore] = "El almacén de datos no se ha inicializado"
+	dictJa[dataStore] = "データストアが初期化されていません"
+	dictPt[dataStore] = "O armazenamento de dados não foi inicializado"
+	dictRu[dataStore] = "Хранилище данных не инициализировано"
+	dictTh[dataStore] = "ยังไม่ได้เตรียมพื้นที่จัดเก็บข้อมูลให้พร้อมใช้งาน"
+	dictTr[dataStore] = "Veri deposu henüz başlatılmadı"
+	dictVi[dataStore] = "Kho dữ liệu chưa được khởi tạo"
+}

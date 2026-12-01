@@ -2004,6 +2004,9 @@ func (a *app) finishSplitNativeHLSProbe(startID, winGen uint64, live bool) {
 		return
 	}
 	slot := &s.slots[owner]
+	if slot.nativeHLS != nativeHLSChecking {
+		return // A suspended tile may still receive its canceled probe result.
+	}
 	slot.cancel = nil
 	slot.nativeHLS = nativeHLSUnknown
 	if live {
@@ -3011,7 +3014,7 @@ func splitSlotEnded(slot *splitSlot) bool {
 func splitSlotFinite(slot *splitSlot) bool {
 	return (slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD())) ||
 		(slot.vp != nil && !slot.relaySess.LiveEOFAfterEndList() && slot.vp.Duration() > 0) ||
-		(slot.nativeSurf != nil && slot.nativeHLS != nativeHLSLive && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
+		(slot.nativeSurf != nil && slot.nativeHLS == nativeHLSUnknown && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
 }
 
 // pauseSplitSlotsForSuspend marks playing and connecting tiles for a reconnect
@@ -3025,10 +3028,16 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 	for i := range s.slots {
 		slot := &s.slots[i]
 		connecting := slot.loading && slot.cancel != nil
+		finite := splitSlotFinite(slot)
 		liveEnded := slot.channel != nil && slot.errMsg == "" && slot.nativeSurf != nil &&
-			!splitSlotFinite(slot) && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended")
+			!finite && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended")
 		if slot.channel != nil && slot.errMsg == "" && slot.vp != nil && slot.vp.Ended() {
-			liveEnded = !splitSlotFinite(slot) || slot.relaySess.LiveEOFAfterEndList()
+			liveEnded = !finite || slot.relaySess.LiveEOFAfterEndList()
+		}
+		if !connecting && slot.nativeHLS == nativeHLSChecking && slot.cancel != nil {
+			slot.cancel()
+			slot.cancel = nil
+			slot.nativeHLS = nativeHLSUnknown
 		}
 		if slot.powerPaused || (!connecting && !splitSlotActivelyPlaying(slot) && !liveEnded) {
 			continue
@@ -3045,13 +3054,13 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 			continue
 		}
 		if slot.vp != nil {
-			if splitSlotFinite(slot) && !slot.relaySess.LiveEOFAfterEndList() && slot.wakePosition == 0 {
+			if finite && !slot.relaySess.LiveEOFAfterEndList() && slot.wakePosition == 0 {
 				slot.wakePosition = max(0, slot.vp.Position())
 			}
 			slot.vp.Pause()
 		}
 		if slot.nativeSurf != nil {
-			if splitSlotFinite(slot) && slot.wakePosition == 0 {
+			if finite && slot.wakePosition == 0 {
 				pos := nativeLiveSanitizePosition(slot.nativeSnap.PositionSec, 0)
 				slot.wakePosition = max(0, time.Duration(pos*float64(time.Second)))
 			}

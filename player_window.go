@@ -230,6 +230,7 @@ type playerExtraState struct {
 	// offset is what ← / → adjust; only Enter commits it to the channel row.
 	fusionCalOpen     bool
 	fusionCalDraftMs  int
+	fusionCalOrigMs   int
 	fusionCalSaveErr  string
 	fusionCalHoldAt   time.Time // first press of the current hold
 	fusionCalHoldLast time.Time // most recent repeat, to detect a broken hold
@@ -6081,6 +6082,10 @@ func (a *app) stepFusionSyncStartup(vp, audioVP *ui.VideoPlayer) bool {
 func (a *app) openFusionCalibration() {
 	a.cancelSubtitlePositionAdjust()
 	ex := a.playerExtra()
+	if ex.fusionCalOpen {
+		return
+	}
+	ex.fusionCalOrigMs = a.player.audioOffsetM
 	ex.fusionCalSaveErr = ""
 	ex.fusionCalOpen = true
 	ex.fusionCalDraftMs = a.player.audioOffsetM
@@ -6172,7 +6177,7 @@ func (a *app) cancelFusionCalibrationOverlay() {
 	ex.fusionCalHoldLast = time.Time{}
 	ex.fusionCalHoldDir = 0
 	prevOffset := a.player.audioOffsetM
-	a.syncActiveRouteFusionOffset()
+	a.player.audioOffsetM = ex.fusionCalOrigMs
 	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
 }
 
