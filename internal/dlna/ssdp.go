@@ -1240,9 +1240,7 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 	if host == "" {
 		return false
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return allowLoopback
-	}
+	// Classify IP literals before DNS suffixes because IPv6 zones can end in .localhost or .local.
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap().WithZone("")
 		if ip == dlnaAWSIPv6IMDS {
@@ -1251,7 +1249,10 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 		if ip.IsLoopback() {
 			return allowLoopback
 		}
-		return ip.IsPrivate() || !source.IsRestrictedMediaHost(ip.String())
+		return ip.IsPrivate() || !source.IsRestrictedMediaAddr(ip)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return allowLoopback
 	}
 	if host == "local" || strings.HasSuffix(host, ".local") {
 		return true
