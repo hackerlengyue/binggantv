@@ -139,7 +139,7 @@ func (s *LookBackSession) AdvanceToNextProgram(
 		// is already stale and the caller should re-resolve the programme.
 		return nil, false, false
 	}
-	catchupURL, built := BuildCatchupURL(ch, cfgCatchup, cfgCatchupSource, prog.Start, prog.End, replacePLTV)
+	catchupURL, built := buildCatchupURLAt(ch, cfgCatchup, cfgCatchupSource, prog.Start, prog.End, now, replacePLTV)
 	if !built {
 		return nil, false, false
 	}
@@ -171,8 +171,8 @@ func (s *LookBackSession) AdvanceToNextProgram(
 }
 
 // IsFiniteCatchup reports whether a catchup window is a bounded past archive
-// whose HLS output will never grow again. Only completed programmes that ended
-// before now qualify. Live-following catchups and template-less "shift" streams
+// whose HLS output will never grow again. Only completed programmes qualify.
+// Live-following catchups and template-less "shift" streams
 // without a bounded past end keep following the live timeline, so they must be
 // treated as live (rolling HLS segments) instead of finite (hls_list_size=0,
 // which retains every segment and would grow the temp directory without bound).
@@ -186,12 +186,12 @@ func catchupWindowIsFinite(isShift bool, start, end, now time.Time, followsLive 
 	if followsLive {
 		return false
 	}
-	if isShift && (end.IsZero() || !end.Before(now)) {
+	if isShift && (end.IsZero() || end.After(now)) {
 		// Shift playback starts at the live edge: an open or still-airing end
 		// means the window is still being appended to by the origin.
 		return false
 	}
-	if end.IsZero() || !end.Before(now) {
+	if end.IsZero() || end.After(now) {
 		return false
 	}
 	// A malformed window that does not advance cannot be a usable archive.
@@ -202,7 +202,7 @@ func catchupWindowIsFinite(isShift bool, start, end, now time.Time, followsLive 
 // Live-following sessions and shift sessions without a bounded past end report
 // false so callers keep rolling segment deletion enabled.
 func (s *LookBackSession) IsFinite(now time.Time) bool {
-	if s == nil {
+	if s == nil || isOpenFlussonicHLS(s.CatchupURL) {
 		return false
 	}
 	return catchupWindowIsFinite(s.IsShift, s.ProgramStart, s.ProgramEnd, now, s.FollowsLiveTimeline)
@@ -225,6 +225,10 @@ func BuildCatchupURL(
 	start, end time.Time,
 	replacePLTVWithTVOD bool,
 ) (string, bool) {
+	return buildCatchupURLAt(ch, cfgCatchup, cfgCatchupSource, start, end, time.Now(), replacePLTVWithTVOD)
+}
+
+func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, start, end, now time.Time, replacePLTVWithTVOD bool) (string, bool) {
 	baseURL := ch.URL()
 	mode, tpl := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
 	switch mode {
@@ -232,15 +236,21 @@ func BuildCatchupURL(
 		return "", false
 	}
 
-	if end.IsZero() || !end.After(start) {
+	hasEnd := !end.IsZero() && end.After(start)
+	ended := hasEnd && !end.After(now)
+	if !hasEnd {
 		end = start.Add(time.Hour)
 	}
 	end = end.In(start.Location())
 	durationSec := max(60, int64(end.Sub(start).Seconds()))
+	xtream := mode == "xc" || mode == "xtream"
 
 	var raw string
 	switch {
 	case tpl != "":
+		if xtream {
+			tpl = prepareXtreamCatchupTemplate(tpl, start, end, ch[model.KeyStreamID] != "")
+		}
 		expanded := m3u.ExpandCatchupURL(tpl, start, end)
 		target, _, _ := strings.Cut(expanded, "#")
 		target, _, _ = strings.Cut(target, "?")
@@ -257,12 +267,18 @@ func BuildCatchupURL(
 				}
 			}
 		}
-	case mode == "xc" || mode == "xtream":
-		raw = buildXtreamCatchup(ch, start, durationSec/60)
+	case xtream:
+		raw = buildXtreamCatchup(ch, start, xtreamCatchupMinutes(floorCatchupMinute(start), end))
 	case (mode == "flussonic" || mode == "flussonic-hls" || mode == "flussonic-ts" || mode == "fs") && baseURL != "":
-		raw = buildFlussonicCatchup(baseURL, start, durationSec)
+		if ended {
+			durationSec = end.Unix() - start.Unix()
+			if end.Nanosecond() != 0 {
+				durationSec++
+			}
+		}
+		raw = buildFlussonicCatchup(baseURL, start, durationSec, ended)
 	case mode == "shift" && baseURL != "":
-		raw = appendCatchupQuery(baseURL, "utc="+strconv.FormatInt(start.Unix(), 10)+"&lutc="+strconv.FormatInt(time.Now().Unix(), 10))
+		raw = appendCatchupQuery(baseURL, "utc="+strconv.FormatInt(start.Unix(), 10)+"&lutc="+strconv.FormatInt(now.Unix(), 10))
 	case hasPLTVPath(baseURL):
 		// Default APTV /PLTV/ playseek convention when no explicit catchup-source is present.
 		raw = appendCatchupQuery(baseURL, "playseek="+start.Format("20060102150405")+"-"+end.Format("20060102150405"))
@@ -278,6 +294,42 @@ func BuildCatchupURL(
 		return "", false
 	}
 	return raw, true
+}
+
+func floorCatchupMinute(t time.Time) time.Time {
+	return t.Add(-time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
+}
+
+func xtreamCatchupMinutes(start, end time.Time) int64 {
+	d := end.Sub(start)
+	minutes := int64(d / time.Minute)
+	if d%time.Minute != 0 {
+		minutes++
+	}
+	return max(1, minutes)
+}
+
+func prepareXtreamCatchupTemplate(tpl string, start, end time.Time, imported bool) string {
+	const startField = "&start=${(b)yyyy-MM-dd:HH-mm"
+	endpoint, _, _ := strings.Cut(tpl, "?")
+	before, after, hasStart := strings.Cut(tpl, startField)
+	zone, rest, hasFormatEnd := strings.Cut(after, "}")
+	if imported && strings.HasSuffix(endpoint, "/streaming/timeshift.php") && hasStart && hasFormatEnd {
+		// Xtream EPG attaches the provider's wall-clock offset to each
+		// programme. It may differ from the panel offset recorded at import.
+		// Bare UTC or Local timestamps cannot identify the provider's zone.
+		if start.Location() != time.UTC && start.Location() != time.Local {
+			offset, numeric := strings.CutPrefix(zone, "|")
+			_, offsetErr := time.Parse("-07:00", offset)
+			if zone == ":utc" || (numeric && offsetErr == nil) {
+				tpl = before + startField + "}" + rest
+			}
+		}
+		start = floorCatchupMinute(start)
+	}
+	minutes := strconv.FormatInt(xtreamCatchupMinutes(start, end), 10)
+	tpl = strings.ReplaceAll(tpl, "${duration_min}", minutes)
+	return strings.ReplaceAll(tpl, "{duration_min}", minutes)
 }
 
 // isCatchupQuerySuffix reports whether a template is a bare query suffix that
@@ -402,7 +454,7 @@ func xtreamPortalRoot(escapedPath string) string {
 	return root
 }
 
-func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64) string {
+func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64, ended bool) string {
 	base, fragment, hasFragment := strings.Cut(baseURL, "#")
 	u, err := url.Parse(base)
 	if err != nil {
@@ -414,10 +466,16 @@ func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64) s
 	ts := strconv.FormatInt(start.Unix(), 10)
 	dur := strconv.FormatInt(durationSec, 10)
 	switch {
-	case slash >= 0 && err == nil && baseName == "index.m3u8":
-		setCatchupEscapedPath(u, p[:slash]+"/timeshift_abs-"+ts+".m3u8")
-	case slash >= 0 && err == nil && baseName == "video.m3u8":
-		setCatchupEscapedPath(u, p[:slash]+"/archive-"+ts+"-"+dur+".m3u8")
+	case slash >= 0 && err == nil && (baseName == "index.m3u8" || baseName == "index.fmp4.m3u8" || baseName == "video.m3u8"):
+		tail := strings.TrimPrefix(strings.TrimPrefix(baseName, "index"), "video")
+		name := "timeshift_abs-" + ts
+		if ended {
+			name = "index-" + ts + "-" + dur
+			if baseName == "video.m3u8" {
+				name = "archive-" + ts + "-" + dur
+			}
+		}
+		setCatchupEscapedPath(u, p[:slash]+"/"+name+tail)
 	default:
 		// Preserve provider parameters byte-for-byte, including signed escapes.
 		var fields []string
@@ -431,6 +489,26 @@ func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64) s
 		u.RawQuery = strings.Join(append(fields, "duration="+dur, "utc="+ts), "&")
 	}
 	return withCatchupFragment(u.String(), fragment, hasFragment)
+}
+
+// isOpenFlussonicHLS recognizes absolute and relative timeshift URLs,
+// including older catchup templates that can outlive the EPG programme.
+func isOpenFlussonicHLS(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	name, ok := strings.CutSuffix(path.Base(u.Path), ".m3u8")
+	if !ok {
+		return false
+	}
+	name = strings.TrimSuffix(strings.TrimSuffix(name, ".fmp4"), ".ts")
+	kind, seconds, _ := strings.Cut(name, "-")
+	if kind != "timeshift_abs" && kind != "timeshift_rel" {
+		return false
+	}
+	_, err = strconv.ParseInt(seconds, 10, 64)
+	return err == nil
 }
 
 func hasPLTVPath(raw string) bool {

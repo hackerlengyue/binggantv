@@ -20,7 +20,7 @@ import (
 
 const (
 	hlsDefineTag                = "#EXT-X-DEFINE:"
-	maxHLSProxyTargets          = 4096
+	maxHLSProxyTargets          = 8192 // Keep simultaneous long video and alternate-audio windows.
 	MaxExpandedHLSPlaylistBytes = 16 << 20
 	MaxHLSResolvedURILen        = 64 << 10
 	maxHLSProxyRegistryBytes    = 16 << 20
@@ -32,7 +32,7 @@ var ErrHLSPlaylistTooLarge = errors.New("expanded HLS playlist exceeds size limi
 
 // ErrHLSProxyBudgetExceeded is returned when a single playlist response references more
 // distinct upstream targets than the proxy registry can retain without evicting members of
-// that same response (for example a 4,096-segment VOD manifest under a pinned root).
+// that same response.
 var ErrHLSProxyBudgetExceeded = errors.New("HLS playlist references more targets than the proxy registry can retain")
 
 // ErrHLSProxyBatchClosed is returned when a staged batch is reused after commit or abort.
@@ -305,14 +305,24 @@ func (a *HLSProxyTargets) register(rawURL string, inherited HLSVariables, root b
 		if oldest == nil {
 			break
 		}
-		oldToken := oldest.Value.(string)
-		oldTarget := a.targets[oldToken]
-		a.recent.Remove(oldest)
-		delete(a.targets, oldToken)
-		delete(a.tokens, hlsTargetKey(oldTarget.url, oldTarget.inherited))
-		a.totalBytes -= len(oldTarget.url) + len(oldTarget.inherited.definitions)
+		a.evictLocked(oldest)
 	}
 	return token
+}
+
+func (a *HLSProxyTargets) evictLocked(node *list.Element) {
+	token := node.Value.(string)
+	a.recent.Remove(node)
+	target, ok := a.targets[token]
+	if !ok || target.recent != node {
+		return
+	}
+	delete(a.targets, token)
+	key := hlsTargetKey(target.url, target.inherited)
+	if a.tokens[key] == token {
+		delete(a.tokens, key)
+	}
+	a.totalBytes -= len(target.url) + len(target.inherited.definitions)
 }
 
 func (a *HLSProxyTargets) Lookup(token string) (string, HLSVariables, bool) {
@@ -491,26 +501,15 @@ func (b *HLSProxyBatch) Commit() error {
 	protected := make(map[string]struct{}, len(b.entries))
 	for i := range b.entries {
 		entry := &b.entries[i]
-		if token, ok := reg.tokens[entry.key]; ok {
-			if target, live := reg.targets[token]; live {
-				reg.recent.MoveToFront(target.recent)
-				if token == entry.token {
-					protected[token] = struct{}{}
-					continue
-				}
-				// A concurrent manifest published this target first. Keep this response's own
-				// capability resolvable as well: its playlist was already rewritten with it,
-				// so reusing the other token would hand the player a dead URL.
-				reg.targets[entry.token] = hlsProxyTarget{url: entry.url, inherited: entry.inherited, recent: reg.recent.PushFront(entry.token)}
-				reg.tokens[entry.key] = entry.token
-				reg.totalBytes += entry.size
-				protected[entry.token] = struct{}{}
-				continue
-			}
+		// Another commit may have changed the key's preferred token since this
+		// response was rendered. Reuse this exact token's node when it is live.
+		if target, live := reg.targets[entry.token]; live {
+			reg.recent.MoveToFront(target.recent)
+		} else {
+			reg.targets[entry.token] = hlsProxyTarget{url: entry.url, inherited: entry.inherited, recent: reg.recent.PushFront(entry.token)}
+			reg.totalBytes += entry.size
 		}
-		reg.targets[entry.token] = hlsProxyTarget{url: entry.url, inherited: entry.inherited, recent: reg.recent.PushFront(entry.token)}
 		reg.tokens[entry.key] = entry.token
-		reg.totalBytes += entry.size
 		protected[entry.token] = struct{}{}
 	}
 	for len(reg.targets) > maxHLSProxyTargets || (reg.totalBytes > maxHLSProxyRegistryBytes && len(reg.targets) > 1) {
@@ -530,15 +529,7 @@ func (b *HLSProxyBatch) Commit() error {
 		if oldest == nil {
 			break
 		}
-		evictedToken := oldest.Value.(string)
-		evicted := reg.targets[evictedToken]
-		reg.recent.Remove(oldest)
-		delete(reg.targets, evictedToken)
-		evictedKey := hlsTargetKey(evicted.url, evicted.inherited)
-		if mapped, ok := reg.tokens[evictedKey]; ok && mapped == evictedToken {
-			delete(reg.tokens, evictedKey)
-		}
-		reg.totalBytes -= len(evicted.url) + len(evicted.inherited.definitions)
+		reg.evictLocked(oldest)
 	}
 	b.closed = true
 	b.entries = nil

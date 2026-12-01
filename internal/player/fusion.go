@@ -25,6 +25,12 @@ type FusionPlayable interface {
 	SetRate(r float64)
 }
 
+// The MyGo playback adapter exposes Ended through its embedded VideoPlayer.
+func fusionPlaybackEnded(p FusionPlayable) bool {
+	state, ok := p.(interface{ Ended() bool })
+	return ok && state.Ended()
+}
+
 // FusionSyncEngine synchronizes split video+audio streams and HomePod/manual audio delay offsets
 // following APTV Ch. 7.4 (initial grace window, drift threshold, micro-rate correction, hard-seek fallback).
 type FusionSyncEngine struct {
@@ -234,22 +240,41 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 		base = 1.0
 	}
 	now := f.nowFn()
+	audioEnded := fusionPlaybackEnded(f.audio)
 	if !f.playbackScheduled {
-		if !f.video.Ready() || !f.audio.Ready() {
+		if !f.video.Ready() || (!audioEnded && !f.audio.Ready()) {
 			return 0, false
 		}
 		videoPos := f.video.Position()
 		if videoPos < 0 {
 			return 0, false
 		}
-		f.audio.Seek(f.targetAudioPositionLocked(videoPos))
 		f.video.SetRate(base)
-		f.audio.SetRate(base)
+		if !audioEnded {
+			f.audio.Seek(f.targetAudioPositionLocked(videoPos))
+			f.audio.SetRate(base)
+		}
 		f.video.Play()
-		f.audio.Play()
+		if !audioEnded {
+			f.audio.Play()
+		}
 		f.playbackScheduled = true
 		f.initialSyncEndsAt = now.Add(f.initialGrace)
 		return 0, true
+	}
+
+	if audioEnded {
+		// An ended audio track cannot catch up. Let the video continue and
+		// clear escalation so a later seek back into audio can sync again.
+		if f.correctingRole != "" {
+			f.restoreBaseRatesLocked(base)
+		}
+		f.resumeHeldLocked()
+		f.ineffectiveCorrectionCount = 0
+		f.seekEscalations = 0
+		f.videoCorrectionTried = false
+		f.hardSeekSettlesAt = time.Time{}
+		return 0, false
 	}
 
 	if now.Before(f.initialSyncEndsAt) {
@@ -464,7 +489,8 @@ func (f *FusionSyncEngine) resumeHeldLocked() {
 	case RoleAudio:
 		player = f.audio
 	}
-	if player != nil {
+	// MyGo's Play would rewind a side that already reached its end.
+	if player != nil && !fusionPlaybackEnded(player) {
 		player.Play()
 	}
 }

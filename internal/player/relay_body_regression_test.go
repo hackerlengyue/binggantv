@@ -274,8 +274,12 @@ func TestRelayUpstreamBodyIdleTimeout(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			got, err := io.ReadAll(resp.Body)
-			if err != nil {
-				t.Fatal(err)
+			if tc.wantStatus == http.StatusOK {
+				if err != io.ErrUnexpectedEOF {
+					t.Fatalf("live body read error = %v, want unexpected EOF", err)
+				}
+			} else if err != nil {
+				t.Fatalf("error reading the gateway error: %v", err)
 			}
 			if resp.StatusCode != tc.wantStatus {
 				t.Fatalf("status = %d, want %d (body %q)", resp.StatusCode, tc.wantStatus, got)

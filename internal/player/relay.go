@@ -170,6 +170,9 @@ type StreamOptions struct {
 	probedPlaylist         bool
 	cacheHTTPInput         bool
 	proxyRTSPRedirect      bool
+	fusionAudioProxied     bool
+	fusionAudioPlaylist    bool
+	fusionAudioFinite      bool
 }
 
 func (opts StreamOptions) usesVideoFilters() bool {
@@ -322,34 +325,44 @@ func (s *Session) recordBytes(n int64) {
 }
 
 // BytesPerSecond returns the sliding-window live throughput in bytes/sec.
-// For FFmpeg HLS relays that read via an upstream HTTP proxy session, prefer
-// the upstream proxy's network throughput rather than bursty loopback disk reads.
+// An FFmpeg HLS relay uses the throughput of its video and audio HTTP input
+// proxies when available, excluding the relay's local playlist and segment reads.
 func (s *Session) BytesPerSecond() float64 {
 	if s == nil {
 		return 0
 	}
-	if s.upstreamSess != nil {
-		return s.upstreamSess.bytesPerSecondSelf()
+	now := time.Now()
+	if s.upstreamSess != nil || s.audioUpstreamSess != nil {
+		return s.upstreamSess.bytesPerSecondSelf(now) + s.audioUpstreamSess.bytesPerSecondSelf(now)
 	}
-	return s.bytesPerSecondSelf()
+	return s.bytesPerSecondSelf(now)
 }
 
-func (s *Session) bytesPerSecondSelf() float64 {
+func (s *Session) bytesPerSecondSelf(now time.Time) float64 {
+	if s == nil {
+		return 0
+	}
 	s.metricsMu.Lock()
 	defer s.metricsMu.Unlock()
-	return s.speed.bytesPerSecond(time.Now())
+	return s.speed.bytesPerSecond(now)
 }
 
 // TotalBytes returns cumulative bytes streamed through this relay session.
-// For FFmpeg HLS relays backed by an upstream HTTP proxy session, prefer the
-// upstream proxy's network counter so speed samplers measure real download
-// traffic rather than loopback disk reads.
+// An FFmpeg HLS relay counts all HTTP input proxy bytes when available, excluding
+// local playlist and segment output so the same transfer is only counted once.
 func (s *Session) TotalBytes() int64 {
 	if s == nil {
 		return 0
 	}
-	if s.upstreamSess != nil {
-		return s.upstreamSess.totalRead.Load()
+	if s.upstreamSess != nil || s.audioUpstreamSess != nil {
+		return s.upstreamSess.totalBytesSelf() + s.audioUpstreamSess.totalBytesSelf()
+	}
+	return s.totalBytesSelf()
+}
+
+func (s *Session) totalBytesSelf() int64 {
+	if s == nil {
+		return 0
 	}
 	return s.totalRead.Load()
 }
@@ -1954,7 +1967,7 @@ func isLikelyFiniteMedia(rawURL string) bool {
 }
 
 func (opts StreamOptions) finiteHLS() bool {
-	return opts.IsFinite || (!opts.probedLiveMP4 && isLikelyFiniteMedia(opts.URL))
+	return !isOpenFlussonicHLS(opts.URL) && (opts.IsFinite || (!opts.probedLiveMP4 && isLikelyFiniteMedia(opts.URL)))
 }
 
 const maxFinitePlaylistProbeBytes = 2 << 20
@@ -2816,6 +2829,10 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 		if err != nil {
 			return nil, fmt.Errorf("融合音频：%w", err)
 		}
+		opts.fusionAudioProxied = true
+		opts.fusionAudioPlaylist = audioProbe.isPlaylist || isLikelyHLSURL(audioOpts.URL)
+		opts.fusionAudioFinite = audioProbe.finite || (!opts.fusionAudioPlaylist && !audioProbe.liveMP4 &&
+			(audioProbe.knownLength || isLikelyFiniteMedia(audioOpts.URL)))
 		opts.FusionAudioURL = audioUpSess.LocalURL
 	}
 
@@ -3623,8 +3640,12 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	}()
 
 	ct := resp.Header.Get("Content-Type")
-	isPlaylist := knownPlaylist || isLikelyHLSURL(resp.Request.URL.String()) ||
-		strings.Contains(strings.ToLower(ct), "mpegurl") || (playlistHint && (headOnly || partialHLSResponse(resp)))
+	finalURL := resp.Request.URL.String()
+	redirected := resp.Request.Response != nil
+	mediaType := netx.HTTPMediaType(ct)
+	typedMedia := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/")
+	isPlaylist := strings.Contains(mediaType, "mpegurl") ||
+		(!typedMedia && (isLikelyHLSURL(finalURL) || (!redirected && playlistHint && (headOnly || partialHLSResponse(resp)))))
 	playlistRetried := false
 	if !headOnly && !isPlaylist {
 		switch netx.InspectPartialGzipHLS(resp) {
@@ -3652,10 +3673,11 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	}()
 	var sniffed []byte
 	var sniffEOF bool
+	var sniffedTS bool
 	canSniff := resp.StatusCode == http.StatusOK ||
 		(resp.StatusCode == http.StatusPartialContent &&
 			strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Range"))), "bytes 0-"))
-	if !headOnly && !isPlaylist && canSniff && resp.Header.Get("Content-Encoding") == "" {
+	if !headOnly && !playlistRetried && canSniff && resp.Header.Get("Content-Encoding") == "" {
 		// Sniff the initial prefix so extensionless HLS playlists served with generic content types
 		// (even when the player/ffprobe sent Range: bytes=0-) are detected and have URIs rewritten.
 		bufp = relayCopyBufPool.Get().(*[32 << 10]byte)
@@ -3666,6 +3688,12 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
 			if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
 				isPlaylist = true
+			} else if probeHasMPEGTransportStream(sniffed) {
+				isPlaylist, sniffedTS = false, true
+			} else if redirected && resp.StatusCode == http.StatusOK && !bytes.HasPrefix([]byte("#EXTM3U"), trimmed) {
+				// A redirect may advertise the entry's MIME type even when its
+				// bytes describe another media format. Stream that body directly.
+				isPlaylist = false
 			}
 		}
 		if sErr == io.EOF {
@@ -3716,8 +3744,9 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if isPlaylist && resp.StatusCode == http.StatusOK &&
-		(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || (playlistRetried && resp.Header.Get("Content-Encoding") != "")) {
+	badPlaylistType := (isPlaylist || knownPlaylist || playlistHint) &&
+		(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || netx.LooksLikeHTML(sniffed))
+	if resp.StatusCode == http.StatusOK && (badPlaylistType || (playlistRetried && resp.Header.Get("Content-Encoding") != "")) {
 		http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 		return
 	}
@@ -3773,6 +3802,9 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	}
 
 	setProxyResponseHeaders(w.Header(), resp, leaf)
+	if sniffedTS {
+		w.Header().Set("Content-Type", "video/mp2t")
+	}
 	// These validators describe the upstream bytes. A rewritten manifest or
 	// decoded body has a different representation and cannot reuse them.
 	if !resp.Uncompressed && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
@@ -3816,8 +3848,13 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 				flusher.Flush()
 			}
 		}
-		if rErr != nil {
+		if rErr == io.EOF {
 			return
+		}
+		if rErr != nil {
+			// Headers are already committed. Abort the HTTP stream so even
+			// chunked responses surface a transport error to the player.
+			panic(http.ErrAbortHandler)
 		}
 	}
 }

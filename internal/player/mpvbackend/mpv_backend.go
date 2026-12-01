@@ -65,7 +65,7 @@ type Backend struct {
 	stopped       bool
 	bytes         byteEstimator
 	// lastStatsAt is the previous stats poll's timestamp, used to integrate
-	// cache-speed over the real interval on live streams.
+	// cache-speed over the interval between network demuxer readings.
 	lastStatsAt time.Time
 	metadata    metadataCache
 	// propFailures records the property names whose set failure was already
@@ -952,7 +952,7 @@ func (b *Backend) pollStats() {
 		LoadTimeout: time.Duration(req.TimeoutSec) * time.Second,
 	}
 	snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
-	var fwBytes, fileSize, cacheSpeed float64
+	var cacheSpeed float64
 	if sawBusy && !flags.IdleActive && lastErr == "" {
 		snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
 		snap.PositionSec = b.getFloat("time-pos", "playback-time")
@@ -961,9 +961,9 @@ func (b *Backend) pollStats() {
 		snap.FPS = b.getFloat("estimated-vf-fps", "container-fps")
 		snap.BitrateBps = totalBitrateBps(b.getFloat("video-bitrate"), b.getFloat("audio-bitrate"))
 		snap.DroppedFrames = b.getInt("frame-drop-count", "decoder-frame-drop-count")
-		fwBytes = b.getFloat("demuxer-cache-state/fw-bytes")
-		fileSize = b.getFloat("file-size")
-		cacheSpeed = b.getFloat("cache-speed")
+		if b.getBool("demuxer-via-network") {
+			cacheSpeed = b.getFloat("cache-speed")
+		}
 		flags.CoreIdle = b.getBool("core-idle")
 		flags.PausedForCache = b.getBool("paused-for-cache")
 		flags.Pause = b.getBool("pause")
@@ -988,7 +988,7 @@ func (b *Backend) pollStats() {
 		dtSec = now.Sub(b.lastStatsAt).Seconds()
 	}
 	b.lastStatsAt = now
-	snap.BytesRead = b.bytes.observe(snap.PositionSec, snap.DurationSec, float64(snap.BitrateBps), fwBytes, fileSize, cacheSpeed, dtSec)
+	snap.BytesRead = b.bytes.observe(cacheSpeed, dtSec)
 	if b.lastError != "" {
 		state = "failed"
 	} else if failure != "" {

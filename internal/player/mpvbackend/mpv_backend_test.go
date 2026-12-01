@@ -487,48 +487,28 @@ func TestChannelLayoutName(t *testing.T) {
 
 func TestByteEstimator(t *testing.T) {
 	var e byteEstimator
-
-	// 8 Mbit/s for 10 seconds is 10 MB.
-	if got, want := e.observe(10, 0, 8_000_000, 0, 0, 0, 0), int64(10_000_000); got != want {
-		t.Fatalf("first observation = %d, want %d", got, want)
+	for _, sample := range []struct {
+		rate, seconds float64
+		want          int64
+	}{
+		{500_000, 0, 0},
+		{500_000, 0.25, 125_000},
+		{500_000, 0.25, 250_000},
+		{0, 0.25, 250_000},
+		{-100, 0.25, 250_000},
+		{math.NaN(), 0.25, 250_000},
+		{math.Inf(1), 0.25, 250_000},
+		{100, math.NaN(), 250_000},
+		{500_000, 30, 750_000},
+	} {
+		if got := e.observe(sample.rate, sample.seconds); got != sample.want {
+			t.Fatalf("rate %g over %gs: total = %d, want %d", sample.rate, sample.seconds, got, sample.want)
+		}
 	}
-	// Forward buffered bytes add to the estimate.
-	if got, want := e.observe(10, 0, 8_000_000, 1000, 0, 0, 0), int64(10_001_000); got != want {
-		t.Fatalf("buffered observation = %d, want %d", got, want)
-	}
-	// A position regression must never move the counter backwards.
-	if got, want := e.observe(2, 0, 8_000_000, 0, 0, 0, 0), int64(10_001_000); got != want {
-		t.Fatalf("monotonic observation = %d, want %d", got, want)
-	}
-	// Without bitrate, VOD progress uses file size.
 	e.reset()
-	if got, want := e.observe(50, 100, 0, 0, 100<<20, 0, 0), int64(50<<20); got != want {
-		t.Fatalf("file-size fallback = %d, want %d", got, want)
-	}
-	// The estimate never exceeds the file size.
-	e.reset()
-	if got, want := e.observe(100, 100, 0, 5<<20, 10<<20, 0, 0), int64(10<<20); got != want {
-		t.Fatalf("file-size cap = %d, want %d", got, want)
-	}
-	// A live stream has no duration; its (possibly segment-sized) file size
-	// must not cap the running estimate.
-	e.reset()
-	if got, want := e.observe(10, 0, 8_000_000, 0, 2<<20, 0, 0), int64(10_000_000); got != want {
-		t.Fatalf("live bitrate estimate = %d, want %d", got, want)
-	}
-	// Missing/invalid inputs yield zero.
-	e.reset()
-	if got := e.observe(math.NaN(), math.NaN(), math.NaN(), math.NaN(), math.NaN(), math.NaN(), math.NaN()); got != 0 {
-		t.Fatalf("NaN observation = %d, want 0", got)
-	}
-	if got := e.observe(-1, -1, -1, -1, -1, -1, -1); got != 0 {
-		t.Fatalf("negative observation = %d, want 0", got)
-	}
-	// reset drops the monotonic floor.
-	e.observe(10, 0, 8_000_000, 0, 0, 0, 0)
-	e.reset()
-	if got := e.observe(0, 0, 0, 0, 0, 0, 0); got != 0 {
-		t.Fatalf("after reset = %d, want 0", got)
+	e.observe(2, 0.25)
+	if got := e.observe(2, 0.25); got != 1 {
+		t.Fatalf("reset and fractional accumulation: total = %d, want 1", got)
 	}
 }
 
@@ -904,50 +884,6 @@ func TestDynamicRangeKind(t *testing.T) {
 				t.Fatalf("dynamicRangeKind(...) = %q, want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestByteEstimatorLiveCacheSpeed(t *testing.T) {
-	var e byteEstimator
-	// A live HLS/FLV stream reports neither bitrate nor duration. Integrating
-	// cache-speed keeps BytesRead climbing instead of freezing at zero.
-	if got, want := e.observe(0, 0, 0, 0, 0, 500_000, 0.25), int64(125_000); got != want {
-		t.Fatalf("first cache-speed observation = %d, want %d", got, want)
-	}
-	if got, want := e.observe(0, 0, 0, 0, 0, 500_000, 0.25), int64(250_000); got != want {
-		t.Fatalf("accumulated observation = %d, want %d", got, want)
-	}
-	// A negative or NaN speed is ignored, and the counter never regresses.
-	if got, want := e.observe(0, 0, 0, 0, 0, -100, 0.25), int64(250_000); got != want {
-		t.Fatalf("negative speed observation = %d, want %d", got, want)
-	}
-	if got, want := e.observe(0, 0, 0, 0, 0, math.NaN(), 0.25), int64(250_000); got != want {
-		t.Fatalf("NaN speed observation = %d, want %d", got, want)
-	}
-	// Cache speed does not double as a VOD estimate when bitrate or duration
-	// is known: those models win.
-	e.reset()
-	if got, want := e.observe(10, 0, 8_000_000, 0, 0, 9e9, 1), int64(10_000_000); got != want {
-		t.Fatalf("bitrate model with cache speed = %d, want %d", got, want)
-	}
-	e.reset()
-	if got, want := e.observe(50, 100, 0, 0, 100<<20, 9e9, 1), int64(50<<20); got != want {
-		t.Fatalf("file-size model with cache speed = %d, want %d", got, want)
-	}
-}
-
-func TestLiveByteEstimatorCountsBufferedBytesOnce(t *testing.T) {
-	var e byteEstimator
-	const buffered = 1 << 20
-	const speed = 8000
-	if n := e.observe(0, 0, 0, buffered, 0, speed, 0); n != buffered {
-		t.Fatalf("initial buffered bytes = %d, want %d", n, buffered)
-	}
-	for tick := 1; tick <= 4; tick++ {
-		want := int64(buffered + tick*speed/4)
-		if n := e.observe(0, 0, 0, buffered, 0, speed, 0.25); n != want {
-			t.Fatalf("poll %d: bytes = %d, want %d", tick, n, want)
-		}
 	}
 }
 

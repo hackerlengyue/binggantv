@@ -142,6 +142,14 @@ func applyMulticastFCCParams(rawURL string) string {
 	return u.String()
 }
 
+func appendLiveHTTPReconnect(args []string, playlist bool) []string {
+	args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "2")
+	if !playlist {
+		args = append(args, "-reconnect_at_eof", "1")
+	}
+	return args
+}
+
 // BuildFFmpegHLSArgs builds the FFmpeg transmuxing arguments for startFFmpegHLSSession,
 // honoring SecondOpen (fast startup probe & shorter initial segments), MiniBufferTimeSec
 // (live HLS playlist buffer window), and OptimizeMulticast (UDP/RTP FCC/FIFO tuning).
@@ -161,6 +169,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	}
 
 	videoFilters := opts.usesVideoFilters()
+	finite := opts.finiteHLS()
 	// Fusion and video processing can add another input and several filters.
 	argCapacity := 56
 	if opts.FusionAudioURL != "" || opts.TranscodeVideo || videoFilters {
@@ -180,13 +189,10 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	if isRTSP && opts.RTSPOverTCP {
 		args = append(args, "-rtsp_transport", "tcp")
 	}
-	if isHTTP && !opts.finiteHLS() && !opts.cacheHTTPInput {
+	if isHTTP && !finite && !opts.cacheHTTPInput {
 		// Auto-reconnect dropped live HTTP connections instead of writing
 		// #EXT-X-ENDLIST and freezing playback after a few seconds.
-		args = append(args, "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "2")
-		if !opts.probedPlaylist && !isLikelyHLSURL(opts.URL) {
-			args = append(args, "-reconnect_at_eof", "1")
-		}
+		args = appendLiveHTTPReconnect(args, opts.probedPlaylist || isLikelyHLSURL(origin))
 	}
 	if isHTTP && opts.disableHTTPSeeking {
 		// Read from the start when upstream cannot serve usable byte ranges.
@@ -226,6 +232,14 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		if opts.RTSPOverTCP && (hasURLPrefix(audioInput, "rtsp://") || hasURLPrefix(audioInput, "rtsps://")) {
 			args = append(args, "-rtsp_transport", "tcp")
 		}
+		audioFinite, audioPlaylist := opts.fusionAudioFinite, opts.fusionAudioPlaylist
+		if !opts.fusionAudioProxied {
+			audioFinite = isLikelyFiniteMedia(audioInput)
+			audioPlaylist = isLikelyHLSURL(audioInput)
+		}
+		if isHTTPRelayInput(audioInput) && !finite && !audioFinite {
+			args = appendLiveHTTPReconnect(args, audioPlaylist)
+		}
 		audioInput, _ = ResolveMediaInput(audioInput)
 		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
 			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex)))
@@ -241,19 +255,22 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		segSec = 1
 	}
 	if videoFilters {
+		var filterStorage [2]string
+		filters := filterStorage[:0]
+		if opts.AutoDeinterlace || opts.FrameInterp {
+			mode := "send_frame"
+			if opts.DeinterlaceDoubleRate || opts.FrameInterp {
+				mode = "send_field"
+			}
+			filters = append(filters, "yadif=mode="+mode+":deint=interlaced")
+		}
 		if opts.QualityEnhance {
 			// Clean lanczos resampling for any implicit scaling plus the unsharp
 			// pass below (APTV Ch. 1.5 quality enhancement).
 			args = append(args, "-sws_flags", "lanczos")
+			filters = append(filters, "unsharp=5:5:0.8:3:3:0.4")
 		}
-		filters := "yadif=0:-1:0"
-		if opts.DeinterlaceDoubleRate || opts.FrameInterp {
-			filters = "yadif=1:-1:0"
-		}
-		if opts.QualityEnhance {
-			filters += ",unsharp=5:5:0.8:3:3:0.4"
-		}
-		args = append(args, "-vf", filters)
+		args = append(args, "-vf", strings.Join(filters, ","))
 	}
 	if videoFilters || opts.TranscodeVideo {
 		if opts.ForceAVSync {
@@ -306,7 +323,6 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	// catchup sessions whose window still grows (see IsFiniteCatchup and
 	// LookBackSession.IsFinite) — must instead roll a bounded segment list with
 	// delete_segments, otherwise the temp HLS directory grows without limit.
-	finite := opts.finiteHLS()
 	if finite {
 		args = append(args,
 			"-f", "hls",

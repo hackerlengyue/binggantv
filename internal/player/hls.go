@@ -61,6 +61,7 @@ type MasterPlaylist struct {
 	Renditions          []Rendition
 	VersionLine         string
 	IndependentSegments bool
+	startLine           string
 	sessionKeys         []string
 	variables           source.HLSVariables
 }
@@ -106,6 +107,8 @@ func ParseMasterPlaylist(raw string, baseURLs ...*url.URL) (*MasterPlaylist, err
 			mp.VersionLine = trimmed
 		case trimmed == "#EXT-X-INDEPENDENT-SEGMENTS":
 			mp.IndependentSegments = true
+		case strings.HasPrefix(trimmed, "#EXT-X-START:"):
+			mp.startLine = trimmed
 		case strings.HasPrefix(trimmed, "#EXT-X-SESSION-KEY:"):
 			mp.sessionKeys = append(mp.sessionKeys, trimmed)
 		case strings.HasPrefix(trimmed, "#EXT-X-MEDIA:"):
@@ -320,7 +323,7 @@ func writeStreamInfFrameRate(out *strings.Builder, attr string) {
 	out.Write(strconv.AppendFloat(buf[:0], rate, 'f', 3, 64))
 }
 
-// BuildMiniMaster retains the chosen variant, its renditions, and master session keys.
+// BuildMiniMaster retains the chosen variant, its renditions, and master playback tags.
 func BuildMiniMaster(mp *MasterPlaylist, chosen Variant, baseURL *url.URL) string {
 	out, err := BuildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes)
 	if err != nil {
@@ -354,6 +357,11 @@ func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 	}
 	if mp.IndependentSegments {
 		if err := writeLine("#EXT-X-INDEPENDENT-SEGMENTS"); err != nil {
+			return "", err
+		}
+	}
+	if mp.startLine != "" {
+		if err := writeLine(mp.startLine); err != nil {
 			return "", err
 		}
 	}
@@ -419,7 +427,8 @@ func partialHLSResponse(resp *http.Response) bool {
 }
 
 // ResolveHLSPreselect fetches masterURL and applies APTV's 3-path preselection:
-// direct variant, mini-master (when separated renditions exist), or fallback on Set-Cookie conflict.
+// direct variant, mini-master for rendition groups or master playback tags, or
+// fallback on Set-Cookie conflict.
 func ResolveHLSPreselect(
 	ctx context.Context,
 	client *http.Client,
@@ -506,7 +515,7 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 			Cookies:      parsedCookies,
 		}, nil
 	}
-	if len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
+	if mp.startLine != "" || len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
 		if len(rawSetCookies) > 0 {
 			// Master sets cookies AND requires mini-master -> skip preselection per APTV Ch. 5.7.
 			return &HLSResolution{

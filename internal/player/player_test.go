@@ -130,8 +130,8 @@ func TestCatchupURLBuilderAllSyntaxes(t *testing.T) {
 		model.KeyURL:     "http://cdn.example/ch3/index.m3u8",
 		model.KeyCatchup: "flussonic",
 	}
-	got3, ok := BuildCatchupURL(ch3, "", "", start, end, false)
-	if !ok || !strings.Contains(got3, "/ch3/timeshift_abs-1778421600.m3u8") {
+	got3, ok := buildCatchupURLAt(ch3, "", "", start, end, end, false)
+	if !ok || !strings.Contains(got3, "/ch3/index-1778421600-5400.m3u8") {
 		t.Fatalf("flussonic catchup failed: ok=%v url=%q", ok, got3)
 	}
 }

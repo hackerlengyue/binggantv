@@ -442,72 +442,27 @@ func totalBitrateBps(video, audio float64) int64 {
 	return int64(sum)
 }
 
-// byteEstimator derives a monotonically increasing BytesRead counter. mpv
-// exposes buffered bytes but no lifetime byte counter, so the counter is
-// estimated from bitrate * position (or file size * progress for VOD) plus
-// the forward demuxer buffer, and never allowed to go backwards. Live HLS/FLV
-// streams report neither a bitrate nor a duration, so their counter instead
-// integrates mpv's cache-speed reading: without that term it froze at zero and
-// the HUD's network-speed line decayed away mid-playback.
+// byteEstimator integrates the main network demuxer's measured input rate.
+// libmpv exposes a one-second I/O rate, so this is an estimate. Playback
+// position, file size and cached packet counts can all jump on a seek.
 type byteEstimator struct {
-	last int64
+	total float64
 }
 
 func (e *byteEstimator) reset() {
-	e.last = 0
+	e.total = 0
 }
 
-// observe folds one stats poll into the running estimate. cacheBps is mpv's
-// cache-speed in bytes per second and dtSec the time since the previous poll;
-// both are 0 when the caller has no reading yet.
-func (e *byteEstimator) observe(posSec, durationSec, totalBps, fwBytes, fileSize, cacheBps, dtSec float64) int64 {
-	if math.IsNaN(posSec) || posSec < 0 {
-		posSec = 0
+func (e *byteEstimator) observe(cacheBps, dtSec float64) int64 {
+	if cacheBps > 0 && !math.IsInf(cacheBps, 0) && dtSec > 0 && !math.IsInf(dtSec, 0) {
+		// A single rate sample cannot account for a longer gap between polls,
+		// such as system sleep. Keep fractional bytes between observations.
+		e.total += cacheBps * min(dtSec, 1)
 	}
-	if math.IsNaN(durationSec) || durationSec < 0 {
-		durationSec = 0
+	if e.total >= float64(math.MaxInt64) {
+		return math.MaxInt64
 	}
-	if math.IsNaN(fwBytes) || fwBytes < 0 {
-		fwBytes = 0
-	}
-	if math.IsNaN(fileSize) || fileSize < 0 {
-		fileSize = 0
-	}
-	if math.IsNaN(cacheBps) || cacheBps < 0 {
-		cacheBps = 0
-	}
-	if math.IsNaN(dtSec) || dtSec < 0 {
-		dtSec = 0
-	}
-
-	var raw float64
-	switch {
-	case totalBps > 0 && posSec > 0:
-		raw = totalBps / 8 * posSec
-	case fileSize > 0 && durationSec > 0 && posSec > 0:
-		raw = fileSize * math.Min(1, posSec/durationSec)
-	}
-	raw += fwBytes
-	// The previous total already includes the forward buffer. A new poll
-	// adds only bytes downloaded since then; the buffer is a lower bound.
-	if totalBps <= 0 && durationSec <= 0 && cacheBps > 0 && dtSec > 0 {
-		raw = math.Max(raw, float64(e.last)+cacheBps*dtSec)
-	}
-	// Cap at the file size only for media with a known duration: live
-	// streams can report a growing (or segment-sized) file size that would
-	// otherwise freeze the counter.
-	if fileSize > 0 && durationSec > 0 && raw > fileSize {
-		raw = fileSize
-	}
-	if raw > 9e18 {
-		raw = 9e18
-	}
-	n := int64(raw)
-	if n < e.last {
-		n = e.last
-	}
-	e.last = n
-	return n
+	return int64(e.total)
 }
 
 // playbackFlags is the raw mpv state polled by the backend, reduced to the

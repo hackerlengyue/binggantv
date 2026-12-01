@@ -86,6 +86,62 @@ func TestReplacementSuppressesPreviousTelemetryAndDetectsIdleAfterBusy(t *testin
 	}
 }
 
+func TestPollStatsCountsNetworkIOAcrossSeeks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		props := map[string][]byte{}
+		set := func(name, value string) { props[name] = cString(value) }
+		b := &Backend{
+			handle: 1,
+			lib: &mpvLib{
+				command:           func(uintptr, **byte) int32 { return 0 },
+				setPropertyString: func(uintptr, *byte, *byte) int32 { return 0 },
+				getPropertyString: func(_ uintptr, name *byte) unsafe.Pointer {
+					if value := props[goStringFromC(unsafe.Pointer(name))]; value != nil {
+						return unsafe.Pointer(&value[0])
+					}
+					return nil
+				},
+				free: func(unsafe.Pointer) {},
+			},
+		}
+		for key, value := range map[string]string{
+			"playlist-playing-pos": "0", "width": "1280", "height": "720",
+			"duration": "3600", "time-pos": "10", "video-bitrate": "8000000",
+			"file-size": "3600000000", "demuxer-cache-state/fw-bytes": "1000000",
+			"cache-speed": "400000", "demuxer-via-network": "yes",
+		} {
+			set(key, value)
+		}
+		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/video.mp4"}); err != nil {
+			t.Fatal(err)
+		}
+		b.pollStats()
+		time.Sleep(statsTickInterval)
+		b.pollStats()
+		if got := b.Snapshot().BytesRead; got != 100000 {
+			t.Fatalf("one network I/O sample = %d bytes, want 100000", got)
+		}
+		set("time-pos", "1800")
+		set("cache-speed", "0")
+		time.Sleep(statsTickInterval)
+		b.pollStats()
+		if got := b.Snapshot().BytesRead; got != 100000 {
+			t.Fatalf("seek to cached position changed network bytes to %d", got)
+		}
+		if err := b.Open(player.BackendOpenRequest{URL: "local-video.mp4"}); err != nil {
+			t.Fatal(err)
+		}
+		set("demuxer-via-network", "no")
+		set("cache-speed", "200000000")
+		b.pollStats()
+		time.Sleep(statsTickInterval)
+		b.pollStats()
+		if got := b.Snapshot().BytesRead; got != 0 {
+			t.Fatalf("local file reads reported %d network bytes", got)
+		}
+	})
+}
+
 func TestFrameListenerCoalescesWhileBitmapIsPending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const loadSeq uint64 = 1
