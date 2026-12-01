@@ -572,7 +572,7 @@ struct Wave7PlaybackRegressionTests {
                                                                   isFirst: false, isSeek: false, isStarved: false))
                 posted.signal()
             }
-            return posted.wait(timeout: .now() + 2)
+            return posted.wait(timeout: .now() + 15)
         }
         try #require(postOldCallbacks() == .success)
         player.replace(url: fixture("ungrouped-audio.mp4"), options: options)

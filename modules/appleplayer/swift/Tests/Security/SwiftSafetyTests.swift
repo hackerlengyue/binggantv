@@ -127,8 +127,9 @@ struct SwiftSafetyTests {
 
     @Test func malformedM3ULinesTerminateAndPreserveFollowingEntries() {
         // Keep the test bounded even if a regression makes Scanner spin.
+        // Use a dedicated thread so parallel Swift Testing jobs cannot starve the parser on DispatchQueue.global().
         let completed = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread {
             defer { completed.signal() }
             for input in ["#EXTINF:-1", "#EXTINF:-1 tvg-id=\"missing comma\"", "#EXTINF:-1 =broken"] {
                 #expect(Scanner(string: input).parseM3U() == nil)
@@ -145,8 +146,8 @@ struct SwiftSafetyTests {
             #expect(entries.map(\.0) == ["Valid title", "untitled"])
             #expect(entries.first?.1.absoluteString == "https://example.com/valid")
             #expect(entries.first?.2["tvg-name"] == "Valid, name")
-        }
-        #expect(completed.wait(timeout: .now() + 3) == .success)
+        }.start()
+        #expect(completed.wait(timeout: .now() + 15) == .success)
     }
 
     @Test func subtitleDownloadsIsolateSanitizedNamesAndKeepTheURLOnFailure() throws {

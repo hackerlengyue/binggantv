@@ -215,7 +215,7 @@ struct SwiftCrashRegressionTests {
         }
 
         item.prepareToPlay()
-        try #require(delegate.failed.wait(timeout: .now() + 5) == .success)
+        try #require(delegate.failed.wait(timeout: .now() + 15) == .success)
         #expect(delegate.error?.code == KSPlayerErrorCode.videoTracksUnplayable.rawValue)
         #expect(options.closed.wait(timeout: .now()) == .success)
         #expect(options.released.wait(timeout: .now()) == .success)

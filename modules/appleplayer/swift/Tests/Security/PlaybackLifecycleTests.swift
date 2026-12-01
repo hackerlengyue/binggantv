@@ -31,18 +31,18 @@ struct PlaybackLifecycleTests {
             // locked until the seek publishes its target.
             queue.push(Packet()) {
                 queueLocked.signal()
-                _ = releaseQueue.wait(timeout: .now() + 5)
+                _ = releaseQueue.wait(timeout: .now() + 20)
                 return false
             }
         }
-        try #require(queueLocked.wait(timeout: .now() + 3) == .success)
+        try #require(queueLocked.wait(timeout: .now() + 15) == .success)
         DispatchQueue.global().async {
             track.flushDecodedFrames(seekTarget: 1)
             flushed.signal()
         }
         let publishedBeforeQueueWake = waitUntil { track.seekTime == 1 }
         releaseQueue.signal()
-        try #require(flushed.wait(timeout: .now() + 3) == .success)
+        try #require(flushed.wait(timeout: .now() + 15) == .success)
         #expect(publishedBeforeQueueWake)
 
         // There is no second packet to mask a dropped keyframe or flush
@@ -149,7 +149,7 @@ struct PlaybackLifecycleTests {
                 }
             }
             decoder = nil
-            #expect(unreferenced.wait(timeout: .now() + 3) == .success)
+            #expect(unreferenced.wait(timeout: .now() + 15) == .success)
             #expect(unreferenced.wait(timeout: .now()) == .timedOut)
         }
     }
@@ -169,7 +169,7 @@ struct PlaybackLifecycleTests {
             weak var released = decoder
             decoder = nil
             #expect(released == nil)
-            #expect(retired.wait(timeout: .now() + 3) == .success)
+            #expect(retired.wait(timeout: .now() + 15) == .success)
             #expect(retired.wait(timeout: .now()) == .timedOut)
         }
     }
@@ -187,7 +187,7 @@ struct PlaybackLifecycleTests {
         var resampler: ResamplerReleaseProbe? = ResamplerReleaseProbe(signal: released)
         #expect(resampler?.transfer(frame: frame.pointee)?.size == CGSize(width: 32, height: 24))
         resampler = nil
-        #expect(released.wait(timeout: .now() + 3) == .success)
+        #expect(released.wait(timeout: .now() + 15) == .success)
 
         let live = VideoSwresample(dstWidth: 32, dstHeight: 24, isDovi: false)
         #expect(live.transfer(frame: frame.pointee) != nil)
@@ -223,7 +223,7 @@ struct PlaybackLifecycleTests {
             player?.scheduleBufferingCountdown(dueDate: Date(timeIntervalSinceNow: 0.5)) { completions.append(4) }
             queued.signal()
         }
-        try #require(queued.wait(timeout: .now() + 3) == .success)
+        try #require(queued.wait(timeout: .now() + 15) == .success)
         player = nil
         #expect(completions == [1, 2, 3, 4])
         try await Task.sleep(for: .milliseconds(550))

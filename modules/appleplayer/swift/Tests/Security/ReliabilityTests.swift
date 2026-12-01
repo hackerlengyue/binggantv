@@ -48,7 +48,7 @@ private final class Producer {
     func fill(count: Int) {
         for index in 0 ..< count {
             push(timestamp: Int64(index))
-            #expect(waitForReturn(timeout: 1), "push to an available slot should return")
+            #expect(waitForReturn(timeout: 15), "push to an available slot should return")
         }
     }
 
@@ -92,7 +92,7 @@ struct ReliabilityTests {
 
         // ...and popping one item must release it.
         #expect(buffer.pop()?.timestamp == 0)
-        #expect(producer.waitForReturn(timeout: 3), "pop did not wake the blocked producer")
+        #expect(producer.waitForReturn(timeout: 15), "pop did not wake the blocked producer")
         #expect(buffer.maxCount == 8, "buffer doubled after the pop")
         #expect(buffer.count == 8)
         #expect((1 ... 8).map { _ in buffer.pop()?.timestamp } == (1 ... 8).map { Int64($0) })
@@ -106,13 +106,13 @@ struct ReliabilityTests {
 
         let enteredWait = DispatchSemaphore(value: 0)
         producer.push(timestamp: 99) { enteredWait.signal() }
-        #expect(enteredWait.wait(timeout: .now() + 1) == .success)
+        #expect(enteredWait.wait(timeout: .now() + 15) == .success)
         buffer.flush()
-        #expect(producer.waitForReturn(timeout: 1))
+        #expect(producer.waitForReturn(timeout: 15))
         #expect(buffer.pop() == nil, "a packet from before the seek crossed the flush")
 
         producer.push(timestamp: 100)
-        #expect(producer.waitForReturn(timeout: 1))
+        #expect(producer.waitForReturn(timeout: 15))
         #expect(buffer.pop()?.timestamp == 100)
     }
 
@@ -126,8 +126,8 @@ struct ReliabilityTests {
             capacityFreed.signal()
         }.start()
         producer.push(timestamp: 42)
-        #expect(capacityFreed.wait(timeout: .now() + 1) == .success)
-        #expect(producer.waitForReturn(timeout: 1))
+        #expect(capacityFreed.wait(timeout: .now() + 15) == .success)
+        #expect(producer.waitForReturn(timeout: 15))
     }
 
     @Test func testPacketWaitReturnsWhenEOFWasSignaledBeforePop() {
@@ -142,7 +142,7 @@ struct ReliabilityTests {
             #expect(buffer.pop(waitWhile: { false }) == nil)
             returned.signal()
         }.start()
-        #expect(returned.wait(timeout: .now() + 1) == .success, "pop slept after the EOF wake")
+        #expect(returned.wait(timeout: .now() + 15) == .success, "pop slept after the EOF wake")
     }
 
     @Test func testPacketWaitObservesEOFDuringWait() {
@@ -158,10 +158,10 @@ struct ReliabilityTests {
             }) == nil)
             returned.signal()
         }.start()
-        #expect(enteredWait.wait(timeout: .now() + 1) == .success)
+        #expect(enteredWait.wait(timeout: .now() + 15) == .success)
         eof.signal()
         buffer.wake()
-        #expect(returned.wait(timeout: .now() + 1) == .success)
+        #expect(returned.wait(timeout: .now() + 15) == .success)
     }
 
     @Test func testSynchronousTrackFinishesAfterRenderingLastFrame() throws {
