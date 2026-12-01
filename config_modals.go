@@ -3219,28 +3219,29 @@ func (a *app) submitMergeConfigAsync() {
 		var buildErr error
 		if st != nil {
 			defer a.endStoreWrite()
-			for i, s := range srcSnaps {
-				// A cold-start member is a metadata summary with no channels in memory, and an
-				// unchanged member's rev matches SQLite. Comparing revisions alone would then
-				// merge zero channels from it. Always load the full persisted row, so every
-				// selected member contributes its real channel list (and the CAS below pins
-				// the revision it was actually read at).
-				fresh, getErr := st.GetConfig(s.ID)
-				if getErr != nil {
-					if errors.Is(getErr, sql.ErrNoRows) {
-						buildErr = store.ErrConfigConflict
-					} else {
-						buildErr = getErr
+			buildErr = func() error {
+				a.storeRestoreMu.RLock()
+				defer a.storeRestoreMu.RUnlock()
+				if a.storeEpoch.Load() != epoch {
+					return store.ErrConfigConflict
+				}
+				for i, s := range srcSnaps {
+					// Cold-start members can have a current revision but no channels in memory.
+					// Load the full rows and pin the revisions read here in the save CAS.
+					fresh, err := st.GetConfig(s.ID)
+					if errors.Is(err, sql.ErrNoRows) {
+						return store.ErrConfigConflict
 					}
-					break
+					if err != nil {
+						return err
+					}
+					if fresh.Archive || fresh.Type == model.ConfigTypeMerge {
+						return store.ErrConfigConflict
+					}
+					srcSnaps[i] = fresh
 				}
-				if fresh.Archive || fresh.Type == model.ConfigTypeMerge {
-					buildErr = store.ErrConfigConflict
-					break
-				}
-				fresh.NormalizeDefaults()
-				srcSnaps[i] = fresh
-			}
+				return nil
+			}()
 		}
 		var cfg *model.Config
 		var prepared *store.PreparedConfigSave
@@ -3248,6 +3249,9 @@ func (a *app) submitMergeConfigAsync() {
 		if buildErr == nil {
 			expectedDeps = make(map[string]store.ExpectedDepState, len(srcSnaps))
 			for _, s := range srcSnaps {
+				if st != nil {
+					s.NormalizeDefaults()
+				}
 				expectedDeps[s.ID] = store.ExpectedDepState{Exists: true, Archive: false, Rev: s.Rev}
 			}
 			cfg, buildErr = source.NewMergeConfig(title, selectedIDs, srcSnaps)
@@ -3270,13 +3274,15 @@ func (a *app) submitMergeConfigAsync() {
 			prepared, buildErr = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
+			seq, submitting := a.addLinkProbeOwner()
+			if a.addModalGen != myGen || !a.addModalOpen || seq != submitSeq || !submitting {
 				return
 			}
-			if buildErr != nil {
+			stale := a.storeEpoch.Load() != epoch
+			if buildErr != nil || stale {
 				a.addModalBusy = false
 				finishSubmit()
-				if errors.Is(buildErr, store.ErrConfigConflict) {
+				if errors.Is(buildErr, store.ErrConfigConflict) || stale {
 					a.formError = tr("所选来源配置在聚合期间已变更、归档或删除，请重试")
 				} else {
 					a.formError = buildErr.Error()
@@ -4072,7 +4078,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 				a.reloadAfterEditConfigConflict()
 				return
 			}
-			a.editCfgError = tr("保存失败：") + err.Error()
+			a.editCfgError = err.Error()
 			return
 		}
 	} else if a.store != nil {
@@ -4463,14 +4469,14 @@ func (a *app) saveEditedStalkerConnection(cur, meta *model.Config) error {
 	}
 	origin, hasOrigin := a.editConfigOrigin()
 	edit := stalkerConnectionEdit{id: cur.ID, selected: cur.Selected, origin: origin, hasOrigin: hasOrigin, meta: meta}
-	// Even a synchronous save is a store write: registering it keeps shutdown's drain honest.
-	if !a.beginStoreWrite() {
-		return errors.New(i18n.T(a.settings.language, "应用正在退出"))
-	}
-	defer a.endStoreWrite()
-	written, err := runStalkerConnectionWrite(st, a.settings.language, edit)
+	finish, err := a.beginUIStoreWrite("保存失败：")
 	if err != nil {
 		return err
+	}
+	defer finish()
+	written, err := runStalkerConnectionWrite(st, a.settings.language, edit)
+	if err != nil {
+		return fmt.Errorf("%s%w", a.locText("保存失败："), err)
 	}
 	*cur = *written
 	a.markConfigChannelsLoaded(cur.ID)
@@ -5015,11 +5021,12 @@ func (a *app) commitAddedChannelToConfig(cur *model.Config, ch model.Channel) bo
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	prefix := tr("已添加频道「")
 	if a.store != nil {
-		if !a.beginStoreWrite() {
-			a.channelFormError = tr("应用正在退出")
+		finish, err := a.beginUIStoreWrite("保存失败：")
+		if err != nil {
+			a.channelFormError = err.Error()
 			return false
 		}
-		defer a.endStoreWrite()
+		defer finish()
 	}
 	// Adding one channel to a lazy cold-start config must first load its saved channel
 	// list: saving the summary's empty slice would replace every existing channel. Abort
@@ -5294,7 +5301,17 @@ func (a *app) submitBatchChannelsAsync() {
 			}
 			if st != nil {
 				// The UI may hold only a lazy summary or an older playlist revision.
-				base, err = st.GetConfig(cfgID)
+				base, err = func() (*model.Config, error) {
+					a.storeRestoreMu.RLock()
+					defer a.storeRestoreMu.RUnlock()
+					if a.storeEpoch.Load() != epoch {
+						return nil, store.ErrConfigConflict
+					}
+					return st.GetConfig(cfgID)
+				}()
+				if errors.Is(err, store.ErrConfigConflict) {
+					return err
+				}
 				if errors.Is(err, sql.ErrNoRows) {
 					return errors.New(tr("目标配置不存在或已被删除"))
 				}
@@ -5337,6 +5354,10 @@ func (a *app) submitBatchChannelsAsync() {
 		a.dispatch(func() {
 			if !formCurrent() {
 				a.endModalWrite(modalWriteAddChannel, myGen)
+				return
+			}
+			if errors.Is(prepErr, store.ErrConfigConflict) {
+				fail(conflict)
 				return
 			}
 			if prepErr != nil {
@@ -5584,6 +5605,11 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 				channelFormInput(c.Key(key), value, placeholder, invalid, &a.editChError, a.saveEditedChannel)
 			}
 
+			videoValid, audioValid := true, true
+			if a.editChIsFusion {
+				videoValid, audioValid = a.validEditedFusionURLs(a.editChannelEditConfig(),
+					strings.TrimSpace(a.editChFusionVideo), strings.TrimSpace(a.editChFusionAudio))
+			}
 			layout.ScrollArea(c.Key("edit-ch-scroll"), layout.ScrollAreaProps{}, func() {
 				ui.Column(c).FillWidth().Gap(10).Padding(2, 14, 6, 2).Children(func() {
 					err := a.editChError
@@ -5600,12 +5626,8 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 					}).Error(fieldError(nameBad, err))
 
 					if a.editChIsFusion {
-						originalVideo := a.editChOrigSnap[model.KeyFusionVideo]
-						if originalVideo == "" {
-							originalVideo = a.editChOrigURL
-						}
-						videoBad := fusionBad && !isValidEditableChannelURL(strings.TrimSpace(a.editChFusionVideo), originalVideo)
-						audioBad := fusionBad && !isValidEditableChannelURL(strings.TrimSpace(a.editChFusionAudio), a.editChOrigSnap[model.KeyFusionAudio])
+						videoBad := fusionBad && !videoValid
+						audioBad := fusionBad && !audioValid
 						ui.Field(c.Key("f-edit-fusion-video"), tr("融合视频流地址 *"), func() {
 							input("edit-ch-fusion-video", &a.editChFusionVideo, "https://...", videoBad)
 						}).Error(fieldError(videoBad, err))
@@ -5700,7 +5722,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 				}).OnClick(closeModal)
 				if action.Button(c.Key("edit-ch-save"), tr("保存修改"), action.ButtonProps{
 					Variant: action.Primary,
-				}).Disabled(saving).Clicked() {
+				}).Disabled(saving || !videoValid || !audioValid).Clicked() {
 					a.saveEditedChannel()
 				}
 			})
@@ -5973,6 +5995,21 @@ func (a *app) validEditedChannelURL(cfg *model.Config, rawURL string) bool {
 	return isValidEditableChannelURLForConfig(cfg, rawURL, origURL)
 }
 
+func (a *app) validEditedFusionURLs(cfg *model.Config, video, audio string) (videoValid, audioValid bool) {
+	originalVideo := a.editChOrigSnap[model.KeyFusionVideo]
+	if strings.TrimSpace(originalVideo) == "" {
+		originalVideo = a.editChOrigURL
+	}
+	valid := func(raw, original string) bool {
+		original = strings.TrimSpace(original)
+		if a.editChIsFav && raw == original && isValidEditableChannelURL(raw, original) {
+			return true
+		}
+		return isValidEditableChannelURLForConfig(cfg, raw, original)
+	}
+	return valid(video, originalVideo), valid(audio, a.editChOrigSnap[model.KeyFusionAudio])
+}
+
 func (a *app) saveEditedChannel() {
 	if a.editChannelModalWriteInFlight() {
 		return
@@ -5988,10 +6025,6 @@ func (a *app) saveEditedChannel() {
 	if a.editChIsFusion {
 		vid := strings.TrimSpace(a.editChFusionVideo)
 		aud := strings.TrimSpace(a.editChFusionAudio)
-		origVid := a.editChOrigSnap[model.KeyFusionVideo]
-		if origVid == "" {
-			origVid = a.editChOrigURL
-		}
 		if editCfg != nil && !configAcceptsLocalChannelFiles(editCfg) {
 			_, videoIsFile := model.LocalFileURL(vid, nil)
 			_, audioIsFile := model.LocalFileURL(aud, nil)
@@ -6000,8 +6033,7 @@ func (a *app) saveEditedChannel() {
 				return
 			}
 		}
-		if !isValidEditableChannelURLForConfig(editCfg, vid, origVid) ||
-			!isValidEditableChannelURLForConfig(editCfg, aud, a.editChOrigSnap[model.KeyFusionAudio]) {
+		if videoValid, audioValid := a.validEditedFusionURLs(editCfg, vid, aud); !videoValid || !audioValid {
 			a.editChError = tr("请填写有效的视频流地址与音频流地址")
 			return
 		}
@@ -6018,7 +6050,6 @@ func (a *app) saveEditedChannel() {
 			}
 		}
 		rawURL = vid
-		a.editChURL = vid
 	} else if !a.validEditedChannelURL(editCfg, rawURL) {
 		a.editChError = tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
 		return
@@ -6071,11 +6102,12 @@ func (a *app) saveEditedChannel() {
 				a.saveFavoriteCheckedAsync(a.editChOrigKey, expected, updatedFav, a.editChannelModalGen())
 				return
 			}
-			if !a.beginStoreWrite() {
-				a.editChError = tr("应用正在退出")
+			finish, err := a.beginUIStoreWrite("保存失败：")
+			if err != nil {
+				a.editChError = err.Error()
 				return
 			}
-			defer a.endStoreWrite()
+			defer finish()
 			if err := a.saveFavoriteChecked(a.editChOrigKey, expected, updatedFav); err != nil {
 				// Show what is actually stored now, so the user can reopen the row and redo
 				// the edit on top of the restored data rather than overwrite it.
@@ -6134,11 +6166,12 @@ func (a *app) saveEditedChannel() {
 		return
 	}
 	if a.store != nil {
-		if !a.beginStoreWrite() {
-			a.editChError = tr("应用正在退出")
+		finish, err := a.beginUIStoreWrite("保存失败：")
+		if err != nil {
+			a.editChError = err.Error()
 			return
 		}
-		defer a.endStoreWrite()
+		defer finish()
 		if !a.ensureConfigChannelsLoaded(cur.ID) {
 			a.editChError = tr("读取配置失败，请重试")
 			return

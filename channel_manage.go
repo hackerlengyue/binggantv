@@ -3258,6 +3258,13 @@ func (a *app) moveConfigOrder(id string, delta int) {
 	a.invalidateOtherWindows()
 }
 
+func (a *app) noticeChannelStoreWriteRefusal(err error) {
+	// beginUIStoreWrite already reports restore refusals.
+	if err.Error() == a.locText("应用正在退出") {
+		a.setNotice(err.Error(), true)
+	}
+}
+
 // moveFavoriteOrder shifts a favorite up/down and persists seq to SQLite.
 // Every window that marks channels as favorites is asked to repaint.
 func (a *app) moveFavoriteOrder(key string, delta int) {
@@ -3278,9 +3285,16 @@ func (a *app) moveFavoriteOrder(key string, delta int) {
 	for i := range next {
 		keys[i] = next[i].Key
 	}
+	const errorPrefix = "保存收藏排序失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return
+	}
+	defer finish()
 	if a.store != nil {
 		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice(a.locText("保存收藏排序失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return
 		}
 	}
@@ -3550,6 +3564,12 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 		}, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
 		return true
 	}
+	finish, err := a.beginUIStoreWrite(channelOrderErrorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return false
+	}
+	defer finish()
 	reloaded := false
 	invalidated := false
 	defer func() {
@@ -3575,7 +3595,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 		}
 		prep, err := store.PrepareConfigSaveNormalized(cp)
 		if err != nil {
-			a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)
+			a.setNotice(a.locText(channelOrderErrorPrefix)+err.Error(), true)
 			return false
 		}
 		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
@@ -3589,12 +3609,12 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return true
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
-			a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)
+			a.setNotice(a.locText(channelOrderErrorPrefix)+err.Error(), true)
 			return false
 		}
 		fresh, getErr := a.store.GetConfig(cur.ID)
 		if getErr != nil {
-			a.setNotice(a.locText("调整频道顺序失败：")+getErr.Error(), true)
+			a.setNotice(a.locText(channelOrderErrorPrefix)+getErr.Error(), true)
 			return false
 		}
 		fresh.NormalizeDefaults()
@@ -3606,7 +3626,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return false
 		}
 	}
-	a.setNotice(a.locText("调整频道顺序失败：")+store.ErrConfigConflict.Error(), true)
+	a.setNotice(a.locText(channelOrderErrorPrefix)+store.ErrConfigConflict.Error(), true)
 	return false
 }
 
@@ -4102,10 +4122,17 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 	} else {
 		next = append(next, cat)
 	}
+	const errorPrefix = "更新分类可见性失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return
+	}
+	defer finish()
 	if a.store != nil {
 		newRev, err := a.store.UpdateConfigBanCategories(cfg.ID, next)
 		if err != nil {
-			a.setNotice(a.locText("更新分类可见性失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return
 		}
 		if newRev != cfg.Rev+1 {
@@ -4228,10 +4255,17 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 	if cfg == nil {
 		return
 	}
+	const errorPrefix = "更新分类可见性失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return
+	}
+	defer finish()
 	if a.store != nil {
 		newRev, next, err := a.store.SetAllCategoriesBanned(cfg.ID, banAll)
 		if err != nil {
-			a.setNotice(a.locText("更新分类可见性失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return
 		}
 		if newRev != cfg.Rev+1 {
