@@ -243,6 +243,11 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		audioInput, _ = ResolveMediaInput(audioInput)
 		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
 			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
+		if finite && !audioFinite {
+			// End the EVENT output at video EOF even if the companion keeps
+			// streaming. A known finite companion may finish before the video.
+			args = append(args, "-shortest")
+		}
 	} else if opts.ExplicitAudioTrack || opts.AudioTrackIndex > 0 {
 		// Split Fusion audio sources may have no video stream.
 		args = append(args, "-map", "0:v:0?", "-map", "0:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
