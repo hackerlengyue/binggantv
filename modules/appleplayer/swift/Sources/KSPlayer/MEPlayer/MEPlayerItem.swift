@@ -112,9 +112,9 @@ public final class MEPlayerItem: @unchecked Sendable {
         }
     }
 
-    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-        self?.codecDidChangeCapacity()
-    }
+    // `condition` guards the timer reference and the closed state together.
+    // Only the main thread schedules, updates, or invalidates the timer itself.
+    private var capacityTimer: Timer?
 
     lazy var dynamicInfo = DynamicInfo { [weak self] in
         // metadata可能会实时变化。所以把它放在DynamicInfo里面
@@ -211,11 +211,14 @@ public final class MEPlayerItem: @unchecked Sendable {
     public init(url: URL, options: KSOptions) {
         self.url = url
         self.options = options
-        timer.fireDate = Date.distantFuture
         operationQueue.name = "KSPlayer_" + String(describing: self).components(separatedBy: ".").last!
         operationQueue.maxConcurrentOperationCount = 1
         operationQueue.qualityOfService = .userInteractive
         _ = MEPlayerItem.onceInitial
+    }
+
+    deinit {
+        invalidateCapacityTimer()
     }
 
     func select(track: some MediaPlayerTrack) -> Bool {
@@ -289,11 +292,35 @@ extension MEPlayerItem {
         return allPlayerItemTracks
     }
 
-    /// The capacity timer is scheduled on the main run loop; Timer is not
-    /// thread-safe, so every fireDate change hops there.
     private func setTimerFireDate(_ date: Date) {
         runOnMainThread { [weak self] in
-            self?.timer.fireDate = date
+            guard let self else { return }
+            self.condition.withLock {
+                guard self.state != .closed else { return }
+                if let timer = self.capacityTimer {
+                    timer.fireDate = date
+                } else if date != .distantFuture {
+                    let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                        guard let self, !self.isClosed() else { return }
+                        self.codecDidChangeCapacity()
+                    }
+                    timer.fireDate = date
+                    RunLoop.main.add(timer, forMode: .common)
+                    self.capacityTimer = timer
+                }
+            }
+        }
+    }
+
+    private func invalidateCapacityTimer() {
+        let timer = condition.withLock {
+            let timer = capacityTimer
+            capacityTimer = nil
+            return timer
+        }
+        guard let timer else { return }
+        runOnMainThread {
+            timer.invalidate()
         }
     }
 
@@ -1082,10 +1109,7 @@ extension MEPlayerItem: MediaPlayback {
                 pendingSeek(false)
             }
         }
-        let timer = self.timer
-        runOnMainThread {
-            timer.invalidate()
-        }
+        invalidateCapacityTimer()
         // 故意循环引用。等结束了。才释放
         let closeOperation = BlockOperation {
             Thread.current.name = (self.operationQueue.name ?? "") + "_close"
@@ -1341,7 +1365,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
         guard videoAudioTracks.allSatisfy(\.isDrained) else { return }
         delegate?.sourceDidFinished(self)
         guard options.isLoopPlay else {
-            timer.fireDate = .distantFuture
+            setTimerFireDate(.distantFuture)
             return
         }
 
@@ -1351,11 +1375,11 @@ extension MEPlayerItem: CodecCapacityDelegate {
         let sourceState = condition.withLock { state }
         switch sourceState {
         case .finished:
-            timer.fireDate = .distantFuture
+            setTimerFireDate(.distantFuture)
             seek(time: 0) { _ in }
         case .reading, .paused:
             resume()
-            timer.fireDate = .distantPast
+            setTimerFireDate(.distantPast)
         default:
             break
         }

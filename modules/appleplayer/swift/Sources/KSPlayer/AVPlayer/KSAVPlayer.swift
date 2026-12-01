@@ -144,6 +144,11 @@ public final class KSAVPlayerView: UIView {
 
 @MainActor
 public class KSAVPlayer {
+    private static let fallbackPlaybackError = NSError(
+        domain: "AVMoviePlayer", code: -1,
+        userInfo: [NSLocalizedDescriptionKey: "AVPlayer playback failed"]
+    )
+
     private var cancellable: AnyCancellable?
     private var options: KSOptions {
         didSet {
@@ -389,7 +394,7 @@ extension KSAVPlayer {
                 playError = NSError(domain: "AVMoviePlayer", code: errorCode, userInfo: nil)
             }
         }
-        delegate?.finish(player: self, error: playError ?? player.currentItem?.error)
+        error = playError ?? player.currentItem?.error ?? Self.fallbackPlaybackError
     }
 
     private func updateStatus(item: AVPlayerItem) {
@@ -422,7 +427,7 @@ extension KSAVPlayer {
             updatePlayableDuration(item: item)
             isReadyToPlay = true
         } else if item.status == .failed {
-            error = item.error
+            error = item.error ?? Self.fallbackPlaybackError
         }
     }
 
@@ -517,7 +522,7 @@ extension KSAVPlayer {
                 let loopError = playerLooper.error
                 runOnMainThread { [weak self] in
                     guard let self, self.playerLooper === playerLooper else { return }
-                    self.error = loopError
+                    self.error = loopError ?? Self.fallbackPlaybackError
                 }
             }
         } else {
