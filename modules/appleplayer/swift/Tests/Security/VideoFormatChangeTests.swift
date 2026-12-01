@@ -62,6 +62,7 @@ struct VideoFormatChangeTests {
 
     @Test(.enabled(if: MetalRender.device != nil))
     func packedTexturesPreserveSourceChannels() throws {
+        let supportsSwizzle = MetalRender.device?.supportsFamily(.mac2) == true
         for format in [kCVPixelFormatType_32ARGB, kCVPixelFormatType_32BGRA, kCVPixelFormatType_OneComponent8] {
             var buffer: CVPixelBuffer?
             let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
@@ -70,15 +71,21 @@ struct VideoFormatChangeTests {
             switch format {
             case kCVPixelFormatType_32ARGB:
                 #expect(texture.pixelFormat == .rgba8Unorm)
-                #expect(texture.swizzle.red == .green && texture.swizzle.green == .blue)
-                #expect(texture.swizzle.blue == .alpha && texture.swizzle.alpha == .red)
+                if supportsSwizzle {
+                    #expect(texture.swizzle.red == .green && texture.swizzle.green == .blue)
+                    #expect(texture.swizzle.blue == .alpha && texture.swizzle.alpha == .red)
+                }
             case kCVPixelFormatType_32BGRA:
                 #expect(texture.pixelFormat == .bgra8Unorm)
-                #expect(texture.swizzle.red == .red && texture.swizzle.green == .green)
-                #expect(texture.swizzle.blue == .blue && texture.swizzle.alpha == .alpha)
+                if supportsSwizzle {
+                    #expect(texture.swizzle.red == .red && texture.swizzle.green == .green)
+                    #expect(texture.swizzle.blue == .blue && texture.swizzle.alpha == .alpha)
+                }
             default:
                 #expect(texture.pixelFormat == .r8Unorm)
-                #expect(texture.swizzle.green == .red && texture.swizzle.blue == .red && texture.swizzle.alpha == .one)
+                if supportsSwizzle {
+                    #expect(texture.swizzle.green == .red && texture.swizzle.blue == .red && texture.swizzle.alpha == .one)
+                }
             }
         }
     }

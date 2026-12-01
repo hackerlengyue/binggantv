@@ -123,7 +123,8 @@ func TestStopClosesServingSegment(t *testing.T) {
 	}
 	defer s.closeSegment(f)
 	s.Stop()
-	if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+	var buf [1]byte
+	if _, err := f.Read(buf[:]); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("serving handle after Stop: %v", err)
 	}
 	if _, err := os.Stat(s.tempDir); !errors.Is(err, os.ErrNotExist) {

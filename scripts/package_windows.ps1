@@ -94,6 +94,16 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $Root
 
+# Resolve relative paths directly against $Root via .NET so Windows PowerShell 5.1
+# never misinterprets wildcard brackets (e.g. "[test]") in $PWD when checking -LiteralPath.
+function Resolve-InputPath([string]$PathValue) {
+    if (-not $PathValue) { return $PathValue }
+    if ([System.IO.Path]::IsPathRooted($PathValue)) {
+        return [System.IO.Path]::GetFullPath($PathValue)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $Root $PathValue))
+}
+
 $AppName = 'binggantv'
 
 function Write-Step([string]$Message) {
@@ -131,9 +141,7 @@ function Write-Sha256([string]$FilePath) {
 # process loads, so a wrong-architecture libmpv yields an app that cannot
 # start, long after packaging reported success.
 function Get-PeMachine([string]$FilePath) {
-    # Resolve through PowerShell: [System.IO.File] resolves relative paths
-    # against the process directory, which Set-Location does not change.
-    $full = (Resolve-Path -LiteralPath $FilePath).ProviderPath
+    $full = Resolve-InputPath $FilePath
     $stream = [System.IO.File]::OpenRead($full)
     try {
         if ($stream.Length -lt 0x40) { return $null }
@@ -243,7 +251,7 @@ if ($numericVersion -match '\A[0-9]+(?:\.[0-9]+){0,3}\z') {
 $msiVersionError = "Version '$Version' has no MSI ProductVersion within 255.255.65535."
 
 $DistDir = if ($OutputDir) {
-    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+    Resolve-InputPath $OutputDir
 } else {
     Join-Path $Root 'dist'
 }
@@ -274,23 +282,29 @@ if (-not $DryRun) {
 
 # --- Bundled binaries -----------------------------------------------------
 
-if ($FFmpegBin -and -not (Test-Path -LiteralPath $FFmpegBin -PathType Leaf)) {
-    throw "FFmpegBin does not exist: $FFmpegBin"
+if ($FFmpegBin) {
+    $FFmpegBin = Resolve-InputPath $FFmpegBin
+    if (-not [System.IO.File]::Exists($FFmpegBin)) {
+        throw "FFmpegBin does not exist: $FFmpegBin"
+    }
 }
-if ($FFprobeBin -and -not (Test-Path -LiteralPath $FFprobeBin -PathType Leaf)) {
-    throw "FFprobeBin does not exist: $FFprobeBin"
+if ($FFprobeBin) {
+    $FFprobeBin = Resolve-InputPath $FFprobeBin
+    if (-not [System.IO.File]::Exists($FFprobeBin)) {
+        throw "FFprobeBin does not exist: $FFprobeBin"
+    }
 }
 if (-not $FFmpegBin -and $FFprobeBin) {
-    $sibling = Join-Path (Get-Item -LiteralPath $FFprobeBin).DirectoryName 'ffmpeg.exe'
-    if (Test-Path -LiteralPath $sibling -PathType Leaf) { $FFmpegBin = $sibling }
+    $sibling = Join-Path ([System.IO.Path]::GetDirectoryName($FFprobeBin)) 'ffmpeg.exe'
+    if ([System.IO.File]::Exists($sibling)) { $FFmpegBin = $sibling }
 }
 if ($env:BUNDLE_FFMPEG -eq '1' -and -not $FFmpegBin) {
     $ffmpegCommand = Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($ffmpegCommand) { $FFmpegBin = $ffmpegCommand.Source }
 }
 if (-not $FFprobeBin -and $FFmpegBin) {
-    $sibling = Join-Path (Get-Item -LiteralPath $FFmpegBin).DirectoryName 'ffprobe.exe'
-    if (Test-Path -LiteralPath $sibling -PathType Leaf) { $FFprobeBin = $sibling }
+    $sibling = Join-Path ([System.IO.Path]::GetDirectoryName($FFmpegBin)) 'ffprobe.exe'
+    if ([System.IO.File]::Exists($sibling)) { $FFprobeBin = $sibling }
 }
 if ($env:BUNDLE_FFMPEG -eq '1') {
     if (-not $FFprobeBin) {
@@ -317,14 +331,17 @@ if (-not $LibmpvDll) {
     foreach ($candidate in @(
             (Join-Path $Root "vendor\windows-$Arch\libmpv-2.dll"),
             (Join-Path $Root 'vendor\libmpv-2.dll'))) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        if ([System.IO.File]::Exists($candidate)) {
             $LibmpvDll = $candidate
             break
         }
     }
 }
-if ($LibmpvDll -and -not (Test-Path -LiteralPath $LibmpvDll -PathType Leaf)) {
-    throw "libmpv DLL does not exist: $LibmpvDll"
+if ($LibmpvDll) {
+    $LibmpvDll = Resolve-InputPath $LibmpvDll
+    if (-not [System.IO.File]::Exists($LibmpvDll)) {
+        throw "libmpv DLL does not exist: $LibmpvDll"
+    }
 }
 $hasLibmpv = [bool]$LibmpvDll
 
@@ -383,9 +400,7 @@ if ($DryRun) {
 
 # --- Build ----------------------------------------------------------------
 
-if (-not (Test-Path -LiteralPath $BuildDir)) {
-    New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
-}
+[void][System.IO.Directory]::CreateDirectory($BuildDir)
 
 $previousEnv = @{
     CGO_ENABLED = $env:CGO_ENABLED
@@ -430,23 +445,23 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 # --- Stage ----------------------------------------------------------------
 
 Write-Step "Staging $StageDir"
-if (Test-Path -LiteralPath $StageDir) {
-    Remove-Item -LiteralPath $StageDir -Recurse -Force
+if ([System.IO.Directory]::Exists($StageDir)) {
+    [System.IO.Directory]::Delete($StageDir, $true)
 }
-New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
-Copy-Item -LiteralPath $ExePath -Destination (Join-Path $StageDir 'binggantv.exe')
+[void][System.IO.Directory]::CreateDirectory($StageDir)
+[System.IO.File]::Copy($ExePath, (Join-Path $StageDir 'binggantv.exe'), $true)
 
 if ($hasFFmpeg -or $hasFFprobe) {
     $binDir = Join-Path $StageDir 'bin'
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-    if ($hasFFmpeg) { Copy-Item -LiteralPath $FFmpegBin -Destination (Join-Path $binDir 'ffmpeg.exe') }
-    if ($hasFFprobe) { Copy-Item -LiteralPath $FFprobeBin -Destination (Join-Path $binDir 'ffprobe.exe') }
+    [void][System.IO.Directory]::CreateDirectory($binDir)
+    if ($hasFFmpeg) { [System.IO.File]::Copy($FFmpegBin, (Join-Path $binDir 'ffmpeg.exe'), $true) }
+    if ($hasFFprobe) { [System.IO.File]::Copy($FFprobeBin, (Join-Path $binDir 'ffprobe.exe'), $true) }
 }
 
 # libmpv-2.dll goes next to binggantv.exe: that is where the player looks first,
 # and the zip picks it up from the staging root automatically.
 if ($hasLibmpv) {
-    Copy-Item -LiteralPath $LibmpvDll -Destination (Join-Path $StageDir 'libmpv-2.dll')
+    [System.IO.File]::Copy($LibmpvDll, (Join-Path $StageDir 'libmpv-2.dll'), $true)
     Write-Step "Bundled libmpv: $LibmpvDll -> $StageDir\libmpv-2.dll"
 }
 
@@ -455,9 +470,7 @@ if ($hasLibmpv) {
 # before the .msi: a missing or failing WiX toolchain must not take the
 # portable build down with it.
 
-if (-not (Test-Path -LiteralPath $DistDir)) {
-    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-}
+[void][System.IO.Directory]::CreateDirectory($DistDir)
 Write-Step "Creating $ZipPath"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 try {
@@ -703,7 +716,7 @@ if ($wxs -match '__[A-Z_]+__') {
     throw "Unsubstituted placeholder in the WiX manifest: $($Matches[0])"
 }
 
-New-Item -ItemType Directory -Force -Path $WixDir | Out-Null
+[void][System.IO.Directory]::CreateDirectory($WixDir)
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($WxsPath, $wxs, $utf8NoBom)
 Write-Step "Wrote WiX manifest: $WxsPath"

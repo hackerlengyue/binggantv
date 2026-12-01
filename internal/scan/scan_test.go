@@ -163,11 +163,27 @@ func TestHTTPProbe(t *testing.T) {
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("probe error = %v, want error = %v", err, tt.wantErr)
 			}
-			if meta.StatusCode != tt.status || meta.ContentType != tt.contentType || meta.Latency <= 0 {
+			if meta.StatusCode != tt.status || meta.ContentType != tt.contentType || meta.Latency < 0 {
 				t.Errorf("unexpected response metadata: %+v", meta)
 			}
 		})
 	}
+	t.Run("records positive latency", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(25 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "#EXTM3U\n#EXTINF:4,\nseg.ts\n")
+		}))
+		defer server.Close()
+		meta, err := HTTPProbe(t.Context(), server.Client(), server.URL, "fallback", nil)
+		if err != nil {
+			t.Fatalf("probe error = %v, want nil", err)
+		}
+		if meta.Latency <= 0 {
+			t.Fatalf("expected positive latency after 25ms server delay, got %v", meta.Latency)
+		}
+	})
 	if err := checkHTTPMedia(iotest.OneByteReader(strings.NewReader("\xef\xbb\xbf<html>error")), "video/mp4"); !errors.Is(err, errUnsupportedContent) {
 		t.Errorf("fragmented HTML response returned %v", err)
 	}

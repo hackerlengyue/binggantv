@@ -289,30 +289,33 @@ class MetalRender {
         let planeCount = pixelBuffer.planeCount
         let formats = KSOptions.pixelFormat(planeCount: planeCount, bitDepth: pixelBuffer.bitDepth)
         guard formats.count == planeCount else { return [] }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
+        let supportsSwizzle = device.supportsFamily(.mac2)
         return formats.indices.compactMap { index in
             let width = pixelBuffer.widthOfPlane(at: index)
             let height = pixelBuffer.heightOfPlane(at: index)
             guard width > 0, height > 0 else { return nil }
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
             switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
             case kCVPixelFormatType_32ARGB:
                 descriptor.pixelFormat = .rgba8Unorm
-                descriptor.swizzle = MTLTextureSwizzleChannels(red: .green, green: .blue, blue: .alpha, alpha: .red)
+                if supportsSwizzle {
+                    descriptor.swizzle = MTLTextureSwizzleChannels(red: .green, green: .blue, blue: .alpha, alpha: .red)
+                }
             case kCVPixelFormatType_32RGBA:
                 descriptor.pixelFormat = .rgba8Unorm
-                descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .green, blue: .blue, alpha: .alpha)
             case kCVPixelFormatType_32ABGR:
                 descriptor.pixelFormat = .rgba8Unorm
-                descriptor.swizzle = MTLTextureSwizzleChannels(red: .alpha, green: .blue, blue: .green, alpha: .red)
+                if supportsSwizzle {
+                    descriptor.swizzle = MTLTextureSwizzleChannels(red: .alpha, green: .blue, blue: .green, alpha: .red)
+                }
             case kCVPixelFormatType_OneComponent8:
                 descriptor.pixelFormat = .r8Unorm
-                descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .red, blue: .red, alpha: .one)
+                if supportsSwizzle {
+                    descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .red, blue: .red, alpha: .one)
+                }
             default:
                 descriptor.pixelFormat = formats[index]
-                descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .green, blue: .blue, alpha: .alpha)
             }
-            descriptor.width = width
-            descriptor.height = height
             return device.makeTexture(descriptor: descriptor, iosurface: iosurface, plane: index)
         }
     }

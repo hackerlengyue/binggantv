@@ -13,10 +13,29 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// isReservedWindowsDeviceName reports whether name (with or without extensions,
+// e.g. "NUL.exe" or "COM1.foo.exe") names a Windows DOS device.
+func isReservedWindowsDeviceName(name string) bool {
+	stem := name
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	stem = strings.TrimRight(stem, " ")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+		"COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
 // SystemToolPath resolves a system executable by its filename. An empty
 // result means the system directory could not be resolved or the name is invalid.
 func SystemToolPath(name string) string {
-	if !filepath.IsLocal(name) || strings.ContainsAny(name, `/\:<>"|?*`) || strings.IndexByte(name, 0) >= 0 || !strings.EqualFold(filepath.Ext(name), ".exe") {
+	if !filepath.IsLocal(name) || strings.ContainsAny(name, `/\:<>"|?*`) || strings.IndexByte(name, 0) >= 0 ||
+		strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") ||
+		isReservedWindowsDeviceName(name) || !strings.EqualFold(filepath.Ext(name), ".exe") {
 		return ""
 	}
 	dir, err := windows.GetSystemDirectory()
