@@ -1303,17 +1303,9 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.epgDiagOpen = false
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
-	// Same reset as an in-player switch: a calibration card or draft from the
-	// previous channel must not apply its offset to the newly opened one.
-	ex := a.playerExtra()
-	ex.fusionCalOpen = false
-	ex.fusionCalDraftMs = 0
-	ex.fusionDriftMs = 0
-	ex.seekDragging = false
+	a.resetPlayerRouteControls()
+	a.playerExtra().seekDragging = false
 	a.syncActiveRouteFusionOffset()
-	a.player.audioTrackIdx = 0
-	a.player.audioTrackExplicit = false
-	a.player.subTrackIdx = 0
 	a.resetPlaybackFallbackState()
 	a.player.connectLatencyMs = 0
 	a.player.volumePopoverOpen = false
@@ -2488,6 +2480,7 @@ func (a *app) loadPlayerPlaybackRoutes(restarting, alreadyDetached bool, initial
 		if next >= 0 {
 			if !switchedRoute {
 				switchedRoute = true
+				a.resetPlayerRouteControls()
 				a.clearLivePlayerEPG()
 				a.player.epgSelectedDay = ""
 				a.resetPlayerEPGDateSelection()

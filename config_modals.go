@@ -2411,6 +2411,7 @@ func (a *app) editConfigTypeTag() string {
 // configFormWindowView renders the independent Add / Edit Config window (matching real APTV).
 func (a *app) configFormWindowView(c *ui.Context) {
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	bar := c.TitleBar()
@@ -5295,16 +5296,15 @@ func (a *app) submitBatchChannelsAsync() {
 				return
 			}
 			save := func() {
-				saveErr := func() error {
+				newRev, saveErr := func() (int64, error) {
 					defer a.endStoreWrite()
 					// A batch prepared before a restore belongs to the old catalog.
 					a.storeRestoreMu.RLock()
 					defer a.storeRestoreMu.RUnlock()
 					if a.storeEpoch.Load() != epoch {
-						return store.ErrConfigConflict
+						return 0, store.ErrConfigConflict
 					}
-					_, err := st.SavePreparedConfigCAS(prepared, base.Rev)
-					return err
+					return st.SavePreparedConfigCAS(prepared, base.Rev)
 				}()
 				a.dispatch(func() {
 					if errors.Is(saveErr, store.ErrConfigConflict) || a.storeEpoch.Load() != epoch {
@@ -5320,10 +5320,11 @@ func (a *app) submitBatchChannelsAsync() {
 						fail(conflict)
 						return
 					}
+					base.Rev = newRev
 					if a.configRevs[cfgID] == startRev && live.Rev <= base.Rev {
 						publish(live)
-					} else if live.Rev < base.Rev {
-						a.reloadConfigFromStoreAsync(cfgID, base.Rev)
+					} else if live.Rev < newRev {
+						a.reloadConfigFromStoreAsync(cfgID, newRev)
 					}
 					succeed()
 				})
@@ -5345,7 +5346,11 @@ func (a *app) submitBatchChannelsAsync() {
 func (a *app) renderLANUploadModal(c *ui.Context) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	tk := lobeTokens(c)
-	m := lobeModalKeyed(c, "modal-lan-upload", &a.lanModalOpen, func() {
+	open := a.lanModalOpen
+	m := lobeModalKeyed(c, "modal-lan-upload", &open, func() {
+		if a.lanConfirmBusy {
+			open = true
+		}
 		// Enter on the approval card confirms the queued upload, matching the 确认导入 button.
 		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, func() {
 			if a.lanPendingPrepared != nil && a.lanPendingSession == a.lanSessionID && !a.lanConfirmBusy {
@@ -5354,7 +5359,9 @@ func (a *app) renderLANUploadModal(c *ui.Context) {
 		})
 		ui.Column(c).Width(modalClampedWidth(c, 460)).Gap(12).Children(func() {
 			lobeModalHeader(c, tr("局域网传源"), a.lanConfirmBusy, "lan-close", tr("停止并关闭"), func() {
-				a.stopLANUploadServer()
+				if !a.lanConfirmBusy {
+					open = false
+				}
 			})
 
 			if a.lanError != "" {
@@ -5407,7 +5414,7 @@ func (a *app) renderLANUploadModal(c *ui.Context) {
 			}
 		})
 	})
-	if m.Dismissed() {
+	if a.lanModalOpen && (m.Dismissed() || !open) && !a.lanConfirmBusy {
 		a.stopLANUploadServer()
 	}
 }

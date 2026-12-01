@@ -2103,7 +2103,9 @@ func (a *app) waitStoreWrites(timeout time.Duration) bool {
 func (a *app) shutdown() {
 	// Seal UI-state persistence and stand down any deferred startup auto-play
 	// before tearing down the player and the store.
-	a.markShuttingDown()
+	if !a.markShuttingDown() {
+		return
+	}
 	// Cancel the app-wide context first: in-flight background refreshes, HTTP
 	// fetches, EPG loads and scheduler goroutines keyed on a.baseContext() must
 	// start unwinding now instead of running while player, browser, DLNA and
@@ -2125,7 +2127,16 @@ func (a *app) shutdown() {
 		a.player.dlnaCastCancel()
 		a.player.dlnaCastCancel = nil
 	}
+	volumePending := a.playerExtra().volumePersistDirty
 	a.closePlayerSession()
+	if volumePending {
+		// The player applied the volume to settings while ordinary persistence
+		// was sealed. Stage it for the final flush alongside any sidebar edits.
+		dto := a.toPersistedSettings()
+		a.uiPersistMu.Lock()
+		a.sidebarPersistDTO = &dto
+		a.uiPersistMu.Unlock()
+	}
 	// closePlayerSession detaches the native subscription and stops the engine;
 	// app shutdown is one of the two places allowed to close it for good.
 	a.stopNativePlayerSurface()
@@ -2932,12 +2943,15 @@ func (a *app) toPersistedSettings() persistedSettingsDTO {
 	return a.settings.toDTO(a.sidebarWidth, a.collapsed)
 }
 
-// markShuttingDown stops debounced settings persistence from scheduling or
-// committing new writes once shutdown has begun.
-func (a *app) markShuttingDown() {
+// markShuttingDown claims shutdown and seals ordinary settings persistence.
+func (a *app) markShuttingDown() bool {
 	a.uiPersistMu.Lock()
+	defer a.uiPersistMu.Unlock()
+	if a.shuttingDown {
+		return false
+	}
 	a.shuttingDown = true
-	a.uiPersistMu.Unlock()
+	return true
 }
 
 // isShuttingDown reports whether shutdown has begun, so deferred work cannot
@@ -4831,19 +4845,36 @@ func (a *app) toggleFavorite(ch model.Channel) error {
 }
 
 func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) error {
+	tr := i18n.Translator(a.settings.language)
+	if a.isShuttingDown() {
+		return errors.New(tr("应用正在退出"))
+	}
+	st := a.store
+	if st != nil {
+		if !a.storeRestoreMu.TryRLock() {
+			msg := tr("更新收藏失败：") + tr("正在导入...")
+			a.setNotice(msg, true)
+			return errors.New(msg)
+		}
+		defer a.storeRestoreMu.RUnlock()
+		if !a.beginStoreWrite() {
+			return errors.New(tr("应用正在退出"))
+		}
+		defer a.endStoreWrite()
+	}
 	// Snapshot source-config proxy/direct policy, auth headers, and Stalker/Xtream context
 	// onto BOTH primary channel and all alternate routes (Round 17 P1-1 & P2-12).
 	cp := source.SnapshotChannelWithSource(ch, cfg)
 	key := cp.RecomputeKey()
 	cp[model.KeyEntryID] = key
-	if a.store != nil {
-		added, err := a.store.ToggleFavorite(cp)
+	if st != nil {
+		added, err := st.ToggleFavorite(cp)
 		if err != nil {
-			a.setNotice(i18n.T(a.settings.language, "更新收藏失败：")+err.Error(), true)
+			a.setNotice(tr("更新收藏失败：")+err.Error(), true)
 			return err
 		}
 		a.favoritesRev++
-		if favs, reloadErr := a.store.ListFavorites(); reloadErr == nil {
+		if favs, reloadErr := st.ListFavorites(); reloadErr == nil {
 			a.favorites = favs
 		} else if added {
 			a.favorites = append([]model.Favorite{{Key: key, Channel: cp, CreatedAt: time.Now()}}, slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })...)
@@ -4853,9 +4884,9 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 		}
 		a.rebuildFavoriteIndex()
 		if added {
-			a.setNotice(i18n.T(a.settings.language, "已收藏「")+cp.Name()+"」", false)
+			a.setNotice(tr("已收藏「")+cp.Name()+"」", false)
 		} else {
-			a.setNotice(i18n.T(a.settings.language, "已取消收藏「")+cp.Name()+"」", false)
+			a.setNotice(tr("已取消收藏「")+cp.Name()+"」", false)
 		}
 		a.invalidateOtherWindows()
 		return nil
