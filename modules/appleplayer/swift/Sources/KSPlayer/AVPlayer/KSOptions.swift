@@ -41,7 +41,9 @@ open class KSOptions {
     //  record stream
     public var outputURL: URL?
     public var avOptions = [String: Any]()
-    public var formatContextOptions = [String: Any]()
+    // FFmpeg's GnuTLS backend defaults to skipping peer verification.
+    private static let tlsDefaults: [String: Any] = ["tls_verify": 1]
+    public var formatContextOptions = KSOptions.tlsDefaults
     public var decoderOptions = [String: Any]()
     public var probesize: Int64?
     public var maxAnalyzeDuration: Int64?
@@ -216,7 +218,8 @@ open class KSOptions {
     }
 
     func inputFormatOptions(for url: URL) -> [String: Any] {
-        var options = formatContextOptions
+        // Callers may replace the entire dictionary when supplying a custom CA.
+        var options = Self.tlsDefaults.merging(formatContextOptions) { _, caller in caller }
         options["protocol_whitelist"] = KSHTTPHeaderSanitizer.protocolWhitelist(for: url)
         return options
     }
