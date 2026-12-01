@@ -2910,7 +2910,8 @@ func (a *app) startupConfigPlaylist(cfg *model.Config) ([]model.Channel, int) {
 	playlist := make([]model.Channel, 0, len(cfg.Channels))
 	for _, ch := range cfg.Channels {
 		if ch == nil || banned[ch.Group()] ||
-			(strings.TrimSpace(ch.URL()) == "" && strings.TrimSpace(ch[model.KeyStalkerCmd]) == "") {
+			(strings.TrimSpace(ch.URL()) == "" && strings.TrimSpace(ch[model.KeyStalkerCmd]) == "" &&
+				strings.TrimSpace(ch[model.KeyFusionVideo]) == "") {
 			continue
 		}
 		playlist = append(playlist, ch)
@@ -5049,20 +5050,6 @@ func (a *app) rejectDeepLinkPlayURL() {
 
 // handleDeepLink handles aptv:// and kankan:// URLs (APTV Ch. 4.10).
 func (a *app) handleDeepLink(rawURL string) {
-	// The model parser accepts legacy type parameters and normalizes all other
-	// actions to remote. Check the explicit action before that normalization.
-	if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
-		action := strings.ToLower(strings.TrimSpace(parsed.Host))
-		if action == "" {
-			action = strings.ToLower(strings.Trim(parsed.Path, "/"))
-		}
-		switch action {
-		case "", "add", "play", "xtream", "stalker", "remote", "blank":
-		default:
-			a.setNotice(strings.TrimRight(strings.TrimSpace(a.locText("深链解析失败：")), ":："), true)
-			return
-		}
-	}
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
 		// The parser can reject the target before returning a play action.

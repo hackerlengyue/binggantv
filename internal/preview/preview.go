@@ -141,11 +141,13 @@ const (
 	// blocked goroutines; when the queue is full the oldest queued key is
 	// dropped so the newest visible channels keep their place.
 	maxPendingThumbJobs = 64
+	// MaxConcurrency is the maximum number of concurrent preview captures.
+	MaxConcurrency = 32
 	// maxUnlimitedConcurrency is the active-capture cap used when previews are
 	// configured with -1 ("不限", APTV Ch. 7.5). It is high enough to feel
 	// uncapped for a visible grid while still bounding concurrent FFmpeg
 	// processes on modest machines.
-	maxUnlimitedConcurrency = 32
+	maxUnlimitedConcurrency = MaxConcurrency
 	// maxStderrBytes bounds the FFmpeg stderr retained per thumbnail grab so a
 	// chatty or hostile stream cannot grow memory without limit.
 	maxStderrBytes = 256 << 10

@@ -629,9 +629,6 @@ type settingsNavItem struct {
 	danger   bool
 }
 
-// Matches the preview manager's unlimited-mode capture cap.
-const maxSettingsPreviewConcurrency = 16
-
 var aptvSettingsNav = []settingsNavItem{
 	{"general", "通用", "外观与基础设置", iconSettings, "#2563EB", false},
 	{"language", "语言", "界面语言", iconGlobe, "#0E7490", false},
@@ -4063,8 +4060,9 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 	})
 
 	lobeSettingsGroup(c.Key("fs-preview"), tr("预览图"), func() {
-		lobeSettingsRow(c, tr("并发数量"), tr("-1 表示不限"), false, func() {
-			lobeNumberInput(c.Key("set-prev-conc"), &a.settings.previewConcurrency, -1, maxSettingsPreviewConcurrency, 1, false)
+		hint := fmt.Sprintf("0–%d · %s", preview.MaxConcurrency, tr("-1 表示不限"))
+		lobeSettingsRow(c, tr("并发数量"), hint, false, func() {
+			lobeNumberInput(c.Key("set-prev-conc"), &a.settings.previewConcurrency, -1, preview.MaxConcurrency, 1, false)
 		})
 		lobeSettingsRow(c, tr("超时时间（秒）"), tr("单次预览图截取与测速探测的超时上限"), true, func() {
 			lobeNumberInput(c.Key("set-prev-to"), &a.settings.previewTimeout, 1, 99, 1, false)

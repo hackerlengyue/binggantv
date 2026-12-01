@@ -1665,7 +1665,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	case rawURL == "":
 		return tr("播放地址为空")
 	}
-	opts, optsErr := a.splitSlotStreamOptions(cfg, ch, rawURL)
+	opts, optsErr := a.splitSlotStreamOptionsForRoute(cfg, ch, rawURL, slot)
 	if optsErr != nil {
 		if errors.Is(optsErr, errSplitLocalOrigin) {
 			a.refuseSplitLocalOrigin(slot)
@@ -2162,6 +2162,10 @@ func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgI
 // splitSlotStreamOptions resolves the tile's HTTP identity and builds relay
 // options using the main player's transport and engine settings.
 func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL string) (player.StreamOptions, error) {
+	return a.splitSlotStreamOptionsForRoute(cfg, ch, rawURL, nil)
+}
+
+func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel, rawURL string, slot *splitSlot) (player.StreamOptions, error) {
 	playURL, fusionAudioURL, fusion := fusionCastStreamURLs(ch)
 	if !fusion || playURL == "" {
 		playURL = rawURL
@@ -2169,6 +2173,9 @@ func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL
 	cfgID := ""
 	if cfg != nil {
 		cfgID = cfg.ID
+	}
+	if slot != nil {
+		cfgID = slot.configID
 	}
 	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, playURL)
 	if refused {
@@ -2189,7 +2196,13 @@ func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL
 	}
 	var fusionOffset int
 	if fusionAudioURL != "" {
-		fusionOffset = a.fusionCastAudioOffsetMs(ch)
+		suffix := ""
+		if slot != nil {
+			suffix = fusionCalibrationRouteSuffix(slot.routes, slot.activeRoute, ch)
+		}
+		fusionOffset = a.savedFusionAudioOffsetMs(
+			channelPreferenceEntryKey(cfgID, ch)+suffix, ch.Key()+suffix, channelDefaultFusionAudioOffsetMs(ch),
+		)
 	}
 	return player.StreamOptions{
 		URL:                   playURL,
@@ -2927,7 +2940,7 @@ func splitSlotEnded(slot *splitSlot) bool {
 func splitSlotFinite(slot *splitSlot) bool {
 	return (slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD())) ||
 		(slot.vp != nil && slot.vp.Duration() > 0) ||
-		(slot.nativeSurf != nil && slot.nativeSnap.DurationSec > 0)
+		(slot.nativeSurf != nil && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
 }
 
 // pauseSplitSlotsForSuspend marks playing and connecting tiles for a reconnect
@@ -3111,8 +3124,8 @@ func splitSlotPlayerStartPoint(slot *splitSlot) playerStartPoint {
 	if splitSlotFinite(slot) {
 		initial.finite = true
 		initial.duration = slot.routeChannel().MediaDuration()
-		if slot.nativeSurf != nil && slot.nativeSnap.DurationSec > 0 {
-			initial.duration = time.Duration(slot.nativeSnap.DurationSec * float64(time.Second))
+		if dur := finiteNativeDuration(slot.nativeSnap.DurationSec); slot.nativeSurf != nil && dur > 0 {
+			initial.duration = dur
 		} else if slot.vp != nil && slot.vp.Duration() > 0 {
 			initial.duration = slot.vp.Duration()
 		}

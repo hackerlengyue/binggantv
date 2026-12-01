@@ -10,6 +10,7 @@ import (
 
 	"binggantv/internal/model"
 	"binggantv/internal/player"
+	"binggantv/internal/preview"
 	"binggantv/internal/subtitle"
 )
 
@@ -87,14 +88,42 @@ func TestSettingsNormalPlayerStartsWithConfiguredPin(t *testing.T) {
 }
 
 func TestSettingsPreviewNumericLimitMatchesUnlimitedMode(t *testing.T) {
+	if preview.MaxConcurrency != 32 {
+		t.Fatalf("preview concurrency limit = %d, want 32", preview.MaxConcurrency)
+	}
 	s := defaultUISettings()
-	s.previewConcurrency = 99
-	if got := s.toDTO(0, false).PreviewConcurrency; got != maxSettingsPreviewConcurrency {
-		t.Fatalf("saved numeric concurrency can exceed unlimited mode: %v", got)
+	for input := 17; input <= 33; input++ {
+		want := float64(min(input, preview.MaxConcurrency))
+		s.previewConcurrency = float64(input)
+		if got := s.toDTO(0, false).PreviewConcurrency; got != want {
+			t.Errorf("saving %d: got %v, want %v", input, got, want)
+		}
+		dto := persistedSettingsDTO{PreviewConcurrency: float64(input)}
+		if got := dto.toSettings().previewConcurrency; got != want {
+			t.Errorf("loading %d: got %v, want %v", input, got, want)
+		}
 	}
 	s.previewConcurrency = -1
-	if got := s.toDTO(0, false).PreviewConcurrency; got != -1 {
-		t.Fatalf("unlimited sentinel was lost: %v", got)
+	dto := s.toDTO(0, false)
+	if dto.PreviewConcurrency != -1 || dto.toSettings().previewConcurrency != -1 {
+		t.Fatalf("unlimited sentinel was lost: saved %v, loaded %v", dto.PreviewConcurrency, dto.toSettings().previewConcurrency)
+	}
+}
+
+func TestSettingsPreviewControlUsesSharedLimit(t *testing.T) {
+	a := newApp()
+	a.settings.previewConcurrency = 17
+	view := ui.NewTester(a.renderAPTVSettingsAdvanced, 960, 1000)
+	if got := a.settings.previewConcurrency; got != 17 {
+		t.Errorf("advanced settings clamped 17 to %v", got)
+	}
+	if !view.HasText("0–32 · " + a.locText("-1 表示不限")) {
+		t.Error("advanced settings did not show the preview concurrency range")
+	}
+	a.settings.previewConcurrency = 33
+	view.Frame()
+	if got := a.settings.previewConcurrency; got != 32 {
+		t.Errorf("advanced settings clamped 33 to %v, want 32", got)
 	}
 }
 

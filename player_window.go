@@ -1102,24 +1102,36 @@ func fusionCastStreamURLs(ch model.Channel) (videoURL, audioURL string, ok bool)
 	return videoURL, audioURL, true
 }
 
-// fusionCastAudioOffsetMs resolves the audio sync offset a cast of ch carries:
-// the channel's own saved calibration when present, otherwise its delay pair.
-// It never reads the currently playing channel's in-memory offset, which
-// belongs to a different channel.
-func (a *app) fusionCastAudioOffsetMs(ch model.Channel) int {
-	off := channelDefaultFusionAudioOffsetMs(ch)
-	if ch == nil || a.store == nil {
-		return off
+// fusionCastAudioOffsetMsForConfig resolves the cast target's saved calibration
+// using the main player's route keys only when the target is that same route.
+func (a *app) fusionCastAudioOffsetMsForConfig(cfgID string, ch model.Channel) int {
+	if ch == nil {
+		return 0
 	}
-	if key := a.activeRouteFusionCalibrationKey(ch); key != "" {
-		if cal, ok, err := a.store.GetFusionCalibration(key); err == nil && ok {
+	key, legacy := channelPreferenceEntryKey(cfgID, ch), ch.Key()
+	if cfgID == a.player.configID && a.player.activeRoute > 0 {
+		if active := a.activeRouteChannel(); active != nil && ch.EntryID() == active.EntryID() &&
+			source.RouteFingerprint(ch) == source.RouteFingerprint(active) {
+			key = a.activeRouteFusionCalibrationKey(ch)
+			legacy = a.activeRouteFusionCalibrationLegacyKey(ch)
+		}
+	}
+	return a.savedFusionAudioOffsetMs(key, legacy, channelDefaultFusionAudioOffsetMs(ch))
+}
+
+func (a *app) savedFusionAudioOffsetMs(key, legacy string, fallback int) int {
+	if a.store == nil {
+		return fallback
+	}
+	for i, lookup := range [2]string{key, legacy} {
+		if lookup == "" || (i == 1 && lookup == key) {
+			continue
+		}
+		if cal, ok, err := a.store.GetFusionCalibration(lookup); err == nil && ok {
 			return clampFusionAudioOffsetMs(cal.AudioDelayMs)
 		}
 	}
-	if cal, ok, err := a.store.GetFusionCalibration(ch.Key()); err == nil && ok {
-		off = clampFusionAudioOffsetMs(cal.AudioDelayMs)
-	}
-	return off
+	return fallback
 }
 
 func (a *app) openChannelInPlayerWithPlaylistConfigIDs(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int) {
@@ -1809,14 +1821,27 @@ func (a *app) activePlayerSize() (int, int) {
 	return 0, 0
 }
 
+// finiteNativeDuration converts an engine duration, saturating before the
+// rounded nanosecond count can overflow time.Duration.
+func finiteNativeDuration(sec float64) time.Duration {
+	if sec <= 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
+		return 0
+	}
+	ns := sec * float64(time.Second)
+	if ns >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ns)
+}
+
 // activePlayerDuration returns the current media duration of the attached path.
 func (a *app) activePlayerDuration() time.Duration {
 	if a.hasNativePlayer() {
 		if a.nativeHLSHidesDuration() {
 			return 0
 		}
-		if sec := a.player.nativeSnap.DurationSec; sec > 0 {
-			return time.Duration(sec * float64(time.Second))
+		if dur := finiteNativeDuration(a.player.nativeSnap.DurationSec); dur > 0 {
+			return dur
 		}
 	}
 	if a.hasCurrentAttachedVideo() {
@@ -5795,19 +5820,24 @@ func (a *app) activeRouteFusionCalibrationKeyWithBase(ch model.Channel, key stri
 	if ch == nil || key == "" {
 		return ""
 	}
-	if idx := a.player.activeRoute; idx > 0 {
-		routes := a.currentPlayerRoutes()
-		if idx >= len(routes) || routes[idx] == nil {
-			return key
-		}
-		for i, route := range routes {
-			if i != idx && route != nil && route.Key() == ch.Key() {
-				// Routes can use the same video URL with different audio or delays.
-				return key + ":" + source.RouteFingerprint(ch)
-			}
-		}
+	if a.player.activeRoute > 0 {
+		key += fusionCalibrationRouteSuffix(a.currentPlayerRoutes(), a.player.activeRoute, ch)
 	}
 	return key
+}
+
+func fusionCalibrationRouteSuffix(routes []model.Channel, idx int, ch model.Channel) string {
+	if idx <= 0 || idx >= len(routes) || routes[idx] == nil {
+		return ""
+	}
+	key := ch.Key()
+	for i, route := range routes {
+		if i != idx && route != nil && route.Key() == key {
+			// Routes can share a channel key while using different playback settings.
+			return ":" + source.RouteFingerprint(ch)
+		}
+	}
+	return ""
 }
 
 func (a *app) syncActiveRouteFusionOffset() {
@@ -6782,7 +6812,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		// Without the independent audio track the device would preload video
 		// only, and a fusion entry could even be queued as a direct cast.
 		relayTarget.FusionAudioURL = fusionAudioURL
-		relayTarget.FusionAudioOffsetMs = a.fusionCastAudioOffsetMs(ch)
+		relayTarget.FusionAudioOffsetMs = a.fusionCastAudioOffsetMsForConfig(cfgID, ch)
 	}
 	t.relayOptions = a.dlnaRelayStreamOptions(relayTarget)
 	return t, nil
