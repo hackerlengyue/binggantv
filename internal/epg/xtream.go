@@ -29,14 +29,18 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 	}
 	var programs []Programme
 	var capErr error
-	items.ForEach(func(_, row ojson.Result) bool {
+	items.ForEach(func(index, row ojson.Result) bool {
+		if index.Int() >= maxParsedProgrammes {
+			capErr = errTooManyProgrammes
+			return false
+		}
 		if !row.IsObject() {
 			return true
 		}
-		startRaw := strings.TrimSpace(jsonString(row.Get("start")))
-		stopRaw := strings.TrimSpace(jsonString(row.Get("end")))
-		startUnix := strings.TrimSpace(jsonString(row.Get("start_timestamp")))
-		stopUnix := strings.TrimSpace(jsonString(row.Get("stop_timestamp")))
+		startRaw := jsonProgrammeTime(row.Get("start"))
+		stopRaw := jsonProgrammeTime(row.Get("end"))
+		startUnix := jsonProgrammeTime(row.Get("start_timestamp"))
+		stopUnix := jsonProgrammeTime(row.Get("stop_timestamp"))
 		start := xtreamTimeInLocation(startUnix, startRaw, zone, time.Time{})
 		stop := xtreamTimeInLocation(stopUnix, stopRaw, start.Location(), start)
 		if start.IsZero() || stop.IsZero() || stop.Before(start) {
@@ -52,14 +56,12 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 		if id == "" {
 			id = strings.TrimSpace(jsonString(row.Get("stream_id")))
 		}
-		if len(programs) >= maxParsedProgrammes {
-			capErr = errTooManyProgrammes
-			return false
-		}
 		programs = append(programs, Programme{
-			StartRaw: startRaw, StopRaw: stopRaw, Start: start, Stop: stop, ChannelID: id,
-			ChannelName: strings.TrimSpace(jsonString(row.Get("channel_name"))),
-			Title:       decodeXtreamText(jsonString(row.Get("title"))), Desc: decodeXtreamText(jsonString(row.Get("description"))),
+			StartRaw: strings.Clone(startRaw), StopRaw: strings.Clone(stopRaw), Start: start, Stop: stop,
+			ChannelID:   cloneProgrammeText(id, maxXMLTVChannelIDBytes),
+			ChannelName: cloneProgrammeText(jsonString(row.Get("channel_name")), maxXMLTVChannelIDBytes),
+			Title:       decodeXtreamText(jsonString(row.Get("title")), maxProgrammeTitleBytes),
+			Desc:        decodeXtreamText(jsonString(row.Get("description")), maxJSONProgrammeDescBytes),
 		})
 		return true
 	})
@@ -75,31 +77,38 @@ var (
 	strictRawBase64 = base64.RawStdEncoding.Strict()
 )
 
-func decodeXtreamText(text string) string {
-	trimmed := strings.TrimSpace(strings.ToValidUTF8(text, "\uFFFD"))
+func decodeXtreamText(text string, limit int) string {
+	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return ""
 	}
+	// Decode complete base64 blocks with room for a rune past the output limit.
+	encoded := trimmed[:min(len(trimmed), strictBase64.EncodedLen(limit+utf8.UTFMax))]
 	var scratch [128]byte
 	dst := scratch[:]
-	if size := strictRawBase64.DecodedLen(len(trimmed)); size > len(dst) {
+	if size := strictRawBase64.DecodedLen(len(encoded)); size > len(dst) {
 		dst = make([]byte, size)
 	}
-	n, err := strictBase64.Decode(dst, []byte(trimmed))
-	if err != nil && !strings.Contains(trimmed, "=") {
-		n, err = strictRawBase64.Decode(dst, []byte(trimmed))
+	n, err := strictBase64.Decode(dst, []byte(encoded))
+	if err != nil && !strings.Contains(encoded, "=") {
+		n, err = strictRawBase64.Decode(dst, []byte(encoded))
 	}
-	decoded := dst[:n]
-	if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
-		return trimmed
+	if err != nil || n == 0 {
+		return cloneProgrammeText(trimmed, limit)
 	}
-	value := string(decoded)
+	value := string(dst[:n])
+	if len(encoded) != len(trimmed) {
+		value = truncateUTF8Octets(value, limit)
+	}
+	if !utf8.ValidString(value) {
+		return cloneProgrammeText(trimmed, limit)
+	}
 	for _, r := range value {
 		if !unicode.IsPrint(r) && !unicode.IsSpace(r) {
-			return trimmed
+			return cloneProgrammeText(trimmed, limit)
 		}
 	}
-	return strings.TrimSpace(value)
+	return cloneProgrammeText(value, limit)
 }
 
 func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earliest time.Time) time.Time {
@@ -272,20 +281,22 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-// FetchXtreamEPG requests the programme schedule for a stream ID.
+func normalizeXtreamServerURL(serverURL string) string {
+	serverURL = strings.TrimSpace(serverURL)
+	if serverURL == "" || hasExplicitSchemePrefix(serverURL) {
+		return bracketBareIPv6Host(serverURL)
+	}
+	return "http://" + wrapBareIPv6Endpoint(serverURL)
+}
+
+// FetchXtreamEPG requests the programme schedule for a stream ID. Headers must
+// be scoped to serverURL by the caller.
 func FetchXtreamEPG(ctx context.Context, client *http.Client, serverURL, username, password, streamID string, headers map[string]string) ([]Programme, error) {
-	serverURL, streamID = strings.TrimSpace(serverURL), strings.TrimSpace(streamID)
+	streamID = strings.TrimSpace(streamID)
 	if streamID == "" {
 		return nil, errors.New("missing Xtream stream ID")
 	}
-	if serverURL != "" {
-		if hasExplicitSchemePrefix(serverURL) {
-			serverURL = bracketBareIPv6Host(serverURL)
-		} else {
-			serverURL = "http://" + wrapBareIPv6Endpoint(serverURL)
-		}
-	}
-	endpoint, err := parseEndpoint(serverURL)
+	endpoint, err := parseEndpoint(normalizeXtreamServerURL(serverURL))
 	if err != nil {
 		return nil, err
 	}
@@ -327,6 +338,7 @@ func FetchXtreamEPG(ctx context.Context, client *http.Client, serverURL, usernam
 		return nil, err
 	}
 	programs, err := ParseXtreamEPG(body)
+	streamID = cloneProgrammeText(streamID, maxXMLTVChannelIDBytes)
 	for i := range programs {
 		if programs[i].ChannelID == "" {
 			programs[i].ChannelID = streamID

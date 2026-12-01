@@ -13,6 +13,29 @@ import (
 
 var errXMLTVResponse = errors.New("DIYP endpoint returned XMLTV")
 
+// JSON schedules are per-channel responses with a smaller byte budget than XMLTV feeds.
+// Reuse the XMLTV title, identifier and timestamp limits, and bound JSON descriptions
+// separately from XMLTV's long-description allowance for full guides.
+const maxJSONProgrammeDescBytes = 64 << 10
+
+func cloneProgrammeText(text string, limit int) string {
+	return strings.Clone(truncateUTF8Octets(strings.TrimSpace(text), limit))
+}
+
+func jsonProgrammeTime(value ojson.Result) string {
+	text := strings.TrimSpace(jsonString(value))
+	if len(text) > maxXMLTVTimestampBytes {
+		return ""
+	}
+	return text
+}
+
+func decodeDIYPText(value ojson.Result, limit int) string {
+	// Leave room for entities to contract without copying a large field to unescape it.
+	text := truncateUTF8Octets(strings.TrimSpace(jsonString(value)), 8*limit)
+	return cloneProgrammeText(html.UnescapeString(text), limit)
+}
+
 // ParseDIYP parses a DIYP response in the local time zone.
 func ParseDIYP(body []byte, dateHint string) ([]Programme, error) {
 	return parseDIYP(body, dateHint, time.Local)
@@ -29,8 +52,8 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 	if err != nil {
 		return nil, err
 	}
-	channelName := strings.TrimSpace(jsonString(doc.Get("channel_name")))
-	date := parseCivilDate(jsonString(doc.Get("date")))
+	channelName := cloneProgrammeText(jsonString(doc.Get("channel_name")), maxXMLTVChannelIDBytes)
+	date := parseCivilDate(jsonProgrammeTime(doc.Get("date")))
 	if !date.valid {
 		date = parseCivilDate(dateHint)
 	}
@@ -41,11 +64,15 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 	var previousStop time.Time
 	items.ForEach(func(_, row ojson.Result) bool {
 		rowCount++
+		if rowCount > maxParsedProgrammes {
+			capErr = errTooManyProgrammes
+			return false
+		}
 		if !row.IsObject() {
 			return true
 		}
 		day := date
-		if raw := strings.TrimSpace(jsonString(row.Get("date"))); raw != "" {
+		if raw := jsonProgrammeTime(row.Get("date")); raw != "" {
 			if itemDate := parseCivilDate(raw); itemDate.valid {
 				day = itemDate
 			}
@@ -54,8 +81,8 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 			return true
 		}
 		hasDate = true
-		startRaw := strings.TrimSpace(jsonString(row.Get("start")))
-		stopRaw := strings.TrimSpace(jsonString(row.Get("end")))
+		startRaw := jsonProgrammeTime(row.Get("start"))
+		stopRaw := jsonProgrammeTime(row.Get("end"))
 		startClock, okStart := clockSeconds(startRaw)
 		stopClock, okStop := clockSeconds(stopRaw)
 		if !okStart || !okStop {
@@ -69,15 +96,11 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 		if stop.Before(start) {
 			return true
 		}
-		if len(programs) >= maxParsedProgrammes {
-			capErr = errTooManyProgrammes
-			return false
-		}
 		programs = append(programs, Programme{
-			StartRaw: startRaw, StopRaw: stopRaw, Start: start, Stop: stop,
+			StartRaw: strings.Clone(startRaw), StopRaw: strings.Clone(stopRaw), Start: start, Stop: stop,
 			ChannelName: channelName,
-			Title:       strings.TrimSpace(html.UnescapeString(jsonString(row.Get("title")))),
-			Desc:        strings.TrimSpace(html.UnescapeString(jsonString(row.Get("desc")))),
+			Title:       decodeDIYPText(row.Get("title"), maxProgrammeTitleBytes),
+			Desc:        decodeDIYPText(row.Get("desc"), maxJSONProgrammeDescBytes),
 		})
 		previousStop = stop
 		return true
@@ -217,6 +240,7 @@ func FetchDIYP(ctx context.Context, client *http.Client, baseURL, channelName st
 		return nil, err
 	}
 	programs, err := parseDIYP(body, dateHint, date.Location())
+	channelName = cloneProgrammeText(channelName, maxXMLTVChannelIDBytes)
 	for i := range programs {
 		if programs[i].ChannelName == "" {
 			programs[i].ChannelName = channelName

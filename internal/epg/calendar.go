@@ -58,6 +58,7 @@ var (
 	ErrICSProgrammeTitle = errors.New("epg: programme title is required for calendar export")
 	// ErrICSProgrammeStart reports a programme without a start time to export.
 	ErrICSProgrammeStart = errors.New("epg: programme start time is required for calendar export")
+	errNonlocalICSPath   = errors.New("epg: Windows calendar file must use a local filesystem path")
 
 	// calendarGOOS and calendarCommandRunner are package-level hooks so tests
 	// can verify platform dispatch without launching a real calendar app.
@@ -323,7 +324,7 @@ func writeICSFileAtomic(dir *os.Root, name, content string) (string, error) {
 }
 
 // CleanupCalendarTempDir removes generated exports older than one minute from
-// verified default and fallback directories.
+// verified default and fallback directories, and removes stale empty fallbacks.
 func CleanupCalendarTempDir() {
 	tempDir := os.TempDir()
 	entries, err := os.ReadDir(tempDir)
@@ -336,10 +337,24 @@ func CleanupCalendarTempDir() {
 		if !entry.IsDir() || (name != defaultCalendarDirName && !strings.HasPrefix(name, defaultCalendarDirName+"-")) {
 			continue
 		}
-		dir, err := openCalendarDir(filepath.Join(tempDir, name), true)
-		if err == nil {
-			pruneStaleICSFiles(dir, cutoff)
-			dir.Close()
+		path := filepath.Join(tempDir, name)
+		dir, err := openCalendarDir(path, true)
+		if err != nil {
+			continue
+		}
+		var stale fs.FileInfo
+		if name != defaultCalendarDirName {
+			// Removing stale exports can refresh the directory's modification time.
+			if info, err := dir.Stat("."); err == nil && info.ModTime().Before(cutoff) {
+				stale = info
+			}
+		}
+		pruneStaleICSFiles(dir, cutoff)
+		dir.Close()
+		if stale != nil {
+			if current, err := os.Lstat(path); err == nil && current.IsDir() && os.SameFile(stale, current) {
+				_ = os.Remove(path) // A fallback with remaining files stays in place.
+			}
 		}
 	}
 }
@@ -430,12 +445,22 @@ func truncateUTF8Octets(s string, max int) string {
 	return s[:cut]
 }
 
+func isWindowsUNCOrDevicePath(path string) bool {
+	isSeparator := func(c byte) bool { return c == '\\' || c == '/' }
+	return len(path) >= 2 && isSeparator(path[0]) &&
+		(isSeparator(path[1]) || (len(path) >= 3 && path[1:3] == "??" && (len(path) == 3 || isSeparator(path[3]))))
+}
+
 // OpenICSFile asks the operating system to open an .ics file with the default
 // calendar application.
 func OpenICSFile(path string) error {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return errors.New("epg: calendar file path is empty")
+	}
+	// Check the raw spelling before filepath.Clean can collapse the separators.
+	if calendarGOOS == "windows" && isWindowsUNCOrDevicePath(trimmed) {
+		return errNonlocalICSPath
 	}
 	cleaned := filepath.Clean(trimmed)
 	if !strings.EqualFold(filepath.Ext(cleaned), ".ics") {
@@ -444,6 +469,9 @@ func OpenICSFile(path string) error {
 	absPath, err := filepath.Abs(cleaned)
 	if err != nil {
 		return fmt.Errorf("epg: resolve calendar file %q: %w", cleaned, err)
+	}
+	if calendarGOOS == "windows" && isWindowsUNCOrDevicePath(absPath) {
+		return errNonlocalICSPath
 	}
 	// Use Lstat on the leaf path so a symlink named evil.ics cannot bypass
 	// the .ics extension check and dispatch a non-calendar target file.

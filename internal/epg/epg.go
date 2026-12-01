@@ -163,7 +163,7 @@ func BuildSourcePriorityWithMergeMembers(cfg *model.Config, ch model.Channel, me
 		} else if ch != nil {
 			if xServer := strings.TrimSpace(ch[model.KeyXtreamServer]); xServer != "" {
 				add(SourceSpec{
-					URL: xServer, Kind: formatXtream, Headers: channelHeadersForOrigin(ch),
+					URL: xServer, Kind: formatXtream, Headers: xtreamChannelHeaders(ch, xServer),
 					Username: strings.TrimSpace(ch[model.KeyXtreamUser]),
 					Password: strings.TrimSpace(ch[model.KeyXtreamPass]),
 				})
@@ -206,7 +206,7 @@ func BuildSourcePriorityWithMergeMembers(cfg *model.Config, ch model.Channel, me
 	} else if ch != nil {
 		if xServer := strings.TrimSpace(ch[model.KeyXtreamServer]); xServer != "" {
 			add(SourceSpec{
-				URL: xServer, Kind: formatXtream, Headers: channelHeadersForOrigin(ch),
+				URL: xServer, Kind: formatXtream, Headers: xtreamChannelHeaders(ch, xServer),
 				Username: strings.TrimSpace(ch[model.KeyXtreamUser]),
 				Password: strings.TrimSpace(ch[model.KeyXtreamPass]),
 			})
@@ -235,10 +235,7 @@ func resolveGuideEndpoint(baseURL, rawEndpoint string) string {
 	return base.ResolveReference(endpoint).String()
 }
 
-func channelHeadersForOrigin(ch model.Channel) map[string]string {
-	if ch == nil {
-		return nil
-	}
+func xtreamChannelHeaders(ch model.Channel, endpoint string) map[string]string {
 	hdrs := source.ParseCustomHeaders(ch[model.KeyHTTPHeader])
 	if ua := strings.TrimSpace(ch[model.KeyHTTPUserAgent]); ua != "" {
 		hdrs["User-Agent"] = ua
@@ -249,7 +246,28 @@ func channelHeadersForOrigin(ch model.Channel) map[string]string {
 	if len(hdrs) == 0 {
 		return nil
 	}
-	return hdrs
+	return scopeXtreamPlaybackHeaders(hdrs, ch.URL(), endpoint)
+}
+
+func scopeXtreamPlaybackHeaders(headers map[string]string, streamURL, endpoint string) map[string]string {
+	if origin := canonicalOrigin(streamURL); origin != "" && origin == canonicalOrigin(normalizeXtreamServerURL(endpoint)) {
+		return headers
+	}
+	return stripCredentialHeaders(headers)
+}
+
+func diagnosticSourceURL(spec SourceSpec) string {
+	raw := strings.TrimSpace(spec.URL)
+	if raw == "" {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(spec.Kind), formatXtream) {
+		raw = normalizeXtreamServerURL(raw)
+	}
+	if _, err := parseEndpoint(raw); err != nil {
+		return "[invalid EPG URL]"
+	}
+	return RedactURL(raw)
 }
 
 // MaxEPGBackfillDays is how many days back LookupForDate can resolve a DIYP
@@ -283,7 +301,7 @@ func (m *Manager) LookupForDate(ctx context.Context, client *http.Client, ch mod
 		result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
 		for i, spec := range sources {
 			result.Attempts[i] = AttemptResult{
-				SourceURL: spec.URL,
+				SourceURL: diagnosticSourceURL(spec),
 				Error:     fmt.Sprintf("请求的节目单日期超出可回放范围（今天及前 %d 天）", MaxEPGBackfillDays),
 			}
 		}
@@ -332,7 +350,7 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 	result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
 	today := civilDayStart(now, now.Location())
 	for i, spec := range sources {
-		result.Attempts[i].SourceURL = spec.URL
+		result.Attempts[i].SourceURL = diagnosticSourceURL(spec)
 	}
 	for i, spec := range sources {
 		if ctx.Err() != nil {
@@ -362,7 +380,7 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 			}
 		}
 		if err != nil {
-			attempt.Error = err.Error()
+			attempt.Error = sanitizeErrorMessage(err, nil)
 			// A DIYP schedule that did not survive the lookup's day filter is not
 			// a successful DIYP result.
 			attempt.IsDIYP = false
@@ -486,7 +504,13 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			return nil, errors.New("missing Xtream stream ID")
 		}
 		attempt.MatchField, attempt.MatchValue = model.KeyStreamID, id
-		programs, err := FetchXtreamEPG(ctx, client, spec.URL, spec.Username, spec.Password, id, spec.Headers)
+		headers := spec.Headers
+		if !spec.FromConfig {
+			// Callers may attach additional playback headers after building sources.
+			// Config headers are already scoped to the configured Xtream server.
+			headers = scopeXtreamPlaybackHeaders(headers, ch.URL(), spec.URL)
+		}
+		programs, err := FetchXtreamEPG(ctx, client, spec.URL, spec.Username, spec.Password, id, headers)
 		if err == nil && len(programs) == 0 {
 			err = errors.New("no Xtream programmes for stream ID")
 		}

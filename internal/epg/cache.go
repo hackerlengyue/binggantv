@@ -299,17 +299,20 @@ func (m *Manager) deleteDIYPScheduleLocked(key diypScheduleKey) {
 	}
 }
 
-// cloneDIYPCacheProgrammes detaches cached text from the JSON response that
-// the decoder may have sliced it from, so the byte estimate counts what the
-// cache keeps alive.
+// cloneDIYPCacheProgrammes detaches cached text from its input and shares one
+// copy of the channel name across adjacent programmes from the same channel.
 func cloneDIYPCacheProgrammes(programs []Programme) []Programme {
 	copied := slices.Clone(programs)
+	var channelName string
 	for i := range copied {
 		p := &copied[i]
 		p.StartRaw = strings.Clone(p.StartRaw)
 		p.StopRaw = strings.Clone(p.StopRaw)
 		p.ChannelID = strings.Clone(p.ChannelID)
-		p.ChannelName = strings.Clone(p.ChannelName)
+		if p.ChannelName != channelName {
+			channelName = strings.Clone(p.ChannelName)
+		}
+		p.ChannelName = channelName
 		p.Title = strings.Clone(p.Title)
 		p.Desc = strings.Clone(p.Desc)
 	}
@@ -321,8 +324,13 @@ func cloneDIYPCacheProgrammes(programs []Programme) []Programme {
 func estimateDIYPBytes(key, specKey string, programs []Programme, hops map[string]string) int64 {
 	size := int64(unsafe.Sizeof(diypEntry{})) + int64(len(key)+len(specKey))
 	size += int64(len(programs)) * int64(unsafe.Sizeof(Programme{}))
+	var channelName string
 	for _, p := range programs {
-		size += int64(len(p.StartRaw) + len(p.StopRaw) + len(p.ChannelID) + len(p.ChannelName) + len(p.Title) + len(p.Desc))
+		size += int64(len(p.StartRaw) + len(p.StopRaw) + len(p.ChannelID) + len(p.Title) + len(p.Desc))
+		if p.ChannelName != channelName {
+			size += int64(len(p.ChannelName))
+			channelName = p.ChannelName
+		}
 	}
 	for host, hop := range hops {
 		size += int64(2*unsafe.Sizeof(host)) + int64(len(host)+len(hop))
