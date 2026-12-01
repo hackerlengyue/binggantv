@@ -734,7 +734,7 @@ func (a *app) reconnectFailedSplitSlotsAfterNetworkRecovery() {
 			permanentSplitRecoveryFailure(slot.errMsg) {
 			continue
 		}
-		slot.liveReconnects = 0
+		slot.resetRetryBudget()
 		a.startSlotPlayback(i)
 	}
 }

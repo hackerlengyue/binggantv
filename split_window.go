@@ -289,7 +289,9 @@ type splitSlot struct {
 	nativeUnsub io.Closer
 	// nativeSnap is the latest telemetry the native engine pushed. It is written on
 	// the UI thread only, through the coalesced dispatch of subscribeSplitNativeSlot.
-	nativeSnap player.BackendSnapshot
+	nativeSnap     player.BackendSnapshot
+	nativeHLSProbe *nativeHLSProbe
+	nativeHLS      nativeHLSState
 	// aspectIdx is the framing currently applied to nativeSurf. The per-frame
 	// render only calls SetAspectMode when the preference actually changed, so a
 	// 60 FPS tile never re-applies the same framing sixty times a second.
@@ -1709,7 +1711,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 		a.applySplitAudioFocus()
 		return ""
 	}
-	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL) {
+	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL, opts) {
 		return ""
 	}
 	if a.relaySrv == nil || !a.hasDispatcher() {
@@ -1784,7 +1786,7 @@ func (a *app) splitSlotNativeEligible(slot *splitSlot, cfg *model.Config, ch mod
 // on the platform's native player. A channel change reuses a warm surface when
 // possible. If the engine is unavailable, opening fails, or the channel is
 // ineligible, the caller continues with relay playback.
-func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.Config, ch model.Channel, rawURL string) bool {
+func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.Config, ch model.Channel, rawURL string, opts player.StreamOptions) bool {
 	if s == nil || idx < 0 || idx >= maxSplitSlots {
 		return false
 	}
@@ -1872,6 +1874,9 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 	if slot.nativeUnsub != nil {
 		_ = slot.nativeUnsub.Close()
 		slot.nativeUnsub = nil
+	}
+	if !opts.IsFinite && !(*slot.channel).IsMediaVOD() && a.hasDispatcher() && nativeHLSProbeCandidate(rawURL) {
+		slot.nativeHLSProbe = &nativeHLSProbe{client: opts.HTTPClient, url: rawURL, ua: ua, headers: hdrs, preferredDPI: opts.PreferredDPI}
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
 	a.syncDesktopDisplayAwake()
@@ -1965,6 +1970,17 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 		a.handleSplitNativeSnapshotFailure(cur, owner, surf, snap)
 		return
 	}
+	if probe := slot.nativeHLSProbe; probe != nil && finiteNativeDuration(snap.DurationSec) > 0 {
+		slot.nativeHLSProbe = nil
+		slot.nativeHLS = nativeHLSChecking
+		ctx, cancel := context.WithTimeout(a.baseContext(), 3*time.Second)
+		slot.cancel = cancel
+		go func() {
+			defer cancel()
+			live := probe.isLive(ctx)
+			a.dispatchTo(winScopeSplit, func() { a.finishSplitNativeHLSProbe(startID, winGen, live) })
+		}()
+	}
 	if nativeSnapshotPlaybackStarted(snap) {
 		slot.routeFailoverHops = 0
 	}
@@ -1975,6 +1991,24 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 	}
 	if !splitSlotFinite(slot) && (snap.State == "ended" || (!cur.pollHealth && nativeLiveStatePlaying(snap.State))) {
 		cur.nextHealthCheck = time.Time{}
+	}
+}
+
+func (a *app) finishSplitNativeHLSProbe(startID, winGen uint64, live bool) {
+	s, ok := a.lookupSplitState()
+	if !ok || s.windowGen != winGen {
+		return
+	}
+	owner := splitStartupOwner(s, startID)
+	if owner < 0 {
+		return
+	}
+	slot := &s.slots[owner]
+	slot.cancel = nil
+	slot.nativeHLS = nativeHLSUnknown
+	if live {
+		slot.nativeHLS = nativeHLSLive
+		s.nextHealthCheck = time.Time{}
 	}
 }
 
@@ -2042,6 +2076,8 @@ func detachSplitSlotNativeSurface(slot *splitSlot) nativePlayerSurface {
 	surf := slot.nativeSurf
 	slot.nativeSurf = nil
 	slot.nativeSnap = player.BackendSnapshot{}
+	slot.nativeHLSProbe = nil
+	slot.nativeHLS = nativeHLSUnknown
 	return surf
 }
 
@@ -2106,6 +2142,8 @@ func detachSplitSlotPlayback(slot *splitSlot) {
 	slot.loading = false
 	slot.errMsg = ""
 	slot.nativeSnap = player.BackendSnapshot{}
+	slot.nativeHLSProbe = nil
+	slot.nativeHLS = nativeHLSUnknown
 }
 
 // splitNativeBuffering reports whether a native tile is still waiting for its
@@ -2484,11 +2522,15 @@ func (a *app) retrySplitSlotPlayback(idx int) {
 	if !a.slotMuted(idx) {
 		s.slots[idx].claimAudioOnStart = true
 	}
-	s.slots[idx].routeFailoverHops = 0
-	s.slots[idx].triedAltEngine = false
-	s.slots[idx].nativeFallbackToRelay = false
-	s.slots[idx].liveReconnects = 0
+	s.slots[idx].resetRetryBudget()
 	a.startSlotPlayback(idx)
+}
+
+func (slot *splitSlot) resetRetryBudget() {
+	slot.routeFailoverHops = 0
+	slot.triedAltEngine = false
+	slot.nativeFallbackToRelay = false
+	slot.liveReconnects = 0
 }
 
 // playSplitSlotFromTile starts an idle tile from its Play card. The user asked
@@ -2969,7 +3011,7 @@ func splitSlotEnded(slot *splitSlot) bool {
 func splitSlotFinite(slot *splitSlot) bool {
 	return (slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD())) ||
 		(slot.vp != nil && !slot.relaySess.LiveEOFAfterEndList() && slot.vp.Duration() > 0) ||
-		(slot.nativeSurf != nil && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
+		(slot.nativeSurf != nil && slot.nativeHLS != nativeHLSLive && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
 }
 
 // pauseSplitSlotsForSuspend marks playing and connecting tiles for a reconnect
@@ -3212,6 +3254,7 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 	}
 	playlist := make([]model.Channel, 0, maxSplitSlots)
 	playlistCfgIDs := make([]string, 0, maxSplitSlots)
+	playlistTrustedLocal := make([]bool, 0, maxSplitSlots)
 	playIdx := 0
 	for i := range s.slots {
 		if s.slots[i].channel == nil {
@@ -3222,14 +3265,15 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 		}
 		playlist = append(playlist, s.slots[i].channel.Clone())
 		playlistCfgIDs = append(playlistCfgIDs, s.slots[i].configID)
+		playlistTrustedLocal = append(playlistTrustedLocal, s.slots[i].trustedLocalFile)
 	}
 	if initial == (playerStartPoint{}) {
-		a.openPlayerChannelWithProvenance(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal)
+		a.openPlayerChannelWithProvenance(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, playlistTrustedLocal)
 		return
 	}
 	a.noteLaunchIntent()
 	a.playerExtra().externalHandoffSeq++
-	a.openPlayerChannelBuiltin(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, initial)
+	a.openPlayerChannelBuiltin(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, initial, playlistTrustedLocal...)
 }
 
 // openChannelInSplit hands ch (from cfgID) to the split window from any other window: it fills

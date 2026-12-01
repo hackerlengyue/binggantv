@@ -128,6 +128,7 @@ type epgRowTimeLabels struct {
 }
 
 type playerExtraState struct {
+	playlistTrustedLocal       []bool
 	filterInputHandle          ui.Handle
 	filterFocused              bool
 	catchupEndedHandled        bool
@@ -229,6 +230,7 @@ type playerExtraState struct {
 	// offset is what ← / → adjust; only Enter commits it to the channel row.
 	fusionCalOpen     bool
 	fusionCalDraftMs  int
+	fusionCalSaveErr  string
 	fusionCalHoldAt   time.Time // first press of the current hold
 	fusionCalHoldLast time.Time // most recent repeat, to detect a broken hold
 	fusionCalHoldDir  int
@@ -1018,7 +1020,7 @@ func (a *app) launchChannelInExternalWithTarget(cfgID string, policyCh model.Cha
 		return
 	}
 	if isLocal {
-		trustedLocal := a.player.trustedLocalFile && a.player.channel != nil && !isLookback &&
+		trustedLocal := a.player.trustedLocalFile && a.player.activeRoute == 0 && a.player.channel != nil && !isLookback &&
 			strings.TrimSpace(a.activePlayerURL()) == strings.TrimSpace(rawTarget)
 		if !a.allowsLocalFileOrigin(cfgID, cfg, policyCh, rawTarget, isLookback, stalkerCmd, localFileLaunchExplicitExternal, trustedLocal) {
 			a.setNotice(i18n.T(a.settings.language, "远程直播源不允许访问本地文件路径"), true)
@@ -1169,14 +1171,19 @@ func (a *app) openChannelInPlayerWithAutoplay(cfgID string, ch model.Channel, pl
 }
 
 func (a *app) openTrustedLocalVideo(ch model.Channel, playlist []model.Channel, idx int) {
-	a.openPlayerChannelWithProvenance("", ch, playlist, nil, idx, true, nil, true)
+	// Every entry comes from the local picker history or an OS file drop.
+	trusted := make([]bool, len(playlist))
+	for i := range trusted {
+		trusted[i] = true
+	}
+	a.openPlayerChannelWithProvenance("", ch, playlist, nil, idx, true, nil, true, trusted)
 }
 
 func (a *app) openPlayerChannel(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia) {
-	a.openPlayerChannelWithProvenance(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, false)
+	a.openPlayerChannelWithProvenance(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, false, nil)
 }
 
-func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool) {
+func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool, playlistTrustedLocal []bool) {
 	if ch == nil {
 		return
 	}
@@ -1232,6 +1239,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 			failPrefix := i18n.T(a.settings.language, "唤起 IINA 失败，已回退内置播放器：")
 			playlistSnap := slices.Clone(playlist)
 			playlistCfgIDsSnap := slices.Clone(playlistCfgIDs)
+			playlistTrustedSnap := slices.Clone(playlistTrustedLocal)
 			var receivedSnap *dlna.ReceivedMedia
 			if received != nil {
 				media := *received
@@ -1253,7 +1261,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 						return
 					}
 					a.setNotice(failPrefix+err.Error(), true)
-					a.openPlayerChannelBuiltin(cfgID, chSnap, playlistSnap, playlistCfgIDsSnap, idx, autoplay, receivedSnap, trustedLocal, playerStartPoint{})
+					a.openPlayerChannelBuiltin(cfgID, chSnap, playlistSnap, playlistCfgIDsSnap, idx, autoplay, receivedSnap, trustedLocal, playerStartPoint{}, playlistTrustedSnap...)
 				})
 			}()
 			return
@@ -1272,7 +1280,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 		}
 	}
 
-	a.openPlayerChannelBuiltin(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, trustedLocal, playerStartPoint{})
+	a.openPlayerChannelBuiltin(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, trustedLocal, playerStartPoint{}, playlistTrustedLocal...)
 }
 
 type playerStartPoint struct {
@@ -1284,7 +1292,7 @@ type playerStartPoint struct {
 // openPlayerChannelBuiltin opens ch in the in-process player, replacing whatever
 // session was active. It is the fallback shared by the synchronous IINA decision
 // and by an offloaded IINA handoff that failed after the UI thread moved on.
-func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool, initial playerStartPoint) {
+func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool, initial playerStartPoint, playlistTrustedLocal ...bool) {
 	if ch == nil {
 		return
 	}
@@ -1305,6 +1313,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.channel = ch.Clone()
 	a.player.playlist = playlist
 	a.player.playlistConfigIDs = playlistCfgIDs
+	a.playerExtra().playlistTrustedLocal = playlistTrustedLocal
 	a.playerExtra().invalidateChannelList()
 	a.player.playlistIdx = idx
 	a.player.activeRoute = initial.route
@@ -1562,6 +1571,7 @@ func (a *app) closePlayerSession() {
 	a.player.sessionActive = false
 	a.syncDesktopPlaybackState()
 	a.player.trustedLocalFile = false
+	a.playerExtra().playlistTrustedLocal = nil
 	a.cancelDLNACommands()
 	a.saveActivePlaybackProgress()
 	a.stopPlayerPlaybackHandles(true)
@@ -5966,22 +5976,32 @@ func (a *app) syncActiveRouteFusionOffset() {
 	)
 }
 
-func (a *app) saveFusionCalibrationOffset() {
+func (a *app) saveFusionCalibrationOffset() error {
+	err := a.persistFusionCalibrationOffset()
+	ex := a.playerExtra()
+	ex.fusionCalSaveErr = ""
+	if err != nil {
+		ex.fusionCalSaveErr = a.trPlayer("保存失败：") + err.Error()
+	}
+	return err
+}
+
+func (a *app) persistFusionCalibrationOffset() error {
 	if a.player.fusionEngine != nil {
 		a.player.fusionEngine.SetOffsetMs(a.player.audioOffsetM)
 		a.player.fusionEngine.SetHomePodMode(a.settings.homePodMode)
 	}
 	if a.store == nil {
-		return
+		return errors.New(a.trPlayer("数据存储未初始化"))
 	}
 	ch := a.activeRouteChannel()
 	key := a.activeRouteFusionCalibrationKey(ch)
 	if key == "" {
-		return
+		return errors.New(a.trPlayer("缺少频道信息"))
 	}
-	finish, err := a.beginUIStoreWrite("保存失败：")
+	finish, err := a.beginUIStoreWrite("")
 	if err != nil {
-		return
+		return err
 	}
 	defer finish()
 	// APTV Ch. 7.4 stores BOTH per-stream delays. The row is authoritative for
@@ -5991,7 +6011,7 @@ func (a *app) saveFusionCalibrationOffset() {
 	if ch != nil {
 		videoDelay, _ = strconv.Atoi(strings.TrimSpace(ch[model.KeyVideoDelay]))
 	}
-	_ = a.store.SaveFusionCalibration(model.FusionCalibration{
+	return a.store.SaveFusionCalibration(model.FusionCalibration{
 		ChannelKey:   key,
 		VideoDelayMs: videoDelay,
 		AudioDelayMs: a.player.audioOffsetM,
@@ -6057,6 +6077,7 @@ func (a *app) stepFusionSyncStartup(vp, audioVP *ui.VideoPlayer) bool {
 func (a *app) openFusionCalibration() {
 	a.cancelSubtitlePositionAdjust()
 	ex := a.playerExtra()
+	ex.fusionCalSaveErr = ""
 	ex.fusionCalOpen = true
 	ex.fusionCalDraftMs = a.player.audioOffsetM
 	ex.fusionCalHoldAt = time.Time{}
@@ -6123,12 +6144,14 @@ func (a *app) saveFusionCalibrationOverlay() {
 	if !ex.fusionCalOpen {
 		return
 	}
+	a.player.audioOffsetM = clampFusionAudioOffsetMs(ex.fusionCalDraftMs)
+	if err := a.saveFusionCalibrationOffset(); err != nil {
+		return
+	}
 	ex.fusionCalOpen = false
 	ex.fusionCalHoldAt = time.Time{}
 	ex.fusionCalHoldLast = time.Time{}
 	ex.fusionCalHoldDir = 0
-	a.player.audioOffsetM = clampFusionAudioOffsetMs(ex.fusionCalDraftMs)
-	a.saveFusionCalibrationOffset()
 	a.applyPlayerAudioOffset(true)
 }
 
@@ -6139,6 +6162,7 @@ func (a *app) cancelFusionCalibrationOverlay() {
 	if !ex.fusionCalOpen {
 		return
 	}
+	ex.fusionCalSaveErr = ""
 	ex.fusionCalOpen = false
 	ex.fusionCalHoldAt = time.Time{}
 	ex.fusionCalHoldLast = time.Time{}
@@ -7422,6 +7446,7 @@ func (a *app) clearDLNAReceivedMedia(throughSeq ...uint64) {
 		a.player.sessionActive = false
 		a.player.playlist = nil
 		a.player.playlistConfigIDs = nil
+		a.playerExtra().playlistTrustedLocal = nil
 		a.playerExtra().invalidateChannelList()
 		a.player.playlistIdx = 0
 		a.player.configID = ""
@@ -7465,6 +7490,7 @@ func (a *app) switchPlayerChannel(delta int, fromKeyboard bool) {
 // Calibration, subtitle position drafts and track selections belong to the old route.
 func (a *app) resetPlayerRouteControls() {
 	ex := a.playerExtra()
+	ex.fusionCalSaveErr = ""
 	ex.fusionCalOpen = false
 	ex.fusionCalDraftMs = 0
 	ex.fusionDriftMs = 0
@@ -7501,6 +7527,8 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.cancelDLNADiscovery()
 
 	a.player.playlistIdx = next
+	trusted := a.playerExtra().playlistTrustedLocal
+	a.player.trustedLocalFile = next < len(trusted) && trusted[next]
 	if next < len(a.player.playlistConfigIDs) {
 		a.player.configID = a.player.playlistConfigIDs[next]
 	}
@@ -11199,6 +11227,9 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 				ui.Text(c, tr("音画同步校准 (FusionSync)")).FontSize(14).FontWeight(600).
 					TextColor(ui.Hex("#FFFFFF")).Grow(1).MinWidth(0).SingleLine()
 			})
+			if ex.fusionCalSaveErr != "" {
+				ui.Text(c, ex.fusionCalSaveErr).FontSize(12).TextColor(aptvCoral)
+			}
 			draft := ex.fusionCalDraftMs
 			ui.Text(c, player.FormatCalibrationOffset(draft)).FontSize(20).FontWeight(700).
 				TextColor(ui.Hex("#FFFFFF")).SingleLine()
@@ -11232,9 +11263,10 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 				resetBtn := action.Button(c.Key("pw-fusion-cal-reset"), tr("归零"), action.ButtonProps{
 					Variant: action.Filled,
 					Size:    theme.Small,
-				}).Disabled(draft == 0)
+				}).Disabled(draft == 0 && ex.fusionCalSaveErr == "")
 				if resetBtn.Clicked() {
 					ex.fusionCalDraftMs = 0
+					ex.fusionCalSaveErr = ""
 					a.player.audioOffsetM = 0
 					a.applyPlayerAudioOffset(true)
 				}
@@ -11447,6 +11479,9 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 					ui.Text(c, player.FormatFusionDriftLabel(driftKind, driftMs, a.player.audioOffsetM, tr)).FontSize(11).
 						TextColor(tk.TextDescription)
 				}
+				if message := a.playerExtra().fusionCalSaveErr; message != "" {
+					ui.Text(c, message).FontSize(12).TextColor(tk.Error)
+				}
 				adjustOffset := func(delta int) {
 					a.player.audioOffsetM = clampFusionAudioOffsetMs(a.player.audioOffsetM + delta)
 					a.saveFusionCalibrationOffset()
@@ -11469,7 +11504,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 					resetBtn := action.Button(c.Key("sync-reset"), tr("归零"), action.ButtonProps{
 						Variant: action.Filled,
 						Size:    theme.Small,
-					}).Disabled(a.player.audioOffsetM == 0)
+					}).Disabled(a.player.audioOffsetM == 0 && a.playerExtra().fusionCalSaveErr == "")
 					if resetBtn.Clicked() {
 						a.player.audioOffsetM = 0
 						a.saveFusionCalibrationOffset()
