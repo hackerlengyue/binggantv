@@ -181,6 +181,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         defer { avcodec_parameters_free(&allocation) }
         guard avcodec_parameters_copy(parameters, source) >= 0 else { return nil }
         let codecpar = parameters.pointee
+        bitsPerRawSample = min(max(codecpar.bits_per_raw_sample, 0), 64)
         bitRate = codecpar.bit_rate
         // codec_tag byte order is LSB first CMFormatDescription.MediaSubType(rawValue: codecpar.codec_tag.bigEndian)
         let codecType = codecpar.codec_id.mediaSubType
@@ -285,12 +286,13 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
                 isConvertNALSize = false
             }
             let format = AVPixelFormat(rawValue: codecpar.format)
-            bitDepth = max(format.bitDepth, codecpar.bits_per_raw_sample)
+            bitDepth = max(format.bitDepth, bitsPerRawSample)
+            let depth = Int32(clamping: Int64(bitDepth) * Int64(max(1, format.planeCount)))
             let fullRange = format.isFullRange(codecpar.color_range)
             let dic: NSMutableDictionary = [
                 kCVImageBufferChromaLocationBottomFieldKey: kCVImageBufferChromaLocation_Left,
                 kCVImageBufferChromaLocationTopFieldKey: kCVImageBufferChromaLocation_Left,
-                kCMFormatDescriptionExtension_Depth: bitDepth * max(1, Int32(format.planeCount)),
+                kCMFormatDescriptionExtension_Depth: depth,
                 kCMFormatDescriptionExtension_FullRangeVideo: fullRange,
                 codecType.rawValue == kCMVideoCodecType_HEVC ? "EnableHardwareAcceleratedVideoDecoder" : "RequireHardwareAcceleratedVideoDecoder": true,
             ]
@@ -329,7 +331,6 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             return nil
         }
         formatDescription = formatDescriptionOut
-        bitsPerRawSample = codecpar.bits_per_raw_sample
         isImageSubtitle = [AV_CODEC_ID_DVD_SUBTITLE, AV_CODEC_ID_DVB_SUBTITLE, AV_CODEC_ID_DVB_TELETEXT, AV_CODEC_ID_HDMV_PGS_SUBTITLE].contains(codecpar.codec_id)
         trackID = 0
         ownedCodecParameters = parameters

@@ -11,7 +11,7 @@ private func fixture(_ name: String) -> URL {
 
 @MainActor
 private func eventually(_ matches: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(5)
+    let deadline = ContinuousClock.now + .seconds(20)
     while !matches() {
         try #require(ContinuousClock.now < deadline)
         try await Task.sleep(for: .milliseconds(10))

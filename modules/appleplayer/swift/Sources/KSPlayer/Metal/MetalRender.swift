@@ -293,7 +293,7 @@ class MetalRender {
         return formats.indices.compactMap { index in
             let width = pixelBuffer.widthOfPlane(at: index)
             let height = pixelBuffer.heightOfPlane(at: index)
-            guard width > 0, height > 0 else { return nil }
+            guard device.supportsLinearTextureSize(width: width, height: height) else { return nil }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
             switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
             case kCVPixelFormatType_32ARGB:

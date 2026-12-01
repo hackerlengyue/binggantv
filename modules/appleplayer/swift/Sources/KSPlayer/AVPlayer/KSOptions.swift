@@ -704,7 +704,7 @@ public extension KSOptions {
     static var isPipPopViewController = false
     static var canStartPictureInPictureAutomaticallyFromInline = true
     static var preferredFrame = true
-    static var useSystemHTTPProxy = true
+    static var useSystemHTTPProxy = false
     /// 日志级别
     static var logLevel = LogLevel.warning
     static var logger: LogHandler = OSLog(lable: "KSPlayer")

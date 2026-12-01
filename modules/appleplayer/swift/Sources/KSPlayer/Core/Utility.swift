@@ -291,14 +291,13 @@ extension AVPlayer.HDRMode {
 
 public extension FourCharCode {
     var string: String {
-        let cString: [CChar] = [
-            CChar(self >> 24 & 0xFF),
-            CChar(self >> 16 & 0xFF),
-            CChar(self >> 8 & 0xFF),
-            CChar(self & 0xFF),
-            0,
+        let bytes: [UInt8] = [
+            UInt8(truncatingIfNeeded: self >> 24),
+            UInt8(truncatingIfNeeded: self >> 16),
+            UInt8(truncatingIfNeeded: self >> 8),
+            UInt8(truncatingIfNeeded: self),
         ]
-        return String(cString: cString)
+        return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
     }
 }
 
@@ -769,13 +768,19 @@ extension CGImage {
     }
 
     static func make(rgbData: UnsafePointer<UInt8>, linesize: Int, width: Int, height: Int, isAlpha: Bool = false) -> CGImage? {
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerPixel = isAlpha ? 4 : 3
+        let (minRowBytes, rowOverflow) = width.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !rowOverflow, linesize >= minRowBytes else { return nil }
+        let (dataLength, dataOverflow) = linesize.multipliedReportingOverflow(by: height)
+        guard !dataOverflow,
+              let data = CFDataCreate(kCFAllocatorDefault, rgbData, dataLength),
+              let provider = CGDataProvider(data: data) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo: CGBitmapInfo = isAlpha ? CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue) : CGBitmapInfo.byteOrderMask
-        guard let data = CFDataCreate(kCFAllocatorDefault, rgbData, linesize * height), let provider = CGDataProvider(data: data) else {
-            return nil
-        }
+        let alphaInfo: CGImageAlphaInfo = isAlpha ? .last : .none
+        let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue)
         // swiftlint:disable line_length
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: isAlpha ? 32 : 24, bytesPerRow: linesize, space: colorSpace, bitmapInfo: bitmapInfo, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: bytesPerPixel * 8, bytesPerRow: linesize, space: colorSpace, bitmapInfo: bitmapInfo, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         // swiftlint:enable line_length
     }
 }

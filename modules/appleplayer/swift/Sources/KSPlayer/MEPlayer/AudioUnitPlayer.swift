@@ -292,16 +292,19 @@ extension AudioUnitPlayer {
             memset(destination + Int(ioDataWriteOffset), 0, Int(capacity - ioDataWriteOffset))
         }
 
+        let generation = render.generation
+        let frame = render.frame
+        let readOffset = render.readOffset
+        let hasNewFormat = newFormat != nil
         let shouldPrepare = renderState.withLock { state in
-            guard state.generation == render.generation else { return false }
-            state.frame = render.frame
-            state.readOffset = render.readOffset
-            guard newFormat != nil, !state.pendingFormatChange else { return false }
+            guard state.generation == generation else { return false }
+            state.frame = frame
+            state.readOffset = readOffset
+            guard hasNewFormat, !state.pendingFormatChange else { return false }
             state.pendingFormatChange = true
             return true
         }
         if shouldPrepare, let newFormat {
-            let generation = render.generation
             DispatchQueue.main.async { [weak self] in
                 self?.prepare(audioFormat: newFormat, generation: generation)
             }

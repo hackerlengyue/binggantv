@@ -6,6 +6,7 @@
 //
 
 import AVFoundation
+import CFNetwork
 import Foundation
 #if canImport(UIKit)
 import UIKit
@@ -338,18 +339,39 @@ public extension CMFormatDescription {
     }
 }
 
+func systemHTTPProxyURL(from settings: NSDictionary) -> String? {
+    let disallowedHostCharacters = CharacterSet.whitespacesAndNewlines
+        .union(.controlCharacters)
+        .union(CharacterSet(charactersIn: "/\\@?#%"))
+    guard settings[kCFNetworkProxiesHTTPEnable] as? Int == 1,
+          let host = settings[kCFNetworkProxiesHTTPProxy] as? String, !host.isEmpty,
+          host.rangeOfCharacter(from: disallowedHostCharacters) == nil,
+          let port = settings[kCFNetworkProxiesHTTPPort] as? Int, (1 ... 65535).contains(port) else {
+        return nil
+    }
+
+    if host.contains(":") {
+        let address = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        var ipv6 = in6_addr()
+        guard inet_pton(AF_INET6, address, &ipv6) == 1 else { return nil }
+        return "http://[\(address)]:\(port)"
+    }
+    guard !host.contains("["), !host.contains("]") else { return nil }
+    return "http://\(host):\(port)"
+}
+
+private let httpProxyEnvironmentLock = NSLock()
+
 func setHttpProxy() {
-    guard KSOptions.useSystemHTTPProxy else {
-        return
+    guard KSOptions.useSystemHTTPProxy else { return }
+    let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as NSDictionary?
+    let proxy = settings.flatMap(systemHTTPProxyURL(from:))
+    httpProxyEnvironmentLock.withLock {
+        let hasProxy = getenv("http_proxy") != nil
+        if let proxy, !hasProxy {
+            setenv("http_proxy", proxy, 0)
+        } else if proxy == nil, hasProxy {
+            unsetenv("http_proxy")
+        }
     }
-    guard let proxySettings = CFNetworkCopySystemProxySettings()?.takeUnretainedValue() as? NSDictionary else {
-        unsetenv("http_proxy")
-        return
-    }
-    guard let proxyHost = proxySettings[kCFNetworkProxiesHTTPProxy] as? String, let proxyPort = proxySettings[kCFNetworkProxiesHTTPPort] as? Int else {
-        unsetenv("http_proxy")
-        return
-    }
-    let httpProxy = "http://\(proxyHost):\(proxyPort)"
-    setenv("http_proxy", httpProxy, 0)
 }
