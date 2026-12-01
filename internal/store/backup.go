@@ -24,6 +24,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -1553,7 +1554,17 @@ func isBackupLocalPath(raw string) bool {
 var backupNumericFileHost = regexp.MustCompile(`^([0-9]+|0[xX][0-9a-fA-F]+)$`)
 
 func isBackupLocalFileHost(host string) bool {
-	return !strings.ContainsAny(host, ".:") && !backupNumericFileHost.MatchString(host)
+	host = strings.TrimSpace(host)
+	if strings.ContainsFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil || ascii == "" {
+			return false
+		}
+		host = ascii
+	}
+	return !strings.ContainsAny(host, `.:\`) &&
+		!strings.ContainsFunc(host, func(r rune) bool { return r < 0x20 || r == 0x7f }) &&
+		!backupNumericFileHost.MatchString(host)
 }
 
 func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {

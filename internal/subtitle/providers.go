@@ -1222,6 +1222,9 @@ func endpointOrOverride(override, endpoint string) string {
 var errProviderMetadataEndpoint = errors.New("provider connections to link-local addresses or cloud metadata are blocked")
 
 func parseEndpoint(endpoint string) (*url.URL, error) {
+	if strings.ContainsRune(endpoint, '\\') {
+		return nil, errors.New("provider endpoint must not contain backslashes")
+	}
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || strings.Contains(endpoint, "#") {
 		return nil, errors.New("provider endpoint must be an HTTP(S) URL without user credentials or a fragment")
@@ -1300,6 +1303,7 @@ func providerLiteralIP(host string) netip.Addr {
 }
 
 var (
+	providerIPv4Metadata   = netip.MustParseAddr("100.100.100.200")
 	providerIPv6Metadata   = netip.MustParseAddr("fd00:ec2::254")
 	providerNAT64          = netip.MustParsePrefix("64:ff9b::/96")
 	providerNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
@@ -1311,29 +1315,32 @@ var (
 
 func isProviderMetadataAddr(addr netip.Addr) bool {
 	addr = addr.Unmap().WithZone("")
-	if addr.IsLinkLocalUnicast() || addr == providerIPv6Metadata {
+	if addr.IsLinkLocalUnicast() || addr == providerIPv4Metadata || addr == providerIPv6Metadata {
 		return true
 	}
 	if !addr.Is6() {
 		return false
 	}
 	b := addr.As16()
-	linkLocalIPv4 := func(a, b byte) bool { return a == 169 && b == 254 }
+	isMetadataIPv4 := func(a, b, c, d byte) bool {
+		return a == 169 && b == 254 || netip.AddrFrom4([4]byte{a, b, c, d}) == providerIPv4Metadata
+	}
 	switch {
 	case providerNAT64.Contains(addr), providerIPv4Compatible.Contains(addr), providerIPv4Translated.Contains(addr):
-		return linkLocalIPv4(b[12], b[13])
+		return isMetadataIPv4(b[12], b[13], b[14], b[15])
 	case providerNAT64Local.Contains(addr):
 		// The local-use prefix may carry IPv4 in the low bits or after
 		// a /48, /56, /64 or /96 operator prefix (RFC 6052 and RFC 8215).
-		return linkLocalIPv4(b[12], b[13]) || linkLocalIPv4(b[6], b[7]) ||
-			(b[8] == 0 && (linkLocalIPv4(b[7], b[9]) || linkLocalIPv4(b[9], b[10])))
+		return isMetadataIPv4(b[12], b[13], b[14], b[15]) || isMetadataIPv4(b[6], b[7], b[9], b[10]) ||
+			(b[8] == 0 && (isMetadataIPv4(b[7], b[9], b[10], b[11]) || isMetadataIPv4(b[9], b[10], b[11], b[12])))
 	case provider6To4.Contains(addr):
-		return linkLocalIPv4(b[2], b[3])
+		return isMetadataIPv4(b[2], b[3], b[4], b[5])
 	case providerTeredo.Contains(addr):
-		return linkLocalIPv4(b[4], b[5]) || linkLocalIPv4(^b[12], ^b[13])
+		return isMetadataIPv4(b[4], b[5], b[6], b[7]) || isMetadataIPv4(^b[12], ^b[13], ^b[14], ^b[15])
 	}
 	// ISATAP carries IPv4 after the 0000:5efe or 0200:5efe interface marker.
-	return (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe && linkLocalIPv4(b[12], b[13])
+	return (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe &&
+		isMetadataIPv4(b[12], b[13], b[14], b[15])
 }
 
 func serviceEndpoint(override, base, path, name string) (string, error) {

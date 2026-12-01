@@ -24,7 +24,6 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
-	"golang.org/x/net/idna"
 
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
@@ -789,7 +788,7 @@ func resolveXtreamStreamBase(fallbackBase string, serverInfo ojson.Result) strin
 		return fallbackBase
 	}
 	rawHost := xtreamText(serverInfo.Get("url"))
-	if rawHost == "" || strings.Contains(rawHost, "\\") {
+	if rawHost == "" || strings.ContainsRune(rawHost, '\\') {
 		return fallbackBase
 	}
 
@@ -812,12 +811,18 @@ func resolveXtreamStreamBase(fallbackBase string, serverInfo ojson.Result) strin
 	}
 
 	hostname := su.Hostname()
+	normalizedHost := normalizePortalMediaHost(hostname)
+	if normalizedHost == "" {
+		return fallbackBase
+	}
 	// server_info.url must not move the media base onto a restricted host (cloud metadata,
 	// loopback, LAN) that the configured portal does not already use: a compromised panel
 	// would otherwise aim every stream at an internal address. A portal that already lives
 	// on the same restricted host (a LAN panel, or an httptest server) keeps working, as does
 	// a link-local IPv6 panel whose media base differs only in the interface zone name.
-	if isRestrictedPortalMediaHost(hostname) && !sameHostName(normalizeHostName(hostname), normalizeHostName(fbHost)) && !sameLinkLocalMediaHost(hostname, fbHost) {
+	if isRestrictedPortalMediaHost(hostname) &&
+		!sameHostName(normalizedHost, normalizePortalMediaHost(fbHost)) &&
+		!sameLinkLocalMediaHost(hostname, fbHost) {
 		return fallbackBase
 	}
 	// When the server advertises the same IPv6 address without a link-local interface zone
@@ -926,18 +931,12 @@ func sameHostName(a, b string) bool {
 }
 
 func normalizePortalMediaHost(host string) string {
-	// HTTP clients normalize internationalized names before dialing, including Unicode dots.
-	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
-		if ascii, err := idna.Lookup.ToASCII(host); err == nil {
-			host = ascii
-		}
-	}
-	return normalizeHostName(host)
+	return NormalizeMediaHost(host)
 }
 
 func isRestrictedPortalMediaHost(host string) bool {
 	host = normalizePortalMediaHost(host)
-	return isRestrictedMediaHost(host) || strings.HasSuffix(host, ".local")
+	return host == "" || isRestrictedNormalizedMediaHost(host) || strings.HasSuffix(host, ".local")
 }
 
 // XtreamOutputFormatMetaKey is the config metadata key that overrides the live

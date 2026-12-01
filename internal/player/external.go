@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/MoeForge/moego/regexp"
+	"golang.org/x/net/idna"
 
 	"binggantv/internal/winproc"
 )
@@ -192,11 +193,17 @@ func uncHostOfLocalPath(localPath string) string {
 // depend on it. Dotted names and IP literals can point to arbitrary hosts.
 func fileURLRemoteShareHostRejected(host string) bool {
 	host = strings.TrimSpace(host)
-	if host == "" || strings.EqualFold(host, "localhost") {
-		return false
+	if strings.ContainsFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil || ascii == "" {
+			return true
+		}
+		host = ascii
 	}
 	// Single-component legacy IPv4 literals can resemble LAN host names.
-	return strings.ContainsAny(host, ".:") || relayParseHostIP(strings.ToLower(host)).IsValid()
+	return strings.ContainsAny(host, `.:\`) ||
+		strings.ContainsFunc(host, func(r rune) bool { return r < 0x20 || r == 0x7f }) ||
+		relayParseHostIP(strings.ToLower(host)).IsValid()
 }
 
 // RemoteShareLocalPath reports whether a filesystem path names a share host

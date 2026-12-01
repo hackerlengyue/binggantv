@@ -287,6 +287,9 @@ func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, st
 		return "", false
 	}
 
+	if strings.ContainsRune(raw, '\\') {
+		return "", false
+	}
 	if replacePLTVWithTVOD {
 		raw = rewritePLTVToTVOD(raw)
 	}
@@ -294,9 +297,17 @@ func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, st
 	if !m3u.IsSupportedStreamURL(raw) {
 		return "", false
 	}
-	if base, err := url.Parse(baseURL); err == nil && base.Hostname() != "" && !isLocalCatchupHost(base.Hostname()) {
-		target, err := url.Parse(raw)
-		if err != nil || isLocalCatchupHost(target.Hostname()) {
+	target, err := url.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	normTarget := source.NormalizeMediaHost(target.Hostname())
+	if normTarget == "" {
+		return "", false
+	}
+	if isLocalCatchupHost(normTarget) {
+		base, err := url.Parse(baseURL)
+		if err != nil || !isLocalCatchupHost(base.Hostname()) {
 			return "", false
 		}
 	}
@@ -304,7 +315,8 @@ func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, st
 }
 
 func isLocalCatchupHost(host string) bool {
-	return source.IsRestrictedMediaHost(host) || strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".local")
+	norm := source.NormalizeMediaHost(host)
+	return norm != "" && (source.IsRestrictedMediaHost(norm) || strings.HasSuffix(norm, ".local"))
 }
 
 func floorCatchupMinute(t time.Time) time.Time {

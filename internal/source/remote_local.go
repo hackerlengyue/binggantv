@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 
+	"golang.org/x/net/idna"
+
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
@@ -163,8 +165,16 @@ func resolvePlaylistURLTvgs(base *url.URL, rawURLs []string) []string {
 
 func isRemotePlaylistShareHost(host string) bool {
 	host = strings.TrimSpace(host)
-	return host != "" && !strings.EqualFold(host, "localhost") &&
-		(strings.ContainsAny(host, ".:") || parseHostIP(strings.ToLower(host)).IsValid())
+	if strings.ContainsFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil || ascii == "" {
+			return true
+		}
+		host = ascii
+	}
+	return strings.ContainsAny(host, `.:\`) ||
+		strings.ContainsFunc(host, func(r rune) bool { return r < 0x20 || r == 0x7f }) ||
+		parseHostIP(strings.ToLower(host)).IsValid()
 }
 
 func isRemotePlaylistSharePath(filePath string) bool {

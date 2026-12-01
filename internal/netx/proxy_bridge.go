@@ -450,7 +450,8 @@ func validProxyConnectURL(u *url.URL) bool {
 
 func validProxyTargetHost(u *url.URL) bool {
 	host := u.Hostname()
-	if host == "" || strings.IndexFunc(u.Host, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+	if host == "" || strings.ContainsAny(u.Host, `\/@?#`) ||
+		strings.ContainsFunc(u.Host, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) {
 		return false
 	}
 	if _, present, valid := proxyPort(u.Host); present && !valid {
