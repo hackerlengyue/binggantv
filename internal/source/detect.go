@@ -642,6 +642,8 @@ var (
 	nat64LocalUse = netip.MustParsePrefix("64:ff9b:1::/48")
 	// Deprecated IPv4-compatible addresses carry IPv4 in the low 32 bits (RFC 4291).
 	ipv4Compatible = netip.MustParsePrefix("::/96")
+	// SIIT IPv4-translated addresses carry IPv4 in the low 32 bits (RFC 2765).
+	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96")
 	// sixToFourNAT64 embeds an IPv4 address in bits 16-47 (RFC 3056).
 	sixToFourNAT64 = netip.MustParsePrefix("2002::/16")
 	// teredoNAT64 embeds the client's IPv4 address inverted in the last 32 bits (RFC 4380).
@@ -666,7 +668,7 @@ func embeddedMediaIPv4(addr netip.Addr) (netip.Addr, bool) {
 	}
 	b := addr.As16()
 	switch {
-	case nat64WellKnownNAT64.Contains(addr), ipv4Compatible.Contains(addr):
+	case nat64WellKnownNAT64.Contains(addr), ipv4Compatible.Contains(addr), ipv4Translated.Contains(addr):
 		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 	case sixToFourNAT64.Contains(addr):
 		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true

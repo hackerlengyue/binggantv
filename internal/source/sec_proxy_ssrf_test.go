@@ -381,6 +381,22 @@ func TestSecRestrictedMediaHostHardening(t *testing.T) {
 	}
 }
 
+func TestRestrictedMediaHostIPv4Translated(t *testing.T) {
+	for _, host := range []string{
+		"::ffff:0:127.0.0.1",
+		"::ffff:0:169.254.169.254",
+		"::ffff:0:10.0.0.1",
+		"[::FFFF:0:a00:1%test-if]",
+	} {
+		if !IsRestrictedMediaHost(host) {
+			t.Errorf("IsRestrictedMediaHost(%q) = false, want restricted", host)
+		}
+	}
+	if host := "::ffff:0:8.8.8.8"; IsRestrictedMediaHost(host) {
+		t.Errorf("IsRestrictedMediaHost(%q) = true, want public", host)
+	}
+}
+
 // TestSecRestrictedDialGuardRejectsInternalResolution is RedTeam-06 P1 #2: a public origin
 // whose hostname resolves to loopback (DNS rebinding) is refused before connecting, and so
 // is a literal internal address.

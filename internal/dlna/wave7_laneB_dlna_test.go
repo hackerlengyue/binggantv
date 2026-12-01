@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,7 +19,9 @@ import (
 
 func TestDLNARejectsRestrictedTransitionAndLegacyAddresses(t *testing.T) {
 	for _, host := range []string{
+		"fd00:ec2::254", "FD00:0EC2:0:0:0:0:0:0254%test-if",
 		"::127.0.0.1", "::169.254.169.254",
+		"::ffff:0:127.0.0.1", "::ffff:0:169.254.169.254", "::ffff:0:10.0.0.1",
 		"64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "64:ff9b::",
 		"64:ff9b:1::1",
 		"2002:7f00:1::1", "2002:a9fe:a9fe::1", "2002::1",
@@ -32,7 +35,8 @@ func TestDLNARejectsRestrictedTransitionAndLegacyAddresses(t *testing.T) {
 					t.Errorf("host accepted with allowLoopback=%t", allowLoopback)
 				}
 			}
-			endpoint := "http://" + net.JoinHostPort(host, "8080") + "/media"
+			uri := url.URL{Scheme: "http", Host: net.JoinHostPort(host, "8080"), Path: "/media"}
+			endpoint := uri.String()
 			if remoteMediaURIAllowed(t.Context(), endpoint) {
 				t.Error("receiver accepted a restricted media URI")
 			}
@@ -55,7 +59,7 @@ func TestDLNARejectsRestrictedTransitionAndLegacyAddresses(t *testing.T) {
 			}
 		})
 	}
-	for _, host := range []string{"192.168.1.20", "::ffff:192.168.1.20", "fd00::1234"} {
+	for _, host := range []string{"192.168.1.20", "::ffff:192.168.1.20", "fd00::1234", "::ffff:0:8.8.8.8"} {
 		if !dlnaHostAllowed(host, false) ||
 			!remoteMediaURIAllowed(t.Context(), "http://"+net.JoinHostPort(host, "8080")+"/media") {
 			t.Errorf("receiver rejected LAN address %s", host)
@@ -105,7 +109,7 @@ func newExternalStopTestController(t *testing.T, stopRelay func(), deleteEntry f
 	return c, dev
 }
 
-func assertExternalStopStillWaiting(t *testing.T, done <-chan struct{}) {
+func assertExternalStopStillWaiting[T any](t *testing.T, done <-chan T) {
 	t.Helper()
 	synctest.Wait()
 	select {
@@ -182,6 +186,85 @@ func TestControllerCastWaitsForExternalStopDelete(t *testing.T) {
 		receive(t, castDone)
 		if castErr != nil || c.Status().State != CastCasting {
 			t.Fatalf("replacement cast returned %v, status = %+v", castErr, c.Status())
+		}
+	})
+}
+
+func TestControllerStopWaitsForExternalStopDeleteAndHonorsCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		deleteStarted, releaseDelete := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(releaseDelete) })
+		defer resume()
+		c, _ := newExternalStopTestController(t, func() {}, func(context.Context) {
+			close(deleteStarted)
+			<-releaseDelete
+		})
+		receive(t, deleteStarted)
+
+		stopCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stopped := make(chan error, 1)
+		go func() { stopped <- c.Stop(stopCtx) }()
+		assertExternalStopStillWaiting(t, stopped)
+		cancel()
+		if err := receive(t, stopped); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Stop returned %v, want context.Canceled", err)
+		}
+		if status := c.Status(); status.State != CastIdle {
+			t.Fatalf("canceled Stop left status %+v", status)
+		}
+
+		go func() { stopped <- c.Stop(t.Context()) }()
+		assertExternalStopStillWaiting(t, stopped)
+		resume()
+		if err := receive(t, stopped); err != nil {
+			t.Fatalf("Stop returned %v after cleanup", err)
+		}
+	})
+}
+
+func TestControllerExternalStopRelayPanicUnblocksCloseAndStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relayStarted, releaseRelay := make(chan struct{}), make(chan struct{})
+		resume := sync.OnceFunc(func() { close(releaseRelay) })
+		defer resume()
+		c, dev := newExternalStopTestController(t, func() {
+			close(relayStarted)
+			<-releaseRelay
+			panic("test relay cleanup")
+		}, func(context.Context) { t.Error("Close admitted a late DeleteId") })
+		castID := c.ActiveCastID()
+		notified := make(chan uint64, 1)
+		c.SetOnExternalStop(func(id uint64) { notified <- id })
+		receive(t, relayStarted)
+
+		closed := make(chan struct{})
+		go func() {
+			c.Close()
+			close(closed)
+		}()
+		assertExternalStopStillWaiting(t, closed)
+		stopped := make(chan error, 1)
+		go func() { stopped <- c.Stop(t.Context()) }()
+		assertExternalStopStillWaiting(t, stopped)
+		resume()
+
+		receive(t, closed)
+		if err := receive(t, stopped); err != nil {
+			t.Fatalf("Stop returned %v after relay panic", err)
+		}
+		if got := receive(t, notified); got != castID {
+			t.Fatalf("external stop notified cast %d, want %d", got, castID)
+		}
+		if !claimDevice(dev.ID) {
+			t.Fatal("relay panic left the device claimed")
+		}
+		releaseDevice(dev.ID)
+		c.mu.Lock()
+		done := c.externalTeardownDone
+		c.mu.Unlock()
+		if done != nil {
+			t.Fatal("relay panic left external teardown registered")
 		}
 	})
 }

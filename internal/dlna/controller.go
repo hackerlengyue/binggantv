@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net"
 	"net/url"
@@ -674,9 +675,17 @@ func (c *Controller) Stop(ctx context.Context) (err error) {
 		c.mu.Unlock()
 		return ErrNoActiveCast
 	}
+	externalTeardownDone := c.externalTeardownDone
 	if c.closedAtID != 0 && c.castRequestID == c.closedAtID {
 		// Close already detached all sessions for this lifecycle.
 		c.mu.Unlock()
+		if externalTeardownDone != nil {
+			select {
+			case <-externalTeardownDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		return nil
 	}
 	if stopping := c.stopping; stopping != nil {
@@ -710,6 +719,17 @@ func (c *Controller) Stop(ctx context.Context) (err error) {
 	defer cancelStop()
 	stopOnClose := context.AfterFunc(lifecycleCtx, cancelStop)
 	defer stopOnClose()
+
+	// Advancing the request ID prevents the old monitor from starting a new
+	// teardown. A teardown already registered owns the detached session.
+	if externalTeardownDone != nil {
+		select {
+		case <-externalTeardownDone:
+		case <-stopCtx.Done():
+			c.restoreCanceledStop(id)
+			return stopCtx.Err()
+		}
+	}
 
 	if err := c.lockCommands(stopCtx); err != nil {
 		c.restoreCanceledStop(id)
@@ -1386,15 +1406,7 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 			if done == nil {
 				return
 			}
-			monitor.session.closeRelay()
-			if !disconnected {
-				c.deleteOpenHomeEntry(monitor.requestID, monitor.device, monitor.session.openHomeEntry())
-			}
-			monitor.session.release()
-			c.mu.Lock()
-			c.externalTeardownDone = nil
-			close(done)
-			c.mu.Unlock()
+			c.teardownExternalStop(monitor, done, disconnected)
 			if onExternalStop != nil {
 				onExternalStop(monitor.requestID)
 			}
@@ -1403,6 +1415,26 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 		c.unlockCommands()
 		timer.Reset(delay)
 	}
+}
+
+func (c *Controller) teardownExternalStop(monitor *castMonitor, done chan struct{}, disconnected bool) {
+	defer func() {
+		monitor.session.release()
+		c.mu.Lock()
+		if c.externalTeardownDone == done {
+			c.externalTeardownDone = nil
+		}
+		close(done)
+		c.mu.Unlock()
+		if p := recover(); p != nil {
+			log.Printf("dlna: external stop cleanup panicked: %v", p)
+		}
+	}()
+	if !disconnected {
+		// Try to remove the cast's playlist entry even if relay cleanup panics.
+		defer c.deleteOpenHomeEntry(monitor.requestID, monitor.device, monitor.session.openHomeEntry())
+	}
+	monitor.session.closeRelay()
 }
 
 // rendererTransportFailure distinguishes a lost connection from a responsive
