@@ -135,6 +135,8 @@ type Controller struct {
 	active      *castSession
 	pending     *sessionResources
 	tearingDown *castSession
+
+	externalTeardownDone chan struct{} // guarded by mu
 }
 
 type inFlightStop struct {
@@ -428,7 +430,7 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 	status := CastStatus{State: CastPreparing, DeviceID: dev.ID, DeviceName: dev.FriendlyName, StreamURL: streamURL}
 	request, cancel := context.WithCancel(ctx)
 	defer cancel()
-	id, err := c.beginIfAlive(request, status, cancel)
+	id, externalTeardownDone, err := c.beginCast(request, status, cancel)
 	if err != nil {
 		return err
 	}
@@ -451,6 +453,14 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 		}
 		c.finish(id)
 	}()
+
+	if externalTeardownDone != nil {
+		select {
+		case <-externalTeardownDone:
+		case <-request.Done():
+			return request.Err()
+		}
+	}
 
 	// Retire the previous cast before preparing the relay. Keep relay startup
 	// outside the command gate so a superseding cast can proceed after canceling it.
@@ -979,13 +989,15 @@ func (c *Controller) restoreCanceledStop(id uint64) {
 	}
 }
 
-func (c *Controller) beginIfAlive(ctx context.Context, status CastStatus, cancel context.CancelFunc) (uint64, error) {
+func (c *Controller) beginCast(ctx context.Context, status CastStatus, cancel context.CancelFunc) (uint64, <-chan struct{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return c.beginLocked(status, cancel), nil
+	// Advancing the request ID prevents the previous session's monitor from
+	// starting teardown after this snapshot.
+	return c.beginLocked(status, cancel), c.externalTeardownDone, nil
 }
 
 func (c *Controller) begin(status CastStatus, cancel context.CancelFunc) uint64 {
@@ -1195,8 +1207,8 @@ func (c *Controller) stopDevice(id uint64, dev Device, entryID uint64) {
 
 // Close ends any active cast session without sending SOAP commands to the
 // renderer. The relay stops, the device claim is released and the casting
-// monitor is canceled. It is intended for shutdown and is safe to call
-// repeatedly.
+// monitor is canceled. Close also waits for any external-stop cleanup already
+// in progress. It is intended for shutdown and is safe to call repeatedly.
 func (c *Controller) Close() {
 	c.mu.Lock()
 	closeID := c.beginLocked(CastStatus{State: CastIdle}, nil)
@@ -1212,6 +1224,7 @@ func (c *Controller) Close() {
 	c.pending = nil
 	tearingDown := c.tearingDown
 	c.tearingDown = nil
+	externalTeardownDone := c.externalTeardownDone
 	// Release device claims before publishing CastIdle so a caller that
 	// immediately re-casts after observing CastIdle cannot hit ErrDeviceClaimed.
 	if session != nil {
@@ -1232,6 +1245,9 @@ func (c *Controller) Close() {
 	}
 	if tearingDown != nil {
 		tearingDown.closeRelay()
+	}
+	if externalTeardownDone != nil {
+		<-externalTeardownDone
 	}
 }
 
@@ -1365,16 +1381,22 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 			}
 		}
 		if disconnected || stoppedStreak >= 2 {
-			retired, onExternalStop := c.retireExternalStopLocked(monitor)
+			done, onExternalStop := c.retireExternalStopLocked(monitor)
 			c.unlockCommands()
-			if retired {
-				monitor.session.closeRelay()
-				if !disconnected {
-					c.deleteOpenHomeEntry(monitor.requestID, monitor.device, monitor.session.openHomeEntry())
-				}
-				if onExternalStop != nil {
-					onExternalStop(monitor.requestID)
-				}
+			if done == nil {
+				return
+			}
+			monitor.session.closeRelay()
+			if !disconnected {
+				c.deleteOpenHomeEntry(monitor.requestID, monitor.device, monitor.session.openHomeEntry())
+			}
+			monitor.session.release()
+			c.mu.Lock()
+			c.externalTeardownDone = nil
+			close(done)
+			c.mu.Unlock()
+			if onExternalStop != nil {
+				onExternalStop(monitor.requestID)
 			}
 			return
 		}
@@ -1427,30 +1449,26 @@ func (c *Controller) tryLockCommands() bool {
 	}
 }
 
-// retireExternalStopLocked commits the local idle state and releases the device
-// claim under c.mu while the caller still holds c.gate (matching the
-// c.gate -> c.mu lock order used by Cast/Stop/runCommand). It returns the
-// latest registered onExternalStop callback so runtime SetOnExternalStop updates
-// take effect for already-active sessions, and callers invoke stopRelay and
-// onExternalStop only after releasing both c.mu and c.gate.
-func (c *Controller) retireExternalStopLocked(monitor *castMonitor) (bool, func(castID uint64)) {
+// retireExternalStopLocked detaches the active cast and registers its cleanup
+// before publishing CastIdle. The caller holds the device claim through
+// cleanup, which runs after the command gate and mutex have been released.
+func (c *Controller) retireExternalStopLocked(monitor *castMonitor) (chan struct{}, func(castID uint64)) {
 	c.mu.Lock()
 	if c.castRequestID != monitor.requestID || c.active == nil || c.active.requestID != monitor.requestID {
 		c.mu.Unlock()
-		return false, nil
+		return nil, nil
 	}
-	session := c.active
 	c.active = nil
+	done := make(chan struct{})
+	c.externalTeardownDone = done
 	if c.cancelCommands != nil {
 		c.cancelCommands()
 		c.cancelCommands = nil
 	}
-	// claimMu is a strict leaf lock; release before publishing CastIdle.
-	session.release()
 	c.status = CastStatus{State: CastIdle}
 	onExternalStop := c.onExternalStop
 	c.mu.Unlock()
-	return true, onExternalStop
+	return done, onExternalStop
 }
 
 // isRendererStoppedState reports whether a transport state means the renderer

@@ -352,10 +352,24 @@ type uaParser struct {
 
 const maxUAParseDepth = 32
 
+func isUAControlRune(r rune) bool {
+	return r < 0x20 || r == 0x7f
+}
+
+func validateUAControlRunes(value string) error {
+	if strings.ContainsFunc(value, isUAControlRune) {
+		return &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "User-Agent 包含 ASCII 控制字符"}
+	}
+	return nil
+}
+
 // ParseUAExpr parses an APTV User-Agent random expression into an AST.
 func ParseUAExpr(expr string) (UAExprNode, error) {
 	if len(expr) > maxUAExprInputBytes {
 		return nil, &UAExprError{Kind: ErrUAInputTooLong, Detail: fmt.Sprintf("输入超过上限 %d 字节", maxUAExprInputBytes)}
+	}
+	if err := validateUAControlRunes(expr); err != nil {
+		return nil, err
 	}
 	p := &uaParser{runes: []rune(expr)}
 	node, err := p.parseAlternation(false)
@@ -670,6 +684,9 @@ func (p *uaParser) parseCharClass() (UAExprNode, error) {
 				return nil, &UAExprError{Kind: ErrUAInvalidCharacterRange, Detail: "字符范围过大"}
 			}
 			for r := start; r <= end; r++ {
+				if isUAControlRune(r) {
+					return nil, &UAExprError{Kind: ErrUAInvalidCharacterRange, Detail: "字符范围包含 ASCII 控制字符"}
+				}
 				chars = append(chars, r)
 			}
 		} else {
@@ -698,6 +715,9 @@ func (p *uaParser) readClassRune() (rune, error) {
 	}
 	r := p.runes[p.pos]
 	p.pos++
+	if isUAControlRune(r) {
+		return 0, &UAExprError{Kind: ErrUAInvalidSyntax, Detail: "字符类包含 ASCII 控制字符"}
+	}
 	return r, nil
 }
 
@@ -752,7 +772,11 @@ func EvaluateUAExpr(expr string, rng *rand.Rand, maxLen int) (string, error) {
 	if err := node.eval(st, &out); err != nil {
 		return "", err
 	}
-	return out.String(), nil
+	result := out.String()
+	if err := validateUAControlRunes(result); err != nil {
+		return "", err
+	}
+	return result, nil
 }
 
 // UASession caches resolved User-Agent expressions for the lifetime of a session
@@ -778,8 +802,11 @@ func NewUASession() *UASession {
 }
 
 // Resolve resolves raw once per session. Plain browser UAs without expression syntax
-// are returned verbatim; valid expressions are evaluated once and cached.
+// are returned verbatim after validation; valid expressions are evaluated once and cached.
 func (s *UASession) Resolve(raw string) string {
+	if validateUAControlRunes(raw) != nil {
+		return ""
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || !HasUAExpressionSyntax(trimmed) {
 		return trimmed
@@ -807,6 +834,9 @@ func (s *UASession) Resolve(raw string) string {
 
 // ValidateUAExpr checks whether raw is either a plain UA or a valid random expression.
 func ValidateUAExpr(raw string) error {
+	if err := validateUAControlRunes(raw); err != nil {
+		return err
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || !HasUAExpressionSyntax(trimmed) {
 		return nil

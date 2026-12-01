@@ -107,6 +107,9 @@ func runSubtitleFixture(name string, args []string) error {
 		if err := os.WriteFile(os.Getenv("KANKAN_TEST_ARGS"), []byte(strings.Join(args, "\x00")), 0600); err != nil {
 			return err
 		}
+		if slices.Contains(args, "pcm_s16le") {
+			return nil
+		}
 		_, err := fmt.Fprint(os.Stdout, "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n\n")
 		return err
 	}

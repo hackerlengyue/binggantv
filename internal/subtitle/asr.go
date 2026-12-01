@@ -1787,7 +1787,7 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 		}
 		return errors.New("proxy routing is not supported for non-HTTP ASR streams")
 	}
-	useProxyUpstream := isHTTP && source.HasCredentialHeaders(s.config.Headers)
+	useProxyUpstream := isHTTP && subtitleHTTPInputNeedsProxy(trimmedURL, s.config.Headers)
 	retryable, err := s.runAudioCapture(ctx, bin, trimmedURL, dir, args, backend, isHTTP, useProxyUpstream)
 	if retryable && isHTTP && !useProxyUpstream && ctx.Err() == nil {
 		_, err = s.runAudioCapture(ctx, bin, trimmedURL, dir, args, backend, true, true)
@@ -2227,19 +2227,19 @@ func DownloadASRModelWithProgress(ctx context.Context, client *http.Client, spec
 // asrDownloadSchemeError reports a model download URL that is not HTTPS.
 var asrDownloadSchemeError = errors.New("模型下载地址必须使用 HTTPS")
 
-// asrDownloadClient returns the client used for a model download, a URL guard
-// for it, and a cleanup func the caller must defer. The guard accepts https://
-// plus, for local unit tests and loopback mirrors only, plain http:// on a
-// loopback host, and it refuses a redirect that downgrades HTTPS to HTTP. The
-// cleanup releases the private connection pool allocated for a nil client.
-func asrDownloadClient(client *http.Client) (*http.Client, func(string) error, func(), error) {
+var asrDownloadRestrictedError = errors.New("模型下载地址指向受限主机")
+
+// asrDownloadClient selects the transport per initial URL, so files in the
+// same manifest can use both public origins and explicit loopback mirrors.
+// The caller must release the private connection pools via the returned cleanup.
+func asrDownloadClient(client *http.Client) (func(*url.URL) *http.Client, func(), error) {
 	cleanup := func() {}
 	if client == nil {
 		// Honor system proxy settings for the download instead of dialing
 		// directly with a bare client.
 		systemClient, err := source.NewHTTPClient(5*time.Minute, source.ProxyConfig{UseSystemProxy: true})
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("创建模型下载客户端失败：%w", err)
+			return nil, nil, fmt.Errorf("创建模型下载客户端失败：%w", err)
 		}
 		// NewHTTPClient shares a pool per proxy policy. Keep the same proxy
 		// resolver and retry policy on a transport owned by this download.
@@ -2255,6 +2255,9 @@ func asrDownloadClient(client *http.Client) (*http.Client, func(string) error, f
 			return errors.New("stopped after 10 redirects")
 		}
 		if len(via) > 0 {
+			if !source.IsRestrictedMediaHost(via[0].URL.Hostname()) && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+				return asrDownloadRestrictedError
+			}
 			if err := checkASRDownloadURL(req.URL.String()); err != nil {
 				return err
 			}
@@ -2264,25 +2267,41 @@ func asrDownloadClient(client *http.Client) (*http.Client, func(string) error, f
 		}
 		return nil
 	}
-	return &cp, checkASRDownloadURL, cleanup, nil
+	guarded := source.WithRestrictedDialGuard(&cp)
+	closeGuarded := guarded != &cp && !source.IsRestrictedDialGuarded(&cp)
+	return func(initial *url.URL) *http.Client {
+			if asrDownloadLoopbackHost(initial.Hostname()) {
+				return &cp
+			}
+			return guarded
+		}, func() {
+			if closeGuarded {
+				guarded.CloseIdleConnections()
+			}
+			cleanup()
+		}, nil
 }
 
-// checkASRDownloadURL enforces the download scheme: HTTPS everywhere, plain HTTP
-// only towards a loopback host (a local mirror or a httptest server).
+func asrDownloadLoopbackHost(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	return strings.EqualFold(host, "localhost") || (err == nil && addr.Unmap().IsLoopback())
+}
+
+// checkASRDownloadURL accepts public HTTPS origins and explicit loopback mirrors.
 func checkASRDownloadURL(rawURL string) error {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Hostname() == "" {
 		return errors.New("模型下载地址无效")
 	}
+	host := parsed.Hostname()
 	switch strings.ToLower(parsed.Scheme) {
 	case "https":
+		if source.IsRestrictedMediaHost(host) && !asrDownloadLoopbackHost(host) {
+			return asrDownloadRestrictedError
+		}
 		return nil
 	case "http":
-		host := strings.Trim(parsed.Hostname(), "[]")
-		if strings.EqualFold(host, "localhost") {
-			return nil
-		}
-		if addr, addrErr := netip.ParseAddr(host); addrErr == nil && addr.IsLoopback() {
+		if asrDownloadLoopbackHost(host) {
 			return nil
 		}
 		return asrDownloadSchemeError
@@ -2337,19 +2356,19 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	}
 	CleanupStaleASRTempDirs(targetDir)
 	report(ASRDownloadProgress{Status: ASRStatusDownloading, FileName: filepath.Base(spec.DownloadURL)})
-	client, checkURL, cleanup, err := asrDownloadClient(client)
+	clientForURL, cleanup, err := asrDownloadClient(client)
 	if err != nil {
 		return "", err
 	}
 	defer cleanup()
-	if checkErr := checkURL(strings.TrimSpace(spec.DownloadURL)); checkErr != nil {
+	if checkErr := checkASRDownloadURL(spec.DownloadURL); checkErr != nil {
 		return "", fmt.Errorf("模型下载地址不安全：%w", checkErr)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.DownloadURL, nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Do(req)
+	resp, err := clientForURL(req.URL).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -2784,7 +2803,7 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 		return "", err
 	}
 	CleanupStaleASRTempDirs(targetDir)
-	client, checkURL, cleanup, err := asrDownloadClient(client)
+	clientForURL, cleanup, err := asrDownloadClient(client)
 	if err != nil {
 		return "", err
 	}
@@ -2813,7 +2832,7 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 			return "", err
 		}
 		file.RelativePath = relative
-		if checkErr := checkURL(strings.TrimSpace(file.URL)); checkErr != nil {
+		if checkErr := checkASRDownloadURL(file.URL); checkErr != nil {
 			return "", fmt.Errorf("模型文件下载地址不安全：%w", checkErr)
 		}
 		files = append(files, file)
@@ -2865,7 +2884,7 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 			index:      index,
 			count:      len(files),
 		}
-		written, err := downloadASRModelFile(ctx, client, stageDir, file, progress, report)
+		written, err := downloadASRModelFile(ctx, clientForURL, stageDir, file, progress, report)
 		if err != nil {
 			return "", err
 		}
@@ -2903,7 +2922,7 @@ type asrFileProgress struct {
 
 // downloadASRModelFile streams one manifest file into the staging directory and
 // returns the number of bytes written.
-func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir string, file ASRDownloadFile, progress asrFileProgress, report func(ASRDownloadProgress)) (int64, error) {
+func downloadASRModelFile(ctx context.Context, clientForURL func(*url.URL) *http.Client, stageDir string, file ASRDownloadFile, progress asrFileProgress, report func(ASRDownloadProgress)) (int64, error) {
 	dest := filepath.Join(stageDir, filepath.FromSlash(file.RelativePath))
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return 0, err
@@ -2915,7 +2934,7 @@ func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir str
 	}
 	// Ask for raw bytes so Size (when provided) can be verified exactly.
 	req.Header.Set("Accept-Encoding", "identity")
-	resp, err := client.Do(req)
+	resp, err := clientForURL(req.URL).Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, err)
 	}

@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"binggantv/internal/netx"
+	"binggantv/internal/source"
 )
 
 type DiscoveryState string
@@ -1227,10 +1229,12 @@ func fetchDiscoveredDescriptions(ctx context.Context, client *http.Client, locat
 	return fetchDescriptionsWithPolicy(ctx, &checked, location, allowed)
 }
 
-// dlnaHostAllowed filters addresses a LAN sender could use to target services
-// on the receiver itself. Normalize mapped addresses and strip IPv6 zones
-// before checking address scope.
-// Multicast addresses cannot identify a single HTTP service.
+var legacyDLNAIPv4 = regexp.MustCompile(`^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$`)
+
+var dlnaTeredoPrefix = netip.MustParsePrefix("2001::/32")
+
+// dlnaHostAllowed permits native LAN addresses while applying the shared media
+// host guard to other destinations, including IPv6 transition addresses.
 func dlnaHostAllowed(host string, allowLoopback bool) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
@@ -1238,10 +1242,21 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap().WithZone("")
-		return !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() &&
-			(allowLoopback || !ip.IsLoopback())
+		if ip.IsLoopback() {
+			return allowLoopback
+		}
+		if dlnaTeredoPrefix.Contains(ip) {
+			// Teredo also carries the server's IPv4 address in bits 32–63.
+			b := ip.As16()
+			server := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+			if source.IsRestrictedMediaHost(server.String()) {
+				return false
+			}
+		}
+		return ip.IsPrivate() || !source.IsRestrictedMediaHost(ip.String())
 	}
-	return host != ""
+	// A native resolver may interpret these spellings as IP literals.
+	return !legacyDLNAIPv4.MatchString(host) && !source.IsRestrictedMediaHost(host)
 }
 
 func withDLNARedirectCheck(client *http.Client, allowed func(*url.URL) bool) http.Client {

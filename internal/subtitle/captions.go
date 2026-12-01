@@ -1166,6 +1166,13 @@ func isHTTPMediaInput(raw string) bool {
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
+// Only credential-free local HTTP inputs may bypass the guarded upstream proxy.
+func subtitleHTTPInputNeedsProxy(rawURL string, headers map[string]string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	return err != nil || u.Hostname() == "" || u.User != nil ||
+		!source.IsRestrictedMediaHost(u.Hostname()) || source.HasCredentialHeaders(headers)
+}
+
 // ffmpegNetworkProtocols limits top-level and nested remote input protocols.
 // HTTPS needs TLS and TCP, and encrypted HLS needs crypto. File access stays
 // disabled for remote playlists and their segments.
@@ -1360,7 +1367,7 @@ func StreamEmbeddedSubtitlesWithOptions(
 			return fmt.Errorf("invalid subtitle extraction request: %w", err)
 		}
 	}
-	useProxyUpstream := isHTTP && source.HasCredentialHeaders(headers)
+	useProxyUpstream := isHTTP && subtitleHTTPInputNeedsProxy(mediaURL, headers)
 	emitted := false
 	emit := func(cue Cue) {
 		emitted = true
