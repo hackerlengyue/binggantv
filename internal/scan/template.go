@@ -10,6 +10,11 @@ import (
 
 type ExpansionErrorKind string
 
+// MaxExpandedBytes limits the total URL buffer capacity reserved by one expansion.
+const MaxExpandedBytes = 8 << 20
+
+var errExpandedByteLimit = fmt.Errorf("expanded scan URLs exceed the byte budget of %d bytes", MaxExpandedBytes)
+
 const (
 	ExpansionEmptyTemplate                ExpansionErrorKind = "emptyTemplate"
 	ExpansionMissingRange                 ExpansionErrorKind = "missingRange"
@@ -71,10 +76,7 @@ func ExpandTemplate(template string, maxCandidates int) ([]Candidate, error) {
 	}
 
 	candidates := make([]Candidate, count)
-	capacity := len(suffix)
-	for _, spec := range ranges {
-		capacity += len(spec.prefix) + spec.maxDigits
-	}
+	capacity := expandedURLCapacity(ranges, suffix)
 	var value, offset big.Int
 	var digits [64]byte
 	for i := range candidates {
@@ -154,7 +156,19 @@ func parseTemplate(template string, limit int) ([]templateRange, string, int, er
 	if len(ranges) == 0 {
 		return nil, "", 0, &ExpansionError{Kind: ExpansionMissingRange}
 	}
+	if expandedURLCapacity(ranges, rest) > MaxExpandedBytes/count {
+		return nil, "", 0, errExpandedByteLimit
+	}
 	return ranges, rest, count, nil
+}
+
+func expandedURLCapacity(ranges []templateRange, suffix string) int {
+	// All lengths come from disjoint parts of the input, so their sum fits in int.
+	size := len(suffix)
+	for _, spec := range ranges {
+		size += len(spec.prefix) + spec.maxDigits
+	}
+	return size
 }
 
 func parseRange(raw string, remaining int) (templateRange, *ExpansionError) {

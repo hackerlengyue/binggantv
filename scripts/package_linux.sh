@@ -711,6 +711,7 @@ Maintainer: binggantv <binggantv@localhost>
 Installed-Size: $size
 Section: video
 Priority: optional
+Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
 Recommends: libmpv2 | libmpv1
 Suggests: ffmpeg
 Description: IPTV player with live channels, EPG and casting

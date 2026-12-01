@@ -764,7 +764,8 @@ apply_bundle_metadata() {
 check_portability() {
 	local bin="$1" deps
 	command -v otool >/dev/null 2>&1 || return 0
-	deps="$(otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/)' || true)"
+	# Each slice has its own unindented header; only dependency lines are indented.
+	deps="$(otool -arch all -L "$bin" 2>/dev/null | awk '/^[[:space:]]/ {print $1}' | grep -Ev '^(/usr/lib/|/System/)' || true)"
 	[[ -n "$deps" ]] || return 0
 	if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
 		die "$(basename "$bin") is not portable because it links to non-system libraries:
@@ -776,6 +777,20 @@ Bundle a static build instead, or unset REQUIRE_PORTABLE_BUNDLE."
 	warn "For distribution, bundle a static ffmpeg/ffprobe build instead."
 }
 
+check_helper_arch() {
+	local bin="$1" arch slices
+	local -a required
+	case "$ARCH" in
+		arm64) required=(arm64) ;;
+		amd64) required=(x86_64) ;;
+		universal) required=(arm64 x86_64) ;;
+	esac
+	slices="$(lipo -archs "$bin")" || die "Cannot inspect $bin with lipo. Supply a Mach-O helper for ARCH=$ARCH."
+	for arch in "${required[@]}"; do
+		[[ " $slices " == *" $arch "* ]] || die "$bin has slices [$slices]. Supply a helper with ${required[*]} for ARCH=$ARCH."
+	done
+}
+
 bundle_ffmpeg() {
 	local app="$1"
 	local dir="$app/Contents/Resources/bin"
@@ -785,6 +800,10 @@ bundle_ffmpeg() {
 		return
 	fi
 
+	local helper
+	for helper in "$FFMPEG_SRC" "$FFPROBE_SRC"; do
+		[[ -z "$helper" ]] || check_helper_arch "$helper"
+	done
 	mkdir -p "$dir"
 	if [[ -n "$FFMPEG_SRC" ]]; then
 		cp -f "$FFMPEG_SRC" "$dir/ffmpeg"

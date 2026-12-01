@@ -132,6 +132,12 @@ jobs:
           REQUIRE_APPIMAGE: "1"
         run: ./scripts/package_linux.sh
 
+      - name: Check Debian runtime dependencies
+        run: |
+          depends="$(dpkg-deb -f dist/*.deb Depends)"
+          echo "Depends: $depends"
+          [[ "$depends" == 'libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' ]]
+
       - uses: actions/upload-artifact@v7
         with:
           name: binggantv-linux-amd64
