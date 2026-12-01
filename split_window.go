@@ -2321,6 +2321,7 @@ func (a *app) finishSplitStartup(startID, winGen uint64, sess *player.Session, s
 	// without it a ui/video tile always played at its own default level.
 	vp.SetVolume(a.splitNativeVolume())
 	vp.SetMuted(a.slotMuted(owner))
+	vp.SetRate(a.splitNativeRate())
 	vp.Play()
 	a.syncDesktopDisplayAwake()
 }
@@ -3268,11 +3269,11 @@ func splitChannelTitle(_ string, ch model.Channel) string {
 
 // splitSlotActiveForReload reports whether slot currently owns an active or
 // starting playback pipeline that should pick up a decoder/audio-pipeline
-// setting change. Empty, idle (seeded-only), errored, and suspend-paused slots
+// setting change. Empty, idle (seeded-only), finished, errored, and suspend-paused slots
 // are left untouched so editing Settings never starts playback on a tile the
 // user did not start.
 func splitSlotActiveForReload(slot *splitSlot) bool {
-	if slot == nil || slot.channel == nil || slot.errMsg != "" || slot.powerPaused {
+	if slot == nil || slot.channel == nil || slot.errMsg != "" || slot.powerPaused || splitSlotEnded(slot) {
 		return false
 	}
 	return slot.loading || slot.nativeSurf != nil || slot.vp != nil || slot.relaySess != nil
@@ -3339,6 +3340,9 @@ func (a *app) splitApplySettings(prev, cur uiSettings) {
 			}
 		}
 		if needsReload {
+			if slot.wakePosition == 0 {
+				slot.wakePosition = splitSlotPlayerStartPoint(slot).position
+			}
 			slot.liveReconnects = 0
 			a.startSlotPlayback(i)
 		}

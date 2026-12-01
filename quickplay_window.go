@@ -886,6 +886,7 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	}
 	qGen := a.currentQuickWinGen()
 	probeSeq := a.nextQuickProbeSeq()
+	playReqID := a.player.loadReqID
 	name := strings.TrimSpace(a.quickPlayName)
 	if name == "" {
 		name = i18n.T(a.settings.language, "快速播放")
@@ -950,6 +951,9 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			case source.SniffOutcomeSingleStream:
 				a.setQuickLinkProbe(modalLinkProbe{})
 				a.quickPlayError = ""
+				if a.player.loadReqID != playReqID {
+					return // A newer request, such as a dropped video, owns playback.
+				}
 				a.playQuickRecord(submittedRec)
 			default:
 				a.setQuickLinkProbe(modalLinkProbe{})

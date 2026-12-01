@@ -682,7 +682,7 @@ func (s *desktopMediaPowerState) wake(a *app) {
 }
 
 func (a *app) isDesktopLivePlayback(duration time.Duration) bool {
-	return a.player.lookback == nil && !a.player.isLocalFile && duration <= 0
+	return !a.isCurrentMediaFinite(duration)
 }
 
 func (a *app) reconnectDesktopPlayer(userInitiated bool) {
