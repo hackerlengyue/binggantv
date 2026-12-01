@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"binggantv/internal/model"
 
@@ -1161,18 +1162,34 @@ func webOrigin(raw string) (string, bool) {
 	return u.Scheme + "://" + host, true
 }
 
-// canonicalHost puts a URL host in the form a browser's own IDNA processing and the DNS resolver
-// would use: lowercase ASCII, mapped label separators folded, and no trailing root dot.
+// canonicalHost validates an IP literal or normalizes a DNS name to lowercase ASCII with mapped
+// label separators and no trailing root dot.
 func canonicalHost(host string) (string, bool) {
+	if strings.IndexFunc(host, func(r rune) bool {
+		return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return "", false
+	}
 	host = strings.ToLower(host)
-	if strings.IndexFunc(host, func(r rune) bool { return r >= 0x80 }) >= 0 {
-		// Match the DNS labels produced by browser IDNA processing, including mapped dots.
-		if ascii, err := idna.Lookup.ToASCII(host); err == nil && ascii != "" {
-			host = strings.ToLower(ascii)
+	if strings.ContainsRune(host, ':') {
+		// IPv6 literals and their interface zones are outside the DNS IDNA rules.
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", false
+		}
+		return host, true
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	host = strings.TrimSuffix(ascii, ".")
+	if err != nil || host == "" || len(host) > 253 {
+		return "", false
+	}
+	// The lookup profile does not enforce DNS length limits.
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 {
+			return "", false
 		}
 	}
-	host = strings.TrimSuffix(host, ".")
-	return host, host != ""
+	return host, true
 }
 
 // hostTier classifies where a URL's host lives: loopback, link-local, unspecified, multicast,
@@ -1214,27 +1231,30 @@ var cloudMetadataHosts = map[string]struct{}{
 	"instance-data.ec2.internal": {},
 }
 
-// hostTierOf classifies the literal host of a parsed URL.
-func hostTierOf(u *url.URL) hostTier {
+// hostTierOf classifies the literal host of a parsed URL and reports whether the host is valid.
+func hostTierOf(u *url.URL) (hostTier, bool) {
 	if u == nil {
-		return tierPublic
+		return tierPublic, false
 	}
 	host, ok := canonicalHost(u.Hostname())
 	if !ok {
-		return tierPublic
+		return tierPublic, false
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return tierLoopback
+		return tierLoopback, true
 	}
 	if _, metadata := cloudMetadataHosts[host]; metadata {
-		return tierLinkLocal
+		return tierLinkLocal, true
+	}
+	if strings.HasSuffix(host, ".local") {
+		return tierPrivate, true
 	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
 		addr = parseLegacyIPv4(host)
 	}
 	if !addr.IsValid() {
-		return tierPublic
+		return tierPublic, true
 	}
 	// An IPv4-mapped IPv6 address (::ffff:127.0.0.1) is the same host as its IPv4 form.
 	addr = addr.Unmap().WithZone("")
@@ -1246,15 +1266,15 @@ func hostTierOf(u *url.URL) hostTier {
 			}
 		}
 	}
-	return tier
+	return tier, true
 }
 
 func addressHostTier(addr netip.Addr) hostTier {
 	switch {
 	case addr.IsLoopback():
 		return tierLoopback
-	case addr.IsUnspecified():
-		// 0.0.0.0 and :: reach the local host on every platform's resolver rules.
+	case addr.IsUnspecified() || (addr.Is4() && addr.As4()[0] == 0):
+		// Unspecified addresses and IPv4's "this network" range can reach the local host.
 		return tierLoopback
 	case addr.IsLinkLocalUnicast() || addr == awsIPv6IMDS:
 		return tierLinkLocal
@@ -1267,21 +1287,25 @@ func addressHostTier(addr netip.Addr) hostTier {
 }
 
 // embeddedIPv4 extracts the IPv4 endpoints carried by a transition address.
-func embeddedIPv4(addr netip.Addr) [2]netip.Addr {
+func embeddedIPv4(addr netip.Addr) [3]netip.Addr {
+	var embedded [3]netip.Addr
 	b := addr.As16()
 	switch {
-	case nat64WellKnown.Contains(addr), ipv4Translated.Contains(addr),
+	// Apply the low-32-bit check to local-use NAT64 while retaining its private minimum tier.
+	case nat64WellKnown.Contains(addr), nat64Local.Contains(addr), ipv4Translated.Contains(addr),
 		ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
-		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})}
+		embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 	case sixToFour.Contains(addr):
-		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
+		embedded[0] = netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
 	case teredo.Contains(addr):
-		return [2]netip.Addr{
-			netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}),
-			netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}),
-		}
+		embedded[0] = netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
 	}
-	return [2]netip.Addr{}
+	// ISATAP's interface ID is independent of the routing prefix (RFC 5214).
+	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
+		embedded[2] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	}
+	return embedded
 }
 
 // parseLegacyIPv4 handles the short, integer, octal and hexadecimal forms recognized by the
@@ -1344,27 +1368,30 @@ func tierRank(t hostTier) int {
 // loopback address keeps working, including LAN IPTV, because a capture may then reach anything no
 // more local than the page itself.
 func SniffTargetAllowed(pageURL, streamURL string) bool {
-	trimmedStream := strings.TrimSpace(stripControlBytes(streamURL))
-	if strings.ContainsRune(trimmedStream, '\\') || strings.ContainsRune(pageURL, '\\') {
+	if strings.ContainsRune(streamURL, '\\') || strings.ContainsRune(pageURL, '\\') {
 		// net/url sees the backslash as part of the authority while the browser folds it into a
 		// slash, so a target like "http://127.0.0.1\@evil.example/live.m3u8" would be checked as
 		// one host and fetched as another. Refuse to reason about it at all.
 		return false
 	}
-	stream, err := url.Parse(normalizeStreamKey(trimmedStream))
-	if err != nil || stream.Hostname() == "" {
+	stream, err := url.Parse(strings.TrimSpace(streamURL))
+	if err != nil {
 		return false
 	}
-	target := hostTierOf(stream)
+	target, ok := hostTierOf(stream)
+	if !ok {
+		return false
+	}
 	if target == tierPublic {
 		return true
 	}
-	page, err := url.Parse(normalizeStreamKey(pageURL))
+	page, err := url.Parse(strings.TrimSpace(pageURL))
 	if err != nil || (page.Scheme != "http" && page.Scheme != "https") {
 		// Without a usable page address nothing local may be reached.
 		return false
 	}
-	return tierRank(target) <= tierRank(hostTierOf(page))
+	pageTier, ok := hostTierOf(page)
+	return ok && tierRank(target) <= tierRank(pageTier)
 }
 
 // ParseSniffedJSON takes the JSON string returned by DrainSniffedJS and turns it into

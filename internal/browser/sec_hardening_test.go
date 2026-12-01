@@ -262,7 +262,7 @@ func TestSecFix16TransitionHostTiers(t *testing.T) {
 		want hostTier
 	}{
 		{"[64:ff9b::c0a8:101]", tierPrivate},
-		{"[64:ff9b:1::a9fe:a9fe]", tierPrivate},
+		{"[64:ff9b:1::a9fe:a9fe]", tierLinkLocal},
 		{"[2002:a9fe:a9fe::]", tierLinkLocal},
 		{"[2001:0:c000:201::3f57:fefe]", tierPrivate}, // Teredo client 192.168.1.1
 		{"[::127.0.0.1]", tierLoopback},
@@ -277,8 +277,8 @@ func TestSecFix16TransitionHostTiers(t *testing.T) {
 		{"metadata.azure.internal", tierLinkLocal},
 		{"instance-data", tierLinkLocal},
 	} {
-		if got := hostTierOf(&url.URL{Host: tc.host}); got != tc.want {
-			t.Errorf("hostTierOf(%q) = %v, want %v", tc.host, got, tc.want)
+		if got, ok := hostTierOf(&url.URL{Host: tc.host}); !ok || got != tc.want {
+			t.Errorf("hostTierOf(%q) = %v, %v, want %v, true", tc.host, got, ok, tc.want)
 		}
 	}
 }
@@ -839,8 +839,8 @@ func TestSecFix18MetadataHostParity(t *testing.T) {
 		"metadata.azure.internal",
 		"instance-data",
 	} {
-		if got := hostTierOf(&url.URL{Host: name}); got != tierLinkLocal {
-			t.Errorf("hostTierOf(%q) = %v, want tierLinkLocal", name, got)
+		if got, ok := hostTierOf(&url.URL{Host: name}); !ok || got != tierLinkLocal {
+			t.Errorf("hostTierOf(%q) = %v, %v, want tierLinkLocal, true", name, got, ok)
 		}
 	}
 	// And a public page cannot point playback at any of them.
@@ -873,8 +873,8 @@ func TestSecFix18MetadataHostParity(t *testing.T) {
 		{"[ff02::1]", tierLinkLocal},          // IPv6 multicast
 		{"[ff05::1:3]", tierLinkLocal},
 	} {
-		if got := hostTierOf(&url.URL{Host: tc.host}); got != tc.want {
-			t.Errorf("hostTierOf(%q) = %v, want %v", tc.host, got, tc.want)
+		if got, ok := hostTierOf(&url.URL{Host: tc.host}); !ok || got != tc.want {
+			t.Errorf("hostTierOf(%q) = %v, %v, want %v, true", tc.host, got, ok, tc.want)
 		}
 	}
 	// A public address outside the restricted ranges is still reachable. Its CGNAT neighbor is
