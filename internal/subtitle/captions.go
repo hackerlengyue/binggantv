@@ -722,8 +722,7 @@ func subtitleConnectionHeaders(headers map[string]string) map[string]struct{} {
 
 func isRestrictedSubtitleHost(host string) bool {
 	host = source.NormalizeMediaHost(host)
-	return host != "" && (source.IsRestrictedMediaHost(host) || strings.HasSuffix(host, ".local") ||
-		!strings.ContainsAny(host, ".:"))
+	return host != "" && (source.IsRestrictedMediaHost(host) || !strings.ContainsAny(host, ".:"))
 }
 
 // subtitleOriginJar keeps net/http from reattaching a domain cookie after the

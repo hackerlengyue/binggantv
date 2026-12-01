@@ -935,8 +935,7 @@ func normalizePortalMediaHost(host string) string {
 }
 
 func isRestrictedPortalMediaHost(host string) bool {
-	host = normalizePortalMediaHost(host)
-	return host == "" || isRestrictedNormalizedMediaHost(host) || strings.HasSuffix(host, ".local")
+	return isRestrictedMediaTarget(host)
 }
 
 // XtreamOutputFormatMetaKey is the config metadata key that overrides the live

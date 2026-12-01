@@ -409,8 +409,7 @@ func guardStalkerAbsoluteLink(link, endpoint string) string {
 	if host == "" {
 		return ""
 	}
-	restricted := isRestrictedNormalizedMediaHost(host)
-	if !restricted && !strings.HasSuffix(host, ".local") {
+	if !isRestrictedPublicMediaHost(host) {
 		return link
 	}
 	origin, _, err := normalizeHTTPServerURL(endpoint)
@@ -425,7 +424,8 @@ func guardStalkerAbsoluteLink(link, endpoint string) string {
 	if baseHost == "" {
 		return ""
 	}
-	if sameHostName(host, baseHost) || (!restricted && isRestrictedPortalMediaHost(baseHost)) {
+	requiresSameHost := isRestrictedNormalizedMediaHost(host)
+	if sameHostName(host, baseHost) || (!requiresSameHost && isRestrictedPortalMediaHost(baseHost)) {
 		return link
 	}
 	return ""

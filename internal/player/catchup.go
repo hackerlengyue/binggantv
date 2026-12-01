@@ -316,7 +316,7 @@ func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, st
 
 func isLocalCatchupHost(host string) bool {
 	norm := source.NormalizeMediaHost(host)
-	return norm != "" && (source.IsRestrictedMediaHost(norm) || strings.HasSuffix(norm, ".local"))
+	return norm != "" && source.IsRestrictedMediaHost(norm)
 }
 
 func floorCatchupMinute(t time.Time) time.Time {
