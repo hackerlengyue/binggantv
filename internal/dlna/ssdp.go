@@ -1231,13 +1231,15 @@ func fetchDiscoveredDescriptions(ctx context.Context, client *http.Client, locat
 
 var legacyDLNAIPv4 = regexp.MustCompile(`^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$`)
 
-var dlnaTeredoPrefix = netip.MustParsePrefix("2001::/32")
 var dlnaAWSIPv6IMDS = netip.MustParseAddr("fd00:ec2::254")
 
 // dlnaHostAllowed permits native LAN addresses while applying the shared media
 // host guard to other destinations, including IPv6 transition addresses.
 func dlnaHostAllowed(host string, allowLoopback bool) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = source.NormalizeMediaHost(host)
+	if host == "" {
+		return false
+	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return allowLoopback
 	}
@@ -1248,14 +1250,6 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 		}
 		if ip.IsLoopback() {
 			return allowLoopback
-		}
-		if dlnaTeredoPrefix.Contains(ip) {
-			// Teredo also carries the server's IPv4 address in bits 32–63.
-			b := ip.As16()
-			server := netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
-			if source.IsRestrictedMediaHost(server.String()) {
-				return false
-			}
 		}
 		return ip.IsPrivate() || !source.IsRestrictedMediaHost(ip.String())
 	}

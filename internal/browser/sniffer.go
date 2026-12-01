@@ -1190,6 +1190,7 @@ const (
 )
 
 var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
+var awsIPv6IMDS = netip.MustParseAddr("fd00:ec2::254")
 
 var (
 	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
@@ -1237,46 +1238,50 @@ func hostTierOf(u *url.URL) hostTier {
 	}
 	// An IPv4-mapped IPv6 address (::ffff:127.0.0.1) is the same host as its IPv4 form.
 	addr = addr.Unmap().WithZone("")
-	if nat64Local.Contains(addr) {
-		// RFC 8215 reserves this block for local translators with operator-defined mappings.
-		return tierPrivate
-	}
+	tier := addressHostTier(addr)
 	if addr.Is6() {
-		// A transition address reaches an IPv4 host: classify that host, never the wrapper.
-		if embedded, found := embeddedIPv4(addr); found {
-			addr = embedded
+		for _, embedded := range embeddedIPv4(addr) {
+			if innerTier := addressHostTier(embedded); tierRank(innerTier) > tierRank(tier) {
+				tier = innerTier
+			}
 		}
 	}
+	return tier
+}
+
+func addressHostTier(addr netip.Addr) hostTier {
 	switch {
 	case addr.IsLoopback():
 		return tierLoopback
 	case addr.IsUnspecified():
 		// 0.0.0.0 and :: reach the local host on every platform's resolver rules.
 		return tierLoopback
-	case addr.IsLinkLocalUnicast():
+	case addr.IsLinkLocalUnicast() || addr == awsIPv6IMDS:
 		return tierLinkLocal
 	case addr.IsMulticast():
 		return tierLinkLocal
-	case addr.IsPrivate() || carrierGradeNAT.Contains(addr):
+	case addr.IsPrivate() || carrierGradeNAT.Contains(addr) || nat64Local.Contains(addr):
 		return tierPrivate
 	}
 	return tierPublic
 }
 
-// embeddedIPv4 extracts the IPv4 host carried by a transition address.
-func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+// embeddedIPv4 extracts the IPv4 endpoints carried by a transition address.
+func embeddedIPv4(addr netip.Addr) [2]netip.Addr {
 	b := addr.As16()
 	switch {
 	case nat64WellKnown.Contains(addr), ipv4Translated.Contains(addr),
 		ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
-		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})}
 	case sixToFour.Contains(addr):
-		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
 	case teredo.Contains(addr):
-		// The client's IPv4 is stored inverted in the last four bytes.
-		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}), true
+		return [2]netip.Addr{
+			netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}),
+			netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}),
+		}
 	}
-	return netip.Addr{}, false
+	return [2]netip.Addr{}
 }
 
 // parseLegacyIPv4 handles the short, integer, octal and hexadecimal forms recognized by the

@@ -591,8 +591,11 @@ func isHLSPreselectHTTPURL(u *url.URL) bool {
 
 func resolveHLSPreselectURI(base *url.URL, ref string, allowRestricted, sessionKey bool) (string, error) {
 	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.ContainsRune(ref, '\\') {
+		return "", source.ErrHLSDisallowedURI
+	}
 	u, err := url.Parse(ref)
-	if err != nil || ref == "" {
+	if err != nil {
 		return "", source.ErrHLSDisallowedURI
 	}
 	if base != nil && u.Scheme == "" {

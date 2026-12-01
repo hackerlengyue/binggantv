@@ -349,7 +349,7 @@ function extractSite(root, route, requestMedia) {
       var url = mediaURL(raw, site.id === "ixigua");
       if (!url) { return; }
       if (suppressed) { excludeSiteURL(url); return; }
-      if (site.id === "cctv" && (mime === "application/vnd.apple.mpegurl" || pathExtension(urlPath(url)) === ".m3u8")) { hasManifest = true; }
+      if (site.id === "cctv" && (mime === "application/vnd.apple.mpegurl" || pathExtension(urlPath(url)) === "m3u8")) { hasManifest = true; }
       publish(url, mime, duration, quality, audio, source || "site.playurl", mediaID);
     }
     var duration = playbackDuration(obj, inherited);

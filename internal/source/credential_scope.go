@@ -642,6 +642,12 @@ type restrictedDialTransport struct {
 type selectedMediaProxyKey struct{}
 
 func (rt *restrictedDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || isRestrictedMediaHost(req.URL.Hostname()) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errRestrictedMediaDial
+	}
 	if rt.policy != nil {
 		proxy, err := rt.policy(req)
 		if err != nil {

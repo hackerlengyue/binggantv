@@ -1399,7 +1399,7 @@ var (
 	relayNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
 	relayNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
 	relaySixToFour      = netip.MustParsePrefix("2002::/16")
-	// relayTeredo is an IPv6 tunnel that carries the tunnel endpoint's IPv4 address;
+	// relayTeredo carries both the server and client IPv4 addresses;
 	// relayIPv4Compatible is the deprecated ::a.b.c.d form, which some stacks still
 	// route to the embedded IPv4 host.
 	relayTeredo         = netip.MustParsePrefix("2001:0000::/32")
@@ -1410,31 +1410,30 @@ var (
 	relayCGNAT = netip.MustParsePrefix("100.64.0.0/10")
 )
 
-// relayUnwrapTransitionAddr returns the IPv4 address an IPv6 transition address
-// carries, or addr unchanged when it carries none.
-func relayUnwrapTransitionAddr(addr netip.Addr) netip.Addr {
-	if !addr.IsValid() || addr.Is4() || addr.Is4In6() {
-		return addr
+// relayEmbeddedIPv4 returns the IPv4 endpoints carried by an IPv6 transition address.
+func relayEmbeddedIPv4(addr netip.Addr) [2]netip.Addr {
+	if !addr.Is6() || addr.Is4In6() {
+		return [2]netip.Addr{}
 	}
+	b := addr.As16()
 	switch {
 	case relayNAT64WellKnown.Contains(addr), relayIPv4Compatible.Contains(addr), relayIPv4Translated.Contains(addr):
-		b := addr.As16()
-		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})}
 	case relaySixToFour.Contains(addr):
-		b := addr.As16()
-		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
 	case relayTeredo.Contains(addr):
-		// The client's IPv4 address sits in bits 96-127, bitwise complemented.
-		b := addr.As16()
-		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+		return [2]netip.Addr{
+			netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}),
+			netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}),
+		}
 	}
-	return addr
+	return [2]netip.Addr{}
 }
 
 // isRelayRestrictedAddr reports whether addr is an internal destination: loopback,
 // RFC1918 / ULA, link-local, unspecified, multicast, carrier-grade NAT, or any other
-// non-global-unicast address. An IPv6 transition address is unwrapped first so an
-// embedded private IPv4 address cannot pass as a global unicast destination.
+// non-global-unicast address. It also checks the IPv4 endpoints carried by IPv6
+// transition addresses.
 func isRelayRestrictedAddr(addr netip.Addr) bool {
 	addr = addr.Unmap().WithZone("")
 	if !addr.IsValid() {
@@ -1446,20 +1445,12 @@ func isRelayRestrictedAddr(addr netip.Addr) bool {
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() || relayCGNAT.Contains(addr) || relayNAT64Local.Contains(addr) {
 		return true
 	}
-	if inner := relayUnwrapTransitionAddr(addr); inner != addr {
-		return isRelayRestrictedAddr(inner)
+	for _, inner := range relayEmbeddedIPv4(addr) {
+		if inner.IsValid() && isRelayRestrictedAddr(inner) {
+			return true
+		}
 	}
 	return false
-}
-
-// relayNormalizeHostName lowercases host and strips a bracketed IPv6 literal's
-// brackets and any trailing root dot.
-func relayNormalizeHostName(host string) string {
-	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
-	}
-	return strings.ToLower(host)
 }
 
 // relayParseHostIP parses host as an IP literal, including the legacy IPv4
@@ -1517,9 +1508,10 @@ func relayParseHostIP(host string) netip.Addr {
 // destination. It only judges the literal spelling: a name that resolves to an
 // internal address is caught after DNS by the dial guard.
 func isRelayRestrictedHost(host string) bool {
-	name := relayNormalizeHostName(host)
+	name := source.NormalizeMediaHost(host)
 	if name == "" {
-		return false
+		// A supplied hostname that failed normalization is restricted.
+		return host != ""
 	}
 	// RFC 6761 reserves localhost and every name under it for the loopback
 	// interface.
@@ -1555,7 +1547,7 @@ func relayRestrictedDialGuard(
 		}
 		literal, err := netip.ParseAddr(host)
 		if err != nil {
-			literal = relayParseHostIP(relayNormalizeHostName(host))
+			literal = relayParseHostIP(source.NormalizeMediaHost(host))
 		}
 		if literal.IsValid() {
 			return base(ctx, network, net.JoinHostPort(literal.String(), port))
@@ -1804,6 +1796,9 @@ type relayRedirectScope struct {
 // that changes origin drops the origin-scoped headers and Referer so the
 // initial provider's credentials are never replayed to the redirect target.
 func scopeRTSPRedirect(origURL, redir string, opts StreamOptions) relayRedirectScope {
+	if strings.ContainsRune(origURL, '\\') || strings.ContainsRune(redir, '\\') {
+		return relayRedirectScope{Refused: true}
+	}
 	scope := relayRedirectScope{URL: origURL, Headers: opts.Headers, Referer: opts.Referer}
 	orig, origErr := url.Parse(strings.TrimSpace(origURL))
 	target, targetErr := url.Parse(strings.TrimSpace(redir))
@@ -4172,10 +4167,10 @@ func checkPublicHLSAuthority(raw, previous string) (string, error) {
 		}
 	}
 	u, err := url.Parse(raw)
-	if err != nil || isRelayRestrictedHost(u.Hostname()) {
+	if err != nil || u.Hostname() == "" || u.Opaque != "" || isRelayRestrictedHost(u.Hostname()) {
 		return "", source.ErrHLSDisallowedURI
 	}
-	if u.Host != "" && u.Opaque == "" && u.Scheme != "" {
+	if u.Scheme != "" {
 		start := len(u.Scheme) + len("://")
 		if end := strings.IndexAny(raw[start:], "/?#"); end >= 0 {
 			return raw[:start+end], nil

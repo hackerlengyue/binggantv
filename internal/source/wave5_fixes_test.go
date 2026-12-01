@@ -16,6 +16,8 @@ package source
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -337,7 +339,16 @@ func TestBug164GuardClosesWidenedPool(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
-	base := &http.Client{Transport: &restrictedDialTransport{direct: wave5ShortTransport(time.Second)}}
+	// Exercise the widened connection pool using a public request origin and a
+	// local test listener.
+	direct := wave5ShortTransport(time.Second)
+	direct.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != "media.example:80" {
+			return nil, fmt.Errorf("unexpected dial: %s", addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	base := &http.Client{Transport: &restrictedDialTransport{direct: direct}}
 	got := HLSBlockingReloadClient(base)
 	t.Cleanup(got.CloseIdleConnections)
 
@@ -345,7 +356,7 @@ func TestBug164GuardClosesWidenedPool(t *testing.T) {
 		t.Helper()
 		var conn httptrace.GotConnInfo
 		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { conn = info }}
-		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, server.URL, nil)
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, "http://media.example", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

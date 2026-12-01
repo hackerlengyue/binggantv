@@ -1059,6 +1059,9 @@ func rewriteHLSURIAttributesErr(attrs string, rewrite func(string) (string, erro
 }
 
 func resolveHLSHTTPReference(baseURL *url.URL, raw string) (*url.URL, bool) {
+	if strings.ContainsRune(raw, '\\') {
+		return nil, false
+	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return nil, false

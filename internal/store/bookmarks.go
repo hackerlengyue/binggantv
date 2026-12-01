@@ -93,11 +93,11 @@ func sanitizeBookmarkPosition(v float64) float64 {
 // pages and backups, so anything else (data:, javascript:, file:) is dropped rather than stored.
 func normalizeBookmarkIconURL(raw string) string {
 	cleaned := strings.TrimSpace(stripControlBytes(raw))
-	if cleaned == "" {
+	if cleaned == "" || strings.ContainsRune(cleaned, '\\') {
 		return ""
 	}
 	u, err := url.Parse(cleaned)
-	if err != nil {
+	if err != nil || u.User != nil {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)

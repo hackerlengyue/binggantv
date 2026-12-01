@@ -866,7 +866,7 @@ func TestSecFix18MetadataHostParity(t *testing.T) {
 	}{
 		{"100.100.100.200", tierPrivate},      // CGNAT 100.64.0.0/10
 		{"100.100.100.199", tierPrivate},      // still CGNAT
-		{"[fd00:ec2::254]", tierPrivate},      // AWS ULA
+		{"[fd00:ec2::254]", tierLinkLocal},    // AWS IPv6 metadata
 		{"[64:ff9b::6464:64c8]", tierPrivate}, // NAT64 of 100.100.100.200
 		{"[2002:6464:64c8::]", tierPrivate},   // 6to4 of 100.100.100.200
 		{"239.255.0.1", tierLinkLocal},        // IPv4 multicast

@@ -20,10 +20,12 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/egoist/mygo/netproxy"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -575,18 +577,38 @@ func systemNoProxyEnv(env []string) (rules string, found bool) {
 
 func isLoopbackHost(host string) bool {
 	host = normalizeHostName(host)
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return true
-	}
-	return parseHostIP(host).IsLoopback()
+	return isLoopbackName(host) || parseHostIP(host).IsLoopback()
+}
+
+func isLoopbackName(name string) bool {
+	return name == "" || name == "localhost" || strings.HasSuffix(name, ".localhost")
 }
 
 func normalizeHostName(host string) string {
-	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
+	return NormalizeMediaHost(host)
+}
+
+// NormalizeMediaHost canonicalizes a hostname for comparisons by media destination guards.
+// An invalid IDNA name becomes empty so callers can reject it.
+func NormalizeMediaHost(host string) string {
+	host = strings.TrimSpace(host)
+	if bracketed := strings.TrimSuffix(host, "."); strings.HasPrefix(bracketed, "[") && strings.HasSuffix(bracketed, "]") {
+		host = bracketed[1 : len(bracketed)-1]
 	}
-	return strings.ToLower(host)
+	if strings.ContainsRune(host, ':') {
+		// A zone is an interface name, outside the scope of DNS IDNA processing.
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+			return strings.ToLower(host)
+		}
+	}
+	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return ""
+		}
+		host = ascii
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
 }
 
 // parseHostIP also recognizes legacy IPv4 spellings accepted by native resolvers.
@@ -646,7 +668,7 @@ var (
 	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96")
 	// sixToFourNAT64 embeds an IPv4 address in bits 16-47 (RFC 3056).
 	sixToFourNAT64 = netip.MustParsePrefix("2002::/16")
-	// teredoNAT64 embeds the client's IPv4 address inverted in the last 32 bits (RFC 4380).
+	// Teredo carries both the server and the inverted client IPv4 address (RFC 4380).
 	teredoNAT64 = netip.MustParsePrefix("2001::/32")
 )
 
@@ -662,22 +684,24 @@ var cloudMetadataHostNames = map[string]struct{}{
 	"instance-data.ec2.internal": {},
 }
 
-// embeddedMediaIPv4 returns the IPv4 host carried by a transition address with a fixed layout.
-func embeddedMediaIPv4(addr netip.Addr) (netip.Addr, bool) {
+// embeddedMediaIPv4 returns the IPv4 endpoints carried by a transition address.
+func embeddedMediaIPv4(addr netip.Addr) [2]netip.Addr {
 	if !addr.Is6() || addr.Is4In6() {
-		return netip.Addr{}, false
+		return [2]netip.Addr{}
 	}
 	b := addr.As16()
 	switch {
 	case nat64WellKnownNAT64.Contains(addr), ipv4Compatible.Contains(addr), ipv4Translated.Contains(addr):
-		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})}
 	case sixToFourNAT64.Contains(addr):
-		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
 	case teredoNAT64.Contains(addr):
-		// Teredo stores the client's IPv4 inverted.
-		return netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}), true
+		return [2]netip.Addr{
+			netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}),
+			netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}),
+		}
 	}
-	return netip.Addr{}, false
+	return [2]netip.Addr{}
 }
 
 // isRestrictedMediaAddr reports whether addr reaches a host the media proxy must not
@@ -694,17 +718,19 @@ func isRestrictedMediaAddr(addr netip.Addr) bool {
 		carrierGradeNAT.Contains(addr) || nat64LocalUse.Contains(addr) {
 		return true
 	}
-	if embedded, ok := embeddedMediaIPv4(addr); ok {
-		return isRestrictedMediaAddr(embedded)
+	for _, embedded := range embeddedMediaIPv4(addr) {
+		if embedded.IsValid() && isRestrictedMediaAddr(embedded) {
+			return true
+		}
 	}
 	return false
 }
 
 func isRestrictedMediaHost(host string) bool {
-	if isLoopbackHost(host) {
+	name := normalizeHostName(host)
+	if isLoopbackName(name) {
 		return true
 	}
-	name := normalizeHostName(host)
 	if _, metadata := cloudMetadataHostNames[name]; metadata {
 		return true
 	}
