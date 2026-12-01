@@ -9851,8 +9851,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 										a.stopPlayerSubtitles()
 									}
 									if a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0 {
-										for i, trk := range a.player.metrics.SubtitleTracks {
-											if m.Item(trk.DisplayName(tr("内嵌字幕"))).Checked(a.player.subtitleMode == 1 && a.player.subTrackIdx == i).Chosen() {
+										lang := i18n.ResolveLanguage(a.settings.language)
+										labels := subtitleTrackMenuLabels(lang, a.player.metrics.SubtitleTracks, tr("内嵌字幕"))
+										for i, label := range labels {
+											if m.Item(label).Checked(a.player.subtitleMode == 1 && a.player.subTrackIdx == i).Chosen() {
 												a.player.subtitleMode = 1
 												a.player.subTrackIdx = i
 												a.stopPlayerSubtitles()
@@ -10405,6 +10407,41 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			})
 		}
 	})
+}
+
+func subtitleTrackMenuLabels(lang i18n.Lang, tracks []player.TrackItem, fallback string) []string {
+	labels := make([]string, len(tracks))
+	counts := make(map[string]int, len(tracks))
+	for i, track := range tracks {
+		rawLanguage := strings.TrimSpace(track.Language)
+		languageLabel := audioLanguageDisplayName(rawLanguage, lang)
+		title := strings.TrimSpace(track.Title)
+		if languageLabel != "" && strings.EqualFold(title, rawLanguage) {
+			title = ""
+		}
+		var parts []string
+		if title != "" {
+			parts = append(parts, title)
+		}
+		if languageLabel != "" && !strings.EqualFold(languageLabel, title) {
+			parts = append(parts, languageLabel)
+		}
+		if codec := strings.ToUpper(strings.TrimSpace(track.Codec)); codec != "" {
+			parts = append(parts, codec)
+		}
+		if len(parts) == 0 {
+			labels[i] = fmt.Sprintf("%s #%d", fallback, track.Index+1)
+		} else {
+			labels[i] = strings.Join(parts, " · ")
+		}
+		counts[labels[i]]++
+	}
+	for i, label := range labels {
+		if counts[label] > 1 {
+			labels[i] = fmt.Sprintf("%s #%d", label, i+1)
+		}
+	}
+	return labels
 }
 
 func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, body func()) {

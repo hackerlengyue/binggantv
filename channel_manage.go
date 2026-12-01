@@ -4075,7 +4075,7 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 		cfg.BanCategoryList = next
 	}
 	a.bumpConfigRev(cfg.ID)
-	if a.selectedFilter == cat && slices.Contains(next, cat) {
+	if a.activeConfigID == cfg.ID && a.selectedFilter == cat && slices.Contains(next, cat) {
 		a.selectedFilter = ""
 	}
 	a.invalidateOtherWindows()
@@ -4207,7 +4207,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 		cfg.BanCategoryList = next
 	}
 	a.bumpConfigRev(cfg.ID)
-	if banAll {
+	if a.activeConfigID == cfg.ID && banAll {
 		a.selectedFilter = ""
 	}
 	a.invalidateOtherWindows()

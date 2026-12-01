@@ -53,6 +53,7 @@ public class AudioRendererPlayer: AudioOutput {
     private var isPlaying = false
     private var needsAnchor = true
     private var pendingFrame: AudioFrame?
+    private var retryWorkItem: DispatchWorkItem?
 
     public required init() {
         synchronizer.addRenderer(renderer)
@@ -93,6 +94,7 @@ public class AudioRendererPlayer: AudioOutput {
     public func pause() {
         serializationQueue.sync {
             isPlaying = false
+            cancelRetry()
             synchronizer.rate = 0
             renderer.stopRequestingMediaData()
             removePeriodicTimeObserver()
@@ -107,6 +109,7 @@ public class AudioRendererPlayer: AudioOutput {
     }
 
     deinit {
+        cancelRetry()
         // The synchronizer delivers to a `[weak self]` block, but an observer
         // left registered after deallocation still keeps its queue alive.
         removePeriodicTimeObserver()
@@ -115,18 +118,40 @@ public class AudioRendererPlayer: AudioOutput {
 
     public func flush() {
         serializationQueue.sync {
+            cancelRetry()
             synchronizer.rate = 0
             pendingFrame = nil
             needsAnchor = true
             renderer.flush()
+            scheduleRetry()
         }
+    }
+
+    private func scheduleRetry() {
+        guard isPlaying, retryWorkItem == nil else { return }
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryWorkItem = nil
+            self.request()
+        }
+        retryWorkItem = retry
+        serializationQueue.asyncAfter(deadline: .now() + .milliseconds(15), execute: retry)
+    }
+
+    private func cancelRetry() {
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
     }
 
     private func request() {
         while renderer.isReadyForMoreMediaData, isPlaying {
             let first = pendingFrame ?? source?.getAudioOutputRender()
             pendingFrame = nil
-            guard let first else { break }
+            guard let first else {
+                // The renderer can stay ready while the decoder refills without sending another callback.
+                scheduleRetry()
+                return
+            }
             guard first.numberOfSamples > 0 else { continue }
             var frames = [first]
             let samplesPerBatch = Int(exactly: (first.sampleRate / 20).rounded(.down)) ?? 0
@@ -148,6 +173,7 @@ public class AudioRendererPlayer: AudioOutput {
                 let channelCount = frame.channelCount
                 renderer.audioTimePitchAlgorithm = channelCount > 2 ? .spectral : .timeDomain
                 renderer.enqueue(sampleBuffer)
+                cancelRetry()
                 if needsAnchor {
                     // Wait for a real sample before starting the clock. Live inputs can begin at any PTS.
                     needsAnchor = false

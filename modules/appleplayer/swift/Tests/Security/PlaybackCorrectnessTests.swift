@@ -404,6 +404,8 @@ private final class RendererSource: OutputRenderSourceDelegate {
     private var requests = 0
 
     func provide(_ frames: [AudioFrame]) { lock.withLock { self.frames.append(contentsOf: frames) } }
+    func discardFrames() { lock.withLock { frames.removeAll() } }
+
     func takeReportedTimes() -> [CMTime] {
         lock.withLock {
             let reported = times
@@ -424,6 +426,53 @@ private final class RendererSource: OutputRenderSourceDelegate {
     func setAudio(time: CMTime, position _: Int64) { lock.withLock { times.append(time) } }
     func getVideoOutputRender(force _: Bool) -> VideoVTBFrame? { nil }
     func setVideo(time _: CMTime, position _: Int64) {}
+}
+
+private func rendererFrame(at timestamp: Int64, samples: UInt32, format: AVAudioFormat) -> AudioFrame {
+    let size = Int(samples) * Int(format.streamDescription.pointee.mBytesPerFrame)
+    let frame = AudioFrame(dataSize: size, audioFormat: format)
+    frame.data.first??.initialize(repeating: 0, count: size)
+    frame.timebase = Timebase(num: 1, den: 1_000)
+    frame.timestamp = timestamp
+    frame.duration = Int64(Double(samples) * 1_000 / format.sampleRate)
+    frame.numberOfSamples = samples
+    return frame
+}
+
+@MainActor
+struct Wave10PlaybackRegressionTests {
+    @Test func rendererResumesAfterLiveAudioTrackFlush() async throws {
+        let renderer = AudioRendererPlayer()
+        let source = RendererSource()
+        renderer.renderSource = source
+        defer { renderer.pause() }
+        let firstFormat = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                                    channels: 1, interleaved: true))
+        let secondFormat = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                                     channels: 1, interleaved: true))
+        source.provide([rendererFrame(at: 3_000, samples: 800, format: firstFormat)])
+        renderer.play()
+        try await eventually { source.takeReportedTimes().contains { $0.seconds == 3 } }
+        try await eventually { renderer.renderer.status == .rendering }
+
+        source.discardFrames()
+        let requestsBeforeFlush = source.requestCount
+        renderer.flush()
+        try await eventually { source.requestCount > requestsBeforeFlush }
+        // Model an already-ready renderer that never sends another readiness notification.
+        renderer.renderer.stopRequestingMediaData()
+        try await Task.sleep(for: .milliseconds(45))
+        _ = source.takeReportedTimes()
+        source.provide([rendererFrame(at: 9_000, samples: 4_800, format: secondFormat)])
+
+        // The new anchor is reported on enqueue. A later timestamp proves the clock is running again.
+        var resumedTimes = [CMTime]()
+        try await eventually {
+            resumedTimes.append(contentsOf: source.takeReportedTimes())
+            return resumedTimes.contains { $0.seconds > 9 } && renderer.renderer.status == .rendering
+        }
+        #expect(resumedTimes.first?.seconds == 9)
+    }
 }
 
 @MainActor
@@ -575,18 +624,8 @@ struct Wave7PlaybackRegressionTests {
                                                     channels: 1, interleaved: true))
         let secondFormat = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
                                                      channels: 1, interleaved: true))
-        func frame(at timestamp: Int64, samples: UInt32, format: AVAudioFormat) -> AudioFrame {
-            let size = Int(samples) * Int(format.streamDescription.pointee.mBytesPerFrame)
-            let frame = AudioFrame(dataSize: size, audioFormat: format)
-            frame.data.first??.initialize(repeating: 0, count: size)
-            frame.timebase = Timebase(num: 1, den: 1_000)
-            frame.timestamp = timestamp
-            frame.duration = Int64(Double(samples) * 1_000 / format.sampleRate)
-            frame.numberOfSamples = samples
-            return frame
-        }
 
-        source.provide([frame(at: 3_000, samples: 800, format: firstFormat)])
+        source.provide([rendererFrame(at: 3_000, samples: 800, format: firstFormat)])
         renderer.play()
         var firstTime: CMTime?
         try await eventually {
@@ -604,9 +643,9 @@ struct Wave7PlaybackRegressionTests {
         #expect(source.takeReportedTimes().isEmpty)
 
         source.provide([
-            frame(at: 9_000, samples: 100, format: firstFormat),
-            frame(at: 9_006, samples: 0, format: firstFormat),
-            frame(at: 9_007, samples: 2_400, format: secondFormat),
+            rendererFrame(at: 9_000, samples: 100, format: firstFormat),
+            rendererFrame(at: 9_006, samples: 0, format: firstFormat),
+            rendererFrame(at: 9_007, samples: 2_400, format: secondFormat),
         ])
         var resumedTime: CMTime?
         try await eventually {
