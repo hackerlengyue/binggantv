@@ -126,9 +126,20 @@ function Invoke-CommandStep {
 }
 
 function Write-Sha256([string]$FilePath) {
-    $hash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $line = "{0}  {1}`n" -f $hash, (Split-Path -Leaf $FilePath)
-    $checksumPath = "$FilePath.sha256"
+    $full = Resolve-InputPath $FilePath
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($full)
+        try {
+            $hash = [System.BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    $line = "{0}  {1}`n" -f $hash, [System.IO.Path]::GetFileName($full)
+    $checksumPath = "$full.sha256"
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($checksumPath, $line, $utf8)
     Write-Host "SHA256: $line".TrimEnd()
