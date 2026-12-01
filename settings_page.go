@@ -4653,7 +4653,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 				ui.Text(c, tr("跨平台原生桌面 IPTV 播放器")).FontSize(12.5).TextColor(tk.TextSecondary)
 			})
 			ui.Row(c).Wrap().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Margin(2, 0, 0, 0).Children(func() {
-				lobeTag(c, "v0.1.1", display.TagInfo, display.TagFilled)
+				lobeTag(c, "v0.1.2", display.TagInfo, display.TagFilled)
 			})
 		})
 	})
@@ -4685,7 +4685,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 					ffmpegState = "available"
 				}
 				diag := fmt.Sprintf(
-					"饼干TV (Cookie TV / binggantv) v0.1.1\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
+					"饼干TV (Cookie TV / binggantv) v0.1.2\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
 					runtime.GOOS, runtime.GOARCH, runtime.Version(),
 					aboutEngineLabel(), a.settings.defaultPlayer,
 					ffmpegState, a.settings.language, a.settings.appearance,
@@ -4746,7 +4746,7 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 				})
 				layout.ScrollArea(c.Key("updatelog-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Gap(8).Padding(0, 2, 4, 2).Children(func() {
-						ui.Text(c, tr("饼干TV")+" 0.1.1").FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
+						ui.Text(c, tr("饼干TV")+" 0.1.2").FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
 						for _, line := range []string{
 							"• 全新原生桌面界面，支持 13 种语言",
 							"• AI 实时字幕：语音识别、翻译与标点恢复",

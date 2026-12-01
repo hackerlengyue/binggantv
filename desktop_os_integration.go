@@ -17,7 +17,7 @@ import (
 
 const (
 	desktopAppName      = "饼干TV"
-	desktopAppVersion   = "0.1.1"
+	desktopAppVersion   = "0.1.2"
 	desktopAppCopyright = "© binggantv"
 )
 
