@@ -1875,19 +1875,34 @@ func (s *Store) DeleteFavorites(keys []string) (int, error) {
 // ToggleFavorite atomically adds or removes a channel snapshot from favorites.
 // Returns true if now favorited, false if removed.
 func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
-	cp := ch.Clone()
-	rawKey := strings.TrimSpace(cp[model.KeyChannelKey])
+	cp, key := canonicalFavoriteChannel(ch)
+	rawKey := strings.TrimSpace(ch[model.KeyChannelKey])
 	if cp.FusionIdentity() != "" || cp.RequestHeaderIdentity() != "" {
 		rawKey = ""
 	}
-	key := cp.RecomputeKey()
-	cp[model.KeyEntryID] = key
 
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+
+	// ListFavorites exposes the persisted row key as the entry ID. Catalog
+	// channels use that field too, so confirm the snapshot before trusting it.
+	if entryID := ch[model.KeyEntryID]; entryID != "" {
+		var data string
+		err := tx.QueryRow(`SELECT channel_json FROM favorites WHERE key = ?`, entryID).Scan(&data)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		var stored model.Channel
+		if err == nil && json.Unmarshal([]byte(data), &stored) == nil && stored != nil {
+			snapshot, _ := canonicalFavoriteChannel(stored)
+			if favoriteChannelsEqual(snapshot, cp) {
+				key, rawKey = entryID, entryID
+			}
+		}
+	}
 
 	// Both candidate keys are indexed. Delete them in one statement and look
 	// for unmigrated snapshots only when neither key matched.

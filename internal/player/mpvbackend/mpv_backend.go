@@ -48,9 +48,10 @@ type Backend struct {
 	// openMu serializes Open with controls and event handling. Events stay
 	// queued until loadfile returns the new playlist entry ID. When nested,
 	// acquire openMu before apiMu or mu, and apiMu before mu.
-	openMu                sync.Mutex
-	activePlaylistEntries []playlistEntryRange
-	loadFileWithEntryID   func(handle uintptr, url string) (id int64, rc int32)
+	openMu                    sync.Mutex
+	activePlaylistEntries     []playlistEntryRange
+	awaitingCurrentFileLoaded bool // START_FILE matched this load; guarded by openMu
+	loadFileWithEntryID       func(handle uintptr, url string) (id int64, rc int32)
 
 	mu            sync.Mutex
 	snapshot      player.BackendSnapshot
@@ -328,6 +329,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	}
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
+	b.awaitingCurrentFileLoaded = false
 	b.mu.Lock()
 	b.lastReq = req
 	b.lastError = ""
@@ -398,6 +400,7 @@ func (b *Backend) Stop() {
 	defer b.openMu.Unlock()
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
+	b.awaitingCurrentFileLoaded = false
 	b.mu.Lock()
 	b.stopped = true
 	b.loadSubmitted = false

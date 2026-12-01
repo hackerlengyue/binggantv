@@ -52,6 +52,7 @@ var (
 )
 
 const (
+	mpvEventIDStartFile      = 6
 	mpvFormatInt64           = 4
 	mpvFormatNodeMap         = 8
 	mpvEndFileReasonRedirect = 5
@@ -159,6 +160,12 @@ func (r playlistEntryRange) contains(id int64) bool {
 	return id >= r.first && id-r.first < r.count
 }
 
+func (b *Backend) ownsPlaylistEntry(id int64) bool {
+	return slices.ContainsFunc(b.activePlaylistEntries, func(entries playlistEntryRange) bool {
+		return entries.contains(id)
+	})
+}
+
 // redirectPlaylistEntry tracks the inserted entries and retires the redirected
 // entry. Ranges stay sorted and disjoint so adjacent IDs take one slot.
 func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) {
@@ -232,16 +239,28 @@ func (b *Backend) drainEvents() bool {
 			return false
 		case mpvEventIDPropertyChange:
 			b.metadata.dirty |= event.replyUserdata & allMetadata
-		case mpvEventIDQueueOverflow, mpvEventIDFileLoaded:
+		case mpvEventIDStartFile:
+			// mpv_event_start_file contains one int64_t playlist_entry_id.
+			b.awaitingCurrentFileLoaded = event.data != nil && b.ownsPlaylistEntry(*(*int64)(event.data))
+		case mpvEventIDFileLoaded:
+			b.metadata.dirty = allMetadata
+			if b.awaitingCurrentFileLoaded {
+				b.mu.Lock()
+				b.lastError = ""
+				b.endedEOF = false
+				b.mu.Unlock()
+			}
+			b.awaitingCurrentFileLoaded = false
+		case mpvEventIDQueueOverflow:
+			b.awaitingCurrentFileLoaded = false
 			b.metadata.dirty = allMetadata
 		case mpvEventIDEndFile:
+			b.awaitingCurrentFileLoaded = false
 			if event.data == nil || len(b.activePlaylistEntries) == 0 {
 				continue
 			}
 			end := (*mpvEventEndFile)(event.data)
-			if !slices.ContainsFunc(b.activePlaylistEntries, func(entries playlistEntryRange) bool {
-				return entries.contains(end.playlistEntryID)
-			}) {
+			if !b.ownsPlaylistEntry(end.playlistEntryID) {
 				continue
 			}
 			switch end.reason {

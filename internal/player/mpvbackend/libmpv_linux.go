@@ -114,15 +114,11 @@ func validateLinuxLibMPVOverride(raw string) (string, error) {
 	return override, nil
 }
 
-// openLibMPV tries an explicitly configured copy first (AppImage, distro
+// openLibMPVWith tries an explicitly configured copy first (AppImage, distro
 // bundles), then the copies shipped next to the executable, and finally the
 // system sonames through the dynamic loader, which also honours
 // LD_LIBRARY_PATH. An invalid override stops discovery before opening a library.
-func openLibMPV() (uintptr, string, error) {
-	return openLibMPVWith(purego.Dlopen)
-}
-
-func openLibMPVWith(dlopen func(string, int) (uintptr, error)) (uintptr, string, error) {
+func openLibMPVWith(openCandidate func(string, int) (uintptr, error)) (uintptr, string, error) {
 	var candidates []string
 	for _, env := range libMPVOverrideEnv {
 		raw := os.Getenv(env)
@@ -152,20 +148,20 @@ func openLibMPVWith(dlopen func(string, int) (uintptr, error)) (uintptr, string,
 		"libmpv.so",
 	)
 
-	var lastErr error
+	var failures []error
 	seen := make(map[string]bool, len(candidates))
 	for _, path := range candidates {
 		if path == "" || seen[path] {
 			continue
 		}
 		seen[path] = true
-		handle, err := dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		handle, err := openCandidate(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err == nil && handle != 0 {
 			return handle, path, nil
 		}
-		lastErr = err
+		failures = append(failures, fmt.Errorf("%s: %w", path, err))
 	}
-	return 0, "", lastErr
+	return 0, "", errors.Join(failures...)
 }
 
 func loadMPV() (*mpvLib, error) {
@@ -174,25 +170,42 @@ func loadMPV() (*mpvLib, error) {
 		// locale before the library is even loaded, so its own constructors and
 		// the create call below both see it.
 		ensureCLocaleNumeric()
-		handle, path, dlErr := openLibMPV()
-		if handle == 0 {
-			loadErr = errors.Join(errors.ErrUnsupported, fmt.Errorf("libmpv not found: %v", dlErr))
-			return
-		}
-		lib := &mpvLib{}
-		if err := bindRequiredLibFuncs(handle, lib); err != nil {
-			_ = purego.Dlclose(handle)
-			loadErr = fmt.Errorf("%w: %s: %v", errors.ErrUnsupported, path, err)
-			return
-		}
-		bindOptionalLibFunc(&lib.waitEvent, handle, "mpv_wait_event")
-		bindOptionalLibFunc(&lib.observeProperty, handle, "mpv_observe_property")
-		bindOptionalLibFunc(&lib.commandRet, handle, "mpv_command_ret")
-		bindOptionalLibFunc(&lib.freeNodeContents, handle, "mpv_free_node_contents")
-		bindOptionalLibFunc(&lib.errorString, handle, "mpv_error_string")
-		loaded = lib
+		loaded, loadErr = loadLinuxMPV(purego.Dlopen, bindLinuxMPV, purego.Dlclose)
 	})
 	return loaded, loadErr
+}
+
+func loadLinuxMPV(dlopen func(string, int) (uintptr, error), bind func(uintptr, *mpvLib) error, dlclose func(uintptr) error) (*mpvLib, error) {
+	var lib *mpvLib
+	_, _, err := openLibMPVWith(func(path string, flags int) (uintptr, error) {
+		handle, err := dlopen(path, flags)
+		if err != nil {
+			return 0, err
+		}
+		candidate := &mpvLib{}
+		if err := bind(handle, candidate); err != nil {
+			_ = dlclose(handle)
+			return 0, err
+		}
+		lib = candidate
+		return handle, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: no usable libmpv: %w", errors.ErrUnsupported, err)
+	}
+	return lib, nil
+}
+
+func bindLinuxMPV(handle uintptr, lib *mpvLib) error {
+	if err := bindRequiredLibFuncs(handle, lib); err != nil {
+		return err
+	}
+	bindOptionalLibFunc(&lib.waitEvent, handle, "mpv_wait_event")
+	bindOptionalLibFunc(&lib.observeProperty, handle, "mpv_observe_property")
+	bindOptionalLibFunc(&lib.commandRet, handle, "mpv_command_ret")
+	bindOptionalLibFunc(&lib.freeNodeContents, handle, "mpv_free_node_contents")
+	bindOptionalLibFunc(&lib.errorString, handle, "mpv_error_string")
+	return nil
 }
 
 func bindRequiredLibFuncs(handle uintptr, lib *mpvLib) (err error) {
