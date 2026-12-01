@@ -381,7 +381,7 @@ func lobeModal(c *ui.Context, open *bool, fn func()) ui.Element {
 	}
 	tk := lobeTokens(c)
 	m := ui.Modal(c, open, fn)
-	if *open {
+	if *open || m.Dismissed() {
 		m.Background(tk.BgElevated).Border(1, tk.Border).Radius(tk.BorderRadiusLG).Padding(18, 20)
 	}
 	return m
