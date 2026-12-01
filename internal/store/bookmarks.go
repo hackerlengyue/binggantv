@@ -23,6 +23,8 @@ const bookmarksPositionStep = 1000.0
 // ErrBookmarkLimitReached is returned when adding a new active bookmark would exceed MaxBrowserBookmarks.
 var ErrBookmarkLimitReached = errors.New("网页书签数量已达上限（100 个）")
 
+var errBookmarkStoreClosed = errors.New("store is closed")
+
 // initBookmarksTable creates the browser_bookmarks table. It is called from initExtraTables so
 // both new and upgraded databases get the table before any bookmark query runs.
 func initBookmarksTable(tx *sql.Tx) error {
@@ -161,6 +163,9 @@ const selectBrowserBookmarkColumns = `record_id, title, url, icon_url, position,
 
 // ListBrowserBookmarks returns active bookmarks ordered by Position ASC, ModifiedAt DESC.
 func (s *Store) ListBrowserBookmarks() ([]model.BrowserBookmark, error) {
+	if s == nil || s.db == nil {
+		return nil, errBookmarkStoreClosed
+	}
 	rows, err := s.db.Query(
 		`SELECT ` + selectBrowserBookmarkColumns + ` FROM browser_bookmarks
 		 WHERE is_removed = 0
@@ -213,6 +218,9 @@ func listBrowserBookmarksQuery(q sqlQueryer) ([]model.BrowserBookmark, error) {
 // rather than creating a second tile. Adding a new active bookmark past MaxBrowserBookmarks
 // fails with ErrBookmarkLimitReached; updating an existing record never does.
 func (s *Store) UpsertBrowserBookmark(b model.BrowserBookmark) (model.BrowserBookmark, error) {
+	if s == nil || s.db == nil {
+		return model.BrowserBookmark{}, errBookmarkStoreClosed
+	}
 	normalizedURL, err := model.ValidateBookmarkURL(b.URL)
 	if err != nil {
 		return model.BrowserBookmark{}, err
@@ -224,7 +232,8 @@ func (s *Store) UpsertBrowserBookmark(b model.BrowserBookmark) (model.BrowserBoo
 		b.Title = bookmarkDefaultTitle(normalizedURL)
 	}
 	b.IconURL = normalizeBookmarkIconURL(b.IconURL)
-	if b.ModifiedAt.IsZero() {
+	useCurrentTime := b.ModifiedAt.IsZero()
+	if useCurrentTime {
 		b.ModifiedAt = time.Now()
 	}
 	b.ModifiedAt = time.Unix(b.ModifiedAt.Unix(), 0)
@@ -256,7 +265,8 @@ func (s *Store) UpsertBrowserBookmark(b model.BrowserBookmark) (model.BrowserBoo
 	if existingByURL != "" {
 		if targetID != "" && targetID != existingByURL {
 			if _, err := tx.Exec(
-				`UPDATE browser_bookmarks SET is_removed = 1, modified_at = ? WHERE record_id = ? AND is_removed = 0`,
+				`UPDATE browser_bookmarks SET is_removed = 1, modified_at = MAX(modified_at, ?)
+				 WHERE record_id = ? AND is_removed = 0`,
 				b.ModifiedAt.Unix(), targetID,
 			); err != nil {
 				return model.BrowserBookmark{}, err
@@ -280,10 +290,14 @@ func (s *Store) UpsertBrowserBookmark(b model.BrowserBookmark) (model.BrowserBoo
 	if exists {
 		var removed int
 		var posRaw any
+		var modifiedUnix int64
 		if err := tx.QueryRow(
-			`SELECT is_removed, position FROM browser_bookmarks WHERE record_id = ?`, targetID,
-		).Scan(&removed, &posRaw); err != nil {
+			`SELECT is_removed, position, modified_at FROM browser_bookmarks WHERE record_id = ?`, targetID,
+		).Scan(&removed, &posRaw, &modifiedUnix); err != nil {
 			return model.BrowserBookmark{}, err
+		}
+		if useCurrentTime && b.ModifiedAt.Unix() <= modifiedUnix {
+			b.ModifiedAt = time.Unix(modifiedUnix+1, 0)
 		}
 		wasRemoved = removed != 0
 		if position == 0 {
@@ -346,12 +360,16 @@ func (s *Store) UpsertBrowserBookmark(b model.BrowserBookmark) (model.BrowserBoo
 
 // RemoveBrowserBookmark soft-deletes one bookmark (is_removed=1) so the tombstone survives a sync.
 func (s *Store) RemoveBrowserBookmark(recordID string) error {
+	if s == nil || s.db == nil {
+		return errBookmarkStoreClosed
+	}
 	id := strings.TrimSpace(recordID)
 	if id == "" {
 		return errors.New("书签 ID 不能为空")
 	}
 	res, err := s.db.Exec(
-		`UPDATE browser_bookmarks SET is_removed = 1, modified_at = ? WHERE record_id = ? AND is_removed = 0`,
+		`UPDATE browser_bookmarks SET is_removed = 1, modified_at = MAX(modified_at, ?)
+		 WHERE record_id = ? AND is_removed = 0`,
 		time.Now().Unix(), id,
 	)
 	if err != nil {
@@ -369,12 +387,16 @@ func (s *Store) RemoveBrowserBookmark(recordID string) error {
 
 // RemoveBrowserBookmarkByURL soft-deletes the active bookmark for rawURL, if any.
 func (s *Store) RemoveBrowserBookmarkByURL(rawURL string) error {
+	if s == nil || s.db == nil {
+		return errBookmarkStoreClosed
+	}
 	normalizedURL, err := model.ValidateBookmarkURL(rawURL)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.Exec(
-		`UPDATE browser_bookmarks SET is_removed = 1, modified_at = ? WHERE url = ? AND is_removed = 0`,
+		`UPDATE browser_bookmarks SET is_removed = 1, modified_at = MAX(modified_at, ?)
+		 WHERE url = ? AND is_removed = 0`,
 		time.Now().Unix(), normalizedURL,
 	)
 	return err
@@ -383,6 +405,9 @@ func (s *Store) RemoveBrowserBookmarkByURL(rawURL string) error {
 // ReorderBrowserBookmarks assigns positions 1000, 2000, … in the given order. Blank and
 // duplicate IDs are ignored, and removed records keep their stored position untouched.
 func (s *Store) ReorderBrowserBookmarks(recordIDs []string) error {
+	if s == nil || s.db == nil {
+		return errBookmarkStoreClosed
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -391,6 +416,8 @@ func (s *Store) ReorderBrowserBookmarks(recordIDs []string) error {
 
 	seen := make(map[string]struct{}, len(recordIDs))
 	position := 0.0
+	now := time.Now().Unix()
+	// A stale backup wins ties, and timestamps are stored at second precision.
 	for _, raw := range recordIDs {
 		id := strings.TrimSpace(raw)
 		if id == "" {
@@ -402,8 +429,9 @@ func (s *Store) ReorderBrowserBookmarks(recordIDs []string) error {
 		seen[id] = struct{}{}
 		position += bookmarksPositionStep
 		if _, err := tx.Exec(
-			`UPDATE browser_bookmarks SET position = ? WHERE record_id = ? AND is_removed = 0`,
-			position, id,
+			`UPDATE browser_bookmarks SET position = ?, modified_at = MAX(modified_at + 1, ?)
+			 WHERE record_id = ? AND is_removed = 0`,
+			position, now, id,
 		); err != nil {
 			return err
 		}
@@ -413,6 +441,9 @@ func (s *Store) ReorderBrowserBookmarks(recordIDs []string) error {
 
 // IsBookmarkedURL reports whether rawURL is currently saved as an active bookmark.
 func (s *Store) IsBookmarkedURL(rawURL string) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errBookmarkStoreClosed
+	}
 	normalizedURL, err := model.ValidateBookmarkURL(rawURL)
 	if err != nil {
 		return false, err

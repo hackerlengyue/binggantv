@@ -22,6 +22,7 @@ import (
 	"unicode"
 
 	"github.com/MoeForge/moego/json"
+	"golang.org/x/net/http/httpguts"
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -1443,7 +1444,7 @@ func validateBackupSettingField(token jsontext.Token, rule backupSettingField, f
 			return fmt.Errorf("备份设置 %s 必须是有效的本地文件路径", field)
 		}
 	case backupText:
-		if hasPathTraversal(value) || isBackupLocalPath(value) || hasForbiddenURLScheme(value) {
+		if _, isFilePath := model.LocalFileURL(value, nil); hasPathTraversal(value) || isFilePath || hasForbiddenURLScheme(value) {
 			return fmt.Errorf("备份设置 %s 包含不支持的路径", field)
 		}
 	}
@@ -1543,8 +1544,13 @@ func isBackupLocalPath(raw string) bool {
 	if strings.EqualFold(raw[:min(5, len(raw))], "file:") || hasPathTraversal(raw) {
 		return false
 	}
-	_, ok := model.LocalFileURL(raw, nil)
-	return ok
+	u, ok := model.LocalFileURL(raw, nil)
+	return ok && isBackupLocalFileHost(u.Host)
+}
+
+func isBackupLocalFileHost(host string) bool {
+	return host == "" || strings.EqualFold(host, "localhost") ||
+		(!strings.ContainsAny(host, ".:") && net.ParseIP(host) == nil)
 }
 
 func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {
@@ -1745,6 +1751,16 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
 				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
 			}
+		case model.ConfigTypeLocal, model.ConfigTypeBlank:
+			if !allowLocal && !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
+			}
+		}
+		if err := validateBackupChannelCatchupSource(cfg.CatchupSource, allowLocal); err != nil {
+			return nil, fmt.Errorf("备份配置 configs[%d] 的回看地址无效：%w", i, err)
+		}
+		if err := validateBackupConfigHeaders(cfg.Headers); err != nil {
+			return nil, fmt.Errorf("备份配置 configs[%d] 的请求头无效：%w", i, err)
 		}
 		for _, rawURL := range append([]string{cfg.EPGURL}, cfg.URLTvgs...) {
 			if !isBackupGuideReference(rawURL) {
@@ -1876,6 +1892,9 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	bookmarkIndexByID := make(map[string]int, len(payload.BrowserBookmarks))
 	bookmarks := make([]model.BrowserBookmark, 0, len(payload.BrowserBookmarks))
 	for i, b := range payload.BrowserBookmarks {
+		if hasControlChars(b.RecordID) {
+			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 的 ID 包含控制字符", i)
+		}
 		b.RecordID = strings.TrimSpace(b.RecordID)
 		if b.RecordID == "" {
 			b.RecordID = NewID("bmk")
@@ -1885,7 +1904,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			return nil, fmt.Errorf("备份网页书签 browserBookmarks[%d] 地址无效", i)
 		}
 		b.URL = normalizedURL
-		b.Title = strings.TrimSpace(b.Title)
+		b.Title = strings.TrimSpace(stripControlBytes(b.Title))
 		if b.Title == "" {
 			b.Title = bookmarkDefaultTitle(normalizedURL)
 		}
@@ -2078,8 +2097,25 @@ func isBackupLocalMediaURL(raw string) bool {
 	if err != nil || u.Scheme != "file" || hasPathTraversal(u.Path) {
 		return false
 	}
-	_, ok := model.LocalFileURL(raw, nil)
-	return ok
+	localURL, ok := model.LocalFileURL(raw, nil)
+	return ok && isBackupLocalFileHost(localURL.Host)
+}
+
+func validateBackupConfigHeaders(headers map[string]string) error {
+	if len(headers) > maxBackupRouteKeys {
+		return errors.New("请求头数量超过上限")
+	}
+	for name, value := range headers {
+		if hasControlChars(name) || hasControlChars(value) ||
+			!httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
+			return errors.New("请求头名称或值格式无效")
+		}
+		switch strings.ToLower(name) {
+		case "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
+			return errors.New("包含禁止自定义的请求头")
+		}
+	}
+	return nil
 }
 
 func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChannelBudget, depth int) error {
@@ -2178,17 +2214,8 @@ func channelSnapshotBytes(ch model.Channel) int {
 
 func backupChannelFieldBytes(key, value string) int { return len(key) + len(value) + 8 }
 
-// forbiddenCatchupSourcePrefixes are scheme-ish prefixes a catchup template may never carry: the
-// expanded URL is handed to the player, where file: reads a local path and subfile:/concat: are
-// FFmpeg pseudo-protocols that read local files or splice them into a stream. A legitimate
-// IPTV catchup-source is a suffix appended to the channel's own stream URL ("?playseek=...",
-// "/timeshift/...") or a full stream URL, never a file target.
-var forbiddenCatchupSourcePrefixes = []string{"file:", "subfile:", "subfile,", "concat:", "concat,"}
-
-// validateBackupChannelCatchupSource checks model.KeyCatchupSource. A legitimate template is
-// either a relative suffix (?query, &query, /path, ${...} expansion) or a full stream URL; it is
-// never a local filesystem path and never a file-reading pseudo-protocol. A config whose own
-// source is local (allowLocal) may still point catchup at a local file.
+// validateBackupChannelCatchupSource accepts stream URLs and relative templates.
+// Configs whose own source is local may also reference validated local media.
 func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
 	const key = model.KeyCatchupSource
 	if hasControlChars(raw) {
@@ -2201,23 +2228,21 @@ func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
 	if strings.ContainsRune(template, '\\') {
 		return fmt.Errorf("频道 %s 的地址无效", key)
 	}
-	lower := strings.ToLower(template)
-	// A full stream URL: an absolute archive stream is fine even for a remote config, because it
-	// names a network host rather than a local file. A local config may name a local media file,
-	// which is what its own channels already do.
-	fullURL := strings.Contains(template, "://")
-	if fullURL && allowLocal && isBackupLocalMediaURL(template) {
+	if strings.HasPrefix(template, "//") {
+		if !m3u.IsValidHTTPURL("https:" + template) {
+			return fmt.Errorf("频道 %s 的地址无效", key)
+		}
 		return nil
 	}
-	for _, prefix := range forbiddenCatchupSourcePrefixes {
-		if strings.HasPrefix(lower, prefix) {
+	if allowLocal && isBackupLocalMediaURL(template) {
+		return nil
+	}
+	// A colon before any path, query or placeholder delimiter selects a protocol,
+	// including FFmpeg pseudo-protocols with syntax that net/url does not recognize.
+	if i := strings.IndexAny(template, ":/?#{$"); i >= 0 && template[i] == ':' && !strings.HasPrefix(template, "&") {
+		if !strings.HasPrefix(template[i:], "://") || hasForbiddenURLScheme(template) {
 			return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
 		}
-	}
-	if hasForbiddenURLScheme(template) {
-		return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
-	}
-	if fullURL {
 		if !m3u.IsSupportedStreamURL(template) {
 			return fmt.Errorf("频道 %s 的地址无效", key)
 		}
@@ -2234,10 +2259,8 @@ func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
 	return nil
 }
 
-// isBackupUnixAbsolutePath reports whether raw is an absolute POSIX or Windows filesystem path
-// (or a UNC share) rather than a path suffix appended to a stream URL. A catchup template like
-// "/timeshift/play.ts" is a legitimate suffix; "/etc/passwd" is not, but the two are only
-// distinguishable by intent, so both are rejected for a remote config and allowed for a local one.
+// isBackupUnixAbsolutePath recognizes drive paths, UNC shares and path prefixes under
+// common local filesystem roots. Other single-slash paths can be relative URL suffixes.
 func isBackupUnixAbsolutePath(raw string) bool {
 	if raw == "" {
 		return false

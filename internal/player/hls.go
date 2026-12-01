@@ -222,7 +222,7 @@ func ReferencedRenditions(mp *MasterPlaylist, chosen Variant) []Rendition {
 	}
 	noClosedCaptions := false
 	if chosen.Attributes["CLOSED-CAPTIONS"] == "NONE" {
-		for attr := range streamInfAttributes(chosen.StreamInfLine) {
+		for attr := range hlsTagAttributes(chosen.StreamInfLine) {
 			key, value := streamInfAttribute(attr)
 			if key == "CLOSED-CAPTIONS" && value == "NONE" {
 				noClosedCaptions = true
@@ -253,9 +253,9 @@ func isHLSRenditionType(typ string) bool {
 
 const streamInfTag = "#EXT-X-STREAM-INF:"
 
-// streamInfAttributes splits the list while preserving the spelling, order and quoting of each attribute.
-func streamInfAttributes(line string) iter.Seq[string] {
-	attrs := strings.TrimPrefix(line, streamInfTag)
+// hlsTagAttributes splits the list while preserving the spelling, order and quoting of each attribute.
+func hlsTagAttributes(line string) iter.Seq[string] {
+	_, attrs, _ := strings.Cut(line, ":")
 	return func(yield func(string) bool) {
 		start, quoted := 0, false
 		for i := 0; i < len(attrs); i++ {
@@ -287,7 +287,7 @@ func miniMasterStreamInf(line string, renditions []Rendition) string {
 	out.Grow(min(len(line), 256))
 	out.WriteString(streamInfTag)
 	first := true
-	for attr := range streamInfAttributes(line) {
+	for attr := range hlsTagAttributes(line) {
 		key, value := streamInfAttribute(attr)
 		group := included[key]
 		if !isHLSRenditionType(key) || (group != "" && group == strings.Trim(value, `"`)) ||
@@ -335,8 +335,17 @@ func BuildMiniMaster(mp *MasterPlaylist, chosen Variant, baseURL *url.URL) strin
 // BuildMiniMasterBounded builds a mini-master playlist while bounding resolved URI lengths
 // and total output size so long base URL paths cannot amplify memory usage.
 func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL, maxBytes int) (string, error) {
+	allowRestricted := baseURL != nil && baseURL.Hostname() != "" && source.IsRestrictedMediaHost(baseURL.Hostname())
+	return buildMiniMasterBounded(mp, chosen, baseURL, maxBytes, allowRestricted)
+}
+
+func buildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL, maxBytes int, allowRestricted bool) (string, error) {
 	if maxBytes <= 0 {
 		maxBytes = source.MaxExpandedHLSPlaylistBytes
+	}
+	uri, err := resolveHLSPreselectURI(baseURL, chosen.URI, allowRestricted, false)
+	if err != nil {
+		return "", err
 	}
 	var b strings.Builder
 	writeLine := func(s string) error {
@@ -372,7 +381,7 @@ func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 		b.WriteString(defs)
 	}
 	for _, line := range mp.sessionKeys {
-		resolved, err := source.ResolveHLSURIAttributesBounded(line, baseURL, maxBytes-b.Len()-1)
+		resolved, err := resolveHLSPreselectTag(line, baseURL, maxBytes-b.Len()-1, allowRestricted, true)
 		if err != nil {
 			return "", err
 		}
@@ -382,7 +391,7 @@ func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 	}
 	renditions := ReferencedRenditions(mp, chosen)
 	for _, r := range renditions {
-		resolved, err := source.ResolveHLSURIAttributesBounded(r.Line, baseURL, maxBytes-b.Len()-1)
+		resolved, err := resolveHLSPreselectTag(r.Line, baseURL, maxBytes-b.Len()-1, allowRestricted, false)
 		if err != nil {
 			return "", err
 		}
@@ -392,13 +401,6 @@ func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 	}
 	if err := writeLine(miniMasterStreamInf(chosen.StreamInfLine, renditions)); err != nil {
 		return "", err
-	}
-	uri := chosen.URI
-	if baseURL != nil {
-		uri = resolveRelativeURL(baseURL, uri)
-	}
-	if len(uri) > source.MaxHLSResolvedURILen {
-		return "", source.ErrHLSPlaylistTooLarge
 	}
 	if err := writeLine(uri); err != nil {
 		return "", err
@@ -437,13 +439,33 @@ func ResolveHLSPreselect(
 	headers map[string]string,
 	fallbackUA string,
 ) (*HLSResolution, error) {
-	if client == nil {
-		client = source.DefaultHTTPClient(10 * time.Second)
-	}
-	client = wrapSameOriginClient(client)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, masterURL, nil)
 	if err != nil {
 		return nil, err
+	}
+	if !isHLSPreselectHTTPURL(req.URL) {
+		return nil, source.ErrHLSDisallowedURI
+	}
+	initialRestricted := source.IsRestrictedMediaHost(req.URL.Hostname())
+	if client == nil {
+		client = source.DefaultHTTPClient(10 * time.Second)
+	}
+	client = wrapSameOriginClientWithJar(client, nil, masterURL)
+	if !initialRestricted {
+		if !source.IsRestrictedDialGuarded(client) {
+			guarded := source.WithRestrictedDialGuard(client)
+			if guarded != client {
+				defer guarded.CloseIdleConnections()
+				client = guarded
+			}
+		}
+		checkRedirect := client.CheckRedirect
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if !isHLSPreselectHTTPURL(req.URL) || source.IsRestrictedMediaHost(req.URL.Hostname()) {
+				return source.ErrHLSDisallowedURI
+			}
+			return checkRedirect(req, via)
+		}
 	}
 	source.ForwardHLSDeliveryDirectives(req.URL, nil)
 	source.ApplyHeaders(req, headers, fallbackUA)
@@ -489,7 +511,10 @@ func ResolveHLSPreselect(
 		}
 		bodyBytes = append(head[:headN], rest...)
 	}
-	mp, _ := ParseMasterPlaylist(string(bodyBytes), resp.Request.URL)
+	mp, err := ParseMasterPlaylist(string(bodyBytes), resp.Request.URL)
+	if err != nil {
+		return nil, err
+	}
 	chosen, _ := SelectVariant(mp, pref)
 	return resolveHLSMaster(resp, masterURL, mp, chosen)
 }
@@ -499,6 +524,20 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 	cookieOrigin := canonicalOrigin(baseURL.String())
 	rawSetCookies := resp.Header.Values("Set-Cookie")
 	parsedCookies := resp.Cookies()
+	var miniBody, resolvedVariant string
+	if mp != nil {
+		entry, entryErr := url.Parse(entryURL)
+		allowRestricted := entryErr == nil && entry.Hostname() != "" && source.IsRestrictedMediaHost(entry.Hostname())
+		var err error
+		if mp.startLine != "" || len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
+			miniBody, err = buildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes, allowRestricted)
+		} else {
+			resolvedVariant, err = resolveHLSPreselectURI(baseURL, chosen.URI, allowRestricted, false)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(rawSetCookies) > 0 && len(parsedCookies) == 0 {
 		// Unparseable Set-Cookie: skip preselection per APTV Ch. 5.7 so auth is never lost.
 		return &HLSResolution{
@@ -515,7 +554,7 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 			Cookies:      parsedCookies,
 		}, nil
 	}
-	if mp.startLine != "" || len(mp.sessionKeys) > 0 || len(ReferencedRenditions(mp, chosen)) > 0 {
+	if miniBody != "" {
 		if len(rawSetCookies) > 0 {
 			// Master sets cookies AND requires mini-master -> skip preselection per APTV Ch. 5.7.
 			return &HLSResolution{
@@ -525,10 +564,6 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 				Cookies:       parsedCookies,
 				SkippedReason: "master 响应含 Set-Cookie 且需要迷你 master，跳过预选",
 			}, nil
-		}
-		miniBody, miniErr := BuildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes)
-		if miniErr != nil {
-			return nil, miniErr
 		}
 		return &HLSResolution{
 			URL:            baseURL.String(),
@@ -540,10 +575,6 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 			Cookies:        parsedCookies,
 		}, nil
 	}
-	resolvedVariant := resolveRelativeURL(baseURL, chosen.URI)
-	if len(resolvedVariant) > source.MaxHLSResolvedURILen {
-		return nil, source.ErrHLSPlaylistTooLarge
-	}
 	return &HLSResolution{
 		URL:          resolvedVariant,
 		variables:    mp.variables,
@@ -554,13 +585,57 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 	}, nil
 }
 
-func resolveRelativeURL(base *url.URL, ref string) string {
-	if base == nil {
-		return ref
+func isHLSPreselectHTTPURL(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
+
+func resolveHLSPreselectURI(base *url.URL, ref string, allowRestricted, sessionKey bool) (string, error) {
+	ref = strings.TrimSpace(ref)
+	u, err := url.Parse(ref)
+	if err != nil || ref == "" {
+		return "", source.ErrHLSDisallowedURI
 	}
-	u, err := url.Parse(strings.TrimSpace(ref))
+	if base != nil && u.Scheme == "" {
+		u = base.ResolveReference(u)
+	}
+	if host := u.Hostname(); !allowRestricted && host != "" && source.IsRestrictedMediaHost(host) {
+		return "", source.ErrHLSDisallowedURI
+	}
+	resolved := u.String()
+	if !isHLSPreselectHTTPURL(u) {
+		if !sessionKey {
+			return "", source.ErrHLSDisallowedURI
+		}
+		switch u.Scheme {
+		case "skd", "urn", "blob", "data":
+			resolved = ref
+		default:
+			return "", source.ErrHLSDisallowedURI
+		}
+	}
+	if len(resolved) > source.MaxHLSResolvedURILen {
+		return "", source.ErrHLSPlaylistTooLarge
+	}
+	return resolved, nil
+}
+
+func resolveHLSPreselectTag(line string, base *url.URL, maxBytes int, allowRestricted, sessionKey bool) (string, error) {
+	resolved, err := source.ResolveHLSURIAttributesBounded(line, base, maxBytes)
 	if err != nil {
-		return ref
+		return "", err
 	}
-	return base.ResolveReference(u).String()
+	// Inspect each occurrence so duplicate attributes cannot hide a URI from validation.
+	for attr := range hlsTagAttributes(resolved) {
+		name, value := streamInfAttribute(attr)
+		if name != "URI" && name != "SERVER-URI" {
+			continue
+		}
+		if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
+			return "", source.ErrHLSDisallowedURI
+		}
+		if _, err := resolveHLSPreselectURI(base, value[1:len(value)-1], allowRestricted, sessionKey); err != nil {
+			return "", err
+		}
+	}
+	return resolved, nil
 }

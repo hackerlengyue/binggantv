@@ -9,6 +9,7 @@ import (
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
+	"binggantv/internal/source"
 )
 
 // LookBackProgram is one scheduled programme in a channel's catchup timeline
@@ -293,7 +294,17 @@ func buildCatchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSource string, st
 	if !m3u.IsSupportedStreamURL(raw) {
 		return "", false
 	}
+	if base, err := url.Parse(baseURL); err == nil && base.Hostname() != "" && !isLocalCatchupHost(base.Hostname()) {
+		target, err := url.Parse(raw)
+		if err != nil || isLocalCatchupHost(target.Hostname()) {
+			return "", false
+		}
+	}
 	return raw, true
+}
+
+func isLocalCatchupHost(host string) bool {
+	return source.IsRestrictedMediaHost(host) || strings.HasSuffix(strings.TrimSuffix(strings.ToLower(host), "."), ".local")
 }
 
 func floorCatchupMinute(t time.Time) time.Time {

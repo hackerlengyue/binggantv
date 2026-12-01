@@ -109,6 +109,7 @@ func nativeProxyInputLabel(raw string) string {
 //
 //   - a custom SOCKS5/HTTP proxy is configured (proxyURL),
 //   - the system proxy must be bypassed (disableSystemProxy),
+//   - the stream URL includes userinfo,
 //   - headers carry origin-scoped credentials (Authorization,
 //     Proxy-Authorization, Cookie, custom API keys, ...) that a native backend
 //     would otherwise replay to cross-origin redirects and segment hosts.
@@ -122,10 +123,14 @@ func nativeProxyInputLabel(raw string) string {
 // return false because the HTTP proxy cannot carry them; those callers keep the
 // FFmpeg path.
 func NeedsNativeProxyRelay(rawURL, proxyURL string, disableSystemProxy bool, headers map[string]string) bool {
-	if !isHTTPRelayInput(strings.TrimSpace(rawURL)) {
+	rawURL = strings.TrimSpace(rawURL)
+	if !isHTTPRelayInput(rawURL) {
 		return false
 	}
 	if strings.TrimSpace(proxyURL) != "" || disableSystemProxy {
+		return true
+	}
+	if u, _ := url.Parse(rawURL); u != nil && u.User != nil {
 		return true
 	}
 	for name, value := range headers {
