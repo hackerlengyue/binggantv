@@ -3,6 +3,7 @@ package preview
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -64,6 +65,37 @@ func writeLogoHeaderPNG(t *testing.T, path string, w, h uint32) {
 	}
 }
 
-func posixShellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+// The child receives exactly the same argv and environment as FFmpeg.
+func TestMain(m *testing.M) {
+	switch os.Getenv("KANKAN_PREVIEW_TEST_FFMPEG") {
+	case "capture":
+		dir := os.Getenv("KANKAN_PREVIEW_TEST_DIR")
+		if err := os.WriteFile(filepath.Join(dir, "argv"), []byte(strings.Join(os.Args[1:], "\x00")), 0600); err != nil {
+			panic(err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "sample.jpg"))
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(os.Args[len(os.Args)-1], data, 0600); err != nil {
+			panic(err)
+		}
+		fmt.Fprintln(os.Stderr, "  Stream #0:0: Video: h264, yuv420p, 1920x1080, 25 fps")
+		os.Exit(0)
+	case "fail":
+		fmt.Fprintln(os.Stderr, "[in#0] cannot open https://viewer:unit-test-credential@origin.example/live?token=unit-test-credential")
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+func fakePreviewFFmpeg(t *testing.T, action string) string {
+	t.Helper()
+	t.Setenv("KANKAN_PREVIEW_TEST_FFMPEG", action)
+	t.Setenv("GORACE", os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
 }

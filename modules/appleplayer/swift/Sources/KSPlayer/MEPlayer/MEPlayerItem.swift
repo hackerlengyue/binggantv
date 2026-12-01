@@ -12,27 +12,16 @@ import Libavfilter
 import Libavformat
 import os
 
-public final class MEPlayerItem: Sendable {
+public final class MEPlayerItem: @unchecked Sendable {
     private let url: URL
     private let options: KSOptions
     private let operationQueue = OperationQueue()
     private let condition = NSCondition()
     private let bytesLock = NSLock()
-    private let clockLock: UnsafeMutablePointer<os_unfair_lock> = {
-        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
-        lock.initialize(to: os_unfair_lock())
-        return lock
-    }()
+    private let clocks = OSAllocatedUnfairLock(initialState: (video: KSClock(), audio: KSClock(), audioStalled: true))
     /// Leaf lock for flags read from FFmpeg's interrupt callback and the
     /// CoreAudio render thread, which must never block on `condition`.
-    private let flagsLock: UnsafeMutablePointer<os_unfair_lock> = {
-        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
-        lock.initialize(to: os_unfair_lock())
-        return lock
-    }()
-
-    private var ioInterruptRequested = false
-    private var codecFinishPending = false
+    private let flags = OSAllocatedUnfairLock(initialState: (ioInterruptRequested: false, codecFinishPending: false))
     /// Consecutive `av_read_frame` errors that have not been retried away yet.
     /// Demux thread only: reset on open, on seek, and on any successful read.
     private var consecutiveReadErrors = 0
@@ -51,6 +40,9 @@ public final class MEPlayerItem: Sendable {
     private var pendingPacketBytes: Int64 = 0
     private var pendingPacketCount: Int = 0
     private var formatCtx: UnsafeMutablePointer<AVFormatContext>?
+    // libavformat may clear formatCtx on open failure. Custom I/O and its
+    // callback owner still belong to the demux queue until closeInput().
+    private var customIO: CustomIOContext?
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
     private var streamMapping = [Int: Int]()
@@ -71,10 +63,6 @@ public final class MEPlayerItem: Sendable {
     /// `av_find_best_stream` walks the whole `AVFormatContext` and must never
     /// run on the main thread while close can free it.
     private var bestAudioForVideo = [Int32: Int32]()
-    // 没有音频数据可以渲染
-    private var isAudioStalled = true
-    private var audioClock = KSClock()
-    private var videoClock = KSClock()
     private var isFirst = true
     private var isSeek = false
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
@@ -114,9 +102,7 @@ public final class MEPlayerItem: Sendable {
             default:
                 interrupt = false
             }
-            os_unfair_lock_lock(flagsLock)
-            ioInterruptRequested = interrupt
-            os_unfair_lock_unlock(flagsLock)
+            flags.withLock { $0.ioInterruptRequested = interrupt }
         }
     }
 
@@ -221,13 +207,6 @@ public final class MEPlayerItem: Sendable {
         _ = MEPlayerItem.onceInitial
     }
 
-    deinit {
-        clockLock.deinitialize(count: 1)
-        clockLock.deallocate()
-        flagsLock.deinitialize(count: 1)
-        flagsLock.deallocate()
-    }
-
     func select(track: some MediaPlayerTrack) -> Bool {
         if track.isEnabled {
             return false
@@ -270,7 +249,7 @@ extension MEPlayerItem {
         setTimerFireDate(.distantFuture)
     }
 
-    private func isClosed() -> Bool {
+    func isClosed() -> Bool {
         condition.lock()
         let closed = (state == .closed)
         condition.unlock()
@@ -278,9 +257,7 @@ extension MEPlayerItem {
     }
 
     fileprivate func isIOInterrupted() -> Bool {
-        os_unfair_lock_lock(flagsLock)
-        defer { os_unfair_lock_unlock(flagsLock) }
-        return ioInterruptRequested
+        flags.withLock { $0.ioInterruptRequested }
     }
 
     /// Snapshot of the track list; it is replaced on the open thread while the
@@ -300,24 +277,18 @@ extension MEPlayerItem {
     }
 
     private func readClocks() -> (video: KSClock, audio: KSClock) {
-        os_unfair_lock_lock(clockLock)
-        let v = videoClock
-        let a = audioClock
-        os_unfair_lock_unlock(clockLock)
-        return (v, a)
+        clocks.withLock { ($0.video, $0.audio) }
     }
 
     private func updateClocks(videoTime: CMTime, audioTime: CMTime) {
-        os_unfair_lock_lock(clockLock)
-        videoClock.time = videoTime
-        audioClock.time = audioTime
-        os_unfair_lock_unlock(clockLock)
+        clocks.withLock {
+            $0.video.time = videoTime
+            $0.audio.time = audioTime
+        }
     }
 
     private func setAudioStalled(_ stalled: Bool) {
-        os_unfair_lock_lock(clockLock)
-        isAudioStalled = stalled
-        os_unfair_lock_unlock(clockLock)
+        clocks.withLock { $0.audioStalled = stalled }
     }
 
     // The serial demux queue owns formatCtx and samples it while it is alive.
@@ -337,6 +308,11 @@ extension MEPlayerItem {
         bytesLock.unlock()
     }
 
+    private func closeInput() {
+        avformat_close_input(&formatCtx)
+        customIO = nil
+    }
+
     private func openThread() {
         pendingPacketBytes = 0
         pendingPacketCount = 0
@@ -346,7 +322,7 @@ extension MEPlayerItem {
         packetBytesRead = 0
         bytesLock.unlock()
         assetTracks.forEach { $0.detachStream() }
-        avformat_close_input(&self.formatCtx)
+        closeInput()
         guard !isClosed() else {
             return
         }
@@ -365,16 +341,19 @@ extension MEPlayerItem {
             return formatContext.isIOInterrupted() ? 1 : 0
         }
         formatCtx.pointee.interrupt_callback = interruptCB
-        // avformat_close_input这个函数会调用io_close2。但是自定义协议是不会调用io_close2这个函数
-//        formatCtx.pointee.io_close2 = { _, _ -> Int32 in
-//            0
-//        }
         setHttpProxy()
-        var avOptions = options.inputFormatOptions(for: url).avOptions
-        if let pb = options.process(url: url) {
-            // 如果要自定义协议的话，那就用avio_alloc_context，对formatCtx.pointee.pb赋值
-            formatCtx.pointee.pb = pb.getContext()
+        if let source = options.process(url: url) {
+            guard let io = CustomIOContext(source: source) else {
+                source.close()
+                closeInput()
+                fail(.init(errorCode: .formatCreate))
+                return
+            }
+            customIO = io
+            formatCtx.pointee.pb = io.context
+            formatCtx.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
         }
+        var avOptions = options.inputFormatOptions(for: url).avOptions
         let urlString: String
         if url.isFileURL {
             urlString = url.path
@@ -385,10 +364,11 @@ extension MEPlayerItem {
         av_dict_free(&avOptions)
         updateBytesRead()
         guard !isClosed() else {
-            avformat_close_input(&self.formatCtx)
+            closeInput()
             return
         }
         if result == AVError.eof.code {
+            closeInput()
             condition.lock()
             let wasClosed = (state == .closed)
             if !wasClosed {
@@ -402,7 +382,7 @@ extension MEPlayerItem {
         }
         guard result == 0 else {
             fail(.init(errorCode: .formatOpenInput, avErrorCode: result))
-            avformat_close_input(&self.formatCtx)
+            closeInput()
             return
         }
         options.openTime = CACurrentMediaTime()
@@ -419,12 +399,12 @@ extension MEPlayerItem {
         result = avformat_find_stream_info(formatCtx, nil)
         updateBytesRead()
         guard !isClosed() else {
-            avformat_close_input(&self.formatCtx)
+            closeInput()
             return
         }
         guard result == 0 else {
             fail(.init(errorCode: .formatFindStreamInfo, avErrorCode: result))
-            avformat_close_input(&self.formatCtx)
+            closeInput()
             return
         }
         // FIXME: hack, ffplay maybe should not use avio_feof() to test for the end
@@ -442,7 +422,7 @@ extension MEPlayerItem {
             startTime = CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
             updateClocks(videoTime: startTime, audioTime: startTime)
         }
-        duration = TimeInterval(max(formatCtx.pointee.duration, 0) / Int64(AV_TIME_BASE))
+        duration = TimeInterval(max(formatCtx.pointee.duration, 0)) / TimeInterval(AV_TIME_BASE)
         options.isLiveStream = (duration == 0)
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
@@ -487,7 +467,7 @@ extension MEPlayerItem {
             // The close operation waits for openThread, then detaches the
             // published tracks before freeing their streams.
             guard !wasClosed else { return }
-            delegate?.sourceDidOpened()
+            delegate?.sourceDidOpened(self)
             read()
         }
     }
@@ -1012,13 +992,6 @@ extension MEPlayerItem: MediaPlayback {
             av_packet_free(&self.outputPacket)
             KSLog("清空formatCtx")
             self.updateBytesRead()
-            // 自定义的协议才会av_class为空
-            if let formatCtx = self.formatCtx, (formatCtx.pointee.flags & AVFMT_FLAG_CUSTOM_IO) != 0, let opaque = formatCtx.pointee.pb.pointee.opaque {
-                let value = Unmanaged<AbstractAVIOContext>.fromOpaque(opaque).takeRetainedValue()
-                value.close()
-            }
-            // 不要自己来释放pb。不然第二次播放同一个url会出问题
-//            self.formatCtx?.pointee.pb = nil
             self.formatCtx?.pointee.interrupt_callback.opaque = nil
             self.formatCtx?.pointee.interrupt_callback.callback = nil
             // Drop every AVStream pointer *before* the context is freed: a
@@ -1030,7 +1003,7 @@ extension MEPlayerItem: MediaPlayback {
                 track.closedCaptionsTrack = nil
                 track.detachStream()
             }
-            avformat_close_input(&self.formatCtx)
+            self.closeInput()
             avformat_close_input(&self.outputFormatCtx)
             self.duration = 0
             self.closeOperation = nil
@@ -1082,17 +1055,19 @@ extension MEPlayerItem: MediaPlayback {
             seekFlushPending = true
             condition.broadcast()
             shouldFlushTracks = true
-        } else if state == .finished {
+        } else if state == .opened || state == .finished {
+            // openThread schedules the read for .opened. Publish this seek
+            // now so it is processed before the first packet read.
+            shouldStartRead = state == .finished
             seekTime = time
             state = .seeking
             seekingCompletionHandler = completion
-            shouldStartRead = true
         } else if state == .seeking {
             seekTime = time
             replacedHandler = seekingCompletionHandler
             seekingCompletionHandler = completion
         } else {
-            // idle/opening/opened/closed/failed: nothing will ever complete it.
+            // idle/opening/closed/failed: nothing will ever complete it.
             handled = false
         }
         if handled {
@@ -1244,10 +1219,11 @@ extension MEPlayerItem: CodecCapacityDelegate {
         // never run the bookkeeping, delegate calls or seek there. Coalesce to
         // one pending main-thread pass.
         let isAudio = track.mediaType == .audio
-        os_unfair_lock_lock(flagsLock)
-        let alreadyPending = codecFinishPending
-        codecFinishPending = true
-        os_unfair_lock_unlock(flagsLock)
+        let alreadyPending = flags.withLock {
+            let pending = $0.codecFinishPending
+            $0.codecFinishPending = true
+            return pending
+        }
         if isAudio {
             // Leaf lock store; the clock switch must not wait for main.
             setAudioStalled(true)
@@ -1255,9 +1231,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
         guard !alreadyPending else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            os_unfair_lock_lock(self.flagsLock)
-            self.codecFinishPending = false
-            os_unfair_lock_unlock(self.flagsLock)
+            self.flags.withLock { $0.codecFinishPending = false }
             self.handleCodecDidFinished()
         }
     }
@@ -1326,19 +1300,15 @@ extension MEPlayerItem: CodecCapacityDelegate {
 
 extension MEPlayerItem: OutputRenderSourceDelegate {
     func mainClock() -> KSClock {
-        os_unfair_lock_lock(clockLock)
-        let clock = isAudioStalled ? videoClock : audioClock
-        os_unfair_lock_unlock(clockLock)
-        return clock
+        clocks.withLock { $0.audioStalled ? $0.video : $0.audio }
     }
 
     public func setVideo(time: CMTime, position: Int64) {
-//        print("[video] video interval \(CACurrentMediaTime() - videoClock.lastMediaTime) video diff \(time.seconds - videoClock.time.seconds)")
-        os_unfair_lock_lock(clockLock)
-        videoClock.time = time
-        videoClock.position = position
-        let lastMediaTime = videoClock.lastMediaTime
-        os_unfair_lock_unlock(clockLock)
+        let lastMediaTime = clocks.withLock {
+            $0.video.time = time
+            $0.video.position = position
+            return $0.video.lastMediaTime
+        }
         let diff = lastMediaTime - lastVideoDisplayTime
         videoDisplayCount += 1
         if diff > 1 {
@@ -1361,31 +1331,29 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
     }
 
     public func setAudio(time: CMTime, position: Int64) {
-//        print("[audio] setAudio: \(time.seconds)")
-        os_unfair_lock_lock(clockLock)
-        audioClock.time = time
-        audioClock.position = position
-        os_unfair_lock_unlock(clockLock)
+        clocks.withLock {
+            $0.audio.time = time
+            $0.audio.position = position
+        }
     }
 
     public func getVideoOutputRender(force: Bool) -> VideoVTBFrame? {
         guard let videoTrack else {
             return nil
         }
-        var type: ClockProcessType = force ? .next : .remain
-        let predicate: ((VideoVTBFrame, Int) -> Bool)? = force ? nil : { [weak self] frame, count -> Bool in
-            guard let self else { return true }
-            (self.dynamicInfo.audioVideoSyncDiff, type) = self.options.videoClockSync(main: self.mainClock(), nextVideoTime: frame.seconds, fps: Double(frame.fps), frameCount: count)
+        if force {
+            return videoTrack.getOutputRender()
+        }
+        var type = ClockProcessType.remain
+        let frame = videoTrack.getOutputRender { frame, count in
+            (dynamicInfo.audioVideoSyncDiff, type) = options.videoClockSync(main: mainClock(), nextVideoTime: frame.seconds, fps: Double(frame.fps), frameCount: count)
             return type != .remain
         }
-        let frame = videoTrack.getOutputRender(where: predicate)
         switch type {
-        case .remain:
-            break
-        case .next:
+        case .remain, .next:
             break
         case .dropNextFrame:
-            if videoTrack.getOutputRender(where: nil) != nil {
+            if videoTrack.getOutputRender() != nil {
                 dynamicInfo.droppedVideoFrameCount += 1
             }
         case .flush:
@@ -1421,7 +1389,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
     }
 
     public func getAudioOutputRender() -> AudioFrame? {
-        if let frame = audioTrack?.getOutputRender(where: nil) {
+        if let frame = audioTrack?.getOutputRender() {
             SubtitleModel.audioRecognizes.first {
                 $0.isEnabled
             }?.append(frame: frame)
@@ -1483,10 +1451,14 @@ func addClamped(_ lhs: Int64, _ rhs: Int64) -> Int64 {
     return rhs > 0 ? .max : .min
 }
 
-extension AbstractAVIOContext {
-    func getContext() -> UnsafeMutablePointer<AVIOContext> {
-        // 需要持有ioContext，不然会被释放掉,等到shutdown在清空
-        avio_alloc_context(av_malloc(Int(bufferSize)), bufferSize, writable ? 1 : 0, Unmanaged.passRetained(self).toOpaque()) { opaque, buffer, size -> Int32 in
+private final class CustomIOContext {
+    private let source: AbstractAVIOContext
+    let context: UnsafeMutablePointer<AVIOContext>
+
+    init?(source: AbstractAVIOContext) {
+        self.source = source
+        guard source.bufferSize > 0, let buffer = av_malloc(Int(source.bufferSize)) else { return nil }
+        let context = avio_alloc_context(buffer, source.bufferSize, source.writable ? 1 : 0, Unmanaged.passUnretained(source).toOpaque()) { opaque, buffer, size -> Int32 in
             let value = Unmanaged<AbstractAVIOContext>.fromOpaque(opaque!).takeUnretainedValue()
             let ret = value.read(buffer: buffer, size: size)
             return Int32(ret)
@@ -1501,5 +1473,18 @@ extension AbstractAVIOContext {
             }
             return value.seek(offset: offset, whence: whence)
         }
+        guard let context else {
+            av_free(buffer)
+            return nil
+        }
+        self.context = context
+    }
+
+    deinit {
+        // FFmpeg may have replaced the original IO buffer while probing.
+        av_freep(&context.pointee.buffer)
+        var pointer: UnsafeMutablePointer<AVIOContext>? = context
+        avio_context_free(&pointer)
+        source.close()
     }
 }

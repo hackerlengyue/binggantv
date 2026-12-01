@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -239,10 +240,11 @@ type Session struct {
 	client          *http.Client
 	blockingClient  *http.Client
 	bodyReadTimeout time.Duration
-	headers         map[string]string
-	ua              string
+	originHeaders   *relayRequestHeaders
+	crossHeaders    *relayRequestHeaders
 	jar             *originScopedCookieJar
 	miniMasterBody  string
+	entryIsPlaylist bool   // identified by probing or HLS preselection, even without a URL suffix
 	origOrigin      string // canonical scheme://host:port of configured source URL for credential headers
 	initialURL      string // configured URL before HLS variant selection
 	allowed         source.HLSProxyTargets
@@ -263,7 +265,9 @@ type Session struct {
 
 	mu                sync.Mutex
 	lastValidPlaylist string
+	segmentReaders    map[*os.File]struct{}
 	stopped           bool
+	stopDone          chan struct{} // closed after the caller that claimed Stop finishes teardown
 	hasKnownLength    bool
 	exited            bool
 	endListWritten    bool
@@ -354,8 +358,11 @@ func (s *Session) TotalBytes() int64 {
 // It waits for FFmpeg teardown (until the process has been reaped), so callers
 // on the UI thread should prefer StopAsync.
 func (s *Session) Stop() {
-	if cleanup := s.beginStop(); cleanup != nil {
+	cleanup, done := s.beginStop()
+	if cleanup != nil {
 		cleanup()
+	} else if done != nil {
+		<-done
 	}
 }
 
@@ -369,7 +376,7 @@ func (s *Session) Stop() {
 // this teardown observed before Close returns.
 // Stop and StopAsync are idempotent and safe to call concurrently.
 func (s *Session) StopAsync() {
-	if cleanup := s.beginStop(); cleanup != nil {
+	if cleanup, _ := s.beginStop(); cleanup != nil {
 		go cleanup()
 	}
 }
@@ -380,19 +387,22 @@ func (s *Session) StopAsync() {
 // and the stopped flag are set in one critical section, so a concurrent Stop,
 // StopAsync or RelayServer.Close either still sees the session routable (and
 // waits for or claims its stop itself) or sees its pending teardown, never
-// neither. A nil result reports that another Stop/StopAsync already claimed it.
-func (s *Session) beginStop() (cleanup func()) {
+// neither. Synchronous callers can join an already claimed stop on stopDone.
+func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	if s.stopped {
+		done := s.stopDone
 		s.mu.Unlock()
-		return nil
+		return nil, done
 	}
 	cancel := s.cancel
 	done := s.cmdDone
 	tempDir := s.tempDir
+	readers := s.segmentReaders
+	s.segmentReaders = nil
 	cleanupProxy := s.cleanupProxy
 	upstreamSess := s.upstreamSess
 	audioUpstreamSess := s.audioUpstreamSess
@@ -406,9 +416,20 @@ func (s *Session) beginStop() (cleanup func()) {
 		finish = detach()
 	}
 	s.stopped = true
+	s.stopDone = make(chan struct{})
+	// Every returning StopAsync must have detached and canceled the session,
+	// including one that joins this transition while cleanup is pending.
+	if cancel != nil {
+		cancel()
+	}
 	s.mu.Unlock()
 
 	cleanup = func() {
+		// A slow downstream write can outlive cleanup's sharing-violation
+		// retries. Release our segment handles before removing the directory.
+		for f := range readers {
+			_ = f.Close()
+		}
 		if upstreamSess != nil {
 			upstreamSess.Stop()
 		}
@@ -437,16 +458,11 @@ func (s *Session) beginStop() (cleanup func()) {
 		if finish != nil {
 			finish()
 		}
+		close(s.stopDone)
 	}
 
-	// Cancel after detaching: once the session left the server registry no new
-	// HTTP request can reach it, and in-flight handlers observing sessCtx
-	// return immediately.
-	if cancel != nil {
-		cancel()
-	}
 	s.allowed.Clear()
-	return cleanup
+	return cleanup, s.stopDone
 }
 
 // isPublicOrigin reports whether this session's configured stream URL is a public
@@ -770,10 +786,35 @@ func (r *RelayServer) ensureStarted() (string, uint64, context.Context, error) {
 	if r.bindLAN {
 		serveLn = newBoundedListener(ln, maxLANRelayConns)
 	}
-	go func(s *http.Server, l net.Listener) {
-		_ = s.Serve(l)
-	}(srv, serveLn)
+	go r.serve(srv, serveLn)
 	return r.baseAddr, r.epoch, srvCtx, nil
+}
+
+// A terminal Accept error ends Serve even if the application is still open.
+// Retire that listener's sessions so a later start can bind a fresh port.
+func (r *RelayServer) serve(srv *http.Server, ln net.Listener) {
+	err := srv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return
+	}
+	_ = srv.Close()
+	r.mu.Lock()
+	if r.srv != srv { // Close already owns this generation.
+		r.mu.Unlock()
+		return
+	}
+	r.srvCancel()
+	r.srv, r.ln, r.srvCtx, r.srvCancel = nil, nil, nil, nil
+	r.port, r.baseAddr = 0, ""
+	sessions := make([]*Session, 0, len(r.sessions))
+	for _, sess := range r.sessions {
+		sessions = append(sessions, sess)
+	}
+	r.mu.Unlock()
+	log.Printf("player: relay listener stopped: %v", err)
+	for _, sess := range sessions {
+		sess.Stop()
+	}
 }
 
 // Close shuts down the relay HTTP server and all active sessions. It does not
@@ -801,6 +842,7 @@ func (r *RelayServer) Close() error {
 	r.epoch++
 	r.closed = true
 	srv := r.srv
+	ln := r.ln
 	srvCancel := r.srvCancel
 	closeCancel := r.closeCancel
 	r.srv = nil
@@ -875,6 +917,11 @@ func (r *RelayServer) Close() error {
 			// instead of leaking handlers and sockets past Close.
 			_ = srv.Close()
 		}
+	}
+	// Shutdown only closes listeners Serve already registered. Close the
+	// socket here too in case shutdown won the race with the serving goroutine.
+	if ln != nil {
+		_ = ln.Close()
 	}
 	r.mu.Lock()
 	r.closeErr = closeErr
@@ -1092,6 +1139,7 @@ func (r *RelayServer) startSession(ctx context.Context, opts StreamOptions, dete
 		hintedHEVCHLS := runtime.GOOS == "darwin" && nativeHLS && hasHEVCURLHint(opts.URL)
 		if (!nativeHLS && !isNativeMP4Extension(ext)) || hintedHEVCHLS {
 			probe := probeHTTPMedia(startCtx, opts)
+			opts.probedPlaylist = probe.isPlaylist
 			preselection = probe.hlsPreselection
 			audioOnlyProxy = probe.audioOnly
 			if probe.isPlaylist {
@@ -1157,7 +1205,7 @@ func validateRelayInput(rawURL, proxyURL string, allowLocalFile bool) error {
 		if !allowLocalFile {
 			return errors.New("非本地文件播放路径禁止访问本地文件地址")
 		}
-		_, err := normalizeFFmpegInput(rawURL)
+		_, err := ResolveMediaInput(rawURL)
 		return err
 	}
 	if !m3u.IsSupportedStreamURL(rawURL) {
@@ -1198,27 +1246,55 @@ func trimRemoteRelayInput(raw string) string {
 	return raw
 }
 
-func normalizeFFmpegInput(raw string) (string, error) {
+// ResolveMediaInput returns one literal argv or libmpv loadfile argument.
+// File URLs are decoded once. Stream URLs retain their original escaping.
+func ResolveMediaInput(raw string) (string, error) {
+	return resolveMediaInput(raw, runtime.GOOS == "windows")
+}
+
+func resolveMediaInput(raw string, windows bool) (string, error) {
 	if isFileURI(raw) {
-		return fileURIPath(raw, runtime.GOOS == "windows")
+		var err error
+		raw, err = fileURIPath(raw, windows)
+		if err != nil {
+			return "", err
+		}
+	}
+	if strings.IndexByte(raw, 0) >= 0 {
+		return "", errors.New("播放地址包含非法控制字符")
+	}
+	if isWindowsPath(raw) && RemoteShareLocalPath(raw) {
+		return "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
 	}
 	return raw, nil
 }
 
 func fileURIPath(raw string, windows bool) (string, error) {
 	tail := raw[len("file://"):]
-	// Accept legacy drive and UNC paths written directly after file://.
+	// Legacy playlists sometimes put a raw Windows path after file://.
+	if windows || strings.HasPrefix(strings.TrimPrefix(tail, "/"), `\\`) {
+		tail = strings.ReplaceAll(tail, `\`, "/")
+	}
+	if windows && hasURLPrefix(tail, "localhost/") {
+		tail = tail[len("localhost"):]
+	}
 	head, _, _ := strings.Cut(tail, "/")
 	decodedHead, _ := url.PathUnescape(head)
-	switch {
-	case strings.HasPrefix(strings.TrimPrefix(tail, "/"), `\\`):
-		tail = strings.ReplaceAll(strings.TrimPrefix(tail, "/"), `\`, "/")
-	case isWindowsPath(decodedHead):
+	if isWindowsPath(decodedHead) {
 		tail = "/" + tail
 	}
-	// In an extended Windows path the question mark belongs to the path prefix.
-	if rest, ok := strings.CutPrefix(tail, "//?/"); ok {
-		tail = "//%3F/" + rest
+	// In a Windows namespace path the question mark is a path component.
+	// Preserve both separators, including for file:/// followed by a UNC path.
+	if windows {
+		afterSlashes := strings.TrimLeft(tail, "/")
+		switch {
+		case strings.HasPrefix(afterSlashes, "?/"):
+			tail = "//%3F/" + afterSlashes[2:]
+		case hasURLPrefix(afterSlashes, "%3f/"):
+			tail = "//" + afterSlashes
+		case strings.HasPrefix(tail, "///"):
+			tail = "//" + afterSlashes
+		}
 	}
 	u, err := url.Parse("file://" + tail)
 	if err != nil || u.Path == "" || u.User != nil {
@@ -1227,11 +1303,8 @@ func fileURIPath(raw string, windows bool) (string, error) {
 	p := u.Path
 	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 		p = "//" + u.Host + p
-	} else if windows && strings.HasPrefix(p, "/") {
-		withoutSlash := p[1:]
-		if isWindowsPath(withoutSlash) {
-			p = withoutSlash
-		}
+	} else if windows && strings.HasPrefix(p, "/") && (hasWindowsDrivePrefix(p[1:]) || strings.HasPrefix(p[1:], `\\`)) {
+		p = p[1:]
 	}
 	if windows {
 		p = strings.ReplaceAll(p, "/", `\`)
@@ -1241,7 +1314,7 @@ func fileURIPath(raw string, windows bool) (string, error) {
 
 func relayInputExtension(raw string) string {
 	if isLocalRelayInput(raw) {
-		p, _ := normalizeFFmpegInput(raw)
+		p, _ := ResolveMediaInput(raw)
 		if isWindowsPath(p) {
 			p = strings.ReplaceAll(p, `\`, "/")
 		}
@@ -1254,8 +1327,7 @@ func relayInputExtension(raw string) string {
 }
 
 func isHTTPRelayInput(rawURL string) bool {
-	lower := strings.ToLower(rawURL)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	return hasURLPrefix(rawURL, "http://") || hasURLPrefix(rawURL, "https://")
 }
 
 func newSessionID() string {
@@ -1369,10 +1441,14 @@ func relayNormalizeHostName(host string) string {
 // "0177.0.0.1"). Such a spelling can address loopback while looking like a name,
 // so it must be judged as the address it denotes.
 func relayParseHostIP(host string) netip.Addr {
+	startsWithDigit := host != "" && host[0] >= '0' && host[0] <= '9'
+	if !startsWithDigit && !strings.Contains(host, ":") {
+		return netip.Addr{}
+	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return addr.Unmap()
 	}
-	if host == "" || host[0] < '0' || host[0] > '9' {
+	if !startsWithDigit {
 		return netip.Addr{}
 	}
 	var addr [4]byte
@@ -2169,7 +2245,7 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 		}
 		probe.isHEVC = probe.isHEVC || (sample.mp4.isHEVC && sample.mp4.videoCodecKnown)
 		probe.audioOnly = (sample.mp4.videoCodecKnown && sample.mp4.hasAudio && !sample.mp4.hasVideo) ||
-			(sample.flv.recognized && sample.flv.hasAudio && !sample.flv.hasVideo && sample.flv.videoCodec == "" && !sample.flv.transcodeVideo)
+			(sample.flv.recognized && sample.flv.hasAudio && !sample.flv.hasVideo && !sample.flv.expectsVideo)
 		probe.transcodeVideo = probe.transcodeVideo || (probe.isHEVC && runtime.GOOS != "darwin")
 		probe.unknownMP4Codec = probe.unknownMP4Codec ||
 			(sample.mp4.layout != mp4Unrecognized && !sample.mp4.videoCodecKnown)
@@ -2350,12 +2426,12 @@ func probeMediaType(resp *http.Response) string {
 
 func probeIsHLS(resp *http.Response) bool {
 	return strings.Contains(probeMediaType(resp), "mpegurl") ||
-		(resp.Request != nil && resp.Request.URL != nil && strings.EqualFold(filepath.Ext(resp.Request.URL.Path), ".m3u8"))
+		(resp.Request != nil && resp.Request.URL != nil && strings.EqualFold(path.Ext(resp.Request.URL.Path), ".m3u8"))
 }
 
 func probeIsWebM(resp *http.Response) bool {
 	return probeMediaType(resp) == "video/webm" ||
-		(resp.Request != nil && resp.Request.URL != nil && strings.EqualFold(filepath.Ext(resp.Request.URL.Path), ".webm"))
+		(resp.Request != nil && resp.Request.URL != nil && strings.EqualFold(path.Ext(resp.Request.URL.Path), ".webm"))
 }
 
 func probeHasFiniteType(resp *http.Response) bool {
@@ -2537,6 +2613,7 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 		}
 		if res != nil {
 			targetURL = res.URL
+			opts.probedPlaylist = true
 			miniBody = res.MiniMasterBody
 			inherited = res.variables
 			skippedReason = res.SkippedReason
@@ -2551,6 +2628,11 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 
 	id := newSessionID()
 	sessCtx, sessCancel := context.WithCancel(context.Background())
+	originHeaders := relayHeaderTemplate(hdrs, ua)
+	crossHeaders := originHeaders
+	if safeHeaders := source.StripCredentialHeaders(hdrs); len(safeHeaders) != len(hdrs) {
+		crossHeaders = relayHeaderTemplate(safeHeaders, ua)
+	}
 	sess := &Session{
 		ID:              id,
 		OriginalURL:     targetURL,
@@ -2559,10 +2641,11 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 		client:          client,
 		blockingClient:  blockingClient,
 		bodyReadTimeout: opts.Timeout,
-		headers:         hdrs,
-		ua:              ua,
+		originHeaders:   originHeaders,
+		crossHeaders:    crossHeaders,
 		jar:             jar,
 		miniMasterBody:  miniBody,
+		entryIsPlaylist: opts.probedPlaylist,
 		origOrigin:      origOrigin,
 		initialURL:      opts.URL,
 		sessCtx:         sessCtx,
@@ -2589,6 +2672,19 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	}
 	committed = true
 	return sess, nil
+}
+
+// relayRequestHeaders stores the immutable result of header validation and
+// normalization. Each fetch clones its selected template before applying Range.
+type relayRequestHeaders struct {
+	header http.Header
+	host   string
+}
+
+func relayHeaderTemplate(headers map[string]string, ua string) *relayRequestHeaders {
+	req := http.Request{Header: make(http.Header)}
+	source.ApplyHeaders(&req, headers, ua)
+	return &relayRequestHeaders{header: req.Header, host: req.Host}
 }
 
 func (r *RelayServer) registerSession(ctx context.Context, startEpoch uint64, sess *Session) error {
@@ -2641,7 +2737,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 		opts.cacheHTTPInput = probe.cacheInput
 		opts.disableHTTPSeeking = probe.disableHTTPSeeking || probe.cacheInput
 		opts.TranscodeVideo = opts.TranscodeVideo || probe.transcodeVideo
-		if probe.flvAudioCodec == "aac" {
+		if !hasFusionAudio && probe.flvAudioCodec == "aac" {
 			opts.CopyAudioAAC = true
 		}
 		if strings.EqualFold(relayInputExtension(opts.URL), ".webm") {
@@ -2677,6 +2773,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 	startInputProxy := func(inputURL string, media httpMediaProbe, primary bool) (*Session, error) {
 		upOpts := opts
 		upOpts.URL = inputURL
+		upOpts.probedPlaylist = media.isPlaylist
 		upOpts.HLSPreselect = primary && media.isPlaylist && opts.HLSPreselect
 		if opts.disableHTTPSeeking && primary {
 			upOpts.Headers = make(map[string]string, len(opts.Headers))
@@ -2712,6 +2809,9 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 		audioOpts.URL = opts.FusionAudioURL
 		audioOpts.HLSPreselect = false
 		audioProbe := probeHTTPMedia(ctx, audioOpts)
+		if audioProbe.flvAudioCodec == "aac" {
+			opts.CopyAudioAAC = true
+		}
 		audioUpSess, err = startInputProxy(audioOpts.URL, audioProbe, false)
 		if err != nil {
 			return nil, fmt.Errorf("融合音频：%w", err)
@@ -2795,17 +2895,49 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 			sess.Stop()
 		}
 	}()
-	playlistPath := filepath.Join(tempDir, "index.m3u8")
+	// FFmpeg interprets the entire segment pattern (including its directory)
+	// as a template. Use relative output leaves in a private working directory
+	// so percent signs and Windows separators in TEMP never enter the manifest.
+	for _, input := range []*string{&ffmpegInput, &opts.FusionAudioURL} {
+		if *input == "" || !isLocalRelayInput(*input) {
+			continue
+		}
+		local, err := ResolveMediaInput(*input)
+		if err != nil {
+			return nil, err
+		}
+		if !filepath.IsAbs(local) {
+			local, err = filepath.Abs(local)
+			if err != nil {
+				return nil, err
+			}
+		}
+		*input = local
+	}
+	const playlistName = "index.m3u8"
+	playlistPath := filepath.Join(tempDir, playlistName)
 	segExt := ".ts"
 	if opts.UseFMP4HLS {
 		segExt = ".m4s"
 	}
-	segPattern := filepath.Join(tempDir, "seg_%05d"+segExt)
-	args := BuildFFmpegHLSArgs(opts, ffmpegInput, segPattern, playlistPath, useProxyUpstream)
+	segPattern := "seg_%05d" + segExt
+	args := BuildFFmpegHLSArgs(opts, ffmpegInput, segPattern, playlistName, useProxyUpstream)
+	if audioOnly && opts.finiteHLS() {
+		// FFmpeg would otherwise auto-select an album cover as a video track.
+		args = slices.Insert(args, len(args)-1, "-vn")
+	}
 
 	procCtx, cancel := context.WithCancel(context.Background())
 	sess.cancel = cancel
+	// An explicitly configured relative executable still belongs to the parent.
+	if !filepath.IsAbs(ff) && strings.ContainsAny(ff, `/\`) {
+		ff, err = filepath.Abs(ff)
+		if err != nil {
+			return nil, err
+		}
+	}
 	cmd := newFFmpegCommand(procCtx, ff, args...)
+	cmd.Dir = tempDir
 
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), opts.URL, opts.ProxyURL, isHTTPRelayInput(opts.URL),
 		opts.DisableSystemProxy, useProxyUpstream || hasAudioProxy)
@@ -2832,7 +2964,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 		releaseJob()
 		endList := false
 		if err == nil {
-			if raw, rErr := os.ReadFile(playlistPath); rErr == nil {
+			if raw, rErr := readRelayFile(playlistPath); rErr == nil {
 				endList = bytes.Contains(raw, []byte("#EXT-X-ENDLIST"))
 			}
 		}
@@ -2858,7 +2990,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	defer ticker.Stop()
 
 	checkReady := func() (bool, error) {
-		raw, err := os.ReadFile(playlistPath)
+		raw, err := readRelayFile(playlistPath)
 		if err != nil || !hasReadyHLSSegment(tempDir, raw, opts.UseFMP4HLS) {
 			return false, nil
 		}
@@ -2932,14 +3064,15 @@ const ffprobeOutputLimit = 4 << 20
 // continuing to accept (and discard) the rest, so the child never blocks on a
 // full pipe.
 type boundedOutputWriter struct {
-	buf   []byte
-	limit int
+	buf       []byte
+	limit     int
+	truncated bool
 }
 
 func (b *boundedOutputWriter) Write(p []byte) (int, error) {
-	if room := b.limit - len(b.buf); room > 0 {
-		b.buf = append(b.buf, p[:min(room, len(p))]...)
-	}
+	keep := min(b.limit-len(b.buf), len(p))
+	b.buf = append(b.buf, p[:keep]...)
+	b.truncated = b.truncated || keep < len(p)
 	return len(p), nil
 }
 
@@ -2947,35 +3080,60 @@ func (b *boundedOutputWriter) Write(p []byte) (int, error) {
 func runBoundedFFprobe(cmd *exec.Cmd) ([]byte, error) {
 	out := &boundedOutputWriter{limit: ffprobeOutputLimit}
 	cmd.Stdout = out
-	err := winproc.RunInKillOnCloseJob(cmd)
-	return out.buf, err
+	if err := winproc.RunInKillOnCloseJob(cmd); err != nil {
+		return nil, err
+	}
+	if out.truncated {
+		return nil, errors.New("ffprobe JSON exceeds output limit")
+	}
+	if !ojson.ValidBytes(out.buf) {
+		return nil, errors.New("ffprobe emitted invalid JSON")
+	}
+	return out.buf, nil
 }
 
 const ffmpegStderrLimit = 64 << 10
 
 // ffmpegStderr keeps the end of the diagnostic stream. Read it after cmd.Wait.
 type ffmpegStderr struct {
-	tail []byte
+	tail  []byte
+	start int // oldest byte when tail is full
 }
 
 func (b *ffmpegStderr) Write(p []byte) (int, error) {
 	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	if b.tail == nil {
+		b.tail = make([]byte, 0, ffmpegStderrLimit)
+	}
 	if n >= ffmpegStderrLimit {
-		b.tail = b.tail[:0]
-		p = p[n-ffmpegStderrLimit:]
-	} else if overflow := len(b.tail) + n - ffmpegStderrLimit; overflow > 0 {
-		b.tail = b.tail[:copy(b.tail, b.tail[overflow:])]
+		b.tail = append(b.tail[:0], p[n-ffmpegStderrLimit:]...)
+		b.start = 0
+		return n, nil
 	}
-	if cap(b.tail)-len(b.tail) < len(p) {
-		tail := make([]byte, len(b.tail), ffmpegStderrLimit)
-		copy(tail, b.tail)
-		b.tail = tail
+	fill := min(n, ffmpegStderrLimit-len(b.tail))
+	b.tail = append(b.tail, p[:fill]...)
+	p = p[fill:]
+	if len(p) > 0 {
+		first := copy(b.tail[b.start:], p)
+		copy(b.tail, p[first:])
+		b.start = (b.start + len(p)) % ffmpegStderrLimit
 	}
-	b.tail = append(b.tail, p...)
 	return n, nil
 }
 
-func (b *ffmpegStderr) String() string { return string(b.tail) }
+func (b *ffmpegStderr) String() string {
+	if b.start == 0 {
+		return string(b.tail)
+	}
+	var msg strings.Builder
+	msg.Grow(len(b.tail))
+	msg.Write(b.tail[b.start:])
+	msg.Write(b.tail[:b.start])
+	return msg.String()
+}
 
 // probeVideoOutputStrategy inspects a local file or the loopback proxy used for playback.
 // When a short probe reports audio without video, it confirms with FFprobe's default probe
@@ -2985,7 +3143,7 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 	if ffprobe == "" {
 		return false, "", true, false, false, false
 	}
-	input, err := normalizeFFmpegInput(opts.URL)
+	input, err := ResolveMediaInput(opts.URL)
 	if err != nil {
 		return false, "", true, false, false, false
 	}
@@ -3006,7 +3164,7 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 		}
 		pctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		args := []string{"-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt", "-of", "json"}
+		args := []string{"-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt:stream_disposition=attached_pic", "-of", "json"}
 		if short {
 			args = append(args, "-probesize", "1048576", "-analyzeduration", "1500000")
 		}
@@ -3029,6 +3187,9 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 			case "audio":
 				hasAudioOut = true
 			case "video":
+				if stream.Get("disposition.attached_pic").Bool() {
+					continue
+				}
 				codec := strings.ToLower(stream.Get("codec_name").String())
 				format := strings.TrimSpace(stream.Get("pix_fmt").String())
 				if format == "" || strings.EqualFold(format, "none") {
@@ -3092,10 +3253,11 @@ func firstHLSSegment(raw []byte, useFMP4 bool) string {
 		ext = ".m4s"
 	}
 	for line := range bytes.Lines(raw) {
-		uri := strings.TrimSpace(string(line))
-		if uri == "" || strings.HasPrefix(uri, "#") {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] == '#' {
 			continue
 		}
+		uri := string(line)
 		if !strings.ContainsAny(uri, `/\`) && strings.EqualFold(filepath.Ext(uri), ext) && filepath.IsLocal(uri) {
 			return uri
 		}
@@ -3121,22 +3283,23 @@ func firstHLSSegmentAudioOnly(ctx context.Context, ffprobeOverride, dir, segment
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	args := []string{"-v", "error", "-count_packets", "-show_entries", "stream=codec_type,nb_read_packets", "-of", "json"}
-	input := filepath.Join(dir, segment)
-	var stdin io.Reader
+	// Give both segment types the same delete-sharing lifetime while FFprobe
+	// counts packets. FFmpeg can rotate a live segment during this probe.
+	media, err := openRelayFile(filepath.Join(dir, segment))
+	if err != nil {
+		return false
+	}
+	defer media.Close()
+	var stdin io.Reader = media
 	if useFMP4 {
-		init, err := os.Open(filepath.Join(dir, "init.mp4"))
+		init, err := openRelayFile(filepath.Join(dir, "init.mp4"))
 		if err != nil {
 			return false
 		}
 		defer init.Close()
-		media, err := os.Open(input)
-		if err != nil {
-			return false
-		}
-		defer media.Close()
-		input, stdin = "pipe:0", io.MultiReader(init, media)
+		stdin = io.MultiReader(init, media)
 	}
-	args = append(args, "-protocol_whitelist", ffmpegLocalProtocols, "-i", input)
+	args = append(args, "-protocol_whitelist", ffmpegLocalProtocols, "-i", "pipe:0")
 	cmd := newFFmpegCommand(ctx, ffprobe, args...)
 	cmd.Stdin = stdin
 	output, err := runBoundedFFprobe(cmd)
@@ -3191,17 +3354,6 @@ func extendRelayWriteDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relayWriteTimeout))
 }
 
-// rollingDeadlineWriter refreshes the write deadline before every Write, so a
-// long transfer stays bounded per write rather than per file.
-type rollingDeadlineWriter struct {
-	http.ResponseWriter
-}
-
-func (d rollingDeadlineWriter) Write(p []byte) (int, error) {
-	extendRelayWriteDeadline(d.ResponseWriter)
-	return d.ResponseWriter.Write(p)
-}
-
 // countingResponseWriter records the bytes a handler actually writes to the
 // client. http.ServeContent consults the request method and Range header
 // itself, so counting at write time keeps a ranged 206 response's transferred
@@ -3213,11 +3365,20 @@ type countingResponseWriter struct {
 }
 
 func (c *countingResponseWriter) Write(p []byte) (int, error) {
+	extendRelayWriteDeadline(c.ResponseWriter)
 	n, err := c.ResponseWriter.Write(p)
 	if n > 0 {
 		c.session.recordBytes(int64(n))
 	}
 	return n, err
+}
+
+func (c *countingResponseWriter) ReadFrom(r io.Reader) (int64, error) {
+	buf := relayCopyBufPool.Get().(*[32 << 10]byte)
+	defer relayCopyBufPool.Put(buf)
+	// Keep ServeContent's full and ranged transfers on the counted,
+	// deadline-refreshing Write path without recursing through ReadFrom.
+	return io.CopyBuffer(struct{ io.Writer }{c}, r, buf[:])
 }
 
 // relayCopyBufPool recycles the 32 KiB buffers used to pump upstream bodies to
@@ -3355,14 +3516,9 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	headers := sess.headers
-	if sess.origOrigin == "" || canonicalOrigin(upstreamURL) != sess.origOrigin {
-		headers = make(map[string]string, len(sess.headers))
-		for k, v := range sess.headers {
-			if !isCredentialHeader(k) {
-				headers[k] = v
-			}
-		}
+	headers := sess.originHeaders
+	if headers != sess.crossHeaders && (sess.origOrigin == "" || canonicalOrigin(upstreamURL) != sess.origOrigin) {
+		headers = sess.crossHeaders
 	}
 	rng := strings.TrimSpace(req.Header.Get("Range"))
 	headOnly := req.Method == http.MethodHead
@@ -3378,11 +3534,18 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if source.ForwardHLSDeliveryDirectives(upReq.URL, query) && sess.blockingClient != nil {
 			client = sess.blockingClient
 		}
-		source.ApplyHeaders(upReq, headers, sess.ua)
+		upReq.Header = headers.header.Clone()
+		if headers.host != "" {
+			upReq.Host = headers.host
+		}
 		if withoutRange {
 			upReq.Header.Del("Range")
+			upReq.Header.Del("If-Range")
 		} else if rng != "" {
 			upReq.Header.Set("Range", rng)
+			if validator := req.Header.Get("If-Range"); validator != "" {
+				upReq.Header.Set("If-Range", validator)
+			}
 		}
 		reqClient := wrapRelayScopedClient(client, sess.jar, upstreamURL, allowRestricted)
 		transport := reqClient.Transport
@@ -3419,11 +3582,16 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	}
 
 	knownPlaylist := isLikelyHLSURL(upstreamURL)
-	withoutRange := knownPlaylist
+	// The parent manifest also identifies variant and rendition playlists
+	// whose upstream URL has no HLS suffix. Fetch enough to rewrite them even
+	// when a player probes with a two-byte range. The generic stream.m3u8
+	// entry can still be ordinary seekable media.
+	playlistHint := leaf == "seg.m3u8" || (sess.entryIsPlaylist && upstreamURL == sess.OriginalURL)
+	withoutRange := knownPlaylist || playlistHint
 	fetchWithRangeRetry := func(ctx context.Context, method string) (*http.Response, error) {
 		resp, err := fetch(ctx, method, withoutRange)
 		if !withoutRange && err == nil && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Request.Header.Get("Range"))), "bytes=0-") {
+			strings.EqualFold(strings.TrimSpace(resp.Request.Header.Get("Range")), "bytes=0-") {
 			resp.Body.Close()
 			withoutRange = true
 			return fetch(ctx, method, true)
@@ -3441,7 +3609,8 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		// and close the response without reading or draining its live body.
 		fallbackCtx, cancelFallback := context.WithTimeout(upCtx, 2*time.Second)
 		defer cancelFallback()
-		resp, err = fetchWithRangeRetry(fallbackCtx, http.MethodGet)
+		upCtx, method = fallbackCtx, http.MethodGet
+		resp, err = fetchWithRangeRetry(upCtx, method)
 	}
 	if err != nil {
 		http.Error(w, sanitizedRelayError(err), http.StatusBadGateway)
@@ -3455,22 +3624,9 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 
 	ct := resp.Header.Get("Content-Type")
 	isPlaylist := knownPlaylist || isLikelyHLSURL(resp.Request.URL.String()) ||
-		strings.Contains(strings.ToLower(ct), "mpegurl")
-	if headOnly {
-		setProxyResponseHeaders(w.Header(), resp, leaf)
-		if isPlaylist && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" &&
-			!netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) {
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			w.Header().Set("Cache-Control", "no-cache")
-			// The relay computes the rewritten playlist length from the body.
-			w.Header().Del("Content-Length")
-		}
-		extendRelayWriteDeadline(w)
-		w.WriteHeader(resp.StatusCode)
-		return
-	}
+		strings.Contains(strings.ToLower(ct), "mpegurl") || (playlistHint && (headOnly || partialHLSResponse(resp)))
 	playlistRetried := false
-	if !isPlaylist {
+	if !headOnly && !isPlaylist {
 		switch netx.InspectPartialGzipHLS(resp) {
 		case netx.PartialGzipHLS:
 			isPlaylist = true
@@ -3488,15 +3644,22 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	var bufp *[32 << 10]byte
+	defer func() {
+		if bufp != nil {
+			relayCopyBufPool.Put(bufp)
+		}
+	}()
 	var sniffed []byte
 	var sniffEOF bool
 	canSniff := resp.StatusCode == http.StatusOK ||
 		(resp.StatusCode == http.StatusPartialContent &&
 			strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Range"))), "bytes 0-"))
-	if !isPlaylist && canSniff && resp.Header.Get("Content-Encoding") == "" {
+	if !headOnly && !isPlaylist && canSniff && resp.Header.Get("Content-Encoding") == "" {
 		// Sniff the initial prefix so extensionless HLS playlists served with generic content types
 		// (even when the player/ffprobe sent Range: bytes=0-) are detected and have URIs rewritten.
-		head := make([]byte, 512)
+		bufp = relayCopyBufPool.Get().(*[32 << 10]byte)
+		head := bufp[:512:512]
 		n, sErr := readPrefix(resp.Body, head, 16)
 		if n > 0 {
 			sniffed = head[:n]
@@ -3513,10 +3676,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	if isPlaylist && resp.StatusCode == http.StatusPartialContent {
+	if isPlaylist && partialHLSResponse(resp) {
 		if !withoutRange && resp.Request.Header.Get("Range") != "" {
 			resp.Body.Close()
-			resp, err = fetch(upCtx, http.MethodGet, true)
+			resp, err = fetch(upCtx, method, true)
 			if err != nil {
 				http.Error(w, sanitizedRelayError(err), http.StatusBadGateway)
 				return
@@ -3525,10 +3688,32 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			sniffed, sniffEOF = nil, false
 			ct = resp.Header.Get("Content-Type")
 		}
-		if resp.StatusCode == http.StatusPartialContent {
+		if partialHLSResponse(resp) {
 			http.Error(w, "upstream returned a partial HLS playlist without a range request", http.StatusBadGateway)
 			return
 		}
+	}
+
+	if headOnly {
+		setProxyResponseHeaders(w.Header(), resp, leaf)
+		// A full GET decodes a single gzip coding before copying or rewriting
+		// the body. Its decoded length is unavailable from upstream HEAD.
+		encodings := resp.Header.Values("Content-Encoding")
+		if resp.StatusCode == http.StatusOK && len(encodings) == 1 && strings.EqualFold(strings.TrimSpace(encodings[0]), "gzip") {
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Content-Length")
+		}
+		if isPlaylist && resp.StatusCode == http.StatusOK && w.Header().Get("Content-Encoding") == "" &&
+			!netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.Header().Set("Cache-Control", "no-cache")
+			// The relay computes the rewritten playlist length from the body.
+			w.Header().Del("Content-Length")
+			w.Header().Del("Accept-Ranges")
+		}
+		extendRelayWriteDeadline(w)
+		w.WriteHeader(resp.StatusCode)
+		return
 	}
 
 	if isPlaylist && resp.StatusCode == http.StatusOK &&
@@ -3578,12 +3763,22 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
+		extendRelayWriteDeadline(w)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(raw)
 		return
 	}
 
 	setProxyResponseHeaders(w.Header(), resp, leaf)
+	// These validators describe the upstream bytes. A rewritten manifest or
+	// decoded body has a different representation and cannot reuse them.
+	if !resp.Uncompressed && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+		for _, name := range []string{"ETag", "Last-Modified"} {
+			if validator := resp.Header.Get(name); validator != "" {
+				w.Header().Set(name, validator)
+			}
+		}
+	}
 	extendRelayWriteDeadline(w)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
@@ -3599,8 +3794,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	if sniffEOF {
 		return
 	}
-	bufp := relayCopyBufPool.Get().(*[32 << 10]byte)
-	defer relayCopyBufPool.Put(bufp)
+	// The sniffed prefix has already been written, so its storage is reusable.
+	if bufp == nil {
+		bufp = relayCopyBufPool.Get().(*[32 << 10]byte)
+	}
 	buf := bufp[:]
 	for {
 		n, rErr := resp.Body.Read(buf)
@@ -3647,10 +3844,44 @@ func setProxyResponseHeaders(dst http.Header, resp *http.Response, leaf string) 
 	}
 }
 
+func (s *Session) openSegment(path string) (*os.File, error) {
+	f, err := openRelayFile(path)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		_ = f.Close()
+		return nil, os.ErrClosed
+	}
+	if s.segmentReaders == nil {
+		s.segmentReaders = make(map[*os.File]struct{})
+	}
+	s.segmentReaders[f] = struct{}{}
+	return f, nil
+}
+
+func (s *Session) closeSegment(f *os.File) {
+	_ = f.Close()
+	s.mu.Lock()
+	delete(s.segmentReaders, f)
+	s.mu.Unlock()
+}
+
+func readRelayFile(path string) ([]byte, error) {
+	f, err := openRelayFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
 func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 	rest := strings.TrimPrefix(req.URL.Path, "/hls/")
 	id, file, ok := strings.Cut(rest, "/")
-	if !ok || id == "" || file == "" || strings.Contains(file, "/") || strings.Contains(file, "..") {
+	if !ok || id == "" || !filepath.IsLocal(file) || strings.ContainsAny(file, `/\:`) || strings.Contains(file, "..") {
 		http.NotFound(w, req)
 		return
 	}
@@ -3663,16 +3894,7 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 	}
 	full := filepath.Join(sess.tempDir, filepath.Base(file))
 	if strings.HasSuffix(strings.ToLower(file), ".m3u8") {
-		readPlaylist := func() ([]byte, error) {
-			playlist, err := openRelayFile(full)
-			if err != nil {
-				return nil, err
-			}
-			data, rErr := io.ReadAll(playlist)
-			_ = playlist.Close()
-			return data, rErr
-		}
-		data, err := readPlaylist()
+		data, err := readRelayFile(full)
 		if err != nil {
 			http.NotFound(w, req)
 			return
@@ -3683,14 +3905,13 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 			// retry once briefly, then fall back to the last valid manifest so
 			// AVPlayer never receives a 0-byte 200 OK that stalls playback.
 			time.Sleep(20 * time.Millisecond)
-			if retry, rErr := readPlaylist(); rErr == nil && bytes.HasPrefix(bytes.TrimSpace(retry), []byte("#EXTM3U")) {
+			if retry, rErr := readRelayFile(full); rErr == nil && bytes.HasPrefix(bytes.TrimSpace(retry), []byte("#EXTM3U")) {
 				data = retry
 				trimmed = bytes.TrimSpace(data)
 			}
 		}
 		var text string
 		if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-			sess.recordBytes(int64(len(data)))
 			text = annotateLocalHLSPlaylist(string(data), localHLSPlaylistIsFinite(sess, data))
 			sess.mu.Lock()
 			sess.lastValidPlaylist = text
@@ -3707,7 +3928,11 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 		extendRelayWriteDeadline(w)
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-cache")
-		_, _ = io.WriteString(w, text)
+		w.Header().Set("Content-Length", strconv.Itoa(len(text)))
+		if req.Method != http.MethodHead {
+			n, _ := io.WriteString(w, text)
+			sess.recordBytes(int64(n))
+		}
 		return
 	}
 	// Media segments stream from disk with Range support instead of being read
@@ -3717,12 +3942,12 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 	// or a HEAD probe does not count the full file. openRelayFile grants
 	// delete sharing on Windows so temp-dir cleanup is not blocked by a
 	// response that is still finishing.
-	f, err := openRelayFile(full)
+	f, err := sess.openSegment(full)
 	if err != nil {
 		http.NotFound(w, req)
 		return
 	}
-	defer f.Close()
+	defer sess.closeSegment(f)
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		http.NotFound(w, req)
@@ -3734,7 +3959,7 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 		contentType = "video/mp4"
 	}
 	w.Header().Set("Content-Type", contentType)
-	http.ServeContent(&countingResponseWriter{ResponseWriter: rollingDeadlineWriter{w}, session: sess}, req, filepath.Base(file), info.ModTime(), f)
+	http.ServeContent(&countingResponseWriter{ResponseWriter: w, session: sess}, req, filepath.Base(file), info.ModTime(), f)
 }
 
 const (
@@ -3805,36 +4030,36 @@ func (s *Session) rewritePlaylist(text string, baseURL *url.URL, inherited sourc
 // all). A VOD playlist that cannot fit the proxy registry therefore fails the whole
 // response instead of returning HTTP 200 with already-evicted early segments.
 func (s *Session) rewritePlaylistBounded(text string, baseURL *url.URL, inherited source.HLSVariables) (string, error) {
-	return rewriteProxyPlaylistBounded(&s.allowed, s.ID, text, baseURL, inherited, s.isPublicOrigin())
-}
-
-// rewriteProxyPlaylistBounded rewrites text so every URI it carries points back at the
-// relay. When the stream's initial origin is public, a URI that names an
-// internal destination is refused outright: a public manifest must not be able to
-// register http://169.254.169.254/... or http://127.0.0.1:... as a relay segment.
-// Streams whose own origin is local or on the LAN keep their previous behaviour, since
-// internal segments are exactly what such a source serves.
-func rewriteProxyPlaylistBounded(targets *source.HLSProxyTargets, sessionID, text string, baseURL *url.URL, inherited source.HLSVariables, publicOrigin bool) (string, error) {
-	batch := targets.NewBatch()
+	if s.sessCtx != nil && s.sessCtx.Err() != nil {
+		return "", s.sessCtx.Err()
+	}
+	publicOrigin := s.isPublicOrigin()
+	batch := s.allowed.NewBatch()
+	var publicAuthority string
 	rewritten, err := source.RewriteProxyHLSPlaylistWithVariablesBoundedErr(text, baseURL, inherited, source.MaxExpandedHLSPlaylistBytes, func(absURL, ext string, vars source.HLSVariables) (string, error) {
 		if publicOrigin {
-			u, parseErr := url.Parse(absURL)
-			if parseErr != nil {
-				return "", source.ErrHLSDisallowedURI
-			}
-			if isRelayRestrictedHost(u.Hostname()) {
-				return "", source.ErrHLSDisallowedURI
+			var authorityErr error
+			publicAuthority, authorityErr = checkPublicHLSAuthority(absURL, publicAuthority)
+			if authorityErr != nil {
+				return "", authorityErr
 			}
 		}
 		token, regErr := batch.Register(absURL, vars)
 		if regErr != nil {
 			return "", regErr
 		}
-		return fmt.Sprintf("/proxy/%s/seg%s?t=%s", sessionID, ext, token), nil
+		return "/proxy/" + s.ID + "/seg" + ext + "?t=" + token, nil
 	})
 	if err != nil {
 		batch.Abort()
 		return "", err
+	}
+	// Stop clears the registry. A rewrite that already buffered the manifest
+	// may finish staging after Stop, but must never publish fresh targets then.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return "", context.Canceled
 	}
 	if err := batch.Commit(); err != nil {
 		return "", err
@@ -3842,11 +4067,36 @@ func rewriteProxyPlaylistBounded(targets *source.HLSProxyTargets, sessionID, tex
 	return rewritten, nil
 }
 
+// checkPublicHLSAuthority reuses the last parsed authority within this rewrite.
+// A path or query boundary guarantees the authority ends at the same byte.
+// Escapes, fragments and control bytes still go through net/url validation.
+func checkPublicHLSAuthority(raw, previous string) (string, error) {
+	if suffix, ok := strings.CutPrefix(raw, previous); previous != "" && ok {
+		if suffix == "" || ((suffix[0] == '/' || suffix[0] == '?') && !strings.ContainsAny(suffix, "%#") && !hasControlByte(suffix)) {
+			return previous, nil
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || isRelayRestrictedHost(u.Hostname()) {
+		return "", source.ErrHLSDisallowedURI
+	}
+	if u.Host != "" && u.Opaque == "" && u.Scheme != "" {
+		start := len(u.Scheme) + len("://")
+		if end := strings.IndexAny(raw[start:], "/?#"); end >= 0 {
+			return raw[:start+end], nil
+		}
+		return raw, nil
+	}
+	return previous, nil
+}
+
 // writeHLSRewriteError reports a failed manifest rewrite as 502, distinguishing a
 // playlist that points at an internal destination from one whose protected target set
 // cannot fit the proxy registry, and from one that exceeds the playlist byte budget.
 func writeHLSRewriteError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, context.Canceled):
+		http.Error(w, "session closed", http.StatusGone)
 	case errors.Is(err, source.ErrHLSDisallowedURI):
 		http.Error(w, "upstream HLS playlist references a disallowed URI", http.StatusBadGateway)
 	case errors.Is(err, source.ErrHLSProxyBudgetExceeded):
@@ -3858,19 +4108,26 @@ func writeHLSRewriteError(w http.ResponseWriter, err error) {
 
 func rewriteHLSPlaylist(text string, baseURL *url.URL, sessionID string, register func(absURL string) string) string {
 	return source.RewriteProxyHLSPlaylist(text, baseURL, func(absURL, ext string) string {
-		return fmt.Sprintf("/proxy/%s/seg%s?t=%s", sessionID, ext, register(absURL))
+		return "/proxy/" + sessionID + "/seg" + ext + "?t=" + register(absURL)
 	})
 }
 
 func isLikelyHLSURL(raw string) bool {
 	raw = strings.TrimSpace(raw)
-	if !isLocalRelayInput(raw) {
-		if _, err := url.Parse(raw); err != nil {
-			return strings.Contains(strings.ToLower(raw), ".m3u8")
-		}
+	var ext string
+	if isLocalRelayInput(raw) {
+		ext = relayInputExtension(raw)
+	} else if u, err := url.Parse(raw); err == nil {
+		ext = path.Ext(u.Path)
+	} else {
+		return strings.Contains(strings.ToLower(raw), ".m3u8")
 	}
-	ext := strings.ToLower(relayInputExtension(raw))
-	return ext == ".m3u8" || ext == ".m3u"
+	switch strings.ToLower(ext) {
+	case ".m3u8", ".m3u":
+		return true
+	default:
+		return false
+	}
 }
 
 // Bounds for the unauthenticated RTSP DESCRIBE redirect probe. Servers on the
@@ -3887,7 +4144,7 @@ func DetectRTSPRedirect(ctx context.Context, rawURL, userAgent string) (string, 
 	return detectRTSPRedirect(ctx, rawURL, userAgent, net.DefaultResolver.LookupNetIP)
 }
 
-func detectRTSPRedirect(ctx context.Context, rawURL, userAgent string, lookupIP func(context.Context, string, string) ([]netip.Addr, error)) (string, error) {
+func detectRTSPRedirect(ctx context.Context, rawURL, userAgent string, lookupIP func(context.Context, string, string) ([]netip.Addr, error)) (location string, err error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || !strings.EqualFold(u.Scheme, "rtsp") || u.Host == "" {
 		return "", errors.New("not an rtsp url")
@@ -3911,6 +4168,14 @@ func detectRTSPRedirect(ctx context.Context, rawURL, userAgent string, lookupIP 
 		return "", err
 	}
 	defer conn.Close()
+	// DialContext stops observing the context after the socket is connected.
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() {
+		stopClose()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			location, err = "", ctxErr
+		}
+	}()
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	var req strings.Builder
@@ -4041,7 +4306,7 @@ func ProbeStreamInfoWithProxyOpts(ctx context.Context, ffprobeOverride, rawURL, 
 
 func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHTTP, useProxyUpstream bool) ([]byte, error) {
 	args := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
-	probeURL, err := normalizeFFmpegInput(opts.URL)
+	probeURL, err := ResolveMediaInput(opts.URL)
 	if err != nil {
 		return nil, err
 	}
@@ -4095,7 +4360,7 @@ func parseStreamMetrics(out []byte) *StreamMetrics {
 	if br, err := strconv.ParseInt(parsed.Get("format.bit_rate").String(), 10, 64); err == nil && br > 0 {
 		m.VideoBitrate = br
 	}
-	for _, st := range parsed.Get("streams").Array() {
+	addStream := func(_, st ojson.Result) bool {
 		ct := strings.ToLower(st.Get("codec_type").String())
 		idx := int(st.Get("index").Int())
 		codec := st.Get("codec_name").String()
@@ -4103,7 +4368,7 @@ func parseStreamMetrics(out []byte) *StreamMetrics {
 		title := st.Get("tags.title").String()
 		switch ct {
 		case "video":
-			if m.Width == 0 {
+			if m.Width == 0 && !st.Get("disposition.attached_pic").Bool() {
 				m.Width = int(st.Get("width").Int())
 				m.Height = int(st.Get("height").Int())
 				m.VideoCodec = codec
@@ -4136,12 +4401,20 @@ func parseStreamMetrics(out []byte) *StreamMetrics {
 			// codec_type="subtitle", codec_name="text"; ignore it so auto-subtitle
 			// does not open a permanent second live connection trying to decode it.
 			if strings.EqualFold(codec, "text") && strings.TrimSpace(lang) == "" && strings.TrimSpace(title) == "" {
-				continue
+				return true
 			}
 			m.SubtitleTracks = append(m.SubtitleTracks, TrackItem{
 				Index: idx, Language: lang, Title: title, Codec: codec,
 			})
 		}
+		return true
+	}
+	streams := parsed.Get("streams")
+	if streams.IsArray() {
+		streams.ForEach(addStream)
+	} else if streams.Exists() {
+		// Keep accepting a lone stream object from lenient probe output.
+		addStream(ojson.Result{}, streams)
 	}
 	m.SetAudioTracks(m.AudioTracks, 0)
 	return m

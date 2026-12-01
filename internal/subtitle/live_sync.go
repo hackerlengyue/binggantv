@@ -2,6 +2,7 @@ package subtitle
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,8 +40,8 @@ const liveMaxDedupLines = 8
 // the same text.
 const liveMaxChangeScan = 64
 
-// NewLiveCueIndex builds an index over cues. The caller's slice is copied and
-// left untouched, ordered or not. Cues that can never display are skipped:
+// NewLiveCueIndex builds an index over cues without changing or retaining the
+// caller's slice. Cues that can never display are skipped:
 // End <= Start, or text that is empty after blank lines are trimmed.
 func NewLiveCueIndex(cues []Cue) *LiveCueIndex {
 	idx := &LiveCueIndex{lineOff: []int{0}}
@@ -48,19 +49,21 @@ func NewLiveCueIndex(cues []Cue) *LiveCueIndex {
 		return idx
 	}
 
-	sorted := make([]Cue, len(cues))
-	copy(sorted, cues)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Start < sorted[j].Start })
+	if !cuesSortedByStart(cues) {
+		cues = sortCues(slices.Clone(cues))
+	}
 
-	idx.starts = make([]time.Duration, 0, len(sorted))
-	idx.ends = make([]time.Duration, 0, len(sorted))
-	idx.maxEnd = make([]time.Duration, 0, len(sorted))
-	for _, cue := range sorted {
+	idx.starts = make([]time.Duration, 0, len(cues))
+	idx.ends = make([]time.Duration, 0, len(cues))
+	idx.maxEnd = make([]time.Duration, 0, len(cues))
+	idx.lineOff = make([]int, 1, len(cues)+1)
+	for _, cue := range cues {
 		if cue.End <= cue.Start {
 			continue
 		}
-		lines := liveCueLines(cue.Text)
-		if len(lines) == 0 {
+		before := len(idx.lines)
+		idx.lines = appendLiveCueLines(idx.lines, cue.Text)
+		if len(idx.lines) == before {
 			continue
 		}
 		idx.starts = append(idx.starts, cue.Start)
@@ -70,7 +73,6 @@ func NewLiveCueIndex(cues []Cue) *LiveCueIndex {
 			prefixEnd = idx.maxEnd[n-1]
 		}
 		idx.maxEnd = append(idx.maxEnd, prefixEnd)
-		idx.lines = append(idx.lines, lines...)
 		idx.lineOff = append(idx.lineOff, len(idx.lines))
 	}
 	return idx
@@ -128,9 +130,8 @@ func (idx *LiveCueIndex) NextChangeAfter(pos time.Duration, offsetMs int) (time.
 		nextText := idx.textAt(event)
 		if nextText != text || scanned >= liveMaxChangeScan {
 			at := saturatingSubDuration(event, off)
-			if at <= pos {
-				// Only reachable when saturating arithmetic collapses the
-				// delay; there is no usable answer.
+			if at <= pos || saturatingAddDuration(at, off) != event {
+				// This boundary lies outside the representable playback timeline.
 				return 0, false
 			}
 			return at, true
@@ -148,9 +149,6 @@ func (idx *LiveCueIndex) textAt(t time.Duration) string {
 	// A single active cue with one line is the common case; its line is
 	// already normalized, so return it as-is.
 	if hi-lo == 1 {
-		if idx.ends[lo] <= t {
-			return ""
-		}
 		lines := idx.lines[idx.lineOff[lo]:idx.lineOff[lo+1]]
 		if len(lines) == 1 {
 			return lines[0]
@@ -204,7 +202,13 @@ func (idx *LiveCueIndex) textAt(t time.Duration) string {
 // ended cues between lo and hi; callers check ends[i] > t.
 func (idx *LiveCueIndex) activeRange(t time.Duration) (lo, hi int) {
 	hi = sort.Search(len(idx.starts), func(i int) bool { return idx.starts[i] > t })
-	lo = sort.Search(hi, func(i int) bool { return idx.maxEnd[i] > t })
+	switch {
+	case hi == 0 || idx.maxEnd[hi-1] <= t:
+		return hi, hi
+	case hi == 1 || idx.maxEnd[hi-2] <= t:
+		return hi - 1, hi
+	}
+	lo = sort.Search(hi-1, func(i int) bool { return idx.maxEnd[i] > t })
 	return lo, hi
 }
 
@@ -229,10 +233,9 @@ func (idx *LiveCueIndex) nextEventAfter(t time.Duration) (time.Duration, bool) {
 	return event, found
 }
 
-// liveCueLines splits cue text into display lines, trimming surrounding space
+// appendLiveCueLines appends display lines, trimming surrounding space
 // and dropping blank lines. Trailing "\r" from CRLF input is trimmed as well.
-func liveCueLines(text string) []string {
-	var lines []string
+func appendLiveCueLines(lines []string, text string) []string {
 	for raw := range strings.Lines(text) {
 		if line := strings.TrimSpace(raw); line != "" {
 			lines = append(lines, line)

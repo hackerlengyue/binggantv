@@ -46,7 +46,7 @@ func (c *Client) OpenHomeInsert(ctx context.Context, controlURL string, afterID 
 		return 0, fmt.Errorf("decode Insert response: %w", err)
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(result.NewID), 10, 32)
-	if err != nil {
+	if err != nil || id == 0 {
 		return 0, fmt.Errorf("invalid Insert track ID %q", result.NewID)
 	}
 	return id, nil

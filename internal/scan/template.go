@@ -58,6 +58,7 @@ type templateRange struct {
 	count     int
 	base      int
 	width     int
+	maxDigits int
 	uppercase bool
 }
 
@@ -70,25 +71,43 @@ func ExpandTemplate(template string, maxCandidates int) ([]Candidate, error) {
 	}
 
 	candidates := make([]Candidate, count)
+	capacity := len(suffix)
+	for _, spec := range ranges {
+		capacity += len(spec.prefix) + spec.maxDigits
+	}
 	var value, offset big.Int
+	var digits [64]byte
 	for i := range candidates {
 		var url strings.Builder
+		url.Grow(capacity)
 		stride := count
 		for _, spec := range ranges {
 			stride /= spec.count
 			offset.SetInt64(int64(i / stride % spec.count))
-			number := value.Add(spec.start, &offset).Text(spec.base)
+			value.Add(spec.start, &offset)
+			var number []byte
+			if value.IsUint64() {
+				number = strconv.AppendUint(digits[:0], value.Uint64(), spec.base)
+			} else {
+				number = value.Append(digits[:0], spec.base)
+			}
 			if spec.uppercase {
-				number = strings.ToUpper(number)
+				for j, digit := range number {
+					if digit >= 'a' && digit <= 'f' {
+						number[j] = digit - 'a' + 'A'
+					}
+				}
 			}
 			url.WriteString(spec.prefix)
-			if pad := spec.width - len(number); pad > 0 {
-				url.WriteString(strings.Repeat("0", pad))
+			for range spec.width - len(number) {
+				url.WriteByte('0')
 			}
-			url.WriteString(number)
+			url.Write(number)
 		}
 		url.WriteString(suffix)
-		candidates[i] = Candidate{Index: i, Name: "扫源 " + strconv.Itoa(i+1), URL: url.String()}
+		name := append(digits[:0], "扫源 "...)
+		name = strconv.AppendInt(name, int64(i+1), 10)
+		candidates[i] = Candidate{Index: i, Name: string(name), URL: url.String()}
 	}
 	return candidates, nil
 }
@@ -144,7 +163,7 @@ func parseRange(raw string, remaining int) (templateRange, *ExpansionError) {
 		return templateRange{}, &ExpansionError{Kind: ExpansionMalformedRange, Range: raw}
 	}
 
-	spec := templateRange{base: 10}
+	spec := templateRange{base: 10, maxDigits: max(len(lower), len(upper))}
 	for _, endpoint := range []string{lower, upper} {
 		if len(endpoint) > 1 && endpoint[0] == '0' {
 			spec.width = max(spec.width, len(endpoint))

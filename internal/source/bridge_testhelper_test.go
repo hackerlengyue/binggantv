@@ -2,10 +2,22 @@ package source
 
 import (
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func clearTestProxyEnv(t *testing.T) {
+	t.Helper()
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			t.Setenv(name, "")
+		}
+	}
+}
 
 func round32BridgeProxyURL(t *testing.T, env []string) *url.URL {
 	t.Helper()

@@ -3,6 +3,7 @@ package subtitle
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +30,8 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"binggantv/internal/parser/m3u"
@@ -113,14 +117,7 @@ func writeSubtitleFFmpegHeaderBlock(b *strings.Builder, headers map[string]strin
 	}
 }
 
-var (
-	captionTags  = regexp.MustCompile(`(?i)</?(?:b|i|u|s|font|c|v|lang|ruby|rt)(?:\.[^\s>.]+)*(?:[ \t][^>]*|/)?>|<[0-9]{2}:(?:[0-9]{2}:)?[0-9]{2}\.[0-9]{3}>`)
-	assOverrides = regexp.MustCompile(`\{[^}]*\}`)
-
-	// assEscapeReplacer expands ASS text escapes once; hoisted so a long
-	// subtitle file does not rebuild it per dialogue line.
-	assEscapeReplacer = strings.NewReplacer(`\N`, " ", `\n`, " ", `\h`, " ")
-)
+var captionTags = regexp.MustCompile(`(?i)</?(?:b|i|u|s|font|c|v|lang|ruby|rt)(?:\.[^\s>.]+)*(?:[ \t][^>]*|/)?>|<[0-9]{2}:(?:[0-9]{2}:)?[0-9]{2}\.[0-9]{3}>`)
 
 // ParseSRT returns valid SubRip cues in start-time order.
 func ParseSRT(raw string) []Cue {
@@ -171,8 +168,9 @@ func parseArrowCues(lines []string, vtt bool) []Cue {
 		block := lines[:end]
 		lines = lines[end:]
 		if vtt {
-			keyword, _, _ := strings.Cut(strings.ReplaceAll(strings.TrimSpace(block[0]), "\t", " "), " ")
-			if keyword == "NOTE" || keyword == "STYLE" || keyword == "REGION" {
+			note, _, _ := strings.Cut(strings.TrimSpace(block[0]), " ")
+			note, _, _ = strings.Cut(note, "\t")
+			if note == "NOTE" {
 				continue
 			}
 		}
@@ -193,8 +191,11 @@ func parseArrowCues(lines []string, vtt bool) []Cue {
 		} else if len(block) < 2 {
 			continue
 		}
-		text := html.UnescapeString(captionTags.ReplaceAllString(strings.Join(block[1:], "\n"), ""))
-		cues = appendCueAt(cues, start, stop, text)
+		text := strings.Join(block[1:], "\n")
+		if strings.Contains(text, "<") {
+			text = captionTags.ReplaceAllString(text, "")
+		}
+		cues = appendCueAt(cues, start, stop, html.UnescapeString(text))
 	}
 	return sortCues(cues)
 }
@@ -209,12 +210,17 @@ func parseCueTimingLine(line string) (start, end time.Duration, ok bool) {
 	if !found {
 		return 0, 0, false
 	}
-	endFields := strings.Fields(rest) // WebVTT cue layout follows the ending time.
-	if len(endFields) == 0 {
+	// WebVTT cue layout follows the ending time.
+	var endField string
+	for field := range strings.FieldsSeq(rest) {
+		endField = field
+		break
+	}
+	if endField == "" {
 		return 0, 0, false
 	}
 	start, startOK := captionTimestamp(from)
-	end, endOK := captionTimestamp(endFields[0])
+	end, endOK := captionTimestamp(endField)
 	if !startOK || !endOK || start >= end {
 		return 0, 0, false
 	}
@@ -234,6 +240,8 @@ func ParseASS(raw string) []Cue {
 // parseASSLines parses ASS/SSA from already split lines.
 func parseASSLines(lines []string) []Cue {
 	var cues []Cue
+	var scratch []byte
+	var values [maxASSFormatFields]string
 	inEvents := true // also accept a standalone events block
 	count, startIndex, endIndex, textIndex := 10, 1, 2, 9
 	for _, line := range lines {
@@ -246,8 +254,12 @@ func parseASSLines(lines []string) []Cue {
 		if !inEvents || !ok {
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(kind)) {
-		case "format":
+		kind = strings.TrimSpace(kind)
+		if kind != "Dialogue" && kind != "Format" {
+			kind = strings.ToLower(kind)
+		}
+		switch kind {
+		case "Format", "format":
 			names, ok := splitASSFormat(fields)
 			if !ok {
 				// An absurdly wide Format line is rejected as a whole so the
@@ -265,16 +277,15 @@ func parseASSLines(lines []string) []Cue {
 					textIndex = i
 				}
 			}
-		case "dialogue":
+		case "Dialogue", "dialogue":
 			if startIndex < 0 || endIndex < 0 || textIndex < 0 {
 				continue
 			}
-			values := splitASSFields(fields, count, textIndex)
-			if values == nil {
+			if !splitASSFields(fields, values[:count], textIndex) {
 				continue
 			}
-			text := assOverrides.ReplaceAllString(values[textIndex], "")
-			text = assEscapeReplacer.Replace(text)
+			var text string
+			text, scratch = formatASSText(values[textIndex], scratch)
 			cues = appendCue(cues, values[startIndex], values[endIndex], text)
 		}
 	}
@@ -300,25 +311,65 @@ func splitASSFormat(fields string) ([]string, bool) {
 
 // The Text field can contain commas. Preserve it while reading the fixed-width
 // set of leading and trailing fields.
-func splitASSFields(line string, count, textIndex int) []string {
-	fields := strings.SplitN(line, ",", textIndex+1)
-	if len(fields) != textIndex+1 {
-		return nil
-	}
-	text := fields[textIndex]
-	if count == len(fields) {
-		return fields
-	}
-	fields = append(fields, make([]string, count-len(fields))...)
-	for i := count - 1; i > textIndex; i-- {
-		comma := strings.LastIndexByte(text, ',')
-		if comma < 0 {
-			return nil
+func splitASSFields(line string, fields []string, textIndex int) bool {
+	for i := 0; i < textIndex; i++ {
+		var ok bool
+		fields[i], line, ok = strings.Cut(line, ",")
+		if !ok {
+			return false
 		}
-		text, fields[i] = text[:comma], text[comma+1:]
 	}
-	fields[textIndex] = text
-	return fields
+	for i := len(fields) - 1; i > textIndex; i-- {
+		comma := strings.LastIndexByte(line, ',')
+		if comma < 0 {
+			return false
+		}
+		line, fields[i] = line[:comma], line[comma+1:]
+	}
+	fields[textIndex] = line
+	return true
+}
+
+// formatASSText reuses scratch across dialogue lines. Strip overrides first
+// so an escape split by an override is read the same way as a contiguous one.
+func formatASSText(text string, scratch []byte) (string, []byte) {
+	if strings.IndexAny(text, "{\\") < 0 {
+		return text, scratch
+	}
+	scratch = scratch[:0]
+	remaining := text
+	for {
+		plain, override, found := strings.Cut(remaining, "{")
+		if !found {
+			break
+		}
+		_, rest, closed := strings.Cut(override, "}")
+		if !closed {
+			break
+		}
+		scratch = append(scratch, plain...)
+		remaining = rest
+	}
+	scratch = append(scratch, remaining...)
+	read, written := 0, 0
+	for {
+		next := bytes.IndexByte(scratch[read:], '\\')
+		if next < 0 || read+next+1 == len(scratch) {
+			written += copy(scratch[written:], scratch[read:])
+			break
+		}
+		end := read + next
+		switch scratch[end+1] {
+		case 'N', 'n', 'h':
+			written += copy(scratch[written:], scratch[read:end])
+			scratch[written] = ' '
+			written++
+			read = end + 2
+		default:
+			read, written = end+1, written+copy(scratch[written:], scratch[read:end+1])
+		}
+	}
+	return string(scratch[:written]), scratch
 }
 
 func appendCue(cues []Cue, from, to, text string) []Cue {
@@ -339,18 +390,28 @@ func appendCueAt(cues []Cue, start, end time.Duration, text string) []Cue {
 }
 
 func sortCues(cues []Cue) []Cue {
-	sort.SliceStable(cues, func(i, j int) bool { return cues[i].Start < cues[j].Start })
+	if !cuesSortedByStart(cues) {
+		slices.SortStableFunc(cues, func(a, b Cue) int { return cmp.Compare(a.Start, b.Start) })
+	}
 	return cues
 }
 
 // Accept hours:minutes:seconds and WebVTT's shortened minutes:seconds.
 // SRT uses comma milliseconds, while WebVTT and ASS use a period.
 func captionTimestamp(raw string) (time.Duration, bool) {
-	parts := strings.Split(strings.TrimSpace(raw), ":")
-	if len(parts) < 2 || len(parts) > 3 {
+	var parts [3]string
+	n := 0
+	for part := range strings.SplitSeq(strings.TrimSpace(raw), ":") {
+		if n == len(parts) {
+			return 0, false
+		}
+		parts[n] = part
+		n++
+	}
+	if n < 2 {
 		return 0, false
 	}
-	last := parts[len(parts)-1]
+	last := parts[n-1]
 	dot := strings.IndexAny(last, ".,")
 	if dot < 1 || len(last)-dot-1 < 1 || len(last)-dot-1 > 9 {
 		return 0, false
@@ -362,11 +423,11 @@ func captionTimestamp(raw string) (time.Duration, bool) {
 	for i := len(last) - dot - 1; i < 9; i++ {
 		fraction *= 10
 	}
-	parts[len(parts)-1] = last[:dot]
+	parts[n-1] = last[:dot]
 	var seconds uint64
-	for i, part := range parts {
+	for i, part := range parts[:n] {
 		value, err := strconv.ParseUint(part, 10, 32)
-		if err != nil || (value >= 60 && (i != 0 || len(parts) != 3)) {
+		if err != nil || (value >= 60 && (i != 0 || n != 3)) {
 			return 0, false
 		}
 		seconds = seconds*60 + value
@@ -377,9 +438,13 @@ func captionTimestamp(raw string) (time.Duration, bool) {
 	return time.Duration(seconds*uint64(time.Second) + fraction), true
 }
 
-// DecodeCaptionBytes strips a UTF-8 BOM and decodes UTF-16 or likely GB18030
-// (including GBK). It preserves the input bytes when no encoding fits.
+// DecodeCaptionBytes recognizes Unicode, GB18030 (including GBK), and
+// Windows-1252. It preserves the bytes if no legible decoding fits.
 func DecodeCaptionBytes(raw []byte) string {
+	return decodeCaptionBytes(raw, "")
+}
+
+func decodeCaptionBytes(raw []byte, charset string) string {
 	switch {
 	case bytes.HasPrefix(raw, []byte{0xff, 0xfe}):
 		return strings.TrimPrefix(decodeUTF16Caption(raw[2:], binary.LittleEndian), "\ufeff")
@@ -388,14 +453,35 @@ func DecodeCaptionBytes(raw []byte) string {
 	case bytes.HasPrefix(raw, []byte("\xef\xbb\xbf")):
 		return string(raw[3:])
 	}
-	if order, ok := detectBOMlessCaptionUTF16(raw); ok {
-		text := decodeUTF16Caption(raw, order)
-		return strings.TrimRight(text, "\x00")
+	// A server's explicit charset resolves byte sequences that are legible
+	// in both Windows-1252 and GBK.
+	var declared encoding.Encoding
+	switch strings.ToLower(charset) {
+	case "windows-1252", "cp1252":
+		declared = charmap.Windows1252
+	case "gbk", "gb2312", "cp936", "windows-936":
+		declared = simplifiedchinese.GBK
+	case "gb18030":
+		declared = simplifiedchinese.GB18030
 	}
-	if !utf8.Valid(raw) && hasGB18030CaptionEvidence(raw) {
+	if declared != nil {
+		if decoded, err := declared.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
+			return string(decoded)
+		}
+	}
+	if order, ok := detectBOMlessCaptionUTF16(raw); ok {
+		return decodeUTF16Caption(raw, order)
+	}
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	if hasGB18030CaptionEvidence(raw) {
 		if decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
 			return strings.TrimPrefix(string(decoded), "\ufeff")
 		}
+	}
+	if decoded, err := charmap.Windows1252.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
+		return string(decoded)
 	}
 	return string(raw)
 }
@@ -419,7 +505,7 @@ func decodeUTF16Caption(raw []byte, order binary.ByteOrder) string {
 		}
 		text.WriteRune(r)
 	}
-	return text.String()
+	return strings.TrimRight(text.String(), "\x00")
 }
 
 // maxCaptionEncodingSample bounds the prefix inspected for BOM-less UTF-16.
@@ -775,7 +861,8 @@ func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL strin
 	if int64(len(data)) > maxURLSubtitleBytes {
 		return nil, errors.New("字幕文件超过 8 MiB 限制")
 	}
-	cues := ParseAutoBytes(data)
+	_, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	cues := parseCaptionText(decodeCaptionBytes(data, params["charset"]))
 	if len(cues) == 0 {
 		return nil, errors.New("未在字幕文件中解析到有效字幕条")
 	}
@@ -786,9 +873,8 @@ func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL strin
 // pointer refers to the input slice. Equal start times favor the first cue.
 //
 // Parsers return cues sorted by Start, so the common path binary-searches the
-// last started cue and scans backwards over overlapping groups. Callers that
-// pass unsorted slices (legacy test fixtures) keep the exact linear semantics
-// through a fallback scan.
+// last started cue and scans backwards for an active cue. Unsorted input
+// follows the same lookup rules through a linear scan.
 func CueAt(cues []Cue, pos time.Duration) *Cue {
 	if len(cues) == 0 {
 		return nil
@@ -830,23 +916,21 @@ func cueAtLinear(cues []Cue, pos time.Duration) *Cue {
 }
 
 // cueAtSorted assumes cues are ordered by Start. It finds the first cue that
-// starts after pos, then walks backwards group by group (cues sharing a Start)
-// until it finds an active one, choosing the earliest index inside the group
-// to match the linear scan's tie-breaking.
+// starts after pos, then walks backward until it finds an active cue.
+// Within that start time it chooses the first active cue in input order.
 func cueAtSorted(cues []Cue, pos time.Duration) *Cue {
 	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > pos })
-	for hi > 0 {
-		start := cues[hi-1].Start
-		lo := hi - 1
-		for lo > 0 && cues[lo-1].Start == start {
-			lo--
+	for i := hi - 1; i >= 0; i-- {
+		if pos >= cues[i].End {
+			continue
 		}
-		for i := lo; i < hi; i++ {
-			if pos < cues[i].End {
-				return &cues[i]
+		first := i
+		for earlier := i - 1; earlier >= 0 && cues[earlier].Start == cues[i].Start; earlier-- {
+			if pos < cues[earlier].End {
+				first = earlier
 			}
 		}
-		hi = lo
+		return &cues[first]
 	}
 	return nil
 }

@@ -84,10 +84,6 @@ const (
 	// The hint follows only the supported attributes that are actually retained,
 	// never the raw parsed count of the line.
 	maxChannelMapHint = 12
-
-	// channelMapFallbackFields covers the keys added after attribute import:
-	// name, group-title, and the four header/global fallbacks.
-	channelMapFallbackFields = 6
 )
 
 // Sentinel causes wrapped in model.SourceError (errors.Is reaches them).
@@ -447,7 +443,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	urlTvgs := make([]string, 0, 2)
 	seenTvg := make(map[string]struct{})
 	addTvgs := func(raw string) {
-		for _, part := range strings.Split(raw, ",") {
+		for part := range strings.SplitSeq(raw, ",") {
 			// Trim horizontal spaces/tabs around comma-separated URLs while preserving
 			// literal CR/LF characters decoded from &#13;/&#10; entities.
 			u := strings.Trim(part, " \t")
@@ -479,6 +475,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	var (
 		hasInfo           bool
 		currentInfo       string
+		infoComma         int
 		infoContinued     strings.Builder
 		infoOpenQuote     bool
 		currentExtGrp     string
@@ -493,11 +490,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	// not allocate one throwaway attribute map per channel.
 	attrScratch := make(map[string]string, 24)
 
-	// extAptvScratch receives the attributes of #EXTXAptv extension lines. APTV's
-	// private extension keys have no channel representation, so the parsed values
-	// are discarded; the line is still recognized (and its attributes parsed) as
-	// metadata instead of falling through as an anonymous comment.
-	extAptvScratch := make(map[string]string, 8)
+	var routeScratch [1]streamRoute
 
 	resetPendingEntry := func() {
 		hasInfo = false
@@ -538,7 +531,11 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 				infoContinued.WriteByte('\n')
 				infoContinued.WriteString(trimmed)
 				currentInfo = infoContinued.String()
-				infoOpenQuote = extInfHasOpenQuote(trimmed, true)
+				comma, open := scanExtInfSeparator(trimmed, true)
+				infoOpenQuote = open
+				if comma >= 0 {
+					infoComma = len(currentInfo) - len(trimmed) + comma
+				}
 				if err == io.EOF {
 					break
 				}
@@ -548,7 +545,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 			// Case-insensitive directive detection without allocating an
 			// uppercased copy of every playlist line.
 			switch {
-			case hasASCIIPrefixFold(trimmed, "#extinf"):
+			case isExtInfDirective(trimmed):
 				// If a previous #EXTINF had no source URL, discard it cleanly and sever
 				// alternate-route attachment to any earlier primary channel. The
 				// abandoned entry's #EXTVLCOPT overrides go with it, so they can never
@@ -567,7 +564,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 				// must still apply the option to that channel. They are consumed
 				// (and cleared) only by the stream URL below.
 				currentInfo = trimmed
-				infoOpenQuote = extInfHasOpenQuote(trimmed, false)
+				infoComma, infoOpenQuote = scanExtInfSeparator(trimmed, false)
 				hasInfo = true
 				pendingExtGrp = ""
 			case hasASCIIPrefixFold(trimmed, "#extgrp:"):
@@ -594,23 +591,17 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 						pendingOptions.setOption(k, v)
 					}
 				}
-			case hasASCIIPrefixFold(trimmed, "#extxaptv"):
-				// APTV's private extension metadata (extXAptvPrefix in APTV's
-				// M3uParseUtil). These lines may carry key="value" attributes, with
-				// either a space or a ':' after the tag; parse them into their own
-				// scratch map so they can never be mistaken for #EXTINF attributes,
-				// size a channel map, or override channel metadata. APTV-only keys
-				// have no channel representation, so the parsed values are discarded.
-				extAptvSpec := strings.TrimPrefix(trimmed[len("#EXTXAptv"):], ":")
-				parseQuotedAttrsInto(extAptvScratch, extAptvSpec)
-				clear(extAptvScratch)
 			case trimmed[0] == '#':
-				// Ignore other comment / metadata lines (#EXT-X-..., etc.).
+				// Ignore private APTV metadata and other comments / metadata.
 			default:
-				if routes := parseStreamRoutes(trimmed, base); len(routes) > 0 {
+				if routes := parseStreamRoutesInto(trimmed, base, routeScratch[:0]); len(routes) > 0 {
 					var attrPart, titlePart string
 					if hasInfo {
-						attrPart, titlePart = splitExtInfLine(currentInfo)
+						attrPart = currentInfo
+						if infoComma >= 0 {
+							attrPart = currentInfo[:infoComma]
+							titlePart = strings.TrimSpace(currentInfo[infoComma+1:])
+						}
 						parseChannelAttrsInto(attrScratch, attrPart)
 					}
 					ch := buildM3UChannelMeta(attrScratch, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
@@ -699,30 +690,40 @@ func buildM3UChannelMeta(
 	// channel while the retained channel stays tiny. Supported attributes are
 	// bounded by knownChannelAttrKeys, and the hint is capped so even that stays
 	// small.
-	retained := 0
+	// The display name, URL, and channel key are always set after the attributes.
+	type channelAttr struct{ key, value string }
+	var attrScratch [maxChannelMapHint]channelAttr
+	retained := attrScratch[:0]
 	if hasInfo {
-		for k, val := range attrs {
-			if val == "" {
-				continue
-			}
-			if _, ok := knownChannelAttrKeys[k]; ok {
-				retained++
+		for key, value := range attrs {
+			if _, ok := knownChannelAttrKeys[key]; ok && value != "" {
+				retained = append(retained, channelAttr{key, value})
 			}
 		}
-		if attrs[keyKankanNameMarker] != "" {
-			retained++
-		}
 	}
-	hint := retained + channelMapFallbackFields
-	if hint > maxChannelMapHint {
-		hint = maxChannelMapHint
+	hint := 3 + len(retained)
+	if attrs[model.KeyGroupTitle] == "" {
+		hint++
 	}
-	ch := make(model.Channel, hint)
+	if attrs[model.KeyHTTPUserAgent] == "" && (pending.userAgent != "" || globalUA != "") {
+		hint++
+	}
+	if attrs[model.KeyHTTPReferrer] == "" && (pending.referrer != "" || globalRef != "") {
+		hint++
+	}
+	if attrs[model.KeyHTTPProxy] == "" && (pending.proxy != "" || globalProxy != "") {
+		hint++
+	}
+	if attrs[model.KeyHTTPHeader] == "" && pendingHeaders != "" {
+		hint++
+	}
+	if attrs[model.KeySOCKS5Proxy] == "" && globalSOCKS5 != "" {
+		hint++
+	}
+	ch := make(model.Channel, min(hint, maxChannelMapHint))
 	if hasInfo {
-		for k, val := range attrs {
-			if _, ok := knownChannelAttrKeys[k]; ok && val != "" {
-				ch[k] = val
-			}
+		for _, attr := range retained {
+			ch[attr.key] = attr.value
 		}
 		if exactName := attrs[keyKankanNameMarker]; exactName != "" {
 			ch[model.KeyName] = exactName
@@ -792,6 +793,7 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 	// limits BEFORE cloning or JSON-marshaling multi-route entries.
 	totalChannels := 0
 	totalParsedBytes := 0
+	var routeScratch [1]streamRoute
 
 	processLine := func(line string) error {
 		trimmed := playlistLine(line)
@@ -815,10 +817,23 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 		relativeSeparator := -1
 		if base != nil {
 			beforeOptions, _, _ := strings.Cut(trimmed, "|")
-			relativeSeparator = strings.LastIndexByte(beforeOptions, ',')
+			// Query and fragment commas belong to the stream reference.
+			// Examine each comma-delimited field only once, keeping names
+			// such as "News, Local" and option values intact.
+			start := 0
+			for field := range strings.SplitSeq(beforeOptions, ",") {
+				if end := strings.IndexAny(field, "?#"); end >= 0 &&
+					looksLikePlaylistStream(strings.TrimSpace(field[:end]), base) {
+					break
+				}
+				start += len(field) + 1
+				if start <= len(beforeOptions) {
+					relativeSeparator = start - 1
+				}
+			}
 		}
-		if hasStreamSchemePrefix(trimmed) || (relativeSeparator == -1 && looksLikePlaylistStream(trimmed, base)) {
-			if routes := parseStreamRoutes(trimmed, base); len(routes) > 0 {
+		if hasStreamSchemePrefix(trimmed) || (base != nil && base.Scheme == "file" && absoluteFilePrefix(trimmed)) || (relativeSeparator == -1 && looksLikePlaylistStream(trimmed, base)) {
+			if routes := parseStreamRoutesInto(trimmed, base, routeScratch[:0]); len(routes) > 0 {
 				return addChannel(model.DefaultUntitledChannel, routes)
 			}
 		}
@@ -838,7 +853,7 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 			// Only check relative URLs after the last comma before player options.
 			// Earlier commas can still introduce absolute routes containing URL commas.
 			right := trimLeadingSpace(trimmed[searchStart:])
-			if !hasStreamSchemePrefix(right) && (base == nil || idx != relativeSeparator || !looksLikePlaylistStream(right, base)) {
+			if !hasStreamSchemePrefix(right) && !(base != nil && base.Scheme == "file" && absoluteFilePrefix(right)) && (base == nil || idx != relativeSeparator || !looksLikePlaylistStream(right, base)) {
 				continue
 			}
 			// Budget the full validations so a crafted line with thousands of
@@ -847,7 +862,7 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 				break
 			}
 			probes++
-			if routes := parseStreamRoutes(right, base); len(routes) > 0 {
+			if routes := parseStreamRoutesInto(right, base, routeScratch[:0]); len(routes) > 0 {
 				name := strings.TrimSpace(trimmed[:idx])
 				if name == "" {
 					name = model.DefaultUntitledChannel
@@ -894,18 +909,34 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 	return res, nil
 }
 
-func extInfHasOpenQuote(text string, open bool) bool {
+func isExtInfDirective(line string) bool {
+	const tag = "#extinf"
+	if !hasASCIIPrefixFold(line, tag) {
+		return false
+	}
+	if len(line) == len(tag) {
+		return true
+	}
+	// Keep legacy colonless entries while ignoring longer comment tags.
+	switch line[len(tag)] {
+	case ':', ' ', '\t', ',':
+		return true
+	}
+	return false
+}
+
+func scanExtInfSeparator(text string, open bool) (comma int, openQuote bool) {
 	for i := 0; i < len(text); i++ {
 		switch text[i] {
 		case '"':
 			open = !open
 		case ',':
 			if !open {
-				return false
+				return i, false
 			}
 		}
 	}
-	return open
+	return -1, open
 }
 
 func looksLikePlaylistStream(line string, base *url.URL) bool {
@@ -916,11 +947,17 @@ func looksLikePlaylistStream(line string, base *url.URL) bool {
 		return false
 	}
 	path, _, _ := strings.Cut(line, "|")
-	if strings.ContainsAny(path, "\", \t\r\n") {
+	if base.Scheme == "file" && !strings.ContainsRune(path, ',') && looksLikeLocalPath(path) {
+		return true
+	}
+	if strings.ContainsAny(path, "\" \t\r\n") {
 		return false
 	}
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		path = path[:i]
+	}
+	if strings.ContainsRune(path, ',') {
+		return false
 	}
 	if strings.Contains(path, "/") {
 		return true
@@ -934,9 +971,30 @@ func looksLikePlaylistStream(line string, base *url.URL) bool {
 	return false
 }
 
+func absoluteFilePrefix(raw string) bool {
+	return hasASCIIPrefixFold(raw, "file:") || strings.HasPrefix(raw, `\\`) ||
+		strings.HasPrefix(raw, "/") || (len(raw) >= 3 && raw[1] == ':' && (raw[2] == '/' || raw[2] == '\\'))
+}
+
+// TXT has both bare paths and "name,path" records. An extension or path
+// separator distinguishes a bare local file from a channel or genre label.
+func looksLikeLocalPath(raw string) bool {
+	return !strings.ContainsAny(raw, "\"\t\r\n") &&
+		(strings.ContainsAny(raw, `/\`) || strings.LastIndexByte(raw, '.') >= 0)
+}
+
 func resolvePlaylistReference(raw string, base *url.URL) string {
 	if raw == "" || base == nil || hasStreamSchemePrefix(raw) {
 		return raw
+	}
+	if base.Scheme == "file" {
+		if u, ok := model.LocalFileURL(raw, base); ok {
+			return u.String()
+		}
+		return ""
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return ""
 	}
 	if ref, err := url.Parse(raw); err == nil && !ref.IsAbs() {
 		return base.ResolveReference(ref).String()
@@ -1296,18 +1354,21 @@ func splitMultiRouteURLs(rawURL string) []string {
 // a stream scheme or a network-path reference, preserving ordinary URL fragments.
 // The primary route must be valid. Malformed alternates are skipped.
 func parseStreamRoutes(rawURL string, base *url.URL) []streamRoute {
+	return parseStreamRoutesInto(rawURL, base, nil)
+}
+
+func parseStreamRoutesInto(rawURL string, base *url.URL, out []streamRoute) []streamRoute {
 	s := strings.TrimSpace(rawURL)
 	if s == "" || (base == nil && !hasStreamSchemePrefix(s)) {
 		return nil
 	}
-	var out []streamRoute
 	start := 0
 	for i := 0; i <= len(s); {
 		end := len(s)
 		if rel := strings.IndexByte(s[i:], '#'); rel >= 0 {
 			end = i + rel
 			next := trimLeadingSpace(s[end+1:])
-			if !hasSupportedStreamSchemePrefix(next) && !(base != nil && strings.HasPrefix(next, "//")) {
+			if !hasSupportedStreamSchemePrefix(next) && !(base != nil && (strings.HasPrefix(next, "//") || base.Scheme == "file" && absoluteFilePrefix(next))) {
 				i = end + 1
 				continue
 			}
@@ -1321,10 +1382,10 @@ func parseStreamRoutes(rawURL string, base *url.URL) []streamRoute {
 			}
 		}
 		route.url = part
-		if base != nil && !strings.ContainsAny(part, " \t\r\n") {
+		if base != nil && (base.Scheme == "file" || !strings.ContainsAny(part, " \t\r\n")) {
 			route.url = resolvePlaylistReference(part, base)
 		}
-		if IsSupportedStreamURL(route.url) {
+		if IsSupportedStreamURL(route.url) || (base != nil && base.Scheme == "file" && strings.HasPrefix(route.url, "file://")) {
 			out = append(out, route)
 		} else if start == 0 {
 			return nil
@@ -1550,22 +1611,6 @@ func IsValidHTTPURL(s string) bool {
 		return false
 	}
 	return IsSupportedStreamURL(raw)
-}
-
-// splitExtInfLine splits an #EXTINF line at the first unquoted comma into (attrPart, titlePart).
-func splitExtInfLine(line string) (attrPart, titlePart string) {
-	inQuotes := false
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case '"':
-			inQuotes = !inQuotes
-		case ',':
-			if !inQuotes {
-				return line[:i], strings.TrimSpace(line[i+1:])
-			}
-		}
-	}
-	return line, ""
 }
 
 var singleLineTitleReplacer = strings.NewReplacer(

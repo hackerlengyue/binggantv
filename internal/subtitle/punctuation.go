@@ -353,9 +353,8 @@ func punctuationModelDirs(base string) []string {
 	add(filepath.Join(base, punctuationModelDirectory))
 	add(filepath.Join(base, punctuationModelID))
 	if entries, err := os.ReadDir(base); err == nil {
-		prefix := punctuationModelDirectory + ".v"
 		for _, entry := range entries {
-			if entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
+			if entry.IsDir() && asrVersionName(entry.Name(), punctuationModelDirectory) {
 				add(filepath.Join(base, entry.Name()))
 			}
 		}
@@ -559,14 +558,6 @@ func DeletePunctuationModelIn(modelDir string) error {
 	}
 
 	ptrPath := filepath.Join(cleanBase, punctuationModelDirectory+".active")
-	if b, err := os.ReadFile(ptrPath); err == nil {
-		activeName := strings.TrimSpace(string(b))
-		if activeName != "" && activeName != "." && activeName != ".." &&
-			(activeName == punctuationModelDirectory || strings.HasPrefix(activeName, punctuationModelDirectory+".v")) &&
-			!strings.ContainsAny(activeName, `/\`+"\x00") {
-			addTarget(filepath.Join(cleanBase, activeName))
-		}
-	}
 	if isSafeChildPath(cleanBase, ptrPath) {
 		if err := os.Remove(ptrPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			asrDirMu.Unlock()
@@ -577,9 +568,8 @@ func DeletePunctuationModelIn(modelDir string) error {
 	addTarget(filepath.Join(cleanBase, punctuationModelDirectory))
 	addTarget(filepath.Join(cleanBase, punctuationModelID))
 	if entries, err := os.ReadDir(cleanBase); err == nil {
-		prefix := punctuationModelDirectory + ".v"
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), prefix) {
+			if entry.IsDir() && asrVersionName(entry.Name(), punctuationModelDirectory) {
 				addTarget(filepath.Join(cleanBase, entry.Name()))
 			}
 		}

@@ -407,7 +407,7 @@ public class AudioEnginePlayer: AudioOutput {
 // Render callbacks share this state without retaining the player. Releasing the
 // last player reference can therefore stop the engine without running its deinit
 // on the render thread.
-private final class AudioEngineRenderState {
+final class AudioEngineRenderState {
     private let renderLock: UnsafeMutablePointer<os_unfair_lock> = {
         let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
@@ -420,10 +420,14 @@ private final class AudioEngineRenderState {
     private var cachedCommonFormat: AVAudioCommonFormat = .otherFormat
     private var cachedIsInterleaved = false
     private var currentRenderReadOffset: UInt32 = 0
+    private var renderGeneration: UInt64 = 0
     private var outputLatency: TimeInterval = 0
     private var pendingFormatPrepare = false
     private weak var source: OutputRenderSourceDelegate?
     private var currentRender: AudioFrame?
+    // A short frame can be consumed and dequeued before the output unit's
+    // post-render notification. Keep its clock sample until that notification.
+    private var pendingClock: (frame: AudioFrame, readOffset: UInt32)?
     var prepareAudioFormat: ((AVAudioFormat) -> Void)?
 
     deinit {
@@ -456,6 +460,7 @@ private final class AudioEngineRenderState {
         isShuttingDown = true
         let oldRender = currentRender
         currentRender = nil
+        pendingClock = nil
         currentRenderReadOffset = 0
         os_unfair_lock_unlock(renderLock)
         withExtendedLifetime(oldRender) {}
@@ -488,7 +493,9 @@ private final class AudioEngineRenderState {
         os_unfair_lock_lock(renderLock)
         let oldRender = currentRender
         currentRender = nil
+        pendingClock = nil
         currentRenderReadOffset = 0
+        renderGeneration &+= 1
         outputLatency = latency
         os_unfair_lock_unlock(renderLock)
         withExtendedLifetime(oldRender) {}
@@ -511,6 +518,8 @@ private final class AudioEngineRenderState {
             let expectedCommonFormat = cachedCommonFormat
             let expectedIsInterleaved = cachedIsInterleaved
             let expectedSampleSize = sampleSize
+            let generation = renderGeneration
+            let renderSource = render == nil ? source : nil
             os_unfair_lock_unlock(renderLock)
             lastSampleSize = expectedSampleSize
 
@@ -519,7 +528,8 @@ private final class AudioEngineRenderState {
                     break
                 }
                 os_unfair_lock_lock(renderLock)
-                guard !isShuttingDown else {
+                // A seek can flush while the queue is returning a frame.
+                guard !isShuttingDown, renderGeneration == generation else {
                     os_unfair_lock_unlock(renderLock)
                     break
                 }
@@ -578,6 +588,7 @@ private final class AudioEngineRenderState {
             os_unfair_lock_lock(renderLock)
             if currentRender === activeRender {
                 currentRenderReadOffset = newReadOffset
+                pendingClock = (activeRender, newReadOffset)
             }
             os_unfair_lock_unlock(renderLock)
         }
@@ -597,11 +608,12 @@ private final class AudioEngineRenderState {
             os_unfair_lock_unlock(renderLock)
             return
         }
-        let render = currentRender
-        let readOffset = currentRenderReadOffset
+        let sample = pendingClock
+        pendingClock = nil
+        let renderSource = source
         let latency = outputLatency
         os_unfair_lock_unlock(renderLock)
-        if let render, let currentPreparePosition = render.timestamp(afterReading: readOffset) {
+        if let (render, readOffset) = sample, let currentPreparePosition = render.timestamp(afterReading: readOffset) {
             if currentPreparePosition > 0 {
                 var time = render.timebase.cmtime(for: currentPreparePosition)
                 if latency != 0 {

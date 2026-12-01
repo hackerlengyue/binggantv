@@ -8,36 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
-
-const (
-	mpvFormatInt64           = 4
-	mpvFormatNodeMap         = 8
-	mpvEndFileReasonRedirect = 5
-)
-
-// mpvNodeList mirrors mpv_node_list from mpv/client.h.
-type mpvNodeList struct {
-	num    int32
-	values *mpvNode
-	keys   **byte
-}
-
-var (
-	mpvCommandRet       func(handle uintptr, args **byte, result *mpvNode) int32
-	mpvFreeNodeContents func(result *mpvNode)
-	mpvErrorString      func(code int32) unsafe.Pointer
-)
-
-// libMPVOverrideEnv lists the environment variables that name a libmpv build to
-// load explicitly, ahead of any implicit discovery.
-var libMPVOverrideEnv = []string{"KANKAN_LIBMPV", "MPV_LIBRARY"}
 
 // lcNumeric is the LC_NUMERIC category number. glibc's bits/locale.h and musl's
 // locale.h both define LC_NUMERIC as 1, so the constant is safe across the libc
@@ -211,9 +186,9 @@ func loadMPV() (*mpvLib, error) {
 			return
 		}
 		bindOptionalLibFunc(&lib.waitEvent, handle, "mpv_wait_event")
-		bindOptionalLibFunc(&mpvCommandRet, handle, "mpv_command_ret")
-		bindOptionalLibFunc(&mpvFreeNodeContents, handle, "mpv_free_node_contents")
-		bindOptionalLibFunc(&mpvErrorString, handle, "mpv_error_string")
+		bindOptionalLibFunc(&lib.commandRet, handle, "mpv_command_ret")
+		bindOptionalLibFunc(&lib.freeNodeContents, handle, "mpv_free_node_contents")
+		bindOptionalLibFunc(&lib.errorString, handle, "mpv_error_string")
 		loaded = lib
 	})
 	return loaded, loadErr
@@ -233,10 +208,11 @@ func bindRequiredLibFuncs(handle uintptr, lib *mpvLib) (err error) {
 	purego.RegisterLibFunc(&lib.getPropertyString, handle, "mpv_get_property_string")
 	purego.RegisterLibFunc(&lib.free, handle, "mpv_free")
 	purego.RegisterLibFunc(&lib.command, handle, "mpv_command")
-	purego.RegisterLibFunc(&lib.wakeup, handle, "mpv_wakeup")
+	purego.RegisterLibFunc(&lib.setWakeupCallback, handle, "mpv_set_wakeup_callback")
 	purego.RegisterLibFunc(&lib.renderContextCreate, handle, "mpv_render_context_create")
 	purego.RegisterLibFunc(&lib.renderContextRender, handle, "mpv_render_context_render")
 	purego.RegisterLibFunc(&lib.renderContextUpdate, handle, "mpv_render_context_update")
+	purego.RegisterLibFunc(&lib.renderSetUpdateCallback, handle, "mpv_render_context_set_update_callback")
 	purego.RegisterLibFunc(&lib.renderContextFree, handle, "mpv_render_context_free")
 	return nil
 }
@@ -250,103 +226,4 @@ func bindOptionalLibFunc(fn any, handle uintptr, name string) {
 	}
 	defer func() { _ = recover() }()
 	purego.RegisterFunc(fn, symbol)
-}
-
-func (b *Backend) configureEvents() {
-	if b.lib.waitEvent != nil && mpvCommandRet != nil && mpvFreeNodeContents != nil {
-		b.loadFileWithEntryID = loadMPVPlaylistEntry
-	}
-}
-
-// The command result identifies the newly inserted entry even if the old
-// file is still unloading or the new file has already failed by the time
-// the command returns. Older APIs may return no ID and use stats polling.
-func loadMPVPlaylistEntry(handle uintptr, url string) (int64, int32) {
-	command, filename, mode := cString("loadfile"), cString(url), cString("replace")
-	args := [...]*byte{&command[0], &filename[0], &mode[0], nil}
-	var result mpvNode
-	rc := mpvCommandRet(handle, &args[0], &result)
-	runtime.KeepAlive(args)
-	if rc < 0 {
-		return 0, rc
-	}
-	defer mpvFreeNodeContents(&result)
-	return playlistEntryID(&result), rc
-}
-
-func playlistEntryID(result *mpvNode) int64 {
-	if result.format != mpvFormatNodeMap {
-		return 0
-	}
-	list := *(**mpvNodeList)(unsafe.Pointer(&result.u))
-	if list == nil || list.num <= 0 {
-		return 0
-	}
-	keys := unsafe.Slice(list.keys, list.num)
-	values := unsafe.Slice(list.values, list.num)
-	for i, key := range keys {
-		if values[i].format == mpvFormatInt64 && goStringFromC(unsafe.Pointer(key)) == "playlist_entry_id" {
-			return int64(values[i].u)
-		}
-	}
-	return 0
-}
-
-// drainEvents consumes the mpv event queue without blocking. It runs on the
-// pollLoop goroutine (the only caller of mpv_wait_event), so event data
-// pointers are copied immediately, before the next wait call invalidates
-// them.
-func (b *Backend) drainEvents() {
-	if b.lib.waitEvent == nil {
-		return
-	}
-	b.openMu.Lock()
-	defer b.openMu.Unlock()
-
-	handle := b.handle
-	if handle == 0 {
-		return
-	}
-	for n := 0; n < 64; n++ {
-		eventPtr := b.lib.waitEvent(handle, 0)
-		if eventPtr == nil {
-			return
-		}
-		event := (*mpvEvent)(eventPtr)
-		switch event.eventID {
-		case mpvEventIDNone:
-			return
-		case mpvEventIDEndFile:
-			if event.data == nil || len(b.activePlaylistEntries) == 0 {
-				continue
-			}
-			end := (*mpvEventEndFile)(event.data)
-			if !slices.ContainsFunc(b.activePlaylistEntries, func(entries playlistEntryRange) bool {
-				return end.playlistEntryID >= entries.first && end.playlistEntryID-entries.first < entries.count
-			}) {
-				continue
-			}
-			switch end.reason {
-			case mpvEndFileReasonRedirect:
-				// A playlist can insert more entries into this same load.
-				if end.playlistInsertID > 0 && end.playlistInsertNumItems > 0 {
-					b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{
-						first: end.playlistInsertID,
-						count: int64(end.playlistInsertNumItems),
-					})
-				}
-			case mpvEndFileReasonError:
-				// END_FILE carries an entry ID and error code. Log messages
-				// carry no entry ID and are queued separately.
-				message := ""
-				if mpvErrorString != nil {
-					message = goStringFromC(mpvErrorString(end.err))
-				}
-				if message == "" {
-					message = fmt.Sprintf("mpv playback error (%d)", end.err)
-				}
-				b.notePlaybackError(message)
-			}
-		}
-	}
 }

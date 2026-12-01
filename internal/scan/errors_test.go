@@ -20,6 +20,7 @@ func TestProbeSocketErrors(t *testing.T) {
 		wsa    syscall.Errno
 		reason ProbeErrorReason
 	}{
+		{syscall.ETIMEDOUT, 10060, ProbeReasonTimeout},
 		{syscall.ECONNREFUSED, 10061, ProbeReasonConnectionRefused},
 		{syscall.ECONNRESET, 10054, ProbeReasonRequestFailed},
 		{syscall.ECONNABORTED, 10053, ProbeReasonRequestFailed},
@@ -33,6 +34,11 @@ func TestProbeSocketErrors(t *testing.T) {
 			}
 			if reason := probeErrorReason(err); reason != tc.reason {
 				t.Errorf("errno %d classified as %s, want %s", code, reason, tc.reason)
+			}
+			if tc.reason == ProbeReasonTimeout {
+				if bodyErr := newProbeContentError(err).(*ProbeError); bodyErr.Reason != ProbeReasonTimeout {
+					t.Errorf("body timeout classified as %s", bodyErr.Reason)
+				}
 			}
 		}
 		t.Run(fmt.Sprintf("errno_%d", tc.code), func(t *testing.T) { check(t, tc.code) })

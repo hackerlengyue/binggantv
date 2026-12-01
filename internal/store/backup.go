@@ -24,6 +24,7 @@ import (
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
+	"binggantv/internal/store/fileops"
 )
 
 const (
@@ -60,6 +61,10 @@ const (
 	maxBackupSettingKeyLen   = 128
 	maxBackupSettingValueLen = 1 << 20
 )
+
+// PublishExportFile atomically publishes a closed staging file in the destination
+// directory. The staging file's protected permissions travel with it.
+func PublishExportFile(staged, dst string) error { return fileops.Replace(staged, dst) }
 
 var ErrBackupTooLarge = fmt.Errorf("备份内容超过上限（最大 %d MiB）", MaxBackupBytes>>20)
 
@@ -125,8 +130,13 @@ type BackupRestoreSummary struct {
 // in Go a nil slice is the natural "no records" value rather than a request to skip a
 // section; normalizing here keeps the writer and the validator consistent.
 func (p BackupPayload) MarshalJSON() ([]byte, error) {
-	type payloadAlias BackupPayload
-	out := payloadAlias(p)
+	return json.Marshal(p.forJSON())
+}
+
+type backupPayloadJSON BackupPayload
+
+func (p BackupPayload) forJSON() backupPayloadJSON {
+	out := backupPayloadJSON(p)
 	if out.Settings == nil {
 		out.Settings = map[string]string{}
 	}
@@ -148,7 +158,7 @@ func (p BackupPayload) MarshalJSON() ([]byte, error) {
 	if out.PlaybackProgress == nil {
 		out.PlaybackProgress = []model.PlaybackProgress{}
 	}
-	return json.Marshal(out)
+	return out
 }
 
 type sqlQueryer interface {
@@ -254,7 +264,7 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 		PlaybackProgress:   playbackProgress,
 		BrowserBookmarks:   bookmarks,
 	}
-	data, err = json.MarshalIndent(payload, "", "  ")
+	data, err = json.MarshalIndent(payload.forJSON(), "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal backup payload: %w", err)
 	}
@@ -455,17 +465,15 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	if legacyFavorites {
 		// Older opens also read this marker. A store containing legacy keys
 		// must rerun the existing migration rather than assume every key is canonical.
-		var version int
-		if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		version, err := schemaVersion(tx)
+		if err != nil {
 			return BackupRestoreSummary{}, err
 		}
 		if version == storeSchemaVersion {
-			if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", storeSchemaVersion-1)); err != nil {
+			if err := setSchemaVersion(tx, storeSchemaVersion-1); err != nil {
 				return BackupRestoreSummary{}, err
 			}
 		}
-		// Enable the fallback before making the new keys visible.
-		s.restoredLegacyFavorites.Store(true)
 	}
 	for _, k := range prep.settingKeys {
 		if _, err := tx.Exec(
@@ -1024,16 +1032,22 @@ RETURNING rev;
 	return nil
 }
 
-// validateBackupJSON checks object names and collection sizes before materializing
+func validateBackupJSON(raw []byte) error {
+	return scanBackupJSON(raw, nil)
+}
+
+// scanBackupJSON checks object names and collection sizes before materializing
 // application records. jsontext rejects duplicate names, including escaped equivalents.
 //
 // It also enforces a total token budget and the settings egress bounds (key/value lengths and
 // member count), so a crafted backup fails here — before json.UnmarshalNoCopy allocates a
 // decoded value per element — rather than after.
-func validateBackupJSON(raw []byte) error {
+func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 	// A bytes.Buffer lets jsontext scan the existing bytes without buffering a second copy.
 	dec := jsontext.NewDecoder(bytes.NewBuffer(raw))
-	var section, configField, member string
+	var section string
+	var configChannels, configLastPlay, configURLTvgs, subChannels bool
+	var sectionStart int64
 	var records, channels, epgURLs, tokens int
 	for {
 		depth := dec.StackDepth()
@@ -1060,13 +1074,23 @@ func validateBackupJSON(raw []byte) error {
 			return errors.New("备份必须包含单个 JSON 对象")
 		}
 		kind := token.Kind()
+		if sections != nil {
+			switch {
+			case depth == 1 && parent == jsontext.KindBeginObject && count%2 != 0:
+				sectionStart = start
+				if kind != jsontext.KindBeginObject && kind != jsontext.KindBeginArray {
+					sections[section] = bytes.TrimLeft(raw[sectionStart:dec.InputOffset()], " \t\r\n:")
+				}
+			case depth == 2 && (kind == jsontext.KindEndObject || kind == jsontext.KindEndArray):
+				sections[section] = bytes.TrimLeft(raw[sectionStart:dec.InputOffset()], " \t\r\n:")
+			}
+		}
 		if kind == jsontext.KindEndObject || kind == jsontext.KindEndArray {
 			continue
 		}
 		name := parent == jsontext.KindBeginObject && count%2 == 0
 		channelObject := parent == jsontext.KindBeginObject &&
-			((section == "configs" && ((depth == 5 && strings.EqualFold(configField, "channels")) ||
-				(depth == 4 && strings.EqualFold(configField, "lastPlay")))) ||
+			((section == "configs" && ((depth == 5 && configChannels) || (depth == 4 && configLastPlay))) ||
 				(depth == 4 && (section == "favorites" || section == "recentlyPlayed")))
 		if channelObject && name && count/2 >= maxBackupRouteKeys {
 			return errors.New("备份频道字段数量超过上限")
@@ -1082,12 +1106,12 @@ func validateBackupJSON(raw []byte) error {
 		}
 		if depth == 4 && parent == jsontext.KindBeginArray && section == "configs" {
 			switch {
-			case strings.EqualFold(configField, "channels"):
+			case configChannels:
 				channels++
 				if channels > maxBackupChannels {
 					return fmt.Errorf("备份频道数量超过上限（最大 %d）", maxBackupChannels)
 				}
-			case strings.EqualFold(configField, "urlTvgs"):
+			case configURLTvgs:
 				epgURLs++
 				if count >= maxBackupEPGURLs || epgURLs > maxBackupRecords {
 					return fmt.Errorf("备份 EPG 地址数量超过上限（每个配置最多 %d，总计最多 %d）", maxBackupEPGURLs, maxBackupRecords)
@@ -1113,7 +1137,7 @@ func validateBackupJSON(raw []byte) error {
 				limit, label = maxBackupSettingKeyLen, "备份设置的键名过长"
 			case depth == 2 && section == "settings":
 				limit, label = maxBackupSettingValueLen, "备份设置的值过大"
-			case !name && channelObject && member == model.KeySubChannels:
+			case !name && channelObject && subChannels:
 				limit = maxBackupSettingValueLen
 			}
 			// Unescaped UTF-8 never expands. A JSON-escaped string can use up to
@@ -1125,17 +1149,18 @@ func validateBackupJSON(raw []byte) error {
 				}
 			}
 			if name {
-				member = ""
+				subChannels = false
 				switch {
 				case depth == 1:
 					section = token.String()
 				case depth == 3 && section == "configs":
-					configField = token.String()
+					field := token.String()
+					configChannels = strings.EqualFold(field, "channels")
+					configLastPlay = strings.EqualFold(field, "lastPlay")
+					configURLTvgs = strings.EqualFold(field, "urlTvgs")
 				case channelObject:
 					// Alternate routes are the only embedded JSON field in a channel.
-					if len(bytes.TrimLeft(raw[start:dec.InputOffset()], " \t\r\n,")) <= 6*len(model.KeySubChannels)+2 && token.String() == model.KeySubChannels {
-						member = model.KeySubChannels
-					}
+					subChannels = len(bytes.TrimLeft(raw[start:dec.InputOffset()], " \t\r\n,")) <= 6*len(model.KeySubChannels)+2 && token.String() == model.KeySubChannels
 				}
 			}
 		}
@@ -1589,19 +1614,11 @@ func hasPathTraversal(path string) bool {
 }
 
 func isBackupLocalPath(raw string) bool {
-	if raw == "" || hasControlChars(raw) || hasPathTraversal(raw) {
+	if strings.EqualFold(raw[:min(5, len(raw))], "file:") || hasPathTraversal(raw) {
 		return false
 	}
-	path := strings.ReplaceAll(raw, `\`, "/")
-	if strings.HasPrefix(path, "//") {
-		host, share, ok := strings.Cut(path[2:], "/")
-		return ok && host != "" && host != "." && host != "?" && share != ""
-	}
-	if strings.HasPrefix(path, "/") {
-		return true
-	}
-	return len(path) >= 3 && path[1:3] == ":/" &&
-		((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))
+	_, ok := model.LocalFileURL(raw, nil)
+	return ok
 }
 
 func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {
@@ -1632,7 +1649,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	if len(raw) > MaxBackupBytes {
 		return nil, ErrBackupTooLarge
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\ufeff")))
 	if len(trimmed) == 0 {
 		return nil, errors.New("备份内容为空")
 	}
@@ -1640,16 +1657,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		return nil, errors.New("备份格式无效：根节点必须是 JSON 对象")
 	}
 
-	if err := validateBackupJSON(trimmed); err != nil {
+	// Collect the top-level value spans during validation. They view the input
+	// until this import finishes, avoiding a second scan and a copy per section.
+	topLevel := make(map[string][]byte, len(allowedBackupKeys))
+	if err := scanBackupJSON(trimmed, topLevel); err != nil {
 		return nil, fmt.Errorf("备份 JSON 解析失败：%w", err)
-	}
-
-	var topLevel map[string]json.RawMessage
-	if err := json.UnmarshalNoCopy(trimmed, &topLevel); err != nil {
-		return nil, errors.New("备份 JSON 解析失败")
-	}
-	if topLevel == nil {
-		return nil, errors.New("备份内容不能为空")
 	}
 
 	for key := range topLevel {
@@ -1702,9 +1714,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 
 	// Decode each section straight from its validated top-level slice instead of unmarshaling
 	// the whole — often multi-megabyte — backup a second time. UnmarshalNoCopy lets the decoded
-	// strings view those slices: topLevel and its section bytes are local, never mutated, and
-	// outlive every use of the prepared payload (they are consumed inside ImportBackup), so the
-	// views stay valid and the second full parse's allocations disappear.
+	// strings view those slices while ImportBackup consumes the prepared payload.
 	payload := &BackupPayload{}
 	for _, section := range []struct {
 		name string
@@ -1811,7 +1821,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			}
 		}
 		for _, rawURL := range append([]string{cfg.EPGURL}, cfg.URLTvgs...) {
-			if !isOptionalBackupHTTPURL(rawURL) {
+			if !isBackupGuideReference(rawURL) {
 				return nil, fmt.Errorf("备份配置 configs[%d] 的 EPG 地址无效", i)
 			}
 		}
@@ -1819,7 +1829,6 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			if err := validateBackupChannel(cfg.Channels[j], allowLocal, budget, 0); err != nil {
 				return nil, fmt.Errorf("备份配置 configs[%d].channels[%d] 无效：%w", i, j, err)
 			}
-			cfg.Channels[j].EnsureKey()
 		}
 		if len(cfg.LastPlay) != 0 {
 			if err := validateBackupChannel(cfg.LastPlay, allowLocal, budget, 0); err != nil {
@@ -1878,9 +1887,8 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if err := validateBackupChannel(rec.Channel, allowLocal, budget, 0); err != nil {
 			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
 		}
-		cp := rec.Channel.Clone()
-		canonicalKey := cp.RecomputeKey()
-		data, err := json.Marshal(cp)
+		canonicalKey := rec.Channel.RecomputeKey()
+		data, err := json.Marshal(rec.Channel)
 		if err != nil {
 			return nil, fmt.Errorf("序列化备份播放历史 recentlyPlayed[%d] 失败：%w", i, err)
 		}
@@ -1896,7 +1904,10 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			playedAt: playedAt,
 		}
 		if idx, exists := recentIndexByKey[canonicalKey]; exists {
-			recentlyPlayed[idx] = pr
+			prior := recentlyPlayed[idx]
+			if pr.playedAt > prior.playedAt || (pr.playedAt == prior.playedAt && pr.seq >= prior.seq) {
+				recentlyPlayed[idx] = pr
+			}
 		} else {
 			recentIndexByKey[canonicalKey] = len(recentlyPlayed)
 			recentlyPlayed = append(recentlyPlayed, pr)
@@ -2009,6 +2020,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}, nil
 }
 
+// prepareBackupFavorites can update the channel maps owned by the decoded payload.
 func prepareBackupFavorites(input []model.Favorite, budget *backupChannelBudget) ([]preparedFavorite, error) {
 	type candidate struct {
 		preparedFavorite
@@ -2021,7 +2033,7 @@ func prepareBackupFavorites(input []model.Favorite, budget *backupChannelBudget)
 		if err := validateBackupChannel(fav.Channel, true, budget, 0); err != nil {
 			return nil, fmt.Errorf("备份收藏 favorites[%d] 无效：%w", i, err)
 		}
-		ch := fav.Channel.Clone()
+		ch := fav.Channel
 		canonicalKey := ch.RecomputeKey()
 		ch[model.KeyEntryID] = canonicalKey
 		// Stable map ordering gives identical snapshots the same fingerprint.
@@ -2111,14 +2123,37 @@ func isOptionalBackupHTTPURL(raw string) bool {
 		(strings.TrimSpace(raw) == "" || m3u.IsValidHTTPURL(raw))
 }
 
+// isBackupGuideReference accepts the relative guide references kept by the
+// playlist importer. When resolved at playback, their scheme comes from the
+// HTTP(S) subscription URL.
+func isBackupGuideReference(raw string) bool {
+	if isOptionalBackupHTTPURL(raw) {
+		return true
+	}
+	if hasControlChars(raw) || strings.ContainsRune(raw, '\\') {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.IsAbs() {
+		return false
+	}
+	if u.Host == "" {
+		return true
+	}
+	u.Scheme = "https"
+	return m3u.IsValidHTTPURL(u.String())
+}
+
 func isBackupLocalMediaURL(raw string) bool {
 	if isBackupLocalPath(raw) {
 		return true
 	}
 	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "file" && u.User == nil &&
-		u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" &&
-		strings.HasPrefix(u.Path, "/") && isBackupLocalPath(u.Path)
+	if err != nil || u.Scheme != "file" || hasPathTraversal(u.Path) {
+		return false
+	}
+	_, ok := model.LocalFileURL(raw, nil)
+	return ok
 }
 
 func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChannelBudget, depth int) error {
@@ -2449,7 +2484,7 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 
 	out := make([]*model.Config, 0)
 	for rows.Next() {
-		cfg, err := scanConfig(rows)
+		cfg, err := scanConfigRow(rows, true)
 		if err != nil {
 			return nil, err
 		}
@@ -2473,9 +2508,8 @@ func listFavoritesQuery(q sqlQueryer) ([]model.Favorite, error) {
 		if err := rows.Scan(&fav.Key, &chJSON, &fav.Seq, &created); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(chJSON), &fav.Channel)
-		if fav.Channel == nil {
-			fav.Channel = model.Channel{}
+		if err := json.Unmarshal([]byte(chJSON), &fav.Channel); err != nil || !hasValidChannelIdentity(fav.Channel) {
+			return nil, errors.New("invalid stored favorite channel")
 		}
 		canonicalKey := fav.Channel.RecomputeKey()
 		fav.Channel[model.KeyEntryID] = canonicalKey
@@ -2576,9 +2610,8 @@ func listRecentlyPlayedQuery(q sqlQueryer) ([]model.RecentlyPlay, error) {
 		if err := rows.Scan(&rec.Key, &rec.ConfigID, &chJSON, &rec.Seq, &playedUnix); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(chJSON), &rec.Channel)
-		if rec.Channel == nil {
-			rec.Channel = model.Channel{}
+		if err := json.Unmarshal([]byte(chJSON), &rec.Channel); err != nil || !hasValidChannelIdentity(rec.Channel) {
+			return nil, errors.New("invalid stored recently played channel")
 		}
 		rec.Key = rec.Channel.RecomputeKey()
 		rec.PlayedAt = time.Unix(playedUnix, 0)

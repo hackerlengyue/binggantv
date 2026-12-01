@@ -272,8 +272,10 @@ func (ch Channel) RequestHeaderIdentity() string {
 		hdrs[k] = v
 	}
 	if rawHeader != "" {
-		normalized := headerIdentityNewlineReplacer.Replace(rawHeader)
-		for _, line := range strings.Split(normalized, "\n") {
+		if strings.ContainsRune(rawHeader, '\r') {
+			rawHeader = headerIdentityNewlineReplacer.Replace(rawHeader)
+		}
+		for line := range strings.SplitSeq(rawHeader, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
 				continue
@@ -339,12 +341,16 @@ func (ch Channel) RequestHeaderIdentity() string {
 	if len(hdrs) == 0 {
 		return ""
 	}
-	keys := make([]string, 0, len(hdrs))
-	for k := range hdrs {
+	var keyScratch [8]string
+	keys := keyScratch[:0]
+	size := len("hdr:") - 1 // No newline before the first header.
+	for k, v := range hdrs {
 		keys = append(keys, k)
+		size += len(k) + len(": ") + len(v) + 1
 	}
 	slices.Sort(keys)
 	var b strings.Builder
+	b.Grow(size)
 	b.WriteString("hdr:")
 	for i, k := range keys {
 		if i > 0 {
@@ -390,15 +396,22 @@ func (ch Channel) keyForIdentities(fusion, reqHdrs string) string {
 			}
 		}
 	}
-	if reqHdrs != "" {
-		identity += "\x00" + reqHdrs
-	}
-	return ch.keyForIdentity(identity)
+	return ch.keyForIdentity(identity, reqHdrs)
 }
 
-func (ch Channel) keyForIdentity(identity string) string {
-	sum := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(ch.Name())) + "\x00" + identity))
-	return hex.EncodeToString(sum[:8])
+func (ch Channel) keyForIdentity(identity, reqHdrs string) string {
+	var scratch [256]byte
+	input := append(scratch[:0], strings.ToLower(ch.Name())...)
+	input = append(input, 0)
+	input = append(input, identity...)
+	if reqHdrs != "" {
+		input = append(input, 0)
+		input = append(input, reqHdrs...)
+	}
+	sum := sha1.Sum(input)
+	var key [16]byte
+	hex.Encode(key[:], sum[:8])
+	return string(key[:])
 }
 
 // EnsureKey populates KeyChannelKey and refreshes legacy split Fusion and header-scoped keys.
@@ -406,8 +419,9 @@ func (ch Channel) EnsureKey() {
 	if ch == nil {
 		return
 	}
-	if strings.TrimSpace(ch[KeyChannelKey]) == "" || ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
-		ch[KeyChannelKey] = ch.Key()
+	fusion, headers := ch.FusionIdentity(), ch.RequestHeaderIdentity()
+	if fusion != "" || headers != "" || strings.TrimSpace(ch[KeyChannelKey]) == "" {
+		ch[KeyChannelKey] = ch.keyForIdentities(fusion, headers)
 	}
 }
 
@@ -503,48 +517,87 @@ func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 	if len(next) == 0 {
 		return
 	}
-	prevCounts := make(map[string]int, len(prev))
-	prevBySeed := make(map[string]string, len(prev))
-	used := make(map[string]bool, len(prev)+len(next))
+	// Provider IDs are local to a merge member. Keep an unscoped count as
+	// well so legacy snapshots without membership can still match uniquely.
+	type matchKey struct{ seed, member string }
+	keyFor := func(ch Channel) matchKey {
+		key := matchKey{seed: ch.EntryIdentitySeed()}
+		if ch[KeyStreamID] != "" || ch[KeyStalkerCmd] != "" {
+			key.member = strings.TrimSpace(ch[KeyMergeSourceID])
+		}
+		return key
+	}
+	type matchCounts struct {
+		prev, next         int
+		prevID, prevMember string
+	}
+	matches := make(map[matchKey]matchCounts, max(len(prev), len(next)))
+	idCounts := make(map[string]int, len(prev)+len(next))
+	record := func(key matchKey, entryID, member string, previous bool) {
+		m := matches[key]
+		if previous {
+			m.prev++
+			m.prevID, m.prevMember = entryID, member
+		} else {
+			m.next++
+		}
+		matches[key] = m
+	}
 	for _, ch := range prev {
 		if ch == nil {
 			continue
 		}
-		if eid := strings.TrimSpace(ch[KeyEntryID]); eid != "" {
-			used[eid] = true
+		key := keyFor(ch)
+		id := strings.TrimSpace(ch[KeyEntryID])
+		if id == "" {
+			id = key.seed
 		}
-		seed := ch.EntryIdentitySeed()
-		prevCounts[seed]++
-		if prevCounts[seed] == 1 {
-			prevBySeed[seed] = ch.EntryID()
-		} else {
-			delete(prevBySeed, seed)
-		}
-	}
-	nextCounts := make(map[string]int, len(next))
-	for _, ch := range next {
-		if ch != nil {
-			nextCounts[ch.EntryIdentitySeed()]++
+		idCounts[id]++
+		record(key, id, key.member, true)
+		if key.member != "" {
+			record(matchKey{seed: key.seed}, id, key.member, true)
 		}
 	}
-	for i := range next {
-		ch := next[i]
+	nextKeys := make([]matchKey, len(next))
+	for i, ch := range next {
+		if ch == nil {
+			continue
+		}
+		key := keyFor(ch)
+		nextKeys[i] = key
+		record(key, "", "", false)
+		if key.member != "" {
+			record(matchKey{seed: key.seed}, "", "", false)
+		}
+	}
+	for i, ch := range next {
 		if ch == nil {
 			ch = Channel{}
 			next[i] = ch
 		} else {
-			seed := ch.EntryIdentitySeed()
-			if prevID := prevBySeed[seed]; prevID != "" && nextCounts[seed] == 1 {
-				ch[KeyEntryID] = prevID
+			key := nextKeys[i]
+			match := matches[key]
+			if match.next > 1 {
+				// Two incoming occurrences may refer to the same map. Give each
+				// its own storage before assigning distinct record IDs.
+				ch = ch.Clone()
+				next[i] = ch
+			}
+			if match.prev == 0 && key.member != "" {
+				match = matches[matchKey{seed: key.seed}]
+			}
+			if match.prev == 1 && match.next == 1 && idCounts[match.prevID] == 1 &&
+				(key.member == "" || match.prevMember == "" || key.member == match.prevMember) {
+				ch[KeyEntryID] = match.prevID
 				continue
 			}
 		}
 		// Ambiguous or new entry: allocate a globally fresh ID that never collides with prior generations.
 		candidate := newFreshEntryID()
-		for used[candidate] {
+		for idCounts[candidate] != 0 {
 			candidate = newFreshEntryID()
 		}
-		used[candidate] = true
+		idCounts[candidate] = 1
 		ch[KeyEntryID] = candidate
 	}
 }
@@ -784,35 +837,55 @@ func (c *Config) NormalizeDefaults() {
 	// then allocate non-colliding IDs in linear time using per-seed cursors.
 	// Clone a channel map before changing its key or entry ID.
 	usedIDs := make(map[string]bool, len(c.Channels))
-	needsID := make([]int, 0)
+	type pendingEntryID struct {
+		index  int
+		cloned bool
+	}
+	var needsID []pendingEntryID
+	// Config copies can share the slice as well as its maps. Detach the
+	// backing array on the first replacement, keeping normalized lists shared.
+	detached := false
+	replaceChannel := func(i int, ch Channel) {
+		if !detached {
+			c.Channels = slices.Clone(c.Channels)
+			detached = true
+		}
+		c.Channels[i] = ch
+	}
 	for i := range c.Channels {
 		// Resolve both identities once: Key() and the stored-key check below need them,
 		// and recomputing them per condition doubled map allocations for header-scoped channels.
 		ch := c.Channels[i]
 		fusion := ch.FusionIdentity()
 		hdrIdentity := ch.RequestHeaderIdentity()
-		if strings.TrimSpace(ch[KeyChannelKey]) == "" ||
-			((fusion != "" || hdrIdentity != "") &&
-				ch[KeyChannelKey] != ch.keyForIdentities(fusion, hdrIdentity)) {
-			ch = ch.Clone()
-			ch[KeyChannelKey] = ch.keyForIdentities(fusion, hdrIdentity)
-			c.Channels[i] = ch
+		cloned := false
+		if storedKey := ch[KeyChannelKey]; strings.TrimSpace(storedKey) == "" || fusion != "" || hdrIdentity != "" {
+			if key := ch.keyForIdentities(fusion, hdrIdentity); key != storedKey {
+				ch = ch.Clone()
+				ch[KeyChannelKey] = key
+				replaceChannel(i, ch)
+				cloned = true
+			}
 		}
-		rawEID := c.Channels[i][KeyEntryID]
+		rawEID := ch[KeyEntryID]
 		eid := strings.TrimSpace(rawEID)
 		if eid != "" && !usedIDs[eid] {
 			usedIDs[eid] = true
 			if rawEID != eid {
-				c.Channels[i] = c.Channels[i].Clone()
-				c.Channels[i][KeyEntryID] = eid
+				if !cloned {
+					ch = ch.Clone()
+					replaceChannel(i, ch)
+				}
+				ch[KeyEntryID] = eid
 			}
 		} else {
-			needsID = append(needsID, i)
+			needsID = append(needsID, pendingEntryID{index: i, cloned: cloned})
 		}
 	}
 	nextSeq := make(map[string]int, len(needsID))
-	for _, i := range needsID {
-		base := c.Channels[i].EntryIdentitySeed()
+	for _, pending := range needsID {
+		ch := c.Channels[pending.index]
+		base := ch.EntryIdentitySeed()
 		n := nextSeq[base]
 		var candidate string
 		for {
@@ -828,8 +901,11 @@ func (c *Config) NormalizeDefaults() {
 		}
 		nextSeq[base] = n
 		usedIDs[candidate] = true
-		c.Channels[i] = c.Channels[i].Clone()
-		c.Channels[i][KeyEntryID] = candidate
+		if !pending.cloned {
+			ch = ch.Clone()
+			replaceChannel(pending.index, ch)
+		}
+		ch[KeyEntryID] = candidate
 	}
 	c.ChannelCount = len(c.Channels)
 	if len(c.CategoryList) == 0 && len(c.Channels) > 0 {

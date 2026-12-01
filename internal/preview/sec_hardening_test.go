@@ -7,11 +7,12 @@ import (
 	"image/color"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"binggantv/internal/model"
 )
 
 // SecFix-10 preview-side regression coverage: the FFmpeg grabframe argv's
@@ -28,38 +29,29 @@ func previewArgValue(args []string, flag string) (string, bool) {
 }
 
 // captureGrabArgv runs one grab through a recording FFmpeg shim and returns the
-// argv it received. The shim writes each argument NUL-terminated so arguments
+// argv it received. The shim separates arguments with NUL so arguments
 // containing spaces or newlines survive the round trip.
 func captureGrabArgv(t *testing.T, req ThumbnailRequest) ([]string, error) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell fixture")
-	}
 	dir := t.TempDir()
 	argPath := filepath.Join(dir, "argv")
 	sampleJPEG := filepath.Join(dir, "sample.jpg")
 	if err := os.WriteFile(sampleJPEG, makeRound54JPEGBytes(t, 360, 202, color.RGBA{R: 12, G: 90, B: 180, A: 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	shim := filepath.Join(dir, "ffmpeg")
-	script := "#!/bin/sh\n" +
-		"printf '%s\\000' \"$@\" > " + posixShellQuote(argPath) + "\n" +
-		"for last; do :; done\n" +
-		"cp " + posixShellQuote(sampleJPEG) + " \"$last\"\n" +
-		"echo \"  Stream #0:0: Video: h264, yuv420p, 1920x1080, 25 fps\" >&2\n"
-	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("KANKAN_PREVIEW_TEST_DIR", dir)
+	shim := fakePreviewFFmpeg(t, "capture")
 
 	mgr := NewManager(filepath.Join(dir, "thumbs"), shim, 1, 3*time.Second)
 	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
 	_, _, err := mgr.grabFrameSync(context.Background(), shim, req)
 
 	raw, readErr := os.ReadFile(argPath)
 	if readErr != nil {
 		t.Fatalf("FFmpeg argv was not recorded (grab error %v): %v", err, readErr)
 	}
-	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00"), err
+	return strings.Split(string(raw), "\x00"), err
 }
 
 // TestSecFix10GrabRemoteProtocolWhitelist asserts the thumbnail grab cannot be
@@ -95,14 +87,15 @@ func TestSecFix10GrabRemoteProtocolWhitelist(t *testing.T) {
 }
 
 func TestSecFix10GrabLocalInputGetsFileOnlyWhitelist(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell fixture")
-	}
 	sample := filepath.Join(t.TempDir(), "still.jpg")
 	if err := os.WriteFile(sample, makeRound54JPEGBytes(t, 64, 64, color.RGBA{R: 4, G: 40, B: 90, A: 255}), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	args, err := captureGrabArgv(t, ThumbnailRequest{Key: "local", StreamURL: "file://" + sample})
+	localURL, ok := model.LocalFileURL(sample, nil)
+	if !ok {
+		t.Fatalf("invalid local file path %q", sample)
+	}
+	args, err := captureGrabArgv(t, ThumbnailRequest{Key: "local", StreamURL: localURL.String()})
 	if err != nil {
 		t.Fatalf("local grab failed: %v", err)
 	}
@@ -188,19 +181,11 @@ func TestSummarizeFFmpegErrorRedactsCredentials(t *testing.T) {
 }
 
 func TestGrabFrameErrorRedactsFFmpegStderr(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses POSIX shell fixture")
-	}
-	shim := filepath.Join(t.TempDir(), "ffmpeg")
 	const marker = "unit-test-credential"
-	script := "#!/bin/sh\n" +
-		"printf '%s\\n' '[in#0] cannot open https://viewer:" + marker + "@origin.example/live?token=" + marker + "' >&2\n" +
-		"exit 1\n"
-	if err := os.WriteFile(shim, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	shim := fakePreviewFFmpeg(t, "fail")
 	mgr := NewManager(t.TempDir(), shim, 1, time.Second)
 	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
 	_, _, err := mgr.grabFrameSync(t.Context(), shim, ThumbnailRequest{StreamURL: "https://origin.example/live"})
 	if err == nil || strings.Contains(err.Error(), marker) || !strings.Contains(err.Error(), "cannot open") {
 		t.Fatalf("expected a redacted FFmpeg failure, got %v", err)
@@ -255,6 +240,7 @@ func TestSecFix10ThumbDimensionBounds(t *testing.T) {
 func TestSecFix10MemoryThumbByteBudget(t *testing.T) {
 	mgr := NewManager(t.TempDir(), "", 1, time.Second)
 	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
 
 	// Each 1000x1000 RGBA image estimates to ~4 MB, so the 32 MiB budget is
 	// reached long before the 96-entry count bound.

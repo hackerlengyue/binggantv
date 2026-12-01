@@ -8,33 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 	"golang.org/x/sys/windows"
 
 	"binggantv/internal/winproc"
-)
-
-const (
-	mpvFormatInt64           = 4
-	mpvFormatNodeMap         = 8
-	mpvEndFileReasonRedirect = 5
-)
-
-// mpvNodeList mirrors mpv_node_list from mpv/client.h.
-type mpvNodeList struct {
-	num    int32
-	values *mpvNode
-	keys   **byte
-}
-
-var (
-	mpvCommandRet       func(handle uintptr, args **byte, result *mpvNode) int32
-	mpvFreeNodeContents func(result *mpvNode)
-	mpvErrorString      func(code int32) unsafe.Pointer
 )
 
 // isAdminInstallRoot validates the syntax of a Program Files discovery root.
@@ -50,7 +29,7 @@ func ensureCLocaleNumeric() {}
 
 func libMPVDLLCandidates(exeDir string) []string {
 	var candidates []string
-	for _, env := range []string{"KANKAN_LIBMPV", "MPV_LIBRARY"} {
+	for _, env := range libMPVOverrideEnv {
 		if path := strings.TrimSpace(os.Getenv(env)); path != "" {
 			candidates = append(candidates, path)
 		}
@@ -78,8 +57,10 @@ func libMPVDLLCandidates(exeDir string) []string {
 		}
 		candidates = append(candidates, filepath.Join(append([]string{root}, parts...)...))
 	}
-	addInstall("ProgramFiles", "mpv.net", "libmpv-2.dll")
-	addInstall("ProgramFiles", "mpv", "libmpv-2.dll")
+	for _, name := range []string{"libmpv-2.dll", "mpv-2.dll"} {
+		addInstall("ProgramFiles", "mpv.net", name)
+		addInstall("ProgramFiles", "mpv", name)
+	}
 	return candidates
 }
 
@@ -123,9 +104,9 @@ func loadMPVDLL(candidates []string) (*mpvLib, error) {
 			continue
 		}
 		if lib.waitEvent != nil {
-			_ = bindMPVDLLFunc(dll, &mpvCommandRet, "mpv_command_ret")
-			_ = bindMPVDLLFunc(dll, &mpvFreeNodeContents, "mpv_free_node_contents")
-			_ = bindMPVDLLFunc(dll, &mpvErrorString, "mpv_error_string")
+			_ = bindMPVDLLFunc(dll, &lib.commandRet, "mpv_command_ret")
+			_ = bindMPVDLLFunc(dll, &lib.freeNodeContents, "mpv_free_node_contents")
+			_ = bindMPVDLLFunc(dll, &lib.errorString, "mpv_error_string")
 		}
 		// Keep the loader's reference for the process lifetime. Handles and
 		// render contexts can continue to call the DLL after this returns.
@@ -148,7 +129,8 @@ func bindRequiredMPVDLLFuncs(dll windows.Handle, lib *mpvLib) error {
 		{&lib.getPropertyString, "mpv_get_property_string"},
 		{&lib.free, "mpv_free"},
 		{&lib.command, "mpv_command"},
-		{&lib.wakeup, "mpv_wakeup"},
+		{&lib.setWakeupCallback, "mpv_set_wakeup_callback"},
+		{&lib.renderSetUpdateCallback, "mpv_render_context_set_update_callback"},
 		{&lib.renderContextCreate, "mpv_render_context_create"},
 		{&lib.renderContextRender, "mpv_render_context_render"},
 		{&lib.renderContextUpdate, "mpv_render_context_update"},
@@ -180,104 +162,4 @@ func bindMPVDLLFunc(dll windows.Handle, dst any, name string) (err error) {
 	}()
 	purego.RegisterFunc(dst, addr)
 	return nil
-}
-
-// Keep event and playlist entry handling in step with libmpv_linux.go.
-func (b *Backend) configureEvents() {
-	if b.lib.waitEvent != nil && mpvCommandRet != nil && mpvFreeNodeContents != nil {
-		b.loadFileWithEntryID = loadMPVPlaylistEntry
-	}
-}
-
-// The command result identifies the newly inserted entry even if the old
-// file is still unloading or the new file has already failed by the time
-// the command returns. Older APIs may return no ID and use stats polling.
-func loadMPVPlaylistEntry(handle uintptr, url string) (int64, int32) {
-	command, filename, mode := cString("loadfile"), cString(url), cString("replace")
-	args := [...]*byte{&command[0], &filename[0], &mode[0], nil}
-	var result mpvNode
-	rc := mpvCommandRet(handle, &args[0], &result)
-	runtime.KeepAlive(args)
-	if rc < 0 {
-		return 0, rc
-	}
-	defer mpvFreeNodeContents(&result)
-	return playlistEntryID(&result), rc
-}
-
-func playlistEntryID(result *mpvNode) int64 {
-	if result.format != mpvFormatNodeMap {
-		return 0
-	}
-	list := *(**mpvNodeList)(unsafe.Pointer(&result.u))
-	if list == nil || list.num <= 0 {
-		return 0
-	}
-	keys := unsafe.Slice(list.keys, list.num)
-	values := unsafe.Slice(list.values, list.num)
-	for i, key := range keys {
-		if values[i].format == mpvFormatInt64 && goStringFromC(unsafe.Pointer(key)) == "playlist_entry_id" {
-			return int64(values[i].u)
-		}
-	}
-	return 0
-}
-
-// drainEvents consumes the mpv event queue without blocking. It runs on the
-// pollLoop goroutine (the only caller of mpv_wait_event), so event data
-// pointers are copied immediately, before the next wait call invalidates
-// them.
-func (b *Backend) drainEvents() {
-	if b.lib.waitEvent == nil {
-		return
-	}
-	b.openMu.Lock()
-	defer b.openMu.Unlock()
-
-	handle := b.handle
-	if handle == 0 {
-		return
-	}
-	for n := 0; n < 64; n++ {
-		eventPtr := b.lib.waitEvent(handle, 0)
-		if eventPtr == nil {
-			return
-		}
-		event := (*mpvEvent)(eventPtr)
-		switch event.eventID {
-		case mpvEventIDNone:
-			return
-		case mpvEventIDEndFile:
-			if event.data == nil || len(b.activePlaylistEntries) == 0 {
-				continue
-			}
-			end := (*mpvEventEndFile)(event.data)
-			if !slices.ContainsFunc(b.activePlaylistEntries, func(entries playlistEntryRange) bool {
-				return end.playlistEntryID >= entries.first && end.playlistEntryID-entries.first < entries.count
-			}) {
-				continue
-			}
-			switch end.reason {
-			case mpvEndFileReasonRedirect:
-				// A playlist can insert more entries into this same load.
-				if end.playlistInsertID > 0 && end.playlistInsertNumItems > 0 {
-					b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{
-						first: end.playlistInsertID,
-						count: int64(end.playlistInsertNumItems),
-					})
-				}
-			case mpvEndFileReasonError:
-				// END_FILE carries an entry ID and error code. Log messages
-				// carry no entry ID and are queued separately.
-				message := ""
-				if mpvErrorString != nil {
-					message = goStringFromC(mpvErrorString(end.err))
-				}
-				if message == "" {
-					message = fmt.Sprintf("mpv playback error (%d)", end.err)
-				}
-				b.notePlaybackError(message)
-			}
-		}
-	}
 }

@@ -135,8 +135,9 @@ type Controller struct {
 }
 
 type inFlightStop struct {
-	done chan struct{}
-	err  error
+	castID uint64
+	done   chan struct{}
+	err    error
 }
 
 // maxRetainedRelays bounds the queued relays a session keeps alive when the
@@ -655,6 +656,16 @@ func (c *Controller) Stop(ctx context.Context) (err error) {
 		c.mu.Unlock()
 		return err
 	}
+	var castID uint64
+	if c.stopping != nil {
+		castID = c.stopping.castID
+	} else if c.active != nil && c.active.requestID == c.castRequestID {
+		castID = c.active.requestID
+	}
+	if expected, bound := ctx.Value(expectedCastIDKey{}).(uint64); bound && (castID == 0 || castID != expected) {
+		c.mu.Unlock()
+		return ErrNoActiveCast
+	}
 	if c.closedAtID != 0 && c.castRequestID == c.closedAtID {
 		// Close already detached all sessions for this lifecycle.
 		c.mu.Unlock()
@@ -674,7 +685,7 @@ func (c *Controller) Stop(ctx context.Context) (err error) {
 	status.Error = ""
 	id := c.beginLocked(status, nil)
 	lifecycleCtx := c.lifecycleCtxLocked()
-	stopping := &inFlightStop{done: make(chan struct{})}
+	stopping := &inFlightStop{castID: castID, done: make(chan struct{})}
 	c.stopping = stopping
 	c.mu.Unlock()
 	defer func() {
@@ -929,12 +940,12 @@ func positionProbeInconclusive(trackURI string) bool {
 }
 
 // sessionAlive reports whether session still backs the active cast. It runs
-// under c.mu; a canceled Stop rebinds the session to a fresh command context
-// but keeps the same request ID and resources.
+// under c.mu. A pending or canceled Stop changes the command generation,
+// but the active session still owns its relays until teardown detaches it.
 func (c *Controller) sessionAlive(session *castSession) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.active != nil && c.active.resources == session.resources && c.castRequestID == session.requestID
+	return c.active != nil && c.active.resources == session.resources
 }
 
 func (c *Controller) restoreCanceledStop(id uint64) {

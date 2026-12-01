@@ -141,3 +141,12 @@ struct NonFiniteConversionTests {
         }
     }
 }
+
+struct SnapshotCounterTests {
+    @Test func countsIgnoreNegativesAndSaturate() {
+        #expect(addTelemetryCount(Int64(9), -1) == 9)
+        #expect(addTelemetryCount(Int64(9), 4) == 13)
+        #expect(addTelemetryCount(Int64.max - 1, 2) == Int64.max)
+        #expect(addTelemetryCount(Int.max, 1) == Int.max)
+    }
+}

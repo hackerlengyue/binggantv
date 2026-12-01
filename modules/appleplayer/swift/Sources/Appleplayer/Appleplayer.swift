@@ -32,6 +32,12 @@ func safeInt64(_ value: Double) -> Int64 {
     return Int64(exactly: truncated) ?? (truncated.sign == .minus ? .min : .max)
 }
 
+/// Telemetry counters can contain negative sentinels or exceed the snapshot's range.
+func addTelemetryCount<T: FixedWidthInteger>(_ total: T, _ count: T) -> T {
+    let (sum, overflow) = total.addingReportingOverflow(max(0, count))
+    return overflow ? .max : sum
+}
+
 @MainActor
 public func makePlayer() -> any Player {
     KSOptions.logLevel = .warning
@@ -109,6 +115,7 @@ final class ApplePlayerView: NSView, Player {
     private struct CachedTrackMetadata {
         let playerID: ObjectIdentifier
         let generation: UInt64
+        let videoTrackID: Int32?
         let videoCodec: String
         let videoBitRate: Int64
         let videoDynamicRange: DynamicRange?
@@ -153,6 +160,10 @@ final class ApplePlayerView: NSView, Player {
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let picker = airPlayPicker, window !== newWindow {
+            picker.player = nil
+            picker.removeFromSuperview()
+        }
         if newWindow == nil, let win = window {
             pipPanel?.close()
             applyChromeVisibility(to: win, hidden: false, animated: false)
@@ -267,9 +278,10 @@ final class ApplePlayerView: NSView, Player {
         // requested before the first frame) must keep playing. Reading only the
         // transient state auto-paused playback in exactly that window.
         let shouldAutoPlay = desiredPlaying || stateString == "playing" || stateString == "buffering"
-        layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self] _ in
+        layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self, weak layer] _ in
             DispatchQueue.main.async {
-                self?.emitSnapshot()
+                guard let self, let layer, self.playerLayer === layer else { return }
+                self.emitSnapshot()
             }
         }
     }
@@ -297,7 +309,6 @@ final class ApplePlayerView: NSView, Player {
 
     func setAspectMode(mode: Int) {
         aspectMode = mode
-        applyAspectMode()
         layoutVideoHost()
     }
 
@@ -418,6 +429,9 @@ final class ApplePlayerView: NSView, Player {
         panel.videoView.removeFromSuperview()
         if !closed, playerLayer?.player.view === panel.videoView {
             attachCurrentPlayerView()
+            // A paused renderer keeps its last frame. Fit that frame to the
+            // inline viewport before AppKit shows the restored window.
+            panel.videoView.layoutSubtreeIfNeeded()
         }
         CATransaction.commit()
         if restore, let window {
@@ -558,13 +572,23 @@ final class ApplePlayerView: NSView, Player {
         nextListenerID += 1
         listeners[id] = fn
         return NativeCloser { [weak self] in
-            DispatchQueue.main.async {
-                self?.listeners.removeValue(forKey: id)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { _ = self?.listeners.removeValue(forKey: id) }
+            } else {
+                DispatchQueue.main.sync { _ = self?.listeners.removeValue(forKey: id) }
             }
         }
     }
 
-    func close() throws {
+    nonisolated func close() throws {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { closeOnMainThread() }
+        } else {
+            DispatchQueue.main.sync { closeOnMainThread() }
+        }
+    }
+
+    private func closeOnMainThread() {
         closed = true
         if let win = window {
             applyChromeVisibility(to: win, hidden: false, animated: false)
@@ -786,7 +810,6 @@ final class ApplePlayerView: NSView, Player {
         view.autoresizingMask = [.width, .height]
         view.frame = videoHostView.bounds
         videoHostView.addSubview(view)
-        applyAspectMode()
         layoutVideoHost()
     }
 
@@ -1019,11 +1042,25 @@ final class ApplePlayerView: NSView, Player {
         // thread; enumerating tracks from the 4Hz snapshot poll while it does can
         // race that mutation. Only read tracks once the player is ready to play.
         let readyToPlay = player.isReadyToPlay
-        let videoTracks = readyToPlay ? player.tracks(mediaType: .video) : []
-        let activeVideo = videoTracks.first(where: { $0.isEnabled }) ?? videoTracks.first
+        let mePlayer = player as? KSMEPlayer
+        let avPlayer = player as? KSAVPlayer
+        let activeVideo: (any MediaPlayerTrack)?
+        if !readyToPlay {
+            activeVideo = nil
+        } else if let mePlayer {
+            activeVideo = mePlayer.activeVideoTrack()
+        } else if let avPlayer {
+            activeVideo = avPlayer.activeVideoTrack()
+        } else {
+            let videoTracks = player.tracks(mediaType: .video)
+            activeVideo = videoTracks.first(where: { $0.isEnabled }) ?? videoTracks.first
+        }
         let nominal = Double(activeVideo?.nominalFrameRate ?? 0)
+        let pixelBuffer = readyToPlay ? mePlayer?.videoOutput?.pixelBuffer : nil
+        let info = readyToPlay ? player.dynamicInfo : nil
 
-        let pos = player.currentPlaybackTime.isFinite ? max(0, player.currentPlaybackTime) : currentPosition
+        let reportedPosition = player.currentPlaybackTime
+        let pos = reportedPosition.isFinite ? max(0, reportedPosition) : currentPosition
         // duration/naturalSize are only meaningful once the engine has parsed
         // the stream: before that MEPlayerItem reads them off AVStream fields it
         // is still filling in on its open thread, and a live HLS rendition can
@@ -1044,22 +1081,15 @@ final class ApplePlayerView: NSView, Player {
         // The FFmpeg engine fixes naturalSize when the stream opens; prefer the
         // dimensions of the frame on screen so mid-stream resolution changes
         // (adaptive HLS, live re-encodes) reach Go.
-        if readyToPlay, let pb = (player as? KSMEPlayer)?.videoOutput?.pixelBuffer, pb.width > 0, pb.height > 0 {
+        if let pb = pixelBuffer, pb.width > 0, pb.height > 0 {
             var liveWidth = Double(pb.width)
-            var liveHeight = Double(pb.height)
             let sar = pb.aspectRatio
             if sar.width > 0, sar.height > 0, sar.width != sar.height {
                 liveWidth = liveWidth * Double(sar.width) / Double(sar.height)
             }
-            // naturalSize is already rotated for 90/270° streams; frames are not.
-            if let trackSize = activeVideo?.naturalSize, trackSize.width > 0, trackSize.height > 0,
-               abs(natural.width - trackSize.height) < 1, abs(natural.height - trackSize.width) < 1,
-               abs(trackSize.width - trackSize.height) >= 1
-            {
-                swap(&liveWidth, &liveHeight)
-            }
+            // The FFmpeg transpose filter has already rotated the displayed frame.
             width = safeRoundedInt(liveWidth)
-            height = safeRoundedInt(liveHeight)
+            height = pb.height
         }
         var fps = nominal
         var fpsMeasured = false
@@ -1075,7 +1105,7 @@ final class ApplePlayerView: NSView, Player {
         var mappedAudioTracks: [TrackInfo] = []
         var mappedSubtitleTracks: [TrackInfo] = []
 
-        if readyToPlay, let info = player.dynamicInfo {
+        if let info {
             bytesRead = info.bytesRead
             // The FFmpeg-backed engine measures video and audio separately.
             // Only report a sum once the video track has measured something:
@@ -1083,7 +1113,7 @@ final class ApplePlayerView: NSView, Player {
             // fallback below.
             let measuredVideo = Int64(max(0, info.videoBitrate))
             if measuredVideo > 0 {
-                bitrateBps = measuredVideo + Int64(max(0, info.audioBitrate))
+                bitrateBps = addTelemetryCount(measuredVideo, Int64(info.audioBitrate))
             }
             let measuredFPS = info.displayFPS
             // Accept a measured display rate only inside a plausible band
@@ -1098,11 +1128,11 @@ final class ApplePlayerView: NSView, Player {
                 fps = nominal
             }
             droppedFrames = Int(info.droppedVideoFrameCount)
-        } else if let avPlayer = player as? KSAVPlayer,
-                  let events = avPlayer.player.currentItem?.accessLog()?.events,
-                  let logEvent = events.last {
-            bytesRead = events.reduce(0) { $0 + max(0, $1.numberOfBytesTransferred) }
-            droppedFrames = events.reduce(0) { $0 + max(0, $1.numberOfDroppedVideoFrames) }
+        } else if let events = avPlayer?.player.currentItem?.accessLog()?.events, let logEvent = events.last {
+            for event in events {
+                bytesRead = addTelemetryCount(bytesRead, event.numberOfBytesTransferred)
+                droppedFrames = addTelemetryCount(droppedFrames, event.numberOfDroppedVideoFrames)
+            }
             // indicatedBitrate is the encoder's own number for the rendition
             // the player picked; observedBitrate is a noisy short-term
             // average, so it is only an EMA-smoothed fallback when AVFoundation
@@ -1125,7 +1155,9 @@ final class ApplePlayerView: NSView, Player {
 
         if readyToPlay {
             let meta: CachedTrackMetadata
-            if let existing = cachedTrackMetadata, existing.playerID == playerID, existing.generation == trackCacheGeneration {
+            if let existing = cachedTrackMetadata, existing.playerID == playerID,
+               existing.generation == trackCacheGeneration, existing.videoTrackID == activeVideo?.trackID
+            {
                 meta = existing
             } else {
                 var resolvedVideoCodec = ""
@@ -1215,6 +1247,7 @@ final class ApplePlayerView: NSView, Player {
                 meta = CachedTrackMetadata(
                     playerID: playerID,
                     generation: trackCacheGeneration,
+                    videoTrackID: activeVideo?.trackID,
                     videoCodec: resolvedVideoCodec,
                     videoBitRate: resolvedVideoBitRate,
                     videoDynamicRange: resolvedVideoDynamicRange,
@@ -1237,7 +1270,7 @@ final class ApplePlayerView: NSView, Player {
                     height = safeRoundedInt(s.height)
                 }
                 if (width <= 0 || height <= 0),
-                   let pb = (player as? KSMEPlayer)?.videoOutput?.pixelBuffer,
+                   let pb = pixelBuffer,
                    pb.width > 0, pb.height > 0
                 {
                     width = pb.width
@@ -1251,7 +1284,7 @@ final class ApplePlayerView: NSView, Player {
                     // have an avg_frame_rate yet; prefer KSPlayer's live measured
                     // displayFPS once frames are rendering, otherwise report 0 so
                     // Go does not display the fabricated 24 fps pacing guess.
-                    if let measured = player.dynamicInfo?.displayFPS, measured >= 1.0, measured <= 240.0 {
+                    if let measured = info?.displayFPS, measured >= 1.0, measured <= 240.0 {
                         fps = measured
                     } else {
                         fps = 0
@@ -1263,7 +1296,7 @@ final class ApplePlayerView: NSView, Player {
                 var range = meta.videoDynamicRange
                 // HDR Vivid can first appear in decoded frame side data.
                 if range != .dolbyVision,
-                   let transfer = (player as? KSMEPlayer)?.videoOutput?.pixelBuffer?.transferFunction
+                   let transfer = pixelBuffer?.transferFunction
                 {
                     if transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG {
                         range = .hlg
@@ -1328,15 +1361,18 @@ final class ApplePlayerView: NSView, Player {
     private func emitSnapshot(fromTimer: Bool = false) {
         guard !closed, !listeners.isEmpty else { return }
         let snap = buildSnapshot()
-        if fromTimer, ["paused", "idle", "ended", "failed"].contains(stateString), snap == lastEmittedSnapshot {
-            return
+        if fromTimer {
+            switch snap.state {
+            case "paused", "idle", "ended", "failed":
+                if snap == lastEmittedSnapshot { return }
+            default:
+                break
+            }
         }
         lastEmittedSnapshot = snap
-        // A listener may subscribe again or close the player, which changes
-        // or clears listeners: iterate a copy and stop once closed.
-        for fn in Array(listeners.values) {
-            if closed { break }
-            fn(snap)
+        // A callback can cancel another subscription while delivering this snapshot.
+        for id in listeners.keys {
+            listeners[id]?(snap)
         }
     }
 

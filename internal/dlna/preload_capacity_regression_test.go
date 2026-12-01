@@ -372,3 +372,92 @@ func TestSetNextPostCallProbeFailureAtCapKeepsAcceptedRelay(t *testing.T) {
 		t.Fatalf("accepted relay closed %d time(s) at teardown, want 1", got)
 	}
 }
+
+func TestSetNextSurvivesCanceledStopWhileReplacingRelay(t *testing.T) {
+	const host = "192.0.2.17:9001"
+	castURI := "http://" + host + "/cast.m3u8"
+	fake := newRoundNewFakeRenderer(t, castURI)
+	c := NewController(nil)
+	t.Cleanup(c.Close)
+	if err := c.Cast(t.Context(), fake.device(), "current", castURI, nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	oldCommands := roundNewActiveSession(c).commandsCtx
+	closing, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	if err := c.SetNext(t.Context(), "first", castURI, nil, true, func(context.Context, string, map[string]string) (string, func(), error) {
+		return "http://" + host + "/first", func() { close(closing); <-release }, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acceptedStops := new(atomic.Int32)
+	next := make(chan error, 1)
+	go func() {
+		next <- c.SetNext(t.Context(), "second", castURI, nil, true, func(context.Context, string, map[string]string) (string, func(), error) {
+			return "http://" + host + "/second", func() { acceptedStops.Add(1) }, nil
+		})
+	}()
+	receive(t, closing)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Stop(ctx) }()
+	receive(t, oldCommands.Done())
+	cancel()
+	if err := receive(t, stopped); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Stop = %v", err)
+	}
+	unblock()
+	if err := receive(t, next); err != nil {
+		t.Fatal(err)
+	}
+	if c.Status().State != CastCasting || acceptedStops.Load() != 0 {
+		t.Fatalf("after canceled Stop: status %v, accepted relay closed %d times", c.Status().State, acceptedStops.Load())
+	}
+	c.Close()
+	if got := acceptedStops.Load(); got != 1 {
+		t.Fatalf("closed accepted relay %d times", got)
+	}
+}
+
+func TestBoundStopKeepsReplacementCast(t *testing.T) {
+	const uri = "http://192.0.2.17/live"
+	fake := newRoundNewFakeRenderer(t, uri)
+	c := NewController(nil)
+	defer c.Close()
+	cast := func() uint64 {
+		if err := c.Cast(t.Context(), fake.device(), "Live", uri, nil, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		return c.ActiveCastID()
+	}
+	old, active := cast(), cast()
+	for _, stale := range []uint64{old, 0} {
+		if err := c.Stop(WithExpectedCastID(t.Context(), stale)); !errors.Is(err, ErrNoActiveCast) || c.ActiveCastID() != active {
+			t.Fatalf("Stop for %d returned %v and left active cast %d, want %d", stale, err, c.ActiveCastID(), active)
+		}
+	}
+	if err := c.Stop(WithExpectedCastID(t.Context(), active)); err != nil || c.ActiveCastID() != 0 {
+		t.Fatalf("Stop current cast = %v", err)
+	}
+}
+
+func TestOpenHomeCastRequiresAssignedTrack(t *testing.T) {
+	var followups atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.Header.Get("SOAPAction"), `#Insert"`) {
+			writeXML(w, http.StatusOK, BuildSOAPEnvelope(OpenHomePlaylistServiceType, "InsertResponse", "<NewId>0</NewId>"))
+		} else {
+			followups.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	c := NewController(nil)
+	defer c.Close()
+	err := c.Cast(t.Context(), Device{ID: "uuid:openhome", OpenHomePlaylistControlURL: srv.URL}, "Live", "http://192.0.2.17/live", nil, false, nil)
+	if err == nil || followups.Load() != 0 || c.ActiveCastID() != 0 {
+		t.Fatalf("cast error %v, subsequent commands %d, active cast %d", err, followups.Load(), c.ActiveCastID())
+	}
+}

@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -631,7 +630,7 @@ STYLE
 REGION
 id:main
 
-cue-x
+STYLE opening
 00:01.000 --> 00:03.500 line:90% align:start
 <v Host><c.red>Welcome</c> <00:01.800>&lt;friend&gt;</v>
 
@@ -879,20 +878,13 @@ func modelFixture(t *testing.T, parent, name string, files ...string) string {
 	return dir
 }
 
-func executableFixture(t *testing.T, name, script string) string {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("fixture uses a POSIX shell")
-	}
-	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return path
+func TestLiveASRRunWhisperWithFFmpeg(t *testing.T) {
+	t.Run("native fixture", func(t *testing.T) { checkWhisperChunks(t, executableFixture(t, "ffmpeg")) })
+	t.Run("installed FFmpeg", func(t *testing.T) { checkWhisperChunks(t, ffmpegForTest(t)) })
 }
 
-func TestLiveASRRunWhisperWithFFmpeg(t *testing.T) {
-	ffmpeg := ffmpegForTest(t)
+func checkWhisperChunks(t *testing.T, ffmpeg string) {
+	t.Helper()
 	dir := t.TempDir()
 	wavPath := filepath.Join(dir, "input.wav")
 	if err := writeASRWAV(wavPath, make([]byte, 48000)); err != nil {
@@ -901,24 +893,7 @@ func TestLiveASRRunWhisperWithFFmpeg(t *testing.T) {
 	modelFixture(t, dir, "english", "model.bin")
 	t.Setenv("KANKAN_TEST_CHUNKS", dir)
 
-	whisper := executableFixture(t, "whisper-cli", `
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -m) test -f "$2"; shift 2 ;;
-    -l) test "$2" = "en"; shift 2 ;;
-    -f) input="$2"; shift 2 ;;
-    -of) output="$2"; shift 2 ;;
-    -otxt|-np) shift ;;
-    *) exit 2 ;;
-  esac
-done
-n=1
-while [ -f "$KANKAN_TEST_CHUNKS/$n.wav" ]; do
-  n=$((n + 1))
-done
-cp "$input" "$KANKAN_TEST_CHUNKS/$n.wav"
-printf 'Speech %s\n' "$n" > "$output.txt"
-`)
+	whisper := executableFixture(t, asrWhisperCLI)
 	var lines []LiveSubtitleLine
 	session := NewLiveASRSession(LiveASRConfig{
 		StreamURL: wavPath, ModelDir: dir, ModelID: "english", ChunkSeconds: 1,
@@ -958,13 +933,14 @@ func TestLocalSherpaBackends(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		id, binary, script, flag, result string
+		id, binary, flag, result string
+		stderr                   bool
 	}{
-		{"japanese", asrSherpaOffline, `printf '%s\n' '{"text":"字幕"}'`, "--encoder=", "字幕"},
-		{"mandarin", asrSherpa, `printf '%s\n' 'model initialized' '{"text":"您好"}' >&2`, "--zipformer2-ctc-model=", "您好"},
+		{"japanese", asrSherpaOffline, "--encoder=", "字幕", false},
+		{"mandarin", asrSherpa, "--zipformer2-ctc-model=", "您好", true},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
-			bin := executableFixture(t, tc.binary, tc.script)
+			bin := sherpaFixture(t, tc.binary, tc.result, tc.stderr)
 			session := NewLiveASRSession(LiveASRConfig{ModelDir: dir, ModelID: tc.id, WhisperBinPath: bin}, nil)
 			backend, err := session.backend()
 			if err != nil {
@@ -986,27 +962,28 @@ func TestLiveASRStopsWhenCaptureStalls(t *testing.T) {
 	modelFixture(t, dir, "english", "model.bin")
 	marker := filepath.Join(dir, "capture-started")
 	t.Setenv("KANKAN_TEST_CAPTURE_MARKER", marker)
-	ffmpeg := executableFixture(t, "ffmpeg", `
-printf 'started' > "$KANKAN_TEST_CAPTURE_MARKER"
-exec sleep 120
-`)
-	whisper := executableFixture(t, "whisper-cli", "exit 1\n")
+	ffmpeg := executableFixture(t, "ffmpeg")
+	whisper := executableFixture(t, asrWhisperCLI)
 	session := NewLiveASRSession(LiveASRConfig{
 		ModelDir: dir, ModelID: "english", StreamURL: "http://example.test/live",
 		FFmpegPath: ffmpeg, WhisperBinPath: whisper,
 	}, nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- session.Run(ctx) }()
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = session.Run(ctx)
+	}()
+	defer func() { cancel(); <-done }()
 
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for !regularModelFile(marker) {
 		select {
 		case <-ticker.C:
-		case err := <-done:
-			t.Fatalf("capture stopped before the test could cancel: %v", err)
+		case <-done:
+			t.Fatalf("capture stopped before the test could cancel: %v", runErr)
 		case <-ctx.Done():
 			t.Fatal("capture did not start")
 		}
@@ -1016,9 +993,9 @@ exec sleep 120
 	}
 	cancel()
 	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("canceled capture returned %v", err)
+	case <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Errorf("canceled capture returned %v", runErr)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("capture did not stop after cancellation")

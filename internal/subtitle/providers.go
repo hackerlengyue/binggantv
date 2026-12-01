@@ -44,37 +44,58 @@ Strict rules:
 // Live TV metadata belongs to system rule 8 and is independent of
 // LLMEnableContext, which only gates the previous-subtitle lines (rule 7).
 func llmUserMessage(config TranslatorConfig, text string, contextLines []string, media MediaContext) string {
-	var sections []string
-	var tv []string
-	if channel := boundedOneLine(media.ChannelName, maxPromptMetadataRunes); channel != "" {
-		tv = append(tv, "Channel: "+channel)
-	}
-	if category := boundedOneLine(media.Category, maxPromptMetadataRunes); category != "" {
-		tv = append(tv, "Channel category: "+category)
-	}
-	if program := boundedOneLine(media.ProgramTitle, maxPromptMetadataRunes); program != "" {
-		tv = append(tv, "Current program: "+program)
-	}
-	if len(tv) > 0 {
-		sections = append(sections, "Live TV context (reference metadata only):\n"+strings.Join(tv, "\n"))
+	const currentTitle = "Current subtitle to translate:\n"
+	text = truncateRunes(text, maxTranslateTextRunes)
+	var prompt strings.Builder
+	startSection := func(title string) {
+		if prompt.Len() == 0 {
+			prompt.Grow(len(currentTitle) + len(text) + len(title) + 128)
+		} else {
+			prompt.WriteString("\n\n")
+		}
+		prompt.WriteString(title)
 	}
 
-	var lines []string
+	for _, field := range [...]struct{ label, value string }{
+		{"Channel: ", media.ChannelName},
+		{"Channel category: ", media.Category},
+		{"Current program: ", media.ProgramTitle},
+	} {
+		value := boundedOneLine(field.value, maxPromptMetadataRunes)
+		if value == "" {
+			continue
+		}
+		if prompt.Len() == 0 {
+			startSection("Live TV context (reference metadata only):\n")
+		} else {
+			prompt.WriteByte('\n')
+		}
+		prompt.WriteString(field.label)
+		prompt.WriteString(value)
+	}
 	if config.LLMEnableContext {
 		contextLines = contextLines[max(0, len(contextLines)-config.LLMMaxContextLines):]
+		started := false
 		for _, line := range contextLines {
-			if line = boundedOneLine(line, maxPromptContextRunes); line != "" {
-				lines = append(lines, line)
+			line = boundedOneLine(line, maxPromptContextRunes)
+			if line == "" {
+				continue
 			}
+			if started {
+				prompt.WriteByte('\n')
+			} else {
+				startSection("Previous subtitle context (oldest to newest, for reference only; do not translate these lines):\n")
+				started = true
+			}
+			prompt.WriteString(line)
 		}
 	}
-	if len(lines) > 0 {
-		sections = append(sections, "Previous subtitle context (oldest to newest, for reference only; do not translate these lines):\n"+
-			strings.Join(lines, "\n"))
+	if prompt.Len() == 0 {
+		return currentTitle + text
 	}
-
-	sections = append(sections, "Current subtitle to translate:\n"+truncateRunes(text, maxTranslateTextRunes))
-	return strings.Join(sections, "\n\n")
+	startSection(currentTitle)
+	prompt.WriteString(text)
+	return prompt.String()
 }
 
 func oneLine(text string) string {

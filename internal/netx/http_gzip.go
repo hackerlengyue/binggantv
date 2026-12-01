@@ -20,19 +20,22 @@ func hasGzipEncoding(resp *http.Response) bool {
 	return len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), "gzip")
 }
 
-// gzipReaderPool recycles decompressors. A relay decodes one response body after another,
-// and every fresh Reader allocates its own buffered reader and inflate state. Reader.Close
-// only releases that state and never closes the underlying body, so a closed reader is safe
-// to reset onto the next stream.
+type pooledGzipReader struct {
+	gzip.Reader
+	// detachInput is owned by this reader so releasing it needs no allocation.
+	detachInput strings.Reader
+}
+
+// gzipReaderPool reuses the buffered reader and inflate state across relay responses.
 var gzipReaderPool = sync.Pool{
-	New: func() any { return new(gzip.Reader) },
+	New: func() any { return new(pooledGzipReader) },
 }
 
 // acquireGzipReader borrows a pooled reader reset onto r. A reset failure has already
 // consumed the payload's header bytes, so it is reported directly instead of retrying with
 // a fresh reader on an advanced stream; the error matches gzip.NewReader's.
-func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
-	reader := gzipReaderPool.Get().(*gzip.Reader)
+func acquireGzipReader(r io.Reader) (*pooledGzipReader, error) {
+	reader := gzipReaderPool.Get().(*pooledGzipReader)
 	if err := reader.Reset(r); err != nil {
 		// Close requires an initialized decompressor. Reset onto an empty input
 		// to detach the failed body and retain the reader for the next borrow.
@@ -47,14 +50,15 @@ func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
 const emptyGzipMember = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 
 // releaseGzipReader closes a borrowed reader and detaches its input before pooling it.
-func releaseGzipReader(reader *gzip.Reader) {
+func releaseGzipReader(reader *pooledGzipReader) {
 	if reader == nil {
 		return
 	}
 	_ = reader.Close()
 	// Reset(http.NoBody) resets gzip's buffer but returns at header EOF before
 	// resetting the inflater, which can still point directly at an io.ByteReader.
-	_ = reader.Reset(strings.NewReader(emptyGzipMember))
+	reader.detachInput.Reset(emptyGzipMember)
+	_ = reader.Reset(&reader.detachInput)
 	_ = reader.Reset(http.NoBody)
 	gzipReaderPool.Put(reader)
 }
@@ -87,7 +91,7 @@ type gzipResponseBody struct {
 	closeErr  error
 
 	mu     sync.Mutex // guards the inflater for the duration of Read
-	reader *gzip.Reader
+	reader *pooledGzipReader
 }
 
 func (b *gzipResponseBody) Read(p []byte) (int, error) {
@@ -171,6 +175,16 @@ func sampleResponseBody(resp *http.Response, limit int64) (io.Reader, *bytes.Buf
 	return io.TeeReader(io.LimitReader(upstream, limit), sampled), sampled
 }
 
+// HasExtendedM3UHeader recognizes the complete #EXTM3U token at the
+// start of a normalized prefix. At EOF the token needs no trailing delimiter.
+func HasExtendedM3UHeader(prefix []byte, atEOF bool) bool {
+	rest, ok := bytes.CutPrefix(prefix, []byte(hlsSignature))
+	if !ok || len(rest) == 0 {
+		return ok && atEOF
+	}
+	return rest[0] == '\n' || rest[0] == '\r' || rest[0] == ' ' || rest[0] == '\t'
+}
+
 func inspectHLSPrefix(reader io.Reader) PartialGzipHLSState {
 	var sample [512]byte
 	for size := 0; size < len(sample); {
@@ -179,7 +193,7 @@ func inspectHLSPrefix(reader io.Reader) PartialGzipHLSState {
 		prefix := bytes.TrimLeftFunc(sample[:size], unicode.IsSpace)
 		bomPending := len(prefix) < len(utf8BOM) && bytes.HasPrefix([]byte(utf8BOM), prefix)
 		prefix = bytes.TrimLeftFunc(bytes.TrimPrefix(prefix, []byte(utf8BOM)), unicode.IsSpace)
-		if bytes.HasPrefix(prefix, []byte(hlsSignature)) {
+		if HasExtendedM3UHeader(prefix, errors.Is(err, io.EOF)) {
 			return PartialGzipHLS
 		}
 		if !bytes.HasPrefix([]byte(hlsSignature), prefix) && !bomPending {

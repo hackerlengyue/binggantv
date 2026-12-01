@@ -124,12 +124,7 @@ func TestSecApplyHeadersValidatesAndCanonicalizes(t *testing.T) {
 }
 
 func TestSecSystemProxySnapshotMixedCaseEndpoints(t *testing.T) {
-	for _, name := range proxyEnvNames {
-		t.Setenv(name, "")
-	}
-	for _, name := range noProxyEnvSpellings {
-		t.Setenv(name, "")
-	}
+	clearTestProxyEnv(t)
 	t.Setenv("Http_Proxy", "http://http-proxy.example.test:8080")
 	t.Setenv("Https_Proxy", "http://https-proxy.example.test:8080")
 	t.Setenv("No_Proxy", "direct.example.test")

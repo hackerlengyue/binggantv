@@ -280,7 +280,7 @@ func TestRound70RefreshLocalConfigAssetsReportsHydrationFailure(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
 	// A config the store has never seen, listed in memory only.
-	a.configs = []*model.Config{{ID: "cfg-ghost", Title: "幽灵配置", Type: model.ConfigTypeLocal, Selected: true}}
+	a.setConfigs([]*model.Config{{ID: "cfg-ghost", Title: "幽灵配置", Type: model.ConfigTypeLocal, Selected: true}})
 	a.activeConfigID = "cfg-ghost"
 	a.store = openMemoryStore(t)
 
@@ -313,7 +313,7 @@ func TestRound70ManualPreviewKeyIsConsumedOnce(t *testing.T) {
 		Channels: round70ProbeChannels(),
 		Selected: true,
 	}
-	a.configs = []*model.Config{cfg}
+	a.setConfigs([]*model.Config{cfg})
 	a.activeConfigID = cfg.ID
 
 	ch := cfg.Channels[0]
@@ -351,7 +351,7 @@ func TestRound70RefreshLocalConfigAssetsArchivedIsNoop(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
 	cfg := &model.Config{ID: "cfg-arch", Title: "已归档", Type: model.ConfigTypeLocal, Archive: true}
-	a.configs = []*model.Config{cfg}
+	a.setConfigs([]*model.Config{cfg})
 
 	a.refreshLocalConfigAssets(cfg)
 
@@ -374,11 +374,11 @@ func TestRound70ConfigsListSelectionSurvivesArchivedRow(t *testing.T) {
 	// The collapsed sidebar keeps 配置甲's card away from the sidebar's own copy of the
 	// name, so a click lands on the list row and not on the sidebar entry.
 	a.collapsed = true
-	a.configs = []*model.Config{
+	a.setConfigs([]*model.Config{
 		{ID: "cfg-a", Title: "配置甲", Type: model.ConfigTypeLocal, Selected: true},
 		{ID: "cfg-arch", Title: "配置乙", Type: model.ConfigTypeLocal, Archive: true},
 		{ID: "cfg-c", Title: "配置丙", Type: model.ConfigTypeLocal},
-	}
+	})
 	a.activeConfigID = "cfg-a"
 	for _, cfg := range a.configs {
 		_ = cfg
@@ -432,11 +432,11 @@ func TestRound70ConfigsListSelectionFollowsExternalActiveConfig(t *testing.T) {
 	a.activeTab = "configs"
 	a.showArchivedConfigs = true
 	a.collapsed = true
-	a.configs = []*model.Config{
+	a.setConfigs([]*model.Config{
 		{ID: "cfg-a", Title: "配置甲", Type: model.ConfigTypeLocal, Selected: true},
 		{ID: "cfg-arch", Title: "配置乙", Type: model.ConfigTypeLocal, Archive: true},
 		{ID: "cfg-c", Title: "配置丙", Type: model.ConfigTypeLocal},
-	}
+	})
 	a.activeConfigID = "cfg-a"
 	for _, cfg := range a.configs {
 		_ = cfg
@@ -467,10 +467,10 @@ func TestRound70ConfigsListNormalModeRestoresActiveAfterEdit(t *testing.T) {
 	a := newApp()
 	a.activeTab = "configs"
 	a.collapsed = true
-	a.configs = []*model.Config{
+	a.setConfigs([]*model.Config{
 		{ID: "cfg-a", Title: "Active Config", Type: model.ConfigTypeLocal, Selected: true},
 		{ID: "cfg-b", Title: "Other Config", Type: model.ConfigTypeLocal},
-	}
+	})
 	a.activeConfigID = "cfg-a"
 	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
@@ -497,10 +497,10 @@ func TestRound70ConfigsListSelectionHidesWithArchivedToggle(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
 	a.activeTab = "configs"
-	a.configs = []*model.Config{
+	a.setConfigs([]*model.Config{
 		{ID: "cfg-a", Title: "配置甲", Type: model.ConfigTypeLocal, Selected: true},
 		{ID: "cfg-arch", Title: "配置乙", Type: model.ConfigTypeLocal, Archive: true},
-	}
+	})
 	a.activeConfigID = "cfg-a"
 	for _, cfg := range a.configs {
 		_ = cfg
@@ -806,7 +806,7 @@ func TestRound70RefreshBusyMessagesAreLocalized(t *testing.T) {
 		Channels: round70ProbeChannels(),
 		Selected: true,
 	}
-	a.configs = []*model.Config{cfg}
+	a.setConfigs([]*model.Config{cfg})
 	a.activeConfigID = cfg.ID
 	a.invalidateAllFn = func() {}
 

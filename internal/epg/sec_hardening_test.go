@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -147,6 +148,8 @@ func TestSecFixStreamingStrictFeedStillAllowed(t *testing.T) {
 func TestSecFixProgrammeTextBoundedOverflow(t *testing.T) {
 	const bombText = maxProgrammeTextSkipBytes + (4 << 20)
 	feed := secProgrammeTextFeed(bombText, `<title>`)
+	// Even an unused translation must pass the token and decoded-text limits.
+	feed = strings.Replace(feed, "<title>", "<title>First title</title><title>", 1)
 	plain := strings.NewReader(feed)
 	gz := gzipBytes(t, []byte(feed))
 	if len(gz) > 64<<10 {
@@ -338,6 +341,18 @@ func secSetTempDir(t *testing.T, dir string) {
 	t.Setenv("TEMP", dir)
 }
 
+func requireSymlink(t *testing.T, target, link string) {
+	t.Helper()
+	err := os.Symlink(target, link)
+	const errorPrivilegeNotHeld = syscall.Errno(1314) // Windows ERROR_PRIVILEGE_NOT_HELD
+	if runtime.GOOS == "windows" && errors.Is(err, errorPrivilegeNotHeld) {
+		t.Skipf("symlink privilege unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func secCountSpoolFiles(t *testing.T) int {
 	t.Helper()
 	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "kankan-xmltv-*"))
@@ -363,9 +378,6 @@ func secCalendarProbe() Programme {
 // $TMPDIR/kankan-calendar is never written through and never pruned: the export
 // falls back to a fresh private directory instead.
 func TestSecFixCalendarRejectsSymlinkedDefaultDir(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation needs extra privileges on Windows")
-	}
 	base := t.TempDir()
 	secSetTempDir(t, base)
 
@@ -382,9 +394,7 @@ func TestSecFixCalendarRejectsSymlinkedDefaultDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	shared := filepath.Join(os.TempDir(), defaultCalendarDirName)
-	if err := os.Symlink(victim, shared); err != nil {
-		t.Fatal(err)
-	}
+	requireSymlink(t, victim, shared)
 
 	path, err := WriteProgrammeICSFile("", "CCTV-1", secCalendarProbe(), time.Time{})
 	if err != nil {
@@ -470,11 +480,11 @@ func TestSecFixCalendarPrunesOnlyGeneratedFiles(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "calendar.ics")
 	secWriteStaleCalendar(t, outside, icsHeader)
 	link := filepath.Join(shared, icsFilenamePrefix+"linked-00000000.ics")
-	if runtime.GOOS != "windows" {
-		if err := os.Symlink(outside, link); err != nil {
-			t.Fatal(err)
-		}
-	}
+	var linked bool
+	t.Run("symlink fixture", func(t *testing.T) {
+		requireSymlink(t, outside, link)
+		linked = true
+	})
 
 	path, err := WriteProgrammeICSFile("", "CCTV-1", secCalendarProbe(), time.Time{})
 	if err != nil {
@@ -492,7 +502,7 @@ func TestSecFixCalendarPrunesOnlyGeneratedFiles(t *testing.T) {
 			t.Fatalf("foreign calendar %q changed: %v", name, err)
 		}
 	}
-	if runtime.GOOS != "windows" {
+	if linked {
 		if dest, err := os.Readlink(link); err != nil || dest != outside {
 			t.Fatalf("calendar symlink changed: %q, %v", dest, err)
 		}
@@ -516,9 +526,6 @@ func secWriteStaleCalendar(t *testing.T, path, content string) {
 // TestSecFixSidecarRejectsSymlinks proves readEPGSidecar refuses a .hops or
 // .url sidecar that is a symlink instead of reading whatever it points at.
 func TestSecFixSidecarRejectsSymlinks(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation needs extra privileges on Windows")
-	}
 	dir := t.TempDir()
 	secret := filepath.Join(t.TempDir(), "secret")
 	if err := os.WriteFile(secret, []byte(`{"http://a.test/x.xml":"http://proxy.test:8080"}`), 0o600); err != nil {
@@ -527,9 +534,7 @@ func TestSecFixSidecarRejectsSymlinks(t *testing.T) {
 	for _, suffix := range []string{hopsSuffix, urlSuffix} {
 		t.Run(suffix, func(t *testing.T) {
 			link := filepath.Join(dir, "epg-key"+suffix)
-			if err := os.Symlink(secret, link); err != nil {
-				t.Fatal(err)
-			}
+			requireSymlink(t, secret, link)
 			if data, err := readEPGSidecar(link); err == nil {
 				t.Fatalf("symlinked %s sidecar was read: %q", suffix, data)
 			}
@@ -570,9 +575,6 @@ func TestSecFixCacheConsumersRejectInvalidSidecars(t *testing.T) {
 	const sourceURL = "https://epg.test/guide.xml"
 	for _, kind := range []string{"regular", "oversized", "symlink"} {
 		t.Run(kind, func(t *testing.T) {
-			if kind == "symlink" && runtime.GOOS == "windows" {
-				t.Skip("creating symlinks may require extra privileges on Windows")
-			}
 			dir := t.TempDir()
 			mgr := NewManager(dir, time.Hour)
 			spec := SourceSpec{URL: sourceURL}
@@ -588,9 +590,7 @@ func TestSecFixCacheConsumersRejectInvalidSidecars(t *testing.T) {
 					content += strings.Repeat(" ", maxEPGSidecarBytes-len(content)+1)
 				case "symlink":
 					target := filepath.Join(t.TempDir(), "sidecar")
-					if err := os.Symlink(target, path); err != nil {
-						t.Fatal(err)
-					}
+					requireSymlink(t, target, path)
 					path = target
 				}
 				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {

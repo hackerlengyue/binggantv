@@ -144,7 +144,12 @@ func TestResolveLanguageFromEnvironmentAndPlatform(t *testing.T) {
 	}
 	for _, tc := range envCases {
 		t.Run("system_"+tc.lcAll+"_"+tc.lang, func(t *testing.T) {
+			oldPrefer := preferPlatformLocaleBeforeEnv
+			preferPlatformLocaleBeforeEnv = func() bool { return false }
+			t.Cleanup(func() { preferPlatformLocaleBeforeEnv = oldPrefer })
 			t.Setenv("LC_ALL", tc.lcAll)
+			t.Setenv("LC_MESSAGES", "")
+			t.Setenv("LANGUAGE", "")
 			t.Setenv("LANG", tc.lang)
 			if got := ResolveLanguage(FollowSystem); got != tc.want {
 				t.Errorf("ResolveLanguage(%q) with LC_ALL=%q LANG=%q = %q, want %q", FollowSystem, tc.lcAll, tc.lang, got, tc.want)
@@ -160,8 +165,11 @@ func TestResolveLanguageFromEnvironmentAndPlatform(t *testing.T) {
 		{"en-US", LangEn},
 		{"en_GB", LangEn},
 		{"zh-Hant-TW", LangZhHant},
+		{"zh-CHT", LangZhHant},
+		{"zh-CHS", LangZhHans},
 		{"zh-HK", LangZhHK},
 		{"zh-Hans-CN", LangZhHans},
+		{"fr-FR,ja-JP,en-US", LangJa},
 		{"ja-JP", LangJa},
 		{"de-DE", LangDe},
 		{"es-ES", LangEs},
@@ -188,8 +196,77 @@ func TestResolveLanguageFromEnvironmentAndPlatform(t *testing.T) {
 	}
 }
 
+func TestWindowsLocalePrecedenceAndUTF16MultiSZ(t *testing.T) {
+	t.Cleanup(func() { SetRuntimeSystemLocale("") })
+	oldPrefer := preferPlatformLocaleBeforeEnv
+	oldDetect := detectSystemLocale
+	preferPlatformLocaleBeforeEnv = func() bool { return true }
+	t.Cleanup(func() {
+		preferPlatformLocaleBeforeEnv = oldPrefer
+		detectSystemLocale = oldDetect
+	})
+
+	// On Windows, OS display language must beat POSIX shell vars (e.g. Git Bash LANG=C / en_US).
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_MESSAGES", "")
+	t.Setenv("LANGUAGE", "")
+	t.Setenv("LANG", "C")
+	detectSystemLocale = func() string { return "zh-Hant-TW,en-US" }
+	if got := ResolveLanguage(FollowSystem); got != LangZhHant {
+		t.Fatalf("Windows display language zh-Hant-TW should beat LANG/LC_ALL, got %q", got)
+	}
+	// Legacy Windows Traditional Chinese tag zh-CHT resolves to Traditional Chinese.
+	detectSystemLocale = func() string { return "zh-CHT" }
+	if got := ResolveLanguage(FollowSystem); got != LangZhHant {
+		t.Fatalf("Windows legacy zh-CHT = %q, want %q", got, LangZhHant)
+	}
+	// When OS display language is unsupported/empty, fall back to env vars cleanly.
+	detectSystemLocale = func() string { return "fr-FR" }
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LANG", "ja_JP.UTF-8")
+	if got := ResolveLanguage(FollowSystem); got != LangJa {
+		t.Fatalf("Windows unsupported OS locale fallback to LANG = %q, want %q", got, LangJa)
+	}
+	// Live runtime locale override always takes top priority.
+	SetRuntimeSystemLocale("zh-Hant-HK")
+	if got := ResolveLanguage(FollowSystem); got != LangZhHK {
+		t.Fatalf("runtime override zh-Hant-HK = %q, want %q", got, LangZhHK)
+	}
+
+	// Multi-SZ UTF-16 parser handles empty, single, multi-tag, whitespace, and missing double-null.
+	encode := func(items ...string) []uint16 {
+		var buf []uint16
+		for _, item := range items {
+			for _, r := range item {
+				buf = append(buf, uint16(r))
+			}
+			buf = append(buf, 0)
+		}
+		buf = append(buf, 0)
+		return buf
+	}
+	if got := parseUTF16MultiSZ(nil); got != "" {
+		t.Errorf("parseUTF16MultiSZ(nil) = %q, want empty", got)
+	}
+	if got := parseUTF16MultiSZ([]uint16{0}); got != "" {
+		t.Errorf("parseUTF16MultiSZ([0]) = %q, want empty", got)
+	}
+	if got := parseUTF16MultiSZ(encode("zh-Hans-CN", " en-US ", "ja-JP")); got != "zh-Hans-CN,en-US,ja-JP" {
+		t.Errorf("parseUTF16MultiSZ multi = %q, want zh-Hans-CN,en-US,ja-JP", got)
+	}
+	// Truncated buffer without trailing zero still parses safely without panic.
+	truncated := []uint16{'e', 'n', '-', 'U', 'S'}
+	if got := parseUTF16MultiSZ(truncated); got != "en-US" {
+		t.Errorf("parseUTF16MultiSZ truncated = %q, want en-US", got)
+	}
+}
+
 func TestSetRuntimeSystemLocaleOverride(t *testing.T) {
 	t.Cleanup(func() { SetRuntimeSystemLocale("") })
+	oldPrefer := preferPlatformLocaleBeforeEnv
+	preferPlatformLocaleBeforeEnv = func() bool { return false }
+	t.Cleanup(func() { preferPlatformLocaleBeforeEnv = oldPrefer })
+
 	t.Setenv("LC_ALL", "")
 	t.Setenv("LC_MESSAGES", "")
 	t.Setenv("LANGUAGE", "")

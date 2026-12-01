@@ -6,9 +6,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +80,25 @@ high/index.m3u8
 	resCookie, err := ResolveHLSPreselect(context.Background(), srv.Client(), srv.URL+"/audio-cookie.m3u8", DPIHigh, nil, "")
 	if err != nil || resCookie.IsMiniMaster || resCookie.URL != srv.URL+"/audio-cookie.m3u8" || resCookie.SkippedReason == "" {
 		t.Fatalf("expected Set-Cookie + mini-master to skip preselection, got %+v err=%v", resCookie, err)
+	}
+}
+
+func TestPLTVCatchupKeepsQueryAndFragment(t *testing.T) {
+	ch := model.Channel{model.KeyURL: "https://example.com/live/%50LTV/123/index.m3u8?channel=7#start"}
+	start := time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC)
+	got, ok := BuildCatchupURL(ch, "", "", start, start.Add(time.Hour), true)
+	const want = "https://example.com/live/TVOD/123/index.m3u8?channel=7&playseek=20261025120000-20261025130000#start"
+	if !ok || got != want {
+		t.Fatalf("BuildCatchupURL = %q, %v, want %q", got, ok, want)
+	}
+	for _, raw := range []string{
+		"https://example.com/live/PLTV",
+		"https://example.com/live/PLTV%2Findex.m3u8",
+		"https://example.com/live/index.m3u8?path=/PLTV/index.m3u8",
+	} {
+		if hasPLTVPath(raw) {
+			t.Errorf("hasPLTVPath(%q) accepted a URL without an interior PLTV segment", raw)
+		}
 	}
 }
 
@@ -307,3 +328,23 @@ func (f *fakePlayable) Play()                   { f.playing = true }
 func (f *fakePlayable) Pause()                  { f.playing = false }
 func (f *fakePlayable) Seek(d time.Duration)    { f.pos = d }
 func (f *fakePlayable) SetRate(r float64)       { f.rate = r }
+
+func TestFlussonicArchivePreservesProviderQuery(t *testing.T) {
+	start := time.Date(2026, 10, 25, 0, 30, 0, 0, time.UTC)
+	end := start.Add(2 * time.Hour)
+	const base = "https://tv.example/channel/live.ts?z=a%20b&utc=old&scope=foo%2fbar&%64uration=0&z=x%2by#watch"
+	ch := model.Channel{model.KeyURL: base, model.KeyCatchup: "flussonic"}
+	got, ok := BuildCatchupURL(ch, "", "", start, end, false)
+	if !ok {
+		t.Fatal("archive URL rejected")
+	}
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(u.RawQuery, "z=a%20b&scope=foo%2fbar&z=x%2by") ||
+		u.Query().Get("utc") != strconv.FormatInt(start.Unix(), 10) || u.Query().Get("duration") != "7200" ||
+		len(u.Query()["duration"]) != 1 || len(u.Query()["utc"]) != 1 || u.Fragment != "watch" {
+		t.Fatalf("archive query changed provider fields or failed to replace the window: %s", got)
+	}
+}

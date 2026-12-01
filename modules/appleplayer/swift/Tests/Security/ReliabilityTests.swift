@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Metal
 import Testing
@@ -11,6 +12,14 @@ private struct TestItem: ObjectQueueItem {
     var duration: Int64 = 1
     var position: Int64 = 0
     var size: Int32 = 0
+}
+
+private final class FinishObserver: CodecCapacityDelegate {
+    private(set) var finishCount = 0
+
+    func codecDidFinished(track: some CapacityProtocol) {
+        finishCount += 1
+    }
 }
 
 /// Fills `buffer` from a background thread and reports whether the push returned.
@@ -121,6 +130,59 @@ struct ReliabilityTests {
         #expect(producer.waitForReturn(timeout: 1))
     }
 
+    @Test func testPacketWaitReturnsWhenEOFWasSignaledBeforePop() {
+        let buffer = CircularBuffer<TestItem>()
+        defer { buffer.shutdown() }
+        buffer.push(TestItem(timestamp: 42))
+        buffer.wake()
+        #expect(buffer.pop(waitWhile: { false })?.timestamp == 42, "EOF must allow pending packets to drain")
+
+        let returned = DispatchSemaphore(value: 0)
+        Thread {
+            #expect(buffer.pop(waitWhile: { false }) == nil)
+            returned.signal()
+        }.start()
+        #expect(returned.wait(timeout: .now() + 1) == .success, "pop slept after the EOF wake")
+    }
+
+    @Test func testPacketWaitObservesEOFDuringWait() {
+        let buffer = CircularBuffer<TestItem>()
+        defer { buffer.shutdown() }
+        let enteredWait = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        let eof = DispatchSemaphore(value: 0)
+        Thread {
+            #expect(buffer.pop(waitWhile: {
+                enteredWait.signal()
+                return eof.wait(timeout: .now()) == .timedOut
+            }) == nil)
+            returned.signal()
+        }.start()
+        #expect(enteredWait.wait(timeout: .now() + 1) == .success)
+        eof.signal()
+        buffer.wake()
+        #expect(returned.wait(timeout: .now() + 1) == .success)
+    }
+
+    @Test func testSynchronousTrackFinishesAfterRenderingLastFrame() throws {
+        let track = SyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: 2, options: KSOptions())
+        defer { track.shutdown() }
+        let observer = FinishObserver()
+        track.delegate = observer
+        track.decode()
+
+        #expect(track.getOutputRender() == nil)
+        #expect(observer.finishCount == 0)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
+        let frame = AudioFrame(dataSize: 0, audioFormat: format)
+        track.outputRenderQueue.push(frame)
+        track.isEndOfFile = true
+        #expect(track.getOutputRender() === frame)
+        #expect(observer.finishCount == 0)
+        #expect(track.getOutputRender() == nil)
+        #expect(observer.finishCount == 1)
+    }
+
     @Test func testShutdownWakesProducerBlockedAtMaxCapacity() {
         let buffer = CircularBuffer<TestItem>(initialCapacity: 2, expanding: true, maxCapacity: 4)
         let producer = Producer(buffer)
@@ -151,7 +213,7 @@ struct ReliabilityTests {
             }
             return pushed
         }
-        pushUntilFull()
+        _ = pushUntilFull()
         let capacity = buffer.maxCount
         #expect(capacity == 4)
         #expect(buffer.count == 3)
@@ -178,5 +240,162 @@ struct ReliabilityTests {
         #expect(MetalRender.makePipelineState(fragmentFunction: "missingTestFragment") == nil)
         // Degenerate input must not trap either way.
         #expect(MetalRender.textures(formats: [], widths: [], heights: [], buffers: [], lineSizes: []).isEmpty)
+    }
+
+    @Test func testMetalTexturesKeepEachPlaneFormatAndSize() throws {
+        guard MetalRender.device != nil else { return }
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        var buffer: CVPixelBuffer?
+        let result = CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attributes, &buffer)
+        #expect(result == kCVReturnSuccess)
+        let textures = MetalRender.texture(pixelBuffer: try #require(buffer))
+        try #require(textures.count == 2)
+        #expect(textures[0].pixelFormat == .r8Unorm)
+        #expect(textures[0].width == 64 && textures[0].height == 48)
+        #expect(textures[1].pixelFormat == .rg8Unorm)
+        #expect(textures[1].width == 32 && textures[1].height == 24)
+    }
+}
+
+struct DecodeRenderRegressionTests {
+    @Test func partialAudioQuantumPublishesLastCopiedSampleOnce() throws {
+        let render = AudioEngineRenderState()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let frame = AudioFrame(dataSize: MemoryLayout<Float>.size, audioFormat: format)
+        frame.numberOfSamples = 1
+        frame.data[0]?.withMemoryRebound(to: Float.self, capacity: 1) { $0.initialize(to: 0.25) }
+        frame.timebase = Timebase(num: 1, den: 48_000)
+        frame.timestamp = 100
+        frame.duration = 1
+        frame.position = 42
+        var next: AudioFrame? = frame
+        let source = TestAudioRenderSource {
+            defer { next = nil }
+            return next
+        }
+        render.setFormat(format)
+        render.renderSource = source
+        func renderTwoSamples() {
+            var samples: [Float] = [-1, -1]
+            samples.withUnsafeMutableBytes { bytes in
+                var buffers = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
+                _ = withUnsafeMutablePointer(to: &buffers) {
+                    render.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer($0), numberOfFrames: 2)
+                }
+            }
+            #expect(samples == [0.25, 0])
+        }
+        renderTwoSamples()
+        render.audioPlayerDidRenderSample(sampleTimestamp: AudioTimeStamp())
+        render.audioPlayerDidRenderSample(sampleTimestamp: AudioTimeStamp())
+        #expect(source.clockTimes == [CMTime(value: 101, timescale: 48_000)])
+        #expect(source.clockPositions == [42])
+
+        next = frame
+        renderTwoSamples()
+        render.flush(latency: 0)
+        render.audioPlayerDidRenderSample(sampleTimestamp: AudioTimeStamp())
+        #expect(source.clockPositions == [42])
+    }
+
+    @Test func seiTextUsesBoundedPayloadAndLatin1Fallback() {
+        for (bytes, expected): ([UInt8], String) in [
+            ([0x41, 0x42], "AB"),
+            ([0x41, 0, 0x42], "A"),
+            ([0xc3, 0xa9], "é"),
+            ([0xe9, 0, 0x41], "é"),
+            ([], ""),
+        ] {
+            #expect(bytes.withUnsafeBufferPointer(decodeSEIText) == expected)
+        }
+    }
+
+    @Test func audioFrameReturnedAcrossFlushIsDiscarded() throws {
+        let render = AudioEngineRenderState()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let frame = AudioFrame(dataSize: MemoryLayout<Float>.size, audioFormat: format)
+        frame.numberOfSamples = 1
+        frame.data[0]?.withMemoryRebound(to: Float.self, capacity: 1) { $0.initialize(to: 0.5) }
+        let source = TestAudioRenderSource {
+            render.flush(latency: 0)
+            return frame
+        }
+        render.setFormat(format)
+        render.renderSource = source
+
+        var sample: Float = -1
+        let copied = withUnsafeMutablePointer(to: &sample) { samplePointer in
+            var buffers = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(MemoryLayout<Float>.size), mData: samplePointer)
+            )
+            return withUnsafeMutablePointer(to: &buffers) {
+                render.audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer($0), numberOfFrames: 1)
+            }
+        }
+        #expect(!copied)
+        #expect(sample == 0)
+        withExtendedLifetime(source) {}
+    }
+}
+
+private final class TestAudioRenderSource: OutputRenderSourceDelegate {
+    private let nextFrame: () -> AudioFrame?
+    private(set) var clockTimes: [CMTime] = []
+    private(set) var clockPositions: [Int64] = []
+
+    init(nextFrame: @escaping () -> AudioFrame?) {
+        self.nextFrame = nextFrame
+    }
+
+    func getAudioOutputRender() -> AudioFrame? { nextFrame() }
+    func getVideoOutputRender(force: Bool) -> VideoVTBFrame? { nil }
+    func setAudio(time: CMTime, position: Int64) {
+        clockTimes.append(time)
+        clockPositions.append(position)
+    }
+    func setVideo(time: CMTime, position: Int64) {}
+}
+
+extension ReliabilityTests {
+    @MainActor @Test func changingURLKeepsVolumeAndPlaybackRate() {
+        let avOptions = KSOptions()
+        avOptions.firstPlayerTypeOverride = KSAVPlayer.self
+        avOptions.registerRemoteControll = false
+        let layer = KSPlayerLayer(url: URL(fileURLWithPath: "/first.mp4"), isAutoPlay: false, options: avOptions)
+        defer { layer.stop() }
+        layer.player.playbackRate = 1.5
+        layer.player.playbackVolume = 0.375
+        layer.player.isMuted = true
+        layer.player.contentMode = .scaleAspectFill
+        layer.set(url: URL(fileURLWithPath: "/second.mp4"), options: avOptions)
+        #expect(layer.player.playbackRate == 1.5)
+        #expect(layer.player.playbackVolume == 0.375)
+        #expect(layer.player.isMuted)
+        #expect(layer.player.contentMode == .scaleAspectFill)
+
+        // Switching player engine on URL change preserves settings too.
+        let meOptions = KSOptions()
+        meOptions.firstPlayerTypeOverride = KSMEPlayer.self
+        meOptions.registerRemoteControll = false
+        layer.set(url: URL(fileURLWithPath: "/third.mp4"), options: meOptions)
+        #expect(layer.player is KSMEPlayer)
+        #expect(layer.player.playbackRate == 1.5)
+        #expect(layer.player.playbackVolume == 0.375)
+        #expect(layer.player.isMuted)
+        #expect(layer.player.contentMode == .scaleAspectFill)
+
+        // Same-engine URL replacement on KSMEPlayer also preserves settings.
+        layer.set(url: URL(fileURLWithPath: "/fourth.mp4"), options: meOptions)
+        #expect(layer.player is KSMEPlayer)
+        #expect(layer.player.playbackRate == 1.5)
+        #expect(layer.player.playbackVolume == 0.375)
+        #expect(layer.player.isMuted)
+        #expect(layer.player.contentMode == .scaleAspectFill)
+
+        // Explicit stop() still resets rate and volume back to defaults.
+        layer.stop()
+        #expect(layer.player.playbackRate == 1)
+        #expect(layer.player.playbackVolume == 1)
     }
 }

@@ -188,7 +188,7 @@ func newProbeContentError(err error) error {
 	reason := ProbeReasonRequestFailed
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
-		(errors.As(err, &netErr) && netErr.Timeout()) {
+		matchesSocketError(err, syscall.ETIMEDOUT) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		reason = ProbeReasonTimeout
 	}
 	return &ProbeError{Reason: reason, Detail: err.Error(), Err: err}
@@ -196,7 +196,7 @@ func newProbeContentError(err error) error {
 
 // probeErrorReason maps a transport error onto the probe reason taxonomy.
 func probeErrorReason(err error) ProbeErrorReason {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || matchesSocketError(err, syscall.ETIMEDOUT) {
 		return ProbeReasonTimeout
 	}
 	var dnsErr *net.DNSError

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -23,10 +24,10 @@ func TestLogoResolverNormalizationAndVariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
 		}
+		defer f.Close()
 		if err := png.Encode(f, img); err != nil {
 			t.Fatalf("encode %s: %v", name, err)
 		}
-		_ = f.Close()
 	}
 	writeTinyPNG("CCTV5+.png")
 	writeTinyPNG("CCTV5+-light.png")
@@ -54,6 +55,8 @@ func TestLatencyProbeAndThumbnailCacheStats(t *testing.T) {
 	defer srv.Close()
 
 	mgr := NewManager(t.TempDir(), "", 2, 3*time.Second)
+	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
 	entry := ProbeStreamLatency(context.Background(), srv.Client(), srv.URL+"/live.m3u8", "", nil)
 	if !entry.Reachable || entry.DelayMs <= 0 {
 		t.Fatalf("expected reachable positive latency, got %+v", entry)
@@ -99,10 +102,10 @@ func TestLogoResolverCachedCountNonBlocking(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create %s: %v", name, err)
 		}
+		defer f.Close()
 		if err := png.Encode(f, img); err != nil {
 			t.Fatalf("encode %s: %v", name, err)
 		}
-		_ = f.Close()
 	}
 	writePNG("CCTV1.png")
 	writePNG("CCTV1-light.png")
@@ -117,5 +120,63 @@ func TestLogoResolverCachedCountNonBlocking(t *testing.T) {
 	r.Index()
 	if n, ok := r.CachedCount(); !ok || n != 2 || n != r.Count() {
 		t.Fatalf("after Index: CachedCount() = (%d, %v), Count() = %d, want (2, true)", n, ok, r.Count())
+	}
+}
+
+func TestMemoryThumbnailEvictsLeastRecentlyUsed(t *testing.T) {
+	mgr := NewManager("", "", 0, 0)
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for pass := 0; pass < 2; pass++ {
+		for i := range maxMemoryThumbs {
+			mgr.storeMemThumb(strconv.Itoa(i), img, "")
+		}
+		if _, ok := mgr.GetMemoryThumbnail("0"); !ok {
+			t.Fatal("thumbnail missing before eviction")
+		}
+		mgr.storeMemThumb("new", img, "")
+		if _, ok := mgr.GetMemoryThumbnail("1"); ok {
+			t.Fatal("least recently used thumbnail survived eviction")
+		}
+		if _, ok := mgr.GetMemoryThumbnail("0"); !ok {
+			t.Fatal("recently accessed thumbnail was evicted")
+		}
+		oversized := &image.NRGBA64{Rect: image.Rect(0, 0, 4096, 1025)}
+		mgr.storeMemThumb("0", oversized, "")
+		if _, ok := mgr.GetMemoryThumbnail("0"); ok {
+			t.Fatal("oversized replacement remained cached")
+		}
+		if removed := mgr.HandleMemoryPressure(); removed != maxMemoryThumbs-1 {
+			t.Fatalf("memory pressure removed %d thumbnails, want %d", removed, maxMemoryThumbs-1)
+		}
+	}
+}
+
+func TestThumbnailCacheDirectoryWithSequencePattern(t *testing.T) {
+	ff := FindFFmpeg("")
+	if ff == "" {
+		t.Skip("ffmpeg required for thumbnail integration test")
+	}
+	root := t.TempDir()
+	cache := filepath.Join(root, "capture %03d")
+	if err := os.Mkdir(cache, 0700); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(root, "source.png")
+	f, err := os.Create(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = png.Encode(f, image.NewRGBA(image.Rect(0, 0, 16, 16)))
+	closeErr := f.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("writing input: %v, %v", err, closeErr)
+	}
+
+	m := NewManager(cache, ff, 1, 5*time.Second)
+	t.Cleanup(m.CancelAll)
+	m.WaitDiskIndexReady()
+	img, path, err := m.grabFrameSync(t.Context(), ff, ThumbnailRequest{Key: "pattern", StreamURL: input})
+	if err != nil || img == nil || filepath.Dir(path) != cache {
+		t.Fatalf("capture in %q produced %q, %v", cache, path, err)
 	}
 }

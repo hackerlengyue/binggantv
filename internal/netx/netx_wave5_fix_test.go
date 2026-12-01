@@ -243,16 +243,21 @@ func TestProxyConnectivityTimeoutKeepsDeadlineExceeded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	t.Cleanup(func() { _ = silent.Close() })
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		for {
 			conn, err := silent.Accept()
 			if err != nil {
 				return
 			}
-			t.Cleanup(func() { _ = conn.Close() })
+			defer conn.Close()
 		}
 	}()
+	t.Cleanup(func() {
+		_ = silent.Close()
+		<-done
+	})
 
 	host, portStr, _ := net.SplitHostPort(silent.Addr().String())
 	port := 0
@@ -455,5 +460,14 @@ func TestDynamicProxyBridgeKeepsConnectionNominationOnTunnel(t *testing.T) {
 	}
 	if tunneled.Load() != 1 {
 		t.Fatal("CONNECT tunnel did not relay the origin response")
+	}
+}
+
+func TestWindowsVirtualEthernetNamesDoNotWinLANSelection(t *testing.T) {
+	for _, name := range []string{"VMware Network Adapter VMnet8", "VirtualBox Host-Only Ethernet Adapter", "Ethernet (WireGuard)", "OpenVPN TAP-Windows", "Docker Desktop Switch"} {
+		candidates := []lanCandidate{lanInterface(name, "10.8.0.1"), lanInterface("Ethernet", "192.0.2.10")}
+		if got := selectLocalLANIPv4(candidates); got != "192.0.2.10" {
+			t.Errorf("%s won LAN selection with %s", name, got)
+		}
 	}
 }

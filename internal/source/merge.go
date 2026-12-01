@@ -35,20 +35,20 @@ func isSplitFusionRoute(ch model.Channel) bool {
 // catchup defaults, and provider context onto both the primary channel and every alternate route
 // (SubChannels) so standalone snapshots like Favorites and Recently Played enforce identical policy.
 func SnapshotChannelWithSource(ch model.Channel, src *model.Config) model.Channel {
+	prep := newMergeSourceHeaders(src)
 	snapshot := func(ch model.Channel) model.Channel {
-		cp := materializeSourceContext(ch, src)
+		cp := materializeSourceContextWithHeaders(ch, src, prep)
 		if strings.TrimSpace(cp[model.KeyStalkerCmd]) != "" {
 			cp.RecomputeKey()
 		}
 		return cp
 	}
-	cp := snapshot(ch)
+	cp := snapshot(ch.Clone())
 	if subs := ch.SubChannels(); len(subs) > 0 {
-		outSubs := make([]model.Channel, len(subs))
 		for i, sub := range subs {
-			outSubs[i] = snapshot(sub)
+			subs[i] = snapshot(sub)
 		}
-		cp.SetSubChannels(outSubs)
+		cp.SetSubChannels(subs)
 	}
 	return cp
 }
@@ -106,10 +106,6 @@ func IsDetachedSourceSnapshot(src *model.Config, ch model.Channel) bool {
 	return false
 }
 
-func materializeSourceContext(ch model.Channel, src *model.Config) model.Channel {
-	return materializeSourceContextWithHeaders(ch, src, newMergeSourceHeaders(src))
-}
-
 // mergeSourceHeaders is the per-source normalized header template. BuildMergeResult computes
 // it once per config member so materializing thousands of channels does not re-parse and
 // re-sort the same playlist headers for every channel.
@@ -117,6 +113,7 @@ type mergeSourceHeaders struct {
 	userAgent string
 	referer   string
 	headers   map[string]string
+	formatted string
 }
 
 func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
@@ -158,6 +155,7 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 			delete(prep.headers, k)
 		}
 	}
+	prep.formatted = formatMergeHeaders(prep.headers)
 	return prep
 }
 
@@ -169,7 +167,10 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 // so a clear must both stop the dedicated userAgent/referer keys from being populated and
 // survive serialization as a bare "Name:" line.
 func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
-	chHdrs := ParseCustomHeaders(cp[model.KeyHTTPHeader])
+	var chHdrs map[string]string
+	if raw := cp[model.KeyHTTPHeader]; raw != "" {
+		chHdrs = ParseCustomHeaders(raw)
+	}
 	// Presence alone marks an override, including an explicit empty-value clear.
 	chHasHeader := func(name string) bool {
 		for k := range chHdrs {
@@ -186,6 +187,12 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	}
 	if prep.referer != "" && strings.TrimSpace(cp[model.KeyHTTPReferrer]) == "" && !chHasHeader("Referer") {
 		cp[model.KeyHTTPReferrer] = prep.referer
+	}
+	if len(chHdrs) == 0 {
+		if prep.formatted != "" {
+			cp[model.KeyHTTPHeader] = prep.formatted
+		}
+		return
 	}
 	merged := make(map[string]string, len(prep.headers)+len(chHdrs))
 	deleteCI := func(name string) {
@@ -226,8 +233,12 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	if len(merged) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(merged))
-	for k := range merged {
+	cp[model.KeyHTTPHeader] = formatMergeHeaders(merged)
+}
+
+func formatMergeHeaders(headers map[string]string) string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
 		keys = append(keys, k)
 	}
 	slices.SortFunc(keys, func(a, b string) int {
@@ -235,18 +246,21 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	})
 	lines := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if v := merged[k]; v != "" {
+		if v := headers[k]; v != "" {
 			lines = append(lines, k+": "+v)
 			continue
 		}
 		// Bare "Name:" is the RFC 9110 explicit clear spelling.
 		lines = append(lines, k+":")
 	}
-	cp[model.KeyHTTPHeader] = strings.Join(lines, "\n")
+	return strings.Join(lines, "\n")
 }
 
-func materializeSourceContextWithHeaders(ch model.Channel, src *model.Config, prep *mergeSourceHeaders) model.Channel {
-	cp := ch.Clone()
+// materializeSourceContextWithHeaders mutates a route owned by its caller.
+func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, prep *mergeSourceHeaders) model.Channel {
+	if cp == nil {
+		cp = model.Channel{}
+	}
 	if src == nil || IsDetachedSourceSnapshot(src, cp) {
 		return cp
 	}
@@ -381,8 +395,16 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 		seenRoutes map[string]struct{}
 	}
 
-	indexByName := make(map[string]int, 256)
-	entries := make([]*mergedEntry, 0, 256)
+	// Use one member as the estimate because channel names may overlap across members.
+	channelHint := 0
+	for _, src := range sources {
+		if src != nil && !src.Archive {
+			channelHint = max(channelHint, len(src.Channels))
+		}
+	}
+	channelHint = min(channelHint, 32_768)
+	indexByName := make(map[string]int, channelHint)
+	entries := make([]mergedEntry, 0, channelHint)
 	seenTvgs := make(map[string]struct{})
 	var urlTvgs []string
 	addGuide := func(tvg string) {
@@ -397,26 +419,34 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 	}
 
 	appendRoute := func(e *mergedEntry, route model.Channel) {
-		if !isPlayableMergeRoute(route) {
-			return
+		if len(e.subs) == 0 {
+			url, primaryURL := route.URL(), e.primary.URL()
+			// A different URL already distinguishes the routes unless it
+			// can contain the separator used by the legacy identity.
+			if url == primaryURL || strings.ContainsRune(url, 0) || strings.ContainsRune(primaryURL, 0) {
+				if routeIdentity(route) == routeIdentity(e.primary) {
+					return
+				}
+			}
+		} else {
+			rk := routeIdentity(route)
+			if e.seenRoutes == nil {
+				e.seenRoutes = map[string]struct{}{
+					routeIdentity(e.primary): {},
+					routeIdentity(e.subs[0]): {},
+				}
+			}
+			if _, dup := e.seenRoutes[rk]; dup {
+				return
+			}
+			e.seenRoutes[rk] = struct{}{}
 		}
-		if e.seenRoutes == nil {
-			// Allocate the duplicate-route set only when a channel key actually collides, so
-			// the common one-route-per-channel merge does not build a map per channel.
-			e.seenRoutes = make(map[string]struct{}, 4)
-			e.seenRoutes[routeIdentity(e.primary)] = struct{}{}
-		}
-		rk := routeIdentity(route)
-		if _, dup := e.seenRoutes[rk]; dup {
-			return
-		}
-		e.seenRoutes[rk] = struct{}{}
-		cp := route.Clone()
-		delete(cp, model.KeySubChannels)
-		delete(cp, model.KeySubChannelsCount)
-		delete(cp, model.KeyChannelKey)
-		cp.EnsureKey()
-		e.subs = append(e.subs, cp)
+		// snapshot already gave the merge its own copy of this map.
+		delete(route, model.KeySubChannels)
+		delete(route, model.KeySubChannelsCount)
+		delete(route, model.KeyChannelKey)
+		route.EnsureKey()
+		e.subs = append(e.subs, route)
 	}
 
 	for _, src := range sources {
@@ -442,13 +472,15 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			if !isPlayableMergeRoute(rawCh) {
 				continue
 			}
-			ch := snapshot(rawCh)
+			ch := snapshot(rawCh.Clone())
 			normName := normalizeMergeName(ch.Name())
 			if idx, exists := indexByName[normName]; exists {
-				entry := entries[idx]
+				entry := &entries[idx]
 				appendRoute(entry, ch)
 				for _, sub := range rawCh.SubChannels() {
-					appendRoute(entry, snapshot(sub))
+					if isPlayableMergeRoute(sub) {
+						appendRoute(entry, snapshot(sub))
+					}
 				}
 				continue
 			}
@@ -464,9 +496,11 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			delete(primary, model.KeyChannelKey)
 			primary.EnsureKey()
 
-			entry := &mergedEntry{primary: primary}
+			entry := mergedEntry{primary: primary}
 			for _, sub := range existingSubs {
-				appendRoute(entry, snapshot(sub))
+				if isPlayableMergeRoute(sub) {
+					appendRoute(&entry, snapshot(sub))
+				}
 			}
 			indexByName[normName] = len(entries)
 			entries = append(entries, entry)

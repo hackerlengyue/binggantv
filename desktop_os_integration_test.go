@@ -469,7 +469,8 @@ func TestDesktopOSInitCleanupAndEventHandlers(t *testing.T) {
 	}
 
 	// Locale change refreshes chrome only when language is 跟随系统.
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
+	prevRuntimeLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevRuntimeLocale) })
 	a.settings.language = "English"
 	menuCount = 0
 	wm.handleNativeLocaleChanged("ja-JP")

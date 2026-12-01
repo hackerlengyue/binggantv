@@ -29,7 +29,7 @@ import (
 
 // writeMP4Fixture renders a tiny A/V MP4 with ffmpeg and returns its path,
 // skipping the test when ffmpeg is unavailable or lacks the encoder.
-func writeMP4Fixture(t *testing.T) string {
+func writeMP4Fixture(t testing.TB) string {
 	t.Helper()
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {

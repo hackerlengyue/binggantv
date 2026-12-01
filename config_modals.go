@@ -1575,15 +1575,6 @@ func (a *app) snapshotFavoriteForEdit(favKey string) {
 	a.clearFavoriteEditSnapshot()
 }
 
-// reloadFavoritesAfterSave refreshes the in-memory favorites from SQLite (after a save or a
-// conflict) and bumps the render revision, so the list always shows what is actually stored.
-func (a *app) reloadFavoritesAfterSave() {
-	if a.reloadFavoritesFromStore() != nil {
-		return
-	}
-	a.favoritesRev++
-}
-
 // saveFavoriteChecked writes the edited favorite only while the stored row still matches the
 // snapshot the modal loaded. Renaming a favorite onto another favorite's identity keeps its
 // long-standing merge behavior, but only while BOTH the source and the destination still match
@@ -1861,12 +1852,12 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 				// A late favorite edit still lands in the list, but must never touch a form the
 				// user already reopened for another row.
 				if err == nil {
-					a.reloadFavoritesAfterSave()
+					_ = a.reloadFavoritesFromStore()
 				}
 				return
 			}
 			if err != nil {
-				a.reloadFavoritesAfterSave()
+				_ = a.reloadFavoritesFromStore()
 				switch {
 				case errors.Is(err, store.ErrFavoriteNotFound):
 					a.editChError = i18n.T(lang, "目标收藏频道不存在或已被取消收藏")
@@ -1877,7 +1868,7 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 				}
 				return
 			}
-			a.reloadFavoritesAfterSave()
+			_ = a.reloadFavoritesFromStore()
 			a.favSelectedID = updated.Key
 			a.editChModalOpen = false
 			a.clearFavoriteEditSnapshot()
@@ -2015,7 +2006,7 @@ func (a *app) renderConfigDisplaySwitches(
 	disabled bool,
 ) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	winW, _ := c.Size()
 	twoCol := winW <= 0 || winW >= 500
 
@@ -2026,7 +2017,8 @@ func (a *app) renderConfigDisplaySwitches(
 		disabled bool
 		muted    bool
 	}
-	var items []switchItem
+	var switchBuffer [6]switchItem
+	items := switchBuffer[:0]
 	if showAutoRefresh {
 		items = append(items, switchItem{key: keyPrefix + "-auto-ref", label: tr("自动刷新配置"), val: autoRefresh, disabled: disabled})
 	}
@@ -4066,6 +4058,7 @@ func (a *app) reloadAfterEditConfigConflict() {
 		a.loadEditConfigFields(fresh)
 		a.setEditConfigOrigin(fresh)
 	}
+	a.invalidateOtherWindows()
 }
 
 // configMetadataMatchesEditBaseline reports whether stored still holds either the metadata the
@@ -5709,7 +5702,7 @@ func (a *app) saveEditedChannel() {
 			if err := a.saveFavoriteChecked(a.editChOrigKey, expected, updatedFav); err != nil {
 				// Show what is actually stored now, so the user can reopen the row and redo
 				// the edit on top of the restored data rather than overwrite it.
-				a.reloadFavoritesAfterSave()
+				_ = a.reloadFavoritesFromStore()
 				switch {
 				case errors.Is(err, store.ErrFavoriteNotFound):
 					a.editChError = tr("目标收藏频道不存在或已被取消收藏")
@@ -5720,7 +5713,7 @@ func (a *app) saveEditedChannel() {
 				}
 				return
 			}
-			a.reloadFavoritesAfterSave()
+			_ = a.reloadFavoritesFromStore()
 		} else {
 			var merged []model.Favorite
 			for i, f := range a.favorites {

@@ -185,14 +185,7 @@ func TestDeleteASRModelRespectsActiveSessionPinning(t *testing.T) {
 	t.Run("sherpa directory deferred cleanup across overlapping sessions", func(t *testing.T) {
 		dir := t.TempDir()
 		modelPath := modelFixture(t, dir, "sherpa-onnx-streaming-zipformer-ctc-zh-int8-2025-06-30", "tokens.txt", "model.int8.onnx")
-		bin := executableFixture(t, asrSherpa, `
-for arg in "$@"; do
-  case "$arg" in
-    --tokens=*|--zipformer2-ctc-model=*) f="${arg#*=}"; [ -f "$f" ] || exit 11 ;;
-  esac
-done
-printf '{"text":"still-alive"}\n' >&2
-`)
+		bin := sherpaFixture(t, asrSherpa, "still-alive", true)
 		wav := filepath.Join(t.TempDir(), "chunk.wav")
 		if err := writeASRWAV(wav, []byte{0, 0}); err != nil {
 			t.Fatal(err)
@@ -267,16 +260,8 @@ printf '{"text":"still-alive"}\n' >&2
 	t.Run("whisper model deferred cleanup on release", func(t *testing.T) {
 		dir := t.TempDir()
 		modelDir := modelFixture(t, dir, "english", "model.bin")
-		bin := executableFixture(t, asrWhisperCLI, `
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -m) [ -f "$2" ] || exit 11; shift 2 ;;
-    -of) out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-printf 'whisper-alive\n' > "$out.txt"
-`)
+		t.Setenv("KANKAN_SUBTITLE_TEST_TEXT", "whisper-alive")
+		bin := executableFixture(t, asrWhisperCLI)
 		wav := filepath.Join(t.TempDir(), "chunk.wav")
 		if err := writeASRWAV(wav, []byte{0, 0}); err != nil {
 			t.Fatal(err)
@@ -316,14 +301,7 @@ printf 'whisper-alive\n' > "$out.txt"
 		if err := os.WriteFile(ptrPath, []byte(baseName+".v2\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		bin := executableFixture(t, asrSherpa, `
-for arg in "$@"; do
-  case "$arg" in
-    --tokens=*|--encoder=*|--decoder=*|--joiner=*) f="${arg#*=}"; [ -f "$f" ] || exit 11 ;;
-  esac
-done
-printf '{"text":"v2-alive"}\n' >&2
-`)
+		bin := sherpaFixture(t, asrSherpa, "v2-alive", true)
 		wav := filepath.Join(t.TempDir(), "chunk.wav")
 		if err := writeASRWAV(wav, []byte{0, 0}); err != nil {
 			t.Fatal(err)
@@ -368,16 +346,8 @@ printf '{"text":"v2-alive"}\n' >&2
 		dir := t.TempDir()
 		modelDir := modelFixture(t, dir, "english", "model.bin")
 		weightFile := filepath.Join(modelDir, "model.bin")
-		bin := executableFixture(t, asrWhisperCLI, `
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -m) [ -f "$2" ] || exit 11; shift 2 ;;
-    -of) out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-printf 'explicit-pin-alive\n' > "$out.txt"
-`)
+		t.Setenv("KANKAN_SUBTITLE_TEST_TEXT", "explicit-pin-alive")
+		bin := executableFixture(t, asrWhisperCLI)
 		wav := filepath.Join(t.TempDir(), "chunk.wav")
 		if err := writeASRWAV(wav, []byte{0, 0}); err != nil {
 			t.Fatal(err)
@@ -432,7 +402,7 @@ printf 'explicit-pin-alive\n' > "$out.txt"
 func TestDeleteASRModelConcurrentPinAndDelete(t *testing.T) {
 	dir := t.TempDir()
 	modelPath := modelFixture(t, dir, "sherpa-onnx-streaming-zipformer-ctc-zh-int8-2025-06-30", "tokens.txt", "model.int8.onnx")
-	bin := executableFixture(t, asrSherpa, `printf '{"text":"ok"}\n' >&2`)
+	bin := sherpaFixture(t, asrSherpa, "ok", true)
 
 	var wg sync.WaitGroup
 	for range 6 {

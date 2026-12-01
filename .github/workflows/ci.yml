@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: Tests and vet
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -38,9 +38,12 @@ jobs:
 
       - name: Cross-compile check
         run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...
-          bash -n scripts/package_macos.sh scripts/package_linux.sh
+          bash -n scripts/package_macos.sh
+          bash -n scripts/package_linux.sh
 
   macos:
     name: macOS ${{ matrix.arch }}
@@ -141,7 +144,7 @@ jobs:
   windows:
     name: Windows amd64
     needs: test
-    runs-on: windows-2025
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -153,11 +156,14 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Test Windows-specific packages
+      - name: Vet and test on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          go test -count=1 ./internal/epg/... ./internal/dlna/... ./internal/subtitle/... ./internal/winproc/... ./internal/store/... ./internal/player/mpvbackend/...
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit code $LASTEXITCODE" }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
         env:
           CGO_ENABLED: '0'
 
@@ -169,8 +175,58 @@ jobs:
           "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Package Windows (amd64)
-        shell: pwsh
+        shell: powershell
         run: ./scripts/package_windows.ps1 -Arch amd64 -RequireMsi
+
+      - name: Verify per-user MSI install and uninstall
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath mygo.json -Raw -Encoding utf8 | ConvertFrom-Json
+          $msi = (Resolve-Path -LiteralPath "dist/binggantv-$($manifest.version)-windows-amd64.msi").Path
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\binggantv\binggantv.exe'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "binggantv\$($manifest.name).lnk"
+          $classes = 'HKCU:\Software\Classes'
+          $extensions = @($manifest.fileAssociations | ForEach-Object { $_.ext })
+          $before = @{}
+          foreach ($ext in $extensions) {
+            $key = Get-Item -LiteralPath "$classes\.$ext" -ErrorAction SilentlyContinue
+            $before[$ext] = if ($key) { $key.GetValue('') }
+          }
+          function Invoke-Msi([string]$operation) {
+            $process = Start-Process msiexec.exe -ArgumentList "$operation `"$msi`" /qn /norestart" -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "msiexec $operation failed with exit code $($process.ExitCode)" }
+          }
+          Invoke-Msi '/i'
+          try {
+            foreach ($file in $exe, $shortcut) {
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file $file" }
+            }
+            $command = '"' + $exe + '" "%1"'
+            foreach ($ext in $extensions) {
+              $key = Get-Item -LiteralPath "$classes\.$ext"
+              $choices = Get-Item -LiteralPath "$classes\.$ext\OpenWithProgids"
+              if ($key.GetValue('') -cne $before[$ext] -or $choices.GetValueNames() -notcontains "binggantv.$ext") {
+                throw "Invalid Open With registration for .$ext"
+              }
+            }
+            $handlers = @($extensions | ForEach-Object { "binggantv.$_" }) + @($manifest.urlSchemes)
+            foreach ($handler in $handlers) {
+              $key = Get-Item -LiteralPath "$classes\$handler\shell\open\command"
+              if ($key.GetValue('') -ne $command) { throw "Incorrect command for $handler" }
+            }
+          } finally {
+            Invoke-Msi '/x'
+          }
+          foreach ($file in $exe, $shortcut) {
+            if (Test-Path -LiteralPath $file) { throw "Uninstall left $file" }
+          }
+          foreach ($handler in $handlers) {
+            if (Test-Path -LiteralPath "$classes\$handler\shell\open\command") { throw "Uninstall left $handler" }
+          }
+          foreach ($ext in $extensions) {
+            $choices = Get-Item -LiteralPath "$classes\.$ext\OpenWithProgids" -ErrorAction SilentlyContinue
+            if ($choices -and $choices.GetValueNames() -contains "binggantv.$ext") { throw "Uninstall left .$ext registration" }
+          }
 
       - uses: actions/upload-artifact@v7
         with:

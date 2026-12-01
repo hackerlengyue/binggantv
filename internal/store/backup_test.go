@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,7 +11,42 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/model"
+	"binggantv/internal/source"
 )
+
+func TestBackupRoundTripPreservesRelativePlaylistGuide(t *testing.T) {
+	cfg, err := source.ImportLocalBytes("News playlist", []byte(`#EXTM3U x-tvg-url="guides/news.xml"
+#EXTINF:-1,News
+https://example.com/news.m3u8
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.GetConfig(cfg.ID)
+	if err != nil || !reflect.DeepEqual(got.URLTvgs, []string{"guides/news.xml"}) {
+		t.Fatalf("restored configuration = %+v, err = %v", got, err)
+	}
+}
 
 func seedRichStore(t *testing.T, st *Store) {
 	t.Helper()
@@ -1188,4 +1224,146 @@ func TestRound54BackupExportAndRestoreRecentlyPlayedAndPlaybackProgress(t *testi
 			t.Fatalf("backed-up playback progress missing on merge: ok=%v p=%+v err=%v", ok, p, err)
 		}
 	})
+}
+
+func TestScanBackupJSONCapturesTopLevelValues(t *testing.T) {
+	const configs = `[ { "channels" : [{"name":"A\"}],:{\\B"}] } ]`
+	raw := []byte(`{
+ "ver\u0073ion" : 1,
+ "configs" : ` + configs + `,
+ "settings" : { "theme" : "dark" },
+ "exportedAt" : "2026-12-01T00:00:00Z"
+}`)
+	sections := make(map[string][]byte)
+	if err := scanBackupJSON(raw, sections); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"version":    "1",
+		"configs":    configs,
+		"settings":   `{ "theme" : "dark" }`,
+		"exportedAt": `"2026-12-01T00:00:00Z"`,
+	} {
+		if got := string(sections[key]); got != want {
+			t.Errorf("section %q = %q, want %q", key, got, want)
+		}
+	}
+	for _, malformed := range []string{`{"configs":[{"channels":[`, `{"version":1,"ver\u0073ion":2}`, string(raw) + ` {}`} {
+		if err := scanBackupJSON([]byte(malformed), make(map[string][]byte)); err == nil {
+			t.Errorf("accepted invalid backup JSON %q", malformed)
+		}
+	}
+}
+
+func TestFavoriteRestoreVisibleAcrossOpenHandles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.db")
+	reader, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	a := model.Channel{model.KeyName: "News", model.KeyURL: "https://example.com/live"}
+	b := a.Clone()
+	b[model.KeyGroupTitle] = "Regional"
+	key := a.RecomputeKey()
+	raw, err := json.Marshal(BackupPayload{Version: currentBackupVersion, ExportedAt: time.Now(), Favorites: []model.Favorite{
+		{Key: key, Channel: a}, {Key: "older-row", Channel: b, Seq: 1},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ImportBackup(raw, BackupRestoreMerge); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := reader.ListFavorites()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("favorites = %v, %v", rows, err)
+	}
+	if rows[1].Key != "older-row" || rows[1].Channel.EntryID() != "older-row" {
+		t.Errorf("second snapshot lost its stored row identity: %v", rows[1])
+	}
+	if n, err := reader.DeleteFavorites([]string{key}); err != nil || n != 1 {
+		t.Fatalf("delete = %d, %v", n, err)
+	}
+	if added, err := reader.ToggleFavorite(b); err != nil || added {
+		t.Errorf("toggle of remaining snapshot added = %v, err = %v", added, err)
+	}
+	if rows, err := reader.ListFavorites(); err != nil || len(rows) != 0 {
+		t.Fatalf("remaining favorites = %v, %v", rows, err)
+	}
+}
+
+func TestExportRejectsDamagedChannelSnapshots(t *testing.T) {
+	for _, tc := range []struct{ table, column string }{
+		{"configs", "headers_json"}, {"configs", "last_play_json"}, {"favorites", "channel_json"}, {"recently_play", "channel_json"},
+	} {
+		t.Run(tc.table+"/"+tc.column, func(t *testing.T) {
+			st, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			ch := model.Channel{model.KeyURL: "https://example.com/news"}
+			cfg := &model.Config{Title: "News", Channels: []model.Channel{ch}, LastPlay: ch}
+			if err := st.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.ToggleFavorite(ch); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RecordRecentlyPlayed(cfg.ID, ch, 2); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.db.Exec("UPDATE "+tc.table+" SET "+tc.column+" = ?", `{"url":"https://example.com","unreadable":{}}`); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := st.ExportBackup(); err == nil || len(data) != 0 {
+				t.Fatalf("damaged snapshot exported %d bytes, err = %v", len(data), err)
+			}
+		})
+	}
+}
+
+func TestBackupRestoreKeepsNewestLegacyHistorySnapshot(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	// Pre-canonical keys can identify different snapshots of the same channel.
+	for _, rec := range []struct {
+		key, group    string
+		playedAt, seq int
+	}{
+		{"old", "Old", 10, 100}, {"recent", "Recent", 20, 1}, {"newest", "Newest", 20, 2},
+	} {
+		raw, err := json.Marshal(model.Channel{model.KeyURL: "https://example.com/news", model.KeyGroupTitle: rec.group})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := src.db.Exec(`INSERT INTO recently_play (key,channel_json,played_at,seq) VALUES (?,?,?,?)`, rec.key, string(raw), rec.playedAt, rec.seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	items, err := dst.ListRecentlyPlayed(5)
+	if err != nil || len(items) != 1 || items[0].Channel.Group() != "Newest" {
+		t.Fatalf("restored history = %v, err = %v", items, err)
+	}
 }

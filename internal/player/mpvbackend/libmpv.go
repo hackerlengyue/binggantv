@@ -3,8 +3,14 @@
 package mpvbackend
 
 import (
+	"fmt"
+	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
+
+	"github.com/ebitengine/purego"
 )
 
 // mpvLib is the set of libmpv entry points the backend binds. Function
@@ -20,22 +26,20 @@ type mpvLib struct {
 	getPropertyString func(ctx uintptr, name *byte) unsafe.Pointer // char* owned by caller, free with mpv_free
 	free              func(data unsafe.Pointer)
 	command           func(ctx uintptr, args **byte) int32 // NULL-terminated argv
-	wakeup            func(ctx uintptr)
+	setWakeupCallback func(ctx, callback, userdata uintptr)
 
-	renderContextCreate func(res *uintptr, mpv uintptr, params unsafe.Pointer) int32
-	renderContextRender func(ctx uintptr, params unsafe.Pointer) int32
-	renderContextUpdate func(ctx uintptr) uint64
-	renderContextFree   func(ctx uintptr)
+	renderContextCreate     func(res *uintptr, mpv uintptr, params unsafe.Pointer) int32
+	renderContextRender     func(ctx uintptr, params unsafe.Pointer) int32
+	renderContextUpdate     func(ctx uintptr) uint64
+	renderContextFree       func(ctx uintptr)
+	renderSetUpdateCallback func(ctx, callback, userdata uintptr)
 
-	// Optional, only bound where they can be called correctly.
-	//
-	// mpv_wait_event takes a C double. The Windows amd64 Go syscall path
-	// (syscall.SyscallN and therefore purego's Windows backend) can only
-	// pass integer registers, so the timeout would land in RDX instead of
-	// XMM1. waitEvent therefore stays nil on Windows and the backend learns
-	// about playback failures from property polling instead.
-	waitEvent          func(ctx uintptr, timeout float64) unsafe.Pointer
-	requestLogMessages func(ctx uintptr, level *byte) int32
+	waitEvent func(ctx uintptr, timeout float64) unsafe.Pointer
+
+	// Older libmpv releases do not return a playlist entry ID for loadfile.
+	commandRet       func(handle uintptr, args **byte, result *mpvNode) int32
+	freeNodeContents func(result *mpvNode)
+	errorString      func(code int32) unsafe.Pointer
 }
 
 var (
@@ -43,3 +47,150 @@ var (
 	loaded   *mpvLib
 	loadErr  error
 )
+
+const (
+	mpvFormatInt64           = 4
+	mpvFormatNodeMap         = 8
+	mpvEndFileReasonRedirect = 5
+)
+
+// mpvNodeList mirrors mpv_node_list from mpv/client.h.
+type mpvNodeList struct {
+	num    int32
+	values *mpvNode
+	keys   **byte
+}
+
+// Callback trampolines cannot be freed on Windows. Register one for the
+// process, and give mpv an integer cookie, never a pointer into the Go heap.
+var (
+	mpvWakeCallback = sync.OnceValue(func() uintptr { return purego.NewCallback(dispatchMPVWakeup) })
+	nextWakeID      atomic.Uintptr
+	wakeChannels    sync.Map // uintptr -> chan struct{}
+)
+
+func dispatchMPVWakeup(id uintptr) uintptr {
+	if target, ok := wakeChannels.Load(id); ok {
+		signalMPV(target.(chan struct{}))
+	}
+	return 0
+}
+
+func signalMPV(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func registerMPVWakeup(set func(uintptr, uintptr, uintptr), handle uintptr, ch chan struct{}) func() {
+	id := nextWakeID.Add(1)
+	wakeChannels.Store(id, ch)
+	set(handle, mpvWakeCallback(), id)
+	return func() {
+		set(handle, 0, 0)
+		wakeChannels.Delete(id)
+	}
+}
+
+var libMPVOverrideEnv = []string{"BINGGANTV_LIBMPV", "KANKAN_LIBMPV", "MPV_LIBRARY"}
+
+// The command result identifies the newly inserted entry even if the old
+// file is still unloading or the new file has already failed by the time
+// the command returns. Older APIs may return no ID and use stats polling.
+func (lib *mpvLib) loadMPVPlaylistEntry(handle uintptr, url string) (int64, int32) {
+	command, filename, mode := cString("loadfile"), cString(url), cString("replace")
+	args := [...]*byte{&command[0], &filename[0], &mode[0], nil}
+	var result mpvNode
+	rc := lib.commandRet(handle, &args[0], &result)
+	runtime.KeepAlive(args)
+	if rc < 0 {
+		return 0, rc
+	}
+	defer lib.freeNodeContents(&result)
+	return playlistEntryID(&result), rc
+}
+
+func playlistEntryID(result *mpvNode) int64 {
+	if result.format != mpvFormatNodeMap {
+		return 0
+	}
+	list := *(**mpvNodeList)(unsafe.Pointer(&result.u))
+	if list == nil || list.num <= 0 {
+		return 0
+	}
+	keys := unsafe.Slice(list.keys, list.num)
+	values := unsafe.Slice(list.values, list.num)
+	for i, key := range keys {
+		if values[i].format == mpvFormatInt64 && goStringFromC(unsafe.Pointer(key)) == "playlist_entry_id" {
+			return int64(values[i].u)
+		}
+	}
+	return 0
+}
+
+func (b *Backend) configureEvents() {
+	if b.lib.waitEvent != nil && b.lib.commandRet != nil && b.lib.freeNodeContents != nil {
+		b.loadFileWithEntryID = b.lib.loadMPVPlaylistEntry
+	}
+}
+
+// drainEvents consumes the mpv event queue without blocking. It runs on the
+// pollLoop goroutine (the only caller of mpv_wait_event), so event data
+// pointers are copied immediately, before the next wait call invalidates
+// them.
+func (b *Backend) drainEvents() bool {
+	if b.lib.waitEvent == nil {
+		return false
+	}
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+
+	handle := b.handle
+	if handle == 0 {
+		return false
+	}
+	for n := 0; n < 64; n++ {
+		eventPtr := b.lib.waitEvent(handle, 0)
+		if eventPtr == nil {
+			return false
+		}
+		event := (*mpvEvent)(eventPtr)
+		switch event.eventID {
+		case mpvEventIDNone:
+			return false
+		case mpvEventIDEndFile:
+			if event.data == nil || len(b.activePlaylistEntries) == 0 {
+				continue
+			}
+			end := (*mpvEventEndFile)(event.data)
+			if !slices.ContainsFunc(b.activePlaylistEntries, func(entries playlistEntryRange) bool {
+				return end.playlistEntryID >= entries.first && end.playlistEntryID-entries.first < entries.count
+			}) {
+				continue
+			}
+			switch end.reason {
+			case mpvEndFileReasonRedirect:
+				// A playlist can insert more entries into this same load.
+				if end.playlistInsertID > 0 && end.playlistInsertNumItems > 0 {
+					b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{
+						first: end.playlistInsertID,
+						count: int64(end.playlistInsertNumItems),
+					})
+				}
+			case mpvEndFileReasonError:
+				// END_FILE carries an entry ID and error code. Log messages
+				// carry no entry ID and are queued separately.
+				message := ""
+				if b.lib.errorString != nil {
+					message = goStringFromC(b.lib.errorString(end.err))
+				}
+				if message == "" {
+					message = fmt.Sprintf("mpv playback error (%d)", end.err)
+				}
+				b.notePlaybackError(message)
+			}
+		}
+	}
+	return true // There may be more events without another native wakeup.
+}

@@ -22,6 +22,12 @@ var netxCopyBufPool = sync.Pool{
 // netxCopyBuffer copies src to dst through a pooled buffer. WriterTo/ReaderFrom fast paths
 // still win, exactly as in io.Copy.
 func netxCopyBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	if writer, ok := src.(io.WriterTo); ok {
+		return writer.WriteTo(dst)
+	}
+	if reader, ok := dst.(io.ReaderFrom); ok {
+		return reader.ReadFrom(src)
+	}
 	bufPtr, _ := netxCopyBufPool.Get().(*[]byte)
 	if bufPtr == nil || len(*bufPtr) == 0 {
 		buf := make([]byte, netxCopyBufferSize)

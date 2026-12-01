@@ -328,6 +328,10 @@ write_install_script() {
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 prefix="${PREFIX:-$HOME/.local}"
+case "$prefix" in
+	/*) ;;
+	*) prefix="$PWD/$prefix" ;;
+esac
 libdir="$prefix/lib/binggantv"
 bindir="$prefix/bin"
 
@@ -351,18 +355,29 @@ if [ -f "$here/binggantv.png" ]; then
 	cp -f "$here/binggantv.png" "$prefix/share/icons/hicolor/256x256/apps/binggantv.png"
 fi
 if [ -f "$here/binggantv.desktop" ]; then
-	sed "s|^Exec=binggantv|Exec=$libdir/binggantv|" "$here/binggantv.desktop" \
-		> "$prefix/share/applications/binggantv.desktop"
+	# Desktop entries unescape the value before unquoting the Exec argument.
+	# Use a fixed executable because some launchers check it before expanding %%.
+	exec_path=$(printf '%s\n' "$bindir/binggantv" |
+		sed -e 's/\\/\\\\\\\\/g' -e 's/["$`]/\\\\&/g' -e 's/%/%%/g')
+	while IFS= read -r line; do
+		case "$line" in
+			Exec=*) printf 'Exec=/bin/sh "%s" %%U\n' "$exec_path" ;;
+			*) printf '%s\n' "$line" ;;
+		esac
+	done < "$here/binggantv.desktop" > "$prefix/share/applications/binggantv.desktop"
 fi
 
-cat > "$bindir/binggantv" <<EOF
-#!/bin/sh
-PATH="$libdir/bin:\${PATH:-}"; export PATH
+quoted_libdir=$(printf '%s\n' "$libdir" | sed "s/'/'\\\\''/g")
+{
+printf "#!/bin/sh\nlibdir='%s'\n" "$quoted_libdir"
+cat <<'EOF'
+PATH="$libdir/bin:${PATH:-}"; export PATH
 if [ -d "$libdir/lib" ]; then
-	LD_LIBRARY_PATH="$libdir/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
+	LD_LIBRARY_PATH="$libdir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; export LD_LIBRARY_PATH
 fi
-exec "$libdir/binggantv" "\$@"
+exec "$libdir/binggantv" "$@"
 EOF
+} > "$bindir/binggantv"
 chmod 0755 "$bindir/binggantv"
 
 echo "installed binggantv to $libdir"
@@ -738,6 +753,7 @@ main() {
 
 	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
 	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
+	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
 	create_tarball "$binary" "$VERSION" >/dev/null
 	artifacts+=("$tarball")
 
@@ -755,13 +771,17 @@ main() {
 			log "  ./$(basename "$appimage") --appimage-extract-and-run"
 		else
 			warn "continuing without the .AppImage"
-			rm -f "$appimage"
+			rm -f "$appimage" "$appimage.sha256"
 		fi
+	else
+		rm -f "$appimage" "$appimage.sha256"
 	fi
 
 	if command -v dpkg-deb >/dev/null 2>&1; then
 		create_deb >/dev/null
-		artifacts+=("$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb")
+		artifacts+=("$deb")
+	else
+		rm -f "$deb" "$deb.sha256"
 	fi
 
 	for artifact in "${artifacts[@]}"; do

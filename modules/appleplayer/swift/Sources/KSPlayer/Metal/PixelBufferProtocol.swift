@@ -44,6 +44,9 @@ extension PixelBufferProtocol {
         if colorPrimaries == kCVImageBufferColorPrimaries_ITU_R_2020 {
             return kCVImageBufferYCbCrMatrix_ITU_R_2020
         }
+        if colorPrimaries == kCVImageBufferColorPrimaries_ITU_R_709_2 {
+            return kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        }
         return height >= 720 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : nil
     }
 
@@ -65,7 +68,7 @@ extension CVPixelBuffer: PixelBufferProtocol {
     public var height: Int { CVPixelBufferGetHeight(self) }
     public var aspectRatio: CGSize {
         get {
-            if let ratio = CVBufferGetAttachment(self, kCVImageBufferPixelAspectRatioKey, nil)?.takeUnretainedValue() as? NSDictionary,
+            if let ratio = CVBufferCopyAttachment(self, kCVImageBufferPixelAspectRatioKey, nil) as? NSDictionary,
                let horizontal = (ratio[kCVImageBufferPixelAspectRatioHorizontalSpacingKey] as? NSNumber)?.intValue,
                let vertical = (ratio[kCVImageBufferPixelAspectRatioVerticalSpacingKey] as? NSNumber)?.intValue,
                horizontal > 0, vertical > 0
@@ -95,7 +98,7 @@ extension CVPixelBuffer: PixelBufferProtocol {
     }
 
     public var isFullRangeVideo: Bool {
-        if let fullRange = CVBufferGetAttachment(self, kCMFormatDescriptionExtension_FullRangeVideo, nil)?.takeUnretainedValue() as? Bool {
+        if let fullRange = CVBufferCopyAttachment(self, kCMFormatDescriptionExtension_FullRangeVideo, nil) as? Bool {
             return fullRange
         }
         switch CVPixelBufferGetPixelFormatType(self) {
@@ -109,12 +112,12 @@ extension CVPixelBuffer: PixelBufferProtocol {
     }
 
     public var attachmentsDic: CFDictionary? {
-        CVBufferGetAttachments(self, .shouldPropagate)
+        CVBufferCopyAttachments(self, .shouldPropagate)
     }
 
     public var yCbCrMatrix: CFString? {
         get {
-            CVBufferGetAttachment(self, kCVImageBufferYCbCrMatrixKey, nil)?.takeUnretainedValue() as? NSString
+            CVBufferCopyAttachment(self, kCVImageBufferYCbCrMatrixKey, nil) as? NSString
         }
         set {
             if let newValue {
@@ -125,7 +128,7 @@ extension CVPixelBuffer: PixelBufferProtocol {
 
     public var colorPrimaries: CFString? {
         get {
-            CVBufferGetAttachment(self, kCVImageBufferColorPrimariesKey, nil)?.takeUnretainedValue() as? NSString
+            CVBufferCopyAttachment(self, kCVImageBufferColorPrimariesKey, nil) as? NSString
         }
         set {
             if let newValue {
@@ -136,7 +139,7 @@ extension CVPixelBuffer: PixelBufferProtocol {
 
     public var transferFunction: CFString? {
         get {
-            CVBufferGetAttachment(self, kCVImageBufferTransferFunctionKey, nil)?.takeUnretainedValue() as? NSString
+            CVBufferCopyAttachment(self, kCVImageBufferTransferFunctionKey, nil) as? NSString
         }
         set {
             if let newValue {
@@ -236,6 +239,7 @@ class PixelBuffer: PixelBufferProtocol {
         heights = dimensions.map(\.height)
         formats = KSOptions.pixelFormat(planeCount: planeCount, bitDepth: bitDepth)
         var buffers = [MTLBuffer?]()
+        buffers.reserveCapacity(formats.count)
         var lineSize = [Int](repeating: 0, count: formats.count)
         let bytes = Array(tuple: frame.data)
         let strides = Array(tuple: frame.linesize)
@@ -264,6 +268,11 @@ class PixelBuffer: PixelBufferProtocol {
                 continue
             }
             let contents = buffer.contents()
+            if copyLength == dstBytesPerRow, srcStride == dstBytesPerRow {
+                contents.copyMemory(from: source, byteCount: heights[i] * dstBytesPerRow)
+                buffers.append(buffer)
+                continue
+            }
             for row in 0 ..< heights[i] {
                 let dstRow = contents.advanced(by: row * dstBytesPerRow)
                 dstRow.copyMemory(from: source.advanced(by: row * srcStride), byteCount: copyLength)

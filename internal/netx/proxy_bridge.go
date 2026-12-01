@@ -345,9 +345,10 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	stopWatching := proxyBridgeWatchClient(client, upstream)
 	defer stopWatching()
 
+	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
 	var interimWriter io.Writer
 	if !b.SuppressInterimResponses {
-		interimWriter = client
+		interimWriter = respWriter
 	}
 	_ = upstream.SetReadDeadline(time.Now().Add(b.upstreamTimeout))
 	// Parse the upstream response instead of relaying raw bytes: the origin may answer with
@@ -377,17 +378,21 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		writeProxyBadGateway(client)
 		return
 	}
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		resp.Close = true
-		proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
-	} else {
-		resp.Header.Del("Proxy-Authenticate")
+	// Request upgrades are stripped before forwarding, so there is no
+	// negotiated protocol to switch to on the downstream connection.
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		_ = upstream.Close()
+		_ = resp.Body.Close()
+		stopWatching()
+		writeProxyBadGateway(client)
+		return
 	}
+	resp.Close = true
+	proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
 	if resp.Body != nil && resp.Body != http.NoBody {
 		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: upstream, timeout: b.responseBodyIdle}
 		_ = upstream.SetReadDeadline(time.Now().Add(b.responseBodyIdle))
 	}
-	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
 	_ = resp.Write(respWriter)
 	_ = upstream.SetReadDeadline(time.Time{})
 	_ = client.SetWriteDeadline(time.Time{})
@@ -508,8 +513,9 @@ func readProxyResponse(reader *bufio.Reader, req *http.Request, interimWriter io
 }
 
 // proxyBridgeHopByHopHeaders exist for a single connection and must never cross a proxy.
-var proxyBridgeHopByHopHeaders = []string{
-	"Connection", "Proxy-Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+var proxyBridgeHopByHopHeaders = map[string]struct{}{
+	"connection": {}, "proxy-connection": {}, "keep-alive": {}, "te": {},
+	"trailer": {}, "transfer-encoding": {}, "upgrade": {},
 }
 
 // proxyBridgeRemoveHopByHop deletes the fixed hop-by-hop headers, every header the Connection
@@ -519,10 +525,7 @@ func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
 	if headers == nil {
 		return
 	}
-	drop := make(map[string]struct{}, len(proxyBridgeHopByHopHeaders)+len(extra)+4)
-	for _, name := range proxyBridgeHopByHopHeaders {
-		drop[strings.ToLower(name)] = struct{}{}
-	}
+	drop := make(map[string]struct{})
 	for _, name := range extra {
 		if n := strings.ToLower(strings.TrimSpace(name)); n != "" {
 			drop[n] = struct{}{}
@@ -533,7 +536,7 @@ func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
 			continue
 		}
 		for _, value := range vals {
-			for _, token := range strings.Split(value, ",") {
+			for token := range strings.SplitSeq(value, ",") {
 				if name := strings.ToLower(strings.TrimSpace(token)); name != "" {
 					drop[name] = struct{}{}
 				}
@@ -541,7 +544,10 @@ func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
 		}
 	}
 	for k := range headers {
-		if _, ok := drop[strings.ToLower(k)]; ok {
+		name := strings.ToLower(k)
+		if _, ok := proxyBridgeHopByHopHeaders[name]; ok {
+			delete(headers, k)
+		} else if _, ok := drop[name]; ok {
 			delete(headers, k)
 		}
 	}
@@ -554,7 +560,7 @@ func proxyBridgeHasToken(headers http.Header, name, token string) bool {
 			continue
 		}
 		for _, value := range vals {
-			for _, part := range strings.Split(value, ",") {
+			for part := range strings.SplitSeq(value, ",") {
 				if strings.EqualFold(strings.TrimSpace(part), token) {
 					return true
 				}

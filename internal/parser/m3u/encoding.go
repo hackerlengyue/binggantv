@@ -59,7 +59,12 @@ func decodeToUTF8Bytes(raw []byte) []byte {
 	// Detect encoding via wlynxg/chardet.
 	sample := raw
 	if len(sample) > 64*1024 {
-		sample = sample[:64*1024]
+		// A long ASCII preamble contains no evidence about the legacy charset.
+		// Include the first non-ASCII name in the detector's window.
+		if first := bytes.IndexFunc(raw, func(r rune) bool { return r >= utf8.RuneSelf }); first > 0 {
+			sample = raw[first:]
+		}
+		sample = sample[:min(len(sample), 64*1024)]
 	}
 	res := chardet.Detect(sample)
 	cs := strings.ToUpper(strings.TrimSpace(res.Charset))
@@ -160,6 +165,12 @@ func detectBOMlessUTF16(raw []byte) (unicode.Endianness, bool) {
 	sample := raw
 	if len(sample) > 64*1024 {
 		sample = sample[:64*1024]
+	}
+
+	// A positive match requires ASCII code units with a zero byte. Ordinary
+	// UTF-8 playlists can skip the per-pair scan entirely.
+	if bytes.IndexByte(sample, 0) < 0 {
+		return unicode.BigEndian, false
 	}
 
 	pairs := len(sample) / 2

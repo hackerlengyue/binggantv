@@ -25,7 +25,7 @@ var ErrBookmarkLimitReached = errors.New("网页书签数量已达上限（100 �
 
 // initBookmarksTable creates the browser_bookmarks table. It is called from initExtraTables so
 // both new and upgraded databases get the table before any bookmark query runs.
-func (s *Store) initBookmarksTable() error {
+func initBookmarksTable(tx *sql.Tx) error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS browser_bookmarks (
 	record_id TEXT PRIMARY KEY,
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS browser_bookmarks (
 	icon_modified_at INTEGER NOT NULL DEFAULT 0
 );
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	if _, err := tx.Exec(schema); err != nil {
 		return fmt.Errorf("init browser_bookmarks schema: %w", err)
 	}
 	return nil

@@ -87,17 +87,10 @@ func TestWindowsDottedBinaryNamesAndWhisperShims(t *testing.T) {
 }
 
 func TestSherpaTranscribesJSONFromEitherStream(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a POSIX shell fixture")
-	}
 	for _, kind := range []string{asrSherpa, asrSherpaOffline} {
 		t.Run(kind, func(t *testing.T) {
 			for _, stderr := range []bool{false, true} {
-				script := `printf '%s\n' 'diagnostic' '{"text":"hello world"}'`
-				if stderr {
-					script = `printf '%s\n' 'sherpa.cc:main:146 {"text":"hello world"}' >&2`
-				}
-				backend := localASR{kind: kind, bin: executableFixture(t, kind, script)}
+				backend := localASR{kind: kind, bin: sherpaFixture(t, kind, "hello world", stderr)}
 				got, err := backend.transcribe(t.Context(), filepath.Join(t.TempDir(), "chunk.wav"))
 				if err != nil || got != "hello world" {
 					t.Errorf("stderr=%t: transcribe = %q, %v", stderr, got, err)

@@ -57,13 +57,16 @@ public class AssParse: KSParseProtocol {
             let start = scanner.currentIndex
             let line = scanner.scanSubtitleLine().trimmingCharacters(in: .whitespaces)
             guard scanner.currentIndex > start else { return false }
+            if line.lowercased() == "[events]" {
+                break
+            }
             if line.lowercased().hasPrefix("format:") {
                 styleKeys = line.dropFirst("Format:".count).components(separatedBy: ",")
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                 break
             }
         }
-        guard let firstKey = styleKeys.first, !firstKey.isEmpty else { return false }
+        guard !styleKeys.isEmpty || !scanner.isAtEnd else { return false }
 
         while !scanner.isAtEnd {
             let start = scanner.currentIndex
@@ -281,10 +284,6 @@ public extension [String: String] {
         if let assColor = self["PrimaryColour"] {
             attributes[.foregroundColor] = UIColor(assColor: assColor)
         }
-        // 还不知道这个要设置到什么颜色上
-        if let assColor = self["SecondaryColour"] {
-//            attributes[.backgroundColor] = UIColor(assColor: assColor)
-        }
         if self["Bold"] == "1" {
             attributes[.expansion] = 1
         }
@@ -348,6 +347,7 @@ public class VTTParse: KSParseProtocol {
         let result = scanner.scanString("WEBVTT")
         if result != nil {
             scanner.charactersToBeSkipped = nil
+            _ = scanner.scanSubtitleLine()
             return true
         } else {
             return false
@@ -355,7 +355,7 @@ public class VTTParse: KSParseProtocol {
     }
 
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
-        scanner.scanTimedSubtitle()
+        scanner.scanTimedSubtitle(skipCommentBlocks: true)
     }
 }
 
@@ -369,7 +369,7 @@ public class SrtParse: KSParseProtocol {
     }
 
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
-        scanner.scanTimedSubtitle()
+        scanner.scanTimedSubtitle(skipCommentBlocks: false)
     }
 }
 
@@ -388,26 +388,40 @@ private extension Scanner {
 
     /// Both formats allow cue identifiers before a timing line. Search by
     /// timing line so unnumbered cues and trailing metadata work as well.
-    func scanTimedSubtitle() -> SubtitlePart? {
+    func scanTimedSubtitle(skipCommentBlocks: Bool) -> SubtitlePart? {
         let skipped = charactersToBeSkipped
         charactersToBeSkipped = nil
         defer { charactersToBeSkipped = skipped }
         while !isAtEnd {
             let start = currentIndex
-            let times = scanSubtitleLine().components(separatedBy: "-->")
+            let headerLine = scanSubtitleLine()
             guard currentIndex > start else { return nil }
-            guard times.count == 2, times[0].contains(":"), times[1].contains(":") else { continue }
-
-            var text = ""
-            while !isAtEnd {
-                let lineStart = currentIndex
-                text += scanUpToCharacters(from: .newlines) ?? ""
-                let separator = scanCharacters(from: .newlines)
-                guard currentIndex > lineStart, separator == "\n" || separator == "\r\n" else { break }
-                text += "\n"
+            if skipCommentBlocks {
+                let trimmed = headerLine.trimmingCharacters(in: .whitespaces)
+                if trimmed == "NOTE" || trimmed.hasPrefix("NOTE ") || trimmed.hasPrefix("NOTE\t") {
+                    while !isAtEnd {
+                        let skipLine = scanSubtitleLine()
+                        if skipLine.isEmpty { break }
+                    }
+                    continue
+                }
             }
+            let times = headerLine.components(separatedBy: "-->")
+            guard times.count == 2 else { continue }
+            let startToken = times[0].trimmingCharacters(in: .whitespaces)
+            guard startToken.contains(":"), startToken.first?.isNumber == true,
+                  let end = times[1].split(whereSeparator: { $0.isWhitespace }).first,
+                  end.contains(":"), end.first?.isNumber == true else { continue }
+
+            var lines = [String]()
+            while !isAtEnd {
+                let line = scanSubtitleLine()
+                guard !line.isEmpty else { break }
+                lines.append(line)
+            }
+            let text = lines.joined(separator: "\n")
             var textPosition = TextPosition()
-            return SubtitlePart(times[0].parseDuration(), times[1].parseDuration(), attributedString: text.build(textPosition: &textPosition))
+            return SubtitlePart(startToken.parseDuration(), String(end).parseDuration(), attributedString: text.build(textPosition: &textPosition))
         }
         return nil
     }

@@ -23,3 +23,5 @@ func restrictPathToCurrentUser(path string, isDir bool) error {
 func RestrictFileToCurrentUser(path string) error {
 	return restrictPathToCurrentUser(path, false)
 }
+
+func validWindowsDatabasePath(string) bool { return true }

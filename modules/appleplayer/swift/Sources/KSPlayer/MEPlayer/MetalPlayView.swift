@@ -31,7 +31,6 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     private var isDovi: Bool = false
-    private var lastFormatSignature: VideoFormatSignature?
     private var formatDescription: CMFormatDescription? {
         didSet {
             options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription)
@@ -63,11 +62,7 @@ public final class MetalPlayView: UIView, VideoOutput {
     public var options: KSOptions
     public weak var renderSource: OutputRenderSourceDelegate?
     // AVSampleBufferAudioRenderer AVSampleBufferRenderSynchronizer AVSampleBufferDisplayLayer
-    var displayView = AVSampleBufferDisplayView() {
-        didSet {
-            displayLayerDelegate?.change(displayLayer: displayView.displayLayer)
-        }
-    }
+    private var displayView = AVSampleBufferDisplayView()
 
     private var _metalView: MetalView?
     private var metalView: MetalView {
@@ -145,23 +140,24 @@ public final class MetalPlayView: UIView, VideoOutput {
     override public func touchesMoved(_ touches: Set<UITouch>, with: UIEvent?) {
         if options.display == .plane {
             super.touchesMoved(touches, with: with)
-        } else {
-            options.display.touchesMoved(touch: touches.first!)
+        } else if let touch = touches.first {
+            options.display.touchesMoved(touch: touch)
         }
     }
     #else
     override public func touchesMoved(with event: NSEvent) {
         if options.display == .plane {
             super.touchesMoved(with: event)
-        } else {
-            options.display.touchesMoved(touch: event.allTouches().first!)
+        } else if let touch = event.allTouches().first {
+            options.display.touchesMoved(touch: touch)
         }
     }
     #endif
 
     public func flush() {
         pixelBuffer = nil
-        lastFormatSignature = nil
+        isDovi = false
+        formatDescription = nil
         if displayView.isHidden {
             _metalView?.clear()
         } else {
@@ -208,7 +204,7 @@ extension MetalPlayView {
                     }
                 }
                 frame.edrMetaData?.attachMissingMetadata(to: pixelBuffer)
-                checkFormatDescription(pixelBuffer: pixelBuffer, signature: frame.edrMetaData == nil ? frame.formatSignature : nil)
+                checkFormatDescription(pixelBuffer: pixelBuffer)
                 set(pixelBuffer: pixelBuffer, time: cmtime)
             } else {
                 let metalView = self.metalView
@@ -236,10 +232,8 @@ extension MetalPlayView {
         }
     }
 
-    private func checkFormatDescription(pixelBuffer: PixelBufferProtocol, signature: VideoFormatSignature? = nil) {
-        if formatDescription != nil, let signature, signature == lastFormatSignature {
-            return
-        }
+    private func checkFormatDescription(pixelBuffer: PixelBufferProtocol) {
+        // Core Video attachments can change independently of FFmpeg frame metadata.
         if formatDescription == nil || !pixelBuffer.matche(formatDescription: formatDescription!) {
             if formatDescription != nil {
                 // Mid-stream format change: the replacement display view must
@@ -252,15 +246,16 @@ extension MetalPlayView {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 displayView.removeFromSuperview()
-                displayView = AVSampleBufferDisplayView(frame: bounds)
-                displayView.displayLayer.videoGravity = gravity
-                displayView.isHidden = wasHidden
-                addSubview(displayView)
+                let replacement = AVSampleBufferDisplayView(frame: bounds)
+                replacement.displayLayer.videoGravity = gravity
+                replacement.isHidden = wasHidden
+                displayView = replacement
+                addSubview(replacement)
                 CATransaction.commit()
+                displayLayerDelegate?.change(displayLayer: replacement.displayLayer)
             }
             formatDescription = pixelBuffer.formatDescription
         }
-        lastFormatSignature = signature
     }
 
     private func set(pixelBuffer: CVPixelBuffer, time: CMTime) {
@@ -270,6 +265,7 @@ extension MetalPlayView {
 }
 
 class MetalView: UIView {
+    private static let fallbackColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
     private let render = MetalRender()
     #if canImport(UIKit)
     override public class var layerClass: AnyClass { CAMetalLayer.self }
@@ -315,7 +311,7 @@ class MetalView: UIView {
         if metalLayer.pixelFormat != pixelFormat {
             metalLayer.pixelFormat = pixelFormat
         }
-        let colorspace = pixelBuffer.resolvedColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)
+        let colorspace = pixelBuffer.resolvedColorSpace ?? Self.fallbackColorSpace
         if metalLayer.colorspace != colorspace {
             metalLayer.colorspace = colorspace
             KSLog("[video] CAMetalLayer colorspace \(String(describing: colorspace))")
@@ -518,7 +514,7 @@ class AVSampleBufferDisplayView: UIView {
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
         //        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sampleBuffer: CMSampleBuffer?
-        withUnsafePointer(to: &timing) { timingPtr in
+        _ = withUnsafePointer(to: &timing) { timingPtr in
             CMSampleBufferCreateReadyWithImageBuffer(
                 allocator: kCFAllocatorDefault,
                 imageBuffer: imageBuffer,
@@ -551,6 +547,7 @@ class CADisplayLink {
     /// external screen): the link then simply never fires instead of crashing.
     private let displayLink: CVDisplayLink?
     private var runloop: RunLoop?
+    private var usesMainRunLoop = false
     private var mode = RunLoop.Mode.default
     private let dispatchLock = NSLock()
     private var pendingMainDispatch = false
@@ -616,9 +613,9 @@ class CADisplayLink {
             return
         }
         CVDisplayLinkSetOutputHandler(displayLink) { [weak self, weak target] _, _, _, _, _ in
-            guard let self, let target else { return kCVReturnSuccess }
+            guard let self else { return kCVReturnSuccess }
             self.dispatchLock.lock()
-            let isMain = self.runloop === RunLoop.main
+            let isMain = self.usesMainRunLoop
             let shouldSkip = self.invalidated || self.paused || self.runloop == nil || (isMain && self.pendingMainDispatch)
             if !shouldSkip && isMain {
                 self.pendingMainDispatch = true
@@ -639,7 +636,7 @@ class CADisplayLink {
                     guard !isInvalid, let target else { return }
                     _ = target.perform(selector, with: self)
                 }
-            } else {
+            } else if let target {
                 rl?.perform(selector, target: target, argument: self, order: 0, modes: [m])
             }
             return kCVReturnSuccess
@@ -669,12 +666,17 @@ class CADisplayLink {
     open func add(to runloop: RunLoop, forMode mode: RunLoop.Mode) {
         dispatchLock.lock()
         self.runloop = runloop
+        usesMainRunLoop = runloop === RunLoop.main
         self.mode = mode
         dispatchLock.unlock()
     }
 
     public func invalidate() {
         dispatchLock.lock()
+        guard !invalidated else {
+            dispatchLock.unlock()
+            return
+        }
         invalidated = true
         runloop = nil
         pendingMainDispatch = false

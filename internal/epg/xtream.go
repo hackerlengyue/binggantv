@@ -19,6 +19,10 @@ import (
 
 // ParseXtreamEPG parses the Xtream get_simple_data_table response.
 func ParseXtreamEPG(body []byte) ([]Programme, error) {
+	return parseXtreamEPG(body, time.Local)
+}
+
+func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 	_, items, err := programmeJSON(body, "Xtream", "epg_listings")
 	if err != nil {
 		return nil, err
@@ -33,8 +37,8 @@ func ParseXtreamEPG(body []byte) ([]Programme, error) {
 		stopRaw := strings.TrimSpace(jsonString(row.Get("end")))
 		startUnix := strings.TrimSpace(jsonString(row.Get("start_timestamp")))
 		stopUnix := strings.TrimSpace(jsonString(row.Get("stop_timestamp")))
-		start := xtreamTime(startUnix, startRaw)
-		stop := xtreamTimeInLocation(stopUnix, stopRaw, start.Location())
+		start := xtreamTimeInLocation(startUnix, startRaw, zone, time.Time{})
+		stop := xtreamTimeInLocation(stopUnix, stopRaw, start.Location(), start)
 		if start.IsZero() || stop.IsZero() || stop.Before(start) {
 			return true
 		}
@@ -76,10 +80,16 @@ func decodeXtreamText(text string) string {
 	if trimmed == "" {
 		return ""
 	}
-	decoded, err := strictBase64.DecodeString(trimmed)
-	if err != nil && !strings.Contains(trimmed, "=") {
-		decoded, err = strictRawBase64.DecodeString(trimmed)
+	var scratch [128]byte
+	dst := scratch[:]
+	if size := strictRawBase64.DecodedLen(len(trimmed)); size > len(dst) {
+		dst = make([]byte, size)
 	}
+	n, err := strictBase64.Decode(dst, []byte(trimmed))
+	if err != nil && !strings.Contains(trimmed, "=") {
+		n, err = strictRawBase64.Decode(dst, []byte(trimmed))
+	}
+	decoded := dst[:n]
 	if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
 		return trimmed
 	}
@@ -92,11 +102,7 @@ func decodeXtreamText(text string) string {
 	return strings.TrimSpace(value)
 }
 
-func xtreamTime(timestamp, clock string) time.Time {
-	return xtreamTimeInLocation(timestamp, clock, time.Local)
-}
-
-func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location) time.Time {
+func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earliest time.Time) time.Time {
 	// Accept both string and number JSON representations, including fractional seconds.
 	var stamp time.Time
 	ts := strings.TrimSpace(timestamp)
@@ -125,8 +131,12 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location) time
 	for _, layout := range []string{time.DateTime, "2006-01-02 15:04"} {
 		if wall, err := time.Parse(layout, clock); err == nil {
 			if stamp.IsZero() {
-				local, _ := time.ParseInLocation(layout, clock, fallback)
-				return local
+				// A naive clock can occur twice on a fall-back day. The
+				// programme start disambiguates its end in the repeated hour.
+				date := civilDate{year: wall.Year(), month: wall.Month(), day: wall.Day()}
+				seconds := wall.Hour()*3600 + wall.Minute()*60 + wall.Second()
+				fraction := time.Duration(wall.Nanosecond())
+				return atClock(date, seconds, fallback, earliest.Add(-fraction)).Add(fraction)
 			}
 			// The epoch is authoritative for the instant. Interpret the naive
 			// clock as UTC temporarily to recover the panel's wall offset.

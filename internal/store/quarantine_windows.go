@@ -3,19 +3,25 @@
 package store
 
 import (
-	"errors"
 	"os"
-	"time"
 
+	"binggantv/internal/store/fileops"
 	"golang.org/x/sys/windows"
 )
 
 func renameQuarantinedFile(from, to string) error {
-	for attempt := 0; ; attempt++ {
-		err := os.Rename(from, to)
-		if attempt == 5 || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
-			return err
-		}
-		time.Sleep(20 * time.Millisecond)
+	src, err := securityPath(from)
+	if err != nil {
+		return err
 	}
+	dst, err := securityPath(to)
+	if err != nil {
+		return err
+	}
+	// Recovery and rollback must never overwrite a file that reappeared at
+	// the destination while another reader or scanner delayed the move.
+	if err := fileops.Retry(func() error { return windows.MoveFileEx(src, dst, 0) }); err != nil {
+		return &os.LinkError{Op: "quarantine", Old: from, New: to, Err: err}
+	}
+	return nil
 }

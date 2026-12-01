@@ -6,6 +6,7 @@ import (
 	stdjson "encoding/json"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,7 +133,7 @@ func ClassifyStreamURL(rawURL, mimeType string) (string, StreamKind, bool) {
 		format = mimeFormat
 	}
 	if format == "" {
-		format = queryStreamFormat(u.RawQuery, mime == "binary/octet-stream")
+		format = queryStreamFormat(u.RawQuery, mime == "binary/octet-stream" || mime == "application/octet-stream")
 	}
 	if format == "" {
 		if isAd {
@@ -179,9 +180,13 @@ func queryStreamFormat(query string, binary bool) string {
 			value = decoded
 		}
 		value = strings.TrimSpace(value)
-		if embedded, err := url.Parse(value); err == nil {
-			if format := streamExtFormat[pathExtension(embedded.Path)]; format != "" {
-				return format
+		// An embedded URL can only have a media extension if its decoded
+		// path contains a dot. Keep percent-encoded dots eligible.
+		if strings.IndexByte(value, '.') >= 0 || strings.IndexByte(value, '%') >= 0 {
+			if embedded, err := url.Parse(value); err == nil {
+				if format := streamExtFormat[pathExtension(embedded.Path)]; format != "" {
+					return format
+				}
 			}
 		}
 		if binary {
@@ -293,8 +298,8 @@ func (c *StreamCollector) evictLowerPriority(incoming SniffedStream) bool {
 		return false
 	}
 	delete(c.index, c.keys[victim])
-	c.streams = append(c.streams[:victim], c.streams[victim+1:]...)
-	c.keys = append(c.keys[:victim], c.keys[victim+1:]...)
+	c.streams = slices.Delete(c.streams, victim, victim+1)
+	c.keys = slices.Delete(c.keys, victim, victim+1)
 	for i := victim; i < len(c.keys); i++ {
 		c.index[c.keys[i]] = i
 	}
@@ -320,10 +325,21 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	s.URL = rawURL
 	// Context fields come from page scripts and iframe messages, so strip header/log
 	// injection bytes before they are stored or later replayed into HTTP requests.
-	s.Referer = strings.TrimSpace(stripControlBytes(s.Referer))
+	s.Referer = mediaReferer(s.Referer)
 	s.UserAgent = strings.TrimSpace(stripControlBytes(s.UserAgent))
 	s.PageTitle = strings.TrimSpace(stripControlBytes(s.PageTitle))
-	key := normalizeStreamKey(rawURL)
+	// A repeated URL normally arrives in the same spelling as its dedup key.
+	// Match the stored URL too so a different spelling still goes through
+	// canonicalization before it can match an existing entry.
+	c.mu.Lock()
+	if idx, exists := c.index[rawURL]; exists && c.streams[idx].URL == rawURL {
+		changed := mergeSniffedStream(&c.streams[idx], s)
+		c.mu.Unlock()
+		return changed
+	}
+	c.mu.Unlock()
+
+	key := canonicalStreamKey(rawURL)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -347,6 +363,10 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 // by a confirmed capture. Iframe ownership follows the frame epoch.
 func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	before := *existing
+	sameFrame := before.frame == incoming.frame
+	if sameFrame && incoming.frame != "" && incoming.frameEpoch < before.frameEpoch {
+		return false
+	}
 	stronger := streamPriority(incoming) > streamPriority(before)
 	if incoming.Format != "" && (before.Format == "" || stronger) {
 		existing.Format = incoming.Format
@@ -354,7 +374,6 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	if incoming.Kind == StreamPrimary {
 		existing.Kind = StreamPrimary
 	}
-	sameFrame := before.frame == incoming.frame
 	topPromotion := before.frame != "" && incoming.frame == "" && (!incoming.hint || before.hint)
 	frameChange := !sameFrame && stronger && (before.frame != "" || before.hint)
 	newerEpoch := sameFrame && incoming.frame != "" && incoming.frameEpoch > before.frameEpoch
@@ -431,6 +450,8 @@ func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 	if len(keptStreams) == before {
 		return false
 	}
+	clear(c.streams[len(keptStreams):])
+	clear(c.keys[len(keptKeys):])
 	c.streams, c.keys = keptStreams, keptKeys
 	// Stream order survives, so the index rebuilds in one pass over the stored keys: no URL is
 	// re-normalized and keys, streams and index stay aligned.
@@ -452,9 +473,13 @@ func normalizeStreamKey(raw string) string {
 		// key; keep it verbatim so the classifier can refuse it.
 		return trimmed
 	}
-	u, err := url.Parse(trimmed)
+	return canonicalStreamKey(trimmed)
+}
+
+func canonicalStreamKey(raw string) string {
+	u, err := url.Parse(raw)
 	if err != nil {
-		return trimmed
+		return raw
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Host)
@@ -816,6 +841,24 @@ func webFrameURL(raw string) string {
 	return raw
 }
 
+// mediaReferer converts a document URL into a Referer header. Fragments are
+// browser-local, and HTTP user information must never be replayed in a header.
+func mediaReferer(raw string) string {
+	raw = strings.TrimSpace(stripControlBytes(raw))
+	if raw == "" || strings.ContainsRune(raw, '\\') {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	if u.User == nil && !strings.Contains(raw, "#") {
+		return raw
+	}
+	u.User, u.Fragment, u.RawFragment = nil, "", ""
+	return u.String()
+}
+
 // SameOrigin reports whether two web addresses share scheme, host and port. It is the guard that
 // keeps a page script or iframe postMessage from claiming another site's address: an address bar
 // or Referer may only be inherited from an address Go's own WebView already observed, or from a
@@ -1108,7 +1151,7 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 		}
 		stream := SniffedStream{
 			URL:        rawURL,
-			Referer:    referer,
+			Referer:    mediaReferer(referer),
 			UserAgent:  userAgent,
 			PageTitle:  pageTitle,
 			Format:     format,
@@ -1371,6 +1414,7 @@ const snifferPreloadScript = `(function () {
           return 2;
         case "video/mp2t":
           return 1;
+        case "application/octet-stream":
         case "binary/octet-stream":
           return url ? queryPriority(url, true) : 0;
         default:

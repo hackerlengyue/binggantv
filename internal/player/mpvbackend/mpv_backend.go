@@ -22,9 +22,7 @@ import (
 )
 
 const (
-	renderTickInterval = 16 * time.Millisecond
-	statsTickInterval  = 250 * time.Millisecond
-	eventTickInterval  = 100 * time.Millisecond
+	statsTickInterval = 250 * time.Millisecond
 )
 
 // Backend implements player.PlaybackBackend on Linux and Windows using an
@@ -75,6 +73,7 @@ type Backend struct {
 	// mpv_render_context_render failure for the current render context; the
 	// goroutine resets it when a new context is created.
 	renderErrorLogged bool
+	renderArgs        softwareRenderArgs // owned by the render goroutine
 
 	// Frame handoff. The render goroutine owns renderBuf exclusively; readyBuf
 	// is the newest completed frame; shownBuf is the buffer the ui.Bitmap
@@ -89,7 +88,9 @@ type Backend struct {
 	shownSeq      uint64
 	bitmap        *ui.Bitmap
 	frameListener func()
+	frameNotifyCh chan struct{}
 
+	renderWake   chan struct{}
 	stopCh       chan struct{}
 	renderDoneCh chan struct{}
 	doneCh       chan struct{}
@@ -137,14 +138,16 @@ func New() (*Backend, error) {
 	}
 
 	b := &Backend{
-		lib:          lib,
-		handle:       handle,
-		listeners:    make(map[uint64]func(player.BackendSnapshot)),
-		snapshot:     player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV},
-		stopCh:       make(chan struct{}),
-		renderDoneCh: make(chan struct{}),
-		doneCh:       make(chan struct{}),
-		notifyCh:     make(chan struct{}, 1),
+		lib:           lib,
+		handle:        handle,
+		listeners:     make(map[uint64]func(player.BackendSnapshot)),
+		snapshot:      player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV},
+		renderWake:    make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
+		renderDoneCh:  make(chan struct{}),
+		doneCh:        make(chan struct{}),
+		notifyCh:      make(chan struct{}, 1),
+		frameNotifyCh: make(chan struct{}, 1),
 	}
 
 	for _, opt := range baseOptions() {
@@ -170,6 +173,7 @@ func New() (*Backend, error) {
 	}
 	go b.pollLoop()
 	go b.notifyLoop()
+	go b.notifyFrames()
 	return b, nil
 }
 
@@ -299,6 +303,10 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		return errors.New("mpv backend: empty stream URL")
 	}
 
+	filename, err := player.ResolveMediaInput(req.URL)
+	if err != nil {
+		return err
+	}
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
 
@@ -334,18 +342,23 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 
 	var rc int32
 	if b.loadFileWithEntryID == nil {
-		rc = b.command("loadfile", req.URL, "replace")
+		rc = b.command("loadfile", filename, "replace")
 	} else {
 		rc = -1
 		b.withHandle(func(handle uintptr) {
 			var entryID int64
-			entryID, rc = b.loadFileWithEntryID(handle, req.URL)
+			entryID, rc = b.loadFileWithEntryID(handle, filename)
 			if rc >= 0 && entryID > 0 {
 				b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: entryID, count: 1})
 			}
 		})
 	}
 	if rc < 0 {
+		// Open returns submission errors directly. No playback event belongs
+		// to this load, and pollStats will never advance its loading state.
+		b.mu.Lock()
+		b.snapshot.State = "failed"
+		b.mu.Unlock()
 		b.emitSnapshot()
 		return fmt.Errorf("mpv loadfile failed (%d)", rc)
 	}
@@ -404,6 +417,8 @@ func (b *Backend) SetRate(r float64) {
 }
 
 func (b *Backend) SetAspectMode(mode int) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.mu.Lock()
 	req := b.lastReq
 	req.AspectMode = mode
@@ -416,6 +431,8 @@ func (b *Backend) SetAspectMode(mode int) {
 }
 
 func (b *Backend) SetAudioDelayMs(ms int) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.mu.Lock()
 	req := b.lastReq
 	req.AudioDelayMs = ms
@@ -435,12 +452,17 @@ func (b *Backend) SelectAudioTrack(trackID int) {
 // and AI-translated captions, while on Linux/Windows the embedded track is
 // rendered by mpv itself. Setting sid alone left the picture caption-free.
 func (b *Backend) SelectSubtitleTrack(trackID int) {
+	// Open also resets both properties. Keep the pair together across loads and selections.
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	for _, opt := range subtitleTrackOptions(trackID) {
 		b.setProp(opt.Name, opt.Value)
 	}
 }
 
 func (b *Backend) SetQualityEnhance(enabled bool) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.mu.Lock()
 	req := b.lastReq
 	req.QualityEnhance = enabled
@@ -453,6 +475,8 @@ func (b *Backend) SetQualityEnhance(enabled bool) {
 }
 
 func (b *Backend) SetFrameInterp(enabled bool) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.mu.Lock()
 	req := b.lastReq
 	req.FrameInterp = enabled
@@ -495,12 +519,48 @@ func (b *Backend) OnUpdate(fn func(player.BackendSnapshot)) io.Closer {
 	return subCloser{b: b, id: id}
 }
 
-// SetFrameListener installs a redraw callback that can run on the render
-// goroutine. At most one notification is sent until Bitmap consumes a frame.
+// SetFrameListener installs a redraw callback. A pending frame also signals a
+// newly installed listener. Callbacks may call Close without blocking the renderer.
 func (b *Backend) SetFrameListener(fn func()) {
 	b.frameMu.Lock()
+	defer b.frameMu.Unlock()
+	select {
+	case <-b.stopCh:
+		return
+	default:
+	}
 	b.frameListener = fn
-	b.frameMu.Unlock()
+	if b.readyBuf != nil {
+		b.signalFrameLocked()
+	}
+}
+
+// signalFrameLocked coalesces redraws while a frame is waiting for the UI.
+func (b *Backend) signalFrameLocked() {
+	if b.frameListener != nil {
+		select {
+		case b.frameNotifyCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// The render loop must be able to release its context even while UI code
+// waits for Close. Deliver redraws independently of rendering and stats.
+func (b *Backend) notifyFrames() {
+	for {
+		select {
+		case <-b.stopCh:
+			return
+		case <-b.frameNotifyCh:
+			b.frameMu.Lock()
+			fn, pending := b.frameListener, b.readyBuf != nil
+			b.frameMu.Unlock()
+			if fn != nil && pending {
+				fn()
+			}
+		}
+	}
 }
 
 func (b *Backend) clearBitmap() {
@@ -544,18 +604,18 @@ func (b *Backend) Frame() *ui.Bitmap { return b.Bitmap() }
 func (b *Backend) Close() error {
 	b.stopOnce.Do(func() {
 		close(b.stopCh)
+		b.frameMu.Lock()
+		b.frameListener = nil
+		b.frameMu.Unlock()
 
+		b.openMu.Lock()
 		b.apiMu.Lock()
 		b.closed = true
-		handle := b.handle
 		b.mu.Lock()
 		b.listeners = nil
 		b.mu.Unlock()
 		b.apiMu.Unlock()
-
-		if handle != 0 {
-			b.lib.wakeup(handle)
-		}
+		b.openMu.Unlock()
 		// Both goroutines may be inside libmpv right now; they exit on stopCh.
 		// The render goroutine frees its render context on the way out, so the
 		// handle is only destroyed once no mpv_render_* call can be in flight.
@@ -568,6 +628,10 @@ func (b *Backend) Close() error {
 			b.handle = 0
 		}
 		b.apiMu.Unlock()
+
+		b.frameMu.Lock()
+		b.bitmap, b.readyBuf, b.shownBuf, b.renderBuf, b.freeBuf = nil, nil, nil, nil, nil
+		b.frameMu.Unlock()
 	})
 	return nil
 }
@@ -617,22 +681,23 @@ func (b *Backend) safeNotify(fn func(player.BackendSnapshot), snap player.Backen
 // frame to be consumed (the deadlock the render API documentation warns
 // about), so telemetry lives in pollLoop instead.
 func (b *Backend) renderLoop(ready chan<- error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	defer close(b.renderDoneCh)
 	if err := b.initRenderContext(); err != nil {
 		ready <- err
 		return
 	}
+	defer b.freeRenderContext()
+	unregister := registerMPVWakeup(b.lib.renderSetUpdateCallback, b.renderCtx, b.renderWake)
+	defer unregister()
 	ready <- nil
-
-	ticker := time.NewTicker(renderTickInterval)
-	defer ticker.Stop()
 
 	for {
 		select {
 		case <-b.stopCh:
-			b.freeRenderContext()
 			return
-		case <-ticker.C:
+		case <-b.renderWake:
 			b.mu.Lock()
 			w, h := b.snapshot.Width, b.snapshot.Height
 			aspectMode := b.lastReq.AspectMode
@@ -660,21 +725,26 @@ func (b *Backend) pollLoop() {
 	defer close(b.doneCh)
 	statsTick := time.NewTicker(statsTickInterval)
 	defer statsTick.Stop()
-	eventTick := time.NewTicker(eventTickInterval)
-	defer eventTick.Stop()
+	var eventWake chan struct{}
+	if b.lib.waitEvent != nil {
+		eventWake = make(chan struct{}, 1)
+		unregister := registerMPVWakeup(b.lib.setWakeupCallback, b.handle, eventWake)
+		defer unregister()
+	}
 
 	for {
 		select {
 		case <-b.stopCh:
 			return
-		case <-eventTick.C:
-			b.drainEvents()
-			// Sample startup more frequently so polling alone can observe a
-			// busy-to-idle transition on Windows.
+		case <-eventWake:
+			if b.drainEvents() {
+				signalMPV(eventWake)
+			}
+			// Sample on startup events before the next periodic stats update.
 			b.mu.Lock()
-			starting := b.loadSubmitted && !b.everStarted && b.lastError == ""
+			refresh := b.loadSubmitted && (!b.everStarted || b.lastError != b.snapshot.Error)
 			b.mu.Unlock()
-			if starting {
+			if refresh {
 				b.pollStats()
 			}
 		case <-statsTick.C:
@@ -717,19 +787,23 @@ func (b *Backend) publishFrame(frame *image.RGBA, loadStarted time.Time) {
 	b.readyBuf = frame
 	b.readySeq++
 	b.renderBuf = previous
-	listener := b.frameListener
+	if previous == nil {
+		b.signalFrameLocked()
+	}
 	b.frameMu.Unlock()
 	b.mu.Unlock()
-
-	if previous == nil && listener != nil {
-		listener()
-	}
 }
 
 // rgbaPixelFormat is the sw renderer's target format. mpv only accepts a
 // NUL-terminated C string; the backing array lives for the whole process, so
 // no per-frame allocation or dangling pointer is involved.
 var rgbaPixelFormat = []byte("rgba\x00")
+
+type softwareRenderArgs struct {
+	size   [2]int32
+	stride uintptr
+	params [5]mpvRenderParam
+}
 
 func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadStarted time.Time) {
 	renderCtx := b.renderCtx
@@ -748,18 +822,21 @@ func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadStarted tim
 		return
 	}
 
-	size := [2]int32{int32(w), int32(h)}
-	stride := uintptr(frame.Stride)
-	params := []mpvRenderParam{
-		{paramType: mpvRenderParamSWSize, data: unsafe.Pointer(&size[0])},
+	// libmpv consumes these pointers during renderContextRender. Reuse the
+	// argument storage and release its reference to the frame afterwards.
+	args := &b.renderArgs
+	args.size = [2]int32{int32(w), int32(h)}
+	args.stride = uintptr(frame.Stride)
+	args.params = [5]mpvRenderParam{
+		{paramType: mpvRenderParamSWSize, data: unsafe.Pointer(&args.size[0])},
 		{paramType: mpvRenderParamSWFormat, data: unsafe.Pointer(&rgbaPixelFormat[0])},
-		{paramType: mpvRenderParamSWStride, data: unsafe.Pointer(&stride)},
+		{paramType: mpvRenderParamSWStride, data: unsafe.Pointer(&args.stride)},
 		{paramType: mpvRenderParamSWPtr, data: unsafe.Pointer(&frame.Pix[0])},
 		{paramType: mpvRenderParamInvalid},
 	}
-	rc := b.lib.renderContextRender(renderCtx, unsafe.Pointer(&params[0]))
+	rc := b.lib.renderContextRender(renderCtx, unsafe.Pointer(&args.params[0]))
 	runtime.KeepAlive(frame)
-	runtime.KeepAlive(params)
+	args.params[3].data = nil
 
 	if rc >= 0 {
 		b.publishFrame(frame, loadStarted)
@@ -892,6 +969,7 @@ func (b *Backend) pollStats() {
 		b.mu.Unlock()
 		return
 	}
+	sawBusyBeforePoll := b.sawBusy
 	b.sawBusy = flags.SawBusy
 	b.everStarted = flags.EverStarted
 	now := time.Now()
@@ -908,8 +986,14 @@ func (b *Backend) pollStats() {
 	}
 	snap.State = state
 	snap.Error = b.lastError
+	renderReady := flags.SawBusy && snap.Width > 0 && snap.Height > 0 &&
+		(!sawBusyBeforePoll || b.snapshot.Width != snap.Width || b.snapshot.Height != snap.Height)
 	b.snapshot = snap
 	b.mu.Unlock()
+	// The initial frame callback may have arrived before its size was known.
+	if renderReady {
+		signalMPV(b.renderWake)
+	}
 
 	b.emitSnapshot()
 }
@@ -964,7 +1048,7 @@ func (b *Backend) readPlaybackStats(hardwareDecode bool) player.BackendSnapshot 
 }
 
 // notePlaybackError records a fatal load/playback error reported by the mpv
-// event queue (Linux). The next stats poll surfaces it in the snapshot.
+// event queue. The next stats poll surfaces it in the snapshot.
 func (b *Backend) notePlaybackError(message string) {
 	b.mu.Lock()
 	b.lastError = message

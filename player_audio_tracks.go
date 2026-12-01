@@ -3,7 +3,12 @@ package main
 import (
 	"strconv"
 	"strings"
+	"sync"
 
+	"golang.org/x/text/language"
+	"golang.org/x/text/language/display"
+
+	"binggantv/internal/i18n"
 	"binggantv/internal/player"
 )
 
@@ -11,7 +16,7 @@ import (
 // APTV-style menu label: "中文 · AAC · stereo · 48kHz". Empty fields are
 // omitted. When the track has no usable name or language, it falls back to
 // "音轨 N", where index is the 0-based position in the audio track list.
-func formatAudioTrackLabel(t player.BackendTrack, index int) string {
+func formatAudioTrackLabel(t player.BackendTrack, index int, uiLang i18n.Lang) string {
 	rawLang := strings.TrimSpace(t.Language)
 	name := strings.TrimSpace(t.Name)
 	// Some engines echo the raw language code as the track title ("eng").
@@ -19,14 +24,14 @@ func formatAudioTrackLabel(t player.BackendTrack, index int) string {
 	if name != "" && rawLang != "" && strings.EqualFold(name, rawLang) {
 		name = ""
 	}
-	lang := audioLanguageDisplayName(rawLang)
+	lang := audioLanguageDisplayName(rawLang, uiLang)
 
 	primary := name
 	if primary == "" {
 		primary = lang
 	}
 	if primary == "" {
-		primary = formatAudioTrackFallback(index)
+		primary = formatAudioTrackFallback(index, uiLang)
 	}
 	parts := []string{primary}
 	if lang != "" && !strings.EqualFold(lang, primary) {
@@ -46,11 +51,12 @@ func formatAudioTrackLabel(t player.BackendTrack, index int) string {
 
 // formatAudioTrackFallback names a track that carries no name, language, or
 // codec metadata.
-func formatAudioTrackFallback(index int) string {
+func formatAudioTrackFallback(index int, uiLang i18n.Lang) string {
+	label := i18n.TForLang(uiLang, "音轨")
 	if index < 0 {
-		return "音轨"
+		return label
 	}
-	return "音轨 " + strconv.Itoa(index+1)
+	return label + " " + strconv.Itoa(index+1)
 }
 
 // formatAudioChannelLayout prefers the engine-reported layout (mpv reports
@@ -138,11 +144,14 @@ var audioLanguageNames = map[string]string{
 	"ug": "维吾尔语", "uig": "维吾尔语",
 }
 
+// Only known ISO codes and resolved UI locales enter this cache.
+var localizedAudioNames sync.Map
+
 // audioLanguageDisplayName renders one backend language tag as a menu label.
 // It accepts "zh", "zho", and region variants such as "zh-CN" or "zh_Hans".
 // Unknown but code-shaped tags stay visible in upper case ("HAW"); empty and
 // "undetermined" tags are omitted so the formatter can skip them.
-func audioLanguageDisplayName(code string) string {
+func audioLanguageDisplayName(code string, uiLang i18n.Lang) string {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return ""
@@ -157,6 +166,23 @@ func audioLanguageDisplayName(code string) string {
 		return ""
 	}
 	if name, ok := audioLanguageNames[base]; ok {
+		if uiLang == i18n.LangZhHans {
+			return name
+		}
+		key := struct {
+			locale i18n.Lang
+			code   string
+		}{uiLang, base}
+		if cached, ok := localizedAudioNames.Load(key); ok {
+			return cached.(string)
+		}
+		if names := display.Languages(language.Make(string(uiLang))); names != nil {
+			if localized := names.Name(language.Make(base)); localized != "" {
+				name = localized
+			}
+		}
+		key.code = strings.Clone(base)
+		localizedAudioNames.Store(key, name)
 		return name
 	}
 	if isShortLanguageCode(base) {
@@ -194,6 +220,42 @@ func applyLiveAudioDelay(surf nativePlayerSurface, offsetMs int, homePodMode boo
 	}
 	surf.SetAudioDelayMs(effectiveMs)
 	return true, effectiveMs
+}
+
+// selectPlayerAudioTrack records the menu ordinal. A probe can populate the
+// menu before the native engine has published its own track IDs.
+func (a *app) selectPlayerAudioTrack(idx int) {
+	a.player.audioTrackIdx, a.player.audioTrackExplicit = idx, true
+	if surf := a.activeNativeSurface(); surf != nil {
+		snap := a.player.nativeSnap
+		if nativeSnapshotReady(snap) && idx >= 0 && idx < len(snap.AudioTracks) && snap.AudioTracks[idx].ID >= 0 {
+			// The selected flag can still describe the choice before the last click.
+			applyLiveAudioTrack(surf, snap.AudioTracks[idx].ID)
+		}
+	} else {
+		a.restartPlayerPlayback()
+	}
+}
+
+func (a *app) syncNativeAudioTrack(surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
+	if !a.player.audioTrackExplicit {
+		for i, track := range snap.AudioTracks {
+			if track.Selected {
+				a.player.audioTrackIdx = i
+				break
+			}
+		}
+		return
+	}
+	i := a.player.audioTrackIdx
+	if i < 0 || i >= len(snap.AudioTracks) || !nativeSnapshotReady(snap) {
+		return
+	}
+	track := snap.AudioTracks[i]
+	if !track.Selected && track.ID >= 0 && (!nativeSnapshotReady(prev) || i >= len(prev.AudioTracks) ||
+		prev.AudioTracks[i].ID != track.ID || !strings.EqualFold(prev.ActiveEngine, snap.ActiveEngine)) {
+		applyLiveAudioTrack(surf, track.ID)
+	}
 }
 
 // applyLiveAudioTrack switches the audio track of a playing native surface.

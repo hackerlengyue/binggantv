@@ -12,14 +12,7 @@ func TestPunctuationCircuitBreaker(t *testing.T) {
 	modelFixture(t, modelDir, punctuationModelDirectory, "model.int8.onnx", "bpe.vocab")
 	logPath := filepath.Join(t.TempDir(), "invocations")
 	t.Setenv("KANKAN_TEST_PUNCTUATION_INVOCATIONS", logPath)
-	cli := executableFixture(t, punctuationCLIName, `
-printf '%s\n' "$2" >> "$KANKAN_TEST_PUNCTUATION_INVOCATIONS"
-case "$2" in
-  "hello there") printf 'Hello there!\n' ;;
-  "wrong content") printf 'Unrelated words.\n' ;;
-  *) exit 1 ;;
-esac
-`)
+	cli := executableFixture(t, punctuationCLIName)
 	r := NewPunctuationRestorer(modelDir, cli)
 	for _, call := range []struct{ input, want string }{
 		{"broken helper", "Broken helper."},

@@ -1,6 +1,7 @@
 package player
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -44,6 +45,43 @@ func fusionStatusScheduledEngine() (video, audio *fusionStatusPlayable, engine *
 	}
 	clock.Advance(3 * time.Second)
 	return video, audio, engine, clock
+}
+
+func TestFusionEscalatesAfterConsecutiveFailedCorrections(t *testing.T) {
+	for _, reset := range []string{"successful correction", "base rate change"} {
+		t.Run(reset, func(t *testing.T) {
+			video, audio, engine, clock := fusionStatusScheduledEngine()
+			drift := 500 * time.Millisecond
+			audio.pos = video.pos + drift
+			engine.Step()
+			for range 2 {
+				clock.Advance(fusionCorrectionWindow)
+				engine.Step()
+			}
+			switch reset {
+			case "successful correction":
+				drift -= 100 * time.Millisecond
+				audio.pos = video.pos + drift
+				clock.Advance(fusionCorrectionWindow)
+				engine.Step()
+			case "base rate change":
+				engine.SetBaseRate(1.25)
+				engine.Step()
+			}
+
+			for failures := 1; failures <= 3; failures++ {
+				clock.Advance(fusionCorrectionWindow)
+				engine.Step()
+				want := video.pos + drift
+				if failures == 3 {
+					want = video.pos
+				}
+				if audio.pos != want {
+					t.Fatalf("audio position after %d failed windows = %v, want %v", failures, audio.pos, want)
+				}
+			}
+		})
+	}
 }
 
 func TestFusionDriftClassifyStates(t *testing.T) {
@@ -226,4 +264,38 @@ func TestFusionDriftFormatLocalization(t *testing.T) {
 	if len(seen) != 1 || seen[0] != "音频提前 %dms" {
 		t.Fatalf("translator key = %q, want %q", seen, "音频提前 %dms")
 	}
+}
+
+func TestFusionKeepsTimeAndRateInRange(t *testing.T) {
+	video, audio, engine, clock := fusionStatusScheduledEngine()
+	t.Run("unavailable-clock", func(t *testing.T) {
+		audio.pos = -time.Nanosecond
+		if drift, corrected := engine.Step(); drift != 0 || corrected || audio.pos >= 0 {
+			t.Errorf("negative audio clock produced drift %v, correction %v, position %v", drift, corrected, audio.pos)
+		}
+	})
+	t.Run("rate", func(t *testing.T) {
+		engine.SetBaseRate(math.MaxFloat64)
+		audio.pos = video.pos - time.Second
+		clock.Advance(3 * time.Second)
+		if _, ok := engine.Step(); !ok || math.IsInf(audio.rate, 0) {
+			t.Errorf("micro-correction at largest finite rate produced %v", audio.rate)
+		}
+	})
+	t.Run("seek-target", func(t *testing.T) {
+		engine.SetOffsetMs(-200)
+		if got := engine.TargetAudioPosition(math.MaxInt64 - time.Millisecond); got != math.MaxInt64 {
+			t.Errorf("target wrapped to %v", got)
+		}
+		engine.SetOffsetMs(math.MaxInt)
+		if got := engine.TargetAudioPosition(time.Second); got != 0 {
+			t.Errorf("large delay sought to %v", got)
+		}
+	})
+	t.Run("overlay", func(t *testing.T) {
+		kind := ClassifyFusionDrift(false, time.Duration(math.MinInt64), 0, time.Millisecond)
+		if got := FormatFusionDriftLabel(kind, time.Duration(math.MinInt64), 0, nil); got != "音频延后 9223372036854ms" {
+			t.Errorf("minimum clock delta label = %q", got)
+		}
+	})
 }

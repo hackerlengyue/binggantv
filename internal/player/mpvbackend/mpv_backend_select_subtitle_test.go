@@ -12,7 +12,10 @@ package mpvbackend
 import (
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
+
+	"binggantv/internal/player"
 )
 
 func TestSelectSubtitleTrackAppliesBothProperties(t *testing.T) {
@@ -127,5 +130,51 @@ func TestGetFloatAndIntRejectNonFinite(t *testing.T) {
 	}
 	if got := frac.getFloat("absent"); got != 0 {
 		t.Errorf("getFloat(absent) = %v, want 0", got)
+	}
+}
+
+func TestConcurrentSubtitleSelectionsKeepVisibilityWithTrack(t *testing.T) {
+	entered, resume := make(chan struct{}), make(chan struct{})
+	props := map[string]string{}
+	b := &Backend{handle: 1, lib: &mpvLib{
+		setPropertyString: func(_ uintptr, name, value *byte) int32 {
+			key, val := goStringFromC(unsafe.Pointer(name)), goStringFromC(unsafe.Pointer(value))
+			props[key] = val
+			if key == "sid" && val == "3" {
+				close(entered)
+				<-resume
+			}
+			return 0
+		},
+	}}
+	selected, disabled := make(chan struct{}), make(chan struct{})
+	go func() { b.SelectSubtitleTrack(3); close(selected) }()
+	<-entered
+	go func() { b.SelectSubtitleTrack(-1); close(disabled) }()
+	// Allow a second selection to finish if the first one is not serialized.
+	select {
+	case <-disabled:
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(resume)
+	<-selected
+	<-disabled
+	if props["sid"] != "no" || props["sub-visibility"] != "no" {
+		t.Fatalf("selection after disabling subtitles = %v", props)
+	}
+}
+
+func TestRejectedOpenUpdatesSnapshot(t *testing.T) {
+	b := &Backend{handle: 1, lib: &mpvLib{
+		setPropertyString: func(uintptr, *byte, *byte) int32 { return 0 },
+		command:           func(uintptr, **byte) int32 { return -5 },
+	}}
+	err := b.Open(player.BackendOpenRequest{URL: "https://example.test/tv"})
+	if err == nil {
+		t.Fatal("loadfile error was lost")
+	}
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "failed" || snap.Error != "" {
+		t.Fatalf("snapshot after rejected load = %+v, returned error = %v", snap, err)
 	}
 }

@@ -118,9 +118,8 @@ var externalDeepLinkPrefixes = []string{
 }
 
 func isRemoteStreamURL(s string) bool {
-	lower := strings.ToLower(s)
 	for _, prefix := range remoteStreamPrefixes {
-		if strings.HasPrefix(lower, prefix) {
+		if hasURLPrefix(s, prefix) {
 			return true
 		}
 	}
@@ -128,13 +127,31 @@ func isRemoteStreamURL(s string) bool {
 }
 
 func isDeepLinkURL(s string) bool {
-	lower := strings.ToLower(s)
 	for _, prefix := range externalDeepLinkPrefixes {
-		if strings.HasPrefix(lower, prefix) {
+		if hasURLPrefix(s, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasURLPrefix(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := range len(prefix) {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		} else if b > unicode.MaxASCII {
+			// Preserve Unicode lowercasing for legacy targets.
+			return strings.HasPrefix(strings.ToLower(s[i:]), prefix[i:])
+		}
+		if b != prefix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func isRemoteTarget(s string) bool {
@@ -147,42 +164,6 @@ func isLocalTarget(s string) bool {
 
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-func finalizeLocalPathFromFileURL(host, p, goos string) string {
-	if strings.EqualFold(host, "localhost") {
-		host = ""
-	}
-	if goos == "windows" {
-		if host != "" {
-			if len(host) == 2 && isASCIIAlpha(host[0]) && host[1] == ':' {
-				p = host + p
-			} else {
-				return `\\` + host + strings.ReplaceAll(p, "/", `\`)
-			}
-		} else if len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' {
-			p = p[1:]
-		}
-		return strings.ReplaceAll(p, "/", `\`)
-	}
-	if host != "" {
-		return "//" + host + p
-	}
-	return p
-}
-
-func fileURLToLocalPath(raw, goos string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		rest := raw[len("file://"):]
-		// Keep the authority when a backslash or an invalid path escape
-		// prevents URL parsing. The UNC guard still needs the share host.
-		if split := strings.IndexAny(rest, `/\`); split >= 0 {
-			return finalizeLocalPathFromFileURL(rest[:split], rest[split:], goos)
-		}
-		return finalizeLocalPathFromFileURL(rest, "", goos)
-	}
-	return finalizeLocalPathFromFileURL(u.Host, u.Path, goos)
 }
 
 // uncHostOfLocalPath returns the server from a UNC path, including shareless
@@ -324,6 +305,22 @@ func defuseLeadingOption(target, goos string) string {
 	return "./" + target
 }
 
+// Older external-player links sometimes contain a literal percent sign in a
+// filename. Repair only malformed escapes and leave valid URL octets intact.
+func escapeLiteralFilePercents(raw string) string {
+	var out strings.Builder
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '%' {
+			if _, err := url.PathUnescape(raw[i:min(i+3, len(raw))]); err != nil {
+				out.WriteString("%25")
+				continue
+			}
+		}
+		out.WriteByte(raw[i])
+	}
+	return out.String()
+}
+
 func prepareExternalTarget(streamURL, goos string) (target string, isLocal bool, err error) {
 	trimmed := strings.TrimSpace(streamURL)
 	if trimmed == "" {
@@ -347,9 +344,15 @@ func prepareExternalTarget(streamURL, goos string) (target string, isLocal bool,
 	// trailing space stays part of the file name it belongs to.
 	localPath := streamURL
 	candidate := strings.TrimLeftFunc(streamURL, unicode.IsSpace)
-	if len(candidate) >= len("file://") && strings.EqualFold(candidate[:len("file://")], "file://") {
-		if resolved := fileURLToLocalPath(candidate, goos); resolved != "" {
-			localPath = resolved
+	if isFileURI(candidate) {
+		localPath, err = resolveMediaInput(candidate, goos == "windows")
+		if err != nil && strings.Contains(candidate, "%") {
+			if fixed := escapeLiteralFilePercents(candidate); fixed != candidate {
+				localPath, err = resolveMediaInput(fixed, goos == "windows")
+			}
+		}
+		if err != nil {
+			return "", false, err
 		}
 	}
 	// Every local path goes through the share check, not only the ones a file://
@@ -457,6 +460,9 @@ func windowsExternalInstallPaths(kind ExternalPlayerKind) []string {
 	case ExternalMPV:
 		add(pf, "mpv", "mpv.exe")
 		add(pf, "mpv.net", "mpvnet.exe")
+		add(pf86, "mpv", "mpv.exe")
+		add(pf86, "mpv.net", "mpvnet.exe")
+		add(local, "Programs", "mpv", "mpv.exe")
 		add(local, "Programs", "mpv.net", "mpvnet.exe")
 		addScoop("mpv", "mpv.exe")
 		addScoop("mpv-git", "mpv.exe")

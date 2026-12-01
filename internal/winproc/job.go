@@ -8,6 +8,5 @@ func RunInKillOnCloseJob(cmd *exec.Cmd) error {
 	if err != nil {
 		return err
 	}
-	defer release()
-	return cmd.Wait()
+	return WaitInJob(cmd, release)
 }

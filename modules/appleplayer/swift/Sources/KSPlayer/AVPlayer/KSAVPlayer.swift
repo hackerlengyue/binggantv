@@ -298,24 +298,21 @@ public class KSAVPlayer {
         itemObservation = player.observe(\.currentItem) { [weak self] player, _ in
             let item = player.currentItem
             runOnMainThread { [weak self] in
-                guard let self else { return }
+                guard let self, self.player.currentItem === item else { return }
                 self.observer(playerItem: item)
             }
         }
         // The system PiP window (and Control Center) drive AVQueuePlayer
         // directly. Mirror that back into playbackState so KSPlayerLayer's
         // state, and the snapshot Go reads, follow a pause/play from PiP.
-        timeControlObservation = player.observe(\.timeControlStatus) { [weak self] player, _ in
-            // Only the main-thread hop below captures self (weakly): a strong
-            // capture here would keep the player alive inside a KVO callout
-            // racing deinit.
-            guard self != nil else { return }
-            let status = player.timeControlStatus
+        timeControlObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
             // KVO can fire on any thread; playbackState drives MainActor
             // delegates, so settle the change on the main thread.
             runOnMainThread { [weak self] in
-                guard let self else { return }
-                switch status {
+                guard let self, self.isReadyToPlay, self.playbackState != .seeking else { return }
+                // Read the current status after the hop; a queued observation
+                // may predate a pause or replacement of the item.
+                switch self.player.timeControlStatus {
                 case .playing:
                     if self.playbackState != .playing {
                         self.playbackState = .playing
@@ -397,7 +394,8 @@ extension KSAVPlayer {
     private func updateStatus(item: AVPlayerItem) {
         if item.status == .readyToPlay {
             options.findTime = CACurrentMediaTime()
-            mediaPlayerTracks = item.tracks.map {
+            let itemTracks = item.tracks
+            mediaPlayerTracks = itemTracks.map {
                 AVMediaPlayerTrack(track: $0)
             }
             let playableVideo = mediaPlayerTracks.first {
@@ -417,10 +415,9 @@ extension KSAVPlayer {
                 return
             }
             // 默认选择第一个声道
-            item.tracks.filter { $0.assetTrack?.mediaType.rawValue == AVMediaType.audio.rawValue }.dropFirst().forEach { $0.isEnabled = false }
+            mediaPlayerTracks.lazy.filter { $0.mediaType == .audio }.dropFirst().forEach { $0.isEnabled = false }
             duration = item.duration.seconds
-            let estimatedDataRates = item.tracks.compactMap { $0.assetTrack?.estimatedDataRate }
-            fileSize = Double(estimatedDataRates.reduce(0, +)) * duration / 8
+            fileSize = Double(mediaPlayerTracks.reduce(Float.zero) { $0 + $1.estimatedDataRate }) * duration / 8
             isReadyToPlay = true
         } else if item.status == .failed {
             error = item.error
@@ -457,7 +454,9 @@ extension KSAVPlayer {
         player.currentItem?.cancelPendingSeeks()
         if options.isLoopPlay {
             loopCountObservation?.invalidate()
+            loopCountObservation = nil
             loopStatusObservation?.invalidate()
+            loopStatusObservation = nil
             playerLooper?.disableLooping()
             guard let playerItem else {
                 playerLooper = nil
@@ -468,7 +467,7 @@ extension KSAVPlayer {
             loopCountObservation = playerLooper?.observe(\.loopCount) { [weak self] playerLooper, _ in
                 let loopCount = playerLooper.loopCount
                 runOnMainThread { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.playerLooper === playerLooper else { return }
                     self.delegate?.playBack(player: self, loopCount: loopCount)
                 }
             }
@@ -500,20 +499,10 @@ extension KSAVPlayer {
         likelyToKeepUpObservation = nil
         bufferFullObservation?.invalidate()
         bufferFullObservation = nil
-        loopCountObservation?.invalidate()
-        loopCountObservation = nil
-        loopStatusObservation?.invalidate()
-        loopStatusObservation = nil
     }
 
     private func observer(playerItem: AVPlayerItem?) {
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
-        statusObservation?.invalidate()
-        loadedTimeRangesObservation?.invalidate()
-        bufferEmptyObservation?.invalidate()
-        likelyToKeepUpObservation?.invalidate()
-        bufferFullObservation?.invalidate()
+        removeItemObservers()
         guard let playerItem else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(moviePlayDidEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
         NotificationCenter.default.addObserver(self, selector: #selector(playerItemFailedToPlayToEndTime), name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
@@ -531,7 +520,7 @@ extension KSAVPlayer {
             }
         }
 
-        let changeHandler: (AVPlayerItem, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] item, _ in
+        let changeHandler: @Sendable (AVPlayerItem, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] item, _ in
             runOnMainThread { [weak self] in
                 guard let self, self.player.currentItem === item else { return }
                 // 在主线程更新进度
@@ -548,7 +537,7 @@ extension KSAVPlayer {
     }
 }
 
-extension KSAVPlayer: MediaPlayerProtocol {
+extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency MediaPlayback {
     public var subtitleDataSouce: SubtitleDataSouce? { nil }
     public var isPlaying: Bool { player.rate > 0 ? true : playbackState == .playing }
     public var view: UIView? { playerView }
@@ -608,7 +597,7 @@ extension KSAVPlayer: MediaPlayerProtocol {
                 // A superseded seek reports finished == false; only the latest
                 // one may settle the state. Never leave the player in .seeking.
                 guard generation == self.seekGeneration else {
-                    completion(finished)
+                    completion(false)
                     return
                 }
                 self.shouldSeekTo = 0
@@ -653,6 +642,8 @@ extension KSAVPlayer: MediaPlayerProtocol {
 
     public func shutdown() {
         KSLog("shutdown \(self)")
+        seekGeneration &+= 1
+        shouldSeekTo = 0
         isReadyToPlay = false
         playbackState = .stopped
         loadState = .idle
@@ -701,6 +692,15 @@ extension KSAVPlayer: MediaPlayerProtocol {
         }
     }
 
+    public func activeVideoTrack() -> (any MediaPlayerTrack)? {
+        if mediaPlayerTracks.isEmpty {
+            let tracks = tracks(mediaType: .video)
+            return tracks.first(where: { $0.isEnabled }) ?? tracks.first
+        }
+        let video = mediaPlayerTracks.lazy.filter { $0.mediaType == .video }
+        return video.first(where: { $0.isEnabled }) ?? video.first
+    }
+
     public func tracks(mediaType: AVFoundation.AVMediaType) -> [MediaPlayerTrack] {
         if !mediaPlayerTracks.isEmpty {
             return mediaPlayerTracks.filter { $0.mediaType == mediaType }
@@ -737,11 +737,13 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
     let formatDescription: CMFormatDescription?
     let description: String
     private let track: AVPlayerItemTrack
+    private let preferredTransform: CGAffineTransform
     var nominalFrameRate: Float
     let trackID: Int32
     let rotation: Int16
     let bitDepth: Int32
     let bitRate: Int64
+    let estimatedDataRate: Float
     let name: String
     let languageCode: String?
     let mediaType: AVFoundation.AVMediaType
@@ -760,8 +762,8 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         } else {
             base = track.assetTrack?.naturalSize ?? .zero
         }
-        guard base.width > 0, base.height > 0, let assetTrack = track.assetTrack else { return base }
-        let transformed = base.applying(assetTrack.preferredTransform)
+        guard base.width > 0, base.height > 0 else { return base }
+        let transformed = base.applying(preferredTransform)
         return CGSize(width: abs(transformed.width), height: abs(transformed.height))
     }
 
@@ -779,27 +781,23 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         self.track = track
         trackID = track.assetTrack?.trackID ?? 0
         mediaType = track.assetTrack?.mediaType ?? .video
-        name = track.assetTrack?.languageCode ?? ""
         languageCode = track.assetTrack?.languageCode
+        name = languageCode ?? ""
         // 0 means "the container did not declare a rate": Go then keeps the
         // ffprobe rate instead of a fabricated 24 fps.
         nominalFrameRate = track.assetTrack?.nominalFrameRate ?? 0
         // `estimatedDataRate` is a Float that AVFoundation reports as infinity
         // for an unbounded rendition, so it goes through the same clamp as
         // every other engine-reported number.
-        bitRate = clampToInt64(Double(track.assetTrack?.estimatedDataRate ?? 0))
-        if let transform = track.assetTrack?.preferredTransform {
-            // A degenerate preferredTransform (both b and a zero) makes
-            // atan2(0, 0) == 0, and AVFoundation reports non-finite values for a
-            // broken asset: `.rounded()` alone then trapped `Int16(_:)`.
-            let radians = atan2(Double(transform.b), Double(transform.a))
-            let degrees = radians * 180 / Double.pi
-            if degrees.isFinite {
-                let normalised = (Int(degrees.rounded()) % 360 + 360) % 360
-                rotation = Int16(clamping: normalised)
-            } else {
-                rotation = 0
-            }
+        estimatedDataRate = track.assetTrack?.estimatedDataRate ?? 0
+        bitRate = clampToInt64(Double(estimatedDataRate))
+        let transform = track.assetTrack?.preferredTransform ?? .identity
+        preferredTransform = transform
+        // AVFoundation can report a non-finite transform for a broken asset.
+        let degrees = atan2(Double(transform.b), Double(transform.a)) * 180 / Double.pi
+        if degrees.isFinite {
+            let normalised = (Int(degrees.rounded()) % 360 + 360) % 360
+            rotation = Int16(clamping: normalised)
         } else {
             rotation = 0
         }
@@ -810,7 +808,7 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         #endif
         // swiftlint:disable force_cast
         if let first = track.assetTrack?.formatDescriptions.first {
-            formatDescription = first as! CMFormatDescription
+            formatDescription = (first as! CMFormatDescription)
         } else {
             formatDescription = nil
         }

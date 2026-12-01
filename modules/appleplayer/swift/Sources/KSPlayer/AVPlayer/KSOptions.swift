@@ -883,7 +883,7 @@ public extension Array {
     }
 }
 
-public struct KSClock {
+public struct KSClock: Sendable {
     public private(set) var lastMediaTime = CACurrentMediaTime()
     public internal(set) var position = Int64(0)
     public internal(set) var time = CMTime.zero {

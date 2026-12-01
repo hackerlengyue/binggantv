@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"binggantv/internal/netx"
 )
 
 type DiscoveryState string
@@ -191,9 +193,9 @@ func ParseSSDPNotify(packet []byte) (SSDPAnnouncement, bool) {
 // returning zero when the header is missing or malformed. Cap the seconds
 // before converting them to a duration.
 func parseSSDPMaxAge(cacheControl string) time.Duration {
-	for _, directive := range strings.Split(strings.ToLower(cacheControl), ",") {
+	for directive := range strings.SplitSeq(cacheControl, ",") {
 		name, value, ok := strings.Cut(strings.TrimSpace(directive), "=")
-		if !ok || strings.TrimSpace(name) != "max-age" {
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "max-age") {
 			continue
 		}
 		value = strings.TrimSpace(value)
@@ -315,8 +317,9 @@ func (c *DeviceCache) ApplyAnnouncement(announcement SSDPAnnouncement) bool {
 	now := c.now()
 	location := clampCacheField(announcement.Location, maxCachedLocationLength)
 	device := Device{ID: udn, Location: location, LastSeen: now}
-	// Keep a richer entry an earlier description fetch already produced.
-	if previous, ok := c.devices[udn]; ok {
+	// Control URLs belong to a live description at its advertised location.
+	if previous, ok := c.devices[udn]; ok && now.Before(previous.expires) &&
+		(location == "" || previous.device.Location == "" || location == previous.device.Location) {
 		device = previous.device
 		device.LastSeen = now
 		if location != "" {
@@ -932,14 +935,14 @@ type ssdpInterfaceCandidate struct {
 
 func isUsableSSDPIPv4(ip net.IP) (net.IP, bool) {
 	ip4 := ip.To4()
-	if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() || ip4.IsMulticast() {
+	if ip4 == nil || !ip4.IsGlobalUnicast() {
 		return nil, false
 	}
 	return ip4, true
 }
 
 func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
-	var private, other []ssdpInterface
+	var private, other, virtual []ssdpInterface
 	for _, candidate := range candidates {
 		const required = net.FlagUp | net.FlagMulticast
 		if candidate.device.Flags&required != required || candidate.device.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
@@ -972,11 +975,17 @@ func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
 			continue
 		}
 		entry := ssdpInterface{device: candidate.device, ip: [4]byte(chosen)}
-		if chosen.IsPrivate() {
+		if netx.IsVirtualLANInterface(candidate.device.Name) {
+			virtual = append(virtual, entry)
+		} else if chosen.IsPrivate() {
 			private = append(private, entry)
 		} else {
 			other = append(other, entry)
 		}
+	}
+	// A VM or an external Hyper-V switch may expose the only usable LAN.
+	if len(private)+len(other) == 0 {
+		return virtual
 	}
 	return append(private, other...)
 }
@@ -1068,8 +1077,26 @@ func ssdpLocation(packet []byte) string {
 	return header.Get("Location")
 }
 
+type ssdpPacketBuffer struct {
+	input bytes.Reader
+	buf   *bufio.Reader
+}
+
+var ssdpPacketBuffers = sync.Pool{New: func() any {
+	buffer := new(ssdpPacketBuffer)
+	buffer.buf = bufio.NewReader(&buffer.input)
+	return buffer
+}}
+
 func readSSDPPacket(packet []byte) (string, textproto.MIMEHeader, error) {
-	reader := textproto.NewReader(bufio.NewReader(bytes.NewReader(packet)))
+	buffer := ssdpPacketBuffers.Get().(*ssdpPacketBuffer)
+	buffer.input.Reset(packet)
+	buffer.buf.Reset(&buffer.input)
+	defer func() {
+		buffer.input.Reset(nil)
+		ssdpPacketBuffers.Put(buffer)
+	}()
+	reader := textproto.NewReader(buffer.buf)
 	line, err := reader.ReadLine()
 	if err != nil {
 		return "", nil, err

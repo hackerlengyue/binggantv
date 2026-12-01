@@ -286,7 +286,7 @@ func TestWindowsPrivateExportTempKeepsDACLAfterRename(t *testing.T) {
 	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(tmp.Name(), target); err != nil {
+	if err := PublishExportFile(tmp.Name(), target); err != nil {
 		t.Fatal(err)
 	}
 	assertOwnerOnly(t, target, false)
@@ -323,4 +323,47 @@ func widenACLToUsers(t *testing.T, path string) error {
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION,
 		nil, nil, dacl, nil)
+}
+
+func TestWindowsDatabaseNamesAndLinkedFiles(t *testing.T) {
+	for _, invalid := range []string{`C:\data\CON.db`, `C:\data\live.db:stream`, `C:\data\NUL\data.db`, `C:\data\list.`, `C:\data\list `, `\\.\pipe\stream`, `C:\bad?\data.db`} {
+		if validWindowsDatabasePath(invalid) {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+	for _, valid := range []string{`data.db`, `C:\data\101% #1.db`, `\\server\share\data.db`, `\\?\C:\data\long.db`} {
+		if !validWindowsDatabasePath(valid) {
+			t.Errorf("rejected %q", valid)
+		}
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "other")
+	staged := filepath.Join(dir, "stage")
+	if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(target, staged); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	if err := RestrictFileToCurrentUser(staged); err == nil {
+		t.Fatal("changed ACL of multiply linked file")
+	}
+}
+
+func TestWindowsStoreRejectsRedirectedAncestorBeforeCreation(t *testing.T) {
+	base := t.TempDir()
+	target := t.TempDir()
+	link := filepath.Join(base, "redirect")
+	if err := os.Symlink(target, link); errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) {
+		t.Skip("symlink privilege unavailable")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := Open(filepath.Join(link, "private", "user.db")); err == nil {
+		s.Close()
+		t.Fatal("opened store beneath reparse point")
+	}
+	if _, err := os.Stat(filepath.Join(target, "private")); !os.IsNotExist(err) {
+		t.Fatalf("created redirected directory: %v", err)
+	}
 }

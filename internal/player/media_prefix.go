@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"slices"
 )
 
 const (
@@ -38,10 +39,12 @@ func (p *mediaPrefix) readToLimit(size, limit int) bool {
 	if p.err != nil {
 		return false
 	}
-	extra, err := io.ReadAll(io.LimitReader(p.rest, int64(size-len(p.data))))
-	p.data = append(p.data, extra...)
-	if err == nil && len(p.data) < size {
-		err = io.EOF
+	start := len(p.data)
+	p.data = slices.Grow(p.data, size-start)[:size]
+	n, err := readPrefix(p.rest, p.data[start:], size-start)
+	p.data = p.data[:start+n]
+	if err == io.EOF && len(p.data) == size {
+		err = nil
 	}
 	p.err = err
 	return len(p.data) >= size
@@ -91,6 +94,10 @@ func (p *mp4Probe) read(dst []byte) bool {
 }
 
 func (p *mp4Probe) discard(size uint64) bool {
+	if size == 0 {
+		p.err = nil
+		return true
+	}
 	n := min(size, uint64(p.input.N))
 	_, p.err = io.CopyN(io.Discard, &p.input, int64(n))
 	return p.err == nil && n == size
@@ -103,12 +110,12 @@ func (p *mp4Probe) layout() mp4Media {
 		if header == 0 {
 			return mp4Media{layout: mp4Incomplete}
 		}
-		for _, b := range []byte(kind) {
+		for _, b := range kind {
 			if b < ' ' {
 				return mp4Media{layout: mp4Unrecognized}
 			}
 		}
-		switch kind {
+		switch string(kind[:]) {
 		case "styp", "moof":
 			return mp4Media{layout: mp4Fragmented}
 		case "mdat":
@@ -118,7 +125,7 @@ func (p *mp4Probe) layout() mp4Media {
 			return mp4Media{layout: mp4Incomplete}
 		}
 		payload := size - header
-		switch kind {
+		switch string(kind[:]) {
 		case "ftyp":
 			// A file type box is a brand and a short list of compatible brands.
 			if payload > maxContainerProbeBytes || !p.discard(payload) {
@@ -132,9 +139,11 @@ func (p *mp4Probe) layout() mp4Media {
 				return mp4Media{layout: mp4Incomplete}
 			}
 			paddingLeft -= payload
-			_, p.err = io.CopyN(io.Discard, p.input.R, int64(payload))
-			if p.err != nil {
-				return mp4Media{layout: mp4Incomplete}
+			if payload > 0 {
+				_, p.err = io.CopyN(io.Discard, p.input.R, int64(payload))
+				if p.err != nil {
+					return mp4Media{layout: mp4Incomplete}
+				}
 			}
 		default:
 			if !p.discard(payload) {
@@ -144,18 +153,18 @@ func (p *mp4Probe) layout() mp4Media {
 	}
 }
 
-func (p *mp4Probe) boxHeader(remaining uint64) (kind string, header, size uint64) {
+func (p *mp4Probe) boxHeader(remaining uint64) (kind [4]byte, header, size uint64) {
 	if remaining < 8 || !p.read(p.buf[:8]) {
-		return "", 0, 0
+		return kind, 0, 0
 	}
 	size = uint64(binary.BigEndian.Uint32(p.buf[:4]))
 	if size != 1 {
-		return string(p.buf[4:8]), 8, size
+		return [4]byte(p.buf[4:8]), 8, size
 	}
 	if remaining < 16 || !p.read(p.buf[8:16]) {
-		return "", 0, 0
+		return kind, 0, 0
 	}
-	return string(p.buf[4:8]), 16, binary.BigEndian.Uint64(p.buf[8:16])
+	return [4]byte(p.buf[4:8]), 16, binary.BigEndian.Uint64(p.buf[8:16])
 }
 
 type mp4Track struct {
@@ -176,7 +185,7 @@ func (p *mp4Probe) movie(remaining uint64) mp4Media {
 		}
 		payload := size - header
 		complete := true
-		switch kind {
+		switch string(kind[:]) {
 		case "mvex":
 			fragmented = true
 			if size == remaining {
@@ -230,7 +239,7 @@ func (p *mp4Probe) movie(remaining uint64) mp4Media {
 // trackChildren streams box headers and the few fixed-width fields the probe needs.
 func (p *mp4Probe) trackChildren(remaining uint64, parent string, track *mp4Track) bool {
 	for remaining > 0 {
-		kind, header, size := p.boxHeader(remaining)
+		box, header, size := p.boxHeader(remaining)
 		if p.err != nil {
 			return false
 		}
@@ -239,6 +248,7 @@ func (p *mp4Probe) trackChildren(remaining uint64, parent string, track *mp4Trac
 			return p.discard(remaining - header)
 		}
 		payload := size - header
+		kind := string(box[:])
 		var read uint64
 		switch {
 		case parent == "trak" && kind == "tkhd":
@@ -308,7 +318,7 @@ func (p *mp4Probe) sampleDescriptions(remaining uint64, track *mp4Track) bool {
 		if header == 0 || size < header || size > remaining {
 			return p.discard(remaining - header)
 		}
-		switch codec {
+		switch string(codec[:]) {
 		case "avc1", "avc3":
 			track.isH264 = true
 		case "hvc1", "hev1":
@@ -414,11 +424,12 @@ const maxFLVProbeBytes = 64 << 10
 
 type flvMedia struct {
 	recognized     bool
+	expectsVideo   bool // FLV header declares video, even if its first tag is outside the probe window
 	hasVideo       bool
 	hasAudio       bool
 	videoCodec     string // "h264" or "hevc" when copy-eligible
 	audioCodec     string // "aac" when copy-eligible
-	h264EightBit   bool   // AVC profile_idc <= 100 (Baseline/Main/High)
+	h264EightBit   bool   // AVC profile restricted to 8-bit samples
 	transcodeVideo bool
 }
 
@@ -436,7 +447,7 @@ func probeFLVMedia(p *mediaPrefix) flvMedia {
 		return out
 	}
 	out.recognized = true
-	expectVideo := (flags & 0x01) != 0
+	out.expectsVideo = (flags & 0x01) != 0
 	expectAudio := (flags & 0x04) != 0
 
 	offset := int(dataOffset)
@@ -478,7 +489,7 @@ func probeFLVMedia(p *mediaPrefix) flvMedia {
 		case 8:
 			inspectFLVAudioPayload(payload, &out)
 		}
-		videoDone := !expectVideo || out.videoCodec != "" || out.transcodeVideo
+		videoDone := !out.expectsVideo || out.videoCodec != "" || out.transcodeVideo
 		audioDone := !expectAudio || out.audioCodec != ""
 		if videoDone && audioDone && (out.hasVideo || out.hasAudio) {
 			break
@@ -502,7 +513,9 @@ func inspectFLVVideoPayload(payload []byte, out *flvMedia) {
 		switch string(payload[1:5]) {
 		case "avc1":
 			out.videoCodec = "h264"
-			out.h264EightBit = true
+			if b0&0x0f == 0 { // SequenceStart carries AVCDecoderConfigurationRecord.
+				out.h264EightBit = flvEightBitAVCConfig(payload[5:])
+			}
 		case "hvc1":
 			out.videoCodec = "hevc"
 		default:
@@ -516,15 +529,25 @@ func inspectFLVVideoPayload(payload []byte, out *flvMedia) {
 		out.videoCodec = "h264"
 		// AVCPacketType == 0 carries AVCDecoderConfigurationRecord starting at payload[5]:
 		// [0]=configurationVersion(1), [1]=AVCProfileIndication.
-		if len(payload) >= 7 && payload[1] == 0 && payload[5] == 1 {
-			profile := payload[6]
-			out.h264EightBit = profile <= 100
+		if len(payload) >= 5 && payload[1] == 0 {
+			out.h264EightBit = flvEightBitAVCConfig(payload[5:])
 		}
 	case 12: // Legacy Chinese-CDN HEVC-in-FLV
 		out.videoCodec = "hevc"
 	default:
 		out.transcodeVideo = true
 	}
+}
+
+func flvEightBitAVCConfig(config []byte) bool {
+	if len(config) < 2 || config[0] != 1 {
+		return false
+	}
+	switch config[1] {
+	case 66, 77, 88, 100: // Baseline, Main, Extended, High
+		return true
+	}
+	return false
 }
 
 func inspectFLVAudioPayload(payload []byte, out *flvMedia) {

@@ -20,12 +20,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/parser/m3u"
+	"binggantv/internal/winproc"
 )
 
 const (
@@ -148,9 +150,19 @@ type Receiver struct {
 	// non-Windows hosts can simulate Windows sharing-violation failures.
 	removeFile func(string) error
 
-	mu  sync.Mutex
-	id  string
-	run *receiverRun
+	mu            sync.Mutex
+	id            string
+	run           *receiverRun
+	mediaSequence atomic.Uint64 // shared across restarts, including overlapping shutdowns
+	// Runs share a UDN. A replacement advertises only after its predecessor
+	// has finished announcing departure.
+	lastNotifyDone <-chan struct{}
+	shutdown       *receiverShutdown
+}
+
+type receiverShutdown struct {
+	done chan struct{}
+	err  error
 }
 
 type receiverRun struct {
@@ -171,6 +183,8 @@ type receiverRun struct {
 
 	udn                   string
 	friendlyName          string
+	descriptionOnce       sync.Once
+	descriptionXML        []byte
 	onReceive             func(ReceivedMedia)
 	positionProvider      func() (position, duration time.Duration)
 	mediaDurationProvider func(mediaGen uint64) time.Duration
@@ -194,7 +208,6 @@ type receiverRun struct {
 	// burst on Stop. Each burst uses the address of its sending interface.
 	notifySender   func(packets [][]byte, byebye bool) error
 	notifyInterval time.Duration
-	notifyStarted  bool
 	notifyDone     chan struct{}
 
 	// pushedMu guards the single locally pushed media file that /media/<token>
@@ -218,12 +231,13 @@ type receiverRun struct {
 	// callbacks, providers, and local hooks remain strictly serialized under
 	// the same command lock. Acquire cmdLock (when non-nil) before commands,
 	// and release commands before cmdLock.
-	cmdLock   chan struct{}
-	commands  sync.Mutex
-	media     ReceivedMedia
-	mediaGen  uint64
-	duration  time.Duration
-	transport string
+	cmdLock       chan struct{}
+	commands      sync.Mutex
+	media         ReceivedMedia
+	mediaGen      uint64
+	mediaSequence *atomic.Uint64
+	duration      time.Duration
+	transport     string
 }
 
 type ssdpListener struct {
@@ -285,6 +299,7 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	lifetime, cancel := context.WithCancel(ctx)
 	run := &receiverRun{
 		ctx:                   lifetime,
+		mediaSequence:         &r.mediaSequence,
 		httpAddr:              listener.Addr().(*net.TCPAddr),
 		cancel:                cancel,
 		udn:                   r.id,
@@ -333,8 +348,9 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 			run.notifyInterval = ssdpAliveRefreshInterval
 		}
 		run.notifyDone = make(chan struct{})
-		run.notifyStarted = true
-		run.workers.Go(func() { run.ssdpNotifyLoop() })
+		previous := r.lastNotifyDone
+		r.lastNotifyDone = run.notifyDone
+		run.workers.Go(func() { run.ssdpNotifyLoop(previous) })
 	}
 	run.unwatch = context.AfterFunc(lifetime, func() { _ = r.stop(run) })
 
@@ -460,10 +476,17 @@ func (r *Receiver) Stop() error {
 func (r *Receiver) stop(expected *receiverRun) error {
 	r.mu.Lock()
 	run := r.run
+	previous := r.shutdown
 	if run == nil || (expected != nil && expected != run) {
 		r.mu.Unlock()
+		if expected == nil && previous != nil {
+			<-previous.done
+			return previous.err
+		}
 		return nil
 	}
+	shutdown := &receiverShutdown{done: make(chan struct{})}
+	r.shutdown = shutdown
 	r.run = nil
 	r.mu.Unlock()
 
@@ -473,12 +496,10 @@ func (r *Receiver) stop(expected *receiverRun) error {
 		run.unwatch()
 	}
 	run.cancel()
-	// The notify loop exits on cancellation, then the matching ssdp:byebye
-	// burst is sent while the sockets are still open so renderer lists drop
-	// this device immediately instead of waiting for the max-age to lapse.
-	if run.notifyStarted && run.notifyDone != nil {
+	// Let the notify loop finish its matching ssdp:byebye burst before
+	// shutting down the listeners.
+	if run.notifyDone != nil {
 		<-run.notifyDone
-		_ = run.sendSSDPNotify(true)
 	}
 	for _, socket := range run.ssdp {
 		_ = socket.conn.Close()
@@ -497,8 +518,23 @@ func (r *Receiver) stop(expected *receiverRun) error {
 	run.clearPushedMedia()
 	run.retryPendingRemovals()
 	if run.mediaDir != "" {
-		_ = os.RemoveAll(run.mediaDir)
+		if removeErr := winproc.RetrySharingViolation(func() error { return os.RemoveAll(run.mediaDir) }); removeErr != nil {
+			err = errors.Join(err, removeErr)
+		}
 	}
+	// A context-triggered Stop can detach a run before an explicit Stop
+	// arrives. Join older overlapping shutdowns after releasing our own files.
+	if previous != nil {
+		<-previous.done
+		err = errors.Join(previous.err, err)
+	}
+	r.mu.Lock()
+	shutdown.err = err
+	close(shutdown.done)
+	if r.shutdown == shutdown {
+		r.shutdown = nil
+	}
+	r.mu.Unlock()
 	return err
 }
 
@@ -679,7 +715,11 @@ func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request
 		idle:       idle,
 		hard:       time.Now().Add(total),
 	}
-	written, copyErr := io.Copy(file, reader)
+	buffer := mediaCopyBuffers.Get().(*[32 << 10]byte)
+	// The deadline reader requires a buffered copy. Hide File.ReadFrom,
+	// which would otherwise allocate its own buffer for this reader.
+	written, copyErr := io.CopyBuffer(struct{ io.Writer }{file}, reader, buffer[:])
+	mediaCopyBuffers.Put(buffer)
 	if closeErr := file.Close(); copyErr == nil {
 		copyErr = closeErr
 	}
@@ -865,6 +905,8 @@ type uploadDeadlineReader struct {
 	hard       time.Time
 }
 
+var mediaCopyBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
 func (r *uploadDeadlineReader) Read(p []byte) (int, error) {
 	deadline := time.Now().Add(r.idle)
 	if r.hard.Before(deadline) {
@@ -991,6 +1033,14 @@ func (w *downloadDeadlineWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+func (w *downloadDeadlineWriter) ReadFrom(r io.Reader) (int64, error) {
+	buffer := mediaCopyBuffers.Get().(*[32 << 10]byte)
+	defer mediaCopyBuffers.Put(buffer)
+	// Keep each write on the deadline-refreshing path and hide ReadFrom
+	// from io.CopyBuffer to avoid recursing.
+	return io.CopyBuffer(struct{ io.Writer }{w}, r, buffer[:])
+}
+
 func (w *downloadDeadlineWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
@@ -1025,7 +1075,7 @@ func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL string) 
 	if stopped || !current {
 		return
 	}
-	run.mediaGen++
+	run.advanceMediaGen()
 	run.media = ReceivedMedia{
 		Title:             pushed.title,
 		URL:               mediaURL,
@@ -1161,11 +1211,16 @@ func (run *receiverRun) notifyPackets(ip net.IP, byebye bool) [][]byte {
 	return packets
 }
 
-// ssdpNotifyLoop broadcasts ssdp:alive on Start and refreshes it every
-// notifyInterval until the run stops. Stop sends the matching ssdp:byebye after
-// this loop exits.
-func (run *receiverRun) ssdpNotifyLoop() {
+// ssdpNotifyLoop owns the ordered alive and byebye announcements for one run.
+func (run *receiverRun) ssdpNotifyLoop(previous <-chan struct{}) {
 	defer close(run.notifyDone)
+	if previous != nil {
+		<-previous
+	}
+	if run.stopped() {
+		return
+	}
+	defer func() { _ = run.sendSSDPNotify(true) }()
 	_ = run.sendSSDPNotify(false)
 	ticker := time.NewTicker(run.notifyInterval)
 	defer ticker.Stop()
@@ -1410,6 +1465,13 @@ func allowHTTPMethod(w http.ResponseWriter, r *http.Request, method string) bool
 }
 
 func (run *receiverRun) description() []byte {
+	run.descriptionOnce.Do(func() {
+		run.descriptionXML = run.buildDescription()
+	})
+	return run.descriptionXML
+}
+
+func (run *receiverRun) buildDescription() []byte {
 	var services strings.Builder
 	for _, service := range rendererServices {
 		name := strings.TrimPrefix(service.path, "/")
@@ -1634,6 +1696,15 @@ func decodeArguments(inner string) (map[string]string, error) {
 	return args, nil
 }
 
+// advanceMediaGen runs under the command lock. A standalone run has its own
+// sequence. Runs started by a Receiver share a sequence across restarts.
+func (run *receiverRun) advanceMediaGen() {
+	if run.mediaSequence == nil {
+		run.mediaSequence = new(atomic.Uint64)
+	}
+	run.mediaGen = run.mediaSequence.Add(1)
+}
+
 func (run *receiverRun) applyAction(action string, args map[string]string) (response string, changed bool, fault *SOAPFault) {
 	switch action {
 	case "SetAVTransportURI":
@@ -1648,7 +1719,7 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		if uri != "" && !canReceiveURI(uri) {
 			return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
 		}
-		run.mediaGen++
+		run.advanceMediaGen()
 		run.media.URL = uri
 		run.media.Title = metadataTitle(args["CurrentURIMetaData"])
 		run.media.Position = 0
@@ -1671,7 +1742,7 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		}
 		run.transport = "PAUSED_PLAYBACK"
 	case "Stop":
-		run.mediaGen++
+		run.advanceMediaGen()
 		if run.media.URL != "" {
 			run.transport = "STOPPED"
 		}

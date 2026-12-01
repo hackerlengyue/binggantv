@@ -17,10 +17,12 @@ import (
 func TestLibMPVWindowsCandidates(t *testing.T) {
 	dir := t.TempDir()
 	override := filepath.Join(dir, "custom", "libmpv.dll")
+	primary := filepath.Join(dir, "播放器 视频", "mpv-2.dll")
+	t.Setenv("BINGGANTV_LIBMPV", primary)
 	t.Setenv("KANKAN_LIBMPV", override)
 	t.Setenv("MPV_LIBRARY", "")
 	want := []string{
-		override,
+		primary, override,
 		filepath.Join(dir, "bin", "libmpv-2.dll"),
 		filepath.Join(dir, "bin", "mpv-2.dll"),
 		filepath.Join(dir, "libmpv-2.dll"),
@@ -40,6 +42,7 @@ func TestLibMPVWindowsCandidates(t *testing.T) {
 func TestLibMPVWindowsInstallCandidates(t *testing.T) {
 	pf := t.TempDir()
 	home := t.TempDir()
+	t.Setenv("BINGGANTV_LIBMPV", "")
 	t.Setenv("KANKAN_LIBMPV", "")
 	t.Setenv("MPV_LIBRARY", "")
 	t.Setenv("ProgramFiles", pf)
@@ -51,6 +54,8 @@ func TestLibMPVWindowsInstallCandidates(t *testing.T) {
 	want := []string{
 		filepath.Join(pf, "mpv.net", "libmpv-2.dll"),
 		filepath.Join(pf, "mpv", "libmpv-2.dll"),
+		filepath.Join(pf, "mpv.net", "mpv-2.dll"),
+		filepath.Join(pf, "mpv", "mpv-2.dll"),
 	}
 	if got := libMPVDLLCandidates(""); !slices.Equal(got, want) {
 		t.Fatalf("DLL candidates = %q, want %q", got, want)

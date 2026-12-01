@@ -129,44 +129,54 @@ func nativeSubtitleTrackLabel(trk player.BackendTrack) string {
 	return strings.Join(parts, " · ")
 }
 
-// nativeSubtitleBridge adapts a mutable cue slice to the immutable
-// subtitle.LiveCueIndex the render loop reads. The index is rebuilt lazily and
-// only when the cue slice's backing pointer or length changes, so the steady
-// state is a plain O(log N) read that takes no locks.
-//
-// It must be called from one goroutine at a time (the render loop); the cache
-// is rebuilt in place on the calling goroutine.
+// nativeSubtitleBridge caches timing information on the UI thread. Cues are
+// sorted by start time. Translation updates only change their Translated field.
 type nativeSubtitleBridge struct {
 	idx    *subtitle.LiveCueIndex
-	first  *subtitle.Cue // backing pointer of the cached slice; nil when empty
+	first  *subtitle.Cue
 	length int
+	maxEnd []time.Duration // latest end among cues through each index
 }
 
-// ActiveCue returns the cue visible at pos with the subtitle delay applied,
-// together with its index in cues, so the native render branch can read the
-// cue's Translated text and trigger a lazy bilingual translation for exactly
-// the cue the sidecar branch would translate.
-//
-// It picks the most recently started active cue, matching
-// subtitle.CueAtSorted and therefore the sidecar branch's choice. nextChange /
-// hasNext come from the same live index ActiveText uses, so the caller can hold
-// the overlay until the next text change instead of polling.
-//
-// cue is the zero value and idx is -1 when no cue is active; nextChange /
-// hasNext are still filled in so the caller can schedule the appearance of the
-// next cue. cues must be ordered by Start (parsers, sidecar loading and
-// embedded extraction all produce sorted slices); the lookup is O(log N).
+// ActiveCue reports the most recently started active cue and the next instant
+// its identity can change. Even consecutive cues with matching original text
+// can have different translations. Equal starts retain input order.
 func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, pos time.Duration, offsetMs int64) (idx int, cue subtitle.Cue, nextChange time.Duration, hasNext bool, found bool) {
-	idx = -1
-	if index := b.cueIndex(cues); index.Len() > 0 {
-		nextChange, hasNext = index.NextChangeAfter(pos, int(offsetMs))
+	b.bindCues(cues)
+	if len(b.maxEnd) != len(cues) {
+		b.maxEnd = slices.Grow(b.maxEnd, len(cues)-len(b.maxEnd))
+		for i := len(b.maxEnd); i < len(cues); i++ {
+			end := cues[i].End
+			if i > 0 {
+				end = max(end, b.maxEnd[i-1])
+			}
+			b.maxEnd = append(b.maxEnd, end)
+		}
 	}
+	offsetMs = min(max(offsetMs, math.MinInt64/int64(time.Millisecond)), math.MaxInt64/int64(time.Millisecond))
 	t := nativeSubtitleOffsetTime(pos, offsetMs)
-	cueIdx := nativeSubtitleCueIndexAt(cues, t)
-	if cueIdx < 0 {
-		return idx, subtitle.Cue{}, nextChange, hasNext, false
+	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > t })
+	idx = -1
+	if hi < len(cues) {
+		nextChange, hasNext = cues[hi].Start, true
 	}
-	return cueIdx, cues[cueIdx], nextChange, hasNext, true
+	// Stop at the first expired prefix, including on frames in a caption gap.
+	for i := hi - 1; i >= 0 && b.maxEnd[i] > t; i-- {
+		if found && cues[i].Start != cue.Start {
+			break
+		}
+		if t < cues[i].End {
+			idx, cue, found = i, cues[i], true
+		}
+	}
+	if found && (!hasNext || cue.End < nextChange) {
+		nextChange, hasNext = cue.End, true
+	}
+	if hasNext {
+		nextChange = nativeSubtitleOffsetTime(nextChange, -offsetMs)
+		hasNext = nextChange > pos
+	}
+	return
 }
 
 // ActiveText returns the caption text visible at pos with the user's subtitle
@@ -175,7 +185,11 @@ func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, pos time.Duration,
 // repaint there instead of polling; hasNext is false when the text never
 // changes again.
 func (b *nativeSubtitleBridge) ActiveText(cues []subtitle.Cue, pos time.Duration, offsetMs int) (text string, nextChange time.Duration, hasNext bool) {
-	idx := b.cueIndex(cues)
+	b.bindCues(cues)
+	if b.idx == nil {
+		b.idx = subtitle.NewLiveCueIndex(cues)
+	}
+	idx := b.idx
 	if idx.Len() == 0 {
 		return "", 0, false
 	}
@@ -184,71 +198,36 @@ func (b *nativeSubtitleBridge) ActiveText(cues []subtitle.Cue, pos time.Duration
 	return text, nextChange, hasNext
 }
 
-// nativeSubtitleCueIndexAt returns the index of the most recently started cue
-// active at t, or -1. It mirrors subtitle.CueAtSorted so both render branches
-// pick the same cue, and returns an index instead of a pointer so the caller
-// can write back cues[idx].Translated.
-func nativeSubtitleCueIndexAt(cues []subtitle.Cue, t time.Duration) int {
-	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > t })
-	for hi > 0 {
-		start := cues[hi-1].Start
-		lo := hi - 1
-		for lo > 0 && cues[lo-1].Start == start {
-			lo--
-		}
-		for i := lo; i < hi; i++ {
-			if t < cues[i].End {
-				return i
-			}
-		}
-		hi = lo
-	}
-	return -1
-}
-
 // nativeSubtitleOffsetTime applies a millisecond subtitle delay to pos with
 // saturating arithmetic, so a pathological delay cannot wrap around to a
 // negative timeline position.
 func nativeSubtitleOffsetTime(pos time.Duration, offsetMs int64) time.Duration {
-	offset := offsetMs
-	if offset > math.MaxInt64/int64(time.Millisecond) {
-		offset = math.MaxInt64 / int64(time.Millisecond)
-	} else if offset < math.MinInt64/int64(time.Millisecond) {
-		offset = math.MinInt64 / int64(time.Millisecond)
-	}
-	sum := pos + time.Duration(offset)*time.Millisecond
+	sum := pos + time.Duration(offsetMs)*time.Millisecond
 	switch {
-	case offset > 0 && sum < pos:
+	case offsetMs > 0 && sum < pos:
 		return math.MaxInt64
-	case offset < 0 && sum > pos:
+	case offsetMs < 0 && sum > pos:
 		return math.MinInt64
 	}
 	return sum
 }
 
-// cueIndex returns the cached index, rebuilding it when cues now refers to a
-// different backing array or has a different length. In-place cue text edits
-// are not detected; the live translation path only writes Translated, which
-// ActiveText ignores.
-func (b *nativeSubtitleBridge) cueIndex(cues []subtitle.Cue) *subtitle.LiveCueIndex {
+// Extraction appends in-order batches in place or replaces the slice on merge.
+func (b *nativeSubtitleBridge) bindCues(cues []subtitle.Cue) {
 	var first *subtitle.Cue
 	if len(cues) > 0 {
 		first = &cues[0]
 	}
-	if b.idx == nil || b.first != first || b.length != len(cues) {
-		b.idx = subtitle.NewLiveCueIndex(cues)
-		b.first = first
-		b.length = len(cues)
+	if b.first != first || b.length != len(cues) {
+		if b.first != first || len(cues) < b.length {
+			b.maxEnd = b.maxEnd[:0]
+		}
+		b.first, b.length, b.idx = first, len(cues), nil
 	}
-	return b.idx
 }
 
-// Reset drops the cached index so a stopped subtitle track does not stay
-// pinned through the bridge.
 func (b *nativeSubtitleBridge) Reset() {
-	b.idx = nil
-	b.first = nil
-	b.length = 0
+	*b = nativeSubtitleBridge{}
 }
 
 // cueTranslationEnabled reports whether cue-based captions (an external

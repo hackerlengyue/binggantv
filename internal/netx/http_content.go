@@ -17,6 +17,9 @@ const utf8BOM = "\xef\xbb\xbf"
 
 // HTTPMediaType returns the normalized media type, ignoring any parameters.
 func HTTPMediaType(contentType string) string {
+	if !strings.ContainsRune(contentType, ';') {
+		return strings.ToLower(strings.TrimSpace(contentType))
+	}
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		mediaType, _, _ = strings.Cut(contentType, ";")

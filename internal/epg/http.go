@@ -165,6 +165,13 @@ func RedactURL(raw string) string {
 	return cp.String()
 }
 
+func applyEPGHeaders(req *http.Request, headers map[string]string) {
+	source.ApplyHeaders(req, headers, "")
+	if strings.TrimSpace(req.Header.Get("Accept-Encoding")) == "" {
+		req.Header.Set("Accept-Encoding", "gzip, deflate")
+	}
+}
+
 func stripCredentialHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
@@ -987,10 +994,7 @@ func openResponseWithLimits(
 	if err != nil {
 		return nil, errors.New("invalid EPG HTTP request")
 	}
-	source.ApplyHeaders(req, headers, "")
-	if strings.TrimSpace(req.Header.Get("Accept-Encoding")) == "" {
-		req.Header.Set("Accept-Encoding", "gzip, deflate")
-	}
+	applyEPGHeaders(req, headers)
 	// A public EPG origin may not pivot this fetch onto an internal destination, neither
 	// through a redirect nor through a DNS answer that resolves to loopback, RFC1918 or a
 	// cloud metadata address. A restricted origin (a user-typed LAN or loopback guide URL)

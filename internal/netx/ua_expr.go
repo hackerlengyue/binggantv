@@ -260,6 +260,9 @@ func HasUAExpressionSyntax(raw string) bool {
 	if strings.Contains(raw, "RANDOM") || strings.Contains(raw, "SHUFFLE") {
 		return true
 	}
+	if !strings.ContainsAny(raw, "[{|") {
+		return false
+	}
 	escaped, inBracket := false, false
 	var bodyLen int
 	var metadata, operatorInBracket bool

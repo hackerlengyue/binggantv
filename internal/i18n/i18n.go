@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"unicode/utf16"
 )
 
 // Lang identifies a supported UI display language.
@@ -117,18 +118,42 @@ func RuntimeSystemLocale() string {
 	return ""
 }
 
-// langFromLocaleToken maps one normalized POSIX/BCP-47 token ("zh_hant_tw", "ja_jp", ...) to a Lang.
-func langFromLocaleToken(norm string) (Lang, bool) {
-	if norm == "c" || norm == "posix" {
-		return LangZhHans, true
+// cutLocaleSubtag accepts POSIX underscores and BCP-47 hyphens.
+func cutLocaleSubtag(tag string) (head, tail string) {
+	for i := 0; i < len(tag); i++ {
+		if tag[i] == '_' || tag[i] == '-' {
+			return tag[:i], tag[i+1:]
+		}
 	}
-	base, rest, _ := strings.Cut(norm, "_")
-	switch base {
+	return tag, ""
+}
+
+// parseLocaleToken resolves the primary language and, for Chinese, its opt-in
+// script and region. Extension subtags have no effect on the result.
+func parseLocaleToken(token string) (Lang, bool) {
+	if suffix := strings.IndexAny(token, ".@"); suffix >= 0 {
+		token = token[:suffix]
+	}
+	base, rest := cutLocaleSubtag(token)
+	switch strings.ToLower(base) {
+	case "c", "posix":
+		if len(base) == len(token) {
+			return LangZhHans, true
+		}
 	case "zh":
+		first, tail := cutLocaleSubtag(rest)
 		switch {
-		case rest == "hk" || strings.HasPrefix(rest, "hk_") || strings.HasPrefix(rest, "hant_hk"):
+		case first == "", strings.EqualFold(first, "cn"), strings.EqualFold(first, "chs"), strings.EqualFold(first, "hans"):
+			return LangZhHans, true
+		case strings.EqualFold(first, "hant"):
+			region, _ := cutLocaleSubtag(tail)
+			if strings.EqualFold(region, "hk") {
+				return LangZhHK, true
+			}
+			return LangZhHant, true
+		case strings.EqualFold(first, "hk"):
 			return LangZhHK, true
-		case rest == "tw" || rest == "mo" || strings.HasPrefix(rest, "hant") || strings.Contains(rest, "hant"):
+		case strings.EqualFold(first, "tw"), strings.EqualFold(first, "mo"), strings.EqualFold(first, "cht"):
 			return LangZhHant, true
 		default:
 			return LangZhHans, true
@@ -167,35 +192,7 @@ func localeTokenSeparator(b byte) bool {
 	return false
 }
 
-// localeTokenNeedsNormalization reports whether a locale token contains an ASCII uppercase
-// letter or a BCP-47 hyphen, the only cases that require allocating a normalized copy.
-func localeTokenNeedsNormalization(token string) bool {
-	for i := 0; i < len(token); i++ {
-		if c := token[i]; c == '-' || (c >= 'A' && c <= 'Z') {
-			return true
-		}
-	}
-	return false
-}
-
-// parseLocaleToken parses one locale token ("zh_cn.utf-8", "zh-Hant-TW", "c"). The common
-// lowercase underscore form is handled without allocating a lowercased/normalized copy.
-func parseLocaleToken(token string) (Lang, bool) {
-	// Strip encoding/modifier suffixes such as ".utf-8" or "@euro".
-	if suffix := strings.IndexAny(token, ".@"); suffix >= 0 {
-		token = token[:suffix]
-	}
-	if token == "" {
-		return "", false
-	}
-	if !localeTokenNeedsNormalization(token) {
-		return langFromLocaleToken(token)
-	}
-	return langFromLocaleToken(strings.ReplaceAll(strings.ToLower(token), "-", "_"))
-}
-
-// parseLocaleLang parses a POSIX/BCP-47 locale value. It scans tokens in place instead of
-// building a FieldsFunc slice, so single-token values like "zh_CN.UTF-8" allocate nothing.
+// parseLocaleLang resolves the first recognized candidate in a POSIX or BCP-47 locale value.
 func parseLocaleLang(raw string) (Lang, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -231,10 +228,14 @@ var settingAliases = map[string]Lang{
 // settingLookup indexes every accepted setting spelling so resolving a language is one map
 // lookup instead of a linear scan over every language with strings.EqualFold.
 var settingLookup map[string]Lang
+var translators map[Lang]func(string) string
 
 func init() {
 	lookup := make(map[string]Lang, len(supportedLanguages)*4+len(settingAliases))
+	translators = make(map[Lang]func(string) string, len(supportedLanguages))
 	for _, opt := range supportedLanguages {
+		lang := opt.Code
+		translators[lang] = func(zhHans string) string { return TForLang(lang, zhHans) }
 		for _, key := range [...]string{opt.SettingValue, opt.NativeName, string(opt.Code), strings.ToLower(opt.EnglishName)} {
 			if key == "" {
 				continue
@@ -253,7 +254,7 @@ func init() {
 // langFromSetting matches a picker value, native name, English name or locale tag.
 func langFromSetting(setting string) (Lang, bool) {
 	s := strings.TrimSpace(setting)
-	if s == "" {
+	if s == "" || s == FollowSystem {
 		return "", false
 	}
 	if lang, ok := settingLookup[s]; ok {
@@ -268,6 +269,27 @@ func langFromSetting(setting string) (Lang, bool) {
 	return parseLocaleLang(s)
 }
 
+// parseUTF16MultiSZ decodes a Windows double-null-terminated UTF-16 string list
+// (such as the buffer returned by GetUserPreferredUILanguages) into a comma-separated
+// list of trimmed BCP-47 locale tags.
+func parseUTF16MultiSZ(buf []uint16) string {
+	var out []string
+	for i := 0; i < len(buf); {
+		if buf[i] == 0 {
+			break
+		}
+		start := i
+		for i < len(buf) && buf[i] != 0 {
+			i++
+		}
+		if tag := strings.TrimSpace(string(utf16.Decode(buf[start:i]))); tag != "" {
+			out = append(out, tag)
+		}
+		i++
+	}
+	return strings.Join(out, ",")
+}
+
 // envLocaleMemoEntry memoizes one environment -> Lang resolution. consultedSystem records
 // whether the desktop locale was consulted, so an env-derived result never masks a later
 // platform query (and tests that override detectSystemLocale always miss the cache).
@@ -276,6 +298,8 @@ type envLocaleMemoEntry struct {
 	system                          string
 	consultedSystem                 bool
 	preferPlatform                  bool
+	systemResolved                  bool
+	lcAllOverrides                  bool
 	lang                            Lang
 }
 
@@ -294,33 +318,41 @@ func resolveEnvironmentLanguage() Lang {
 		return ov.lang
 	}
 
-	lcAll := strings.TrimSpace(os.Getenv("LC_ALL"))
-	lcMsg := strings.TrimSpace(os.Getenv("LC_MESSAGES"))
-	language := strings.TrimSpace(os.Getenv("LANGUAGE"))
-	langEnv := strings.TrimSpace(os.Getenv("LANG"))
-
-	if preferPlatformLocaleBeforeEnv != nil && preferPlatformLocaleBeforeEnv() {
+	preferPlatform := preferPlatformLocaleBeforeEnv != nil && preferPlatformLocaleBeforeEnv()
+	cached := envLocaleMemo.Load()
+	if preferPlatform {
 		system := ""
 		if detectSystemLocale != nil {
 			system = detectSystemLocale()
 		}
-		if cached := envLocaleMemo.Load(); cached != nil && cached.preferPlatform && cached.consultedSystem &&
+		if cached != nil && cached.preferPlatform && cached.consultedSystem &&
+			cached.systemResolved && cached.system == system {
+			return cached.lang
+		}
+		if resolved, ok := parseLocaleLang(system); ok {
+			envLocaleMemo.Store(&envLocaleMemoEntry{
+				system: system, consultedSystem: true, preferPlatform: true,
+				systemResolved: true, lang: resolved,
+			})
+			return resolved
+		}
+		lcAll := strings.TrimSpace(os.Getenv("LC_ALL"))
+		lcMsg := strings.TrimSpace(os.Getenv("LC_MESSAGES"))
+		language := strings.TrimSpace(os.Getenv("LANGUAGE"))
+		langEnv := strings.TrimSpace(os.Getenv("LANG"))
+		if cached != nil && cached.preferPlatform && cached.consultedSystem && !cached.systemResolved &&
 			cached.system == system && cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
 			cached.language == language && cached.langEnv == langEnv {
 			return cached.lang
 		}
 		lang := LangZhHans
-		if resolved, ok := parseLocaleLang(system); ok {
-			lang = resolved
-		} else {
-			for _, val := range [...]string{lcAll, lcMsg, language, langEnv} {
-				if val == "" {
-					continue
-				}
-				if resolved, ok := parseLocaleLang(val); ok {
-					lang = resolved
-					break
-				}
+		for _, val := range [...]string{lcAll, lcMsg, language, langEnv} {
+			if val == "" {
+				continue
+			}
+			if resolved, ok := parseLocaleLang(val); ok {
+				lang = resolved
+				break
 			}
 		}
 		envLocaleMemo.Store(&envLocaleMemoEntry{
@@ -330,12 +362,30 @@ func resolveEnvironmentLanguage() Lang {
 		return lang
 	}
 
-	if cached := envLocaleMemo.Load(); cached != nil && !cached.preferPlatform && !cached.consultedSystem &&
+	lcAll := strings.TrimSpace(os.Getenv("LC_ALL"))
+	if lcAll != "" {
+		if cached != nil && !cached.preferPlatform && cached.lcAll == lcAll {
+			if cached.lcAllOverrides {
+				return cached.lang
+			}
+		} else if lang, ok := parseLocaleLang(lcAll); ok {
+			// LC_ALL wins on POSIX. Skip reading lower-priority variables on
+			// every translation when this override resolves to a language.
+			envLocaleMemo.Store(&envLocaleMemoEntry{lcAll: lcAll, lcAllOverrides: true, lang: lang})
+			return lang
+		}
+	}
+
+	lcMsg := strings.TrimSpace(os.Getenv("LC_MESSAGES"))
+	language := strings.TrimSpace(os.Getenv("LANGUAGE"))
+	langEnv := strings.TrimSpace(os.Getenv("LANG"))
+
+	if cached != nil && !cached.preferPlatform && !cached.consultedSystem &&
 		cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
 		cached.language == language && cached.langEnv == langEnv {
 		return cached.lang
 	}
-	for _, val := range [...]string{lcAll, lcMsg, language, langEnv} {
+	for _, val := range [...]string{lcMsg, language, langEnv} {
 		if val == "" {
 			continue
 		}
@@ -351,7 +401,7 @@ func resolveEnvironmentLanguage() Lang {
 	if detectSystemLocale != nil {
 		system = detectSystemLocale()
 	}
-	if cached := envLocaleMemo.Load(); cached != nil && !cached.preferPlatform && cached.consultedSystem &&
+	if cached != nil && !cached.preferPlatform && cached.consultedSystem &&
 		cached.lcAll == lcAll && cached.lcMsg == lcMsg &&
 		cached.language == language && cached.langEnv == langEnv && cached.system == system {
 		return cached.lang
@@ -393,8 +443,7 @@ func TForLang(lang Lang, zhHans string) string {
 // Translator resolves setting once and returns a closure translating with that language, so
 // per-frame UI code does not re-resolve the setting for every string it renders.
 func Translator(setting string) func(string) string {
-	lang := ResolveLanguage(setting)
-	return func(zhHans string) string { return TForLang(lang, zhHans) }
+	return translators[ResolveLanguage(setting)]
 }
 
 // T translates a zh-Hans UI phrase into the requested language. Non-English

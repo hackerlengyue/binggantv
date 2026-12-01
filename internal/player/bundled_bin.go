@@ -33,13 +33,10 @@ func FindBundledBinary(name string) string {
 		return ""
 	}
 	exe, err := bundledExecutablePathFn()
-	if err != nil || strings.TrimSpace(exe) == "" {
+	if err != nil || !filepath.IsAbs(exe) {
 		return ""
 	}
 	exeDir := filepath.Dir(exe)
-	if exeDir == "" || exeDir == "." {
-		return ""
-	}
 	fileName := name
 	if bundledBinaryGOOS == "windows" && !strings.HasSuffix(strings.ToLower(fileName), ".exe") {
 		fileName += ".exe"
@@ -58,7 +55,7 @@ func FindBundledBinary(name string) string {
 		)
 	}
 	for _, candidate := range candidates {
-		if info, err := os.Stat(candidate); err == nil && (info == nil || !info.IsDir()) {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 			return filepath.Clean(candidate)
 		}
 	}
@@ -74,5 +71,5 @@ func validBundledBinaryName(name string) bool {
 	if strings.ContainsAny(name, `/\`) {
 		return false
 	}
-	return filepath.Base(name) == name
+	return filepath.Base(name) == name && (bundledBinaryGOOS != "windows" || !strings.ContainsAny(name, `:<>"|?*`))
 }

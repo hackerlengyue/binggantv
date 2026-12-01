@@ -16,9 +16,10 @@ var externalLookPath = winproc.LookPathEXE
 
 func configureExternalCommand(cmd *exec.Cmd) {
 	// Console builds of mpv still create a video window. SW_HIDE can hide it.
-	if strings.EqualFold(filepath.Base(cmd.Path), "mpv.exe") {
-		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
 }
 
 func readWindowsExternalRegistryPaths(kind ExternalPlayerKind) []string {

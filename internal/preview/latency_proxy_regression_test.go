@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -13,67 +14,81 @@ import (
 // servePreviewSOCKSOneShot accepts SOCKS5 connections on listener, reports the
 // address each client asked it to reach, and refuses every request so no real
 // traffic leaves the host.
-func servePreviewSOCKSOneShot(listener net.Listener, dials chan<- string) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
+func servePreviewSOCKSOneShot(t *testing.T, listener net.Listener) chan string {
+	t.Helper()
+	dials := make(chan string, 8)
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		_ = listener.Close()
+		workers.Wait()
+	})
+	workers.Go(func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			workers.Go(func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				var greeting [2]byte
+				if _, err := io.ReadFull(conn, greeting[:]); err != nil || greeting[0] != 0x05 {
+					return
+				}
+				methods := make([]byte, greeting[1])
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+					return
+				}
+				var head [4]byte
+				if _, err := io.ReadFull(conn, head[:]); err != nil {
+					return
+				}
+				var target string
+				switch head[3] {
+				case 0x01:
+					var ip [4]byte
+					if _, err := io.ReadFull(conn, ip[:]); err != nil {
+						return
+					}
+					target = net.IP(ip[:]).String()
+				case 0x03:
+					var length [1]byte
+					if _, err := io.ReadFull(conn, length[:]); err != nil {
+						return
+					}
+					name := make([]byte, length[0])
+					if _, err := io.ReadFull(conn, name); err != nil {
+						return
+					}
+					target = string(name)
+				case 0x04:
+					var ip [16]byte
+					if _, err := io.ReadFull(conn, ip[:]); err != nil {
+						return
+					}
+					target = net.IP(ip[:]).String()
+				default:
+					return
+				}
+				var portBytes [2]byte
+				if _, err := io.ReadFull(conn, portBytes[:]); err != nil {
+					return
+				}
+				target = net.JoinHostPort(target, strconv.Itoa(int(portBytes[0])<<8|int(portBytes[1])))
+				select {
+				case dials <- target:
+				case <-t.Context().Done():
+					return
+				}
+				// Refuse the connection so the probe terminates immediately.
+				_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			})
 		}
-		go func(conn net.Conn) {
-			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			var greeting [2]byte
-			if _, err := io.ReadFull(conn, greeting[:]); err != nil || greeting[0] != 0x05 {
-				return
-			}
-			methods := make([]byte, greeting[1])
-			if _, err := io.ReadFull(conn, methods); err != nil {
-				return
-			}
-			if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
-				return
-			}
-			var head [4]byte
-			if _, err := io.ReadFull(conn, head[:]); err != nil {
-				return
-			}
-			var target string
-			switch head[3] {
-			case 0x01:
-				var ip [4]byte
-				if _, err := io.ReadFull(conn, ip[:]); err != nil {
-					return
-				}
-				target = net.IP(ip[:]).String()
-			case 0x03:
-				var length [1]byte
-				if _, err := io.ReadFull(conn, length[:]); err != nil {
-					return
-				}
-				name := make([]byte, length[0])
-				if _, err := io.ReadFull(conn, name); err != nil {
-					return
-				}
-				target = string(name)
-			case 0x04:
-				var ip [16]byte
-				if _, err := io.ReadFull(conn, ip[:]); err != nil {
-					return
-				}
-				target = net.IP(ip[:]).String()
-			default:
-				return
-			}
-			var portBytes [2]byte
-			if _, err := io.ReadFull(conn, portBytes[:]); err != nil {
-				return
-			}
-			target = net.JoinHostPort(target, strconv.Itoa(int(portBytes[0])<<8|int(portBytes[1])))
-			dials <- target
-			// Refuse the connection so the probe terminates immediately.
-			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		}(conn)
-	}
+	})
+	return dials
 }
 
 // startPreviewSOCKSRecorder starts the fake SOCKS5 server on an ephemeral port
@@ -84,10 +99,7 @@ func startPreviewSOCKSRecorder(t *testing.T) (net.Listener, chan string) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	t.Cleanup(func() { _ = listener.Close() })
-	dials := make(chan string, 8)
-	go servePreviewSOCKSOneShot(listener, dials)
-	return listener, dials
+	return listener, servePreviewSOCKSOneShot(t, listener)
 }
 
 // TestProbeStreamLatencyDefaultsPortlessSOCKS5Proxy is the BUG-171 regression: a
@@ -102,9 +114,7 @@ func TestProbeStreamLatencyDefaultsPortlessSOCKS5Proxy(t *testing.T) {
 			if err != nil {
 				t.Skipf("cannot bind the SOCKS default port 1080: %v", err)
 			}
-			t.Cleanup(func() { _ = listener.Close() })
-			dials := make(chan string, 4)
-			go servePreviewSOCKSOneShot(listener, dials)
+			dials := servePreviewSOCKSOneShot(t, listener)
 
 			proxyURL, err := url.Parse(scheme + "://127.0.0.1")
 			if err != nil {

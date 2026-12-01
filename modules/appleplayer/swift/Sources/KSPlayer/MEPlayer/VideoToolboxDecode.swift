@@ -40,8 +40,10 @@ class VideoToolboxDecode: DecodeProtocol {
         guard let corePacket = packet.corePacket?.pointee, let data = corePacket.data else { return }
         let isKeyFrame = packet.isKeyFrame
         do {
-            let (isShutDown, recoveryError) = stateLock.withLock { (self.isShutDown, pendingError) }
-            guard !isShutDown else { return }
+            let (liveSession, generation, recoveryError) = stateLock.withLock {
+                (isShutDown ? nil : session, self.generation, pendingError)
+            }
+            guard let session = liveSession else { return }
             if let recoveryError {
                 // The replacement decoder has no reference pictures. Hand
                 // recovery to the track when it has a keyframe to retry.
@@ -49,10 +51,6 @@ class VideoToolboxDecode: DecodeProtocol {
                 throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: recoveryError)
             }
 
-            // Copy the reference out under the lock: the local strong reference keeps the
-            // session alive even if `shutdown()` nils out `self.session` right after.
-            let (liveSession, generation) = stateLock.withLock { (self.isShutDown ? nil : self.session, self.generation) }
-            guard let session = liveSession else { return }
             let sampleBuffer = try session.formatDescription.getSampleBuffer(isConvertNALSize: session.assetTrack.isConvertNALSize, data: data, size: Int(corePacket.size))
             let fps = session.assetTrack.nominalFrameRate
             let isDovi = session.assetTrack.dovi != nil
@@ -118,6 +116,15 @@ class VideoToolboxDecode: DecodeProtocol {
         }
     }
 
+    // Called under the track's decoder lock before submitting the new packet.
+    func retireIfFormatChanged(packet: Packet) -> Bool {
+        guard let core = packet.corePacket, let session = stateLock.withLock({ self.session }),
+              session.configurationChanged(in: core) else { return false }
+        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
+        shutdown()
+        return true
+    }
+
     func doFlushCodec() {
         let session = stateLock.withLock {
             guard !isShutDown else { return nil as DecompressionSession? }
@@ -162,13 +169,22 @@ class VideoToolboxDecode: DecodeProtocol {
 class DecompressionSession {
     fileprivate let formatDescription: CMFormatDescription
     fileprivate let decompressionSession: VTDecompressionSession
-    fileprivate var assetTrack: FFmpegAssetTrack
+    fileprivate let assetTrack: FFmpegAssetTrack
+    private let nalLengthSize: Int
+    private let parameterSets: [Data]
     init?(assetTrack: FFmpegAssetTrack, options: KSOptions) {
         self.assetTrack = assetTrack
         guard let pixelFormatType = assetTrack.pixelFormatType, let formatDescription = assetTrack.formatDescription else {
             return nil
         }
         self.formatDescription = formatDescription
+        if formatDescription.mediaSubType == .h264 || formatDescription.mediaSubType == .hevc {
+            nalLengthSize = assetTrack.isConvertNALSize ? 3 : formatDescription.nalUnitHeaderLength ?? 0
+            parameterSets = Array(formatDescription.parameterSets)
+        } else {
+            nalLengthSize = 0
+            parameterSets = []
+        }
         #if os(macOS)
         VTRegisterProfessionalVideoWorkflowVideoDecoders()
         if #available(macOS 11.0, *) {
@@ -203,6 +219,34 @@ class DecompressionSession {
                                  value: pixelTransferProperties as CFDictionary)
         }
         self.decompressionSession = decompressionSession
+    }
+
+    fileprivate func configurationChanged(in packet: UnsafeMutablePointer<AVPacket>) -> Bool {
+        var extraSize = 0
+        if av_packet_get_side_data(packet, AV_PKT_DATA_NEW_EXTRADATA, &extraSize) != nil, extraSize > 0 {
+            return true
+        }
+        guard (1 ... 4).contains(nalLengthSize), let data = packet.pointee.data else { return false }
+        let size = Int(packet.pointee.size)
+        let hevc = formatDescription.mediaSubType == .hevc
+        var offset = 0
+        while size - offset >= nalLengthSize {
+            var length = 0
+            for _ in 0 ..< nalLengthSize {
+                length = (length << 8) | Int(data[offset])
+                offset += 1
+            }
+            guard length > 0, length <= size - offset else { break }
+            let type = hevc ? (data[offset] >> 1) & 0x3f : data[offset] & 0x1f
+            if hevc ? (32 ... 34).contains(type) : (7 ... 8).contains(type) {
+                let nal = UnsafeBufferPointer(start: data + offset, count: length)
+                if !parameterSets.contains(where: { $0.elementsEqual(nal) }) {
+                    return true
+                }
+            }
+            offset += length
+        }
+        return false
     }
 }
 #endif

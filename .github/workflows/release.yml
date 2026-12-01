@@ -249,11 +249,14 @@ jobs:
           "FFMPEG_BIN=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "FFPROBE_BIN=$ffprobe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Test Windows-specific packages
+      - name: Vet and test on Windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          go test -count=1 ./internal/epg/... ./internal/dlna/... ./internal/subtitle/... ./internal/winproc/... ./internal/store/... ./internal/player/mpvbackend/...
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit code $LASTEXITCODE" }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
         env:
           CGO_ENABLED: '0'
 

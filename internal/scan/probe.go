@@ -15,9 +15,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"github.com/MoeForge/moego/ojson"
+
 	"binggantv/internal/netx"
 	"binggantv/internal/source"
 	"binggantv/internal/winproc"
@@ -165,17 +168,6 @@ func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent strin
 	if err != nil {
 		return meta, &ConfigurationError{Reason: ConfigurationReasonInvalidURL, Detail: err.Error(), Err: err}
 	}
-	ctx, cancel := withProbeDeadline(ctx)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return meta, &ProbeError{Reason: ProbeReasonRequestFailed, Detail: err.Error(), Err: err}
-	}
-	source.ApplyHeaders(req, headers, userAgent)
-	addedRange := req.Header.Get("Range") == ""
-	if addedRange {
-		req.Header.Set("Range", "bytes=0-65535")
-	}
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -189,6 +181,22 @@ func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent strin
 	// passes an already-guarded client and skips this.
 	if !source.IsRestrictedDialGuarded(base) && source.IsRestrictedDialGuarded(client) {
 		defer client.CloseIdleConnections()
+	}
+	return httpProbeWithClient(ctx, client, rawURL, userAgent, headers)
+}
+
+// httpProbeWithClient uses a client with the redirect and dial policies already installed.
+func httpProbeWithClient(ctx context.Context, client *http.Client, rawURL, userAgent string, headers map[string]string) (meta ProbeMetadata, err error) {
+	ctx, cancel := withProbeDeadline(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return meta, &ProbeError{Reason: ProbeReasonRequestFailed, Detail: err.Error(), Err: err}
+	}
+	source.ApplyHeaders(req, headers, userAgent)
+	addedRange := req.Header.Get("Range") == ""
+	if addedRange {
+		req.Header.Set("Range", "bytes=0-65535")
 	}
 	started := time.Now()
 	defer func() { meta.Latency = time.Since(started) }()
@@ -225,6 +233,10 @@ func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent strin
 	}
 }
 
+var httpProbeSamplePool = sync.Pool{
+	New: func() any { return new([maxHTTPProbeBytes]byte) },
+}
+
 func checkHTTPMedia(body io.Reader, contentType string) error {
 	mediaType := netx.HTTPMediaType(contentType)
 	if netx.IsHTMLMediaType(mediaType) {
@@ -234,13 +246,14 @@ func checkHTTPMedia(body io.Reader, contentType string) error {
 		mediaType == "application/vnd.apple.mpegurl" || mediaType == "application/x-mpegurl"
 
 	const bom = "\xef\xbb\xbf"
-	var sample [maxHTTPProbeBytes]byte
+	sample := httpProbeSamplePool.Get().(*[maxHTTPProbeBytes]byte)
+	defer httpProbeSamplePool.Put(sample)
 	for size := 0; size < len(sample); {
 		n, readErr := body.Read(sample[size:])
 		size += n
 		data := sample[:size]
-		prefix := bytes.TrimSpace(data[:min(size, 512)])
-		prefix = bytes.TrimSpace(bytes.TrimPrefix(prefix, []byte(bom)))
+		prefix := bytes.TrimLeftFunc(data[:min(size, 512)], unicode.IsSpace)
+		prefix = bytes.TrimLeftFunc(bytes.TrimPrefix(prefix, []byte(bom)), unicode.IsSpace)
 		if netx.LooksLikeHTML(data[:min(size, netx.HTTPHTMLSampleSize)]) || isJSONText(prefix) {
 			return errUnsupportedContent
 		}
@@ -279,7 +292,7 @@ func isJSONText(prefix []byte) bool {
 }
 
 func looksLikeMedia(data, prefix []byte, last bool) bool {
-	if isEXTM3U(prefix) ||
+	if netx.HasExtendedM3UHeader(prefix, last) ||
 		isFLVHeader(data) ||
 		bytes.HasPrefix(data, []byte("\x1a\x45\xdf\xa3")) || // EBML (MKV/WebM)
 		(len(data) >= 5 && bytes.HasPrefix(data, []byte("OggS")) && data[4] == 0x00) ||
@@ -303,17 +316,6 @@ func looksLikeMedia(data, prefix []byte, last bool) bool {
 	// adaptation_field_control (01/10/11) and non-text binary content (never plain "G").
 	return last && len(data) >= 4 && len(data) <= 204 && data[0] == 0x47 && (data[3]&0x30) != 0 &&
 		http.DetectContentType(data) == "application/octet-stream"
-}
-
-func isEXTM3U(prefix []byte) bool {
-	if !bytes.HasPrefix(prefix, []byte("#EXTM3U")) {
-		return false
-	}
-	if len(prefix) == len("#EXTM3U") {
-		return true
-	}
-	b := prefix[len("#EXTM3U")]
-	return b == '\n' || b == '\r' || b == ' ' || b == '\t'
 }
 
 func isFLVHeader(data []byte) bool {

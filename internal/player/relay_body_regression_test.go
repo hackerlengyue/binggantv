@@ -9,7 +9,235 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"binggantv/internal/testmedia"
 )
+
+func TestRelayRangeFallbackOnlyRetriesOpenEndedZeroRange(t *testing.T) {
+	for _, tc := range []struct {
+		rangeHeader string
+		wantStatus  int
+		wantBody    string
+	}{
+		{"bytes=0-", http.StatusOK, "live transport stream"},
+		{"bytes=0-15", http.StatusRequestedRangeNotSatisfiable, ""},
+		{"bytes=0-15,32-47", http.StatusRequestedRangeNotSatisfiable, ""},
+	} {
+		t.Run(tc.rangeHeader, func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					w.Header().Set("Content-Range", "bytes */0")
+					w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				w.Header().Set("Content-Type", "video/mp2t")
+				_, _ = io.WriteString(w, "live transport stream")
+			}))
+			defer origin.Close()
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{URL: origin.URL + "/media.ts"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", tc.rangeHeader)
+			client := &http.Client{Timeout: 3 * time.Second}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != tc.wantStatus || string(body) != tc.wantBody {
+				t.Fatalf("got HTTP %d body %q, error %v; want HTTP %d body %q", resp.StatusCode, body, err, tc.wantStatus, tc.wantBody)
+			}
+			if tc.wantStatus == http.StatusRequestedRangeNotSatisfiable && resp.Header.Get("Content-Range") != "bytes */0" {
+				t.Fatalf("missing unsatisfiable Content-Range: %v", resp.Header)
+			}
+		})
+	}
+}
+
+func TestRelayForwardsSniffedPrefixBeforeReusingBuffer(t *testing.T) {
+	body := strings.Repeat("prefix", 128) + strings.Repeat("media", 20<<10)
+	client := &http.Client{Transport: round28ProbeTransport(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"video/mp2t"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})}
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	session, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{URL: "http://127.0.0.1/segment.ts", HTTPClient: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	relay.handleProxy(w, httptest.NewRequest(http.MethodGet, session.LocalURL, nil))
+	if w.Code != http.StatusOK || w.Body.String() != body {
+		t.Fatalf("got HTTP %d with %d bytes, want HTTP 200 and all %d original bytes", w.Code, w.Body.Len(), len(body))
+	}
+}
+
+func TestRelayRangedExtensionlessVariant(t *testing.T) {
+	const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant\n"
+	const media = "#EXTM3U\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"part.mp4\",BYTERANGE=\"4@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:4@4\npart.mp4\n"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		switch r.URL.Path {
+		case "/master.m3u8":
+			_, _ = io.WriteString(w, master)
+		case "/variant":
+			http.ServeContent(w, r, "variant", time.Time{}, strings.NewReader(media))
+		case "/part.mp4":
+			http.ServeContent(w, r, "part.mp4", time.Time{}, strings.NewReader("initdata"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer origin.Close()
+	for _, mode := range []string{"child", "preselected", "probed entry"} {
+		t.Run(mode, func(t *testing.T) {
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			start := relay.StartHTTPProxySession
+			opts := StreamOptions{URL: origin.URL + "/master.m3u8", HLSPreselect: mode == "preselected"}
+			if mode == "probed entry" {
+				start = relay.StartSession
+				opts.URL = origin.URL + "/variant"
+			}
+			sess, err := start(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			variant := sess.LocalURL
+			if mode == "child" {
+				_, body := nativeProxyGet(t, origin.Client(), variant)
+				variant = nativeProxyPlaylistURI(t, string(body), variant)
+			}
+			head, err := origin.Client().Head(variant)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head.Body.Close()
+			if head.Header.Get("Content-Type") != "application/vnd.apple.mpegurl" || head.ContentLength != -1 || head.Header.Get("Accept-Ranges") != "" {
+				t.Errorf("HEAD exposed the origin manifest's metadata: %v", head.Header)
+			}
+			getRange := func(target, byteRange string) (int, string) {
+				t.Helper()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Range", byteRange)
+				resp, err := origin.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				data, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resp.StatusCode, string(data)
+			}
+			status, body := getRange(variant, "bytes=0-1")
+			if status != http.StatusOK || !strings.Contains(body, "#EXT-X-DISCONTINUITY") || strings.Count(body, "/proxy/") != 2 {
+				t.Fatalf("variant = HTTP %d %q", status, body)
+			}
+			part := nativeProxyPlaylistURI(t, body, variant)
+			for _, tc := range []struct{ byteRange, want string }{{"bytes=0-3", "init"}, {"bytes=4-7", "data"}} {
+				if status, got := getRange(part, tc.byteRange); status != http.StatusPartialContent || got != tc.want {
+					t.Errorf("%s = HTTP %d %q, want 206 %q", tc.byteRange, status, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestRelayConditionalMediaRange(t *testing.T) {
+	const etag = `"version-2"`
+	const body = "second version of segment"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", etag)
+		http.ServeContent(w, r, "part.m4s", time.Time{}, strings.NewReader(body))
+	}))
+	defer origin.Close()
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	session, err := relay.StartNativeProxySession(t.Context(), StreamOptions{URL: origin.URL + "/part.m4s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		ifRange string
+		status  int
+		want    string
+	}{
+		{etag, http.StatusPartialContent, body[7:]},
+		{`"version-1"`, http.StatusOK, body},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, session.LocalURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Range", "bytes=7-")
+		req.Header.Set("If-Range", tc.ifRange)
+		resp, err := origin.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != tc.status || string(got) != tc.want || resp.Header.Get("ETag") != etag {
+			t.Errorf("If-Range %s: HTTP %d, ETag %q, body %q, error %v", tc.ifRange, resp.StatusCode, resp.Header.Get("ETag"), got, err)
+		}
+	}
+}
+
+func TestRelayHEADMatchesDecodedGET(t *testing.T) {
+	for _, tc := range []struct{ file, contentType, payload string }{
+		{"live.m3u8", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:1,\npart.ts\n"},
+		{"part.ts", "video/mp2t", "raw media payload"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			wire := testmedia.GzipPayload(t, []byte(tc.payload), 0, "")
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Encoding", "GZip")
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Header().Set("Content-Length", fmt.Sprint(len(wire)))
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(wire)
+				}
+			}))
+			defer origin.Close()
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			session, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{URL: origin.URL + "/" + tc.file})
+			if err != nil {
+				t.Fatal(err)
+			}
+			get, body := nativeProxyGet(t, origin.Client(), session.LocalURL)
+			if get.Uncompressed || get.Header.Get("Content-Encoding") != "" || len(body) == 0 {
+				t.Fatalf("GET returned encoded media: headers %v, bytes %d", get.Header, len(body))
+			}
+			head, err := origin.Client().Head(session.LocalURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head.Body.Close()
+			if head.Header.Get("Content-Encoding") != "" || head.ContentLength != -1 || head.Header.Get("Content-Type") != get.Header.Get("Content-Type") {
+				t.Fatalf("HEAD describes the compressed upstream: %v", head.Header)
+			}
+		})
+	}
+}
 
 func TestRelayUpstreamBodyIdleTimeout(t *testing.T) {
 	for _, tc := range []struct {

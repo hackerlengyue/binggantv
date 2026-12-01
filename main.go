@@ -15,10 +15,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
@@ -986,18 +988,6 @@ type quickPlayRecord struct {
 	LastPlayedAt time.Time `json:"lastPlayedAt,omitempty"`
 }
 
-// quickPlayFingerprint identifies one playback target for history deduplication
-// (APTV Ch. 3.5): the URL normalized to scheme/host/path/sorted query plus the
-// effective request headers and proxy routes, never the user-facing name.
-func quickPlayFingerprint(rawURL, headers, httpProxy, socks5Proxy string) string {
-	return strings.Join([]string{
-		normalizeQuickPlayURL(rawURL),
-		strings.TrimSpace(headers),
-		strings.TrimSpace(httpProxy),
-		strings.TrimSpace(socks5Proxy),
-	}, "\x00")
-}
-
 // normalizeQuickPlayURL lowercases the scheme and host, drops default ports and
 // fragments, and sorts the query, so cosmetic URL variants dedupe to one record.
 func normalizeQuickPlayURL(raw string) string {
@@ -1026,6 +1016,10 @@ func normalizeQuickPlayURL(raw string) string {
 	var b strings.Builder
 	b.WriteString(scheme)
 	b.WriteString("://")
+	if u.User != nil {
+		b.WriteString(u.User.String())
+		b.WriteByte('@')
+	}
 	b.WriteString(host)
 	b.WriteString(path)
 	if enc := u.Query().Encode(); enc != "" {
@@ -1035,13 +1029,17 @@ func normalizeQuickPlayURL(raw string) string {
 	return b.String()
 }
 
-// fingerprint returns the stored fingerprint, deriving it for legacy records
-// saved before fingerprints existed.
+// Derive the fingerprint from the current request fields. Older persisted
+// fingerprints omit the User-Agent, Referer and URL user info.
 func (r quickPlayRecord) fingerprint() string {
-	if fp := strings.TrimSpace(r.Fingerprint); fp != "" {
-		return fp
-	}
-	return quickPlayFingerprint(r.URL, r.Headers, r.HTTPProxy, r.SOCKS5Proxy)
+	return strings.Join([]string{
+		normalizeQuickPlayURL(r.URL),
+		strings.TrimSpace(r.UA),
+		strings.TrimSpace(r.Referer),
+		strings.TrimSpace(r.Headers),
+		strings.TrimSpace(r.HTTPProxy),
+		strings.TrimSpace(r.SOCKS5Proxy),
+	}, "\x00")
 }
 
 func (r quickPlayRecord) dedupeKey() string {
@@ -1186,18 +1184,19 @@ type playerUIState struct {
 	dlnaActiveCtrlID   uint64
 
 	// Live & embedded subtitle state.
-	subGen            uint64
-	subTransGen       uint64
-	subCues           []subtitle.Cue
-	subFromEmbedded   bool
-	subLiveLines      []subtitle.LiveSubtitleLine
-	subStatus         string
-	subEmbedCancel    context.CancelFunc
-	subASRCancel      context.CancelFunc
-	subSession        *subtitle.LiveASRSession
-	subSessionFinite  bool
-	lastCueTranslated string
-	lastCueTriedAt    time.Time
+	subGen           uint64
+	subTransGen      uint64
+	subCues          []subtitle.Cue
+	subFromEmbedded  bool
+	subLiveLines     []subtitle.LiveSubtitleLine
+	subStatus        string
+	sidecarImportSeq uint64
+	subEmbedCancel   context.CancelFunc
+	subASRCancel     context.CancelFunc
+	subSession       *subtitle.LiveASRSession
+	subSessionFinite bool
+	lastCueAttempt   subtitle.Cue
+	lastCueTriedAt   time.Time
 }
 
 type app struct {
@@ -1271,8 +1270,10 @@ type app struct {
 	toolbarFilterCacheKey toolbarFilterStatsKey
 	toolbarFilterCacheOK  bool
 
-	configs    []*model.Config
-	configRevs map[string]uint64
+	configs        []*model.Config
+	configsByID    map[string]*model.Config
+	configsViewRev uint64 // Changes when the ordered config list or its metadata changes.
+	configRevs     map[string]uint64
 	// channelsLoaded tracks which configs' channel JSON has been hydrated from
 	// SQLite. Cold start lists summaries only and hydrates the active config plus
 	// whatever the user actually opens (Perf #1); nil bypasses lazy loading when
@@ -1548,6 +1549,7 @@ type app struct {
 	recentPlayed          []model.RecentlyPlay
 	userProxies           []model.UserProxy
 	netStatus             netx.NetworkStatus
+	netStatusRequest      uint64
 	dlnaRecvRunning       bool
 	dlnaRecvGen           uint64
 	dlnaPositionMu        sync.Mutex
@@ -1974,7 +1976,7 @@ func (a *app) syncSubtitleTranslator() {
 	for i := range a.player.subLiveLines {
 		a.player.subLiveLines[i].Translated = ""
 	}
-	a.player.lastCueTranslated = ""
+	a.player.lastCueAttempt = subtitle.Cue{}
 	a.player.lastCueTriedAt = time.Time{}
 }
 
@@ -2004,10 +2006,14 @@ func (a *app) releaseCastSleepLock() {
 
 func (a *app) refreshNetworkStatusAsync() {
 	a.netStatus = netx.StatusChecking
+	a.netStatusRequest++
+	req := a.netStatusRequest
 	go func() {
 		st := netx.DetectNetworkStatus()
-		a.dispatch(func() {
-			a.netStatus = st
+		a.dispatchTo(winScopeSettings, func() {
+			if req == a.netStatusRequest {
+				a.netStatus = st
+			}
 		})
 	}()
 }
@@ -2208,7 +2214,6 @@ func newApp() *app {
 		activeTab:           "home",
 		activeConfigID:      "cfg-3",
 		selectedFilter:      "",
-		configs:             configs,
 		configRevs:          make(map[string]uint64),
 		favorites:           favs,
 		favoriteKeys:        make(map[string]bool, len(favs)),
@@ -2221,6 +2226,7 @@ func newApp() *app {
 		configsEditSelected: make(map[string]bool),
 		player:              defaultPlayerState(settings),
 	}
+	a.setConfigs(configs)
 	a.initEngines(false)
 	a.syncManagedHTTPClient()
 	a.rebuildFavoriteIndex()
@@ -2671,11 +2677,6 @@ func (a *app) loadPersistedStateFromStore() {
 				if rec.URL == "" {
 					continue
 				}
-				if strings.TrimSpace(rec.Fingerprint) == "" {
-					// Backfill the URL-normalized fingerprint for records saved
-					// before APTV Ch. 3.5 dedupe existed.
-					rec.Fingerprint = rec.fingerprint()
-				}
 				dk := rec.dedupeKey()
 				if seenKey[dk] {
 					continue
@@ -2687,6 +2688,7 @@ func (a *app) loadPersistedStateFromStore() {
 				if rec.ID != "" {
 					seenID[rec.ID] = true
 				}
+				rec.Fingerprint = dk
 				clean = append(clean, rec)
 				if len(clean) >= maxQuickPlayHistory {
 					break
@@ -3680,6 +3682,7 @@ func (a *app) bumpConfigRev(id string) {
 		a.configRevs = make(map[string]uint64)
 	}
 	a.configRevs[id]++
+	a.configsViewRev++
 }
 
 func isConfigRefreshable(cfg *model.Config) bool {
@@ -3713,7 +3716,13 @@ func (a *app) reloadFromStore() {
 		for _, c := range cfgs {
 			normalizeConfigSummary(c)
 		}
-		a.configs = cfgs
+		// A reload can replace a row with another snapshot using the same ID
+		// and persisted revision. Invalidate readers and jobs holding the old
+		// in-memory generation before publishing the replacement catalog.
+		for _, c := range a.configs {
+			a.bumpConfigRev(c.ID)
+		}
+		a.setConfigs(cfgs)
 	} else if firstErr == nil {
 		firstErr = err
 	}
@@ -3810,6 +3819,11 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 	fresh.NormalizeDefaults()
 	// Preserve the selection flag the sidebar reconciliation already settled on.
 	fresh.Selected = cfg.Selected
+	if cfg.Rev != fresh.Rev {
+		a.bumpConfigRev(id)
+	} else if cfg.Title != fresh.Title || cfg.RemoteURL != fresh.RemoteURL || cfg.Archive != fresh.Archive {
+		a.configsViewRev++
+	}
 	*cfg = *fresh
 	a.channelsLoaded[id] = true
 	return nil
@@ -3859,6 +3873,7 @@ func (a *app) reloadFavoritesFromStore() error {
 		return err
 	}
 	a.favorites = favs
+	a.favoritesRev++
 	a.rebuildFavoriteIndex()
 	return nil
 }
@@ -3940,7 +3955,31 @@ func (a *app) rebuildFavoriteIndex() {
 	clear(a.favoriteLookup)
 }
 
+// setConfigs publishes the ordered list and its ID index together on the UI thread.
+func (a *app) setConfigs(configs []*model.Config) {
+	index := make(map[string]*model.Config, len(configs))
+	for _, cfg := range configs {
+		if index[cfg.ID] == nil {
+			index[cfg.ID] = cfg
+		}
+	}
+	a.configs = configs
+	a.configsByID = index
+	a.configsViewRev++
+	if state, ok := pagesExtraByApp.Load(a); ok {
+		lowered := state.(*pagesExtraState).loweredChannels
+		for id, entry := range lowered {
+			if index[id] != entry.key.config {
+				delete(lowered, id)
+			}
+		}
+	}
+}
+
 func (a *app) findConfigByID(id string) *model.Config {
+	if a.configsByID != nil {
+		return a.configsByID[id]
+	}
 	for _, cfg := range a.configs {
 		if cfg.ID == id {
 			return cfg
@@ -4015,7 +4054,7 @@ func (a *app) applyCommittedNewConfig(cfg *model.Config, activate bool) {
 	if existing := a.findConfigByID(cfg.ID); existing != nil {
 		*existing = *cfg
 	} else {
-		a.configs = append(a.configs, cfg)
+		a.setConfigs(append(a.configs, cfg))
 	}
 	// A freshly committed config always carries its own (possibly empty) channels.
 	a.markConfigChannelsLoaded(cfg.ID)
@@ -4190,7 +4229,7 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 	if existing := a.findConfigByID(cp.ID); existing != nil {
 		*existing = *cp
 	} else {
-		a.configs = append(a.configs, cp)
+		a.setConfigs(append(a.configs, cp))
 	}
 	a.markConfigChannelsLoaded(cp.ID)
 	a.bumpConfigRev(cp.ID)
@@ -4219,7 +4258,7 @@ func (a *app) deleteConfig(id string) error {
 			a.setNotice(i18n.T(a.settings.language, "删除配置失败：")+err.Error(), true)
 			return err
 		}
-		a.configs = slices.DeleteFunc(a.configs, func(c *model.Config) bool { return c.ID == id })
+		a.setConfigs(slices.DeleteFunc(a.configs, func(c *model.Config) bool { return c.ID == id }))
 		a.bumpConfigRev(id)
 		a.selectionEpoch++
 		// The store reconciled a replacement; hydrate it before the sidebar renders.
@@ -4228,7 +4267,7 @@ func (a *app) deleteConfig(id string) error {
 			c.Selected = c.ID == nextID
 		}
 	} else {
-		a.configs = slices.DeleteFunc(a.configs, func(c *model.Config) bool { return c.ID == id })
+		a.setConfigs(slices.DeleteFunc(a.configs, func(c *model.Config) bool { return c.ID == id }))
 		a.bumpConfigRev(id)
 		a.selectionEpoch++
 		a.reconcileActiveConfig()
@@ -4378,30 +4417,21 @@ func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 		// expensive source snapshot/re-key is never needed (Perf #3).
 		return false
 	}
-	entryID := ch.EntryID()
 	chKey := ch.Key()
-	cfgID := ""
-	var cfgRev uint64
-	if cfg != nil {
-		cfgID = cfg.ID
-		cfgRev = a.configRevs[cfgID]
+	if cfg == nil {
+		return a.favoriteKeys[chKey]
 	}
 	key := favoriteLookupCacheKey{
-		cfgID:        cfgID,
-		cfgRev:       cfgRev,
+		cfgID:        cfg.ID,
+		cfgRev:       a.configRevs[cfg.ID],
 		favoritesRev: a.favoritesRev,
-		entryID:      entryID,
+		entryID:      ch.EntryID(),
 		chKey:        chKey,
 	}
 	if v, ok := a.favoriteLookup[key]; ok {
 		return v
 	}
-	var favorited bool
-	if cfg != nil {
-		favorited = a.favoriteKeys[source.SnapshotChannelWithSource(ch, cfg).RecomputeKey()]
-	} else {
-		favorited = a.favoriteKeys[chKey]
-	}
+	favorited := a.favoriteKeys[source.SnapshotChannelWithSource(ch, cfg).RecomputeKey()]
 	if a.favoriteLookup == nil {
 		a.favoriteLookup = make(map[favoriteLookupCacheKey]bool, 256)
 	} else if len(a.favoriteLookup) >= maxFavoriteLookupCache {
@@ -4469,8 +4499,9 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 }
 
 type filterTabOption struct {
-	value string // "" represents all channels; non-empty is an exact group-title
-	label string // displayed tab label
+	value      string // "" represents all channels; non-empty is an exact group-title
+	label      string
+	lowerLabel string
 }
 
 // toolbarFilterStatsKey identifies one pass over a config's channels for the
@@ -4490,8 +4521,9 @@ var toolbarFilterOptionsBuildCount atomic.Int64
 // toolbarFilterStats is the memoized result of the home toolbar's filter scan.
 type toolbarFilterStats struct {
 	opts         []filterTabOption
-	groupCounts  map[string]int
-	totalVisible int
+	groupLabels  map[string]string
+	groupCounts  map[string]string
+	totalVisible string
 }
 
 // favoriteLookupCacheKey scopes one isChannelFavorited answer to the config
@@ -4516,10 +4548,7 @@ func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
 	if cfg == nil {
 		return opts
 	}
-	banned := make(map[string]bool, len(cfg.BanCategoryList))
-	for _, b := range cfg.BanCategoryList {
-		banned[b] = true
-	}
+	banned := groupSet(cfg.BanCategoryList)
 	seen := make(map[string]bool, len(cfg.CategoryList))
 	for _, cat := range cfg.CategoryList {
 		if banned[cat] || seen[cat] {
@@ -4530,7 +4559,7 @@ func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
 		if cat == model.FilterAllChannels {
 			lbl = cat + "（分组）"
 		}
-		opts = append(opts, filterTabOption{value: cat, label: lbl})
+		opts = append(opts, filterTabOption{value: cat, label: lbl, lowerLabel: strings.ToLower(lbl)})
 	}
 	return opts
 }
@@ -4541,7 +4570,7 @@ func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
 // edit, refresh, or config switch recomputes exactly once.
 func (a *app) toolbarFilterStatsFor(cfg *model.Config) toolbarFilterStats {
 	if cfg == nil {
-		return toolbarFilterStats{opts: filterOptionsForConfig(nil)}
+		return toolbarFilterStats{opts: filterOptionsForConfig(nil), totalVisible: "0"}
 	}
 	key := toolbarFilterStatsKey{
 		cfgID:  cfg.ID,
@@ -4556,18 +4585,28 @@ func (a *app) toolbarFilterStatsFor(cfg *model.Config) toolbarFilterStats {
 	opts := filterOptionsForConfig(cfg)
 	stats := toolbarFilterStats{
 		opts:        opts,
-		groupCounts: make(map[string]int, len(opts)),
+		groupLabels: make(map[string]string, len(opts)),
+		groupCounts: make(map[string]string, len(opts)),
 	}
-	banned := make(map[string]bool, len(cfg.BanCategoryList))
-	for _, b := range cfg.BanCategoryList {
-		banned[b] = true
+	for _, opt := range opts[1:] {
+		if opt.value != "" {
+			stats.groupLabels[opt.value] = opt.label
+		}
 	}
+	banned := groupSet(cfg.BanCategoryList)
+	counts := make(map[string]int, len(opts))
+	total := 0
 	for _, ch := range cfg.Channels {
-		if banned[ch.Group()] {
+		group := ch.Group()
+		if banned[group] {
 			continue
 		}
-		stats.totalVisible++
-		stats.groupCounts[ch.Group()]++
+		total++
+		counts[group]++
+	}
+	stats.totalVisible = strconv.Itoa(total)
+	for _, opt := range opts[1:] {
+		stats.groupCounts[opt.value] = strconv.Itoa(counts[opt.value])
 	}
 	a.toolbarFilterCacheKey = key
 	a.toolbarFilterCache = stats
@@ -5139,7 +5178,8 @@ func prepareRefreshedConfig(base *model.Config, prevChannels []model.Channel, re
 // only if in-memory state is still behind the reloaded revision (and at least minRev).
 func (a *app) reloadConfigFromStoreAsync(id string, minRev int64) {
 	st := a.store
-	if st == nil {
+	current := a.findConfigByID(id)
+	if st == nil || current == nil {
 		return
 	}
 	go func() {
@@ -5150,7 +5190,7 @@ func (a *app) reloadConfigFromStoreAsync(id string, minRev int64) {
 		fresh.NormalizeDefaults()
 		a.dispatch(func() {
 			cur := a.findConfigByID(id)
-			if cur == nil || cur.Rev >= fresh.Rev || fresh.Rev < minRev {
+			if cur != current || cur.Rev >= fresh.Rev || fresh.Rev < minRev {
 				return
 			}
 			fresh.Selected = a.activeConfigID == id && !fresh.Archive
@@ -6320,7 +6360,20 @@ func (a *app) pickLocalVideoFileAsync() {
 			})
 			return
 		}
-		if len(paths) == 0 {
+		picked := make([]localVideoRecord, 0, len(paths))
+		for _, p := range paths {
+			cleanPath := normalizeLocalVideoPath(p)
+			if cleanPath == "" {
+				continue
+			}
+			rec := localVideoRecord{Name: localVideoDisplayName(cleanPath), Path: cleanPath}
+			// A file picker can return a path on a slow or disconnected mount.
+			if fi, statErr := os.Stat(cleanPath); statErr == nil && !fi.IsDir() {
+				rec.FileSizeBytes = fi.Size()
+			}
+			picked = append(picked, rec)
+		}
+		if len(picked) == 0 {
 			return
 		}
 		a.dispatch(func() {
@@ -6329,32 +6382,17 @@ func (a *app) pickLocalVideoFileAsync() {
 			}
 			prev := slices.Clone(a.localVideoHistory)
 			next := slices.Clone(a.localVideoHistory)
-			for _, p := range paths {
-				cleanPath := normalizeLocalVideoPath(p)
-				if cleanPath == "" {
-					continue
-				}
-				name := localVideoDisplayName(cleanPath)
-				var prevPos float64
+			for _, rec := range picked {
 				for _, v := range next {
-					if normalizeLocalVideoPath(v.Path) == cleanPath {
-						prevPos = v.LastPlaybackPosition
+					if v.Path == rec.Path {
+						rec.LastPlaybackPosition = v.LastPlaybackPosition
 						break
 					}
 				}
-				var sizeBytes int64
-				if fi, statErr := os.Stat(cleanPath); statErr == nil && !fi.IsDir() {
-					sizeBytes = fi.Size()
-				}
 				next = slices.DeleteFunc(next, func(v localVideoRecord) bool {
-					return normalizeLocalVideoPath(v.Path) == cleanPath
+					return v.Path == rec.Path
 				})
-				next = append([]localVideoRecord{{
-					Name:                 name,
-					Path:                 cleanPath,
-					FileSizeBytes:        sizeBytes,
-					LastPlaybackPosition: prevPos,
-				}}, next...)
+				next = slices.Insert(next, 0, rec)
 			}
 			if len(next) > maxLocalVideoHistory {
 				next = next[:maxLocalVideoHistory]
@@ -6364,7 +6402,12 @@ func (a *app) pickLocalVideoFileAsync() {
 			if err := a.saveLocalVideoHistory(failure); err != nil {
 				a.localVideoHistory = prev
 				a.setNotice(failure+err.Error(), true)
+				return
 			}
+			for _, rec := range picked {
+				evictLocalVideoSizeCache(rec.Path)
+			}
+			a.pruneLocalVideoSizeCache()
 		})
 	}()
 }
@@ -6719,8 +6762,7 @@ func (a *app) exportRequestSnapshot() *app {
 	for i, cfg := range a.configs {
 		configs[i] = shallowCloneConfig(cfg)
 	}
-	return &app{
-		configs:           configs,
+	snapshot := &app{
 		settings:          a.settings,
 		userProxies:       slices.Clone(a.userProxies),
 		httpClient:        a.httpClient,
@@ -6728,6 +6770,8 @@ func (a *app) exportRequestSnapshot() *app {
 		managedProxyCfg:   a.managedProxyCfg,
 		uaSession:         a.uaSession,
 	}
+	snapshot.setConfigs(configs)
+	return snapshot
 }
 
 func (a *app) writeM3UExport(path string, content string, exported, skipped int, err error) {
@@ -7348,7 +7392,7 @@ func (a *app) renderBusyIndicator(c *ui.Context) {
 	}
 	tk := lobeTokens(c)
 	narrow := a.isNarrowContentBar(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	ui.Row(c.Key("busy-indicator")).AlignItems(ui.Center).Gap(5).MaxWidth(96).MinWidth(16).Shrink(1).Tooltip(a.busyMessage).Children(func() {
 		feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center)
 		if !narrow {
@@ -7400,7 +7444,7 @@ func homeGroupPopover(c *ui.Context) *homeGroupPopoverState {
 }
 
 func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	narrow := a.isNarrowContentBar(c)
 
 	// Match real APTV's calm top-right rhythm: Quick Play, Category Picker, Refresh, More (···), Search.
@@ -7500,7 +7544,7 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 }
 
 func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState, narrow bool) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
 	// Filter options and channel counts are cached per config generation.
 	stats := a.toolbarFilterStatsFor(cfg)
@@ -7511,18 +7555,10 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 	// name: display it in the app language on the trigger, the rows and their
 	// accessibility labels, and match the search against what is shown so
 	// typing "all" finds it in English (BUG-106).
-	optLabel := func(opt filterTabOption) string {
-		if opt.value == "" {
-			return tr(model.FilterAllChannels)
-		}
-		return opt.label
-	}
-	curFilterLabel := tr(model.FilterAllChannels)
-	for _, opt := range opts {
-		if opt.value == a.selectedFilter {
-			curFilterLabel = optLabel(opt)
-			break
-		}
+	allLabel := tr(model.FilterAllChannels)
+	curFilterLabel := allLabel
+	if label, ok := stats.groupLabels[a.selectedFilter]; ok {
+		curFilterLabel = label
 	}
 
 	triggerActive := a.selectedFilter != "" || pop.open
@@ -7587,9 +7623,13 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 				q := strings.ToLower(strings.TrimSpace(pop.query))
 				matched := 0
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					allLower := strings.ToLower(allLabel)
 					for _, opt := range opts {
-						rowLabel := optLabel(opt)
-						if q != "" && !strings.Contains(strings.ToLower(rowLabel), q) {
+						rowLabel, lowerLabel := opt.label, opt.lowerLabel
+						if opt.value == "" {
+							rowLabel, lowerLabel = allLabel, allLower
+						}
+						if q != "" && !strings.Contains(lowerLabel, q) {
 							continue
 						}
 						matched++
@@ -7598,7 +7638,7 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 							cnt = groupCounts[opt.value]
 						}
 						isActive := a.selectedFilter == opt.value
-						row := ui.ButtonBase(c.Key("home-group-opt-"+opt.value)).
+						row := ui.ButtonBase(c.Key(opt.value)).
 							Row().FillWidth().Padding(7, 10).Radius(tk.BorderRadius).
 							AlignItems(ui.Center).Justify(ui.Start).Gap(8).
 							Cursor(ui.CursorPointer).Label(tr("分类：") + rowLabel)
@@ -7621,7 +7661,7 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 								weight = 500
 							}
 							ui.Text(c, rowLabel).FontSize(13).FontWeight(weight).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-							ui.Text(c, fmt.Sprintf("%d", cnt)).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
+							ui.Text(c, cnt).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
 						})
 						if row.Clicked() || submitted && matched == 1 {
 							a.selectedFilter = opt.value
@@ -7643,7 +7683,7 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 }
 
 func (a *app) renderFavoritesToolbar(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	ui.Toolbar(c.Key("fav-toolbar"), func() {
 		if a.renderToolbarButton(c, "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), "", lucide.RefreshCw(), false) {
 			a.refreshFavoritesAsync()
@@ -7686,12 +7726,12 @@ func (a *app) renderFavoritesToolbar(c *ui.Context) {
 }
 
 func (a *app) renderConfigsToolbar(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	if a.configsEditMode {
 		if a.configsEditSelected == nil {
 			a.configsEditSelected = make(map[string]bool)
 		}
-		visibleIDs := a.visibleConfigIDs()
+		visibleIDs := a.configsPageProjection().ids
 		var selectedVisible []string
 		for _, id := range visibleIDs {
 			if a.configsEditSelected[id] {
@@ -7799,39 +7839,21 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 	a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
 }
 
-func (a *app) visibleConfigIDs() []string {
-	q := strings.TrimSpace(strings.ToLower(a.cfgSearchQuery))
-	ids := make([]string, 0, len(a.configs))
-	for _, cfg := range a.configs {
-		if cfg.Archive && !a.showArchivedConfigs {
-			continue
-		}
-		if q != "" && !strings.Contains(strings.ToLower(cfg.DisplayTitle()), q) && !strings.Contains(strings.ToLower(cfg.RemoteURL), q) {
-			continue
-		}
-		ids = append(ids, cfg.ID)
-	}
-	return ids
-}
-
 func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".m3u", ".m3u8", ".txt":
+	switch classifyDroppedFile(path) {
+	case droppedFilePlaylist:
 		a.noteLaunchIntent()
 		recordRecentDocument(path)
 		openMainWindow()
-		a.importDroppedFileAsync(path, a.currentMainWinGen())
-	case ".mp4", ".m4v", ".mkv", ".mov", ".ts", ".flv", ".webm", ".avi":
-		a.noteLaunchIntent()
-		cleanPath := normalizeLocalVideoPath(path)
-		recordRecentDocument(cleanPath)
-		ch := model.Channel{
-			model.KeyName:       localVideoDisplayName(cleanPath),
-			model.KeyURL:        filePathToURL(cleanPath),
-			model.KeyGroupTitle: "本地视频",
+		importDroppedPlaylist(a, path, a.currentMainWinGen())
+	case droppedFileVideo:
+		ch, cleanPath, ok := buildDroppedLocalVideoChannel(path)
+		if !ok {
+			return false
 		}
-		ch.EnsureKey()
-		a.openTrustedLocalVideo(ch, []model.Channel{ch}, 0)
+		a.noteLaunchIntent()
+		recordRecentDocument(cleanPath)
+		openDroppedLocalVideo(a, ch, []model.Channel{ch}, 0)
 	default:
 		return false
 	}
@@ -7875,8 +7897,18 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 			continue
 		}
 		path := arg
+		if localPath, ok := fileURLToLocalPath(arg); ok {
+			path = localPath
+		} else if strings.EqualFold(scheme, "file") && isURL {
+			continue
+		}
 		if !filepath.IsAbs(path) {
-			path = filepath.Join(workingDir, path)
+			if runtime.GOOS == "windows" && len(path) > 0 && os.IsPathSeparator(path[0]) {
+				// A single leading separator is rooted on the sender's volume.
+				path = filepath.VolumeName(workingDir) + path
+			} else {
+				path = filepath.Join(workingDir, path)
+			}
 		}
 		path = filepath.Clean(path)
 		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && a.openDesktopFile(path, openMainWindow) {
@@ -7884,6 +7916,17 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 		}
 	}
 	return opened
+}
+
+// launchEchoFileTargetForOS normalizes a local file path for launch-echo deduplication.
+// On Windows, drive/path casing can differ between os.Args and MyGo's OnOpenFile replay,
+// so file echoes compare case-insensitively after cleaning.
+func launchEchoFileTargetForOS(path, goos string) string {
+	clean := filepath.Clean(path)
+	if goos == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
 }
 
 // launchEchoKey names one recognized launch argument. MyGo replays packaged launches through
@@ -7905,7 +7948,7 @@ func launchEchoKeyFor(target string) launchEchoKey {
 		(strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
 		return launchEchoKey{kind: "url", target: target}
 	}
-	return launchEchoKey{kind: "file", target: filepath.Clean(target)}
+	return launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(target, runtime.GOOS)}
 }
 
 type launchEchoes map[launchEchoKey]int
@@ -7983,7 +8026,7 @@ func main() {
 		a.handleDeepLink(rawURL)
 	})
 	mygo.App.OnOpenFile(func(path string) {
-		if !consumeLaunchEcho(launchEchoKey{kind: "file", target: filepath.Clean(path)}) {
+		if !consumeLaunchEcho(launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(path, runtime.GOOS)}) {
 			a.openDesktopFile(path, wm.openMainWindow)
 		}
 	})

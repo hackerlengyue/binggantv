@@ -9,13 +9,15 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestConfigureSubprocessKeepsConsoleHidden(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "cmd.exe")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createSuspended}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
 	configureSubprocess(cmd)
-	equal(t, "creation flags", cmd.SysProcAttr.CreationFlags, uint32(0x08000000|createSuspended))
+	equal(t, "creation flags", cmd.SysProcAttr.CreationFlags, uint32(0x08000000|windows.CREATE_SUSPENDED))
 	equal(t, "hide window", cmd.SysProcAttr.HideWindow, true)
 }
 

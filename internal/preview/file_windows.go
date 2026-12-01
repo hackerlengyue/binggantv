@@ -3,10 +3,8 @@
 package preview
 
 import (
-	"errors"
 	"os"
 	"strings"
-	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -40,19 +38,4 @@ func openPreviewFile(name string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
 	}
 	return os.NewFile(uintptr(handle), name), nil
-}
-
-func retryLogoFileChange(change func() error) error {
-	const (
-		retries    = 5
-		retryDelay = 20 * time.Millisecond
-	)
-	for attempt := 0; ; attempt++ {
-		err := change()
-		// A rename over an open destination can also report access denied.
-		if attempt == retries || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
-			return err
-		}
-		time.Sleep(retryDelay)
-	}
 }

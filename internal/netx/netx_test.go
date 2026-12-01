@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -89,16 +90,23 @@ func startFakeSOCKS5Server(t *testing.T, wantUser, wantPass string) string {
 	if err != nil {
 		t.Fatalf("listen fake socks5: %v", err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	go func() {
+	ctx, cancel := context.WithCancel(t.Context())
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		workers.Wait()
+	})
+	workers.Go(func() {
 		for {
-			c, err := ln.Accept()
+			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go func(conn net.Conn) {
+			workers.Go(func() {
 				defer conn.Close()
+				stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+				defer stop()
 				var hdr [2]byte
 				if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 0x05 {
 					return
@@ -168,17 +176,19 @@ func startFakeSOCKS5Server(t *testing.T, wantUser, wantPass string) string {
 					return
 				}
 				defer up.Close()
+				stopUpstream := context.AfterFunc(ctx, func() { _ = up.Close() })
+				defer stopUpstream()
 				_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0})
-				go func() {
+				workers.Go(func() {
 					_, _ = io.Copy(up, conn)
 					if tc, ok := up.(interface{ CloseWrite() error }); ok {
 						_ = tc.CloseWrite()
 					}
-				}()
+				})
 				_, _ = io.Copy(conn, up)
-			}(c)
+			})
 		}
-	}()
+	})
 	return ln.Addr().String()
 }
 
@@ -280,5 +290,27 @@ func TestSocksBridgeAndConnectivityTester(t *testing.T) {
 	st := DetectNetworkStatus()
 	if st.DisplayName() == "" {
 		t.Fatalf("empty network status label for %q", st)
+	}
+}
+
+func TestGzipPlaylistRetryRequiresCompleteHLSToken(t *testing.T) {
+	for _, tc := range []struct {
+		tail string
+		want bool
+	}{{"UNKNOWN", false}, {"\n#EXTINF:1,", true}, {"", true}} {
+		resp := FetchFullGzipHLS(func() (*http.Response, error) {
+			body := io.MultiReader(strings.NewReader("#EXTM3U"), strings.NewReader(tc.tail))
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body)}, nil
+		})
+		if resp != nil {
+			data, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil || string(data) != "#EXTM3U"+tc.tail {
+				t.Fatalf("replayed body = %q, %v", data, err)
+			}
+		}
+		if (resp != nil) != tc.want {
+			t.Errorf("retry accepted split #EXTM3U%q = %v, want %v", tc.tail, resp != nil, tc.want)
+		}
 	}
 }

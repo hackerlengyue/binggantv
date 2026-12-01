@@ -489,6 +489,14 @@ func TestSecFix08PreloadAcceptsOnlyItsOwnNonce(t *testing.T) {
 	}
 }
 
+func TestSnifferCapturesApplicationOctetStreamWithFormatHint(t *testing.T) {
+	raw := runSecHardeningHarness(t, "octet-stream-format")
+	streams := ParseSniffedJSON(raw, "https://page.example/watch", "", "")
+	if len(streams) != 1 || streams[0].URL != "https://cdn.example/play?format=hls" || streams[0].Format != "hls" {
+		t.Fatalf("captures = %+v, drain = %s", streams, raw)
+	}
+}
+
 // mustNode resolves the node binary or skips the test, since a JS-level assertion cannot run
 // without it.
 func mustNode(t *testing.T) string {
@@ -589,6 +597,7 @@ function makeContext(options) {
     addEventListener: function (type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); }
   };
   context.window = context;
+  if (options.fetch) { context.fetch = options.fetch; }
   context.top = options.top || context;
   if (options.postMessage) { context.postMessage = options.postMessage; }
   context.emit = function (type, event) {
@@ -623,6 +632,22 @@ if (scenario === "locked-globals") {
   const installed = Object.getOwnPropertyDescriptor(page.context, "__kankanSnifferInstalled");
   assert.ok(installed && !installed.configurable && !installed.writable && !installed.enumerable);
   process.stdout.write(problems.length ? problems.join(",") : "locked");
+} else if (scenario === "octet-stream-format") {
+  const page = makeContext({
+    href: "https://page.example/watch", baseURI: "https://page.example/",
+    fetch(url) {
+      return Promise.resolve({ url, headers: { get: () => "application/octet-stream" } });
+    }
+  });
+  Promise.all([
+    page.context.fetch("https://cdn.example/play?format=hls"),
+    page.context.fetch("https://cdn.example/play?id=7")
+  ]).then(() => {
+    const raw = drainPage(page.context, secret, false, "1", "");
+    const captures = JSON.parse(raw).filter(item => item.url);
+    assert.deepEqual(captures.map(item => item.url), ["https://cdn.example/play?format=hls"]);
+    process.stdout.write(raw);
+  });
 } else if (scenario === "bounded-drain") {
   const page = makeContext({ href: "https://page.example/" + "é".repeat(7000), baseURI: "https://page.example/" });
   const resources = Array.from({ length: 72 }, (_, id) => ({

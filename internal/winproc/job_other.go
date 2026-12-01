@@ -11,3 +11,9 @@ func StartInKillOnCloseJob(cmd *exec.Cmd) (func(), error) {
 	}
 	return func() {}, nil
 }
+
+// WaitInJob waits for the command and releases its process guard.
+func WaitInJob(cmd *exec.Cmd, release func()) error {
+	defer release()
+	return cmd.Wait()
+}

@@ -2,6 +2,9 @@ package subtitle
 
 import (
 	"encoding/binary"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +22,22 @@ const captionSRTChinese = "1\r\n00:00:01,000 --> 00:00:03,000\r\n你好，世界
 const captionASSChinese = "[Script Info]\nScriptType: v4.00+\n[Events]\n" +
 	"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" +
 	"Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,中文对白\n"
+
+func TestParseASSMiddleTextField(t *testing.T) {
+	raw := `[Events]
+Format: Layer, Text, End, Start
+Dialogue: 0,One, two\{\i1}Nthree{unfinished,0:00:03.00,0:00:01.00
+Dialogue: 0,incomplete,0:00:03.00
+Dialogue: 0,{\i1}Four\hfive\q\nsix,0:00:05.00,0:00:03.00
+`
+	want := []Cue{
+		{Start: time.Second, End: 3 * time.Second, Text: "One, two three{unfinished"},
+		{Start: 3 * time.Second, End: 5 * time.Second, Text: `Four five\q six`},
+	}
+	if got := ParseASS(raw); !slices.Equal(got, want) {
+		t.Fatalf("ParseASS = %+v, want %+v", got, want)
+	}
+}
 
 func captionUTF16Bytes(t *testing.T, text string, order binary.ByteOrder) []byte {
 	t.Helper()
@@ -130,8 +149,6 @@ func TestDecodeCaptionBytesBOMlessUTF16EdgeCases(t *testing.T) {
 
 func TestDecodeCaptionBytesRejectsAmbiguousLegacyGuess(t *testing.T) {
 	for name, text := range map[string]string{
-		"Latin-1":                     "1\r\n00:00:01,000 --> 00:00:03,000\r\nUn \xe9lan",
-		"Windows-1252":                "1\r\n00:00:01,000 --> 00:00:03,000\r\n\x93Hello",
 		"UTF-8 BOM with damaged tail": "\xef\xbb\xbf" + captionSRTChinese + "\xff",
 		"binary":                      "\x80\x00\x81\x00\x82\x00",
 	} {
@@ -255,5 +272,47 @@ func TestDetectBOMlessCaptionUTF16RejectsAmbiguousInput(t *testing.T) {
 		if order, ok := detectBOMlessCaptionUTF16(raw); ok {
 			t.Fatalf("%s: detected %v on %x", name, order, raw)
 		}
+	}
+}
+
+func TestParseTerminatedUTF16CaptionWithBOM(t *testing.T) {
+	const caption = "1\r\n00:00:01,000 --> 00:00:03,000\r\nfirst\r\n最后"
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		t.Run(order.String(), func(t *testing.T) {
+			raw := captionUTF16Bytes(t, "\ufeff"+caption+"\x00", order)
+			got := ParseAutoBytes(raw)
+			if len(got) != 1 || got[0].Text != "first\n最后" {
+				t.Fatalf("decoded cues = %+q", got)
+			}
+		})
+	}
+}
+
+func TestParseWindows1252Captions(t *testing.T) {
+	const raw = "1\r\n00:00:01,000 --> 00:00:03,000\r\n\x93Un \xe9lan\x94\r\n"
+	const want = "“Un élan”"
+	if got := ParseAutoBytes([]byte(raw)); len(got) != 1 || got[0].Text != want {
+		t.Errorf("Windows-1252 cues = %+v, want %q", got, want)
+	}
+}
+
+func TestFetchSubtitleUsesDeclaredWindowsCodePage(t *testing.T) {
+	const legacyText = "\xe9\xe9"
+	chinese, err := simplifiedchinese.GBK.NewDecoder().String(legacyText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ charset, want string }{{"windows-1252", "éé"}, {"cp936", chinese}} {
+		t.Run(tc.charset, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/x-subrip; charset="+tc.charset)
+				io.WriteString(w, "1\r\n00:00:01,000 --> 00:00:03,000\r\n"+legacyText+"\r\n")
+			}))
+			defer srv.Close()
+			cues, err := FetchSubtitleFromURL(t.Context(), srv.Client(), srv.URL, nil)
+			if err != nil || len(cues) != 1 || cues[0].Text != tc.want {
+				t.Fatalf("decoded cues %+v, %v, want %q", cues, err, tc.want)
+			}
+		})
 	}
 }

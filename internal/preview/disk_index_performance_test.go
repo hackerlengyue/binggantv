@@ -113,7 +113,7 @@ func TestThumbnailDecodeCannotRestoreEvictedDiskIndexEntry(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("file still exists after eviction: %v", err)
 	}
-	if mgr.storeDiskThumbIfCurrent("loaded", img, path, time.Now(), snap) {
+	if _, ok := mgr.finishDiskThumbLoad("loaded", img, path, time.Now(), snap); ok {
 		t.Fatal("decode started before eviction restored the disk entry")
 	}
 	mgr.mu.Lock()

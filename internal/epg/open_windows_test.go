@@ -34,3 +34,34 @@ func TestOpenReadShareDeleteOnWindowsLongPath(t *testing.T) {
 		t.Fatalf("read after rename: %q, %v", raw, err)
 	}
 }
+
+func TestICSReplaceWhileEarlierExportOpen(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const name = "kankan-epg-test.ics"
+	dst, err := writeICSFileAtomic(root, name, "earlier")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := openReadShareDelete(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if _, err := writeICSFileAtomic(root, name, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != "new" {
+		t.Fatalf("new calendar = %s, %v", b, err)
+	}
+	if b, err := io.ReadAll(old); err != nil || string(b) != "earlier" {
+		t.Fatalf("earlier calendar = %s, %v", b, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("calendar staging leftovers: %v %v", entries, err)
+	}
+}

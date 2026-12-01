@@ -101,6 +101,7 @@ open class KSPlayerLayer: NSObject {
             // reporting into this layer and release its decoder/network/audio
             // resources instead of running on in the background.
             if oldValue !== player {
+                seekGeneration &+= 1
                 oldValue.delegate = nil
                 oldValue.shutdown()
             }
@@ -162,14 +163,14 @@ open class KSPlayerLayer: NSObject {
                         play()
                     }
                 } else {
-                    stop()
+                    stop(resetPlaybackSettings: false)
                     player.replace(url: url, options: options)
                     if isAutoPlay {
                         prepareToPlay()
                     }
                 }
             } else {
-                stop()
+                stop(resetPlaybackSettings: false)
                 player = firstPlayerType.init(url: url, options: options)
             }
         }
@@ -189,16 +190,25 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
+    open func prepareToPlay() {
+        state = .preparing
+        startTime = CACurrentMediaTime()
+        bufferedCount = 0
+        player.prepareToPlay()
+    }
+
     private var timer: Timer?
 
     private func startPlaybackTimer() {
         if timer == nil {
             timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                guard let self, self.player.isReadyToPlay else { return }
-                self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
-                if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
-                    // 一个兜底保护，正常不能走到这里
-                    self.state = .bufferFinished
+                MainActor.assumeIsolated {
+                    guard let self, self.player.isReadyToPlay else { return }
+                    self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
+                    if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
+                        // 一个兜底保护，正常不能走到这里
+                        self.state = .bufferFinished
+                    }
                 }
             }
         }
@@ -212,7 +222,8 @@ open class KSPlayerLayer: NSObject {
     #endif
     private var isWirelessRouteActive = false
     private var bufferedCount = 0
-    private var shouldSeekTo: TimeInterval = 0
+    private var pendingSeekTime: TimeInterval?
+    private var seekGeneration: UInt64 = 0
     private var startTime: TimeInterval = 0
     public init(url: URL, isAutoPlay: Bool = KSOptions.isAutoPlay, options: KSOptions, delegate: KSPlayerLayerDelegate? = nil) {
         self.url = url
@@ -332,10 +343,9 @@ open class KSPlayerLayer: NSObject {
         }
         if player.isReadyToPlay {
             if state == .playedToTheEnd {
-                player.seek(time: 0) { [weak self] finished in
-                    guard let self else { return }
+                seekReadyPlayer(time: 0, autoPlay: false) { [weak self] finished in
                     if finished {
-                        self.player.play()
+                        self?.player.play()
                     }
                 }
             } else {
@@ -356,6 +366,7 @@ open class KSPlayerLayer: NSObject {
 
     open func pause() {
         isAutoPlay = false
+        seekGeneration &+= 1
         player.pause()
         timer?.fireDate = .distantFuture
         state = .paused
@@ -368,7 +379,13 @@ open class KSPlayerLayer: NSObject {
     }
 
     public func stop() {
+        stop(resetPlaybackSettings: true)
+    }
+
+    private func stop(resetPlaybackSettings: Bool) {
         KSLog("stop Player")
+        seekGeneration &+= 1
+        pendingSeekTime = nil
         timer?.invalidate()
         timer = nil
         #if os(macOS)
@@ -381,9 +398,10 @@ open class KSPlayerLayer: NSObject {
         state = .initialized
         player.shutdown()
         bufferedCount = 0
-        shouldSeekTo = 0
-        player.playbackRate = 1
-        player.playbackVolume = 1
+        if resetPlaybackSettings {
+            player.playbackRate = 1
+            player.playbackVolume = 1
+        }
         if options.registerRemoteControll {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         }
@@ -391,22 +409,33 @@ open class KSPlayerLayer: NSObject {
     }
 
     open func seek(time: TimeInterval, autoPlay: Bool, completion: @escaping ((Bool) -> Void)) {
-        if time.isInfinite || time.isNaN {
+        guard time.isFinite else {
             completion(false)
             return
         }
         if player.isReadyToPlay, player.seekable {
-            player.seek(time: time) { [weak self] finished in
-                guard let self else { return }
-                if finished, autoPlay {
-                    self.play()
-                }
-                completion(finished)
-            }
+            pendingSeekTime = nil
+            seekReadyPlayer(time: time, autoPlay: autoPlay, completion: completion)
         } else {
+            seekGeneration &+= 1
             isAutoPlay = autoPlay
-            shouldSeekTo = time
+            pendingSeekTime = time
             completion(false)
+        }
+    }
+
+    private func seekReadyPlayer(time: TimeInterval, autoPlay: Bool, resumeOnFailure: Bool = false, completion: @escaping (Bool) -> Void) {
+        seekGeneration &+= 1
+        let generation = seekGeneration
+        player.seek(time: time) { [weak self] finished in
+            guard let self, self.seekGeneration == generation else {
+                completion(false)
+                return
+            }
+            if autoPlay, finished || resumeOnFailure {
+                self.play()
+            }
+            completion(finished)
         }
     }
 }
@@ -415,6 +444,7 @@ open class KSPlayerLayer: NSObject {
 
 extension KSPlayerLayer: MediaPlayerDelegate {
     public func readyToPlay(player: some MediaPlayerProtocol) {
+        guard player === self.player else { return }
         state = .readyToPlay
         #if os(macOS)
         runOnMainThread { [weak self] in
@@ -441,16 +471,12 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         if options.registerRemoteControll {
             updateNowPlayingInfo()
         }
-        if isAutoPlay {
-            if shouldSeekTo > 0 {
-                seek(time: shouldSeekTo, autoPlay: true) { [weak self] _ in
-                    guard let self else { return }
-                    self.shouldSeekTo = 0
-                }
-
-            } else {
-                play()
-            }
+        let target = pendingSeekTime
+        pendingSeekTime = nil
+        if let target, player.seekable {
+            seekReadyPlayer(time: target, autoPlay: isAutoPlay, resumeOnFailure: true) { _ in }
+        } else if isAutoPlay {
+            play()
         }
     }
 
@@ -519,6 +545,7 @@ extension KSPlayerLayer: MediaPlayerDelegate {
     }
 
     public func finish(player: some MediaPlayerProtocol, error: Error?) {
+        guard player === self.player else { return }
         if let error {
             let fallbackType: MediaPlayerProtocol.Type? = options.disableFallbackPlayer ? nil : (options.secondPlayerTypeOverride ?? KSOptions.secondPlayerType)
             if type(of: player) != fallbackType, let secondPlayerType = fallbackType {
@@ -595,13 +622,6 @@ extension KSPlayerLayer: AVPictureInPictureControllerDelegate {
 // MARK: - private functions
 
 extension KSPlayerLayer {
-    open func prepareToPlay() {
-        state = .preparing
-        startTime = CACurrentMediaTime()
-        bufferedCount = 0
-        player.prepareToPlay()
-    }
-
     private func updateNowPlayingInfo() {
         guard options.registerRemoteControll else { return }
         if MPNowPlayingInfoCenter.default().nowPlayingInfo == nil {

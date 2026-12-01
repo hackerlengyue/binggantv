@@ -260,18 +260,7 @@ extension AVPixelFormat {
     }
 
     var planeCount: UInt8 {
-        if let desc = av_pix_fmt_desc_get(self) {
-            switch desc.pointee.nb_components {
-            case 3:
-                return UInt8(desc.pointee.comp.2.plane + 1)
-            case 2:
-                return UInt8(desc.pointee.comp.1.plane + 1)
-            default:
-                return UInt8(desc.pointee.comp.0.plane + 1)
-            }
-        } else {
-            return 1
-        }
+        UInt8(clamping: av_pix_fmt_count_planes(self))
     }
 
     var leftShift: UInt8 {
@@ -432,9 +421,11 @@ extension AVRational {
     }
 }
 
-extension AVBufferSrcParameters: Equatable {
+extension AVBufferSrcParameters: @retroactive Equatable {
     public static func == (lhs: AVBufferSrcParameters, rhs: AVBufferSrcParameters) -> Bool {
-        lhs.format == rhs.format && lhs.width == rhs.width && lhs.height == rhs.height && lhs.sample_aspect_ratio == rhs.sample_aspect_ratio && lhs.sample_rate == rhs.sample_rate && lhs.ch_layout == rhs.ch_layout
+        lhs.format == rhs.format && lhs.width == rhs.width && lhs.height == rhs.height &&
+            lhs.sample_aspect_ratio == rhs.sample_aspect_ratio && lhs.sample_rate == rhs.sample_rate &&
+            lhs.ch_layout == rhs.ch_layout && lhs.hw_frames_ctx?.pointee.buffer == rhs.hw_frames_ctx?.pointee.buffer
     }
 
     var arg: String {
@@ -447,7 +438,7 @@ extension AVBufferSrcParameters: Equatable {
     }
 }
 
-extension AVChannelLayout: Equatable {
+extension AVChannelLayout: @retroactive Equatable {
     public static func == (lhs: AVChannelLayout, rhs: AVChannelLayout) -> Bool {
         guard lhs.hasUsableChannelMap, rhs.hasUsableChannelMap else { return false }
         var lhs = lhs
@@ -456,7 +447,7 @@ extension AVChannelLayout: Equatable {
     }
 }
 
-extension AVChannelLayout: CustomStringConvertible {
+extension AVChannelLayout: @retroactive CustomStringConvertible {
     static let defaultValue = AVChannelLayout(order: AV_CHANNEL_ORDER_NATIVE, nb_channels: 2, u: AVChannelLayout.__Unnamed_union_u(mask: swift_AV_CH_LAYOUT_STEREO), opaque: nil)
 
     private var hasUsableChannelMap: Bool {
@@ -520,7 +511,7 @@ extension AVChannelLayout: CustomStringConvertible {
     }
 }
 
-extension AVRational: Equatable {
+extension AVRational: @retroactive Equatable {
     public static func == (lhs: AVRational, rhs: AVRational) -> Bool {
         lhs.num == rhs.num && lhs.den == rhs.den
     }

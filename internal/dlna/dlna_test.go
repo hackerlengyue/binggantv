@@ -8,13 +8,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
+	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 func TestBuildMSearchPacket(t *testing.T) {
@@ -438,26 +440,29 @@ func TestReceiverRejectsLocalFileURI(t *testing.T) {
 }
 
 func TestReceiverSSDPBindErrorKeepsHTTP(t *testing.T) {
-	addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:1900")
-	if err != nil {
-		t.Fatal(err)
-	}
-	occupied, err := net.ListenUDP("udp4", addr)
-	if err != nil {
-		if !isAddressInUse(err) {
-			t.Skipf("port 1900 unavailable for test: %v", err)
-		}
-	} else {
-		defer occupied.Close()
-	}
-	receiver := &Receiver{ListenAddr: "127.0.0.1:0", SSDPAddr: addr.String()}
-	defer receiver.Stop()
-	httpAddr, err := receiver.Start(t.Context())
-	if !errors.Is(err, ErrSSDPPortInUse) || httpAddr == "" || receiver.SSDPAddress() != "" {
-		t.Fatalf("Start = %q, %v", httpAddr, err)
-	}
-	if _, err := fetchDescription(t.Context(), http.DefaultClient, "http://"+httpAddr+descriptionPath); err != nil {
-		t.Fatalf("HTTP fallback: %v", err)
+	for _, port := range []int{0, 1900} {
+		t.Run(fmt.Sprintf("port_%d", port), func(t *testing.T) {
+			occupied, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+			if err != nil {
+				if port == 1900 {
+					t.Skipf("cannot reserve the standard SSDP port for this test: %v", err)
+				}
+				t.Fatal(err)
+			}
+			defer occupied.Close()
+			receiver := &Receiver{ListenAddr: "127.0.0.1:0", SSDPAddr: occupied.LocalAddr().String()}
+			defer receiver.Stop()
+			httpAddr, err := receiver.Start(t.Context())
+			if !isAddressInUse(err) || httpAddr == "" || receiver.SSDPAddress() != "" {
+				t.Fatalf("Start = %q, %v", httpAddr, err)
+			}
+			if port == 1900 && !errors.Is(err, ErrSSDPPortInUse) {
+				t.Fatalf("expected the standard SSDP port diagnostic, got %v", err)
+			}
+			if _, err := fetchDescription(t.Context(), http.DefaultClient, "http://"+httpAddr+descriptionPath); err != nil {
+				t.Fatalf("HTTP fallback: %v", err)
+			}
+		})
 	}
 }
 
@@ -536,7 +541,9 @@ func TestDiscoverOnSelectedMulticastInterface(t *testing.T) {
 	socket := sockets[0]
 	defer socket.conn.Close()
 	target := socket.conn.LocalAddr().(*net.UDPAddr)
-	destination := (&net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: target.Port}).String()
+	group := &net.UDPAddr{IP: net.IPv4(239, 255, 255, 250), Port: target.Port}
+	requireMulticastLoopback(t, socket.conn, &interfaces[0].device, group)
+	destination := group.String()
 
 	dev, receiver := startTestReceiver(t, nil)
 	done := make(chan struct{})
@@ -549,11 +556,46 @@ func TestDiscoverOnSelectedMulticastInterface(t *testing.T) {
 		receive(t, done)
 	}()
 	devices, err := discoverAt(t.Context(), nil, time.Second, destination, interfaces)
-	if runtime.GOOS == "windows" && err == nil && len(devices) == 0 {
-		t.Skip("Windows loopback adapter does not loop back IPv4 multicast")
-	}
 	if err != nil || len(devices) != 1 || devices[0].ID != dev.ID {
 		t.Fatalf("multicast discovery on %s: %+v, %v", interfaces[0].device.Name, devices, err)
+	}
+}
+
+// Some hosted adapters advertise multicast but do not deliver local group
+// traffic. Check a plain UDP datagram independently of SSDP discovery.
+func requireMulticastLoopback(t *testing.T, receiver *net.UDPConn, iface *net.Interface, group *net.UDPAddr) {
+	t.Helper()
+	sender, err := net.ListenUDP("udp4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	out := ipv4.NewPacketConn(sender)
+	if err := out.SetMulticastInterface(iface); err != nil {
+		t.Skipf("cannot select loopback multicast interface %s: %v", iface.Name, err)
+	}
+	// Winsock applies IP_MULTICAST_LOOP on the reader, Unix on the writer.
+	for _, conn := range []*ipv4.PacketConn{out, ipv4.NewPacketConn(receiver)} {
+		if err := conn.SetMulticastLoopback(true); err != nil {
+			t.Skipf("cannot enable local multicast on %s: %v", iface.Name, err)
+		}
+	}
+	if _, err := sender.WriteToUDP([]byte("probe"), group); err != nil {
+		t.Skipf("cannot send multicast on %s: %v", iface.Name, err)
+	}
+	if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [16]byte
+	n, _, err := receiver.ReadFromUDP(buf[:])
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Skipf("multicast probe did not reach loopback interface %s", iface.Name)
+	}
+	if err != nil || string(buf[:n]) != "probe" {
+		t.Fatalf("loopback multicast probe = %q, %v", buf[:n], err)
+	}
+	if err := receiver.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -651,5 +693,30 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 		t.Fatal("timed out waiting for result")
 		var zero T
 		return zero
+	}
+}
+
+func TestClientReadsSOAP12Fault(t *testing.T) {
+	for _, detail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("detail=%t", detail), func(t *testing.T) {
+			const reason = "Device is busy"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+				body := `<s:Code><s:Value>s:Receiver</s:Value></s:Code><s:Reason><s:Text xml:lang="en">Device is busy</s:Text></s:Reason>`
+				if detail {
+					body += `<s:Detail><UPnPError><errorCode>701</errorCode><errorDescription>Transition unavailable</errorDescription></UPnPError></s:Detail>`
+				}
+				fmt.Fprint(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><s:Fault>`+body+`</s:Fault></s:Body></s:Envelope>`)
+			}))
+			defer srv.Close()
+			err := NewClient(srv.Client()).Play(t.Context(), srv.URL)
+			var f *SOAPFault
+			if !errors.As(err, &f) {
+				t.Fatalf("fault = %v", err)
+			}
+			if detail && (f.Code != 701 || f.Description != "Transition unavailable") || !detail && f.Description != reason {
+				t.Fatalf("lost SOAP fault detail: %+v", f)
+			}
+		})
 	}
 }

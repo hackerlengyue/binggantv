@@ -498,11 +498,9 @@ func (r *xmltvReader) Read(p []byte) (int, error) {
 // are accumulated in one reused builder, so decoding a guide with hundreds of
 // thousands of programmes no longer pays per-element reflection costs.
 type xmltvDecoder struct {
-	dec    *xml.Decoder
-	input  *xmltvTokenReader
-	buf    strings.Builder
-	titles []string
-	descs  []string
+	dec   *xml.Decoder
+	input *xmltvTokenReader
+	buf   bytes.Buffer
 }
 
 // xmltvTokenReader bounds token input before encoding/xml can buffer it.
@@ -641,11 +639,17 @@ func (dec *xmltvDecoder) channel(start *xml.StartElement, builder *xmltvBuilder)
 // programme consumes one <programme> element and returns its timing attributes
 // plus the first non-empty trimmed <title> and <desc> texts.
 func (dec *xmltvDecoder) programme(start *xml.StartElement) (startRaw, stopRaw, channelID, title, desc string, err error) {
-	startRaw = xmltvAttr(start, "start")
-	stopRaw = xmltvAttr(start, "stop")
-	channelID = xmltvAttr(start, "channel")
-	dec.titles = dec.titles[:0]
-	dec.descs = dec.descs[:0]
+	for _, attr := range start.Attr {
+		switch attr.Name.Local {
+		case "start":
+			startRaw = attr.Value
+		case "stop":
+			stopRaw = attr.Value
+		case "channel":
+			channelID = attr.Value
+		}
+	}
+	titleLimit, descLimit := maxProgrammeTitleBytes, maxProgrammeDescBytes
 	for {
 		token, err := dec.dec.Token()
 		if err != nil {
@@ -655,31 +659,36 @@ func (dec *xmltvDecoder) programme(start *xml.StartElement) (startRaw, stopRaw, 
 		case xml.StartElement:
 			switch token.Name.Local {
 			case "title":
-				value, err := dec.elementText(maxProgrammeTitleBytes)
+				value, err := dec.elementText(titleLimit)
 				if err != nil {
 					return "", "", "", "", "", err
 				}
-				dec.titles = append(dec.titles, value)
+				if value != "" {
+					title, titleLimit = value, 0
+				}
 			case "desc":
-				value, err := dec.elementText(maxProgrammeDescBytes)
+				value, err := dec.elementText(descLimit)
 				if err != nil {
 					return "", "", "", "", "", err
 				}
-				dec.descs = append(dec.descs, value)
+				if value != "" {
+					desc, descLimit = value, 0
+				}
 			default:
 				if err := dec.dec.Skip(); err != nil {
 					return "", "", "", "", "", err
 				}
 			}
 		case xml.EndElement:
-			return startRaw, stopRaw, channelID, firstText(dec.titles), firstText(dec.descs), nil
+			return startRaw, stopRaw, channelID, title, desc, nil
 		}
 	}
 }
 
 // elementText consumes the element after its start tag and returns the text
-// directly inside it, truncated to maxBytes at a UTF-8 boundary. Nested elements
-// are skipped, matching how encoding/xml fills a string field.
+// directly inside it, truncated to maxBytes at a UTF-8 boundary and trimmed.
+// A zero maxBytes validates the field without retaining its text. Nested
+// elements are skipped, matching how encoding/xml fills a string field.
 //
 // The raw token limit bounds decoder allocations. The decoded text limit
 // also covers fields whose text is spread across multiple tokens.
@@ -720,7 +729,7 @@ func (dec *xmltvDecoder) elementText(maxBytes int) (string, error) {
 			depth++
 		case xml.EndElement:
 			if depth == 0 {
-				return strings.Clone(cutUTF8(dec.buf.String(), maxBytes)), nil
+				return dec.takeText(cutUTF8(dec.buf.Bytes(), maxBytes)), nil
 			}
 			depth--
 		}
@@ -729,7 +738,7 @@ func (dec *xmltvDecoder) elementText(maxBytes int) (string, error) {
 
 // cutUTF8 returns the longest prefix of s that is at most max bytes and ends on
 // a UTF-8 rune boundary. The byte at max is available when a cut is needed.
-func cutUTF8(s string, max int) string {
+func cutUTF8(s []byte, max int) []byte {
 	if len(s) <= max {
 		return s
 	}
@@ -738,6 +747,16 @@ func cutUTF8(s string, max int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+func (dec *xmltvDecoder) takeText(text []byte) string {
+	value := string(bytes.TrimSpace(text))
+	if dec.buf.Cap() > 64<<10 {
+		// A large description or alias should not pin scratch space for the
+		// rest of the feed.
+		dec.buf = bytes.Buffer{}
+	}
+	return value
 }
 
 // elementTextLimited consumes the element after its start tag while rejecting
@@ -794,7 +813,7 @@ func (dec *xmltvDecoder) elementTextLimited(maxBytes int64) (string, error) {
 				return "", err
 			}
 		case xml.EndElement:
-			return strings.Clone(strings.TrimSpace(dec.buf.String())), nil
+			return dec.takeText(dec.buf.Bytes()), nil
 		}
 	}
 }
@@ -809,15 +828,6 @@ func xmltvAttr(start *xml.StartElement, name string) string {
 		}
 	}
 	return value
-}
-
-func firstText(values []string) string {
-	for _, value := range values {
-		if text := strings.TrimSpace(value); text != "" {
-			return text
-		}
-	}
-	return ""
 }
 
 type xmltvBuilder struct {

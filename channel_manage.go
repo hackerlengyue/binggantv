@@ -1580,7 +1580,7 @@ func (a *app) getRemoteLogoBitmap(cfg *model.Config, ch model.Channel, logoURL s
 // proxy never serves a logo fetched through another route. It runs on the UI render thread, so the
 // system-proxy branch must stay resolution-free (see remoteLogoSysProxyScope); the returned bool is
 // false when the channel's proxy configuration is malformed and the fetch must be refused.
-func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL string) (string, bool) {
+func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL string, originTier logoHostTier) (string, bool) {
 	proxySig, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	if proxyErr != nil {
 		return "", false
@@ -1591,7 +1591,7 @@ func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL st
 		proxySig = remoteLogoSysProxyScope()
 	}
 	// Origins with different redirect permissions cannot share bitmaps.
-	switch logoOriginTier(cfg, ch) {
+	switch originTier {
 	case logoHostPublic:
 		proxySig += "|public"
 	case logoHostPrivate:
@@ -1613,7 +1613,7 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 	if !logoFetchTargetAllowed(logoURL, originTier) {
 		return nil
 	}
-	cacheKey, ok := a.remoteLogoCacheKey(cfg, ch, logoURL)
+	cacheKey, ok := a.remoteLogoCacheKey(cfg, ch, logoURL, originTier)
 	if !ok {
 		return nil
 	}
@@ -1924,8 +1924,8 @@ func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
 func (a *app) resolveChannelLogoBitmap(c *ui.Context, cfg *model.Config, ch model.Channel, chName string, lightTheme bool) *ui.Bitmap {
 	if ch != nil {
 		if logoVal := strings.TrimSpace(ch[model.KeyTvgLogo]); logoVal != "" {
-			lower := strings.ToLower(logoVal)
-			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			scheme, _, hasScheme := strings.Cut(logoVal, "://")
+			if hasScheme && (strings.EqualFold(scheme, "http") || strings.ToLower(scheme) == "https") {
 				if a.isLiveUI() {
 					if bm := a.getRemoteLogoBitmapWithContext(c, cfg, ch, logoVal); bm != nil {
 						return bm
@@ -3180,11 +3180,13 @@ func (a *app) runExportSelectedChannelsM3U(ctx context.Context, requests *app, w
 // archived configs are only listed while they are expanded, and anything not matching the
 // config search box is filtered out.
 func (a *app) configShownOnConfigsPage(cfg *model.Config) bool {
-	if cfg.Archive && !a.showArchivedConfigs {
-		return false
-	}
-	q := strings.TrimSpace(strings.ToLower(a.cfgSearchQuery))
-	return q == "" || strings.Contains(strings.ToLower(cfg.DisplayTitle()), q) || strings.Contains(strings.ToLower(cfg.RemoteURL), q)
+	return configMatchesPage(cfg, a.showArchivedConfigs, normalizedChannelQuery(a.cfgSearchQuery))
+}
+
+func configMatchesPage(cfg *model.Config, showArchived bool, query string) bool {
+	return (!cfg.Archive || showArchived) && (query == "" ||
+		strings.Contains(strings.ToLower(cfg.DisplayTitle()), query) ||
+		strings.Contains(strings.ToLower(cfg.RemoteURL), query))
 }
 
 // configMoveTarget returns the index in a.configs of the config listed directly above
@@ -3229,7 +3231,7 @@ func (a *app) moveConfigOrder(id string, delta int) {
 			return
 		}
 	}
-	a.configs = next
+	a.setConfigs(next)
 	for i, c := range a.configs {
 		c.Seq = i
 	}
@@ -3616,7 +3618,7 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 			return false
 		}
 	}
-	a.configs = next
+	a.setConfigs(next)
 	for i, cfg := range a.configs {
 		cfg.Seq = i
 	}
@@ -3754,15 +3756,12 @@ func (a *app) setChannelGridSelection(sel *ui.Selection[string], gs *ui.GridStat
 // dragOrderGuard snapshots the rendered item ID order when a primary pointer press starts
 // over a reorderable grid/list so a mid-drag refresh, insertion, deletion, or external
 // reorder cannot cause MyGo's index-based Reorder callback to move the wrong item on drop.
-// Callers passing immutable projection snapshots via setRenderedWithRev avoid cloning the
-// full ID slice on every pointer-down and verify unchanged drops in O(1).
+// Immutable projection snapshots let the guard verify an unchanged drop in O(1).
 type dragOrderGuard struct {
 	renderedOrder []string
 	renderedRev   uint64
-	useRev        bool
 	pressOrder    []string
 	pressRev      uint64
-	pressUseRev   bool
 	hasPressOrder bool
 }
 
@@ -3770,14 +3769,6 @@ func dragOrderGuardState(c *ui.Context, key string) *dragOrderGuard {
 	return ui.Local(c.Root(), key, func() dragOrderGuard {
 		return dragOrderGuard{}
 	})
-}
-
-func (g *dragOrderGuard) setRendered(order []string) {
-	if g == nil {
-		return
-	}
-	g.renderedOrder = order
-	g.useRev = false
 }
 
 // setRenderedWithRev registers an immutable ID slice (such as a projection's itemIDs) and
@@ -3788,7 +3779,6 @@ func (g *dragOrderGuard) setRenderedWithRev(order []string, rev uint64) {
 	}
 	g.renderedOrder = order
 	g.renderedRev = rev
-	g.useRev = true
 }
 
 func (g *dragOrderGuard) observe(ev ui.InputEvent) {
@@ -3796,14 +3786,8 @@ func (g *dragOrderGuard) observe(ev ui.InputEvent) {
 		return
 	}
 	if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
-		if g.useRev {
-			g.pressOrder = g.renderedOrder
-			g.pressRev = g.renderedRev
-			g.pressUseRev = true
-		} else {
-			g.pressOrder = slices.Clone(g.renderedOrder)
-			g.pressUseRev = false
-		}
+		g.pressOrder = g.renderedOrder
+		g.pressRev = g.renderedRev
 		g.hasPressOrder = true
 	}
 }
@@ -3814,10 +3798,9 @@ func (g *dragOrderGuard) acceptDrop(currentOrder []string) bool {
 	}
 	pressOrder := g.pressOrder
 	pressRev := g.pressRev
-	pressUseRev := g.pressUseRev
 	g.pressOrder = nil
 	g.hasPressOrder = false
-	if pressUseRev && g.useRev && pressRev == g.renderedRev &&
+	if pressRev == g.renderedRev &&
 		len(pressOrder) == len(currentOrder) && (len(pressOrder) == 0 || &pressOrder[0] == &currentOrder[0]) {
 		return true
 	}

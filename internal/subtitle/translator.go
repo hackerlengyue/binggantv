@@ -455,9 +455,9 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 		}
 		delete(t.failureCache, key)
 	}
-	if breaker := t.breakers[config.Provider]; breaker != nil && time.Now().Before(breaker.until) {
+	if err := t.providerBackoffLocked(config.Provider); err != nil {
 		t.mu.Unlock()
-		return "", recentFailure(breaker.err)
+		return "", err
 	}
 
 	version := t.configVersion
@@ -519,14 +519,35 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 			t.mu.Unlock()
 		}
 	}()
-	call.result, call.err = t.runProviderRequest(ctx, config, edge, proxyClient, proxyErr, sem, text, key)
+	// Publish this request's outcome before another queued line takes its slot.
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-ctx.Done():
+			call.err = ctx.Err()
+			return
+		}
+	}
+	t.mu.Lock()
+	if t.configVersion == version {
+		if call.err = t.providerBackoffLocked(config.Provider); call.err != nil {
+			if t.inFlight[key] == call {
+				delete(t.inFlight, key)
+			}
+			t.mu.Unlock()
+			return
+		}
+	}
+	t.mu.Unlock()
+	call.result, call.err = runProviderRequest(ctx, config, edge, proxyClient, proxyErr, text, key)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.configVersion == version {
-		t.recordBreakerLocked(config.Provider, call.err)
-	}
 	if t.configVersion == version && t.inFlight[key] == call {
+		// Only the registered call may update provider state. A request whose
+		// last subscriber canceled can still return a late provider response.
+		t.recordBreakerLocked(config.Provider, call.err)
 		delete(t.inFlight, key)
 		if call.err == nil {
 			t.cacheTranslationLocked(key, call.result)
@@ -546,17 +567,8 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 	}
 }
 
-// runProviderRequest waits for a free provider slot, runs the request, and
-// converts a provider panic into an error so it can never crash the app.
-func (t *Translator) runProviderRequest(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, sem chan struct{}, text, key string) (result string, err error) {
-	if sem != nil {
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
+// runProviderRequest converts a provider panic into an error for its subscribers.
+func runProviderRequest(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, text, key string) (result string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = "", fmt.Errorf("%s translation: provider panic: %v", config.Provider, r)
@@ -565,12 +577,23 @@ func (t *Translator) runProviderRequest(ctx context.Context, config TranslatorCo
 	return requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, key)
 }
 
+func (t *Translator) providerBackoffLocked(provider Provider) error {
+	if breaker := t.breakers[provider]; breaker != nil && time.Now().Before(breaker.until) {
+		return recentFailure(breaker.err)
+	}
+	return nil
+}
+
 // recordBreakerLocked opens, extends, or clears the provider's circuit breaker
 // from one request outcome. Callers hold t.mu.
 func (t *Translator) recordBreakerLocked(provider Provider, err error) {
 	switch {
 	case err == nil:
-		delete(t.breakers, provider)
+		// A request already in flight when another was rejected cannot end
+		// the provider's advertised cooldown.
+		if breaker := t.breakers[provider]; breaker != nil && !time.Now().Before(breaker.until) {
+			delete(t.breakers, provider)
+		}
 	case breakerTripsOn(err):
 		breaker := t.breakers[provider]
 		if breaker == nil {
@@ -578,8 +601,10 @@ func (t *Translator) recordBreakerLocked(provider Provider, err error) {
 			t.breakers[provider] = breaker
 		}
 		breaker.failures++
-		breaker.until = time.Now().Add(breakerDelay(err, breaker.failures))
-		breaker.err = err
+		if until := time.Now().Add(breakerDelay(err, breaker.failures)); until.After(breaker.until) {
+			breaker.until = until
+			breaker.err = err
+		}
 	}
 }
 

@@ -409,7 +409,8 @@ func TestSecFix10BoundedListenerNeverBlocksLocalPeers(t *testing.T) {
 func secHardeningPublicSession(t *testing.T, id string, client *http.Client) *Session {
 	t.Helper()
 	sess := &Session{ID: id, OriginalURL: "https://origin.example/live/index.m3u8", client: client,
-		ua: "sec-hardening", jar: newOriginScopedCookieJar()}
+		originHeaders: relayHeaderTemplate(nil, "sec-hardening"), jar: newOriginScopedCookieJar()}
+	sess.crossHeaders = sess.originHeaders
 	return sess
 }
 
@@ -470,8 +471,9 @@ func TestSecFix11LocalPlaylistStillReferencesInternalSegments(t *testing.T) {
 	for _, initial := range []string{"http://127.0.0.1:8080/live.m3u8", "http://192.168.1.20:8080/live.m3u8"} {
 		relay := NewRelayServer(false)
 		upstream := "https://cdn.example/selected-variant.m3u8"
-		sess := &Session{ID: "demo-lan", initialURL: initial, OriginalURL: upstream, client: client, ua: "sec-hardening",
-			jar: newOriginScopedCookieJar()}
+		sess := &Session{ID: "demo-lan", initialURL: initial, OriginalURL: upstream, client: client,
+			originHeaders: relayHeaderTemplate(nil, "sec-hardening"), jar: newOriginScopedCookieJar()}
+		sess.crossHeaders = sess.originHeaders
 		relay.sessions[sess.ID] = sess
 		token := sess.registerAllowedURL(upstream)
 		w := httptest.NewRecorder()

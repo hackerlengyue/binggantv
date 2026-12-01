@@ -120,25 +120,50 @@ func TestReceiverRejectsLocalMediaURIsFromRemoteSOAPPeers(t *testing.T) {
 	}
 }
 
-func TestDiscoveryAnnouncementListenerEndsAtSearchDeadline(t *testing.T) {
-	announcement, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
+func TestDiscoveryAnnouncementListenerStopsWhenSearchEnds(t *testing.T) {
+	discovery, announcement, target := secLoopbackUDP(t), secLoopbackUDP(t), secLoopbackUDP(t)
+	prevDiscovery, prevAnnouncement := listenDiscoverySocket, listenAnnouncementSocket
+	t.Cleanup(func() {
+		listenDiscoverySocket, listenAnnouncementSocket = prevDiscovery, prevAnnouncement
+	})
+	listenDiscoverySocket = func() (*net.UDPConn, error) { return discovery, nil }
+	listenAnnouncementSocket = func() (*net.UDPConn, error) {
+		// The search packets have been sent. Expire the search read now while
+		// the announcement reader still has the rest of its scan budget.
+		if err := discovery.SetReadDeadline(time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		return announcement, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := discoverScan(ctx, nil, time.Minute, target.LocalAddr().String(), nil, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = announcement.Close() })
-	previous := listenAnnouncementSocket
-	listenAnnouncementSocket = func() (*net.UDPConn, error) { return announcement, nil }
-	t.Cleanup(func() { listenAnnouncementSocket = previous })
-	target, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
+	if err := announcement.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("announcement reader still open after search: %v", err)
 	}
-	t.Cleanup(func() { _ = target.Close() })
-	start := time.Now()
-	if _, err := discoverScan(t.Context(), nil, time.Second, target.LocalAddr().String(), nil, true); err != nil {
-		t.Fatal(err)
+}
+
+func TestDiscoveryPrefersLANOverVirtualSwitches(t *testing.T) {
+	candidate := func(name, addr string) ssdpInterfaceCandidate {
+		return ssdpInterfaceCandidate{
+			device: net.Interface{Name: name, Flags: net.FlagUp | net.FlagMulticast},
+			addrs:  []net.Addr{&net.IPAddr{IP: net.ParseIP(addr)}},
+		}
 	}
-	if elapsed := time.Since(start); elapsed >= 950*time.Millisecond {
-		t.Fatalf("idle discovery waited %v for announcements after the search window closed", elapsed)
+	virtual := candidate("vEthernet (WSL)", "172.21.16.1")
+	physical := candidate("Wi-Fi", "192.0.2.10")
+	for _, candidates := range [][]ssdpInterfaceCandidate{{virtual, physical}, {physical, virtual}} {
+		selected := selectSSDPInterfaces(candidates)
+		if len(selected) != 1 || selected[0].device.Name != "Wi-Fi" {
+			t.Errorf("selected interfaces %v", selected)
+		}
+	}
+	if selected := selectSSDPInterfaces([]ssdpInterfaceCandidate{virtual}); len(selected) != 1 {
+		t.Errorf("sole Hyper-V interface unavailable: %v", selected)
+	}
+	if selected := selectSSDPInterfaces([]ssdpInterfaceCandidate{candidate("Ethernet", "255.255.255.255")}); len(selected) != 0 {
+		t.Errorf("advertised broadcast address: %v", selected)
 	}
 }

@@ -160,10 +160,9 @@ type browserTab struct {
 	drawerCacheRev      uint64
 	drawerCacheTotal    int
 	drawerCacheFilter   string
-	drawerCacheStreams  []browser.SniffedStream
-	drawerCacheCardKeys []string
+	drawerCacheCards    []browserSnifferCard
 	drawerCacheChanKeys []string
-	drawerCacheChanLang string
+	drawerCacheChanLang i18n.Lang
 	drawerCacheOK       bool
 }
 
@@ -188,6 +187,7 @@ type browserWindowState struct {
 	// slow page's stale list can never overwrite the toggle the user just made.
 	bookmarkLoadSeq    uint64
 	bookmarksLoaded    bool
+	bookmarkLoading    bool
 	bookmarkErr        string
 	statusMsg          string
 	statusErr          bool
@@ -261,7 +261,7 @@ func (a *app) attachBrowserWindow(win *mygo.Window) {
 	st.hostWin = win
 	st.mu.Unlock()
 	a.browserEnsureTab(st)
-	a.refreshBrowserBookmarks(st)
+	a.ensureBrowserBookmarks(st)
 	if win != nil {
 		a.startBrowserSnifferPolling(st)
 	}
@@ -1551,19 +1551,24 @@ func isBenignBrowserLoadError(e *mygo.LoadError) bool {
 		return true
 	}
 	if isWebView2LoadError(e) {
-		// COREWEBVIEW2_WEB_ERROR_STATUS uses 9 for connection aborted and
-		// 14 for operation canceled. Status 13 is a DNS failure.
-		return e.Code == 9 || e.Code == 14
+		// WebView2 reports superseded navigations as OperationCanceled (14).
+		return e.Code == 14
 	}
 	lower := strings.ToLower(strings.TrimSpace(e.Description))
 	return strings.Contains(lower, "cancel") || strings.Contains(lower, "aborted")
 }
 
 func isWebView2LoadError(e *mygo.LoadError) bool {
+	if e == nil {
+		return false
+	}
 	return strings.Contains(strings.ToUpper(e.Description), "COREWEBVIEW2_WEB_ERROR_STATUS")
 }
 
 func browserLoadErrorDescription(language string, e *mygo.LoadError) string {
+	if e == nil {
+		return ""
+	}
 	if !isWebView2LoadError(e) {
 		return e.Description
 	}
@@ -1584,6 +1589,8 @@ func browserLoadErrorDescription(language string, e *mygo.LoadError) string {
 		return i18n.T(language, "连接超时")
 	case 8:
 		return "The server sent an invalid HTTP response"
+	case 9:
+		return i18n.T(language, "网络连接已断开")
 	case 10:
 		return "The connection was reset by the server"
 	case 11:
@@ -1598,6 +1605,8 @@ func browserLoadErrorDescription(language string, e *mygo.LoadError) string {
 		return "An unexpected browser error occurred"
 	case 17:
 		return "The site requires you to sign in"
+	case 18:
+		return "The proxy server requires authentication"
 	default:
 		return e.Description
 	}
@@ -2084,6 +2093,9 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 		return false
 	}
 	tab.stopWebViewInitTimerLocked()
+	if st.findOpen && st.activeTabLocked() == tab {
+		st.clearBrowserFindLocked()
+	}
 	if trimmed := strings.TrimSpace(rawURL); trimmed != "" {
 		st.updateBrowserPageURLLocked(tab, trimmed)
 	}
@@ -2561,17 +2573,25 @@ var browserListBookmarks = func(s *store.Store) ([]model.BrowserBookmark, error)
 	return s.ListBrowserBookmarks()
 }
 
-// refreshBrowserBookmarks reloads the saved bookmarks into the window state. Only the newest load
-// applies: a load that started before a newer one, or before a toggle/removal, is dropped when it
-// returns, so a slow read can never restore a list the user has already changed.
-//
-// A failed read leaves bookmarksLoaded false, so the next paint retries instead of leaving the
-// drawer and every star permanently empty on a transient store error.
-func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+func (a *app) ensureBrowserBookmarks(st *browserWindowState) {
 	st.mu.Lock()
-	st.bookmarksLoaded = true
-	if a.store == nil {
+	started := st.bookmarkLoadSeq != 0
+	st.mu.Unlock()
+	if !started {
+		a.refreshBrowserBookmarks(st)
+	}
+}
+
+// refreshBrowserBookmarks runs the list read off the UI thread. Only the latest
+// request may publish, so a read started before a bookmark mutation cannot
+// restore stale rows. On failure the user can retry from the bookmark panel.
+func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
+	tr := i18n.Translator(a.settings.language)
+	db := a.store
+	st.mu.Lock()
+	st.bookmarkLoadSeq++
+	seq := st.bookmarkLoadSeq
+	if db == nil {
 		st.bookmarks = nil
 		st.bookmarkURLSet = nil
 		st.bookmarkRev++
@@ -2579,15 +2599,29 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 		st.mu.Unlock()
 		return
 	}
-	st.bookmarkLoadSeq++
-	seq := st.bookmarkLoadSeq
+	st.bookmarkLoading = true
+	st.bookmarkErr = ""
 	st.mu.Unlock()
-	list, err := browserListBookmarks(a.store)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.bookmarkLoadSeq != seq {
+	read := func() {
+		list, err := browserListBookmarks(db)
+		a.dispatchTo(winScopeBrowser, func() {
+			st.applyBrowserBookmarkLoad(seq, list, err, tr)
+		})
+	}
+	if a.hasDispatcher() {
+		go read()
 		return
 	}
+	read()
+}
+
+func (st *browserWindowState) applyBrowserBookmarkLoad(seq uint64, list []model.BrowserBookmark, err error, tr func(string) string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed || st.bookmarkLoadSeq != seq {
+		return
+	}
+	st.bookmarkLoading = false
 	if err != nil {
 		st.bookmarksLoaded = false
 		st.bookmarkErr = tr("读取书签失败：") + err.Error()
@@ -2602,18 +2636,12 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 			urlSet[bm.URL] = struct{}{}
 		}
 	}
+	// Publish a fresh snapshot for readers that keep it after unlocking.
 	st.bookmarks = list
 	st.bookmarkURLSet = urlSet
 	st.bookmarkRev++
+	st.bookmarksLoaded = true
 	st.bookmarkErr = ""
-}
-
-// invalidateBrowserBookmarkLoads bumps the load sequence, so a list read already in flight returns
-// into a discard instead of overwriting the refresh the mutation itself issues.
-func (st *browserWindowState) invalidateBrowserBookmarkLoads() {
-	st.mu.Lock()
-	st.bookmarkLoadSeq++
-	st.mu.Unlock()
 }
 
 // browserBookmarkFor reports whether rawURL is saved, matching the store's normalized URL.
@@ -2689,12 +2717,17 @@ func (a *app) browserToggleBookmark(st *browserWindowState, tab *browserTab) {
 		st.setStatus(tr("本地存储不可用，无法保存书签"), true)
 		return
 	}
+	st.mu.Lock()
+	canToggle := st.bookmarksLoaded && !st.bookmarkLoading
+	st.mu.Unlock()
+	if !canToggle {
+		return
+	}
 	if _, ok := a.browserBookmarkFor(st, tab.url); ok {
 		if err := a.store.RemoveBrowserBookmarkByURL(tab.url); err != nil {
 			st.setStatus(tr("删除书签失败：")+err.Error(), true)
 			return
 		}
-		st.invalidateBrowserBookmarkLoads()
 		a.refreshBrowserBookmarks(st)
 		st.setStatus(tr("书签已删除"), false)
 		return
@@ -2710,7 +2743,6 @@ func (a *app) browserToggleBookmark(st *browserWindowState, tab *browserTab) {
 		}
 		return
 	}
-	st.invalidateBrowserBookmarkLoads()
 	a.refreshBrowserBookmarks(st)
 	st.setStatus(tr("书签已保存"), false)
 }
@@ -2724,7 +2756,6 @@ func (a *app) browserRemoveBookmark(st *browserWindowState, bm model.BrowserBook
 			return
 		}
 	}
-	st.invalidateBrowserBookmarkLoads()
 	a.refreshBrowserBookmarks(st)
 	st.setStatus(tr("书签已删除"), false)
 }
@@ -2734,7 +2765,10 @@ func (a *app) browserRemoveBookmark(st *browserWindowState, bm model.BrowserBook
 // browserChannelFromStream builds a playable channel that keeps the page's Referer and UA, which
 // most video CDNs require.
 func (a *app) browserChannelFromStream(stream browser.SniffedStream) model.Channel {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	return browserChannelForStream(stream, i18n.Translator(a.settings.language))
+}
+
+func browserChannelForStream(stream browser.SniffedStream, tr func(string) string) model.Channel {
 	ch := model.Channel{
 		model.KeyName:          browserStreamName(stream, tr),
 		model.KeyURL:           stream.URL,
@@ -2800,7 +2834,7 @@ func (a *app) browserWritableConfig() (*model.Config, error) {
 	}
 	cfg.NormalizeDefaults()
 	if a.store == nil {
-		a.configs = append(a.configs, cfg)
+		a.setConfigs(append(a.configs, cfg))
 		return cfg, nil
 	}
 	prep, err := store.PrepareConfigSaveNormalized(cfg)
@@ -2815,7 +2849,7 @@ func (a *app) browserWritableConfig() (*model.Config, error) {
 		return nil, err
 	}
 	saved.NormalizeDefaults()
-	a.configs = append(a.configs, saved)
+	a.setConfigs(append(a.configs, saved))
 	a.bumpConfigRev(saved.ID)
 	return saved, nil
 }
@@ -3042,7 +3076,7 @@ func browserPresetIcon(id string) *ui.SVG {
 
 // browserWindowView builds the sniffer browser window.
 func (a *app) browserWindowView(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
@@ -3050,9 +3084,7 @@ func (a *app) browserWindowView(c *ui.Context) {
 	st := a.browserState()
 	st.snifferDrawerOpen.Store(st.showSniffer)
 	tab := a.browserEnsureTab(st)
-	if !st.bookmarksLoaded {
-		a.refreshBrowserBookmarks(st)
-	}
+	a.ensureBrowserBookmarks(st)
 	a.bindBrowserWindowShortcuts(c, st)
 
 	ui.Row(c.Key("browser-win-root")).Fill().Children(func() {
@@ -3115,6 +3147,7 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 	reloadIgnoringCache := func() {
 		a.browserReloadPage(st, st.activeTab(), true)
 	}
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyR, reloadIgnoringCache)
 	c.OnShortcut(ui.Shift, ui.KeyF5, reloadIgnoringCache)
 	c.OnShortcut(ui.Ctrl, ui.KeyF5, reloadIgnoringCache)
 	back := func() {
@@ -3221,9 +3254,9 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 // renderBrowserTabBar draws the tab strip integrated into the inset titlebar with drag space,
 // active tab pill chrome, and hover-revealed close buttons on inactive tabs.
 func (a *app) renderBrowserTabBar(c *ui.Context, st *browserWindowState, tk *theme.Tokens, tr func(string) string) {
+	var tabBuffer [browser.MaxTabs]*browserTab
 	st.mu.Lock()
-	tabs := make([]*browserTab, len(st.tabs))
-	copy(tabs, st.tabs)
+	tabs := append(tabBuffer[:0], st.tabs...)
 	activeID := st.activeTabID
 	st.mu.Unlock()
 	canAdd := len(tabs) < browser.MaxTabs
@@ -3310,6 +3343,7 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 	backDisabled := !hasLiveView || !tab.canGoBack
 	forwardDisabled := !hasLiveView || !tab.canGoForward
 	bookmarkCount := len(st.bookmarks)
+	bookmarkBusy := !st.bookmarksLoaded || st.bookmarkLoading
 	tabZoom := browserTabZoomLocked(tab)
 	muted := tab.muted
 	sniffCount := tab.snifferBadgeCount()
@@ -3398,7 +3432,7 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 				GlyphSize: 15,
 				Active:    bookmarked,
 				Title:     bookmarkTitle,
-			}).Disabled(onStartPage)
+			}).Disabled(onStartPage || (a.store != nil && bookmarkBusy))
 			if bookmarked && !onStartPage {
 				starBtn.TextColor(tk.Warning)
 			}
@@ -3611,8 +3645,7 @@ func browserCardSurface(tk *theme.Tokens, hovered, pressed bool) (bg, border ui.
 // renderBrowserHome draws the nine preset sites and the recent-bookmarks strip.
 func (a *app) renderBrowserHome(c *ui.Context, st *browserWindowState, tab *browserTab, tk *theme.Tokens, tr func(string) string) {
 	st.mu.Lock()
-	bookmarks := make([]model.BrowserBookmark, len(st.bookmarks))
-	copy(bookmarks, st.bookmarks)
+	bookmarks := st.bookmarks
 	bookmarkErr := st.bookmarkErr
 	st.mu.Unlock()
 	columns := browserHomeGridColumns(browserHomeContentWidth(c, st))
@@ -3652,9 +3685,7 @@ func (a *app) renderBrowserHome(c *ui.Context, st *browserWindowState, tab *brow
 							st.showSniffer = false
 						}
 					})
-					if bookmarkErr != "" {
-						ui.Text(c, bookmarkErr).FontSize(11.5).TextColor(tk.Error).SingleLine()
-					}
+					a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
 					if len(bookmarks) == 0 {
 						ui.Row(c.Key("bw-home-empty-bookmarks")).FillWidth().AlignItems(ui.Center).Gap(8).
 							Padding(14, 16).Radius(12).Background(tk.FillQuaternary).Border(1, tk.BorderSecondary).Children(func() {
@@ -3790,8 +3821,7 @@ func (a *app) renderBrowserPreviewCard(c *ui.Context, st *browserWindowState, ta
 // renderBrowserBookmarksDrawer draws the right-hand saved-pages panel.
 func (a *app) renderBrowserBookmarksDrawer(c *ui.Context, st *browserWindowState, tk *theme.Tokens, tr func(string) string) {
 	st.mu.Lock()
-	bookmarks := make([]model.BrowserBookmark, len(st.bookmarks))
-	copy(bookmarks, st.bookmarks)
+	bookmarks := st.bookmarks
 	bookmarkErr := st.bookmarkErr
 	st.mu.Unlock()
 
@@ -3810,14 +3840,12 @@ func (a *app) renderBrowserBookmarksDrawer(c *ui.Context, st *browserWindowState
 				st.showBookmarks = false
 			}
 		})
-		ui.Text(c, i18n.Tf(a.settings.language, "已收藏 %d / 100", len(bookmarks))).
+		ui.Text(c, fmt.Sprintf(tr("已收藏 %d / 100"), len(bookmarks))).
 			FontSize(11).TextColor(tk.TextDescription).Padding(0, 14, 8, 14)
 		layout.Divider(c, layout.DividerProps{})
 		layout.ScrollArea(c.Key("bw-bookmarks-scroll"), layout.ScrollAreaProps{}, func() {
 			ui.Column(c).FillWidth().Padding(8, 10).Gap(2).Children(func() {
-				if bookmarkErr != "" {
-					ui.Text(c, bookmarkErr).FontSize(11.5).TextColor(tk.Error).SingleLine()
-				}
+				a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
 				if len(bookmarks) == 0 {
 					ui.Column(c).FillWidth().Padding(24, 8).Center().Children(func() {
 						ui.Text(c, tr("暂无书签")).FontSize(12.5).TextColor(tk.TextDescription)
@@ -3830,6 +3858,19 @@ func (a *app) renderBrowserBookmarksDrawer(c *ui.Context, st *browserWindowState
 			})
 		}).FillWidth().Grow(1).Shrink(1).MinHeight(0)
 	})
+}
+
+func (a *app) renderBrowserBookmarkError(c *ui.Context, st *browserWindowState, msg string, tk *theme.Tokens, tr func(string) string) {
+	if msg == "" {
+		return
+	}
+	ui.Text(c, msg).FontSize(11.5).TextColor(tk.Error).SingleLine()
+	if a.store != nil {
+		action.Button(c.Key("bw-bookmark-retry"), tr("重试"), action.ButtonProps{
+			Variant: action.Text,
+			Size:    theme.Small,
+		}).OnClick(func() { a.refreshBrowserBookmarks(st) })
+	}
 }
 
 // renderBrowserBookmarkRow draws one saved page with open and delete actions.
@@ -3950,57 +3991,67 @@ func (tab *browserTab) snifferBadgeCount() int {
 	return playable
 }
 
-// snifferDrawerEntries returns the memoized filtered+sorted sniffer drawer stream list and
-// their stable card keys, rebuilt only when (collectorRev, collector.Count(), filter) changes.
-func (tab *browserTab) snifferDrawerEntries(filter string) ([]browser.SniffedStream, []string) {
+type browserSnifferCard struct {
+	stream browser.SniffedStream
+	key    string
+	format string
+	color  display.TagColor
+	time   string
+}
+
+// snifferDrawerEntries returns the filtered and sorted stream cards. Card
+// labels and keys are derived once per collector revision or filter change.
+func (tab *browserTab) snifferDrawerEntries(filter string) []browserSnifferCard {
 	if tab == nil || tab.collector == nil {
-		return nil, nil
+		return nil
 	}
 	total := tab.collector.Count()
 	if tab.drawerCacheOK && tab.drawerCacheRev == tab.collectorRev && tab.drawerCacheTotal == total && tab.drawerCacheFilter == filter {
-		return tab.drawerCacheStreams, tab.drawerCacheCardKeys
+		return tab.drawerCacheCards
 	}
-	all := tab.collector.List()
-	filtered := browserFilterStreams(all, filter)
+	filtered := browserFilterStreams(tab.collector.List(), filter)
 	if len(filtered) > 1 {
 		slices.SortStableFunc(filtered, func(x, y browser.SniffedStream) int {
 			return browserStreamDisplayRank(y) - browserStreamDisplayRank(x)
 		})
 	}
-	cardKeys := make([]string, len(filtered))
-	if len(filtered) > 0 {
-		seen := make(map[string]int, len(filtered))
-		for i, stream := range filtered {
-			cardKeys[i] = browserStreamCardKey(stream, seen)
+	cards := make([]browserSnifferCard, len(filtered))
+	seen := make(map[string]int, len(filtered))
+	for i, stream := range filtered {
+		cards[i] = browserSnifferCard{
+			stream: stream,
+			key:    "bw-stream-" + browserStreamCardKey(stream, seen),
+			format: strings.ToUpper(strings.TrimSpace(stream.Format)),
+			color:  browserFormatColor(stream.Format),
+			time:   stream.DetectedAt.Format("15:04:05"),
 		}
 	}
 	tab.drawerCacheRev = tab.collectorRev
 	tab.drawerCacheTotal = total
 	tab.drawerCacheFilter = filter
-	tab.drawerCacheStreams = filtered
-	tab.drawerCacheCardKeys = cardKeys
+	tab.drawerCacheCards = cards
 	tab.drawerCacheChanKeys = nil
-	tab.drawerCacheChanLang = ""
 	tab.drawerCacheOK = true
-	return filtered, cardKeys
+	return cards
 }
 
 // snifferDrawerChannelKey lazily computes and caches the deduplication channel key for entry i
 // of the memoized sniffer drawer list so favorite status checks avoid allocating model.Channel
 // maps per stream per frame.
-func (tab *browserTab) snifferDrawerChannelKey(i int, a *app) string {
-	if tab == nil || i < 0 || i >= len(tab.drawerCacheStreams) {
+func (tab *browserTab) snifferDrawerChannelKey(i int, lang i18n.Lang) string {
+	if tab == nil || i < 0 || i >= len(tab.drawerCacheCards) {
 		return ""
 	}
-	lang := a.settings.language
-	if tab.drawerCacheChanLang != lang || len(tab.drawerCacheChanKeys) != len(tab.drawerCacheStreams) {
-		tab.drawerCacheChanKeys = make([]string, len(tab.drawerCacheStreams))
+	if tab.drawerCacheChanLang != lang || len(tab.drawerCacheChanKeys) != len(tab.drawerCacheCards) {
+		tab.drawerCacheChanKeys = make([]string, len(tab.drawerCacheCards))
 		tab.drawerCacheChanLang = lang
 	}
 	if key := tab.drawerCacheChanKeys[i]; key != "" {
 		return key
 	}
-	key := a.browserChannelFromStream(tab.drawerCacheStreams[i]).Key()
+	key := browserChannelForStream(tab.drawerCacheCards[i].stream, func(s string) string {
+		return i18n.TForLang(lang, s)
+	}).Key()
 	tab.drawerCacheChanKeys[i] = key
 	return key
 }
@@ -4008,10 +4059,14 @@ func (tab *browserTab) snifferDrawerChannelKey(i int, a *app) string {
 // renderBrowserSnifferDrawer draws the sniffed-streams panel with filters and actions.
 func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, tab *browserTab, tk *theme.Tokens, tr func(string) string) {
 	st.mu.Lock()
-	filtered, cardKeys := tab.snifferDrawerEntries(st.snifferFilter)
+	cards := tab.snifferDrawerEntries(st.snifferFilter)
 	canClear := tab != nil && tab.collector.Count() > 0
 	st.mu.Unlock()
 	onStartPage := tab == nil || strings.TrimSpace(tab.url) == ""
+	var lang i18n.Lang
+	if len(a.favoriteKeys) > 0 {
+		lang = i18n.ResolveLanguage(a.settings.language)
+	}
 
 	ui.Box(c).Width(1).AlignSelf(ui.Stretch).Shrink(0).Background(tk.Border)
 	ui.Column(c.Key("bw-sniffer-drawer")).FillHeight().AlignSelf(ui.Stretch).MinHeight(0).Width(366).Shrink(0).
@@ -4059,21 +4114,21 @@ func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, 
 			}).Disabled(!canClear).Clicked() {
 				a.browserClearSniffer(st)
 			}
-			ui.Text(c, i18n.Tf(a.settings.language, "%d 个视频流", len(filtered))).
+			ui.Text(c, i18n.Tf(a.settings.language, "%d 个视频流", len(cards))).
 				FontSize(11).TextColor(tk.TextDescription).Grow(1).SingleLine()
 		})
 		layout.Divider(c, layout.DividerProps{})
 		layout.ScrollArea(c.Key("bw-sniffer-scroll"), layout.ScrollAreaProps{}, func() {
 			ui.Column(c).FillWidth().Padding(8, 10).Gap(8).Children(func() {
-				if len(filtered) == 0 {
+				if len(cards) == 0 {
 					ui.Column(c).FillWidth().Padding(24, 8).Center().Gap(6).Children(func() {
 						ui.Icon(c, lucide.Radar()).FontSize(22).TextColor(tk.TextQuaternary)
 						ui.Text(c, tr("暂无嗅探结果")).FontSize(12.5).TextColor(tk.TextDescription)
 					})
 					return
 				}
-				for i, stream := range filtered {
-					a.renderBrowserStreamCard(c, st, tab, i, stream, cardKeys[i], tk, tr)
+				for i, card := range cards {
+					a.renderBrowserStreamCard(c, tab, i, card, tk, lang, tr)
 				}
 			})
 		}).FillWidth().Grow(1).Shrink(1).MinHeight(0)
@@ -4081,40 +4136,41 @@ func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, 
 }
 
 // renderBrowserStreamCard draws one sniffed stream with its direct actions.
-func (a *app) renderBrowserStreamCard(c *ui.Context, st *browserWindowState, tab *browserTab, idx int, stream browser.SniffedStream, cardKey string, tk *theme.Tokens, tr func(string) string) {
+func (a *app) renderBrowserStreamCard(c *ui.Context, tab *browserTab, idx int, card browserSnifferCard, tk *theme.Tokens, lang i18n.Lang, tr func(string) string) {
+	stream := card.stream
 	kindLabel, kindColor := browserKindTag(stream.Kind, tr)
-	format := strings.ToUpper(strings.TrimSpace(stream.Format))
+	format := card.format
 	if format == "" {
 		format = tr("未知")
 	}
 	favorited := false
 	if len(a.favoriteKeys) > 0 {
-		favorited = a.favoriteKeys[tab.snifferDrawerChannelKey(idx, a)]
+		favorited = a.favoriteKeys[tab.snifferDrawerChannelKey(idx, lang)]
 	}
 	favoriteLabel := tr("收藏")
 	if favorited {
 		favoriteLabel = tr("取消收藏")
 	}
-	layout.Block(c.Key("bw-stream-"+cardKey), layout.BlockProps{
+	layout.Block(c.Key(card.key), layout.BlockProps{
 		Variant: layout.BlockOutlined,
 	}).FillWidth().Padding(10, 12).Gap(6).Radius(tk.BorderRadius).Border(1, tk.BorderSecondary).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			lobeTag(c, format, browserFormatColor(stream.Format), display.TagFilled)
+			lobeTag(c, format, card.color, display.TagFilled)
 			lobeTag(c, kindLabel, kindColor, display.TagBorderless)
-			ui.Text(c, stream.DetectedAt.Format("15:04:05")).FontSize(10).TextColor(tk.TextTertiary).
+			ui.Text(c, card.time).FontSize(10).TextColor(tk.TextTertiary).
 				Grow(1).SingleLine()
 		})
 		ui.Text(c, stream.URL).FontSize(11).TextColor(tk.TextDescription).SingleLine().MinWidth(0).Shrink(1)
 		// Wrap keeps the actions of a narrow drawer readable: non-CJK labels run past a 366-DIP
 		// panel when they share one line, so the row flows onto a second line instead of clipping.
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
-			if action.Button(c.Key("bw-stream-play-"+cardKey), tr("用 饼干TV 播放"), action.ButtonProps{
+			if action.Button(c.Key("play"), tr("用 饼干TV 播放"), action.ButtonProps{
 				Variant: action.Primary,
 				Size:    theme.Small,
 			}).Clicked() {
 				a.browserPlayStream(stream)
 			}
-			if action.Button(c.Key("bw-stream-add-"+cardKey), tr("添加到配置"), action.ButtonProps{
+			if action.Button(c.Key("add"), tr("添加到配置"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Clicked() {
@@ -4122,7 +4178,7 @@ func (a *app) renderBrowserStreamCard(c *ui.Context, st *browserWindowState, tab
 					a.setNotice(err.Error(), true)
 				}
 			}
-			if action.Button(c.Key("bw-stream-fav-"+cardKey), favoriteLabel, action.ButtonProps{
+			if action.Button(c.Key("fav"), favoriteLabel, action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Clicked() {
@@ -4130,7 +4186,7 @@ func (a *app) renderBrowserStreamCard(c *ui.Context, st *browserWindowState, tab
 					a.setNotice(err.Error(), true)
 				}
 			}
-			if action.ActionIcon(c.Key("bw-stream-copy-"+cardKey), lucide.Copy(), action.ActionIconProps{
+			if action.ActionIcon(c.Key("copy"), lucide.Copy(), action.ActionIconProps{
 				Variant:   action.ActionIconBorderless,
 				BlockSize: 24,
 				GlyphSize: 13,

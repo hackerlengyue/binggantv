@@ -2,6 +2,7 @@ package preview
 
 import (
 	"errors"
+	"image"
 	"io"
 	"os"
 	"os/exec"
@@ -9,8 +10,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
+
+	"binggantv/internal/winproc"
 )
 
 func TestWindowsPreviewSubprocessSuppressesConsole(t *testing.T) {
@@ -48,7 +52,7 @@ func TestWindowsLogoReaderSharesDeleteOnLongPath(t *testing.T) {
 func TestWindowsLogoFileChangeRetriesSharingErrors(t *testing.T) {
 	for _, errno := range []error{windows.ERROR_SHARING_VIOLATION, windows.ERROR_ACCESS_DENIED} {
 		attempts := 0
-		err := retryLogoFileChange(func() error {
+		err := winproc.RetrySharingViolation(func() error {
 			attempts++
 			if attempts == 1 {
 				return &os.LinkError{Op: "rename", Err: errno}
@@ -60,11 +64,39 @@ func TestWindowsLogoFileChangeRetriesSharingErrors(t *testing.T) {
 		}
 	}
 	attempts := 0
-	err := retryLogoFileChange(func() error {
+	err := winproc.RetrySharingViolation(func() error {
 		attempts++
 		return os.ErrNotExist
 	})
 	if !errors.Is(err, os.ErrNotExist) || attempts != 1 {
 		t.Errorf("nontransient error: attempts=%d, err=%v", attempts, err)
+	}
+}
+
+func TestWindowsThumbnailReplacesBrieflyLockedDestination(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir, "", 1, time.Second)
+	t.Cleanup(m.CancelAll)
+	m.WaitDiskIndexReady()
+	dest := m.diskPath("station")
+	temp := filepath.Join(dir, ".tmp-station.jpg")
+	for p, value := range map[string]string{dest: "old", temp: "new"} {
+		if err := os.WriteFile(p, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := os.Open(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	timer := time.AfterFunc(25*time.Millisecond, func() { _ = reader.Close() })
+	defer timer.Stop()
+	path, ok := m.commitDiskThumbIfGen("station", image.NewRGBA(image.Rect(0, 0, 2, 2)), temp, 2, 2, m.gen)
+	if !ok || path != dest {
+		t.Fatalf("published %q, %v", path, ok)
+	}
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "new" {
+		t.Fatalf("published data %q, %v", data, err)
 	}
 }

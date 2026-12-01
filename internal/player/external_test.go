@@ -2,8 +2,23 @@ package player
 
 import (
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
+
+func TestURLPrefixMatchesLowercasedPrefix(t *testing.T) {
+	for _, target := range []string{"https://example.com/Live", "HTTPS://example.com/Live", "İİNA://open", "vlc://Open", "httpſ://example.com", "file://clip.mp4"} {
+		for _, prefixes := range [][]string{remoteStreamPrefixes, externalDeepLinkPrefixes} {
+			for _, prefix := range prefixes {
+				want := strings.HasPrefix(strings.ToLower(target), prefix)
+				if got := hasURLPrefix(target, prefix); got != want {
+					t.Errorf("hasURLPrefix(%q, %q) = %v, want %v", target, prefix, got, want)
+				}
+			}
+		}
+	}
+}
 
 func TestWindowsExternalPlayerDiscovery(t *testing.T) {
 	const target = "https://example.test/live"
@@ -114,5 +129,16 @@ func TestExternalMPVUnix(t *testing.T) {
 				t.Fatalf("commands = %v, want %v", env.ran, want)
 			}
 		})
+	}
+}
+
+func TestWindowsExternalPlayerDecodesLegacyDriveFileURL(t *testing.T) {
+	env := setupExternalTestEnv(t, "windows")
+	env.lookMap["mpv.exe"] = `C:\Apps\mpv.exe`
+	if err := LaunchExternalPlayer(ExternalMPV, "file://C%3A/My%20Videos/clip.mp4"); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.ran) != 1 || !slices.Equal(env.ran[0].args, []string{"--", `C:\My Videos\clip.mp4`}) {
+		t.Fatalf("Windows mpv command = %+v", env.ran)
 	}
 }

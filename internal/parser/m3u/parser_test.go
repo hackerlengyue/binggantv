@@ -3,6 +3,7 @@ package m3u
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,33 @@ import (
 
 	"binggantv/internal/model"
 )
+
+func TestM3UIgnoresCommentWithExtInfPrefix(t *testing.T) {
+	res, err := ParseString(`#EXTM3U
+#EXTINF:-1 tvg-id="news",News
+#EXTVLCOPT:http-user-agent=ProviderAgent
+#EXTINFORMATION: additional station information
+https://example.com/news.m3u8
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := res.Channels[0]
+	if ch.Name() != "News" || ch[model.KeyTvgID] != "news" || ch[model.KeyHTTPUserAgent] != "ProviderAgent" {
+		t.Fatalf("channel lost its entry metadata: %+v", ch)
+	}
+}
+
+func TestM3UAcceptsWhitespaceAfterExtInf(t *testing.T) {
+	res, err := ParseString("#EXTM3U\n#EXTINF -1 tvg-id=\"news\",News\nhttps://example.com/news.m3u8\n" +
+		"#extinf\t-1,Weather\nhttps://example.com/weather.m3u8\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chs := res.Channels; len(chs) != 2 || chs[0].Name() != "News" || chs[0].TvgID() != "news" || chs[1].Name() != "Weather" {
+		t.Fatalf("channel metadata lost on colonless EXTINF entries: %+v", chs)
+	}
+}
 
 func TestParseM3UFullAttributesAndRoundTrip(t *testing.T) {
 	input := `#EXTM3U url-tvg="https://epg.aptv.app/,https://epg.aptv.app/pp.xml.gz" catchup="append" catchup-source="?start=${(b)timestamp}&end=${(e)timestamp}" http-user-agent="GlobalUA/1.0"
@@ -474,5 +502,26 @@ func TestRound8MalformedPrimaryDoesNotAttachAltRouteToPrecedingChannel(t *testin
 	}
 	if len(resV.Channels) != 1 || len(resV.Channels[0].SubChannels()) != 1 {
 		t.Fatalf("valid alt route failed to attach: channels=%d subs=%d", len(resV.Channels), len(resV.Channels[0].SubChannels()))
+	}
+}
+
+func TestTXTRelativeURLWithCommasInQuery(t *testing.T) {
+	base, err := url.Parse("https://example.com/lists/main.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlist := "News, Local,streams/live.m3u8?ids=1,2\nstreams/music.m3u8?ids=3,4\nOther,https://example.com/other\n"
+	res, err := ParseBytesWithBase([]byte(playlist), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Channels) != 3 {
+		t.Fatalf("parsed %d channels: %v", len(res.Channels), res.Channels)
+	}
+	if ch := res.Channels[0]; ch.Name() != "News, Local" || ch.URL() != "https://example.com/lists/streams/live.m3u8?ids=1,2" {
+		t.Errorf("named relative URL = %v", ch)
+	}
+	if ch := res.Channels[1]; ch.Name() != model.DefaultUntitledChannel || ch.URL() != "https://example.com/lists/streams/music.m3u8?ids=3,4" {
+		t.Errorf("bare relative URL = %v", ch)
 	}
 }

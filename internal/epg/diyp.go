@@ -117,21 +117,22 @@ func clockSeconds(raw string) (int, bool) {
 	if clock == "24:00" || clock == "24:00:00" {
 		return 86400, true
 	}
-	parts := strings.Split(clock, ":")
-	if len(parts) != 2 && len(parts) != 3 {
+	hourText, rest, found := strings.Cut(clock, ":")
+	if !found {
 		return 0, false
 	}
-	hour, ok := parseClockPart(parts[0], 1, 2, 23)
+	minuteText, secondText, hasSeconds := strings.Cut(rest, ":")
+	hour, ok := parseClockPart(hourText, 1, 2, 23)
 	if !ok {
 		return 0, false
 	}
-	minute, ok := parseClockPart(parts[1], 2, 2, 59)
+	minute, ok := parseClockPart(minuteText, 2, 2, 59)
 	if !ok {
 		return 0, false
 	}
 	second := 0
-	if len(parts) == 3 {
-		second, ok = parseClockPart(parts[2], 2, 2, 59)
+	if hasSeconds {
+		second, ok = parseClockPart(secondText, 2, 2, 59)
 		if !ok {
 			return 0, false
 		}
@@ -158,8 +159,11 @@ func parseClockPart(s string, minLen, maxLen, maxVal int) (int, bool) {
 
 func atClock(day civilDate, seconds int, zone *time.Location, after ...time.Time) time.Time {
 	hour, minute, second := seconds/3600, seconds/60%60, seconds%60
-	wall := time.Date(day.year, day.month, day.day, hour, minute, second, 0, time.UTC)
 	candidate := time.Date(day.year, day.month, day.day, hour, minute, second, 0, zone)
+	if zone == time.UTC {
+		return candidate
+	}
+	wall := time.Date(day.year, day.month, day.day, hour, minute, second, 0, time.UTC)
 	_, offset := candidate.Zone()
 	delta := wall.Unix() - (candidate.Unix() + int64(offset))
 	if delta != 0 {

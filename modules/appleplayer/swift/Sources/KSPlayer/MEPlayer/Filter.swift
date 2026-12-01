@@ -49,8 +49,9 @@ class MEFilter {
         guard let graph = avfilter_graph_alloc() else { return false }
         self.graph = graph
         graph.pointee.opaque = Unmanaged.passUnretained(options).toOpaque()
-        var inputs = avfilter_inout_alloc()
-        var outputs = avfilter_inout_alloc()
+        // parse2 allocates both output lists, including on partial parses.
+        var inputs: UnsafeMutablePointer<AVFilterInOut>?
+        var outputs: UnsafeMutablePointer<AVFilterInOut>?
         defer {
             avfilter_inout_free(&inputs)
             avfilter_inout_free(&outputs)
@@ -143,6 +144,7 @@ class MEFilter {
             filters = options.videoFilterChain(softwareFrame: inputFrame.pointee.format != AV_PIX_FMT_VIDEOTOOLBOX.rawValue)
         }
         guard !filters.isEmpty else {
+            if graph != nil { flush() }
             completionHandler(inputFrame, nil)
             return
         }
@@ -156,12 +158,19 @@ class MEFilter {
         // "unknown" rational, instead.
         newParams.frame_rate = nominalFrameRate > 0 ? av_d2q(Double(nominalFrameRate), 100_000) : AVRational(num: 0, den: 1)
         newParams.sample_rate = inputFrame.pointee.sample_rate
-        // Borrow the layout for the comparison and copy only before storing it.
+        // Borrow both references for comparison and take ownership before setup.
         newParams.ch_layout = inputFrame.pointee.ch_layout
+        newParams.hw_frames_ctx = inputFrame.pointee.hw_frames_ctx
         if self.params != newParams || self.filters != filters {
             newParams.ch_layout = inputFrame.pointee.ch_layout.ownedCopy()
             if let ctx = inputFrame.pointee.hw_frames_ctx {
                 newParams.hw_frames_ctx = av_buffer_ref(ctx)
+                guard newParams.hw_frames_ctx != nil else {
+                    uninitParams(&newParams)
+                    flush()
+                    completionHandler(inputFrame, nil)
+                    return
+                }
             }
             if !setup(filters: filters, params: &newParams) {
                 uninitParams(&newParams)

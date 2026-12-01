@@ -759,7 +759,8 @@ func loadDroppedSubtitle(a *app, path string, reqID uint64) {
 		droppedSubtitleLoader(a, path, reqID)
 		return
 	}
-	go a.loadSidecarSubtitleFile(path, reqID)
+	a.player.sidecarImportSeq++
+	go a.loadSidecarSubtitleFile(path, reqID, a.player.sidecarImportSeq)
 }
 
 func openDroppedMainWindow(m *windowManager) {

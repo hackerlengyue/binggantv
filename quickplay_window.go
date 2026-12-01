@@ -311,10 +311,9 @@ func (a *app) cancelQuickPlayProbeOnEdit(in ui.Element) {
 		return
 	}
 	a.quickPlayError = ""
-	if !a.quickLinkProbeSnapshot().checking {
-		return
+	if a.quickLinkProbeSnapshot().checking {
+		a.nextQuickProbeSeq()
 	}
-	a.nextQuickProbeSeq()
 	a.setQuickLinkProbe(modalLinkProbe{})
 }
 
@@ -437,6 +436,7 @@ func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
 	rec.LastPlayedAt = time.Now()
 	prev := a.quickPlayHistory
 	dk := rec.dedupeKey()
+	rec.Fingerprint = dk
 	next := slices.DeleteFunc(slices.Clone(a.quickPlayHistory), func(existing quickPlayRecord) bool {
 		return existing.dedupeKey() == dk
 	})
@@ -860,7 +860,7 @@ func (a *app) renderQuickPlayLocalTab(c *ui.Context) {
 
 	// Prune once when the tab is first built (window open), never on every frame: drops size
 	// labels for videos that left the history from any call site. Delete / clear handlers
-	// evict their own paths immediately; in-flight probes are left to the next open.
+	// evict their own paths immediately.
 	if first := ui.Local(c.Root(), "qp-local-size-pruned", func() bool { return true }); *first {
 		a.pruneLocalVideoSizeCache()
 		*first = false
@@ -1051,7 +1051,7 @@ var localVideoStatFn = os.Stat
 type localVideoSizeEntry struct {
 	label    string
 	resolved time.Time
-	inflight bool // a background probe for a network-share path is running
+	inflight bool // a background stat is running
 	// probeGen identifies the probe that owns an in-flight entry. A probe publishes its
 	// result only while the entry still carries the generation it started with, so a slow
 	// probe for a path that was removed and re-added can never overwrite the newer result.
@@ -1063,21 +1063,6 @@ var (
 	localVideoSizeCache    = map[string]localVideoSizeEntry{}
 	localVideoSizeProbeSeq uint64
 )
-
-// isNetworkSharePath reports whether p points at a UNC / network share
-// (\\server\share or //server/share) whose stat may block for seconds when
-// the host is offline.
-func isNetworkSharePath(p string) bool {
-	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
-}
-
-func statLocalVideoLabel(p string) string {
-	fi, err := localVideoStatFn(p)
-	if err != nil || fi.IsDir() {
-		return ""
-	}
-	return formatQuickPlayFileSize(fi.Size())
-}
 
 // storeLocalVideoSizeLocked adds a resolved entry while keeping the cache
 // bounded: expired entries are dropped first, then arbitrary non-in-flight
@@ -1120,7 +1105,7 @@ func evictLocalVideoSizeCache(paths ...string) {
 	localVideoSizeMu.Lock()
 	defer localVideoSizeMu.Unlock()
 	for _, p := range paths {
-		delete(localVideoSizeCache, strings.TrimSpace(p))
+		delete(localVideoSizeCache, p)
 	}
 }
 
@@ -1131,28 +1116,16 @@ func resetLocalVideoSizeCache() {
 	localVideoSizeCache = map[string]localVideoSizeEntry{}
 }
 
-// pruneLocalVideoSizeCache drops entries for paths that are no longer in the
-// local video history. In-flight probes are left alone: the finishing
-// goroutine re-stores its result unconditionally and the next prune removes
-// it. Runs on the UI thread only.
+// pruneLocalVideoSizeCache drops entries for paths that left the local video
+// history. An in-flight probe loses ownership when its entry is removed.
 func (a *app) pruneLocalVideoSizeCache() {
 	localVideoSizeMu.Lock()
 	defer localVideoSizeMu.Unlock()
 	if len(localVideoSizeCache) == 0 {
 		return
 	}
-	for k, e := range localVideoSizeCache {
-		if e.inflight {
-			continue
-		}
-		found := false
-		for _, v := range a.localVideoHistory {
-			if strings.TrimSpace(v.Path) == k {
-				found = true
-				break
-			}
-		}
-		if !found {
+	for k := range localVideoSizeCache {
+		if !slices.ContainsFunc(a.localVideoHistory, func(v localVideoRecord) bool { return v.Path == k }) {
 			delete(localVideoSizeCache, k)
 		}
 	}
@@ -1165,11 +1138,10 @@ func (a *app) pruneLocalVideoSizeCache() {
 // shares are treated the same way — even a mounted share can take seconds to
 // answer, so no render frame may wait on it.
 func (a *app) localVideoFileSizeLabel(path string) string {
-	p := strings.TrimSpace(path)
-	if p == "" {
+	if path == "" {
 		return ""
 	}
-	return a.videoFileSizeLabelAsync(p, time.Now())
+	return a.videoFileSizeLabelAsync(path, time.Now())
 }
 
 // videoFileSizeLabelAsync never stats synchronously: a cache miss (or an

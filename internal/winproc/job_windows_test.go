@@ -1,13 +1,18 @@
 package winproc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -20,8 +25,10 @@ func TestSystemToolPath(t *testing.T) {
 	if got, want := SystemToolPath("taskkill.exe"), filepath.Join(systemDir, "taskkill.exe"); got != want {
 		t.Fatalf("SystemToolPath = %q, want %q", got, want)
 	}
-	if got := SystemToolPath(`..\taskkill.exe`); got != "" {
-		t.Fatalf("SystemToolPath accepted a relative path: %q", got)
+	for _, invalid := range []string{`..\taskkill.exe`, "NUL.exe", "bad?.exe", "bad\x00.exe"} {
+		if got := SystemToolPath(invalid); got != "" {
+			t.Errorf("SystemToolPath(%q) = %q", invalid, got)
+		}
 	}
 }
 
@@ -84,5 +91,75 @@ func TestKillOnCloseJobKillsDescendantAfterParentExit(t *testing.T) {
 	release()
 	if status, err := windows.WaitForSingleObject(descendant, 5000); err != nil || status != windows.WAIT_OBJECT_0 {
 		t.Fatalf("descendant after job close: wait status %d, error %v", status, err)
+	}
+}
+
+func TestConfigureMediaCommandWithoutContext(t *testing.T) {
+	cmd := exec.Command(SystemToolPath("cmd.exe"), "/d", "/c", "exit 0")
+	shared := &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_PROCESS_GROUP}
+	cmd.SysProcAttr = shared
+	ConfigureMediaProcess(cmd, time.Second)
+	if cmd.Cancel != nil || shared.HideWindow || shared.CreationFlags != windows.CREATE_NEW_PROCESS_GROUP {
+		t.Fatalf("plain command cancellation or shared flags changed: %+v", shared)
+	}
+	if !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags != windows.CREATE_NEW_PROCESS_GROUP|windows.CREATE_NO_WINDOW {
+		t.Fatalf("unexpected configured process attributes: %+v", cmd.SysProcAttr)
+	}
+	if err := RunInKillOnCloseJob(cmd); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJobLimitFlagsRetainDescendants(t *testing.T) {
+	job, err := createKillOnCloseJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(job)
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	var pin runtime.Pinner
+	pin.Pin(&info)
+	defer pin.Unpin()
+	err = windows.QueryInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.BasicLimitInformation.LimitFlags; got&windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0 ||
+		got&(windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK|windows.JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK) != 0 {
+		t.Fatalf("job does not retain descendants: limits %#x", got)
+	}
+}
+
+func TestRunInJobDrainsInheritedOutput(t *testing.T) {
+	const role = "KANKAN_TEST_PIPE_JOB_ROLE"
+	const selector = "-test.run=^TestRunInJobDrainsInheritedOutput$"
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch os.Getenv(role) {
+	case "parent":
+		child := exec.Command(exe, selector)
+		child.Env = append(os.Environ(), role+"=child")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(os.Stdout, "root output")
+		_ = child.Process.Release()
+		os.Exit(0)
+	case "child":
+		time.Sleep(8 * time.Second)
+		os.Exit(0)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, selector)
+	cmd.Env = append(os.Environ(), role+"=parent")
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	ConfigureMediaProcess(cmd, 500*time.Millisecond)
+	if err := RunInKillOnCloseJob(cmd); err != nil || !strings.Contains(output.String(), "root output") {
+		t.Fatalf("root output %q, wait error %v", output.String(), err)
 	}
 }

@@ -201,17 +201,17 @@ private extension KSMEPlayer {
 }
 
 extension KSMEPlayer: MEPlayerDelegate {
-    func sourceDidOpened() {
+    func sourceDidOpened(_ item: MEPlayerItem) {
         // Called on the open thread: UI-facing state (isReadyToPlay read by the
         // snapshot poll, videoOutput owned by the view hierarchy) is only
         // touched on the main thread.
-        options.readyTime = CACurrentMediaTime()
-        let hasVideoTrack = !tracks(mediaType: .video).isEmpty
-        let audioDescriptor = tracks(mediaType: .audio).first { $0.isEnabled }.flatMap {
-            $0 as? FFmpegAssetTrack
-        }?.audioDescriptor
-        runOnMainThread { [weak self] in
-            guard let self else { return }
+        runOnMainThread { [weak self, weak item] in
+            guard let self, let item, self.playerItem === item, !item.isClosed() else { return }
+            options.readyTime = CACurrentMediaTime()
+            let hasVideoTrack = !tracks(mediaType: .video).isEmpty
+            let audioDescriptor = tracks(mediaType: .audio).first { $0.isEnabled }.flatMap {
+                $0 as? FFmpegAssetTrack
+            }?.audioDescriptor
             self.isReadyToPlay = true
             if !hasVideoTrack {
                 self.videoOutput = nil
@@ -404,8 +404,9 @@ extension KSMEPlayer: MediaPlayerProtocol {
         }
         playerItem.seek(time: seekTime) { [weak self] result in
             guard let self else { return }
-            if generation == self.seekGeneration, self.playbackState == .seeking {
-                self.playbackState = restoreState
+            guard generation == self.seekGeneration else {
+                completion(false)
+                return
             }
             if result {
                 self.audioOutput.flush()
@@ -417,6 +418,9 @@ extension KSMEPlayer: MediaPlayerProtocol {
                         CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: clampToInt64(max(0, position)), timescale: 1))
                     }
                 }
+            }
+            if self.playbackState == .seeking {
+                self.playbackState = restoreState
             }
             completion(result)
         }
@@ -454,6 +458,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func shutdown() {
         KSLog("shutdown \(self)")
+        seekGeneration &+= 1
         // Release the audio hardware now rather than on the async
         // playOrPause() hop that follows the state change.
         audioOutput.pause()
@@ -503,6 +508,11 @@ extension KSMEPlayer: MediaPlayerProtocol {
         set {
             audioOutput.isMuted = newValue
         }
+    }
+
+    public func activeVideoTrack() -> (any MediaPlayerTrack)? {
+        let video = playerItem.assetTracks.lazy.filter { $0.mediaType == .video }
+        return video.first(where: { $0.isEnabled }) ?? video.first
     }
 
     public func tracks(mediaType: AVFoundation.AVMediaType) -> [MediaPlayerTrack] {

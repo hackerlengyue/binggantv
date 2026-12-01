@@ -170,6 +170,14 @@ class MetalRender {
         return MetalRender.device?.makeBuffer(bytes: &scale, length: MemoryLayout<SIMD3<UInt8>>.size)
     }
 
+    private static let textureLabels = ["texture0", "texture1", "texture2"]
+
+    // The completion handler only extends the lifetime of these resources.
+    private struct FrameResources: @unchecked Sendable {
+        let pixelBuffer: PixelBufferProtocol
+        let textures: [MTLTexture]
+    }
+
     func clear(drawable: CAMetalDrawable) {
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
@@ -212,16 +220,15 @@ class MetalRender {
         }
         encoder.pushDebugGroup("RenderFrame")
         for (index, texture) in inputTextures.enumerated() {
-            texture.label = "texture\(index)"
+            texture.label = index < Self.textureLabels.count ? Self.textureLabels[index] : "texture\(index)"
             encoder.setFragmentTexture(texture, index: index)
         }
         display.set(encoder: encoder)
         encoder.popDebugGroup()
         encoder.endEncoding()
         commandBuffer.present(drawable)
-        commandBuffer.addCompletedHandler { _ in
-            _ = pixelBuffer
-            _ = inputTextures
+        commandBuffer.addCompletedHandler { [resources = FrameResources(pixelBuffer: pixelBuffer, textures: inputTextures)] _ in
+            withExtendedLifetime(resources) {}
         }
         commandBuffer.commit()
     }
@@ -279,23 +286,46 @@ class MetalRender {
         guard let iosurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else {
             return []
         }
-        let formats = KSOptions.pixelFormat(planeCount: pixelBuffer.planeCount, bitDepth: pixelBuffer.bitDepth)
-        guard formats.count == pixelBuffer.planeCount else { return [] }
+        let planeCount = pixelBuffer.planeCount
+        let formats = KSOptions.pixelFormat(planeCount: planeCount, bitDepth: pixelBuffer.bitDepth)
+        guard formats.count == planeCount else { return [] }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
         return formats.indices.compactMap { index in
             let width = pixelBuffer.widthOfPlane(at: index)
             let height = pixelBuffer.heightOfPlane(at: index)
             guard width > 0, height > 0 else { return nil }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: formats[index], width: width, height: height, mipmapped: false)
+            switch CVPixelBufferGetPixelFormatType(pixelBuffer) {
+            case kCVPixelFormatType_32ARGB:
+                descriptor.pixelFormat = .rgba8Unorm
+                descriptor.swizzle = MTLTextureSwizzleChannels(red: .green, green: .blue, blue: .alpha, alpha: .red)
+            case kCVPixelFormatType_32RGBA:
+                descriptor.pixelFormat = .rgba8Unorm
+                descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .green, blue: .blue, alpha: .alpha)
+            case kCVPixelFormatType_32ABGR:
+                descriptor.pixelFormat = .rgba8Unorm
+                descriptor.swizzle = MTLTextureSwizzleChannels(red: .alpha, green: .blue, blue: .green, alpha: .red)
+            case kCVPixelFormatType_OneComponent8:
+                descriptor.pixelFormat = .r8Unorm
+                descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .red, blue: .red, alpha: .one)
+            default:
+                descriptor.pixelFormat = formats[index]
+                descriptor.swizzle = MTLTextureSwizzleChannels(red: .red, green: .green, blue: .blue, alpha: .alpha)
+            }
+            descriptor.width = width
+            descriptor.height = height
             return device.makeTexture(descriptor: descriptor, iosurface: iosurface, plane: index)
         }
     }
 
     static func textures(formats: [MTLPixelFormat], widths: [Int], heights: [Int], buffers: [MTLBuffer?], lineSizes: [Int]) -> [MTLTexture] {
-        (0 ..< formats.count).compactMap { i in
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
+        return formats.indices.compactMap { i in
             guard let buffer = buffers[i] else {
                 return nil
             }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: formats[i], width: widths[i], height: heights[i], mipmapped: false)
+            descriptor.pixelFormat = formats[i]
+            descriptor.width = widths[i]
+            descriptor.height = heights[i]
             descriptor.storageMode = buffer.storageMode
             return buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: lineSizes[i])
         }

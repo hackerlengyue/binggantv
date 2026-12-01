@@ -285,7 +285,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             let dic: NSMutableDictionary = [
                 kCVImageBufferChromaLocationBottomFieldKey: kCVImageBufferChromaLocation_Left,
                 kCVImageBufferChromaLocationTopFieldKey: kCVImageBufferChromaLocation_Left,
-                kCMFormatDescriptionExtension_Depth: bitDepth * Int32(format.planeCount),
+                kCMFormatDescriptionExtension_Depth: bitDepth * max(1, Int32(format.planeCount)),
                 kCMFormatDescriptionExtension_FullRangeVideo: fullRange,
                 codecType.rawValue == kCMVideoCodecType_HEVC ? "EnableHardwareAcceleratedVideoDecoder" : "RequireHardwareAcceleratedVideoDecoder": true,
             ]

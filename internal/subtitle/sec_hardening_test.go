@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"binggantv/internal/netx"
 )
 
 // SecFix-02: defensive hardening for internal/subtitle. Each test pins one
@@ -70,8 +72,7 @@ func TestSecHardeningPunctuationSkipsHelperForOptionLikeText(t *testing.T) {
 	modelFixture(t, modelDir, punctuationModelDirectory, "model.int8.onnx", "tokens.json")
 	marker := filepath.Join(t.TempDir(), "punctuation-ran")
 	t.Setenv("KANKAN_SEC_PUNCT_RAN", marker)
-	cli := executableFixture(t, punctuationCLIName,
-		"printf 'ran\\n' > \"$KANKAN_SEC_PUNCT_RAN\"\nprintf 'Hello world.\\n'\n")
+	cli := executableFixture(t, punctuationCLIName)
 
 	restorer := NewPunctuationRestorer(modelDir, cli)
 	for _, input := range []string{
@@ -244,14 +245,21 @@ func TestSecHardeningFFmpegArgsGuardProtocols(t *testing.T) {
 
 func TestSecHardeningFFmpegReadsHTTPSWithProtocolGuard(t *testing.T) {
 	ffmpeg := ffmpegForTest(t)
-	t.Setenv("no_proxy", "127.0.0.1")
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, "1\n00:00:01,000 --> 00:00:02,000\nHello over TLS\n")
 	}))
 	t.Cleanup(server.Close)
-	ca := filepath.Join(t.TempDir(), "test-ca.pem")
-	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
-		t.Fatal(err)
+	args := []string{"-nostdin", "-v", "error"}
+	if runtime.GOOS == "windows" {
+		// Schannel uses the Windows trust store. Exercise the HTTPS protocol
+		// whitelist against this loopback test server without installing a root.
+		args = append(args, "-tls_verify", "0")
+	} else {
+		ca := filepath.Join(t.TempDir(), "test-ca.pem")
+		if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "-tls_verify", "1", "-ca_file", ca)
 	}
 	input, err := validatedFFmpegMediaInput("HTTPS" + strings.TrimPrefix(server.URL, "https") + "/captions.srt")
 	if err != nil {
@@ -259,10 +267,11 @@ func TestSecHardeningFFmpegReadsHTTPSWithProtocolGuard(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	args := []string{"-nostdin", "-v", "error", "-tls_verify", "1", "-ca_file", ca}
 	args = append(args, ffmpegInputOptionsFor(input)...)
 	args = append(args, "-i", input, "-map", "0:s:0", "-f", "webvtt", "pipe:1")
-	out, err := exec.CommandContext(ctx, ffmpeg, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd.Env = netx.LocalLoopbackDirectEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "Hello over TLS") {
 		t.Fatalf("HTTPS subtitle extraction = %q, %v", out, err)
 	}
@@ -596,14 +605,9 @@ func TestSecHardeningFFmpegHeaderBlockDropsFramingAndInjection(t *testing.T) {
 // framing or credential header must not reach FFmpeg, and a value carrying CRLF is refused
 // before FFmpeg is started at all.
 func TestSecHardeningEmbeddedSubtitleHeadersSanitized(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake ffmpeg is a POSIX shell script")
-	}
 	argsFile := filepath.Join(t.TempDir(), "args")
 	t.Setenv("KANKAN_TEST_ARGS", argsFile)
-	ffmpeg := executableFixture(t, "ffmpeg", `printf '%s\n' "$@" > "$KANKAN_TEST_ARGS"
-printf 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n\n'
-`)
+	ffmpeg := executableFixture(t, "ffmpeg")
 
 	headers := subtitleFramingHeaders()
 	headers["Proxy-Authorization"] = "Basic dXNlcjpwYXNz"
@@ -621,7 +625,7 @@ printf 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nhello\n\n'
 	if err != nil {
 		t.Fatalf("read captured ffmpeg args: %v", err)
 	}
-	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
+	lines := strings.Split(string(raw), "\x00")
 	// A credential header routes the extraction through the same-origin proxy, so no -headers
 	// argument is built at all; that is the stronger guarantee and must hold here.
 	if idx := slices.Index(lines, "-headers"); idx >= 0 {

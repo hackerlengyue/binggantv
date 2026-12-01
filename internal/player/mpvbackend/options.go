@@ -1,8 +1,9 @@
 package mpvbackend
 
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,9 +28,7 @@ const (
 	maxRenderHeight = 1080
 
 	// loadTimeout bounds how long a stream may stay "loading" before the
-	// backend reports a failure. Platforms with the mpv event queue learn
-	// about load failures sooner; this is the fallback for Windows, where
-	// mpv_wait_event cannot be called safely (see libmpv_windows.go).
+	// backend reports a failure if mpv never supplies a matching END_FILE.
 	loadTimeout = 20 * time.Second
 
 	// defaultUserAgent is sent when the request does not pin one. It also
@@ -57,7 +56,7 @@ func baseOptions() []option {
 		{Name: "input-default-bindings", Value: "no"},
 		{Name: "input-vo-keyboard", Value: "no"},
 		{Name: "vo", Value: "libmpv"},
-		{Name: "hwdec", Value: "auto-copy"},
+		{Name: "hwdec", Value: hardwareDecodeValue(true)},
 		{Name: "keep-open", Value: "yes"},
 		{Name: "idle", Value: "yes"},
 		{Name: "ytdl", Value: "no"},
@@ -157,6 +156,8 @@ func yesNo(v bool) string {
 
 func hardwareDecodeValue(enabled bool) string {
 	if enabled {
+		// The software renderer needs system-memory frames. This includes
+		// D3D11VA copy-back on Windows and falls back to software if unavailable.
 		return "auto-copy"
 	}
 	return "no"
@@ -339,9 +340,11 @@ func headerFields(headers map[string]string) string {
 	}
 	type field struct {
 		name  string
+		lower string
 		value string
 	}
 	fields := make([]field, 0, len(headers))
+	size := 0
 	for key, value := range headers {
 		name := strings.TrimSpace(key)
 		lower := strings.ToLower(name)
@@ -360,21 +363,31 @@ func headerFields(headers map[string]string) string {
 			continue
 		}
 		if value = strings.TrimSpace(value); value != "" {
-			fields = append(fields, field{name: name, value: value})
+			fields = append(fields, field{name: name, lower: lower, value: value})
+			size += len(name) + len(": ") + len(value) + strings.Count(value, "\\") + strings.Count(value, ",")
+			size += strings.Count(name, "\\")
 		}
 	}
-	sort.Slice(fields, func(i, j int) bool {
-		li, lj := strings.ToLower(fields[i].name), strings.ToLower(fields[j].name)
-		if li != lj {
-			return li < lj
+	if len(fields) == 0 {
+		return ""
+	}
+	slices.SortFunc(fields, func(a, b field) int {
+		if order := strings.Compare(a.lower, b.lower); order != 0 {
+			return order
 		}
-		return fields[i].name < fields[j].name
+		return strings.Compare(a.name, b.name)
 	})
-	parts := make([]string, 0, len(fields))
-	for _, f := range fields {
-		parts = append(parts, escapeListValue(f.name+": "+f.value))
+	var out strings.Builder
+	out.Grow(size + len(fields) - 1)
+	for i, f := range fields {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		listValueEscaper.WriteString(&out, f.name)
+		out.WriteString(": ")
+		listValueEscaper.WriteString(&out, f.value)
 	}
-	return strings.Join(parts, ",")
+	return out.String()
 }
 
 // httpStackOwnedHeader reports headers that the HTTP stack sets itself and that
@@ -408,12 +421,7 @@ func validHeaderName(name string) bool {
 	return true
 }
 
-// escapeListValue escapes one mpv StringList item: backslash first, then the
-// list separator.
-func escapeListValue(value string) string {
-	value = strings.ReplaceAll(value, `\`, `\\`)
-	return strings.ReplaceAll(value, ",", `\,`)
-}
+var listValueEscaper = strings.NewReplacer(`\`, `\\`, ",", `\,`)
 
 // totalBitrateBps reports the stream's approximate total bitrate, which is
 // what the HUD shows. Negative/NaN readings are treated as missing.
@@ -479,12 +487,12 @@ func (e *byteEstimator) observe(posSec, durationSec, totalBps, fwBytes, fileSize
 	case fileSize > 0 && durationSec > 0 && posSec > 0:
 		raw = fileSize * math.Min(1, posSec/durationSec)
 	}
-	// A live stream without bitrate or duration has no position-based model;
-	// integrate the network speed instead so the counter keeps climbing.
-	if totalBps <= 0 && durationSec <= 0 && cacheBps > 0 && dtSec > 0 {
-		raw = math.Max(raw, float64(e.last)) + cacheBps*dtSec
-	}
 	raw += fwBytes
+	// The previous total already includes the forward buffer. A new poll
+	// adds only bytes downloaded since then; the buffer is a lower bound.
+	if totalBps <= 0 && durationSec <= 0 && cacheBps > 0 && dtSec > 0 {
+		raw = math.Max(raw, float64(e.last)+cacheBps*dtSec)
+	}
 	// Cap at the file size only for media with a known duration: live
 	// streams can report a growing (or segment-sized) file size that would
 	// otherwise freeze the counter.
@@ -670,14 +678,14 @@ func parseTrackList(raw string) (audio, subs []player.BackendTrack) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	for _, item := range ojson.Parse(raw).Array() {
+	addTrack := func(_, item ojson.Result) bool {
 		kind := item.Get("type").String()
 		if kind != "audio" && kind != "sub" {
-			continue
+			return true
 		}
 		id := int(item.Get("id").Int())
 		if id <= 0 {
-			continue
+			return true
 		}
 		track := player.BackendTrack{
 			ID:         id,
@@ -690,13 +698,22 @@ func parseTrackList(raw string) (audio, subs []player.BackendTrack) {
 		}
 		if kind == "sub" {
 			subs = append(subs, track)
-			continue
+			return true
 		}
 		track.ChannelLayout = channelLayoutName(track.Channels, item.Get("demux-channels").String())
 		audio = append(audio, track)
+		return true
 	}
-	sort.SliceStable(audio, func(i, j int) bool { return audio[i].ID < audio[j].ID })
-	sort.SliceStable(subs, func(i, j int) bool { return subs[i].ID < subs[j].ID })
+	tracks := ojson.Parse(raw)
+	if tracks.IsArray() {
+		tracks.ForEach(addTrack)
+	} else if tracks.Exists() {
+		// Keep accepting a lone track object as well as a track array.
+		addTrack(ojson.Result{}, tracks)
+	}
+	byID := func(a, b player.BackendTrack) int { return cmp.Compare(a.ID, b.ID) }
+	slices.SortStableFunc(audio, byID)
+	slices.SortStableFunc(subs, byID)
 	return audio, subs
 }
 

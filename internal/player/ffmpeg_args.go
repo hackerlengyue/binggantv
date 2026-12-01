@@ -1,7 +1,6 @@
 package player
 
 import (
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -148,12 +147,12 @@ func applyMulticastFCCParams(rawURL string) string {
 // (live HLS playlist buffer window), and OptimizeMulticast (UDP/RTP FCC/FIFO tuning).
 // The caller can set IsFinite after probing inputs with no recognizable media extension.
 func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPath string, useProxyUpstream bool) []string {
-	lowerURL := strings.ToLower(strings.TrimSpace(opts.URL))
-	isHTTP := strings.HasPrefix(lowerURL, "http://") || strings.HasPrefix(lowerURL, "https://")
-	isRTSP := strings.HasPrefix(lowerURL, "rtsp://") || strings.HasPrefix(lowerURL, "rtsps://")
-	isMulticast := strings.HasPrefix(lowerURL, "udp://") || strings.HasPrefix(lowerURL, "rtp://")
+	origin := strings.TrimSpace(opts.URL)
+	isHTTP := isHTTPRelayInput(origin)
+	isRTSP := hasURLPrefix(origin, "rtsp://") || hasURLPrefix(origin, "rtsps://")
+	isMulticast := hasURLPrefix(origin, "udp://") || hasURLPrefix(origin, "rtp://")
 
-	effInput, _ := normalizeFFmpegInput(ffmpegInput)
+	effInput, _ := ResolveMediaInput(ffmpegInput)
 	opts.cacheHTTPInput = opts.cacheHTTPInput && isHTTP && isHTTPRelayInput(effInput)
 	fflags := "+genpts+discardcorrupt"
 	if isMulticast && opts.OptimizeMulticast {
@@ -161,14 +160,21 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		fflags += "+nobuffer"
 	}
 
-	args := []string{"-y", "-loglevel", "error", "-fflags", fflags}
+	videoFilters := opts.usesVideoFilters()
+	// Fusion and video processing can add another input and several filters.
+	argCapacity := 56
+	if opts.FusionAudioURL != "" || opts.TranscodeVideo || videoFilters {
+		argCapacity = 80
+	}
+	args := make([]string, 0, argCapacity)
+	args = append(args, "-y", "-loglevel", "error", "-fflags", fflags)
 	if isMulticast && opts.OptimizeMulticast {
 		args = append(args, "-flags", "low_delay", "-max_delay", "500000")
 	}
 	if opts.SecondOpen {
 		args = append(args, "-probesize", "1048576", "-analyzeduration", "1500000")
 	}
-	if opts.HardwareDecode && opts.usesVideoFilters() {
+	if opts.HardwareDecode && videoFilters {
 		args = append(args, "-hwaccel", "auto")
 	}
 	if isRTSP && opts.RTSPOverTCP {
@@ -217,19 +223,17 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			offset := strconv.FormatFloat(float64(opts.FusionAudioOffsetMs)/1000, 'f', 3, 64)
 			args = append(args, "-itsoffset", offset)
 		}
-		lowerAudio := strings.ToLower(audioInput)
-		if opts.RTSPOverTCP && (strings.HasPrefix(lowerAudio, "rtsp://") || strings.HasPrefix(lowerAudio, "rtsps://")) {
+		if opts.RTSPOverTCP && (hasURLPrefix(audioInput, "rtsp://") || hasURLPrefix(audioInput, "rtsps://")) {
 			args = append(args, "-rtsp_transport", "tcp")
 		}
-		audioInput, _ = normalizeFFmpegInput(audioInput)
+		audioInput, _ = ResolveMediaInput(audioInput)
 		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
-			"-i", audioInput, "-map", "0:v:0", "-map", fmt.Sprintf("1:a:%d", max(0, opts.AudioTrackIndex)))
+			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex)))
 	} else if opts.ExplicitAudioTrack || opts.AudioTrackIndex > 0 {
 		// Split Fusion audio sources may have no video stream.
-		args = append(args, "-map", "0:v:0?", "-map", fmt.Sprintf("0:a:%d?", max(0, opts.AudioTrackIndex)))
+		args = append(args, "-map", "0:v:0?", "-map", "0:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
 	}
 
-	videoFilters := opts.usesVideoFilters()
 	segSec := 2
 	if opts.SecondOpen && (videoFilters || opts.TranscodeVideo) {
 		// Only shorten segment duration to 1s when transcoding forces 1s keyframes;
@@ -259,7 +263,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			args = append(args, "-fps_mode", "cfr")
 		}
 		args = append(args, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-			"-force_key_frames", fmt.Sprintf("expr:gte(t,n_forced*%d)", segSec))
+			"-force_key_frames", "expr:gte(t,n_forced*"+strconv.Itoa(segSec)+")")
 	} else {
 		args = append(args, "-c:v", "copy")
 		if opts.UseFMP4HLS && strings.EqualFold(opts.CopyVideoCodec, "hevc") {
@@ -274,11 +278,12 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	// Audio codec + optional manual/HomePod delay compensation (APTV Ch. 7.4).
 	// ForceAVSync appends an async resampler so a jittering upstream audio clock
 	// is continuously re-locked to the first video timestamp instead of drifting.
-	var audioFilters []string
+	var audioFilterStorage [2]string
+	audioFilters := audioFilterStorage[:0]
 	if opts.AudioDelayMs > 0 {
 		audioFilters = append(audioFilters, "adelay="+strconv.Itoa(opts.AudioDelayMs)+":all=1")
 	} else if opts.AudioDelayMs < 0 {
-		sec := fmt.Sprintf("%.3f", float64(-opts.AudioDelayMs)/1000.0)
+		sec := strconv.FormatFloat(float64(-opts.AudioDelayMs)/1000.0, 'f', 3, 64)
 		audioFilters = append(audioFilters, "atrim=start="+sec+",asetpts=PTS-STARTPTS")
 	}
 	if opts.ForceAVSync {
@@ -320,21 +325,20 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		// Compute playlist window directly from MiniBufferTimeSec and segment duration so
 		// increasing Minimum Buffer enlarges the live HLS buffer window.
 		listSize := max(5, min(30, (miniBuf+segSec-1)/segSec+4))
-		hlsArgs := []string{
+		args = append(args,
 			"-f", "hls",
 			"-hls_time", strconv.Itoa(segSec),
-		}
+		)
 		if opts.SecondOpen {
-			hlsArgs = append(hlsArgs, "-hls_init_time", "1")
+			args = append(args, "-hls_init_time", "1")
 		}
-		hlsArgs = append(hlsArgs,
+		args = append(args,
 			"-hls_list_size", strconv.Itoa(listSize),
 			"-hls_delete_threshold", "4",
 			"-hls_flags", "delete_segments+independent_segments+temp_file",
 			"-hls_segment_filename", segPattern,
 			playlistPath,
 		)
-		args = append(args, hlsArgs...)
 	}
 	return args
 }

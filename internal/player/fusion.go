@@ -111,6 +111,7 @@ func (f *FusionSyncEngine) SetBaseRate(rate float64) {
 	f.mu.Lock()
 	f.baseRate = rate
 	f.correctingRole = ""
+	f.ineffectiveCorrectionCount = 0
 	f.seekEscalations = 0
 	f.videoCorrectionTried = false
 	f.hardSeekSettlesAt = time.Time{}
@@ -132,7 +133,7 @@ func (f *FusionSyncEngine) SetOffsetMs(offsetMs int) {
 // AdjustOffsetMs steps calibration by deltaMs (typically ±100ms) and returns the new offset.
 func (f *FusionSyncEngine) AdjustOffsetMs(deltaMs int) int {
 	f.mu.Lock()
-	f.runtimeOffsetMs += deltaMs
+	f.runtimeOffsetMs = addOffsetMs(f.runtimeOffsetMs, deltaMs)
 	v := f.runtimeOffsetMs
 	f.mu.Unlock()
 	return v
@@ -153,7 +154,7 @@ func (f *FusionSyncEngine) SetHomePodMode(enabled bool) {
 func (f *FusionSyncEngine) EffectiveOffsetMs() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.runtimeOffsetMs + f.homePodOffsetMs
+	return addOffsetMs(f.runtimeOffsetMs, f.homePodOffsetMs)
 }
 
 // DriftThreshold returns the drift tolerance the engine judges against. The
@@ -181,8 +182,31 @@ func (f *FusionSyncEngine) TargetAudioPosition(videoPos time.Duration) time.Dura
 	return f.targetAudioPositionLocked(videoPos)
 }
 
+func addOffsetMs(offset, delta int) int {
+	switch {
+	case delta > 0 && offset > math.MaxInt-delta:
+		return math.MaxInt
+	case delta < 0 && offset < math.MinInt-delta:
+		return math.MinInt
+	default:
+		return offset + delta
+	}
+}
+
 func (f *FusionSyncEngine) targetAudioPositionLocked(videoPos time.Duration) time.Duration {
-	return max(0, videoPos-time.Duration(f.runtimeOffsetMs+f.homePodOffsetMs)*time.Millisecond)
+	if videoPos < 0 {
+		return 0
+	}
+	offset := int64(addOffsetMs(f.runtimeOffsetMs, f.homePodOffsetMs))
+	// Compare in milliseconds before multiplying so even a stored extreme
+	// calibration cannot wrap a seek across the duration boundary.
+	if offset > videoPos.Milliseconds() {
+		return 0
+	}
+	if offset < -(time.Duration(math.MaxInt64) - videoPos).Milliseconds() {
+		return time.Duration(math.MaxInt64)
+	}
+	return videoPos - time.Duration(offset)*time.Millisecond
 }
 
 // StatusLabel formats APTV's calibration overlay status ("未微调 (0 ms)", "音频延后 +100 ms", "音频提前 -100 ms").
@@ -214,7 +238,11 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 		if !f.video.Ready() || !f.audio.Ready() {
 			return 0, false
 		}
-		f.audio.Seek(f.targetAudioPositionLocked(f.video.Position()))
+		videoPos := f.video.Position()
+		if videoPos < 0 {
+			return 0, false
+		}
+		f.audio.Seek(f.targetAudioPositionLocked(videoPos))
 		f.video.SetRate(base)
 		f.audio.SetRate(base)
 		f.video.Play()
@@ -238,8 +266,15 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 		correctionCompleted = true
 	}
 
-	targetAudio := f.targetAudioPositionLocked(f.video.Position())
-	driftMs = float64((f.audio.Position() - targetAudio).Milliseconds())
+	videoPos, audioPos := f.video.Position(), f.audio.Position()
+	if videoPos < 0 || audioPos < 0 {
+		if f.heldRole != "" && !now.Before(f.holdEndsAt) {
+			f.resumeHeldLocked()
+		}
+		return 0, false
+	}
+	targetAudio := f.targetAudioPositionLocked(videoPos)
+	driftMs = float64((audioPos - targetAudio).Milliseconds())
 
 	// Resume a held leading side once its hold window elapsed or the drift is
 	// back in tolerance: the pause only ever exists to let the other side catch
@@ -275,6 +310,7 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 			f.ineffectiveCorrectionCount++
 		} else {
 			// The correction worked: the hard-seek escalation ladder starts over.
+			f.ineffectiveCorrectionCount = 0
 			f.seekEscalations = 0
 			f.videoCorrectionTried = false
 		}
@@ -295,11 +331,7 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 	// Continue a symmetric video-side correction for its whole window instead of
 	// switching roles mid-window.
 	if f.correctingRole == RoleVideo {
-		rate := base * (1.0 + f.microRateDelta)
-		if driftMs < 0 {
-			rate = base * (1.0 - f.microRateDelta)
-		}
-		f.video.SetRate(rate)
+		f.video.SetRate(f.correctionRate(base, driftMs >= 0))
 		return driftMs, true
 	}
 
@@ -322,14 +354,17 @@ func (f *FusionSyncEngine) restoreBaseRatesLocked(base float64) {
 	f.correctingRole = ""
 }
 
+func (f *FusionSyncEngine) correctionRate(base float64, speedUp bool) float64 {
+	if speedUp {
+		return min(math.MaxFloat64, base*(1+f.microRateDelta))
+	}
+	return base * (1 - f.microRateDelta)
+}
+
 // nudgeAudioLocked applies the first-line micro-rate correction to the audio
 // clock. A fresh window starts unless the audio side is already correcting.
 func (f *FusionSyncEngine) nudgeAudioLocked(base, driftMs float64, now time.Time) {
-	rate := base * (1.0 + f.microRateDelta)
-	if driftMs > 0 {
-		rate = base * (1.0 - f.microRateDelta)
-	}
-	f.audio.SetRate(rate)
+	f.audio.SetRate(f.correctionRate(base, driftMs <= 0))
 	if f.correctingRole != RoleAudio {
 		// Start a fresh evaluation window and remember the drift it must narrow.
 		// Re-nudges inside an active window keep the original baseline and
@@ -380,7 +415,7 @@ func (f *FusionSyncEngine) applyDualRoleFallbackLocked(base, driftMs float64, no
 		}
 		// Speed the lagging video side up instead of only pulling audio back.
 		f.restoreBaseRatesLocked(base)
-		f.video.SetRate(base * (1.0 + f.microRateDelta))
+		f.video.SetRate(f.correctionRate(base, true))
 		f.correctingRole = RoleVideo
 		f.correctionStartDriftMs = driftMs
 		f.correctionEndsAt = now.Add(fusionCorrectionWindow)

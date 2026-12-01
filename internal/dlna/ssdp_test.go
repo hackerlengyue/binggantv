@@ -203,12 +203,18 @@ func TestSSDPAnnouncementsCloseEverySocket(t *testing.T) {
 	fixtures := []*announcementFixture{newAnnouncementFixture(t), newAnnouncementFixture(t), newAnnouncementFixture(t)}
 	isolateAnnouncementHooks(t)
 	listenAnnouncementSocket = nil
-	var next atomic.Int32
+	joined := make(chan struct{})
+	next := 0
 	listenAnnouncementSocketForInterface = func(iface *net.Interface) (*net.UDPConn, error) {
 		if iface == nil {
 			return nil, errors.New("unexpected fallback")
 		}
-		return fixtures[next.Add(1)-1].conn, nil
+		conn := fixtures[next].conn
+		next++
+		if next == len(fixtures) {
+			close(joined)
+		}
+		return conn, nil
 	}
 
 	discovery, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -226,29 +232,18 @@ func TestSSDPAnnouncementsCloseEverySocket(t *testing.T) {
 		{device: net.Interface{Index: 3, Name: "c0", Flags: net.FlagUp | net.FlagMulticast}, ip: [4]byte{192, 168, 1, 3}},
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
+	done := make(chan struct{})
+	var scanErr error
 	go func() {
-		_, scanErr := discoverScan(ctx, nil, 5*time.Second, discovery.LocalAddr().String(), interfaces, true)
-		done <- scanErr
+		defer close(done)
+		_, scanErr = discoverScan(ctx, nil, 5*time.Second, discovery.LocalAddr().String(), interfaces, true)
 	}()
-	// Wait until every listener has been handed out before cancelling, so the
-	// assertion below cannot pass because a join never happened.
-	deadline := time.Now().Add(2 * time.Second)
-	for next.Load() < int32(len(fixtures)) && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := next.Load(); got != int32(len(fixtures)) {
-		cancel()
-		t.Fatalf("joined %d interfaces, want %d", got, len(fixtures))
-	}
+	defer func() { cancel(); <-done }()
+	receive(t, joined)
 	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("discoverScan = %v, want context.Canceled", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("discoverScan did not return after cancellation")
+	receive(t, done)
+	if !errors.Is(scanErr, context.Canceled) {
+		t.Fatalf("discoverScan = %v, want context.Canceled", scanErr)
 	}
 	for i, fixture := range fixtures {
 		if err := fixture.conn.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
@@ -314,5 +309,34 @@ func TestSSDPAnnouncementsCloseSocketsWhenCancelledDuringJoins(t *testing.T) {
 		if err := fixture.conn.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
 			t.Errorf("announcement socket %d still open after cancellation: %v", i, err)
 		}
+	}
+}
+
+func TestDeviceCacheRefreshDoesNotReviveStaleDescription(t *testing.T) {
+	device := Device{ID: "uuid:player", Location: "http://192.168.1.3/desc", AVTransportURL: "http://192.168.1.3/control"}
+	for _, tc := range []struct {
+		name, oldLocation, location string
+		elapsed                     time.Duration
+		wantControl                 string
+	}{
+		{"refresh", device.Location, device.Location, time.Second, device.AVTransportURL},
+		{"first location", "", device.Location, time.Second, device.AVTransportURL},
+		{"relocated", device.Location, "http://192.168.1.8/desc", time.Second, ""},
+		{"expired", device.Location, device.Location, defaultSSDPMaxAge, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewDeviceCache()
+			now := time.Now()
+			cache.nowFn = func() time.Time { return now }
+			previous := device
+			previous.Location = tc.oldLocation
+			cache.Put(previous)
+			now = now.Add(tc.elapsed)
+			cache.ApplyAnnouncement(SSDPAnnouncement{Kind: SSDPAlive, UDN: device.ID, Location: tc.location})
+			got, ok := cache.Lookup(device.ID)
+			if !ok || got.Location != tc.location || got.AVTransportURL != tc.wantControl {
+				t.Fatalf("refreshed entry = %+v, present %v", got, ok)
+			}
+		})
 	}
 }

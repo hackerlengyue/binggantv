@@ -296,7 +296,14 @@ func civilDayStart(t time.Time, loc *time.Location) time.Time {
 
 func addCivilDays(day time.Time, days int) time.Time {
 	date := time.Date(day.Year(), day.Month(), day.Day()+days, 0, 0, 0, 0, time.UTC)
-	return civilDayStart(date, day.Location())
+	start := civilDayStart(date, day.Location())
+	// A date-line change can skip an entire date. civilDayStart moves gaps
+	// forward, so a backward lookup must step past the missing date itself.
+	for days < 0 && (start.Year() != date.Year() || start.Month() != date.Month() || start.Day() != date.Day()) {
+		date = date.AddDate(0, 0, -1)
+		start = civilDayStart(date, day.Location())
+	}
+	return start
 }
 
 func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now time.Time, day lookupDay) LookupResult {
@@ -314,8 +321,12 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		started := time.Now()
 		programs, err := m.lookupSource(ctx, client, ch, spec, now, day, attempt)
 		attempt.Duration = time.Since(started)
+		var shiftedAcrossZero bool
 		if err == nil {
-			programs = ApplyTVGShift(programs, ch[model.KeyTvgShift])
+			if offset, ok := parseTVGShift(ch[model.KeyTvgShift]); ok && offset != 0 {
+				// lookupSource returns schedules owned by this lookup.
+				shiftedAcrossZero = shiftProgrammes(programs, offset)
+			}
 			if day.explicit {
 				programs = programmesOnDay(programs, day.date)
 				if len(programs) == 0 {
@@ -332,7 +343,12 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		}
 		attempt.Success = true
 		attempt.ProgramCount = len(programs)
-		current, next := FindNowNext(programs, now)
+		var current, next *Programme
+		if shiftedAcrossZero {
+			current, next = FindNowNext(programs, now)
+		} else {
+			current, next = FindNowNextSorted(programs, now)
+		}
 		if !day.explicit && current == nil && next == nil && !hasProgrammeOnDay(programs, today) &&
 			(result.Programs != nil || (!attempt.IsDIYP && attempt.MatchField != model.KeyStreamID)) {
 			// Keep the first expired XMLTV match in case no later source can
@@ -499,6 +515,11 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 		}
 		if len(programs) > 0 {
 			programs = mergeDIYPProgrammes(programs)
+			if day.explicit && !hasProgrammeInInterval(programs, threshold, last.Add(time.Nanosecond)) {
+				// A provider can answer a date request with a stale schedule for
+				// one channel alias. Let the next alias try the requested interval.
+				continue
+			}
 			// Record the DIYP win on the attempt so callers know the schedule
 			// came from DIYP even when the URL looked like XMLTV.
 			attempt.IsDIYP = true
@@ -562,7 +583,7 @@ func diypChannelNames(ch model.Channel) []diypChannelName {
 // the bounded in-memory cache when the (URL, transport, channel, date) entry is
 // fresh and still belongs to this lookup's proxy route.
 func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spec SourceSpec, channelName string, date time.Time, gen uint64) ([]Programme, error) {
-	key := diypCacheKey(spec, channelName, date.Format(time.DateOnly))
+	key := diypCacheKey(spec, channelName, date)
 	if !spec.ForceRefresh {
 		if programs, ok := m.cachedDIYPSchedule(spec, key, time.Now()); ok {
 			return programs, nil
@@ -619,15 +640,24 @@ func ApplyTVGShift(programs []Programme, tvgShift string) []Programme {
 		return programs
 	}
 	shifted := slices.Clone(programs)
-	for i := range shifted {
-		if !shifted[i].Start.IsZero() {
-			shifted[i].Start = shifted[i].Start.Add(offset)
+	shiftProgrammes(shifted, offset)
+	return shifted
+}
+
+// shiftProgrammes reports whether an unshifted zero start could disrupt
+// the ordering of shifted starts.
+func shiftProgrammes(programs []Programme, offset time.Duration) (hasZeroStart bool) {
+	for i := range programs {
+		if !programs[i].Start.IsZero() {
+			programs[i].Start = programs[i].Start.Add(offset)
+		} else {
+			hasZeroStart = true
 		}
-		if !shifted[i].Stop.IsZero() {
-			shifted[i].Stop = shifted[i].Stop.Add(offset)
+		if !programs[i].Stop.IsZero() {
+			programs[i].Stop = programs[i].Stop.Add(offset)
 		}
 	}
-	return shifted
+	return hasZeroStart
 }
 
 // parseTVGShift parses APTV's tvg-shift value: signed decimal hours ("+1",
@@ -763,20 +793,25 @@ func FindNowNextSorted(programs []Programme, now time.Time) (current *Programme,
 	nextIdx := sort.Search(len(programs), func(i int) bool {
 		return programs[i].Start.After(now)
 	})
+	newest := nextIdx - 1
+	for nextIdx < len(programs) && programs[nextIdx].Start.IsZero() {
+		nextIdx++
+	}
 	if nextIdx < len(programs) {
 		next = &programs[nextIdx]
 	}
-	newest := nextIdx - 1
 	for last := newest; last >= 0; {
 		start := programs[last].Start
-		if start.IsZero() {
-			// FindNowNext ignores programmes without a start time. Sorted order
-			// puts them first, so no earlier group can be active either.
-			break
-		}
 		first := last
 		for first > 0 && programs[first-1].Start.Equal(start) {
 			first--
+		}
+		if start.IsZero() {
+			if last == newest {
+				newest = first - 1
+			}
+			last = first - 1
+			continue
 		}
 		openIdx, stopIdx := -1, -1
 		for i := first; i <= last; i++ {
@@ -860,6 +895,19 @@ var qualitySuffixes = []string{
 	"4k", "8k", "uhd", "fhd", "hd", "sd", "超高清", "高清", "超清", "标清", "蓝光",
 }
 
+// An ASCII final byte can match only suffixes ending in that byte (ignoring
+// case). Non-ASCII endings still use EqualFold for Unicode equivalents.
+var asciiQualitySuffixEndings = func() [128]bool {
+	var endings [128]bool
+	for _, suffix := range qualitySuffixes {
+		last := suffix[len(suffix)-1]
+		if last < byte(len(endings)) {
+			endings[last] = true
+		}
+	}
+	return endings
+}()
+
 func stripQuality(name string) string {
 	for _, pair := range [][2]string{{"(", ")"}, {"[", "]"}, {"【", "】"}} {
 		if inside, ok := strings.CutSuffix(name, pair[1]); ok {
@@ -912,6 +960,13 @@ func isCCTVResolutionBase(name string) bool {
 }
 
 func cutQualitySuffix(name string) (base, suffix string) {
+	if name == "" {
+		return name, ""
+	}
+	last := name[len(name)-1]
+	if last < byte(len(asciiQualitySuffixEndings)) && !asciiQualitySuffixEndings[last|0x20] {
+		return name, ""
+	}
 	for _, suffix := range qualitySuffixes {
 		if i := len(name) - len(suffix); i >= 0 && strings.EqualFold(name[i:], suffix) {
 			return trimQualitySeparator(name[:i]), suffix
@@ -925,7 +980,9 @@ func trimQualitySeparator(value string) string {
 }
 
 func sortProgrammes(programs []Programme) {
-	slices.SortStableFunc(programs, func(a, b Programme) int { return a.Start.Compare(b.Start) })
+	if !startsAscending(programs) {
+		slices.SortStableFunc(programs, func(a, b Programme) int { return a.Start.Compare(b.Start) })
+	}
 }
 
 // foldKey uses the same equivalence classes as strings.EqualFold for exact lookups.
@@ -955,15 +1012,16 @@ func foldKey(value string) string {
 		if !needsFold {
 			return trimmed
 		}
-		folded := make([]byte, len(trimmed))
+		var folded strings.Builder
+		folded.Grow(len(trimmed))
 		for i := 0; i < len(trimmed); i++ {
 			b := trimmed[i]
 			if b >= 'a' && b <= 'z' {
 				b -= 'a' - 'A'
 			}
-			folded[i] = b
+			folded.WriteByte(b)
 		}
-		return string(folded)
+		return folded.String()
 	}
 	return strings.Map(func(r rune) rune {
 		smallest := r
@@ -988,12 +1046,11 @@ type guideEntry struct {
 
 // addID indexes an XMLTV id exactly and, separately, case-insensitively while
 // tracking folded keys that more than one channel claims.
-func (entry *guideEntry) addID(id, programID string) {
+func (entry *guideEntry) addID(id, programID, key string) {
 	if id == "" {
 		return
 	}
 	entry.exactIDs[id] = programID
-	key := foldKey(id)
 	if entry.ambiguous[key] {
 		return
 	}
@@ -1007,9 +1064,12 @@ func (entry *guideEntry) addID(id, programID string) {
 
 func indexGuide(guide *Guide) *guideEntry {
 	entry := &guideEntry{
-		guide: guide, exactIDs: make(map[string]string), foldedIDs: make(map[string]string),
-		ambiguous: make(map[string]bool), names: make(map[string]string),
-		normalized: make(map[string]string),
+		guide:      guide,
+		exactIDs:   make(map[string]string, len(guide.ProgramsByChannel)),
+		foldedIDs:  make(map[string]string, len(guide.ProgramsByChannel)),
+		ambiguous:  make(map[string]bool),
+		names:      make(map[string]string, len(guide.Channels)),
+		normalized: make(map[string]string, len(guide.Channels)),
 	}
 	add := func(index map[string]string, key, id string) {
 		if key != "" && index[key] == "" {
@@ -1022,8 +1082,7 @@ func indexGuide(guide *Guide) *guideEntry {
 	}
 	// Resolve programme references that differ in case only when one channel
 	// and one set of programmes claim that folded spelling.
-	uniqueFold := func(index map[string]string, id string) {
-		key := foldKey(id)
+	uniqueFold := func(index map[string]string, id, key string) {
 		if existing, ok := index[key]; !ok {
 			index[key] = id
 		} else if existing != id {
@@ -1033,14 +1092,15 @@ func indexGuide(guide *Guide) *guideEntry {
 	programIDs := make(map[string]string, len(guide.ProgramsByChannel))
 	for id, programs := range guide.ProgramsByChannel {
 		if len(programs) != 0 {
-			uniqueFold(programIDs, id)
-			entry.addID(id, id)
+			key := foldKey(id)
+			uniqueFold(programIDs, id, key)
+			entry.addID(id, id, key)
 			entry.programmes += len(programs)
 		}
 	}
 	channelIDs := make(map[string]string, len(guide.Channels))
 	for _, ch := range guide.Channels {
-		uniqueFold(channelIDs, ch.ID)
+		uniqueFold(channelIDs, ch.ID, foldKey(ch.ID))
 	}
 	for key, id := range channelIDs {
 		if id == "" {
@@ -1055,7 +1115,7 @@ func indexGuide(guide *Guide) *guideEntry {
 			if id = programIDs[key]; id == "" || channelIDs[key] != ch.ID {
 				continue
 			}
-			entry.addID(ch.ID, id)
+			entry.addID(ch.ID, id, key)
 		}
 		for _, name := range ch.Names {
 			addName(name, id)
@@ -1066,7 +1126,7 @@ func indexGuide(guide *Guide) *guideEntry {
 			addName(ch.ID, id)
 		}
 	}
-	var undeclared []string
+	undeclared := make([]string, 0, len(entry.exactIDs))
 	for id := range entry.exactIDs {
 		undeclared = append(undeclared, id)
 	}

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,29 @@ func TestFetchRemoteAndMerge(t *testing.T) {
 	}
 	if merged.Channels[0].URL() != "http://a.example/1.m3u8" || merged.Channels[0].SubChannelCount() != 1 || merged.Channels[0].SubChannels()[0].URL() != "http://b.example/1.m3u8" {
 		t.Fatalf("merged CCTV-1 alternate routes mismatch: %+v", merged.Channels[0])
+	}
+}
+
+func TestBuildMergeResultOwnsRoutesAndDeduplicatesAlternates(t *testing.T) {
+	primary := model.Channel{model.KeyName: "News", model.KeyURL: "https://tv.example/primary"}
+	first := model.Channel{model.KeyName: "News", model.KeyURL: "https://tv.example/first"}
+	second := model.Channel{model.KeyName: "News", model.KeyURL: "https://tv.example/second"}
+	primary.SetSubChannels([]model.Channel{first, first, second})
+	src := &model.Config{Channels: []model.Channel{primary, second}, Headers: map[string]string{"X-Source": "Guide"}}
+	originalSubs := primary[model.KeySubChannels]
+	result, err := BuildMergeResult([]*model.Config{src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := result.Channels[0]
+	subs := merged.SubChannels()
+	if len(subs) != 2 || subs[0].URL() != first.URL() || subs[1].URL() != second.URL() || subs[0][model.KeyHTTPHeader] != "X-Source: Guide" {
+		t.Fatalf("unexpected alternate routes: %+v", subs)
+	}
+	merged[model.KeyName] = "Edited"
+	merged.SetSubChannels(subs[:1])
+	if primary.Name() != "News" || primary[model.KeySubChannels] != originalSubs || primary[model.KeyHTTPHeader] != "" || second[model.KeyHTTPHeader] != "" {
+		t.Fatalf("merge modified its input: primary=%+v second=%+v", primary, second)
 	}
 }
 
@@ -227,6 +251,64 @@ func TestStalkerHandshakeChannelsAndCreateLink(t *testing.T) {
 	resolved, err := sc.CreateLink(context.Background(), cfg.Channels[0][model.KeyStalkerCmd])
 	if err != nil || resolved != "http://cdn.local/live/9.ts?token=xyz" {
 		t.Fatalf("CreateLink mismatch: resolved=%q err=%v", resolved, err)
+	}
+}
+
+func TestStalkerPaginationContinuesPastFilteredPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		var body string
+		switch query.Get("action") {
+		case "get_main_info", "get_genres":
+			body = `{"js":[]}`
+		case "get_all_channels":
+			body = `{"js":{"total_items":6,"data":[]}}`
+		case "get_ordered_list":
+			var items string
+			switch query.Get("p") {
+			case "1":
+				items = `[{"id":"1","cmd":"ffmpeg http://portal.example/1"},{"id":"2","cmd":"ffmpeg http://portal.example/2"}]`
+			case "2":
+				items = `[{"id":"3"},{"id":"4"}]`
+			case "3":
+				items = `[{"id":"2","cmd":"ffmpeg http://portal.example/2"},{"id":"5","cmd":"ffmpeg http://portal.example/5"}]`
+			case "4":
+				items = `[{"id":"6","cmd":"ffmpeg http://portal.example/6"}]`
+			}
+			if items != "" {
+				body = `{"js":{"total_items":6,"max_page_items":2,"data":` + items + `}}`
+			}
+		}
+		if body == "" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	client := &StalkerClient{PortalURL: srv.URL, MAC: "00:1A:79:11:22:33", Client: srv.Client()}
+	client.SeedSession(srv.URL+"/server/load.php", "session")
+	result, err := client.FetchLive(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, ch := range result.Channels {
+		ids = append(ids, ch[model.KeyStreamID])
+	}
+	if strings.Join(ids, ",") != "1,2,5,6" {
+		t.Fatalf("channel IDs = %v, want [1 2 5 6]", ids)
+	}
+}
+
+func TestStalkerPageIgnoresOutOfRangePagination(t *testing.T) {
+	var stats stalkerPageStats
+	body := `{"js":{"total_items":"9223372036854775808","max_page_items":10,"data":[]}}`
+	if _, _, err := decodeStalkerChannelPage(strings.NewReader(body), "https://portal.example", "", nil, 0, 0, &stats); err != nil {
+		t.Fatal(err)
+	}
+	if stats.totalItems != 0 || stats.maxPageItems != 10 {
+		t.Fatalf("pagination metadata = %+v", stats)
 	}
 }
 
@@ -477,6 +559,7 @@ func TestStalkerPreservesConfiguredCookieAndDeduplicatesGenres(t *testing.T) {
 }
 
 func TestNewHTTPClientProxyConfig(t *testing.T) {
+	clearTestProxyEnv(t)
 	// 1. Custom HTTP proxy routes actual requests through the proxy server.
 	var proxiedTarget string
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -559,6 +642,7 @@ func TestParseProxyURLUsesConfiguredScheme(t *testing.T) {
 }
 
 func TestRound5XtreamExplicitURLCookieParserNoProxyAndConflictingProxy(t *testing.T) {
+	clearTestProxyEnv(t)
 	// 1. Xtream explicit :443 and percent-encoded %3F path preserved in BOTH stream & catchup URLs.
 	base := resolveXtreamStreamBase("http://panel.example:8080", ojson.Parse(`{"url":"https://edge.example:443/site%3Fgroup"}`))
 	if base != "https://edge.example:443/site%3Fgroup" {
@@ -633,6 +717,7 @@ func TestRound5XtreamExplicitURLCookieParserNoProxyAndConflictingProxy(t *testin
 }
 
 func TestRound6CookieHostDetectURLRootPathAndLeadingDotNoProxy(t *testing.T) {
+	clearTestProxyEnv(t)
 	// 1. Cookie pairs named x-session / origin must NOT be split into standalone headers.
 	for _, raw := range []string{
 		"Cookie=session=one; x-session=two; origin=three",
@@ -746,9 +831,7 @@ func TestRound8ScopedIPv6ZoneInheritanceAndNativeSystemProxy(t *testing.T) {
 	}
 
 	// 2. With all proxy env vars unset, UseSystemProxy delegates to MyGo's native OS proxy resolver.
-	for _, k := range proxyEnvNames {
-		t.Setenv(k, "")
-	}
+	clearTestProxyEnv(t)
 	req, _ := http.NewRequest(http.MethodGet, "https://subscription.example.test/list.m3u", nil)
 	sysClient, err := NewHTTPClient(0, ProxyConfig{UseSystemProxy: true})
 	if err != nil {
@@ -817,4 +900,144 @@ func fmtURL(u *url.URL) string {
 		return ""
 	}
 	return u.String()
+}
+
+func TestHLSMarkersMustBeDirectiveNames(t *testing.T) {
+	const playlist = "#EXTM3U\n# notes about #EXT-X-VERSION\n#EXT-X-KEYWORDS:news\n#EXTINF:-1,News #EXT-X-KEY\nhttps://example.com/news\n"
+	if out := ClassifyPrefix("audio/x-mpegurl", []byte(playlist)); out.Kind != SniffOutcomePlaylist {
+		t.Errorf("subscription classified as %q", out.Kind)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, playlist)
+	}))
+	defer server.Close()
+	res, err := FetchRemote(t.Context(), server.Client(), server.URL, nil)
+	if err != nil || len(res.Channels) != 1 || res.Channels[0].Name() != "News #EXT-X-KEY" {
+		t.Fatalf("remote subscription = %+v, %v", res, err)
+	}
+	for _, tag := range []string{"#ext-x-targetduration:6", "#EXT-X-DISCONTINUITY-SEQUENCE:1", "#EXT-X-ENDLIST"} {
+		if !isHLSSingleStreamPlaylist([]byte("#EXTM3U\r\n" + tag + "\r\n")) {
+			t.Errorf("missed HLS tag %q", tag)
+		}
+	}
+}
+
+func TestStalkerPaginationCountsEachFilteredIDOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		switch query.Get("action") {
+		case "get_all_channels":
+			io.WriteString(w, `{"js":{"total_items":4,"data":[]}}`)
+		case "get_ordered_list":
+			pages := map[string]string{
+				"1": `[{"id":"1","cmd":"first"},{"id":"2"}]`,
+				"2": `[{"id":"2"},{"id":"3","cmd":"third"}]`,
+				"3": `[{"id":"4","cmd":"fourth"}]`,
+			}
+			items, ok := pages[query.Get("p")]
+			if !ok {
+				http.Error(w, "unexpected page", http.StatusBadRequest)
+				return
+			}
+			io.WriteString(w, `{"js":{"total_items":4,"max_page_items":2,"data":`+items+`}}`)
+		default:
+			io.WriteString(w, `{"js":[]}`)
+		}
+	}))
+	defer server.Close()
+	client := &StalkerClient{PortalURL: server.URL, MAC: "00:1A:79:11:22:33", Client: server.Client()}
+	client.SeedSession(server.URL+"/server/load.php", "session")
+	res, err := client.FetchLive(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch := res.Channels; len(ch) != 3 || ch[2][model.KeyStreamID] != "4" {
+		t.Fatalf("incomplete paginated catalog: %v", ch)
+	}
+}
+
+func TestDetectMMSStreams(t *testing.T) {
+	for _, raw := range []string{"mms://media.example/radio", "mmsh://media.example/live/a/b/station"} {
+		if got := DetectURL(raw); got.Kind != URLKindSingleChannel {
+			t.Errorf("%s detected as %s", raw, got.Kind)
+		}
+	}
+}
+
+func TestXtreamEPGRejectsTruncatedListings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"epg_listings":[{"title":"Morning"}]`)
+	}))
+	defer server.Close()
+	client := &XtreamClient{ServerURL: server.URL, Client: server.Client()}
+	items, err := client.FetchSimpleEPG(t.Context(), "123")
+	var panelErr *XtreamError
+	if len(items) != 0 || !errors.As(err, &panelErr) || panelErr.Reason != XtreamReasonInvalidJSON {
+		t.Fatalf("partial listings = %v, err = %v", items, err)
+	}
+}
+
+func TestHLSQueryVariableFitsExactOutputBudget(t *testing.T) {
+	base, err := url.Parse("https://media.example/live/index.m3u8?q=morning")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const header = "#EXTM3U\n#EXT-X-DEFINE:QUERYPARAM=\"q\"\n"
+	const input = header + "segment.ts?name={$q}\n"
+	const want = header + "segment.ts?name=morning\n"
+	got, _, err := ExpandHLSPlaylistWithVariablesBounded(input, base, HLSVariables{}, len(want))
+	if err != nil || got != want {
+		t.Fatalf("expanded manifest = %q, err = %v", got, err)
+	}
+	if _, _, err := ExpandHLSPlaylistWithVariablesBounded(input, base, HLSVariables{}, len(want)-1); !errors.Is(err, ErrHLSPlaylistTooLarge) {
+		t.Fatalf("over-budget error = %v", err)
+	}
+}
+
+func TestStalkerStopsOnRepeatedFilteredPage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("action") {
+		case "get_all_channels":
+			io.WriteString(w, `{"js":{"total_items":7,"data":[]}}`)
+		case "get_ordered_list":
+			switch q.Get("p") {
+			case "1":
+				io.WriteString(w, `{"js":{"data":[{"id":"1","cmd":"first"}]}}`)
+			case "2", "4", "6", "7":
+				io.WriteString(w, `{"js":{"data":[{"id":"2"}]}}`)
+			case "5":
+				io.WriteString(w, `{"js":{"data":[{"id":"4","cmd":"fourth"}]}}`)
+			case "3":
+				io.WriteString(w, `{"js":{"data":[{"id":"3","cmd":"third"}]}}`)
+			default:
+				http.Error(w, "read past repeated final page", http.StatusBadRequest)
+			}
+		default:
+			io.WriteString(w, `{"js":[]}`)
+		}
+	}))
+	defer server.Close()
+	client := &StalkerClient{PortalURL: server.URL, MAC: "00:1A:79:11:22:33", Client: server.Client()}
+	client.SeedSession(server.URL+"/portal.php", "session")
+	got, err := client.FetchLive(t.Context())
+	if err != nil || len(got.Channels) != 3 || got.Channels[2][model.KeyStreamID] != "4" {
+		t.Fatalf("catalog = %v, err = %v", got, err)
+	}
+}
+
+func TestProxyJarReusesExpiredOriginCapacity(t *testing.T) {
+	jar := newOriginScopedProxyJar()
+	token := &http.Cookie{Name: "session", Value: "current"}
+	for i := range maxProxyJarOrigins {
+		u := &url.URL{Scheme: "https", Host: strconv.Itoa(i) + ".example.com"}
+		jar.SetCookies(u, []*http.Cookie{token})
+		// Model elapsed time without sleeping in the suite.
+		jar.origins[CanonicalOrigin(u.String())][0].expiry = time.Unix(1, 0)
+	}
+	newOrigin := &url.URL{Scheme: "https", Host: "new.example.com"}
+	jar.SetCookies(newOrigin, []*http.Cookie{token})
+	if got := jar.Cookies(newOrigin); len(got) != 1 || got[0].Value != token.Value {
+		t.Fatalf("fresh origin cookies = %v", got)
+	}
 }

@@ -132,6 +132,8 @@ func TestClassifyStreamURL(t *testing.T) {
 		{name: "binary with media hint", url: "https://cdn.example.com/play?format=flv", mime: "binary/octet-stream", format: "flv", kind: StreamPrimary, ok: true},
 		{name: "binary with MIME hint", url: "https://cdn.example.com/play?format=unknown&mime=video%2Fx-flv", mime: "binary/octet-stream", format: "flv", kind: StreamPrimary, ok: true},
 		{name: "binary without a media hint", url: "https://cdn.example.com/play?id=7", mime: "binary/octet-stream"},
+		{name: "application octet stream with a media hint", url: "https://cdn.example.com/play?format=hls", mime: "application/octet-stream; charset=binary", format: "hls", kind: StreamPrimary, ok: true},
+		{name: "application octet stream without a media hint", url: "https://cdn.example.com/play?id=7", mime: "application/octet-stream"},
 		{name: "ad media", url: "https://cdn.example.com/ads/preroll.m3u8", format: "hls", kind: StreamAd, ok: true},
 		{name: "ad host media", url: "https://ads.doubleclick.net/master.m3u8", format: "hls", kind: StreamAd, ok: true},
 		{name: "ad keyword inside hostname", url: "https://devast-cdn.example.com/master.m3u8", format: "hls", kind: StreamPrimary, ok: true},
@@ -364,4 +366,27 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestAddressBarKeepsWindowsPathsOutOfSearch(t *testing.T) {
+	for _, path := range []string{`C:\Users\Local User\clip.mp4`, `"D:\My Videos\clip.mp4"`, `C:/My Videos/clip.mp4`, `\\server\shared videos\clip.mp4`, `\\?\C:\long\clip.mp4`} {
+		if got, err := NormalizeAddressInput(path); err == nil || got != "" {
+			t.Errorf("local path %q produced %q, %v", path, got, err)
+		}
+	}
+}
+
+func TestSniffedMediaRefererKeepsOnlyHTTPFields(t *testing.T) {
+	const page = "https://viewer@example.test/watch?q=movie#chapter-1"
+	const want = "https://example.test/watch?q=movie"
+	const stream = "https://cdn.example.test/film.mp4"
+	got := ParseSniffedJSON(`[{"url":"https://cdn.example.test/film.mp4"}]`, page, "", "")
+	if len(got) != 1 || got[0].Referer != want {
+		t.Fatalf("captured streams = %+v, want referer %q", got, want)
+	}
+	c := NewStreamCollector()
+	c.Add(SniffedStream{URL: stream, Referer: page})
+	if items := c.List(); len(items) != 1 || items[0].Referer != want {
+		t.Fatalf("stored streams = %+v", items)
+	}
 }

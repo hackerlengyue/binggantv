@@ -247,3 +247,14 @@ func TestSecHLSProxyStagesWithinRegistryByteBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestHLSVariableRefSpans(t *testing.T) {
+	raw := "x{$dir}/{$}/{$bad!{$GOOD_2-}}/{$with space}/{$next}{$last}"
+	var refs []string
+	for start, end := range hlsVariableRefs(raw) {
+		refs = append(refs, raw[start:end])
+	}
+	if want := []string{"{$dir}", "{$GOOD_2-}", "{$next}", "{$last}"}; !slices.Equal(refs, want) {
+		t.Fatalf("references = %q, want %q", refs, want)
+	}
+}

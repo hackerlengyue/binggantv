@@ -41,7 +41,7 @@ protocol CodecCapacityDelegate: AnyObject {
 
 protocol MEPlayerDelegate: AnyObject {
     func sourceDidChange(loadingState: LoadingState)
-    func sourceDidOpened()
+    func sourceDidOpened(_ item: MEPlayerItem)
     func sourceDidFailed(error: NSError?)
     func sourceDidFinished()
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64)
@@ -90,10 +90,7 @@ public extension KSOptions {
         let isP3 = colorPrimaries == kCVImageBufferColorPrimaries_P3_D65 ||
             colorPrimaries == kCVImageBufferColorPrimaries_DCI_P3
         if transferFunction == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ {
-            if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
-                return CGColorSpace(name: isP3 ? CGColorSpace.displayP3_PQ : CGColorSpace.itur_2100_PQ)
-            }
-            return CGColorSpace(name: CGColorSpace.itur_2020_PQ_EOTF)
+            return CGColorSpace(name: isP3 ? CGColorSpace.displayP3_PQ : CGColorSpace.itur_2100_PQ)
         }
         if transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG {
             if #available(macOS 11.0, iOS 14.0, tvOS 14.0, *) {
@@ -117,20 +114,18 @@ public extension KSOptions {
         colorSpace(ycbcrMatrix: nil, transferFunction: nil, colorPrimaries: colorPrimaries)
     }
 
+    private static let planar8BitFormats: [MTLPixelFormat] = [.r8Unorm, .r8Unorm, .r8Unorm]
+    private static let planar16BitFormats: [MTLPixelFormat] = [.r16Unorm, .r16Unorm, .r16Unorm]
+    private static let biplanar8BitFormats: [MTLPixelFormat] = [.r8Unorm, .rg8Unorm]
+    private static let biplanar16BitFormats: [MTLPixelFormat] = [.r16Unorm, .rg16Unorm]
+
     static func pixelFormat(planeCount: Int, bitDepth: Int32) -> [MTLPixelFormat] {
-        if planeCount == 3 {
-            if bitDepth > 8 {
-                return [.r16Unorm, .r16Unorm, .r16Unorm]
-            } else {
-                return [.r8Unorm, .r8Unorm, .r8Unorm]
-            }
-        } else if planeCount == 2 {
-            if bitDepth > 8 {
-                return [.r16Unorm, .rg16Unorm]
-            } else {
-                return [.r8Unorm, .rg8Unorm]
-            }
-        } else {
+        switch planeCount {
+        case 3:
+            return bitDepth > 8 ? planar16BitFormats : planar8BitFormats
+        case 2:
+            return bitDepth > 8 ? biplanar16BitFormats : biplanar8BitFormats
+        default:
             return [colorPixelFormat(bitDepth: bitDepth)]
         }
     }
@@ -450,18 +445,6 @@ public final class AudioFrame: MEFrame {
     }
 }
 
-public struct VideoFormatSignature: Equatable {
-    let width: Int32
-    let height: Int32
-    let pixelFormat: OSType
-    let sarNum: Int32
-    let sarDen: Int32
-    let colorPrimaries: UInt32
-    let colorTransfer: UInt32
-    let colorSpace: UInt32
-    let hasHDRVivid: Bool
-}
-
 public final class VideoVTBFrame: MEFrame {
     public var timebase = Timebase.defaultValue
     // 交叉视频的duration会不准，直接减半了
@@ -472,7 +455,6 @@ public final class VideoVTBFrame: MEFrame {
     public let fps: Float
     public let isDovi: Bool
     public var edrMetaData: EDRMetaData? = nil
-    var formatSignature: VideoFormatSignature?
     var corePixelBuffer: PixelBufferProtocol?
     init(fps: Float, isDovi: Bool) {
         self.fps = fps
@@ -506,7 +488,7 @@ extension VideoVTBFrame {
     }
     private func attachedMetadata(_ key: CFString) -> Data? {
         guard let buffer = corePixelBuffer?.cvPixelBuffer else { return nil }
-        return CVBufferGetAttachment(buffer, key, nil)?.takeUnretainedValue() as? Data
+        return CVBufferCopyAttachment(buffer, key, nil) as? Data
     }
     #endif
 }
@@ -522,7 +504,7 @@ public struct EDRMetaData {
 
     func attachMissingMetadata(to pixelBuffer: CVPixelBuffer) {
         func attach(_ data: Data?, key: CFString) {
-            if let data, CVBufferGetAttachment(pixelBuffer, key, nil) == nil {
+            if let data, CVBufferCopyAttachment(pixelBuffer, key, nil) == nil {
                 CVBufferSetAttachment(pixelBuffer, key, data as CFData, .shouldPropagate)
             }
         }

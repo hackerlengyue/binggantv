@@ -326,7 +326,7 @@ func sanitizePlaybackProgress(p model.PlaybackProgress) model.PlaybackProgress {
 	return p
 }
 
-func (s *Store) initExtraTables() error {
+func initExtraTables(tx *sql.Tx) error {
 	const extraSchema = `
 CREATE TABLE IF NOT EXISTS recently_play (
 	key TEXT PRIMARY KEY,
@@ -363,10 +363,10 @@ CREATE TABLE IF NOT EXISTS fusion_calibration (
 	updated_at INTEGER NOT NULL
 );
 `
-	if _, err := s.db.Exec(extraSchema); err != nil {
+	if _, err := tx.Exec(extraSchema); err != nil {
 		return fmt.Errorf("init extra schema: %w", err)
 	}
-	if err := s.initBookmarksTable(); err != nil {
+	if err := initBookmarksTable(tx); err != nil {
 		return err
 	}
 	// Table creation only: canonicalizing legacy recently-played keys is a one-time data
@@ -374,12 +374,7 @@ CREATE TABLE IF NOT EXISTS fusion_calibration (
 	return nil
 }
 
-func (s *Store) migrateCanonicalHistoryKeys() error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func migrateCanonicalHistoryKeys(tx *sql.Tx) error {
 	rows, err := tx.Query(`SELECT key, config_id, channel_json, seq, played_at FROM recently_play ORDER BY key`)
 	if err != nil {
 		return err
@@ -440,7 +435,7 @@ func (s *Store) migrateCanonicalHistoryKeys() error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ListRecentlyPlayed returns up to limit recently played channels ordered newest first.
@@ -502,21 +497,42 @@ func (s *Store) RecordRecentlyPlayed(configID string, ch model.Channel, maxCount
 		}
 	}
 
-	var maxSeq int64
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM recently_play`).Scan(&maxSeq); err != nil {
+	// Allocate the sequence in the upsert. Keep the int64 wrap behavior of
+	// the previous Go calculation, since SQLite promotes an overflowing sum to REAL.
+	const upsert = ` ON CONFLICT(key) DO UPDATE SET config_id=excluded.config_id,
+		channel_json=excluded.channel_json, seq=excluded.seq, played_at=excluded.played_at`
+	chJSON := string(data)
+	result, err := tx.Exec(`
+		INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
+		SELECT ?1, ?2, ?3, CASE
+			WHEN latest < ?4 THEN ?4
+			WHEN latest = 9223372036854775807 THEN -9223372036854775808
+			ELSE latest + 1 END, ?5
+		FROM (SELECT COALESCE(MAX(seq), 0) AS latest FROM recently_play)
+		WHERE typeof(latest) = 'integer'`+upsert, key, configID, chJSON, now, playedSec)
+	if err != nil {
 		return err
 	}
-	if now <= maxSeq {
-		now = maxSeq + 1
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		// Preserve database/sql conversion and errors for legacy rows
+		// containing a non-integer sequence.
+		var maxSeq int64
+		if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM recently_play`).Scan(&maxSeq); err != nil {
+			return err
+		}
+		if now <= maxSeq {
+			now = maxSeq + 1
+		}
+		if _, err := tx.Exec(`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
+			VALUES (?, ?, ?, ?, ?)`+upsert, key, configID, chJSON, now, playedSec); err != nil {
+			return err
+		}
 	}
 
-	if _, err := tx.Exec(
-		`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at) VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(key) DO UPDATE SET config_id=excluded.config_id, channel_json=excluded.channel_json, seq=excluded.seq, played_at=excluded.played_at`,
-		key, configID, string(data), now, playedSec,
-	); err != nil {
-		return err
-	}
 	if _, err := tx.Exec(
 		`DELETE FROM recently_play WHERE key NOT IN (
 			SELECT key FROM recently_play ORDER BY played_at DESC, seq DESC LIMIT ?
@@ -614,7 +630,8 @@ func (s *Store) saveUserProxy(p model.UserProxy, canonicalHost bool) (model.User
 	if err := validateUserProxyURL(p); err != nil {
 		return model.UserProxy{}, err
 	}
-	_, err = s.db.Exec(
+	var createdUnix int64
+	err = s.db.QueryRow(
 		`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -624,13 +641,14 @@ func (s *Store) saveUserProxy(p model.UserProxy, canonicalHost bool) (model.User
 			port=excluded.port,
 			username=excluded.username,
 			password=excluded.password,
-			seq=excluded.seq`,
+			seq=excluded.seq RETURNING created_at`,
 		p.ID, p.Name, p.Type, p.Host, p.Port,
 		p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
-	)
+	).Scan(&createdUnix)
 	if err != nil {
 		return model.UserProxy{}, err
 	}
+	p.CreatedAt = time.Unix(createdUnix, 0)
 	// user_proxies holds proxy usernames and passwords in plaintext; keep the WAL sidecars
 	// owner-only even if something widened them after Open.
 	s.tightenSidecarPermissions()
@@ -670,37 +688,24 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		channelsJSON string
 		lastPlayJSON string
 	}
-	// Escape LIKE metacharacters in the ID and declare ESCAPE so a proxy ID containing '%',
-	// '_' or '\' matches literally. JSON encodes a backslash as "\\", so the verbatim ID is
-	// not present in channels_json text; the JSON-encoded spelling is matched as well. A
-	// channel's sub-channels are themselves stored as a JSON *string* inside the channel
-	// object, so their text is escaped twice: an ID containing '\' or '"' only appears in
-	// that doubly escaped spelling, which is matched by doubleJSONPattern too.
-	// channels_json and last_play_json are only loaded when they may embed the ID: rows bound
-	// solely through the proxy_id column get '', so large playlists are not decoded or copied
-	// just to clear a dangling binding.
-	rawPattern := "%" + escapeLikePattern(id) + "%"
-	jsonPattern := likePatternForJSONText(id)
-	if jsonPattern == "" {
-		jsonPattern = rawPattern
+	// Generated IDs occur verbatim at every JSON nesting level. Other IDs
+	// may be escaped several times inside alternate routes. For those,
+	// find the stable field name and compare its decoded value below.
+	needle := id
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			needle = model.KeySourceProxyID
+			break
+		}
 	}
-	doubleJSONPattern := likePatternForDoubleJSONText(id)
-	if doubleJSONPattern == "" {
-		doubleJSONPattern = jsonPattern
-	}
-	const matchClause = `(channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\' OR channels_json LIKE ? ESCAPE '\')`
-	const lastPlayClause = `(last_play_json LIKE ? ESCAPE '\' OR last_play_json LIKE ? ESCAPE '\' OR last_play_json LIKE ? ESCAPE '\')`
+	const matchChannels = "instr(channels_json, ?1) > 0"
+	const matchLastPlay = "instr(last_play_json, ?1) > 0"
 	rows, err := tx.Query(
 		`SELECT id, proxy_id,
-		        CASE WHEN `+matchClause+` THEN channels_json ELSE '' END,
-		        CASE WHEN `+lastPlayClause+` THEN last_play_json ELSE '' END
+		        CASE WHEN `+matchChannels+` THEN channels_json ELSE '' END,
+		        CASE WHEN `+matchLastPlay+` THEN last_play_json ELSE '' END
 		 FROM configs
-		 WHERE proxy_id = ? OR `+matchClause+` OR `+lastPlayClause,
-		rawPattern, jsonPattern, doubleJSONPattern,
-		rawPattern, jsonPattern, doubleJSONPattern,
-		id,
-		rawPattern, jsonPattern, doubleJSONPattern,
-		rawPattern, jsonPattern, doubleJSONPattern,
+		 WHERE proxy_id = ?2 OR `+matchChannels+` OR `+matchLastPlay, needle, id,
 	)
 	if err != nil {
 		return nil, err
@@ -747,7 +752,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 				}
 			}
 		}
-		// last_play_json is only loaded for rows whose text might embed the ID, and a LIKE
+		// last_play_json is only loaded for rows whose text might embed the ID, and a text
 		// match can be a false positive (the ID is a substring of some other binding), so the
 		// column is rewritten only when stripping actually removed something. Otherwise it is
 		// left out of the UPDATE, exactly like channels_json, so a scrub never blanks the
@@ -812,9 +817,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			chJSON string
 		}
 		sRows, qErr := tx.Query(
-			`SELECT key, channel_json FROM `+table+
-				` WHERE channel_json LIKE ? ESCAPE '\' OR channel_json LIKE ? ESCAPE '\' OR channel_json LIKE ? ESCAPE '\'`,
-			rawPattern, jsonPattern, doubleJSONPattern,
+			`SELECT key, channel_json FROM `+table+` WHERE instr(channel_json, ?) > 0`, needle,
 		)
 		if qErr != nil {
 			return nil, qErr
@@ -869,66 +872,6 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 	return updatedRevs, nil
 }
 
-// escapeLikePattern escapes the LIKE metacharacters %, _ and \ so a value is matched
-// literally. Callers must append " ESCAPE '\'" to the LIKE expression.
-func escapeLikePattern(raw string) string {
-	if !strings.ContainsAny(raw, `%_\`) {
-		return raw
-	}
-	var b strings.Builder
-	b.Grow(len(raw) + 8)
-	for i := 0; i < len(raw); i++ {
-		switch raw[i] {
-		case '%', '_', '\\':
-			b.WriteByte('\\')
-		}
-		b.WriteByte(raw[i])
-	}
-	return b.String()
-}
-
-// likePatternForJSONText returns the LIKE pattern (used with ESCAPE '\') that matches raw in
-// the JSON-encoded spelling a JSON column stores. JSON doubles backslashes and escapes
-// quotes and control bytes, so an ID containing a backslash never appears verbatim in the
-// text. It returns "" when the JSON spelling is identical to raw.
-func likePatternForJSONText(raw string) string {
-	encoded, err := json.Marshal(raw)
-	if err != nil || len(encoded) < 2 {
-		return ""
-	}
-	inner := string(encoded[1 : len(encoded)-1])
-	if inner == "" || inner == raw {
-		return ""
-	}
-	return "%" + escapeLikePattern(inner) + "%"
-}
-
-// likePatternForDoubleJSONText returns the LIKE pattern (used with ESCAPE '\') matching raw in
-// the twice-JSON-encoded spelling a JSON *string* member stores. model.Channel keeps its
-// sub-channels as a JSON document inside a string value, so the channel object's own
-// serialization escapes every quote and backslash of that inner document a second time: an ID
-// containing '\' or '"' only appears in this spelling and is missed by the single-level
-// pattern. It returns "" when that spelling is no different from raw.
-func likePatternForDoubleJSONText(raw string) string {
-	encoded, err := json.Marshal(raw)
-	if err != nil || len(encoded) < 2 {
-		return ""
-	}
-	inner := string(encoded[1 : len(encoded)-1])
-	if inner == "" {
-		return ""
-	}
-	encoded, err = json.Marshal(inner)
-	if err != nil || len(encoded) < 2 {
-		return ""
-	}
-	inner = string(encoded[1 : len(encoded)-1])
-	if inner == "" || inner == raw {
-		return ""
-	}
-	return "%" + escapeLikePattern(inner) + "%"
-}
-
 // StripChannelProxyID removes source-proxy-id references matching id from ch and its sub-channels.
 func StripChannelProxyID(ch model.Channel, id string) bool {
 	if ch == nil || id == "" {
@@ -943,8 +886,7 @@ func StripChannelProxyID(ch model.Channel, id string) bool {
 	if len(subs) > 0 {
 		subChanged := false
 		for i := range subs {
-			if strings.TrimSpace(subs[i][model.KeySourceProxyID]) == id {
-				delete(subs[i], model.KeySourceProxyID)
+			if StripChannelProxyID(subs[i], id) {
 				subChanged = true
 			}
 		}

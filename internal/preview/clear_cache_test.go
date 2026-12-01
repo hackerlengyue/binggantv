@@ -11,6 +11,8 @@ import (
 func TestClearCacheSkipsInFlightTempFiles(t *testing.T) {
 	dir := t.TempDir()
 	mgr := NewManager(dir, "", 1, time.Second)
+	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
 
 	fresh, err := os.CreateTemp(dir, ".tmp-active-*.jpg")
 	if err != nil {

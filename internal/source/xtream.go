@@ -151,7 +151,7 @@ func classifyXtreamTransportError(err error) XtreamReason {
 	if err == nil {
 		return XtreamReasonRequestFailed
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || matchesSocketError(err, syscall.ETIMEDOUT) {
 		return XtreamReasonTimeout
 	}
 	if errors.Is(err, context.Canceled) {
@@ -342,6 +342,9 @@ func (x *XtreamClient) FetchSimpleEPG(ctx context.Context, streamID string) ([]X
 	if err != nil {
 		return nil, err
 	}
+	if !stdjson.Valid(raw) {
+		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "epg", XtreamReasonInvalidJSON, "Xtream EPG 接口返回无效 JSON")
+	}
 	doc := ojson.ParseBytes(raw)
 	listingsDoc := doc.Get("epg_listings")
 	if !listingsDoc.IsArray() {
@@ -519,6 +522,12 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 	usedCats := make(map[string]struct{})
 	entryCount := 0
 	var parsedBytes int64
+	var rawElem stdjson.RawMessage
+	livePrefix := streamBase + "/live/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
+	liveSuffix := "." + outputExt
+	catchupPrefix := streamBase + "/streaming/timeshift.php?username=" + url.QueryEscape(x.Username) +
+		"&password=" + url.QueryEscape(x.Password) + "&stream="
+	catchupSuffix := "&start=${(b)yyyy-MM-dd:HH-mm" + catchupZone + "}&duration=${duration_min}"
 
 	for dec.More() {
 		entryCount++
@@ -530,7 +539,6 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 				fmt.Sprintf("Xtream 频道数量超过上限（最大 %d）", maxEntries),
 			)
 		}
-		var rawElem stdjson.RawMessage
 		if err := dec.Decode(&rawElem); err != nil {
 			return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
 		}
@@ -540,6 +548,11 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		}
 
 		item := ojson.ParseBytes(rawElem)
+		// ParseBytes detaches the result. Reuse ordinary records' scratch space
+		// without holding an unusually large entry's buffer for the whole catalog.
+		if cap(rawElem) > 64<<10 {
+			rawElem = nil
+		}
 		streamID := xtreamText(item.Get("stream_id"))
 		direct := xtreamText(item.Get("direct_source"))
 		// Panels commonly report "N/A" (or an empty field) for direct_source; only a
@@ -548,13 +561,7 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		if m3u.IsSupportedStreamURL(direct) && !xtreamDirectSourcePivotsPortal(portalPublic, portalHost, direct) {
 			playURL = direct
 		} else if streamID != "" {
-			derived := fmt.Sprintf("%s/live/%s/%s/%s.%s",
-				streamBase,
-				url.PathEscape(x.Username),
-				url.PathEscape(x.Password),
-				url.PathEscape(streamID),
-				outputExt,
-			)
+			derived := livePrefix + url.PathEscape(streamID) + liveSuffix
 			if m3u.IsSupportedStreamURL(derived) {
 				playURL = derived
 			}
@@ -574,35 +581,37 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		}
 		usedCats[group] = struct{}{}
 
-		ch := model.Channel{
-			model.KeyName:       name,
-			model.KeyURL:        playURL,
-			model.KeyGroupTitle: group,
-			model.KeyStreamID:   streamID,
-			// APTV Ch. 4.6: the display name is the EPG name-matching key, while
-			// epg_channel_id is the Xtream-side id. Keeping the id out of tvg-name
-			// stops numeric panel ids from polluting display-name matching.
-			model.KeyTvgName: name,
-		}
-		if epgID := xtreamText(item.Get("epg_channel_id")); epgID != "" {
-			ch[model.KeyTvgID] = epgID
-		}
-		if logo := xtreamText(item.Get("stream_icon")); logo != "" {
-			ch[model.KeyTvgLogo] = logo
-		}
+		epgID := xtreamText(item.Get("epg_channel_id"))
+		logo := xtreamText(item.Get("stream_icon"))
 		archive := item.Get("tv_archive")
 		if archive.Type == ojson.String {
 			archive.Str = strings.TrimSpace(archive.Str)
 		}
-		if streamID != "" && (archive.Type != ojson.Number && archive.Bool() || archive.Int() > 0) {
+		hasCatchup := streamID != "" && (archive.Type != ojson.Number && archive.Bool() || archive.Int() > 0)
+
+		// The primary fields plus the channel key use six entries. Catch-up
+		// routes with guide metadata can exceed one map group.
+		size := 8
+		if hasCatchup && (epgID != "" || logo != "") {
+			size = 10
+		}
+		ch := make(model.Channel, size)
+		ch[model.KeyName] = name
+		ch[model.KeyURL] = playURL
+		ch[model.KeyGroupTitle] = group
+		ch[model.KeyStreamID] = streamID
+		// APTV Ch. 4.6 uses the display name for EPG name matching, while
+		// epg_channel_id is the Xtream-side identifier.
+		ch[model.KeyTvgName] = name
+		if epgID != "" {
+			ch[model.KeyTvgID] = epgID
+		}
+		if logo != "" {
+			ch[model.KeyTvgLogo] = logo
+		}
+		if hasCatchup {
 			ch[model.KeyCatchup] = "xtream"
-			ch[model.KeyCatchupSource] = fmt.Sprintf("%s/streaming/timeshift.php?username=%s&password=%s&stream=%s&start=${(b)yyyy-MM-dd:HH-mm%s}&duration=${duration_min}",
-				streamBase,
-				url.QueryEscape(x.Username),
-				url.QueryEscape(x.Password),
-				url.QueryEscape(streamID),
-				catchupZone,
-			)
+			ch[model.KeyCatchupSource] = catchupPrefix + url.QueryEscape(streamID) + catchupSuffix
 		}
 		ch.EnsureKey()
 		parsedBytes += approxChannelBytes(ch)

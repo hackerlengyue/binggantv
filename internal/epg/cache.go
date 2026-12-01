@@ -22,6 +22,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/model"
+	"binggantv/internal/store/fileops"
 )
 
 const (
@@ -101,8 +102,8 @@ type Manager struct {
 	warmups     map[string]*guideWarm
 	warmSem     chan struct{}
 	downloadSem chan struct{}
-	// diyp caches parsed DIYP schedules per (URL, channel, date) under mu.
-	diyp         map[string]*diypEntry
+	// diyp caches parsed DIYP schedules per (URL, channel, date, location) under mu.
+	diyp         map[diypScheduleKey]*diypEntry
 	diypBytes    int64
 	maxDIYPBytes int64 // Immutable after construction.
 	// cacheGen is advanced by ClearCache while mu is held. A DIYP fetch records
@@ -172,12 +173,17 @@ type diypEntry struct {
 	retainedBytes int64
 }
 
+type diypScheduleKey struct {
+	digest   string
+	location *time.Location
+}
+
 // cachedDIYPSchedule returns a copy of the cached DIYP schedule for key when it
 // is still fresh and still belongs to spec's proxy route. Today's schedule
 // expires quickly because it grows through the day; past days are immutable and
 // kept for longer. A schedule fetched through a route that is no longer valid is
 // dropped instead of being served.
-func (m *Manager) cachedDIYPSchedule(spec SourceSpec, key string, now time.Time) ([]Programme, bool) {
+func (m *Manager) cachedDIYPSchedule(spec SourceSpec, key diypScheduleKey, now time.Time) ([]Programme, bool) {
 	if spec.CacheValid != nil && !spec.CacheValid() {
 		return nil, false
 	}
@@ -205,12 +211,12 @@ func (m *Manager) cachedDIYPSchedule(spec SourceSpec, key string, now time.Time)
 	return slices.Clone(entry.programs), true
 }
 
-// storeDIYPSchedule caches a parsed DIYP schedule keyed by (URL, channel, date),
+// storeDIYPSchedule caches a parsed DIYP schedule keyed by (URL, channel, date, location),
 // evicting the oldest schedules when the bounded cache is full. The schedule is
 // bound to spec's transport route so switching proxies can never serve it, and
 // to the cache generation captured before its fetch began so a ClearCache that
 // ran while the fetch was in flight keeps its result out of the cache.
-func (m *Manager) storeDIYPSchedule(key string, spec SourceSpec, date time.Time, programs []Programme, gen uint64) {
+func (m *Manager) storeDIYPSchedule(key diypScheduleKey, spec SourceSpec, date time.Time, programs []Programme, gen uint64) {
 	if len(programs) == 0 {
 		return
 	}
@@ -219,7 +225,7 @@ func (m *Manager) storeDIYPSchedule(key string, spec SourceSpec, date time.Time,
 		hops = spec.NativeHops()
 	}
 	specKey := diypSpecKey(spec)
-	size := estimateDIYPBytes(key, specKey, programs, hops)
+	size := estimateDIYPBytes(key.digest, specKey, programs, hops)
 	if size > m.maxDIYPBytes {
 		return
 	}
@@ -233,17 +239,17 @@ func (m *Manager) storeDIYPSchedule(key string, spec SourceSpec, date time.Time,
 		return
 	}
 	if m.diyp == nil {
-		m.diyp = make(map[string]*diypEntry)
+		m.diyp = make(map[diypScheduleKey]*diypEntry)
 	}
 	m.deleteDIYPScheduleLocked(key)
 	m.diyp[key] = entry
 	m.diypBytes += size
 	for len(m.diyp) > maxDIYPCacheEntries || m.diypBytes > m.maxDIYPBytes {
-		var oldestKey string
+		var oldestKey diypScheduleKey
 		var oldest *diypEntry
 		for candidate, entry := range m.diyp {
 			if oldest == nil || entry.fetchedAt.Before(oldest.fetchedAt) ||
-				(entry.fetchedAt.Equal(oldest.fetchedAt) && candidate < oldestKey) {
+				(entry.fetchedAt.Equal(oldest.fetchedAt) && candidate.digest < oldestKey.digest) {
 				oldestKey, oldest = candidate, entry
 			}
 		}
@@ -251,7 +257,7 @@ func (m *Manager) storeDIYPSchedule(key string, spec SourceSpec, date time.Time,
 	}
 }
 
-func (m *Manager) deleteDIYPScheduleLocked(key string) {
+func (m *Manager) deleteDIYPScheduleLocked(key diypScheduleKey) {
 	if entry := m.diyp[key]; entry != nil {
 		m.diypBytes -= entry.retainedBytes
 		delete(m.diyp, key)
@@ -295,57 +301,50 @@ func sameCivilDay(a, b time.Time) bool {
 	return ay == by && am == bm && ad == bd
 }
 
-// diypCacheKey identifies one channel's DIYP schedule for one civil date. The
-// transport key and request headers are part of the key so switching proxies or
-// credentials can never serve another route's schedule.
-func diypCacheKey(spec SourceSpec, channelName, date string) string {
-	hash := sha256.New()
-	writeHashField(hash, diypSpecKey(spec))
-	writeHashField(hash, channelName)
-	writeHashField(hash, date)
-	return "diyp-" + hex.EncodeToString(hash.Sum(nil))
+// diypCacheKey identifies one channel's DIYP schedule for one civil date and
+// location. Civil clocks are converted to instants using the location's rules.
+func diypCacheKey(spec SourceSpec, channelName string, date time.Time) diypScheduleKey {
+	var scratch [256]byte
+	input := appendHashField(scratch[:0], diypSpecKey(spec))
+	input = appendHashField(input, channelName)
+	input = appendHashField(input, date.Format(time.DateOnly))
+	digest := sha256.Sum256(input)
+	return diypScheduleKey{digest: "diyp-" + hex.EncodeToString(digest[:]), location: date.Location()}
 }
 
 // diypSpecKey identifies the endpoint, credentials and proxy route a DIYP
 // schedule belongs to, independent of the channel and civil date.
 func diypSpecKey(spec SourceSpec) string {
-	hash := sha256.New()
-	writeHashField(hash, strings.TrimSpace(spec.URL))
-	writeHashField(hash, "transport:"+strings.TrimSpace(spec.TransportKey))
-	for _, header := range normalizedCacheHeaders(spec.Headers) {
-		writeHashField(hash, header.name)
-		writeHashField(hash, header.value)
-	}
-	return "diypspec-" + hex.EncodeToString(hash.Sum(nil))
+	var scratch [256]byte
+	input := appendHashField(scratch[:0], strings.TrimSpace(spec.URL))
+	input = appendHashField(input, "transport:"+strings.TrimSpace(spec.TransportKey))
+	input = appendCacheHeaders(input, spec.Headers)
+	digest := sha256.Sum256(input)
+	return "diypspec-" + hex.EncodeToString(digest[:])
 }
 
-// writeHashField writes value with a length prefix so adjacent fields cannot
-// collide across their boundary.
-func writeHashField(hash io.Writer, value string) {
-	var length [8]byte
-	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = hash.Write(length[:])
-	_, _ = io.WriteString(hash, value)
+// appendHashField adds a length prefix so adjacent values cannot collide
+// across their boundary.
+func appendHashField(input []byte, value string) []byte {
+	input = binary.BigEndian.AppendUint64(input, uint64(len(value)))
+	return append(input, value...)
 }
 
-type cacheHeader struct{ name, value string }
-
-// normalizedCacheHeaders returns the lowercased, trimmed headers in a stable
-// order so a cache key does not depend on map iteration order.
-func normalizedCacheHeaders(headers map[string]string) []cacheHeader {
-	normalized := make([]cacheHeader, 0, len(headers))
-	for name, value := range headers {
-		if name = strings.ToLower(strings.TrimSpace(name)); name != "" {
-			normalized = append(normalized, cacheHeader{name, strings.TrimSpace(value)})
-		}
+// Use the same validation and override order as the outgoing request. The
+// additional field keeps old cache entries with ambiguous header casing from
+// being reused. Guides without configured headers keep their existing keys.
+func appendCacheHeaders(input []byte, headers map[string]string) []byte {
+	if len(headers) == 0 {
+		return input
 	}
-	slices.SortFunc(normalized, func(a, b cacheHeader) int {
-		if order := strings.Compare(a.name, b.name); order != 0 {
-			return order
-		}
-		return strings.Compare(a.value, b.value)
-	})
-	return normalized
+	req := &http.Request{Header: make(http.Header)}
+	applyEPGHeaders(req, headers)
+	input = appendHashField(input, req.Host)
+	for _, name := range slices.Sorted(maps.Keys(req.Header)) {
+		input = appendHashField(input, name)
+		input = appendHashField(input, req.Header.Get(name))
+	}
+	return input
 }
 
 // NewManager creates an EPG manager. An empty cacheDir uses memory only.
@@ -361,7 +360,7 @@ func NewManager(cacheDir string, ttl time.Duration) *Manager {
 		forcedFlights: make(map[string]*guideFlight),
 		keyGen:        make(map[string]uint64),
 		warmups:       make(map[string]*guideWarm),
-		diyp:          make(map[string]*diypEntry), maxDIYPBytes: maxDIYPCacheBytes,
+		diyp:          make(map[diypScheduleKey]*diypEntry), maxDIYPBytes: maxDIYPCacheBytes,
 		warmSem:     make(chan struct{}, maxConcurrentWarmParses),
 		downloadSem: make(chan struct{}, maxConcurrentGuideDownloads),
 	}
@@ -639,6 +638,16 @@ func (m *Manager) hasFreshMemoryGuide(spec SourceSpec, ch model.Channel, key str
 	return true, hasProgrammeOnDay(programs, civilDayStart(day, day.Location()))
 }
 
+// The on-disk timestamp is wall time. A file dated after a clock rollback
+// would otherwise look fresh for the entire interval until the clock catches up.
+func freshGuideFile(info os.FileInfo, now time.Time, maxAge time.Duration) bool {
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxGuideBytes {
+		return false
+	}
+	age := now.Sub(info.ModTime())
+	return age >= 0 && age < maxAge
+}
+
 // hasFreshDiskGuide checks one spec's on-disk guide without parsing it. The
 // guide and its hop sidecar are statted under diskMu so a concurrent commit
 // cannot present a partially replaced entry.
@@ -649,12 +658,7 @@ func (m *Manager) hasFreshDiskGuide(spec SourceSpec, key string, now time.Time, 
 	name := filepath.Join(m.cacheDir, key)
 	m.diskMu.RLock()
 	info, err := os.Lstat(name)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGuideBytes {
-		m.diskMu.RUnlock()
-		return false
-	}
-	age := now.Sub(info.ModTime())
-	if age >= maxAge || age >= ttl {
+	if err != nil || !freshGuideFile(info, now, min(maxAge, ttl)) {
 		m.diskMu.RUnlock()
 		return false
 	}
@@ -685,7 +689,7 @@ func (m *Manager) hasFreshDIYPSchedule(spec SourceSpec, now time.Time, maxAge ti
 	m.mu.Lock()
 	var candidates []map[string]string
 	for _, entry := range m.diyp {
-		if entry == nil || entry.specKey != specKey || !sameCivilDay(entry.date, now) {
+		if entry == nil || entry.specKey != specKey || entry.date.Location() != now.Location() || !sameCivilDay(entry.date, now) {
 			continue
 		}
 		age := now.Sub(entry.fetchedAt)
@@ -706,22 +710,21 @@ func (m *Manager) hasFreshDIYPSchedule(spec SourceSpec, now time.Time, maxAge ti
 // hasFreshDIYPScheduleForChannel checks only the exact per-(URL, channel, date)
 // entries for ch's candidate names on day. Unlike hasFreshDIYPSchedule it never
 // accepts another channel's schedule, so one channel cached for a source cannot
-// suppress another channel's foreground refresh for that day. It accepts an
-// entry exactly when cachedDIYPSchedule would serve it: a past day is immutable
-// and lives for diypPastTTL, while today's schedule expires on the shorter of
-// the foreground interval and diypTodayTTL. A past-day entry reported stale
-// while LookupForDate would still serve it from cache is a needless refetch.
+// suppress another channel's foreground refresh for that day. A schedule must
+// overlap the shifted request window and meet the cache TTL. For today's
+// schedule, the foreground interval can shorten that TTL.
 func (m *Manager) hasFreshDIYPScheduleForChannel(spec SourceSpec, ch model.Channel, day, now time.Time, maxAge time.Duration) bool {
 	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
+	dayStart := civilDayStart(day, day.Location())
+	start, end := dayStart.Add(-shift), addCivilDays(dayStart, 1).Add(-shift)
 	day = day.Add(-shift)
-	dateStr := day.Format(time.DateOnly)
 	specKey := diypSpecKey(spec)
 	window := diypScheduleTTL(day, now)
 	if sameCivilDay(day, now) && (maxAge <= 0 || maxAge < window) {
 		window = maxAge
 	}
 	for _, candidate := range diypChannelNames(ch) {
-		key := diypCacheKey(spec, candidate.value, dateStr)
+		key := diypCacheKey(spec, candidate.value, day)
 		m.mu.Lock()
 		entry := m.diyp[key]
 		var hops map[string]string
@@ -733,7 +736,7 @@ func (m *Manager) hasFreshDIYPScheduleForChannel(spec SourceSpec, ch model.Chann
 			}
 		}
 		m.mu.Unlock()
-		if fresh && warmHopsAllowed(spec, hops) {
+		if fresh && hasProgrammeInInterval(entry.programs, start, end) && warmHopsAllowed(spec, hops) {
 			return true
 		}
 	}
@@ -756,7 +759,10 @@ func diypScheduleTTL(scheduleDay, now time.Time) time.Duration {
 // beginning at day, using the same rule as programmesOnDay without allocating
 // the filtered slice.
 func hasProgrammeOnDay(programs []Programme, day time.Time) bool {
-	start, end := day, addCivilDays(day, 1)
+	return hasProgrammeInInterval(programs, day, addCivilDays(day, 1))
+}
+
+func hasProgrammeInInterval(programs []Programme, start, end time.Time) bool {
 	for i, p := range programs {
 		if p.Start.IsZero() || !p.Start.Before(end) {
 			continue
@@ -898,7 +904,7 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 	} else {
 		entry, pending, flight.err = m.loadNetworkGuide(ctx, client, spec)
 		if pending != "" {
-			defer os.Remove(pending)
+			defer removeCacheFile(pending)
 		}
 		if flight.nativeHopsFn != nil {
 			// Failed requests can also have reached a hop whose proxy has changed.
@@ -975,7 +981,7 @@ func (m *Manager) loadNetworkGuide(ctx context.Context, client *http.Client, spe
 	if err != nil {
 		return nil, "", err
 	}
-	defer os.Remove(file.Name())
+	defer removeCacheFile(file.Name())
 	defer file.Close()
 
 	if err := m.acquireParseSlot(ctx); err != nil {
@@ -1034,23 +1040,22 @@ func (m *Manager) enforceMemoryCapLocked(keep string) {
 }
 
 func guideCacheKey(spec SourceSpec) string {
-	hash := sha256.New()
-	writeHashField(hash, spec.URL)
-	writeHashField(hash, "transport:"+strings.TrimSpace(spec.TransportKey))
-	writeHashField(hash, spec.MergeMemberID)
+	var scratch [256]byte
+	input := scratch[:0]
+	input = appendHashField(input, spec.URL)
+	input = appendHashField(input, "transport:"+strings.TrimSpace(spec.TransportKey))
+	input = appendHashField(input, spec.MergeMemberID)
 	if strings.EqualFold(spec.Kind, formatXtream) {
-		writeHashField(hash, formatXtream)
-		writeHashField(hash, spec.Username)
-		writeHashField(hash, spec.Password)
-		writeHashField(hash, spec.StreamID)
+		input = appendHashField(input, formatXtream)
+		input = appendHashField(input, spec.Username)
+		input = appendHashField(input, spec.Password)
+		input = appendHashField(input, spec.StreamID)
 	} else {
-		writeHashField(hash, "")
+		input = appendHashField(input, "")
 	}
-	for _, header := range normalizedCacheHeaders(spec.Headers) {
-		writeHashField(hash, header.name)
-		writeHashField(hash, header.value)
-	}
-	return cachePrefix + hex.EncodeToString(hash.Sum(nil)) + cacheSuffix
+	input = appendCacheHeaders(input, spec.Headers)
+	digest := sha256.Sum256(input)
+	return cachePrefix + hex.EncodeToString(digest[:]) + cacheSuffix
 }
 
 func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*Guide, map[string]string) {
@@ -1065,7 +1070,7 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 	// tear (guide, hops), while XMLTV parsing proceeds unlocked.
 	m.diskMu.RLock()
 	info, err := os.Lstat(name)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGuideBytes || time.Since(info.ModTime()) >= ttl {
+	if err != nil || !freshGuideFile(info, time.Now(), ttl) {
 		m.diskMu.RUnlock()
 		return nil, nil
 	}
@@ -1110,7 +1115,8 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 		return nil, nil
 	}
 	hopsInfoAfter, hopsStatAfterErr := os.Lstat(hopsPath)
-	if (hopsStatBeforeErr == nil) != (hopsStatAfterErr == nil) ||
+	if _, err := os.Lstat(name + hopsBackupSuffix); !errors.Is(err, os.ErrNotExist) ||
+		(hopsStatBeforeErr == nil) != (hopsStatAfterErr == nil) ||
 		(hopsStatBeforeErr == nil && !os.SameFile(hopsInfoBefore, hopsInfoAfter)) {
 		m.diskMu.RUnlock()
 		file.Close()
@@ -1177,7 +1183,7 @@ func (m *Manager) publishCacheFilesLocked(key, pending, sourceURL string, hops m
 	if m.maxDiskBytes > 0 {
 		info, err := os.Lstat(pending)
 		if err != nil || !info.Mode().IsRegular() {
-			_ = os.Remove(pending)
+			_ = removeCacheFile(pending)
 			return
 		}
 		pendingSize = info.Size()
@@ -1187,7 +1193,7 @@ func (m *Manager) publishCacheFilesLocked(key, pending, sourceURL string, hops m
 	if m.maxDiskBytes > 0 && baseBytes > m.maxDiskBytes {
 		// Reject before touching any existing guide or sidecar on disk so an
 		// over-budget rewrite never strips the old guide's proxy hop metadata.
-		_ = os.Remove(pending)
+		_ = removeCacheFile(pending)
 		m.pruneDiskCacheLocked("")
 		return
 	}
@@ -1198,80 +1204,98 @@ func (m *Manager) publishCacheFilesLocked(key, pending, sourceURL string, hops m
 	// and check the full budget BEFORE modifying the existing .hops sidecar.
 	retained := m.removeObsoleteSidecarsLocked(key, urlData != nil)
 	if m.maxDiskBytes > 0 && baseBytes+retained > m.maxDiskBytes {
-		_ = os.Remove(pending)
+		_ = removeCacheFile(pending)
 		m.pruneDiskCacheLocked("")
 		return
 	}
 
-	var (
-		hopsPending  string
-		hopsBackup   string
-		prevHopsData []byte
-		hadPrevHops  bool
-	)
-	if len(hopsData) > 0 {
-		hopsPending = pending + hopsSuffix
-		if err := os.WriteFile(hopsPending, hopsData, 0o600); err != nil {
-			_ = os.Remove(hopsPending)
+	// Stage sidecars in independent exclusive temp files so publication never
+	// follows or truncates an existing link at the final sidecar name.
+	// The key includes the source URL. Publish its diagnostic sidecar first:
+	// if a lock leaves a larger previous URL file in place, the guide must
+	// not be committed under a budget calculated from the shorter new URL.
+	published := false
+	if urlData != nil {
+		stagedURL, err := stageSidecar(m.cacheDir, urlData)
+		if err != nil {
 			return
 		}
-		if oldInfo, err := os.Lstat(hopsPath); err == nil && oldInfo.Mode().IsRegular() && oldInfo.Size() <= 1<<20 {
-			if oldData, readErr := readEPGSidecar(hopsPath); readErr == nil {
-				prevHopsData = oldData
-				hadPrevHops = true
-			}
-		}
-		if err := replaceFile(hopsPending, hopsPath); err != nil {
-			_ = os.Remove(hopsPending)
+		if err := fileops.Replace(stagedURL, urlPath); err != nil {
+			_ = removeCacheFile(stagedURL)
 			return
 		}
-	} else {
-		// When the replacement has no hop metadata, stage removal of any
-		// existing .hops sidecar transactionally via rename (works even for
-		// unreadable or >1 MiB sidecars) so a failed guide rename can always
-		// restore the exact original .hops file, and an unremovable .hops
-		// aborts publication cleanly instead of pairing stale hops with the
-		// new guide.
-		if _, statErr := os.Lstat(hopsPath); statErr == nil {
-			if m.testRemoveSidecar != nil {
-				if err := m.testRemoveSidecar(hopsPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-					_ = os.Remove(pending)
-					m.pruneDiskCacheLocked("")
-					return
-				}
-			} else {
-				// Use a deterministic key-scoped backup path so an interrupted
-				// process between the two renames leaves key.hops.bak on disk
-				// and readers fail closed instead of skipping hop validation.
-				hopsBackup = dst + hopsBackupSuffix
-				if err := os.Rename(hopsPath, hopsBackup); err != nil && !errors.Is(err, os.ErrNotExist) {
-					_ = os.Remove(pending)
-					m.pruneDiskCacheLocked("")
-					return
+		defer func() {
+			if !published {
+				if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
+					_ = removeCacheFile(urlPath)
 				}
 			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			_ = os.Remove(pending)
-			m.pruneDiskCacheLocked("")
-			return
-		}
+		}()
 	}
-	// Publish the guide only once its matching hop metadata is in place.
-	if err := replaceFile(pending, dst); err != nil {
-		if hopsBackup != "" {
-			_ = os.Rename(hopsBackup, hopsPath)
-		} else if hopsPending != "" {
-			rollbackHopsSidecar(hopsPath, pending, prevHopsData, hadPrevHops)
+	var stagedHops string
+	if len(hopsData) > 0 {
+		var err error
+		stagedHops, err = stageSidecar(m.cacheDir, hopsData)
+		if err != nil {
+			return
 		}
+		defer removeCacheFile(stagedHops)
+	}
+	backup := dst + hopsBackupSuffix
+	old, statErr := os.Lstat(hopsPath)
+	hasOld := statErr == nil
+	if (statErr != nil && !errors.Is(statErr, os.ErrNotExist)) || (hasOld && !old.Mode().IsRegular()) {
 		return
 	}
-	// Only remove any .hops.bak after the replacement guide has atomically
-	// replaced dst, so an earlier aborted retry never strips fail-closed hop
-	// protection from the old guide.
-	_ = os.Remove(dst + hopsBackupSuffix)
-	if urlData != nil {
-		_ = os.WriteFile(urlPath, urlData, 0o600)
+	if m.testRemoveSidecar != nil && hasOld && stagedHops == "" {
+		if err := m.testRemoveSidecar(hopsPath); err != nil {
+			return
+		}
 	}
+	_, markerErr := os.Lstat(backup)
+	interrupted := markerErr == nil
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		return
+	}
+	// An interrupted update keeps its marker until both replacements succeed.
+	// Moving the old hops preserves even unreadable or oversized metadata.
+	if hasOld {
+		if err := fileops.Replace(hopsPath, backup); err != nil {
+			return
+		}
+	} else if stagedHops != "" && !interrupted {
+		marker, err := os.OpenFile(backup, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		if err := marker.Close(); err != nil {
+			return
+		}
+	}
+	restore := func() {
+		if interrupted {
+			return
+		}
+		if hasOld {
+			_ = fileops.Replace(backup, hopsPath)
+		} else if stagedHops != "" {
+			if err := removeCacheFile(hopsPath); err == nil || errors.Is(err, os.ErrNotExist) {
+				_ = removeCacheFile(backup)
+			}
+		}
+	}
+	if stagedHops != "" {
+		if err := fileops.Replace(stagedHops, hopsPath); err != nil {
+			restore()
+			return
+		}
+	}
+	if err := fileops.Replace(pending, dst); err != nil {
+		restore()
+		return
+	}
+	published = true
+	_ = removeCacheFile(backup)
 	m.pruneDiskCacheLocked(key)
 }
 
@@ -1298,7 +1322,7 @@ func (m *Manager) removeObsoleteSidecarsLocked(key string, keepURL bool) int64 {
 		if name == key+hopsSuffix || name == key+hopsBackupSuffix || (name == key+urlSuffix && keepURL) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeCacheFile(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			if info, infoErr := entry.Info(); infoErr == nil {
 				retained += info.Size()
 			}
@@ -1329,55 +1353,68 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 		size    int64
 		modTime time.Time
 	}
-	guideSizes := make(map[string]int64, len(entries))
-	sidecarSizes := make(map[string]int64, len(entries))
-	var hopsBackups []string
+	guides := make([]diskGuide, 0, len(entries))
+	type sidecar struct {
+		name string
+		size int64
+	}
+	sidecars := make(map[string][]sidecar)
+	var backupKeys []string
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() {
-			continue
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
-			continue
-		}
 		name := entry.Name()
-		if isGuideCacheFile(entry) {
-			guideSizes[name] = info.Size()
-			continue
-		}
-		// Any file named after a guide key (".url", ".hops", or a future
-		// sidecar extension) counts against that guide's disk footprint.
-		if base, found := guideSidecarKey(name); found {
-			sidecarSizes[base] += info.Size()
-			if strings.HasSuffix(name, hopsBackupSuffix) {
-				hopsBackups = append(hopsBackups, base)
-			}
-		}
-	}
-	for _, key := range hopsBackups {
-		if _, hasGuide := guideSizes[key]; !hasGuide {
-			_ = os.Remove(filepath.Join(m.cacheDir, key+hopsBackupSuffix))
-		}
-	}
-
-	var guides []diskGuide
-	var keptSize int64
-	for _, entry := range entries {
-		if !isGuideCacheFile(entry) {
+		isGuide := isGuideCacheFile(entry)
+		base, isSidecar := guideSidecarKey(name)
+		if !isGuide && (!isSidecar || !(entry.Type().IsRegular() || entry.Type()&os.ModeSymlink != 0)) {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		name := entry.Name()
-		size := guideSizes[name] + sidecarSizes[name]
-		if name == keepKey {
-			keptSize = size
-			continue
+		if isGuide {
+			guides = append(guides, diskGuide{key: name, size: info.Size(), modTime: info.ModTime()})
+		} else {
+			sidecars[base] = append(sidecars[base], sidecar{name, info.Size()})
+			if name == base+hopsBackupSuffix {
+				backupKeys = append(backupKeys, base)
+			}
 		}
-		guides = append(guides, diskGuide{key: name, size: size, modTime: info.ModTime()})
 	}
+	for _, base := range backupKeys {
+		if _, err := os.Lstat(filepath.Join(m.cacheDir, base)); errors.Is(err, os.ErrNotExist) {
+			_ = removeCacheFile(filepath.Join(m.cacheDir, base+hopsBackupSuffix))
+		}
+	}
+
+	// Use the same directory snapshot for all evictions. Only count bytes as
+	// reclaimed once their file is gone, including when a scanner holds a sidecar.
+	evict := func(guide diskGuide) int64 {
+		m.mu.Lock()
+		m.deleteEntryLocked(guide.key)
+		m.mu.Unlock()
+		if err := removeCacheFile(filepath.Join(m.cacheDir, guide.key)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		removed := guide.size
+		for _, file := range sidecars[guide.key] {
+			if err := removeCacheFile(filepath.Join(m.cacheDir, file.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				removed -= file.size
+			}
+		}
+		return removed
+	}
+	var total int64
+	others := guides[:0]
+	for _, guide := range guides {
+		for _, file := range sidecars[guide.key] {
+			guide.size += file.size
+		}
+		total += guide.size
+		if guide.key != keepKey {
+			others = append(others, guide)
+		}
+	}
+	guides = others
 	slices.SortFunc(guides, func(a, b diskGuide) int {
 		if order := a.modTime.Compare(b.modTime); order != 0 {
 			return order
@@ -1389,14 +1426,12 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 	// second pass's eviction order identical to plain LRU by modification time.
 	now := time.Now()
 	live := guides[:0]
-	total := keptSize
 	for _, guide := range guides {
 		if m.maxDiskAge > 0 && now.Sub(guide.modTime) > m.maxDiskAge {
-			m.evictDiskCacheEntryLocked(guide.key)
+			total -= evict(guide)
 			continue
 		}
 		live = append(live, guide)
-		total += guide.size
 	}
 	if m.maxDiskBytes <= 0 {
 		return
@@ -1405,44 +1440,35 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 		if total <= m.maxDiskBytes {
 			break
 		}
-		m.evictDiskCacheEntryLocked(guide.key)
-		total -= guide.size
+		total -= evict(guide)
 	}
 }
 
 // guideSidecarKey strips the complete suffix of a guide sidecar.
 func guideSidecarKey(name string) (string, bool) {
-	if base, ok := strings.CutSuffix(name, hopsBackupSuffix); ok {
-		return base, isValidGuideCacheName(base)
+	const keyLength = len(cachePrefix) + 2*sha256.Size + len(cacheSuffix)
+	if len(name) <= keyLength+1 || name[keyLength] != '.' {
+		return "", false
 	}
-	base, ok := strings.CutSuffix(name, filepath.Ext(name))
-	return base, ok && base != name && isValidGuideCacheName(base)
+	base := name[:keyLength]
+	return base, isValidGuideCacheName(base)
 }
 
-// evictDiskCacheEntryLocked removes one guide's files together with its in-memory
-// index. The caller holds diskMu; m.mu is acquired second, matching
-// DeleteCacheEntry and invalidateEntry, so an in-flight commit cannot restore an
-// evicted entry and no lock order inversion is introduced.
-func (m *Manager) evictDiskCacheEntryLocked(key string) {
-	m.mu.Lock()
-	m.deleteEntryLocked(key)
-	m.mu.Unlock()
-	_ = m.removeCacheFilesLocked(key)
+func stageSidecar(dir string, data []byte) (string, error) {
+	file, err := os.CreateTemp(dir, cacheTempPrefix+"*")
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		_ = removeCacheFile(file.Name())
+		return "", err
+	}
+	return file.Name(), nil
 }
 
-func rollbackHopsSidecar(hopsPath, pending string, prevData []byte, hadPrev bool) {
-	if !hadPrev {
-		_ = os.Remove(hopsPath)
-		return
-	}
-	tmp := pending + ".hops.rollback"
-	if err := os.WriteFile(tmp, prevData, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return
-	}
-	if err := os.Rename(tmp, hopsPath); err != nil {
-		_ = os.Remove(tmp)
-	}
+func removeCacheFile(path string) error {
+	return fileops.Retry(func() error { return os.Remove(path) })
 }
 
 func downloadGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*os.File, error) {
@@ -1493,7 +1519,7 @@ func (m *Manager) stageGuideCacheFile(file *os.File, spec SourceSpec) string {
 	_, copyErr := io.Copy(struct{ io.Writer }{pending}, file)
 	closeErr := pending.Close()
 	if copyErr != nil || closeErr != nil || pending.failed {
-		_ = os.Remove(pending.Name())
+		_ = removeCacheFile(pending.Name())
 		return ""
 	}
 	return pending.Name()
@@ -1573,9 +1599,7 @@ func (f *cacheFile) Write(p []byte) (int, error) {
 	if !f.failed {
 		if f.limit >= 0 && f.written+int64(len(p)) > f.limit {
 			f.failed = true
-			// Remove now on POSIX; on Windows removal while open fails, and
-			// downloadGuide reclaims the file after Close.
-			_ = os.Remove(f.Name())
+			// The staging caller closes and removes the abandoned file.
 			return len(p), nil
 		}
 		f.written += int64(len(p))
@@ -1876,20 +1900,26 @@ func (m *Manager) removeCacheFilesLocked(key string) error {
 		return nil
 	}
 	dst := filepath.Join(m.cacheDir, key)
-	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeCacheFile(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	_ = os.Remove(dst + urlSuffix)
-	_ = os.Remove(dst + hopsSuffix)
-	if entries, err := os.ReadDir(m.cacheDir); err == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if entry.Type().IsRegular() && strings.HasPrefix(name, key+".") {
-				_ = os.Remove(filepath.Join(m.cacheDir, name))
+	entries, err := os.ReadDir(m.cacheDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, key+".") && (entry.Type().IsRegular() || entry.Type()&os.ModeSymlink != 0) {
+			if err := removeCacheFile(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failures = append(failures, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // CacheStats reports the number and size of committed disk cache files.
@@ -1956,18 +1986,18 @@ func (m *Manager) ClearCache() error {
 		if isCacheTempFile(entry) {
 			// Reclaim scratch files from interrupted downloads; they are never
 			// visible through CacheStats, ListCacheEntries or DeleteCacheEntry.
-			_ = os.Remove(filepath.Join(m.cacheDir, name))
+			_ = removeCacheFile(filepath.Join(m.cacheDir, name))
 			continue
 		}
 		if isGuideCacheFile(entry) {
-			if err := os.Remove(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := removeCacheFile(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				failures = append(failures, err)
 			}
 		}
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.Type().IsRegular() {
+		if !entry.Type().IsRegular() && entry.Type()&os.ModeSymlink == 0 {
 			continue
 		}
 		base, found := guideSidecarKey(name)
@@ -1975,7 +2005,7 @@ func (m *Manager) ClearCache() error {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(m.cacheDir, base)); errors.Is(err, os.ErrNotExist) {
-			if err := os.Remove(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := removeCacheFile(filepath.Join(m.cacheDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				failures = append(failures, err)
 			}
 		}

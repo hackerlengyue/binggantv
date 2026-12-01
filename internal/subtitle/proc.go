@@ -1,6 +1,10 @@
 package subtitle
 
-import "os/exec"
+import (
+	"os/exec"
+
+	"binggantv/internal/winproc"
+)
 
 // runSubprocess starts cmd, waits for it, and releases the OS-specific process
 // tree guard once the process has exited. It is the preferred way to run a
@@ -11,8 +15,7 @@ func runSubprocess(cmd *exec.Cmd) error {
 	if err != nil {
 		return err
 	}
-	waitErr := cmd.Wait()
-	release()
+	waitErr := winproc.WaitInJob(cmd, release)
 	// Wait only reaps the direct child. Terminate whatever it left behind in
 	// its process group (a no-op on Windows, where the job object covers it).
 	killSubprocessDescendants(cmd)

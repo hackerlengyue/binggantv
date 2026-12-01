@@ -10,6 +10,8 @@ import (
 func matchesSocketError(err error, code syscall.Errno) bool {
 	var winsock syscall.Errno
 	switch code {
+	case syscall.ETIMEDOUT:
+		winsock = windows.WSAETIMEDOUT
 	case syscall.ECONNREFUSED:
 		winsock = windows.WSAECONNREFUSED
 	case syscall.ECONNRESET:

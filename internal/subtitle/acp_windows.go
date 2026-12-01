@@ -48,7 +48,7 @@ func narrowCLIPath(path string) (string, error) {
 	if fitsWindowsACP(wide) {
 		return path, nil
 	}
-	if n, err := windows.GetShortPathName(&wide[0], nil, 0); err == nil {
+	if n, err := windows.GetShortPathName(&wide[0], nil, 0); err == nil && n > 0 {
 		short := make([]uint16, n)
 		if n, err := windows.GetShortPathName(&wide[0], &short[0], n); err == nil && n < uint32(len(short)) && fitsWindowsACP(short[:n+1]) {
 			return windows.UTF16ToString(short[:n]), nil

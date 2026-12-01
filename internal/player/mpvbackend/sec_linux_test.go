@@ -113,8 +113,9 @@ func TestSecLinuxLibMPVOverrideFollowsSymlink(t *testing.T) {
 // The rejection has to surface as a load error rather than a silent fallback:
 // falling back would quietly load a different library than the one configured.
 func TestSecLinuxLibMPVOverrideRejectionIsReported(t *testing.T) {
-	for _, env := range []string{"KANKAN_LIBMPV", "MPV_LIBRARY"} {
+	for _, env := range libMPVOverrideEnv {
 		t.Run(env, func(t *testing.T) {
+			t.Setenv("BINGGANTV_LIBMPV", "")
 			t.Setenv("KANKAN_LIBMPV", "")
 			t.Setenv("MPV_LIBRARY", "")
 			t.Setenv(env, "./libmpv.so")

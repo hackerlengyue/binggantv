@@ -436,6 +436,7 @@ var (
 		"#EXT-X-VERSION",
 		"#EXT-X-BYTERANGE",
 		"#EXT-X-DISCONTINUITY",
+		"#EXT-X-DISCONTINUITY-SEQUENCE",
 		"#EXT-X-I-FRAME-STREAM-INF",
 	}
 
@@ -492,7 +493,7 @@ func ClassifyPrefix(contentType string, prefix []byte) SniffOutcome {
 
 	if strings.HasPrefix(upper, "#EXTM3U") {
 		out.Cacheable = true
-		if containsAnyFold(upper, hlsSingleStreamMarkers[:]) {
+		if hasHLSDirective(upper) {
 			out.Kind = SniffOutcomeSingleStream
 			out.Detail = "HLS 播放列表"
 			return out
@@ -604,10 +605,23 @@ func looksLikeHTML(upper string) bool {
 	return false
 }
 
-func containsAnyFold(upper string, markers []string) bool {
-	for _, marker := range markers {
-		if strings.Contains(upper, marker) {
-			return true
+func hasHLSDirective(upper string) bool {
+	for upper != "" {
+		line := upper
+		if end := strings.IndexAny(line, "\r\n"); end >= 0 {
+			line, upper = line[:end], line[end+1:]
+		} else {
+			upper = ""
+		}
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "#EXT-X-") {
+			continue
+		}
+		name, _, _ := strings.Cut(line, ":")
+		for _, marker := range hlsSingleStreamMarkers {
+			if name == marker {
+				return true
+			}
 		}
 	}
 	return false
@@ -621,7 +635,7 @@ func isHLSSingleStreamPlaylist(raw []byte) bool {
 		prefix = prefix[:maxSniffPrefixBytes]
 	}
 	upper := strings.ToUpper(strings.TrimSpace(sniffText(prefix)))
-	return strings.HasPrefix(upper, "#EXTM3U") && containsAnyFold(upper, hlsSingleStreamMarkers[:])
+	return strings.HasPrefix(upper, "#EXTM3U") && hasHLSDirective(upper)
 }
 
 // sniffText decodes a body prefix into UTF-8. BOM-prefixed UTF-8/UTF-16 lists,

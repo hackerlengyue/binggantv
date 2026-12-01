@@ -4,11 +4,14 @@ package mpvbackend
 
 import (
 	"image"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
 	"binggantv/internal/player"
+	"github.com/ebitengine/purego"
 )
 
 func TestReplacementSuppressesPreviousTelemetryAndDetectsIdleAfterBusy(t *testing.T) {
@@ -84,23 +87,187 @@ func TestReplacementSuppressesPreviousTelemetryAndDetectsIdleAfterBusy(t *testin
 }
 
 func TestFrameListenerCoalescesWhileBitmapIsPending(t *testing.T) {
-	current := time.Now()
-	b := Backend{loadStarted: current, sawBusy: true}
-	redraws := 0
-	b.SetFrameListener(func() { redraws++ })
-	first := image.NewRGBA(image.Rect(0, 0, 16, 16))
-	second := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	synctest.Test(t, func(t *testing.T) {
+		current := time.Now()
+		b := Backend{loadStarted: current, sawBusy: true, frameNotifyCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
+		defer close(b.stopCh)
+		go b.notifyFrames()
+		redraws := 0
+		b.SetFrameListener(func() { redraws++ })
+		first := image.NewRGBA(image.Rect(0, 0, 16, 16))
+		second := image.NewRGBA(image.Rect(0, 0, 16, 16))
 
-	b.publishFrame(first, current)
-	b.publishFrame(second, current)
-	if redraws != 1 || b.readyBuf != second {
-		t.Fatalf("pending frames = %p, redraws = %d, want newest frame and one redraw", b.readyBuf, redraws)
+		b.publishFrame(first, current)
+		b.publishFrame(second, current)
+		synctest.Wait()
+		if redraws != 1 || b.readyBuf != second {
+			t.Fatalf("pending frames = %p, redraws = %d, want newest frame and one redraw", b.readyBuf, redraws)
+		}
+		if b.Bitmap() == nil || b.shownBuf != second {
+			t.Fatal("UI did not receive the newest frame")
+		}
+		b.publishFrame(first, current)
+		synctest.Wait()
+		if redraws != 2 {
+			t.Fatalf("redraws after consuming the previous frame = %d, want 2", redraws)
+		}
+	})
+}
+
+func TestCloseWhileFrameListenerIsBlocked(t *testing.T) {
+	b := &Backend{
+		frameNotifyCh: make(chan struct{}, 1), renderWake: make(chan struct{}, 1),
+		handle: 1, stopCh: make(chan struct{}), doneCh: make(chan struct{}), renderDoneCh: make(chan struct{}),
+		sawBusy: true, snapshot: player.BackendSnapshot{Width: 16, Height: 16},
+		lib: &mpvLib{
+			renderContextCreate: func(ctx *uintptr, _ uintptr, _ unsafe.Pointer) int32 { *ctx = 1; return 0 },
+			renderContextUpdate: func(uintptr) uint64 { return mpvRenderUpdateFrame },
+			renderContextRender: func(uintptr, unsafe.Pointer) int32 { return 0 },
+			renderContextFree:   func(uintptr) {}, terminateDestroy: func(uintptr) {},
+			renderSetUpdateCallback: func(_, cb, id uintptr) {
+				if cb != 0 {
+					dispatchMPVWakeup(id)
+				}
+			},
+		},
 	}
-	if b.Bitmap() == nil || b.shownBuf != second {
-		t.Fatal("UI did not receive the newest frame")
+	entered, release := make(chan struct{}), make(chan struct{})
+	b.SetFrameListener(func() { close(entered); <-release })
+	close(b.doneCh) // No stats polling is needed for this fixed-size frame.
+	ready := make(chan error, 1)
+	go b.notifyFrames()
+	go b.renderLoop(ready)
+	if err := <-ready; err != nil {
+		t.Fatal(err)
 	}
-	b.publishFrame(first, current)
-	if redraws != 2 {
-		t.Fatalf("redraws after consuming the previous frame = %d, want 2", redraws)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		close(release)
+		b.Close()
+		t.Fatal("no frame notification")
+	}
+	closed := make(chan struct{})
+	go func() { b.Close(); close(closed) }()
+	select {
+	case <-closed:
+		close(release)
+	case <-time.After(time.Second):
+		close(release)
+		<-closed
+		t.Fatal("blocked frame listener prevented render-context shutdown")
+	}
+}
+
+func TestInstallingFrameListenerSignalsPendingFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		current := time.Now()
+		b := Backend{sawBusy: true, loadStarted: current, frameNotifyCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
+		defer close(b.stopCh)
+		go b.notifyFrames()
+		b.publishFrame(image.NewRGBA(image.Rect(0, 0, 16, 16)), current)
+		redraws := 0
+		b.SetFrameListener(func() { redraws++ })
+		synctest.Wait()
+		if redraws != 1 {
+			t.Fatalf("redraws for pending frame = %d, want 1", redraws)
+		}
+	})
+}
+
+func TestWakeupTrampolineSurvivesRepeatedRegistrations(t *testing.T) {
+	var cb, id uintptr
+	set := func(handle, fn, cookie uintptr) {
+		if handle != 7 {
+			t.Fatalf("wrong handle %d", handle)
+		}
+		cb, id = fn, cookie
+	}
+	wake := make(chan struct{}, 1)
+	// Invoke the real native trampoline, including the Windows syscall ABI.
+	var fire func(uintptr) uintptr
+	purego.RegisterFunc(&fire, mpvWakeCallback())
+	var previous uintptr
+	for range 2048 {
+		remove := registerMPVWakeup(set, 7, wake)
+		if cb != mpvWakeCallback() || id == 0 || id == previous {
+			t.Fatal("callback or cookie was not registered correctly")
+		}
+		fire(previous)
+		if len(wake) != 0 {
+			t.Fatal("retired registration signaled the new instance")
+		}
+		fire(id)
+		fire(id)
+		select {
+		case <-wake:
+		default:
+			t.Fatal("missed native wakeup")
+		}
+		previous = id
+		remove()
+		if _, ok := wakeChannels.Load(previous); ok || cb != 0 || id != 0 {
+			t.Fatal("registration survived cleanup")
+		}
+	}
+}
+
+func TestOpenPassesOneLiteralFileArgument(t *testing.T) {
+	b := Backend{handle: 1, lib: &mpvLib{setPropertyString: func(uintptr, *byte, *byte) int32 { return 0 }}}
+	const input = "file:///C:/片%20库/100%25%23%26.ts"
+	want, err := player.ResolveMediaInput(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, useEntryID := range []bool{false, true} {
+		var got []string
+		b.lib.command = func(_ uintptr, argv **byte) int32 {
+			for _, p := range unsafe.Slice(argv, 4) {
+				if p == nil {
+					break
+				}
+				got = append(got, goStringFromC(unsafe.Pointer(p)))
+			}
+			return 0
+		}
+		if useEntryID {
+			b.loadFileWithEntryID = func(_ uintptr, path string) (int64, int32) {
+				got = []string{"loadfile", path, "replace"}
+				return 1, 0
+			}
+		}
+		if err := b.Open(player.BackendOpenRequest{URL: input}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, []string{"loadfile", want, "replace"}) {
+			t.Fatalf("entry ID=%v, command=%q", useEntryID, got)
+		}
+		got = nil
+		if err := b.Open(player.BackendOpenRequest{URL: "file:///C:/bad%00name.ts"}); err == nil || got != nil {
+			t.Fatalf("invalid input reached libmpv: %q, %v", got, err)
+		}
+	}
+}
+
+func TestStartupStatsWakeRendererAfterEarlyFrameNotification(t *testing.T) {
+	props := map[string][]byte{"playlist-playing-pos": cString("0"), "width": cString("32"), "height": cString("16")}
+	b := Backend{handle: 1, renderWake: make(chan struct{}, 1), loadSubmitted: true, loadStarted: time.Now(), lib: &mpvLib{
+		getPropertyString: func(_ uintptr, key *byte) unsafe.Pointer {
+			if v := props[goStringFromC(unsafe.Pointer(key))]; v != nil {
+				return unsafe.Pointer(&v[0])
+			}
+			return nil
+		},
+		free: func(unsafe.Pointer) {},
+	}}
+	b.pollStats()
+	select {
+	case <-b.renderWake:
+	default:
+		t.Fatal("renderer remained asleep when dimensions became available")
+	}
+	b.pollStats()
+	if len(b.renderWake) != 0 {
+		t.Fatal("unchanged dimensions generated a spurious render wakeup")
 	}
 }

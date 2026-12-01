@@ -1318,7 +1318,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	bar := c.TitleBar()
 	barH := resolvedTitleBarHeight(bar)
 	isRTL := c.Direction() == ui.RightToLeft
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 
 	ui.Row(c.Key("settings-win-root")).Fill().Children(func() {
 		// Left sidebar rail with rich icon-badge cards (no harsh dividers over vibrancy).
@@ -1529,7 +1529,6 @@ func (a *app) settingsWindowView(c *ui.Context) {
 					if idx < 0 || idx >= len(a.player.metrics.SubtitleTracks) {
 						idx = 0
 					}
-					applyLiveSubtitleTrack(a.activeNativeSurface(), a.nativeSubtitleTrackID(idx))
 					a.stopPlayerSubtitles()
 					playURL := ""
 					if ch := a.activeRouteChannel(); ch != nil {
@@ -2106,6 +2105,7 @@ func (a *app) applyDangerToggle(kind string) {
 // preferences underneath a running session, so the old pipeline must not keep feeding
 // captions with stale options (Codex #2 P0-5).
 func (a *app) resetSubtitlePipelines() {
+	a.player.sidecarImportSeq++
 	a.stopLiveASRCapture(true)
 	a.player.subTransGen++
 	if a.player.subEmbedCancel != nil {
@@ -2246,6 +2246,7 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.selectedFilter = ""
 	}
 	a.loadPersistedStateFromStore()
+	a.pruneLocalVideoSizeCache()
 	if a.settings.appearance != prevAppearance {
 		a.applyNativeAppearance()
 	}
@@ -2614,7 +2615,7 @@ func lobeSelectTranslated(c *ui.Context, key string, selected *string, values []
 
 func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	resetW := a.resetWidth()
 
 	lobeSettingsGroup(c.Key("fs-appearance"), tr("外观"), func() {
@@ -2761,53 +2762,38 @@ func languageDisplayName(code i18n.Lang) string {
 	}
 }
 
+var settingsLanguageOptions = append([]i18n.LanguageOption{i18n.FollowSystemOption()}, i18n.SupportedLanguages()...)
+
 func (a *app) renderAPTVSettingsLanguage(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	// Every APTV language, in picker order, plus the follow-system pseudo-option. Values are
-	// the persisted settings.language strings (never translated); subs are endonyms/English
-	// names shown next to them.
-	langs := []struct {
-		value string
-		sub   string
-	}{
-		{"跟随系统", languageDisplayName(i18n.ResolveLanguage("跟随系统"))},
-		{"简体中文", "Simplified Chinese"},
-		{"繁體中文", "Traditional Chinese"},
-		{"繁體中文（香港）", "Traditional Chinese (Hong Kong)"},
-		{"English", "English"},
-		{"日本語", "Japanese"},
-		{"Deutsch", "German"},
-		{"Español", "Spanish"},
-		{"Português", "Portuguese"},
-		{"Русский", "Russian"},
-		{"العربية", "Arabic"},
-		{"ไทย", "Thai"},
-		{"Türkçe", "Turkish"},
-		{"Tiếng Việt", "Vietnamese"},
-	}
-
 	resolvedCur := i18n.ResolveLanguage(a.settings.language)
+	tr := func(key string) string { return i18n.TForLang(resolvedCur, key) }
 	isFollowSystem := a.settings.language == "" || a.settings.language == i18n.FollowSystem
 
 	lobeSettingsGroup(c.Key("fs-lang"), tr("界面语言"), func() {
-		for i, l := range langs {
+		for i, l := range settingsLanguageOptions {
 			if i > 0 {
 				layout.Divider(c, layout.DividerProps{})
 			}
 			var selected bool
-			if l.value == i18n.FollowSystem {
+			if l.SettingValue == i18n.FollowSystem {
 				selected = isFollowSystem
 			} else if !isFollowSystem {
-				selected = a.settings.language == l.value || i18n.ResolveLanguage(l.value) == resolvedCur
+				selected = a.settings.language == l.SettingValue || l.Code == resolvedCur
 			}
 			// The stored follow-system value stays "跟随系统" in every language;
 			// only its display label follows the current UI language (P0-5).
-			label := l.value
-			if l.value == i18n.FollowSystem {
+			label := l.SettingValue
+			sub := l.EnglishName
+			if l.SettingValue == i18n.FollowSystem {
 				label = tr(i18n.FollowSystem)
+				systemLang := resolvedCur
+				if !isFollowSystem {
+					systemLang = i18n.ResolveLanguage(i18n.FollowSystem)
+				}
+				sub = languageDisplayName(systemLang)
 			}
-			btn := ui.ButtonBase(c.Key("set-lang-"+l.value)).Row().FillWidth().Padding(11, 14).AlignItems(ui.Center).
+			btn := ui.ButtonBase(c.Key("set-lang-"+l.SettingValue)).Row().FillWidth().Padding(11, 14).AlignItems(ui.Center).
 				Justify(ui.Start).Gap(10).Cursor(ui.CursorPointer).Label(label)
 			switch {
 			case btn.Pressed():
@@ -2818,14 +2804,14 @@ func (a *app) renderAPTVSettingsLanguage(c *ui.Context) {
 			btn.Children(func() {
 				ui.Column(c).Grow(1).Gap(1).AlignItems(ui.Start).Children(func() {
 					ui.Text(c, label).FontSize(13.5).FontWeight(500).TextColor(tk.Text)
-					ui.Text(c, l.sub).FontSize(11.5).TextColor(tk.TextDescription)
+					ui.Text(c, sub).FontSize(11.5).TextColor(tk.TextDescription)
 				})
 				if selected {
 					ui.Icon(c, lucide.Check()).FontSize(15).TextColor(tk.Primary)
 				}
 			})
 			if btn.Clicked() {
-				a.settings.language = l.value
+				a.settings.language = l.SettingValue
 			}
 		}
 	})
@@ -2833,7 +2819,7 @@ func (a *app) renderAPTVSettingsLanguage(c *ui.Context) {
 
 func (a *app) renderAPTVSettingsCache(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	now := time.Now()
 	probes := settingsProbeCacheFor(c)
 	thumbFiles, thumbBytes, epgFiles, epgBytes := probes.cacheStats(now, a.previewMgr, a.epgMgr)
@@ -3180,7 +3166,7 @@ func settingsEnhanceStatusTag(filter player.EnhanceFilter, status player.Enhance
 
 func (a *app) renderAPTVSettingsVideo(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	hasFFmpeg := settingsProbeCacheFor(c).hasFFmpeg(time.Now())
 	// APTV Ch. 7.6: the support tags must follow the engine that will really run
 	// the filters. The old static "可用" told users 帧率增强 was available on
@@ -3265,7 +3251,7 @@ func (a *app) renderAPTVSettingsVideo(c *ui.Context) {
 }
 
 func (a *app) renderAPTVSettingsChannel(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	// Use non-blocking CachedCount in live UI so opening Channel settings never stalls
 	// the UI thread while the logo index builds; kick off background indexing once.
 	logoDesc := tr("未找到内置台标资源（可将台标放入 resources/logos 目录）") + " · " +
@@ -3361,7 +3347,7 @@ func (a *app) scheduleLiveSettingsEPG() {
 }
 
 func (a *app) renderAPTVSettingsEPG(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	lobeSettingsGroup(c.Key("fs-epg"), tr("节目单配置"), func() {
 		lobeSettingsSwitchRow(c, "set-epg-on", tr("自动加载 EPG"), tr("播放频道时自动拉取并显示当前节目单"), &a.settings.enableEPG, false)
 		lobeSettingsRow(c, tr("缓存刷新间隔（分钟）"), tr("本地节目单缓存自动更新的时间间隔"), true, func() {
@@ -3740,7 +3726,7 @@ func (a *app) scrubLiveProxyIDs(remove func(string) bool) {
 	}
 	if playlist != nil {
 		a.player.playlist = playlist
-		a.playerExtra().playlistRev++
+		a.playerExtra().invalidateChannelList()
 	}
 	if s, ok := a.lookupSplitState(); ok {
 		for i := range s.slots {
@@ -3964,7 +3950,7 @@ func lobeSubtitleColorRowDisabled(c *ui.Context, key, label, desc string, val *s
 
 func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	probes := settingsProbeCacheFor(c)
 
 	lobeSettingsGroup(c.Key("fs-decode"), tr("解码"), func() {
@@ -4494,7 +4480,7 @@ func asrDisplayNameForID(id string) string {
 }
 
 func (a *app) renderAPTVSettingsAI(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	asrModels := settingsProbeCacheFor(c).asrModels(time.Now(), asrCatalogRev.Load())
 	installedCount := 0
 	for _, m := range asrModels {
@@ -4548,7 +4534,7 @@ func (a *app) renderAPTVSettingsAI(c *ui.Context) {
 }
 
 func (a *app) renderAPTVSettingsLab(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	// APTV Ch. 10.5: the Laboratory category is explicitly labelled as unfinished
 	// features offered only for early testing.
 	feedback.Alert(c, tr("暂未完成的新功能，仅为尝鲜使用"), feedback.AlertProps{Type: feedback.Warning})
@@ -4645,7 +4631,7 @@ func aboutEngineLabel() string {
 
 func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	hasFFmpeg := settingsProbeCacheFor(c).hasFFmpeg(time.Now())
 
 	// Centered Apple-native hero card: real app icon, wordmark, concise tagline, and version badge.
@@ -4738,7 +4724,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 // renderAboutInfoModals shows the About page's release notes and self-help FAQ sheets.
 // Widths are clamped to the window so they never clip on a narrow Settings window.
 func (a *app) renderAboutInfoModals(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	winW, winH := c.Size()
 	sheetW := func(want float32) float32 {
 		if winW <= 0 {
@@ -4813,7 +4799,7 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 // unbinds every config, channel, and favorite pointing at it. 取消 is the dialog's
 // Enter default, so Enter cancels safely.
 func (a *app) renderDeleteUserProxyConfirm(c *ui.Context, id string) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	p, ok := a.userProxyByID(id)
 	if !ok {
 		a.settingsSubSheet = ""
@@ -4844,7 +4830,7 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 	if !open {
 		return
 	}
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
 	winW, winH := c.Size()
 	// Every sheet clamps to the window instead of keeping a fixed width that clips the

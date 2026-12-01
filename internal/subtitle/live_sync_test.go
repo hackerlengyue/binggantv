@@ -351,3 +351,10 @@ func BenchmarkLiveCueIndexNextChangeAfter(b *testing.B) {
 		_, _ = idx.NextChangeAfter(pos, 250)
 	}
 }
+
+func TestLiveCueIndexUnreachableOffsetBoundary(t *testing.T) {
+	const end = time.Duration(1<<63 - 1)
+	idx := NewLiveCueIndex([]Cue{liveSyncCue(end-time.Millisecond, end, "last cue")})
+	liveSyncAssertNoNext(t, idx, end-3*time.Millisecond, -2)
+	liveSyncAssertNext(t, idx, end-time.Millisecond, -1, end)
+}

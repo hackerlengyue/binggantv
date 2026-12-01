@@ -65,7 +65,7 @@ func ClassifyFusionDrift(holding bool, measuredDrift time.Duration, savedOffsetM
 	if syncedThreshold < 0 {
 		syncedThreshold = 0
 	}
-	if measuredDrift != 0 && fusionDriftMagnitude(measuredDrift) >= syncedThreshold {
+	if measuredDrift != 0 && measuredDrift.Abs() >= syncedThreshold {
 		if measuredDrift > 0 {
 			return FusionDriftAudioAhead
 		}
@@ -96,19 +96,11 @@ func FormatFusionDriftLabel(kind FusionDriftKind, measuredDrift time.Duration, s
 	case FusionDriftSynced:
 		return tr(fusionDriftLabelSynced)
 	case FusionDriftAudioAhead:
-		return fmt.Sprintf(tr(fusionDriftLabelAudioAheadFmt), fusionDriftMagnitude(measuredDrift).Milliseconds())
+		return fmt.Sprintf(tr(fusionDriftLabelAudioAheadFmt), measuredDrift.Abs().Milliseconds())
 	case FusionDriftAudioBehind:
-		return fmt.Sprintf(tr(fusionDriftLabelAudioBehindFmt), fusionDriftMagnitude(measuredDrift).Milliseconds())
+		return fmt.Sprintf(tr(fusionDriftLabelAudioBehindFmt), measuredDrift.Abs().Milliseconds())
 	default:
 		// Uncalibrated and any unknown value render the neutral 未微调 state.
 		return tr(fusionDriftLabelUncalibrated)
 	}
-}
-
-// fusionDriftMagnitude returns the absolute value of d.
-func fusionDriftMagnitude(d time.Duration) time.Duration {
-	if d < 0 {
-		return -d
-	}
-	return d
 }

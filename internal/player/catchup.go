@@ -294,7 +294,10 @@ func appendCatchupQuery(baseURL, query string) string {
 	if strings.Contains(base, "?") {
 		sep = "&"
 	}
-	return withCatchupFragment(base+sep+query, fragment, hasFragment)
+	if hasFragment {
+		return base + sep + query + "#" + fragment
+	}
+	return base + sep + query
 }
 
 func appendCatchupTemplate(baseURL, expanded string) string {
@@ -416,10 +419,16 @@ func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64) s
 	case slash >= 0 && err == nil && baseName == "video.m3u8":
 		setCatchupEscapedPath(u, p[:slash]+"/archive-"+ts+"-"+dur+".m3u8")
 	default:
-		q := u.Query()
-		q.Set("utc", ts)
-		q.Set("duration", dur)
-		u.RawQuery = q.Encode()
+		// Preserve provider parameters byte-for-byte, including signed escapes.
+		var fields []string
+		for field := range strings.SplitSeq(u.RawQuery, "&") {
+			key, _, _ := strings.Cut(field, "=")
+			name, _ := url.QueryUnescape(key)
+			if u.RawQuery != "" && name != "utc" && name != "duration" {
+				fields = append(fields, field)
+			}
+		}
+		u.RawQuery = strings.Join(append(fields, "duration="+dur, "utc="+ts), "&")
 	}
 	return withCatchupFragment(u.String(), fragment, hasFragment)
 }
@@ -430,13 +439,17 @@ func hasPLTVPath(raw string) bool {
 	if err != nil {
 		return false
 	}
-	segs := strings.Split(u.EscapedPath(), "/")
-	for i := 1; i+1 < len(segs); i++ {
-		if isPLTVSegment(segs[i]) {
+	_, rest, _ := strings.Cut(u.EscapedPath(), "/")
+	for {
+		segment, tail, ok := strings.Cut(rest, "/")
+		if !ok {
+			return false
+		}
+		if isPLTVSegment(segment) {
 			return true
 		}
+		rest = tail
 	}
-	return false
 }
 
 func isPLTVSegment(escaped string) bool {

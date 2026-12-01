@@ -2,6 +2,7 @@ package dlna
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -17,7 +18,10 @@ import (
 )
 
 const (
-	soapNamespace  = "http://schemas.xmlsoap.org/soap/envelope/"
+	soapNamespace = "http://schemas.xmlsoap.org/soap/envelope/"
+	soapPrefix    = xml.Header + `<s:Envelope xmlns:s="` + soapNamespace +
+		`" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>`
+	soapSuffix     = `</s:Body></s:Envelope>`
 	httpProtocol   = "http-get:*:video/*:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 	rtspProtocol   = "rtsp-rtp-udp:*:video/*:*"
 	commandTimeout = 8 * time.Second
@@ -31,27 +35,40 @@ func BuildDIDLLite(title, streamURL string) string {
 		protocol = rtspProtocol
 	}
 
-	return fmt.Sprintf(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
+	return `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
            xmlns:dc="http://purl.org/dc/elements/1.1/"
            xmlns:sec="http://www.sec.co.kr/"
            xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
   <item id="f-0" parentID="0" restricted="0">
-    <dc:title>%s</dc:title>
+    <dc:title>` + escapeXML(title) + `</dc:title>
     <dc:creator>APTV</dc:creator>
     <upnp:class>object.item.videoItem</upnp:class>
-    <res protocolInfo="%s">%s</res>
+    <res protocolInfo="` + protocol + `">` + escapeXML(streamURL) + `</res>
   </item>
-</DIDL-Lite>`, escapeXML(title), protocol, escapeXML(streamURL))
+</DIDL-Lite>`
 }
 
 func BuildSOAPEnvelope(serviceType, action, bodyXML string) []byte {
-	return soapEnvelope(fmt.Sprintf(`<u:%s xmlns:u="%s">%s</u:%s>`, action, escapeXML(serviceType), bodyXML, action))
+	const open, namespace, bodyStart, close = "<u:", ` xmlns:u="`, `">`, "</u:"
+	var buf bytes.Buffer
+	buf.Grow(len(soapPrefix) + len(soapSuffix) + len(open) + len(namespace) + len(bodyStart) + len(close) +
+		len(serviceType) + len(action)*2 + len(bodyXML) + 1)
+	buf.WriteString(soapPrefix)
+	buf.WriteString(open)
+	buf.WriteString(action)
+	buf.WriteString(namespace)
+	_ = xml.EscapeText(&buf, []byte(serviceType))
+	buf.WriteString(bodyStart)
+	buf.WriteString(bodyXML)
+	buf.WriteString(close)
+	buf.WriteString(action)
+	buf.WriteByte('>')
+	buf.WriteString(soapSuffix)
+	return buf.Bytes()
 }
 
 func soapEnvelope(body string) []byte {
-	return []byte(xml.Header + `<s:Envelope xmlns:s="` + soapNamespace +
-		`" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>` +
-		body + `</s:Body></s:Envelope>`)
+	return []byte(soapPrefix + body + soapSuffix)
 }
 
 func escapeXML(value string) string {
@@ -444,18 +461,25 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 }
 
 func decodeSOAPFault(action string, fault soapElement) error {
+	type upnpError struct {
+		Code        int    `xml:"errorCode"`
+		Description string `xml:"errorDescription"`
+	}
 	var data struct {
-		FaultString string `xml:"faultstring"`
-		Code        int    `xml:"detail>UPnPError>errorCode"`
-		Description string `xml:"detail>UPnPError>errorDescription"`
+		FaultString string     `xml:"faultstring"`
+		Reason      string     `xml:"Reason>Text"`
+		Detail      *upnpError `xml:"detail>UPnPError"`
+		Detail12    *upnpError `xml:"Detail>UPnPError"`
 	}
 	if err := xml.Unmarshal([]byte("<Fault>"+fault.Inner+"</Fault>"), &data); err != nil {
 		return fmt.Errorf("%s: invalid SOAP fault: %w", action, err)
 	}
-	if data.Description == "" {
-		data.Description = data.FaultString
+	result := &SOAPFault{}
+	if detail := cmp.Or(data.Detail, data.Detail12); detail != nil {
+		result.Code, result.Description = detail.Code, detail.Description
 	}
-	return fmt.Errorf("%s: %w", action, &SOAPFault{Code: data.Code, Description: data.Description})
+	result.Description = cmp.Or(result.Description, data.FaultString, data.Reason)
+	return fmt.Errorf("%s: %w", action, result)
 }
 
 func formatUPnPTime(d time.Duration) string {

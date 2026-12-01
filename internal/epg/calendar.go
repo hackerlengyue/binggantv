@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"binggantv/internal/store/fileops"
 )
 
 // Calendar export ("加日历"): render a single EPG programme as an RFC 5545
@@ -131,15 +133,12 @@ func programmeCalendarStop(prog Programme, effectiveStop time.Time) time.Time {
 // before emptiness checks so control-character-only strings cannot produce empty
 // SUMMARY/DESCRIPTION lines or dangling separators.
 func stripICSControlChars(value string) string {
-	var b strings.Builder
-	b.Grow(len(value))
-	for _, r := range value {
+	return strings.Map(func(r rune) rune {
 		if (r < 0x20 && r != '\n' && r != '\r') || r == 0x7f {
-			continue
+			return -1
 		}
-		b.WriteRune(r)
-	}
-	return b.String()
+		return r
+	}, value)
 }
 
 // icsIdentityKey builds the stable, unescaped identity used for the event UID
@@ -185,42 +184,23 @@ func escapeICSText(value string) string {
 // icsWriteLine appends one logical content line followed by CRLF, folding it
 // into physical lines of at most 75 octets.
 func icsWriteLine(b *strings.Builder, line string) {
-	for i, part := range foldICSLine(line) {
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(part)
-		b.WriteString("\r\n")
-	}
-}
-
-// foldICSLine splits a logical line into chunks that fit the RFC 5545 octet
-// limit without cutting a UTF-8 rune in half. Continuation chunks carry no
-// leading space here; icsWriteLine adds it.
-func foldICSLine(line string) []string {
-	if len(line) <= icsLineMaxOctets {
-		return []string{line}
-	}
-	var parts []string
-	remaining := line
 	limit := icsLineMaxOctets
-	for len(remaining) > limit {
+	for len(line) > limit {
 		cut := limit
-		for cut > 0 && !utf8.RuneStart(remaining[cut]) {
+		for cut > 0 && !utf8.RuneStart(line[cut]) {
 			cut--
 		}
 		if cut == 0 {
-			// Invalid UTF-8 with an oversized run of continuation bytes;
-			// fall back to a hard cut rather than looping forever.
+			// Guarantee progress for invalid UTF-8 continuation bytes.
 			cut = limit
 		}
-		parts = append(parts, remaining[:cut])
-		remaining = remaining[cut:]
-		// Every continuation line starts with one space, which counts
-		// toward the 75-octet limit.
-		limit = icsLineMaxOctets - 1
+		b.WriteString(line[:cut])
+		b.WriteString("\r\n ")
+		line = line[cut:]
+		limit = icsLineMaxOctets - 1 // Count the leading space.
 	}
-	return append(parts, remaining)
+	b.WriteString(line)
+	b.WriteString("\r\n")
 }
 
 // WriteProgrammeICSFile renders a programme and writes it to dir, defaulting
@@ -327,7 +307,7 @@ func writeICSFileAtomic(dir *os.Root, name, content string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("epg: create calendar file: %w", err)
 	}
-	defer dir.Remove(tmpName)
+	defer func() { _ = fileops.Retry(func() error { return dir.Remove(tmpName) }) }()
 	_, writeErr := tmp.WriteString(content)
 	closeErr := tmp.Close()
 	if writeErr != nil {
@@ -336,7 +316,7 @@ func writeICSFileAtomic(dir *os.Root, name, content string) (string, error) {
 	if closeErr != nil {
 		return "", fmt.Errorf("epg: close calendar file: %w", closeErr)
 	}
-	if err := dir.Rename(tmpName, name); err != nil {
+	if err := fileops.ReplaceIn(dir, tmpName, name); err != nil {
 		return "", fmt.Errorf("epg: commit calendar file: %w", err)
 	}
 	return filepath.Join(dir.Name(), name), nil
@@ -371,7 +351,7 @@ func pruneStaleICSFiles(dir *os.Root, cutoff time.Time) {
 		if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) || !isGeneratedCalendarFile(dir, name, info) {
 			continue
 		}
-		_ = dir.Remove(name)
+		_ = fileops.Retry(func() error { return dir.Remove(name) })
 	}
 }
 

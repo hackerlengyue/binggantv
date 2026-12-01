@@ -285,3 +285,51 @@ func TestMergeSubtitleTrackOptionsMenuLabel(t *testing.T) {
 		t.Fatalf("sidecar label = %q, want %q", got, "extra.ass")
 	}
 }
+
+func TestNativeCaptionSchedulesRepeatedDialogueByCue(t *testing.T) {
+	cues := []subtitle.Cue{
+		{Start: 0, End: 3 * time.Second, Text: "Right", Translated: "Correct"},
+		{Start: time.Second, End: 2 * time.Second, Text: "Right", Translated: "Turn right"},
+	}
+	var b nativeSubtitleBridge
+	for _, tc := range []struct {
+		pos, next   time.Duration
+		translation string
+	}{
+		{0, time.Second, "Correct"},
+		{time.Second, 2 * time.Second, "Turn right"},
+		{2 * time.Second, 3 * time.Second, "Correct"},
+	} {
+		_, cue, next, has, found := b.ActiveCue(cues, tc.pos, 0)
+		if !found || !has || cue.Translated != tc.translation || next != tc.next {
+			t.Errorf("at %v, translation=%q next=%v, want %q until %v", tc.pos, cue.Translated, next, tc.translation, tc.next)
+		}
+	}
+}
+
+func BenchmarkNativeCaptionLookup(b *testing.B) {
+	cues := make([]subtitle.Cue, 10000)
+	for i := range cues {
+		start := time.Duration(i) * time.Second
+		cues[i] = subtitle.Cue{Start: start, End: start + time.Second/2, Text: "caption"}
+	}
+	for _, tc := range []struct {
+		name  string
+		pos   time.Duration
+		found bool
+	}{
+		{"Dialogue", 9900 * time.Second, true},
+		{"Gap", 9900*time.Second + time.Second/2, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var bridge nativeSubtitleBridge
+			bridge.ActiveCue(cues, tc.pos, 0)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, _, found := bridge.ActiveCue(cues, tc.pos, 0); found != tc.found {
+					b.Fatal("unexpected caption")
+				}
+			}
+		})
+	}
+}

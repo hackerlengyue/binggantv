@@ -23,6 +23,23 @@ import (
 	"github.com/MoeForge/moego/base64"
 )
 
+func TestXMLTVFirstNonemptyProgrammeText(t *testing.T) {
+	const feed = `<tv><programme channel="one" start="20261129010000 +0000">
+		<title>  </title><title> First <![CDATA[& best]]> </title><title>Later</title>
+		<desc/><desc> First description </desc><desc>Later</desc>
+	</programme></tv>`
+	for _, parse := range []func(io.Reader) (*Guide, error){ParseXMLTV, HybridScanner{}.Parse} {
+		guide, err := parse(strings.NewReader(feed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		programs := guide.ProgramsByChannel["one"]
+		if len(programs) != 1 || programs[0].Title != "First & best" || programs[0].Desc != "First description" {
+			t.Fatalf("unexpected programmes: %+v", programs)
+		}
+	}
+}
+
 const xmlGuide = `<?xml version="1.0" encoding="UTF-8"?>
 <tv>
   <channel id="station-5">
@@ -179,6 +196,96 @@ func TestParseAndFetchDIYP(t *testing.T) {
 	}
 }
 
+func TestDIYPCacheUsesRequestedTimeZone(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `{"epg_data":[{"start":"08:00","end":"09:00","title":"Morning"}]}`)
+	}))
+	defer server.Close()
+	mgr := NewManager("", time.Hour)
+	specs := []SourceSpec{{URL: server.URL, Kind: formatDIYP}}
+	ch := model.Channel{model.KeyName: "News"}
+	east := time.FixedZone("Guide", 8*3600)
+	west := time.FixedZone("Guide", -5*3600)
+	for _, zone := range []*time.Location{east, west, east, west} {
+		now := time.Date(2026, 1, 2, 8, 30, 0, 0, zone)
+		result := mgr.Lookup(t.Context(), server.Client(), ch, specs, now)
+		if result.Current == nil || !result.Current.Start.Equal(now.Add(-30*time.Minute)) {
+			_, offset := now.Zone()
+			t.Fatalf("offset %d: current = %+v, programmes = %+v", offset, result.Current, result.Programs)
+		}
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("made %d requests, want one per zone", got)
+	}
+}
+
+func TestDIYPLookupFindsOvernightProgrammeAcrossSkippedCivilDay(t *testing.T) {
+	zone, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("date") {
+		case "2011-12-29":
+			fmt.Fprint(w, `{"epg_data":[{"start":"23:00","end":"01:00","title":"Overnight"}]}`)
+		case "2011-12-31":
+			fmt.Fprint(w, `{"epg_data":[{"start":"01:00","end":"02:00","title":"Morning"}]}`)
+		default:
+			http.Error(w, "unexpected guide date", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	mgr := NewManager("", time.Hour)
+	specs := []SourceSpec{{URL: server.URL, Kind: formatDIYP}}
+	now := time.Date(2011, 12, 31, 0, 30, 0, 0, zone)
+	got := mgr.Lookup(t.Context(), server.Client(), model.Channel{model.KeyName: "News"}, specs, now)
+	if got.Current == nil || got.Current.Title != "Overnight" || got.Next == nil || got.Next.Title != "Morning" {
+		t.Fatalf("expected Overnight followed by Morning, got %+v", got)
+	}
+}
+
+func TestDIYPDateLookupTriesAliasWhenFirstScheduleIsStale(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		date := query.Get("date")
+		title := "Current schedule"
+		if query.Get("ch") == "Stale alias" {
+			date, title = "2025-12-31", "Stale schedule"
+		}
+		fmt.Fprintf(w, `{"date":%q,"epg_data":[{"start":"08:00","end":"09:00","title":%q}]}`, date, title)
+	}))
+	defer server.Close()
+	mgr := NewManager("", time.Hour)
+	specs := []SourceSpec{{URL: server.URL, Kind: formatDIYP}}
+	ch := model.Channel{model.KeyName: "News", model.KeyTvgName: "Stale alias"}
+	now := time.Date(2026, 1, 2, 8, 30, 0, 0, time.UTC)
+	got := mgr.LookupForDate(t.Context(), server.Client(), ch, specs, now, now)
+	if len(got.Programs) != 1 || got.Programs[0].Title != "Current schedule" || got.MatchValue != "News" {
+		t.Fatalf("expected valid schedule from channel name, got %+v", got)
+	}
+}
+
+func TestDIYPFreshnessRequiresProgrammesInRequestedDay(t *testing.T) {
+	mgr := NewManager("", time.Hour)
+	spec := SourceSpec{URL: "https://guide.example/diyp", Kind: formatDIYP}
+	ch := model.Channel{model.KeyName: "News", model.KeyTvgName: "Stale alias", model.KeyTvgShift: "+2"}
+	now := time.Now().UTC()
+	today := civilDayStart(now, time.UTC)
+	providerDay := addCivilDays(today, -1)
+	key := diypCacheKey(spec, ch.TvgName(), providerDay)
+	mgr.storeDIYPSchedule(key, spec, providerDay, []Programme{{Start: providerDay, Stop: providerDay.Add(time.Hour)}}, 0)
+	if mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, today, now, time.Hour) {
+		t.Error("an out-of-day schedule suppressed a channel refresh")
+	}
+	key = diypCacheKey(spec, ch.Name(), providerDay)
+	mgr.storeDIYPSchedule(key, spec, providerDay, []Programme{{Start: today.Add(-time.Hour), Stop: today}}, 0)
+	if !mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, today, now, time.Hour) {
+		t.Error("a shifted schedule covering the requested day was reported stale")
+	}
+}
+
 func TestParseAndFetchXtreamEPG(t *testing.T) {
 	title := base64.StdEncoding.EncodeToString([]byte("新闻联播"))
 	desc := base64.RawStdEncoding.EncodeToString([]byte("Evening news and sports"))
@@ -256,6 +363,23 @@ func TestXMLTVMatchPriority(t *testing.T) {
 		programs, field, value := entry.match(test.ch)
 		if len(programs) != 1 || programs[0].Title != test.title || field != test.field || value != test.value {
 			t.Errorf("match(%v) = %+v, %q, %q", test.ch, programs, field, value)
+		}
+	}
+}
+
+func TestFindNowNextSortedSkipsZeroStart(t *testing.T) {
+	zero := time.Time{}
+	programmes := []Programme{
+		{Start: zero.Add(-2 * time.Hour), Stop: zero.Add(2 * time.Hour)},
+		{Start: zero.Add(-time.Hour)},
+		{},
+		{Start: zero.Add(time.Hour), Stop: zero.Add(2 * time.Hour)},
+	}
+	for _, now := range []time.Time{zero.Add(-time.Minute), zero, zero.Add(time.Hour)} {
+		wantCurrent, wantNext := FindNowNext(programmes, now)
+		current, next := FindNowNextSorted(programmes, now)
+		if current != wantCurrent || next != wantNext {
+			t.Fatalf("at %s got (%v, %v), want (%v, %v)", now, current, next, wantCurrent, wantNext)
 		}
 	}
 }
@@ -479,6 +603,8 @@ func TestCancelOneLookupKeepsSharedDownload(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	var lookups sync.WaitGroup
+	defer lookups.Wait()
 	defer func() {
 		select {
 		case <-release:
@@ -492,10 +618,10 @@ func TestCancelOneLookupKeepsSharedDownload(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	first, second := make(chan LookupResult, 1), make(chan LookupResult, 1)
-	go func() { first <- m.Lookup(ctx, server.Client(), ch, specs, time.Now()) }()
+	lookups.Go(func() { first <- m.Lookup(ctx, server.Client(), ch, specs, time.Now()) })
 	<-started
 	waiter := &observedContext{Context: t.Context(), waiting: make(chan struct{})}
-	go func() { second <- m.Lookup(waiter, server.Client(), ch, specs, time.Now()) }()
+	lookups.Go(func() { second <- m.Lookup(waiter, server.Client(), ch, specs, time.Now()) })
 	<-waiter.waiting
 	cancel()
 	if result := <-first; result.Attempts[0].Error != context.Canceled.Error() {
@@ -522,6 +648,8 @@ func TestClearCacheDuringDownload(t *testing.T) {
 		fmt.Fprint(w, xmlGuide)
 	}))
 	defer server.Close()
+	var lookups sync.WaitGroup
+	defer lookups.Wait()
 	defer func() {
 		select {
 		case <-release:
@@ -534,7 +662,7 @@ func TestClearCacheDuringDownload(t *testing.T) {
 	specs := []SourceSpec{{URL: server.URL + "/guide.xml"}}
 	ch := model.Channel{model.KeyTvgID: "station-5"}
 	first := make(chan LookupResult, 1)
-	go func() { first <- m.Lookup(t.Context(), server.Client(), ch, specs, time.Now()) }()
+	lookups.Go(func() { first <- m.Lookup(t.Context(), server.Client(), ch, specs, time.Now()) })
 	<-started
 	if err := m.ClearCache(); err != nil {
 		t.Fatal(err)
@@ -549,5 +677,41 @@ func TestClearCacheDuringDownload(t *testing.T) {
 	if result := m.Lookup(t.Context(), server.Client(), ch, specs, time.Now()); !result.Attempts[0].Success ||
 		result.Attempts[0].FromCache || requests.Load() != 2 {
 		t.Fatalf("lookup after clear = %+v, requests = %d", result, requests.Load())
+	}
+}
+
+func TestXtreamWallClockEndsInRepeatedHour(t *testing.T) {
+	zone, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"epg_listings":[
+		{"title":"Fold","start":"2026-04-05 01:55:00","end":"2026-04-05 01:35:00"},
+		{"title":"Out of order","start":"2026-04-06 01:55:00","end":"2026-04-06 01:35:00"}]}`)
+	rows, err := parseXtreamEPG(body, zone)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("fall-back listing = %v, %v", rows, err)
+	}
+	first := time.Date(2026, 4, 4, 14, 55, 0, 0, time.UTC)
+	if !rows[0].Start.Equal(first) || !rows[0].Stop.Equal(first.Add(10*time.Minute)) {
+		t.Fatalf("fall-back interval = %s to %s", rows[0].Start, rows[0].Stop)
+	}
+}
+
+func TestXMLTVRecoveryMatchesStrictTitleLimit(t *testing.T) {
+	prefix := strings.Repeat("x", maxProgrammeTitleBytes-1)
+	body := `<tv><programme start="20261129010000 +0000" channel="one"><title>` + prefix + `<![CDATA[节目]]></title></programme></tv>`
+	for _, feed := range []string{body, body + "<broken"} {
+		guide, err := ParseXMLTV(strings.NewReader(feed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := guide.ProgramsByChannel["one"]
+		if len(items) != 1 {
+			t.Fatalf("recovered %d programmes", len(items))
+		}
+		if items[0].Title != prefix {
+			t.Fatalf("recovered title has %d bytes, want %d", len(items[0].Title), len(prefix))
+		}
 	}
 }

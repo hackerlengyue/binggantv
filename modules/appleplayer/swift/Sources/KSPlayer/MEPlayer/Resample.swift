@@ -28,6 +28,8 @@ class VideoSwscale: FrameTransfer {
     private var height: Int32 = 0
     private var width: Int32 = 0
     private var outFrame: UnsafeMutablePointer<AVFrame>?
+    deinit { shutdown() }
+
     private func setup(format: AVPixelFormat, width: Int32, height: Int32, linesize _: Int32) {
         if self.format == format, self.width == width, self.height == height {
             return
@@ -35,10 +37,10 @@ class VideoSwscale: FrameTransfer {
         self.format = format
         self.height = height
         self.width = width
+        av_frame_free(&outFrame)
         if format.osType() != nil {
             sws_freeContext(imgConvertCtx)
             imgConvertCtx = nil
-            outFrame = nil
         } else {
             let dstFormat = format.bestPixelFormat
             imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, width, height, dstFormat, SWS_BICUBIC, nil, nil, nil)
@@ -59,6 +61,7 @@ class VideoSwscale: FrameTransfer {
     }
 
     func shutdown() {
+        format = AV_PIX_FMT_NONE
         sws_freeContext(imgConvertCtx)
         imgConvertCtx = nil
         av_frame_free(&outFrame)
@@ -95,17 +98,6 @@ class VideoSwresample: FrameChange {
                 // read the sample depth from the underlying Core Video format.
                 pixelBuffer.applyHDRColorMetadata(from: avframe.pointee, bitDepth: pixelBuffer.bitDepth, hasHDRVivid: hasHDRVivid)
                 frame.corePixelBuffer = pixelBuffer
-                frame.formatSignature = VideoFormatSignature(
-                    width: Int32(CVPixelBufferGetWidth(pixelBuffer)),
-                    height: Int32(CVPixelBufferGetHeight(pixelBuffer)),
-                    pixelFormat: CVPixelBufferGetPixelFormatType(pixelBuffer),
-                    sarNum: avframe.pointee.sample_aspect_ratio.num,
-                    sarDen: avframe.pointee.sample_aspect_ratio.den,
-                    colorPrimaries: avframe.pointee.color_primaries.rawValue,
-                    colorTransfer: avframe.pointee.color_trc.rawValue,
-                    colorSpace: avframe.pointee.colorspace.rawValue,
-                    hasHDRVivid: hasHDRVivid
-                )
             }
         } else {
             frame.corePixelBuffer = transfer(frame: avframe.pointee, hasHDRVivid: hasHDRVivid)
@@ -132,7 +124,7 @@ class VideoSwresample: FrameChange {
         let outputWidth = dstWidth ?? width
         let outputHeight = dstHeight ?? height
         let pixelFormatType: OSType
-        if dstWidth == nil, dstHeight == nil, dstFormat == nil, !format.isBigEndianYCbCr,
+        if dstWidth == nil, dstHeight == nil, dstFormat == nil, !format.isBigEndianYCbCr, format.leftShift == 0,
            let osType = format.osType(fullRange: fullRange) {
             pixelFormatType = osType
             sws_freeContext(imgConvertCtx)
@@ -153,7 +145,8 @@ class VideoSwresample: FrameChange {
         let height = frame.height
         guard width > 0, height > 0 else { return nil }
         let fullRange = format.isFullRange(frame.color_range)
-        if format.leftShift == 0,
+        let needsConversion = dstWidth != nil || dstHeight != nil || dstFormat != nil
+        if format.leftShift == 0 || needsConversion,
            let pbuf = transfer(format: format, width: width, height: height, data: Array(tuple: frame.data), linesize: Array(tuple: frame.linesize), fullRange: fullRange)
         {
             pbuf.aspectRatio = frame.sample_aspect_ratio.size
@@ -173,7 +166,7 @@ class VideoSwresample: FrameChange {
             return pbuf
         }
 
-        guard format.supportsMetalPlanes else { return nil }
+        guard !needsConversion, format.supportsMetalPlanes else { return nil }
         let pixelBuffer = PixelBuffer(frame: frame)
         pixelBuffer.applyHDRColorMetadata(from: frame, bitDepth: format.bitDepth, hasHDRVivid: hasHDRVivid)
         return pixelBuffer
@@ -182,7 +175,11 @@ class VideoSwresample: FrameChange {
     func transfer(format: AVPixelFormat, width: Int32, height: Int32, data: [UnsafeMutablePointer<UInt8>?], linesize: [Int32], fullRange: Bool = false) -> CVPixelBuffer? {
         let planeCount = Int(format.planeCount)
         guard width > 0, height > 0, planeCount > 0, data.count >= planeCount, linesize.count >= planeCount,
-              (0 ..< planeCount).allSatisfy({ data[$0] != nil && linesize[$0] != 0 })
+              (0 ..< planeCount).allSatisfy({ plane in
+                  let rowBytes = av_image_get_linesize(format, width, Int32(plane))
+                  return data[plane] != nil && rowBytes > 0 && abs(Int(linesize[plane])) >= Int(rowBytes)
+              }),
+              format != AV_PIX_FMT_PAL8 || (data.count > 1 && data[1] != nil)
         else { return nil }
         setup(format: format, width: width, height: height, stride: abs(Int(linesize[0])), fullRange: fullRange)
         guard let pool else { return nil }

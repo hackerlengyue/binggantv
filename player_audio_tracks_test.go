@@ -3,6 +3,7 @@ package main
 import (
 	"testing"
 
+	"binggantv/internal/i18n"
 	"binggantv/internal/player"
 )
 
@@ -170,7 +171,7 @@ func TestFormatAudioTrackLabel(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := formatAudioTrackLabel(tc.track, tc.index); got != tc.want {
+			if got := formatAudioTrackLabel(tc.track, tc.index, i18n.LangZhHans); got != tc.want {
 				t.Fatalf("formatAudioTrackLabel(%+v, %d) = %q, want %q", tc.track, tc.index, got, tc.want)
 			}
 		})
@@ -349,5 +350,19 @@ func TestApplyLiveAudioDelayUsesEnginePolicyConstant(t *testing.T) {
 	}
 	if _, effective := applyLiveAudioDelay(nil, 0, true); effective != -player.HomePodAudioDelayCompensationMs {
 		t.Fatalf("HomePod effective delay = %d, want %d", effective, -player.HomePodAudioDelayCompensationMs)
+	}
+}
+
+func BenchmarkLocalizedAudioTrackLabel(b *testing.B) {
+	track := player.BackendTrack{Language: "eng", Name: "eng", Codec: "aac", Channels: 2, SampleRate: 48000}
+	for _, lang := range []i18n.Lang{i18n.LangZhHans, i18n.LangEn} {
+		b.Run(string(lang), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if formatAudioTrackLabel(track, 0, lang) == "" {
+					b.Fatal("missing audio track label")
+				}
+			}
+		})
 	}
 }

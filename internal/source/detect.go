@@ -320,7 +320,7 @@ func retryableTransportError(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
-	if matchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || matchesSocketError(err, syscall.ECONNABORTED) {
+	if matchesSocketError(err, syscall.ETIMEDOUT) || matchesSocketError(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || matchesSocketError(err, syscall.ECONNABORTED) {
 		return true
 	}
 	var netErr net.Error
@@ -800,7 +800,7 @@ func proxyFromEnvironment(req *http.Request, getenv func(string) string, noProxy
 	if req == nil || req.URL == nil {
 		return nil, nil
 	}
-	host := strings.ToLower(req.URL.Hostname())
+	host := req.URL.Hostname()
 	if isLoopbackHost(host) {
 		return nil, nil
 	}
@@ -835,7 +835,8 @@ func matchesNoProxy(scheme, hostPort, hostname, noProxy string) bool {
 	if strings.TrimSpace(noProxy) == "" {
 		return false
 	}
-	reqIP := net.ParseIP(hostname)
+	reqIP, _ := netip.ParseAddr(hostname)
+	dnsName := strings.ToLower(hostname)
 	reqPort := ""
 	if _, p, err := net.SplitHostPort(hostPort); err == nil {
 		reqPort = p
@@ -847,16 +848,16 @@ func matchesNoProxy(scheme, hostPort, hostname, noProxy string) bool {
 			reqPort = "443"
 		}
 	}
-	for _, entry := range strings.Split(noProxy, ",") {
-		p := strings.ToLower(strings.TrimSpace(entry))
+	for entry := range strings.SplitSeq(noProxy, ",") {
+		p := strings.TrimSpace(entry)
 		if p == "" {
 			continue
 		}
 		if p == "*" {
 			return true
 		}
-		if reqIP != nil && strings.Contains(p, "/") {
-			if _, cidr, err := net.ParseCIDR(p); err == nil && cidr.Contains(reqIP) {
+		if reqIP.IsValid() && strings.Contains(p, "/") {
+			if _, cidr, err := net.ParseCIDR(p); err == nil && cidr.Contains(reqIP.AsSlice()) {
 				return true
 			}
 			continue
@@ -865,19 +866,31 @@ func matchesNoProxy(scheme, hostPort, hostname, noProxy string) bool {
 		if h, pt, err := net.SplitHostPort(p); err == nil {
 			pHost, pPort = h, pt
 		}
-		pHost = strings.Trim(pHost, "[]")
+		if strings.HasPrefix(pHost, "[") && strings.HasSuffix(pHost, "]") {
+			pHost = pHost[1 : len(pHost)-1]
+		}
 		if pPort != "" && pPort != reqPort {
 			continue
 		}
+		if entryIP, err := netip.ParseAddr(pHost); err == nil {
+			if entryIP.Unmap() == reqIP.Unmap() {
+				return true
+			}
+			continue
+		}
+		if reqIP.IsValid() {
+			continue
+		}
+		pHost = strings.ToLower(pHost)
 		if strings.HasPrefix(pHost, "*.") && len(pHost) > 2 {
 			pHost = pHost[1:]
 		}
 		if strings.HasPrefix(pHost, ".") {
 			// Leading-dot NO_PROXY entries match subdomains only, never the parent host itself.
-			if strings.HasSuffix(hostname, pHost) && len(hostname) > len(pHost) {
+			if strings.HasSuffix(dnsName, pHost) && len(dnsName) > len(pHost) {
 				return true
 			}
-		} else if hostname == pHost || strings.HasSuffix(hostname, "."+pHost) {
+		} else if dnsName == pHost || strings.HasSuffix(dnsName, "."+pHost) {
 			return true
 		}
 	}
@@ -981,7 +994,8 @@ func DetectURL(rawURL string) URLDetection {
 
 	schemeLower := strings.ToLower(u.Scheme)
 	// Non-HTTP stream protocols are always single channels.
-	if schemeLower == "rtsp" || schemeLower == "rtsps" || schemeLower == "rtmp" || schemeLower == "rtmps" || schemeLower == "rtp" || schemeLower == "udp" {
+	switch schemeLower {
+	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp", "mms", "mmsh":
 		return URLDetection{
 			Kind:  URLKindSingleChannel,
 			Title: guessTitleFromURL(u),

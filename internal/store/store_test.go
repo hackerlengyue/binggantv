@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,34 @@ import (
 
 	"binggantv/internal/model"
 )
+
+func TestSaveConfigRejectsExhaustedInsertRevision(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	existing := &model.Config{ID: "existing", Type: model.ConfigTypeLocal}
+	if err := st.SaveConfig(existing); err != nil {
+		t.Fatal(err)
+	}
+	if err := bumpConfigRevSeqTx(st.db, math.MaxInt64); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveConfig(&model.Config{ID: "new", Type: model.ConfigTypeLocal}); err == nil {
+		t.Error("save assigned a revision after the sequence was exhausted")
+	}
+	if got, err := st.ListConfigs(); err != nil || len(got) != 1 || got[0].ID != existing.ID {
+		t.Fatalf("configs after rejected insert = %+v, %v", got, err)
+	}
+	existing.Title = "Updated"
+	if err := st.SaveConfig(existing); err != nil {
+		t.Fatalf("update with a usable row revision: %v", err)
+	}
+	if got, err := st.GetConfig(existing.ID); err != nil || got.Title != existing.Title || got.Rev != 2 {
+		t.Fatalf("updated config = %+v, %v", got, err)
+	}
+}
 
 func TestStoreConfigsFavoritesAndSettings(t *testing.T) {
 	st, err := Open(":memory:")
@@ -226,11 +255,12 @@ func markLegacySchema(t *testing.T, st *Store) {
 }
 
 func TestStoreAtomicDeleteArchiveAndLegacyFavoriteMigration(t *testing.T) {
-	dbPath := t.TempDir() + "/atomic.db"
+	dbPath := filepath.Join(t.TempDir(), "atomic.db")
 	st, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	defer st.Close()
 
 	c1 := &model.Config{ID: "c1", Title: "一", Type: model.ConfigTypeLocal}
 	c2 := &model.Config{ID: "c2", Title: "二", Type: model.ConfigTypeLocal}
@@ -285,7 +315,9 @@ func TestStoreAtomicDeleteArchiveAndLegacyFavoriteMigration(t *testing.T) {
 		t.Fatalf("insert legacy favorite: %v", err)
 	}
 	markLegacySchema(t, st)
-	_ = st.Close()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	st2, err := Open(dbPath)
 	if err != nil {
@@ -311,11 +343,12 @@ func TestStoreAtomicDeleteArchiveAndLegacyFavoriteMigration(t *testing.T) {
 }
 
 func TestStoreSwappedLegacyFavoriteKeysAndStaleJSONMigration(t *testing.T) {
-	dbPath := t.TempDir() + "/swapped.db"
+	dbPath := filepath.Join(t.TempDir(), "swapped.db")
 	st, err := Open(dbPath)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	defer st.Close()
 	chA := model.Channel{model.KeyName: "Chan A", model.KeyURL: "http://a.example/1.m3u8"}
 	chB := model.Channel{model.KeyName: "Chan B", model.KeyURL: "http://b.example/2.m3u8"}
 	chC := model.Channel{model.KeyName: "Chan C", model.KeyURL: "http://c.example/3.m3u8"}
@@ -334,7 +367,9 @@ func TestStoreSwappedLegacyFavoriteKeysAndStaleJSONMigration(t *testing.T) {
 		t.Fatalf("insert swapped fixtures: %v", err)
 	}
 	markLegacySchema(t, st)
-	_ = st.Close()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	st2, err := Open(dbPath)
 	if err != nil {
@@ -382,12 +417,14 @@ func TestOpenLiteralSpecialCharsPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open special-char path: %v", err)
 	}
+	defer st.Close()
 	cfg := &model.Config{ID: "sp-1", Title: "特殊文件名测试", Type: model.ConfigTypeBlank}
 	if err := st.SaveAndSelectConfig(cfg); err != nil {
-		_ = st.Close()
 		t.Fatalf("save cfg: %v", err)
 	}
-	_ = st.Close()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := os.Stat(dbPath); err != nil {
 		t.Fatalf("expected exact DB file %q to exist on disk: %v", dbPath, err)
@@ -546,5 +583,83 @@ func TestSavePreparedConfigCASWithDepsRejectsStaleDep(t *testing.T) {
 	})
 	if err != nil || nextRev != origMrgRev+1 {
 		t.Fatalf("expected CAS with fresh dep rev to succeed, nextRev=%d err=%v", nextRev, err)
+	}
+}
+
+func TestFailedMigrationLeavesLegacySchemaAndKeysIntact(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.db.Exec(`PRAGMA user_version=0;
+		ALTER TABLE configs DROP COLUMN last_play_json;
+		INSERT INTO favorites VALUES ('old', '{"name":"News","url":"https://example.com/news"}', 0, 0);
+		CREATE TRIGGER stop_migration BEFORE INSERT ON kv_settings BEGIN SELECT RAISE(ABORT, 'test migration failure'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.init(); err == nil {
+		t.Fatal("expected injected migration failure")
+	}
+	var cols, keys int
+	if err := st.db.QueryRow(`SELECT (SELECT COUNT(*) FROM pragma_table_info('configs') WHERE name='last_play_json'),
+		(SELECT COUNT(*) FROM favorites WHERE key='old')`).Scan(&cols, &keys); err != nil {
+		t.Fatal(err)
+	}
+	if cols != 0 || keys != 1 {
+		t.Errorf("partial migration persisted: new columns = %d, legacy keys = %d", cols, keys)
+	}
+	if _, err := st.db.Exec(`DROP TRIGGER stop_migration`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.init(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListFavorites()
+	if err != nil || len(rows) != 1 || rows[0].Key != rows[0].Channel.Key() || rows[0].Key == "old" {
+		t.Fatalf("retry favorites = %v, %v", rows, err)
+	}
+}
+
+func TestCheckedConfigEditComparesJSONValues(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &model.Config{ID: "edit", Title: "Before", Type: model.ConfigTypeMerge}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`UPDATE configs SET headers_json='{"Z": "last", "A": "first"}',
+		meta_data_json='{"y":"2", "x":"1"}', merge_source_ids_json='[ "two", "one" ]' WHERE id='edit'`); err != nil {
+		t.Fatal(err)
+	}
+	origin, err := st.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := *origin
+	edit.Title = "After"
+	if _, err := st.UpdateConfigMetadataChecked(&edit, origin); err != nil {
+		t.Fatalf("equivalent JSON blocked a title edit: %v", err)
+	}
+	for _, change := range []struct{ column, value string }{
+		{"headers_json", `{"Z":"changed","A":"first"}`},
+		{"meta_data_json", `{"y":"3","x":"1"}`},
+		{"merge_source_ids_json", `["one","two"]`},
+	} {
+		fresh, err := st.GetConfig(cfg.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec("UPDATE configs SET "+change.column+"=? WHERE id=?", change.value, cfg.ID); err != nil {
+			t.Fatal(err)
+		}
+		next := *fresh
+		next.Title = "Stale"
+		if _, err := st.UpdateConfigMetadataChecked(&next, fresh); !errors.Is(err, ErrConfigConflict) {
+			t.Errorf("changed %s: got %v", change.column, err)
+		}
 	}
 }

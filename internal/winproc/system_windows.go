@@ -16,7 +16,7 @@ import (
 // SystemToolPath resolves a system executable by its filename. An empty
 // result means the system directory could not be resolved or the name is invalid.
 func SystemToolPath(name string) string {
-	if strings.ContainsAny(name, `/\:`) || !strings.EqualFold(filepath.Ext(name), ".exe") {
+	if !filepath.IsLocal(name) || strings.ContainsAny(name, `/\:<>"|?*`) || strings.IndexByte(name, 0) >= 0 || !strings.EqualFold(filepath.Ext(name), ".exe") {
 		return ""
 	}
 	dir, err := windows.GetSystemDirectory()
@@ -32,13 +32,16 @@ func ConfigureMediaProcess(cmd *exec.Cmd, waitDelay time.Duration) {
 		return
 	}
 	cmd.WaitDelay = waitDelay
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	var attrs syscall.SysProcAttr
+	if cmd.SysProcAttr != nil {
+		attrs = *cmd.SysProcAttr
 	}
-	cmd.SysProcAttr.HideWindow = true
-	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NO_WINDOW
-	cmd.Cancel = func() error {
-		return killProcessTree(cmd.Process)
+	attrs.HideWindow = true
+	attrs.CreationFlags |= windows.CREATE_NO_WINDOW
+	cmd.SysProcAttr = &attrs
+	// os/exec rejects a Cancel callback on commands created without a context.
+	if cmd.Cancel != nil {
+		cmd.Cancel = func() error { return killProcessTree(cmd.Process) }
 	}
 }
 

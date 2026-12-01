@@ -19,6 +19,8 @@ import (
 	moegopng "github.com/MoeForge/moego/png"
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
+
+	"binggantv/internal/winproc"
 )
 
 // ErrUnreadableLogoImage reports that a user-picked logo file could not be
@@ -91,7 +93,7 @@ func DeleteCustomChannelLogo(channelName, destDir string) error {
 		destDir = dir
 	}
 	p := filepath.Join(destDir, customLogoStem(key)+".png")
-	if err := retryLogoFileChange(func() error { return os.Remove(p) }); err != nil && !os.IsNotExist(err) {
+	if err := winproc.RetrySharingViolation(func() error { return os.Remove(p) }); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("删除台标失败：%w", err)
 	}
 	return nil
@@ -186,8 +188,16 @@ func customLogoStem(key string) string {
 	if legacyLogoStemOK(key) {
 		return key
 	}
+	stem := hashedLogoStem(key)
+	return string(stem[:])
+}
+
+func hashedLogoStem(key string) [len(customLogoHashPrefix) + customLogoHashHexLen]byte {
 	sum := sha256.Sum256([]byte(key))
-	return customLogoHashPrefix + hex.EncodeToString(sum[:])
+	var stem [len(customLogoHashPrefix) + customLogoHashHexLen]byte
+	copy(stem[:], customLogoHashPrefix)
+	hex.Encode(stem[len(customLogoHashPrefix):], sum[:])
+	return stem
 }
 
 // isCustomLogoHashStem reports whether stem is exactly a hash-form custom-logo
@@ -321,7 +331,7 @@ func writeLogoFileAtomic(destDir, base string, data []byte) (string, error) {
 		return "", fmt.Errorf("导入台标失败：关闭临时文件出错：%w", err)
 	}
 	dest := filepath.Join(destDir, base)
-	if err := retryLogoFileChange(func() error { return os.Rename(tmpName, dest) }); err != nil {
+	if err := winproc.RetrySharingViolation(func() error { return os.Rename(tmpName, dest) }); err != nil {
 		return "", fmt.Errorf("导入台标失败：保存台标出错：%w", err)
 	}
 	committed = true

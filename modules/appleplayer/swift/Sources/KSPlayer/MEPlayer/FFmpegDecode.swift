@@ -120,33 +120,17 @@ class FFmpegDecode: DecodeProtocol {
                             if sideData.type == AV_FRAME_DATA_A53_CC {
                                 if options.autoSelectEmbedSubtitle,
                                    let closedCaptionsTrack = packet.assetTrack.closedCaptionsTrack,
-                                   let subtitle = closedCaptionsTrack.subtitle
+                                   let subtitle = closedCaptionsTrack.subtitle,
+                                   let captions = Self.closedCaptionsPacket(sideData: sideData, frame: inputFrame.pointee, source: packet, track: closedCaptionsTrack)
                                 {
-                                    let closedCaptionsPacket = Packet()
-                                    if let corePacket = packet.corePacket {
-                                        closedCaptionsPacket.corePacket?.pointee.pts = corePacket.pointee.pts
-                                        closedCaptionsPacket.corePacket?.pointee.dts = corePacket.pointee.dts
-                                        closedCaptionsPacket.corePacket?.pointee.pos = corePacket.pointee.pos
-                                        closedCaptionsPacket.corePacket?.pointee.time_base = corePacket.pointee.time_base
-                                        closedCaptionsPacket.corePacket?.pointee.stream_index = corePacket.pointee.stream_index
-                                    }
-                                    closedCaptionsPacket.corePacket?.pointee.flags |= AV_PKT_FLAG_KEY
-                                    closedCaptionsPacket.corePacket?.pointee.size = Int32(sideData.size)
-                                    let buffer = av_buffer_ref(sideData.buf)
-                                    closedCaptionsPacket.corePacket?.pointee.data = buffer?.pointee.data
-                                    closedCaptionsPacket.corePacket?.pointee.buf = buffer
-                                    closedCaptionsPacket.assetTrack = closedCaptionsTrack
-                                    subtitle.putPacket(packet: closedCaptionsPacket)
+                                    subtitle.putPacket(packet: captions)
                                 }
                             } else if sideData.type == AV_FRAME_DATA_SEI_UNREGISTERED {
                                 let size = sideData.size
                                 if size > AV_UUID_LEN, let base = sideData.data {
-                                    // The payload is not NUL-terminated: read exactly
-                                    // `size - 16` bytes and stop at the first NUL.
-                                    let payload = Data(bytes: base.advanced(by: Int(AV_UUID_LEN)), count: Int(size) - Int(AV_UUID_LEN))
-                                    let text = payload.prefix { $0 != 0 }
-                                    if let str = String(data: text, encoding: .utf8) ?? String(data: text, encoding: .isoLatin1) {
-                                        options.sei(string: str)
+                                    let payload = UnsafeBufferPointer(start: base + Int(AV_UUID_LEN), count: Int(size) - Int(AV_UUID_LEN))
+                                    if let text = decodeSEIText(payload) {
+                                        options.sei(string: text)
                                     }
                                 }
                             } else if sideData.type == AV_FRAME_DATA_DYNAMIC_HDR_VIVID {
@@ -276,6 +260,25 @@ class FFmpegDecode: DecodeProtocol {
         return nil
     }
 
+    static func closedCaptionsPacket(sideData: AVFrameSideData, frame: AVFrame, source: Packet, track: FFmpegAssetTrack) -> Packet? {
+        guard let bytes = sideData.data, let size = Int32(exactly: sideData.size), size > 0,
+              let original = source.corePacket?.pointee else { return nil }
+        let captions = Packet()
+        // Frame side data is a slice. av_new_packet also supplies the zero
+        // padding required when the caption decoder reads a compressed packet.
+        guard let packet = captions.corePacket, av_new_packet(packet, size) == 0 else { return nil }
+        packet.pointee.data.update(from: bytes, count: Int(size))
+        let framePTS = frame.best_effort_timestamp == Int64.min ? frame.pts : frame.best_effort_timestamp
+        packet.pointee.pts = framePTS == Int64.min ? original.pts : framePTS
+        packet.pointee.dts = original.dts
+        packet.pointee.pos = original.pos
+        packet.pointee.time_base = original.time_base
+        packet.pointee.stream_index = original.stream_index
+        packet.pointee.flags |= AV_PKT_FLAG_KEY
+        captions.assetTrack = track
+        return captions
+    }
+
     func doFlushCodec() {
         nextTimestamp = nil
         filter.flush()
@@ -299,4 +302,10 @@ private func scaledMetadata(_ value: AVRational, scale: Double, maximum: Double)
     let scaled = av_q2d(value) * scale
     guard !scaled.isNaN else { return 0 }
     return min(max(scaled.rounded(), 0), maximum)
+}
+
+// The SEI payload is borrowed from AVFrame and need not be NUL-terminated.
+func decodeSEIText(_ payload: UnsafeBufferPointer<UInt8>) -> String? {
+    let text = payload.prefix { $0 != 0 }
+    return String(bytes: text, encoding: .utf8) ?? String(bytes: text, encoding: .isoLatin1)
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -128,15 +129,72 @@ func scanSummaryText(language string, found, failed, total int) string {
 	return fmt.Sprintf(tmpl, found, failed, total)
 }
 
-// scanResultsHaveAudioLayout reports whether any published result carries a probed audio
-// layout, so the optional 音频 column only claims row width when it has something to show.
-func scanResultsHaveAudioLayout(results []scan.Result) bool {
-	for i := range results {
-		if strings.TrimSpace(results[i].Meta.AudioLayout) != "" {
-			return true
-		}
+// scanResultPresentation belongs to a scan view. Published results form an
+// immutable prefix until the next run or the final ordered result replaces it.
+type scanResultPresentation struct {
+	first     *scan.Result
+	count     int
+	hasAudio  bool
+	maxHeight int
+	rows      map[int]scanResultRow
+}
+
+func (p *scanResultPresentation) update(results []scan.Result) {
+	var first *scan.Result
+	if len(results) != 0 {
+		first = &results[0]
 	}
-	return false
+	if first != p.first || len(results) < p.count {
+		*p = scanResultPresentation{first: first}
+	}
+	for _, r := range results[p.count:] {
+		p.hasAudio = p.hasAudio || strings.TrimSpace(r.Meta.AudioLayout) != ""
+		p.maxHeight = max(p.maxHeight, r.Meta.Height)
+	}
+	p.count = len(results)
+}
+
+type scanResultRow struct {
+	rowKey, playKey              string
+	number, codec, res, fps, lat string
+	audio                        string
+}
+
+func (p *scanResultPresentation) row(i int, r scan.Result) scanResultRow {
+	if cached, ok := p.rows[i]; ok {
+		return cached
+	}
+	index := strconv.Itoa(r.Candidate.Index)
+	row := scanResultRow{
+		rowKey: "scan-hit-" + index, playKey: "scan-play-" + index,
+		number: fmt.Sprintf("%02d", i+1), codec: "--", res: "--", fps: "--", lat: "--", audio: "--",
+	}
+	if r.Meta.Codec != "" {
+		row.codec = strings.ToUpper(r.Meta.Codec)
+	}
+	if r.Meta.DPI != "" {
+		row.res = r.Meta.DPI
+	} else if r.Meta.Width > 0 && r.Meta.Height > 0 {
+		row.res = fmt.Sprintf("%dx%d", r.Meta.Width, r.Meta.Height)
+	}
+	if r.Meta.FPS > 0 {
+		row.fps = fmt.Sprintf("%.0f", r.Meta.FPS)
+	}
+	if r.Meta.Latency > 0 {
+		row.lat = strconv.FormatInt(r.Meta.Latency.Milliseconds(), 10) + "ms"
+	}
+	if audio := strings.TrimSpace(r.Meta.AudioLayout); audio != "" {
+		row.audio = audio
+	}
+	if p.rows == nil {
+		p.rows = make(map[int]scanResultRow)
+	}
+	// Keep text for recently built rows bounded when scrolling a long scan.
+	if len(p.rows) >= 512 {
+		clear(p.rows)
+	}
+	p.rows[i] = row
+	return row
 }
 
 func (a *app) setScanErr(msg string) {
@@ -692,7 +750,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		cleanup()
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := store.PublishExportFile(tmpPath, path); err != nil {
 		cleanup()
 		return err
 	}
@@ -863,6 +921,8 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	// frames, but a single render must see a consistent state and must never touch the
 	// shared fields directly.
 	snap := a.snapshotScanState()
+	presentation := ui.Local(c.Root(), "scan-result-presentation", func() scanResultPresentation { return scanResultPresentation{} })
+	presentation.update(snap.results)
 	winW, _ := c.Size()
 	if !standalone && winW > 0 {
 		winW = min(winW-48, 740)
@@ -884,7 +944,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	}
 	// APTV Ch. 5.9.2: the media probe also reports the audio layout. Show it beside
 	// 编码/帧率 only when a result actually carries one and the row has the width for it.
-	showAudio := !compact && (winW <= 0 || winW >= 720) && scanResultsHaveAudioLayout(snap.results)
+	showAudio := !compact && (winW <= 0 || winW >= 720) && presentation.hasAudio
 
 	// Top URL template bar + Start/Stop button on one clean row (matches APTV Scanner).
 	ui.Column(c).FillWidth().Gap(6).Shrink(0).Children(func() {
@@ -1037,61 +1097,40 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			ls.Key = func(i int) any { return snap.results[i].Candidate.Index }
 			lv := ui.List(c.Key("scan-results-list"), ls, len(snap.results), func(i int) {
 				r := snap.results[i]
-				codec := "--"
-				if r.Meta.Codec != "" {
-					codec = strings.ToUpper(r.Meta.Codec)
-				}
-				res := "--"
-				if r.Meta.DPI != "" {
-					res = r.Meta.DPI
-				} else if r.Meta.Width > 0 && r.Meta.Height > 0 {
-					res = fmt.Sprintf("%dx%d", r.Meta.Width, r.Meta.Height)
-				}
-				fps := "--"
-				if r.Meta.FPS > 0 {
-					fps = fmt.Sprintf("%.0f", r.Meta.FPS)
-				}
-				lat := "--"
-				if r.Meta.Latency > 0 {
-					lat = fmt.Sprintf("%dms", r.Meta.Latency.Milliseconds())
-				}
+				labels := presentation.row(i, r)
 				ui.Column(c).FillWidth().Children(func() {
 					if i > 0 {
 						layout.Divider(c, layout.DividerProps{})
 					}
-					row := ui.Row(c.Key(fmt.Sprintf("scan-hit-%d", r.Candidate.Index))).FillWidth().
+					row := ui.Row(c.Key(labels.rowKey)).FillWidth().
 						AlignItems(ui.Center).Gap(8).Padding(7, 12)
 					if row.Hovered() {
 						row.Background(tk.FillQuaternary)
 					}
 					row.Children(func() {
-						ui.Text(c, fmt.Sprintf("%02d", i+1)).FontSize(12).Font("monospace").TextColor(tk.TextDescription).Width(32).SingleLine().Shrink(0)
+						ui.Text(c, labels.number).FontSize(12).Font("monospace").TextColor(tk.TextDescription).Width(32).SingleLine().Shrink(0)
 						if showName {
 							ui.Text(c, r.Candidate.Name).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Width(96).SingleLine().Shrink(0)
 						}
 						if !compact {
-							ui.Text(c, codec).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+							ui.Text(c, labels.codec).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
 						}
 						if showAudio {
-							audio := strings.TrimSpace(r.Meta.AudioLayout)
-							if audio == "" {
-								audio = "--"
-							}
-							ui.Text(c, audio).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+							ui.Text(c, labels.audio).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
 						}
 						ui.Box(c).Width(76).Shrink(0).Children(func() {
 							if r.Meta.DPI != "" {
 								lobeTag(c, r.Meta.DPI, display.TagInfo, display.TagFilled)
 							} else {
-								ui.Text(c, res).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+								ui.Text(c, labels.res).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
 							}
 						})
 						if !compact {
-							ui.Text(c, fps).FontSize(11.5).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
+							ui.Text(c, labels.fps).FontSize(11.5).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
 						}
-						ui.Text(c, lat).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
+						ui.Text(c, labels.lat).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
 						ui.Text(c, r.Candidate.URL).Font("monospace").FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
-						if action.Button(c.Key(fmt.Sprintf("scan-play-%d", r.Candidate.Index)), playLabel, action.ButtonProps{
+						if action.Button(c.Key(labels.playKey), playLabel, action.ButtonProps{
 							Variant: action.Filled,
 							Size:    theme.Small,
 						}).Width(playWidth).Shrink(0).Clicked() {
@@ -1147,7 +1186,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Disabled(snap.exporting).OnClick(a.exportScanResultsM3UAsync)
-				if hasScanMinHeight(snap.results, 1080) {
+				if presentation.maxHeight >= 1080 {
 					if action.Button(c.Key("scan-add-1080"), tr("仅 1080P+"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
@@ -1155,7 +1194,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 						a.saveScanResultsAsConfig(1080, "1080P+")
 					}
 				}
-				if hasScanMinHeight(snap.results, 2160) {
+				if presentation.maxHeight >= 2160 {
 					if action.Button(c.Key("scan-add-4k"), tr("仅 4K+"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
@@ -1172,19 +1211,4 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			}
 		})
 	})
-}
-
-// hasScanMinHeight reports whether results hold a row at least minHeight tall. It is the
-// existence check behind the 1080P+ / 4K+ buttons: unlike scan.MinHeightFilter it builds no
-// slice, so a render pass over thousands of results allocates nothing.
-func hasScanMinHeight(results []scan.Result, minHeight int) bool {
-	if minHeight <= 0 {
-		return len(results) > 0
-	}
-	for i := range results {
-		if results[i].Meta.Height >= minHeight {
-			return true
-		}
-	}
-	return false
 }

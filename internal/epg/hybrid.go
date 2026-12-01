@@ -189,7 +189,8 @@ func isUTF8Charset(label string) bool {
 
 type hybridRecord struct {
 	kind, id, start, stop string
-	names, titles, descs  []string
+	names                 []string
+	title, desc           string
 }
 
 func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
@@ -209,21 +210,27 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 	builder := newXMLTVBuilder()
 	var record hybridRecord
 	var field, fieldClose string
-	var content strings.Builder
+	var content bytes.Buffer
+	var textLimit int
 	finishField := func() {
-		value := strings.TrimSpace(content.String())
-		if len(value) != content.Len() {
-			value = strings.Clone(value)
-		}
+		value := string(bytes.TrimSpace(cutUTF8(content.Bytes(), textLimit)))
 		switch field {
 		case "name":
 			record.names = append(record.names, value)
 		case "title":
-			record.titles = append(record.titles, value)
+			if record.title == "" {
+				record.title = value
+			}
 		case "desc":
-			record.descs = append(record.descs, value)
+			if record.desc == "" {
+				record.desc = value
+			}
 		}
-		content.Reset()
+		if content.Cap() > 64<<10 {
+			content = bytes.Buffer{}
+		} else {
+			content.Reset()
+		}
 		field, fieldClose = "", ""
 	}
 	finishRecord := func() error {
@@ -233,24 +240,30 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 		case channelOpen:
 			err = builder.addChannel(record.id, record.names)
 		case programmeOpen:
-			err = builder.addProgramme(record.start, record.stop, record.id, firstText(record.titles), firstText(record.descs))
+			err = builder.addProgramme(record.start, record.stop, record.id, record.title, record.desc)
 		}
 		record = hybridRecord{}
 		return err
 	}
 	appendText := func(value []byte, literal bool) {
-		if field == "" || len(value) == 0 {
+		if field == "" || len(value) == 0 ||
+			field == "title" && record.title != "" || field == "desc" && record.desc != "" {
+			return
+		}
+		room := textLimit + utf8.UTFMax - 1 - content.Len()
+		if room <= 0 {
 			return
 		}
 		if (literal || bytes.IndexByte(value, '&') < 0) && utf8.Valid(value) {
-			content.Write(value)
+			content.Write(value[:min(len(value), room)])
 			return
 		}
 		decoded := string(value)
 		if !literal {
 			decoded = html.UnescapeString(decoded)
 		}
-		content.WriteString(strings.ToValidUTF8(decoded, "\uFFFD"))
+		decoded = strings.ToValidUTF8(decoded, "\uFFFD")
+		content.WriteString(decoded[:min(len(decoded), room)])
 	}
 	for len(data) > 0 {
 		i := bytes.IndexByte(data, '<')
@@ -299,7 +312,8 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 			if err := finishRecord(); err != nil {
 				return nil, err
 			}
-			record = hybridRecord{kind: channelOpen, id: hybridAttr(tag.attrs, idAttr)}
+			attrs := hybridAttrs(tag.attrs, idAttr)
+			record = hybridRecord{kind: channelOpen, id: attrs[0]}
 			if tag.selfClosing {
 				if err := finishRecord(); err != nil {
 					return nil, err
@@ -309,10 +323,8 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 			if err := finishRecord(); err != nil {
 				return nil, err
 			}
-			record = hybridRecord{
-				kind: programmeOpen, id: hybridAttr(tag.attrs, channelAttr),
-				start: hybridAttr(tag.attrs, startAttr), stop: hybridAttr(tag.attrs, stopAttr),
-			}
+			attrs := hybridAttrs(tag.attrs, channelAttr, startAttr, stopAttr)
+			record = hybridRecord{kind: programmeOpen, id: attrs[0], start: attrs[1], stop: attrs[2]}
 			if tag.selfClosing {
 				if err := finishRecord(); err != nil {
 					return nil, err
@@ -320,13 +332,13 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 			}
 		case record.kind == channelOpen && bytes.EqualFold(tag.name, []byte(nameOpen)):
 			finishField()
-			field, fieldClose = "name", nameClose
+			field, fieldClose, textLimit = "name", nameClose, maxHybridScanBytes
 		case record.kind == programmeOpen && bytes.EqualFold(tag.name, []byte(titleOpen)):
 			finishField()
-			field, fieldClose = "title", titleClose
+			field, fieldClose, textLimit = "title", titleClose, maxProgrammeTitleBytes
 		case record.kind == programmeOpen && bytes.EqualFold(tag.name, []byte("desc")):
 			finishField()
-			field, fieldClose = "desc", "desc"
+			field, fieldClose, textLimit = "desc", "desc", maxProgrammeDescBytes
 		default:
 			continue
 		}
@@ -433,8 +445,12 @@ func xmlNameByte(b byte) bool {
 	return xmlNameStart(b) || b >= '0' && b <= '9' || b == '-' || b == '.'
 }
 
-func hybridAttr(attrs []byte, name string) string {
-	for attrs = bytes.TrimSpace(attrs); len(attrs) > 0; attrs = bytes.TrimSpace(attrs) {
+// hybridAttrs reads the first occurrence of each requested name in one pass.
+// A record needs at most three attributes.
+func hybridAttrs(attrs []byte, names ...string) (values [3]string) {
+	var found [3]bool
+	remaining := len(names)
+	for attrs = bytes.TrimSpace(attrs); len(attrs) > 0 && remaining > 0; attrs = bytes.TrimSpace(attrs) {
 		n := 0
 		for n < len(attrs) && xmlNameByte(attrs[n]) {
 			n++
@@ -451,7 +467,7 @@ func hybridAttr(attrs []byte, name string) string {
 		}
 		attrs = bytes.TrimLeft(remainder, " \t\r\n")
 		if len(attrs) == 0 {
-			return ""
+			break
 		}
 		var value []byte
 		if attrs[0] == '"' || attrs[0] == '\'' {
@@ -463,10 +479,14 @@ func hybridAttr(attrs []byte, name string) string {
 			}
 			value, attrs = attrs[:end], attrs[end:]
 		}
-		if bytes.EqualFold(key, []byte(name)) {
-			// Attribute values can outlive the input as IDs or raw timestamps.
-			return strings.ToValidUTF8(html.UnescapeString(string(value)), "\uFFFD")
+		for i, name := range names {
+			if !found[i] && bytes.EqualFold(key, []byte(name)) {
+				// Attribute values can outlive the input as IDs or raw timestamps.
+				values[i] = strings.ToValidUTF8(html.UnescapeString(string(value)), "\uFFFD")
+				found[i] = true
+				remaining--
+			}
 		}
 	}
-	return ""
+	return values
 }

@@ -1,6 +1,8 @@
 package m3u
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -83,5 +85,36 @@ func TestDecodeShortGBKPlaylist(t *testing.T) {
 	}
 	if got := DecodeToUTF8(raw); got != want {
 		t.Fatalf("decoded GBK playlist = %q, want %q", got, want)
+	}
+}
+
+func BenchmarkDecodeUTF8Playlist64KiB(b *testing.B) {
+	line := []byte("#EXTINF:-1,News\nhttps://example.com/news.m3u8\n")
+	raw := bytes.Repeat(line, (64<<10)/len(line)+1)[:64<<10]
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if decoded := decodeToUTF8Bytes(raw); len(decoded) != len(raw) || &decoded[0] != &raw[0] {
+			b.Fatal("UTF-8 decoding changed the playlist")
+		}
+	}
+}
+
+func TestDecodeFourByteGB18030Playlist(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstNonASCII int
+	}{{"𠮷", 70000}, {"📺新闻", 65535}} {
+		name := tc.name
+		const prefix, entry = "#EXTM3U\n#", "\n#EXTINF:-1,"
+		want := prefix + strings.Repeat("x", tc.firstNonASCII-len(prefix)-len(entry)) + entry + name + "\nhttps://example.com/live\n"
+		raw, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(want))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := ParseBytes(raw)
+		if err != nil || len(res.Channels) != 1 || res.Channels[0].Name() != name {
+			t.Errorf("parsed %q as %v, err = %v", name, res, err)
+		}
 	}
 }

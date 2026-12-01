@@ -936,6 +936,21 @@ func TestByteEstimatorLiveCacheSpeed(t *testing.T) {
 	}
 }
 
+func TestLiveByteEstimatorCountsBufferedBytesOnce(t *testing.T) {
+	var e byteEstimator
+	const buffered = 1 << 20
+	const speed = 8000
+	if n := e.observe(0, 0, 0, buffered, 0, speed, 0); n != buffered {
+		t.Fatalf("initial buffered bytes = %d, want %d", n, buffered)
+	}
+	for tick := 1; tick <= 4; tick++ {
+		want := int64(buffered + tick*speed/4)
+		if n := e.observe(0, 0, 0, buffered, 0, speed, 0.25); n != want {
+			t.Fatalf("poll %d: bytes = %d, want %d", tick, n, want)
+		}
+	}
+}
+
 // TestMediaOptionsResetsSubtitleVisibility pins BUG-146 for the per-Open half.
 // sub-visibility survives loadfile, and mediaOptions is the only thing that
 // runs on every channel switch: without the reset a channel whose embedded

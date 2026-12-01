@@ -135,7 +135,7 @@ public protocol MediaPlayerTrack: AnyObject, CustomStringConvertible {
 //    var id: Int32 { trackID }
 // }
 
-public enum MediaPlaybackState: Int {
+public enum MediaPlaybackState: Int, Sendable {
     case idle
     case playing
     case paused

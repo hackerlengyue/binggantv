@@ -122,6 +122,7 @@ type desktopNowPlayingLabels struct {
 	progValid bool
 	progReqID uint64
 	progEPG   *epg.LookupResult
+	progSince time.Time
 	progUntil time.Time
 	progTitle string
 }
@@ -229,7 +230,7 @@ func (a *app) handleDesktopMediaCommand(cmd mygo.MediaCommand, position time.Dur
 	case mygo.MediaPlay:
 		switch {
 		case a.player.loadErr != "":
-			a.reconnectDesktopPlayer()
+			a.reconnectDesktopPlayer(true)
 		case a.activePlayerEnded():
 			a.performPlayerTransportAction(playerTransportReplay)
 		case !a.player.playing:
@@ -363,25 +364,30 @@ func (s *desktopMediaPowerState) nowPlayingAlbum(a *app) string {
 // nowPlayingProgrammeTitle returns the live programme title, re-resolved only
 // when the load, the live guide or the programme boundary changes.
 func (s *desktopMediaPowerState) nowPlayingProgrammeTitle(a *app, now time.Time) string {
+	// Guide times follow the wall clock, including when the clock moves back.
+	now = now.Round(0)
 	l := &s.labels
 	res := a.liveEPGLookup()
-	if l.progValid && l.progReqID == a.player.loadReqID && l.progEPG == res && now.Before(l.progUntil) {
+	if l.progValid && l.progReqID == a.player.loadReqID && l.progEPG == res &&
+		!now.Before(l.progSince) && now.Before(l.progUntil) {
 		return l.progTitle
 	}
 	title := ""
 	until := now.Add(time.Minute)
-	cur, next := a.currentAndNextLiveEPG()
-	if cur != nil {
-		title = strings.TrimSpace(cur.Title)
-		if cur.Stop.After(now) {
-			until = cur.Stop
-		} else if next != nil && next.Start.After(now) {
+	if res != nil {
+		cur, next := epg.FindNowNextSorted(res.Programs, now)
+		if next != nil {
 			until = next.Start
 		}
-	} else if next != nil && next.Start.After(now) {
-		until = next.Start
+		if cur != nil {
+			title = strings.TrimSpace(cur.Title)
+			if cur.Stop.After(now) && (next == nil || cur.Stop.Before(until)) {
+				until = cur.Stop
+			}
+		}
 	}
 	l.progValid, l.progReqID, l.progEPG, l.progUntil, l.progTitle = true, a.player.loadReqID, res, until, title
+	l.progSince = now
 	return title
 }
 
@@ -663,7 +669,7 @@ func (s *desktopMediaPowerState) wake(a *app) {
 				// a stale seekable duration. The new load clears the resume.
 				if a.player.loadReqID == resume.loadReqID && !a.player.playing && a.player.sessionActive &&
 					a.player.channel != nil {
-					a.reconnectDesktopPlayer()
+					a.reconnectDesktopPlayer(false)
 				} else {
 					s.resume = nil
 				}
@@ -676,8 +682,19 @@ func (a *app) isDesktopLivePlayback(duration time.Duration) bool {
 	return a.player.lookback == nil && !a.player.isLocalFile && duration <= 0
 }
 
-func (a *app) reconnectDesktopPlayer() {
-	a.performPlayerTransportAction(playerTransportRetry)
+func (a *app) reconnectDesktopPlayer(userInitiated bool) {
+	if userInitiated {
+		a.claimMainPlayerAudio()
+	} else if s, ok := a.lookupSplitState(); ok && !a.player.muted && !s.globalMuted {
+		// The split may have started while the main player was offline or asleep.
+		i := s.activeSlot
+		if i >= 0 && i < len(s.slots) && (splitSlotAudible(s, i) || s.slots[i].loading) {
+			s.mutedMainPlayerBySplit = true
+			a.player.muted = true
+			a.applyPlayerAudio(false, true)
+		}
+	}
+	a.reloadPlayerAfterInterruption()
 	if a.player.loadErr == "" {
 		a.setReceivedTransportState("PLAYING")
 	}
@@ -696,7 +713,7 @@ func (s *desktopMediaPowerState) networkChanged(a *app, status mygo.NetworkStatu
 	a.setBackgroundNotice(i18n.T(a.settings.language, "网络已恢复"), false)
 	if !a.playerSleepProtected() && !a.playerExtra().playbackRecoveryDeferred && a.player.sessionActive && a.player.channel != nil &&
 		a.player.loadErr != "" && a.isDesktopLivePlayback(a.effectivePlayerDuration()) {
-		a.reconnectDesktopPlayer()
+		a.reconnectDesktopPlayer(false)
 	}
 }
 

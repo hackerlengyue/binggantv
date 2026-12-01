@@ -4,6 +4,38 @@ import Testing
 @testable import KSPlayer
 
 struct SubtitleReliabilityTests {
+    @Test func closedCaptionsFollowReorderedVideoAndOwnPaddedPacketData() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_EIA_608
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+        let source = Packet()
+        let input = try #require(source.corePacket)
+        input.pointee.pts = 120
+        input.pointee.dts = 100
+        source.assetTrack = track
+        var frame = AVFrame()
+        frame.best_effort_timestamp = 80
+        frame.pts = 79
+        var bytes: [UInt8] = [0, 4, 65, 66]
+        let captions = try bytes.withUnsafeMutableBufferPointer { storage in
+            var sideData = AVFrameSideData()
+            sideData.data = try #require(storage.baseAddress) + 1
+            sideData.size = 3
+            let result = try #require(FFmpegDecode.closedCaptionsPacket(sideData: sideData, frame: frame, source: source, track: track))
+            frame.best_effort_timestamp = .min
+            #expect(FFmpegDecode.closedCaptionsPacket(sideData: sideData, frame: frame, source: source, track: track)?.timestamp == 79)
+            frame.pts = .min
+            #expect(FFmpegDecode.closedCaptionsPacket(sideData: sideData, frame: frame, source: source, track: track)?.timestamp == 120)
+            storage[3] = 0
+            return result
+        }
+        #expect(captions.timestamp == 80 && captions.isKeyFrame)
+        let payload = try #require(captions.corePacket?.pointee.data)
+        #expect(Array(UnsafeBufferPointer(start: payload, count: 3)) == [4, 65, 66])
+        #expect(UnsafeBufferPointer(start: payload + 3, count: Int(AV_INPUT_BUFFER_PADDING_SIZE)).allSatisfy { $0 == 0 })
+    }
+
     @Test func truncatedASSStylePreservesAvailableFields() throws {
         let source = """
         [Script Info]
@@ -215,4 +247,68 @@ struct SubtitleReliabilityTests {
 
 private final class SubtitleDeadlineBox<T>: @unchecked Sendable {
     var result: Result<T, Error>?
+}
+
+extension SubtitleReliabilityTests {
+    @Test func webVTTEndTimeExcludesCueSettings() throws {
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data("WEBVTT\n\n00:01.000 --> 00:02.250 align:start position:20%\nHello".utf8))
+        let part = try #require(subtitle.parts.first)
+        #expect(part.start == 1)
+        #expect(part.end == 2.25)
+    }
+
+    @Test func webVTTSkipsHeaderAndNoteBlocksAndNonTimestampArrows() throws {
+        let source = """
+        WEBVTT - 00:00.100 --> 00:00.200
+
+        NOTE
+        00:00.500 --> 00:00.900
+        Commented out cue
+
+        Speaker: A --> B: C
+        00:01.500 --> 00:03.250 line:80%
+        Actual line
+        """
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data(source.utf8))
+        #expect(subtitle.parts.count == 1)
+        let part = try #require(subtitle.parts.first)
+        #expect(part.start == 1.5)
+        #expect(part.end == 3.25)
+        #expect(part.text?.string == "Actual line")
+    }
+
+    @Test func srtShortCommaFractionsScaleCorrectly() throws {
+        let source = """
+        1
+        00:00:01,5 --> 00:00:02,25
+        Hello
+        """
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data(source.utf8))
+        let part = try #require(subtitle.parts.first)
+        #expect(part.start == 1.5)
+        #expect(part.end == 2.25)
+    }
+
+    @Test func carriageReturnSubtitlePreservesMultilineCue() throws {
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data("WEBVTT\r\r00:01.000 --> 00:02.000\rFirst\rsecond\r\r00:03.000 --> 00:04.000\rThird".utf8))
+        #expect(subtitle.parts.map { $0.text?.string } == ["First\nsecond", "Third"])
+    }
+
+    @Test func assEventsWithoutStyleTableRespectDeclaredOrder() throws {
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00+
+        [Events]
+        Format: Layer, End, Start, Style, Text
+        Dialogue: 0,0:00:05.00,0:00:02.00,Default,Hello
+        """.utf8))
+        let part = try #require(subtitle.parts.first)
+        #expect(part.start == 2 && part.end == 5)
+        #expect(part.text?.string == "Hello")
+    }
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -230,6 +231,45 @@ func TestSwitchWhileStreamOpening(t *testing.T) {
 	}
 }
 
+func TestRotatedVideoSnapshotAfterFirstFrame(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate the portrait fixture")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "landscape.mp4")
+	portrait := filepath.Join(dir, "portrait.mp4")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, args := range [][]string{
+		{"-f", "lavfi", "-i", "testsrc2=size=160x96:rate=25", "-t", "3", "-c:v", "mpeg4", source},
+		{"-display_rotation", "90", "-i", source, "-c", "copy", portrait},
+	} {
+		if out, err := exec.CommandContext(ctx, ffmpeg, append([]string{"-hide_banner", "-loglevel", "error"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("generate portrait fixture: %v (%s)", err, out)
+		}
+	}
+	player, err := NewPlayer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer player.Close()
+	if err := player.Open(OpenRequest{URL: portrait, Engine: "ksplayer", AutoPlay: true, Volume: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var snap PlayerSnapshot
+	waitFor(t, 8*time.Second, "rotated video playback", func() bool {
+		snap = player.Snapshot()
+		return snap.State == "failed" || snap.PositionSec >= 0.5
+	})
+	if snap.State == "failed" || snap.Width != 96 || snap.Height != 160 {
+		t.Fatalf("rotated snapshot = %dx%d at %.3fs, state %q, error %q", snap.Width, snap.Height, snap.PositionSec, snap.State, snap.Error)
+	}
+}
+
 func TestMPEGTSVideoDynamicRange(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("the player is macOS-only")
@@ -381,7 +421,7 @@ func TestNonFiniteSeekAndPausedSeek(t *testing.T) {
 	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
 		"-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25",
 		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-		"-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "25",
 		"-c:a", "aac", "-movflags", "+faststart", tmpPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Skipf("generate MP4 fixture: %v (%s)", err, out)
@@ -427,41 +467,80 @@ func TestNonFiniteSeekAndPausedSeek(t *testing.T) {
 			p.Seek(math.Inf(1))
 			p.Seek(math.Inf(-1))
 
-			// Seeking while paused must settle cleanly and allow resuming.
-			p.Seek(1.5)
-			time.Sleep(400 * time.Millisecond)
-			if s := p.Snapshot(); s.State != "paused" {
-				t.Errorf("state after seek while paused = %q, want paused", s.State)
+			// Seek to a keyframe so AVPlayer can land on the target. Both
+			// engines report the requested position while a seek is in flight,
+			// so wait for the completion snapshot while polling is paused.
+			const target = 3.0
+			settled := make(chan PlayerSnapshot, 1)
+			sub := p.OnUpdate(func(s PlayerSnapshot) {
+				if s.State == "paused" && math.Abs(s.PositionSec-target) >= 0.1 {
+					return
+				}
+				select {
+				case settled <- s:
+				default:
+				}
+			})
+			defer func() { _ = sub.Close() }()
+			p.Seek(target)
+			select {
+			case s := <-settled:
+				if s.State != "paused" {
+					t.Fatalf("state after paused seek = %q at %.2fs, error %q", s.State, s.PositionSec, s.Error)
+				}
+			case <-time.After(8 * time.Second):
+				s := p.Snapshot()
+				t.Fatalf("paused seek did not settle at %.2fs (state %q, position %.2fs, error %q)", target, s.State, s.PositionSec, s.Error)
 			}
 
 			p.Play()
-			waitFor(t, 5*time.Second, "resume after paused seek", func() bool {
-				return p.Snapshot().State == "playing"
+			waitFor(t, 8*time.Second, "playback to advance after paused seek", func() bool {
+				s := p.Snapshot()
+				if s.State == "failed" || s.State == "ended" {
+					t.Fatalf("playback after paused seek = %q at %.2fs, error %q", s.State, s.PositionSec, s.Error)
+				}
+				return s.State == "playing" && s.PositionSec > target+0.2
 			})
 		})
 	}
+
+	t.Run("parked_open_nonseekable_stream", func(t *testing.T) {
+		clip, err := os.ReadFile(tmpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Flush the headers first to serve the MP4 without a content length
+		// or byte ranges. FFmpeg can demux it but cannot seek through HTTP.
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "video/mp4")
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(clip)
+		}))
+		defer server.Close()
+		p, err := NewPlayer()
+		if err != nil {
+			t.Fatalf("NewPlayer: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		if err := p.Open(OpenRequest{URL: server.URL + "/clip.mp4", Engine: "ksplayer", Muted: true}); err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		p.Seek(3)
+		p.Play()
+		waitFor(t, 8*time.Second, "playback after a deferred seek on a nonseekable stream", func() bool {
+			s := p.Snapshot()
+			if s.State == "failed" || s.State == "ended" {
+				t.Fatalf("playback = %q at %.2fs, error %q", s.State, s.PositionSec, s.Error)
+			}
+			return s.State == "playing" && s.PositionSec > 0.2
+		})
+	})
 }
 
 // TestAudioOnlyStreamAVPlayer verifies that KSAVPlayer accepts audio-only
 // streams instead of rejecting them with videoTracksUnplayable.
 func TestAudioOnlyStreamAVPlayer(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("the player is macOS-only")
-	}
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		t.Skip("ffmpeg is required to generate the M4A fixture")
-	}
-
-	tmpPath := t.TempDir() + "/audio.m4a"
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-		"-t", "3", "-c:a", "aac", "-movflags", "+faststart", tmpPath)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("generate M4A fixture: %v (%s)", err, out)
-	}
+	tmpPath := audioOnlyFixture(t, "3")
 
 	p, err := NewPlayer()
 	if err != nil {
@@ -486,6 +565,59 @@ func TestAudioOnlyStreamAVPlayer(t *testing.T) {
 	})
 	if snap.State == "failed" {
 		t.Fatalf("audio-only stream failed on avplayer: %s", snap.Error)
+	}
+}
+
+func audioOnlyFixture(t *testing.T, duration string) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("the player is macOS-only")
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is required to generate the M4A fixture")
+	}
+
+	tmpPath := t.TempDir() + "/audio.m4a"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-t", duration, "-c:a", "aac", "-movflags", "+faststart", tmpPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("generate M4A fixture: %v (%s)", err, out)
+	}
+	return tmpPath
+}
+
+func TestAudioOnlyStreamKSPlayerEndsAtEOF(t *testing.T) {
+	tmpPath := audioOnlyFixture(t, "0.75")
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if err := p.Open(OpenRequest{
+		URL:      tmpPath,
+		Engine:   "ksplayer",
+		AutoPlay: true,
+		Volume:   0,
+		Muted:    true,
+	}); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	var snap PlayerSnapshot
+	waitFor(t, 8*time.Second, "KSPlayer audio EOF", func() bool {
+		snap = p.Snapshot()
+		return snap.State == "ended" || snap.State == "failed"
+	})
+	if snap.State != "ended" || snap.ActiveEngine != "ksplayer" {
+		t.Fatalf("expected KSPlayer to end at EOF, got state %q, engine %q, error %q", snap.State, snap.ActiveEngine, snap.Error)
+	}
+	if math.Abs(snap.DurationSec-0.75) > 0.01 {
+		t.Errorf("duration = %.3fs, want 0.75s", snap.DurationSec)
 	}
 }
 
@@ -653,7 +785,7 @@ func waitState(t *testing.T, events <-chan playerEvent, p Player, want string, t
 }
 
 // waitFor polls cond until it holds or timeout passes.
-func waitFor(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+func waitFor(t testing.TB, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {

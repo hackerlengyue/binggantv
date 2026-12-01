@@ -30,6 +30,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/source"
+	"binggantv/internal/winproc"
 )
 
 // ASRModelStatus mirrors APTV's ASRModelState.ModelStatus five states so the
@@ -957,15 +958,7 @@ func DeleteASRModelIn(spec ASRModelSpec, modelDir string) error {
 		targets = append(targets, p)
 	}
 
-	verPrefix := model.directory + ".v"
 	ptrPath := filepath.Join(cleanBase, model.directory+".active")
-	if b, err := os.ReadFile(ptrPath); err == nil {
-		activeName := strings.TrimSpace(string(b))
-		if activeName != "" && !strings.ContainsAny(activeName, `/\`+"\x00") &&
-			(activeName == model.directory || strings.HasPrefix(activeName, verPrefix)) {
-			addTarget(filepath.Join(cleanBase, activeName))
-		}
-	}
 	if isSafeChildPath(cleanBase, ptrPath) {
 		if err := os.Remove(ptrPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			asrDirMu.Unlock()
@@ -975,9 +968,12 @@ func DeleteASRModelIn(spec ASRModelSpec, modelDir string) error {
 
 	addTarget(filepath.Join(cleanBase, model.directory))
 	addTarget(filepath.Join(cleanBase, model.id))
+	if aliasPointer := filepath.Join(cleanBase, model.id+".active"); isRegularFileLstat(aliasPointer) {
+		addTarget(aliasPointer)
+	}
 	if entries, err := os.ReadDir(cleanBase); err == nil {
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), verPrefix) {
+			if entry.IsDir() && (asrVersionName(entry.Name(), model.directory) || asrVersionName(entry.Name(), model.id)) {
 				addTarget(filepath.Join(cleanBase, entry.Name()))
 			}
 		}
@@ -1275,6 +1271,7 @@ func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine)
 		// An empty final closes the open utterance. Without this the next
 		// utterance would keep reusing the abandoned partial's caption ID.
 		s.partial = 0
+		s.stabilizer.Reset()
 		return nil
 	}
 
@@ -1556,17 +1553,13 @@ func readASRCompleteSizes(dir string) map[string]int64 {
 	return sizes
 }
 
-func markerMatchesSize(sizes map[string]int64, fileName string, size int64) bool {
-	return size > 0 && sizes[fileName] == size
-}
-
 func weightFileMatches(sizes map[string]int64, path string) bool {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
 		return false
 	}
-	if markerMatchesSize(sizes, filepath.Base(path), info.Size()) {
-		return true
+	if recorded, ok := sizes[filepath.Base(path)]; ok {
+		return info.Size() == recorded
 	}
 	return info.Size() >= minVerifiedModelWeightBytes
 }
@@ -1594,31 +1587,42 @@ func writeASRCompleteMarker(modelDir string) error {
 	return os.WriteFile(filepath.Join(modelDir, asrCompleteMarker), []byte(b.String()), 0o644)
 }
 
+// Published versions use the model directory name followed by .v and a numeric timestamp.
+func asrVersionName(name, id string) bool {
+	suffix, ok := strings.CutPrefix(name, id+".v")
+	if !ok {
+		return false
+	}
+	_, err := strconv.ParseUint(suffix, 10, 64)
+	return err == nil
+}
+
+func (m asrModel) readInstallDir(root, name string) (string, []os.DirEntry, error) {
+	if data, err := os.ReadFile(filepath.Join(root, name+".active")); err == nil {
+		active := strings.TrimSpace(string(data))
+		if active != "" && active != "." && active != ".." && !strings.ContainsAny(active, `/\`) &&
+			(name != m.id || active == name || asrVersionName(active, name)) {
+			path := filepath.Join(root, active)
+			if entries, err := os.ReadDir(path); err == nil {
+				return path, entries, nil
+			}
+		}
+	}
+	path := filepath.Join(root, name)
+	entries, err := os.ReadDir(path)
+	return path, entries, err
+}
+
 func (m asrModel) sherpaFiles(dir string) (string, []string, error) {
 	if dir == "" {
 		return "", nil, fmt.Errorf("%w: set the ASR model directory", ErrASRModelDirMissing)
 	}
-	var path string
-	var entries []os.DirEntry
-	var err error
-	if activeBytes, rErr := os.ReadFile(filepath.Join(dir, m.directory+".active")); rErr == nil {
-		if activeName := strings.TrimSpace(string(activeBytes)); activeName != "" && !strings.ContainsAny(activeName, `/\`) && activeName != "." && activeName != ".." {
-			cand := filepath.Join(dir, activeName)
-			if e, eErr := os.ReadDir(cand); eErr == nil {
-				path, entries = cand, e
-			}
-		}
+	path, entries, err := m.readInstallDir(dir, m.directory)
+	if errors.Is(err, os.ErrNotExist) {
+		path, entries, err = m.readInstallDir(dir, m.id)
 	}
-	if path == "" {
-		path = filepath.Join(dir, m.directory)
-		entries, err = os.ReadDir(path)
-		if errors.Is(err, os.ErrNotExist) {
-			path = filepath.Join(dir, m.id)
-			entries, err = os.ReadDir(path)
-		}
-		if err != nil {
-			return "", nil, fmt.Errorf("%w: cannot read model directory %q: %w", ErrASRModelDirMissing, path, err)
-		}
+	if err != nil {
+		return "", nil, fmt.Errorf("%w: cannot read model directory %q: %w", ErrASRModelDirMissing, path, err)
 	}
 	tokens := filepath.Join(path, "tokens.txt")
 	if !regularModelFile(tokens) {
@@ -1693,7 +1697,7 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("create ASR workspace: %w", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = winproc.RetrySharingViolation(func() error { return os.RemoveAll(dir) }) }()
 
 	trimmedURL := strings.TrimSpace(s.config.StreamURL)
 	isLocal := isLocalASRInput(s.config.StreamURL)
@@ -1873,13 +1877,24 @@ type tailBuffer struct {
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 || t.limit <= 0 {
+		return n, nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	if extra := len(t.buf) - t.limit; extra > 0 {
+	if t.buf == nil {
+		t.buf = make([]byte, 0, t.limit)
+	}
+	if n >= t.limit {
+		t.buf = append(t.buf[:0], p[n-t.limit:]...)
+		return n, nil
+	}
+	if extra := len(t.buf) + n - t.limit; extra > 0 {
 		t.buf = t.buf[:copy(t.buf, t.buf[extra:])]
 	}
-	return len(p), nil
+	t.buf = append(t.buf, p...)
+	return n, nil
 }
 
 func (t *tailBuffer) String() string {
@@ -2298,80 +2313,8 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	// Enforce maxArchiveBytes across ALL decompressed bytes (including headers, regular files,
 	// skipped TAR payloads, and post-TAR trailing blocks).
 	countedBZR := &limitedDecompressReader{r: bzr, limit: maxArchiveBytes}
-	tr := tar.NewReader(countedBZR)
-	var written int64
-	archiveEntries := 0
-	dirs := make(map[string]struct{})
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", fmt.Errorf("解压模型归档失败：%w", err)
-		}
-		// Refuse an over-limit entry before it can create a file or directory.
-		archiveEntries++
-		if archiveEntries > maxASRArchiveEntries {
-			return "", fmt.Errorf("模型归档条目过多（上限 %d）", maxASRArchiveEntries)
-		}
-		// Only plain files and directories may appear. tar.Reader hides PAX and
-		// GNU long-name meta records itself, so anything else that surfaces here
-		// — a symlink, hardlink, FIFO, device node or an unknown vendor type —
-		// is rejected explicitly rather than silently skipped, which is what let
-		// a hostile archive pass validation with a payload it never extracted.
-		if !asrArchiveTypeAllowed(hdr.Typeflag) {
-			return "", fmt.Errorf("模型归档包含不支持的文件类型 %q：%s", hdr.Typeflag, hdr.Name)
-		}
-		for key := range hdr.PAXRecords {
-			if strings.HasPrefix(key, "GNU.sparse.") {
-				return "", fmt.Errorf("模型归档包含不支持的稀疏文件：%s", hdr.Name)
-			}
-		}
-		kind := hdr.Typeflag
-		if kind != tar.TypeReg && kind != tar.TypeRegA && kind != tar.TypeDir {
-			continue // TAR metadata has no destination on disk.
-		}
-		if !validASRArchivePath(hdr.Name) {
-			return "", errors.New("模型归档包含非法路径")
-		}
-		relative := path.Clean(hdr.Name)
-		dest := filepath.Join(stageDir, filepath.FromSlash(relative))
-		switch kind {
-		case tar.TypeDir:
-			if err := countASRStageDirs(dirs, relative); err != nil {
-				return "", err
-			}
-			if err := os.MkdirAll(dest, 0o755); err != nil {
-				return "", err
-			}
-		case tar.TypeReg, tar.TypeRegA:
-			if relative == "." {
-				return "", errors.New("模型归档包含非法路径")
-			}
-			if err := countASRStageDirs(dirs, path.Dir(relative)); err != nil {
-				return "", err
-			}
-			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				return "", err
-			}
-			f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-			if err != nil {
-				return "", err
-			}
-			n, cpErr := io.Copy(f, io.LimitReader(tr, maxArchiveBytes-written))
-			closeErr := f.Close()
-			written += n
-			if cpErr != nil {
-				return "", cpErr
-			}
-			if closeErr != nil {
-				return "", closeErr
-			}
-			if n != hdr.Size {
-				return "", errors.New("模型归档内容不完整或超出大小限制")
-			}
-		}
+	if err := extractASRTar(countedBZR, stageDir, maxArchiveBytes); err != nil {
+		return "", err
 	}
 	// Drain the underlying bzip2 stream through countedBZR past TAR's zero-block EOF marker
 	// so truncated, CRC-corrupt, or oversized streams are always rejected before activation.
@@ -2409,6 +2352,88 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	finished.Status = ASRStatusInstalled
 	report(finished)
 	return targetDir, nil
+}
+
+// extractASRTar writes each regular file once into a private staging directory.
+// The caller bounds the entire decompressed stream, including trailing data.
+func extractASRTar(src io.Reader, stageDir string, maxArchiveBytes int64) error {
+	tr := tar.NewReader(src)
+	var written int64
+	archiveEntries := 0
+	dirs := make(map[string]struct{})
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("解压模型归档失败：%w", err)
+		}
+		// Refuse an over-limit entry before it can create a file or directory.
+		archiveEntries++
+		if archiveEntries > maxASRArchiveEntries {
+			return fmt.Errorf("模型归档条目过多（上限 %d）", maxASRArchiveEntries)
+		}
+		// Only plain files and directories may appear. tar.Reader hides PAX and
+		// GNU long-name meta records itself, so anything else that surfaces here
+		// — a symlink, hardlink, FIFO, device node or an unknown vendor type —
+		// is rejected explicitly rather than silently skipped, which is what let
+		// a hostile archive pass validation with a payload it never extracted.
+		if !asrArchiveTypeAllowed(hdr.Typeflag) {
+			return fmt.Errorf("模型归档包含不支持的文件类型 %q：%s", hdr.Typeflag, hdr.Name)
+		}
+		for key := range hdr.PAXRecords {
+			if strings.HasPrefix(key, "GNU.sparse.") {
+				return fmt.Errorf("模型归档包含不支持的稀疏文件：%s", hdr.Name)
+			}
+		}
+		kind := hdr.Typeflag
+		if kind != tar.TypeReg && kind != tar.TypeRegA && kind != tar.TypeDir {
+			continue // TAR metadata has no destination on disk.
+		}
+		name, ok := asrArchivePath(hdr.Name)
+		if !ok {
+			return errors.New("模型归档包含非法路径")
+		}
+		relative := path.Clean(name)
+		dest := filepath.Join(stageDir, filepath.FromSlash(relative))
+		switch kind {
+		case tar.TypeDir:
+			if err := countASRStageDirs(dirs, relative); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if relative == "." {
+				return errors.New("模型归档包含非法路径")
+			}
+			if err := countASRStageDirs(dirs, path.Dir(relative)); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+			if err != nil {
+				return err
+			}
+			n, cpErr := io.Copy(f, io.LimitReader(tr, maxArchiveBytes-written))
+			closeErr := f.Close()
+			written += n
+			if cpErr != nil {
+				return cpErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if n != hdr.Size {
+				return errors.New("模型归档内容不完整或超出大小限制")
+			}
+		}
+	}
+	return nil
 }
 
 // finalizeASRStage nests flat punctuation archives, records verified file
@@ -2456,6 +2481,14 @@ func finalizeASRStage(stageDir, specID string) ([]os.DirEntry, error) {
 		if strings.EqualFold(m.id, specID) {
 			if _, _, vErr := m.sherpaFiles(stageDir); vErr != nil {
 				return nil, fmt.Errorf("模型归档缺少必要文件：%w", vErr)
+			}
+			// Normalize accepted short-ID archives before publishing. Both
+			// spellings must update the same active pointer on reinstall.
+			if stagedEntries[0].Name() == m.id && m.directory != m.id {
+				if err := os.Rename(filepath.Join(stageDir, m.id), filepath.Join(stageDir, m.directory)); err != nil {
+					return nil, err
+				}
+				return os.ReadDir(stageDir)
 			}
 			validated = true
 			break
@@ -2523,7 +2556,7 @@ func flatASRWhisperNames(id string) []string {
 }
 
 func asrStageNameAllowed(name string) bool {
-	if !validASRArchivePath(name) || strings.ContainsRune(name, '/') || strings.HasPrefix(name, ".") {
+	if _, ok := asrArchivePath(name); !ok || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
 		return false
 	}
 	lower := strings.ToLower(name)
@@ -2578,7 +2611,7 @@ func publishASRStage(targetDir, stageDir string, entries []os.DirEntry) error {
 		dst := filepath.Join(targetDir, entry.Name())
 		if !entry.IsDir() {
 			// Whisper resolves its weight by filename and never reads an .active pointer.
-			if err := os.Rename(src, dst); err != nil {
+			if err := winproc.RetrySharingViolation(func() error { return os.Rename(src, dst) }); err != nil {
 				return fmt.Errorf("安装模型失败：%w", err)
 			}
 			continue
@@ -2619,7 +2652,7 @@ func publishASRStage(targetDir, stageDir string, entries []os.DirEntry) error {
 				return fmt.Errorf("写入模型指针失败：%w", err)
 			}
 		}
-		if mvErr := os.Rename(tmpPtr, ptrPath); mvErr != nil {
+		if mvErr := winproc.RetrySharingViolation(func() error { return os.Rename(tmpPtr, ptrPath) }); mvErr != nil {
 			_ = os.Remove(tmpPtr)
 			_ = os.RemoveAll(verPath)
 			return fmt.Errorf("切换模型版本失败：%w", mvErr)
@@ -2633,11 +2666,10 @@ func publishASRStage(targetDir, stageDir string, entries []os.DirEntry) error {
 		}
 		cleanVerPath := canonicalPath(verPath)
 		cleanKeepPrev := canonicalPath(keepPrev)
-		verPrefix := entry.Name() + ".v"
 		if siblings, rErr := os.ReadDir(targetDir); rErr == nil {
 			for _, sib := range siblings {
 				name := sib.Name()
-				if name != entry.Name() && !strings.HasPrefix(name, verPrefix) {
+				if !sib.IsDir() || (name != entry.Name() && !asrVersionName(name, entry.Name())) {
 					continue
 				}
 				cand := canonicalPath(filepath.Join(targetDir, name))
@@ -2812,7 +2844,7 @@ func downloadASRModelFile(ctx context.Context, client *http.Client, stageDir str
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return 0, fmt.Errorf("下载模型文件 %s 失败：HTTP %d", name, resp.StatusCode)
 	}
-	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return 0, err
 	}
@@ -2932,8 +2964,8 @@ func asrFileFallback(index, count int) (start, end float64) {
 // cleanASRDownloadPath validates a slash-separated model-relative path so a
 // manifest can never escape the staging directory.
 func cleanASRDownloadPath(path string) (string, bool) {
-	path = strings.TrimSpace(filepath.ToSlash(path))
-	if !validASRArchivePath(path) {
+	path, ok := asrArchivePath(path)
+	if !ok {
 		return "", false
 	}
 	for _, part := range strings.Split(path, "/") {
@@ -2944,21 +2976,22 @@ func cleanASRDownloadPath(path string) (string, bool) {
 	return path, true
 }
 
-// validASRArchivePath accepts TAR's optional "./" prefix and trailing slash.
+// asrArchivePath normalizes both separator styles and accepts TAR's optional "./" prefix and trailing slash.
 // It rejects Windows stream syntax and components that Win32 may normalize.
-func validASRArchivePath(name string) bool {
-	if !filepath.IsLocal(filepath.FromSlash(name)) || strings.ContainsAny(name, "\\:") {
-		return false
+func asrArchivePath(name string) (string, bool) {
+	name = strings.ReplaceAll(name, `\`, "/")
+	if !filepath.IsLocal(filepath.FromSlash(name)) || strings.ContainsAny(name, `:<>"|?*`) {
+		return "", false
 	}
 	if strings.IndexFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
-		return false
+		return "", false
 	}
 	for part := range strings.SplitSeq(name, "/") {
 		if part == ".." || (part != "." && strings.TrimRight(part, ". ") != part) {
-			return false
+			return "", false
 		}
 	}
-	return true
+	return name, true
 }
 
 func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.CancelFunc, audio io.Reader, dir string, backend localASR) error {
@@ -3222,7 +3255,7 @@ func (b localASR) transcribe(ctx context.Context, wav string) (string, error) {
 		args = append(slices.Clone(b.args), wav)
 	}
 	if outputFile != "" {
-		if err := os.Remove(outputFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := winproc.RetrySharingViolation(func() error { return os.Remove(outputFile) }); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("clear previous ASR transcript: %w", err)
 		}
 	}
@@ -3257,7 +3290,7 @@ func (b localASR) transcribe(ctx context.Context, wav string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read ASR transcript: %w", err)
 		}
-		return oneLine(string(data)), nil
+		return oneLine(DecodeCaptionBytes(data)), nil
 	}
 
 	outputs := []*limitedCommandOutput{&stdout, &stderr}

@@ -1,0 +1,309 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/model"
+	"binggantv/internal/netx"
+	"binggantv/internal/player"
+	"binggantv/internal/source"
+	"binggantv/internal/subtitle"
+)
+
+func TestDesktopAutomaticReconnectKeepsSplitAudio(t *testing.T) {
+	for _, event := range []string{"wake", "network"} {
+		t.Run(event, func(t *testing.T) {
+			a, system := newDesktopMediaPowerTestApp(t)
+			openDesktopMediaPowerTestChannel(a, true)
+			ch := model.Channel{model.KeyName: "Split", model.KeyURL: "https://example.test/split.m3u8"}
+			s := a.splitState()
+			t.Cleanup(a.closeSplitRuntime)
+			tile := newFakeNativePlayerSurface("split")
+			s.slots[0] = splitSlot{channel: &ch, nativeSurf: tile}
+			a.player.loading = true
+			a.muteMainPlayerForSplit()
+			if !s.mutedMainPlayerBySplit || !a.player.muted || splitNativeFakeMuted(tile) {
+				t.Fatal("split did not acquire audio before the interruption")
+			}
+			reqID := a.player.loadReqID
+			switch event {
+			case "wake":
+				system.suspend()
+				system.resume()
+				system.resumeTimer()
+			case "network":
+				system.network(mygo.NetworkStatus{})
+				a.enterTerminalPlaybackFailure("offline")
+				system.network(mygo.NetworkStatus{Online: true})
+			}
+			if reqID == a.player.loadReqID || !a.player.playing || !a.player.muted || !s.mutedMainPlayerBySplit || s.globalMuted || splitNativeFakeMuted(tile) {
+				t.Fatalf("after %s, main load %d -> %d, playing=%v muted=%v, split owns mute=%v muted=%v", event, reqID, a.player.loadReqID, a.player.playing, a.player.muted, s.mutedMainPlayerBySplit, s.globalMuted)
+			}
+			a.setPlayerPlaying(true)
+			if a.player.muted || !s.globalMuted {
+				t.Fatal("explicit Play did not take audio back")
+			}
+		})
+	}
+}
+
+func TestSidecarSelectionRejectsLateResults(t *testing.T) {
+	a := &app{}
+	queued := make(chan func(), 1)
+	a.dispatchFn = func(fn func()) { queued <- fn }
+	drop := func(name string) func() {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name+".srt")
+		if err := os.WriteFile(path, []byte("1\n00:00:01,000 --> 00:00:02,000\n"+name+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		loadDroppedSubtitle(a, path, a.player.loadReqID)
+		select {
+		case apply := <-queued:
+			return apply
+		case <-time.After(3 * time.Second):
+			t.Fatal("sidecar reader did not publish")
+			return nil
+		}
+	}
+	first, second := drop("first"), drop("second")
+	second()
+	first()
+	if cues := a.player.subCues; len(cues) != 1 || cues[0].Text != "second" {
+		t.Errorf("out-of-order reads selected %v, want second", cues)
+	}
+	pending := drop("pending")
+	a.player.subtitleMode = 0
+	a.stopPlayerSubtitles()
+	pending()
+	if a.player.subtitleMode != 0 || len(a.player.subCues) != 0 {
+		t.Errorf("old import re-enabled subtitles: mode=%d cues=%v", a.player.subtitleMode, a.player.subCues)
+	}
+	pending = drop("before ASR")
+	a.player.isLocalFile = true
+	a.player.subtitleMode = 2
+	a.startCurrentLiveSubtitleSession(0)
+	pending()
+	if len(a.player.subCues) != 0 {
+		t.Errorf("late sidecar displaced paused speech recognition: %v", a.player.subCues)
+	}
+}
+
+func TestBrowserCommittedPageClearsPreviousFindCount(t *testing.T) {
+	a := &app{}
+	st := a.browserState()
+	t.Cleanup(a.closeBrowserRuntime)
+	tab := st.activeTab()
+	background := a.browserNewTab(st)
+	a.browserActivateTab(st, tab.id)
+	tab.url = "https://example.test/old"
+	st.findOpen, st.findQuery = true, "example"
+	st.findActive, st.findMatches, st.findSearched = 2, 4, true
+	if !a.applyBrowserNavigation(st, background, nil, background.viewGen, background.stopGen, "https://example.test/background") || !st.findSearched {
+		t.Fatal("background navigation disturbed the active tab's search")
+	}
+	if !a.applyBrowserNavigation(st, tab, nil, tab.viewGen, tab.stopGen, "https://example.test/new") {
+		t.Fatal("current page did not commit")
+	}
+	if st.findActive != 0 || st.findMatches != 0 || st.findSearched || !st.findOpen || st.findQuery != "example" {
+		t.Fatalf("after link navigation: active=%d matches=%d searched=%v open=%v query=%q", st.findActive, st.findMatches, st.findSearched, st.findOpen, st.findQuery)
+	}
+}
+
+func TestSettingsEnableEmbeddedSubtitlesOnRelay(t *testing.T) {
+	a := &app{settings: defaultUISettings(), settingsCategoryID: "video"}
+	a.settings.language = "简体中文"
+	a.settings.defaultAspect = "16:9"
+	a.settings.subtitleSelection = "关闭"
+	a.player.sessionActive = true
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Index: 3}}}
+	view := ui.NewTester(a.settingsWindowView, 1000, 960)
+	view.Frame()
+	if err := view.Click("关闭"); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Click("自动"); err != nil {
+		t.Fatal(err)
+	}
+	if a.player.subtitleMode != 1 {
+		t.Fatal("selecting Auto in Settings did not enable embedded subtitles")
+	}
+}
+
+func TestQuickPlayRoutingEditClearsCompletedPlaylist(t *testing.T) {
+	a := &app{quickPlayURL: "https://example.test/stream", quickPlayUA: "Previous agent"}
+	a.settings.language = "English"
+	a.setQuickLinkProbe(modalLinkProbe{kind: source.SniffOutcomePlaylist, url: a.quickPlayURL})
+	view := ui.NewTester(a.quickPlayWindowView, 850, 900)
+	view.Frame()
+	if err := view.Click("User-Agent"); err != nil {
+		t.Fatalf("%v; controls=%v", err, view.Texts())
+	}
+	view.Type(" edited")
+	if a.quickPlayUA == "Previous agent" || a.quickLinkProbeView().kind == source.SniffOutcomePlaylist {
+		t.Fatalf("User-Agent=%q, previous playlist verdict=%v", a.quickPlayUA, a.quickLinkProbeView().kind)
+	}
+}
+
+func TestNativeAudioMenuUsesUILanguage(t *testing.T) {
+	a, _, _ := round70TestApp(t, player.BackendSnapshot{State: "playing", AudioTracks: []player.BackendTrack{
+		{Language: "eng", Name: "eng", Codec: "aac"}, {}, {Language: "fra", Name: "Director commentary"},
+	}})
+	a.settings.language = "English"
+	for i, want := range []string{"English · AAC", "Audio 2", "Director commentary · French"} {
+		if got := a.playerAudioTrackLabel(nil, i, "Audio"); got != want {
+			t.Errorf("track %d = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestCaptionTranslationFollowsTimedCue(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `[[["Correct","Right"]],null,"en"]`)
+	}))
+	t.Cleanup(server.Close)
+	for _, reorder := range []bool{false, true} {
+		name := "repeat"
+		if reorder {
+			name = "late embedded cue"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := &app{}
+			a.player.subtitleMode = 3
+			a.subTranslator = subtitle.NewTranslator(subtitle.TranslatorConfig{
+				Provider: subtitle.ProviderGoogle, EndpointOverride: server.URL, DisableSystemProxy: true,
+			})
+			updates := make(chan func(), 2)
+			a.dispatchFn = func(fn func()) { updates <- fn }
+			readUpdate := func() func() {
+				t.Helper()
+				select {
+				case fn := <-updates:
+					return fn
+				case <-time.After(2 * time.Second):
+					t.Fatal("the active cue did not receive a translation")
+					return nil
+				}
+			}
+			early := subtitle.Cue{Start: 0, End: time.Second, Text: "Right"}
+			late := subtitle.Cue{Start: time.Second, End: 2 * time.Second, Text: "Right"}
+			pos := late.Start
+			a.player.subCues = []subtitle.Cue{late}
+			if !reorder {
+				a.player.subCues = []subtitle.Cue{early, late}
+			}
+			view := ui.NewTester(func(c *ui.Context) {
+				a.renderPlayerSubtitleOverlay(c, pos, false)
+			}, 840, 560)
+			apply := readUpdate()
+			if reorder {
+				a.applyEmbeddedCueBatch(a.player.loadReqID, a.player.subGen, []subtitle.Cue{early})
+			}
+			apply()
+			if a.player.subCues[1].Translated != "Correct" || a.player.subCues[0].Translated != "" {
+				t.Fatalf("translation assigned to the wrong occurrence: %v", a.player.subCues)
+			}
+			pos = early.Start
+			view.Frame()
+			readUpdate()()
+			if a.player.subCues[0].Translated != "Correct" {
+				t.Fatal("repeat stayed untranslated")
+			}
+		})
+	}
+}
+
+func TestNetworkRefreshIgnoresSupersededDetection(t *testing.T) {
+	a := &app{}
+	updates := make(chan func(), 2)
+	a.dispatchFn = func(fn func()) { updates <- fn }
+	refresh := func() func() {
+		t.Helper()
+		a.refreshNetworkStatusAsync()
+		select {
+		case apply := <-updates:
+			return apply
+		case <-time.After(3 * time.Second):
+			t.Fatal("network detector did not publish")
+			return nil
+		}
+	}
+	first := refresh()
+	second := refresh()
+	first()
+	if a.netStatus != netx.StatusChecking {
+		t.Errorf("older network result replaced the current check: %q", a.netStatus)
+	}
+	second()
+	if a.netStatus == netx.StatusChecking || a.netStatus == "" {
+		t.Errorf("current network check was discarded: %q", a.netStatus)
+	}
+}
+
+func TestNativeAudioHandoverHonorsExplicitOrdinal(t *testing.T) {
+	t.Run("rapid selections", func(t *testing.T) {
+		initial := player.BackendSnapshot{State: "playing", AudioTracks: []player.BackendTrack{{ID: 11, Selected: true}, {ID: 12}}}
+		a, surf, _ := round70TestApp(t, initial)
+		a.selectPlayerAudioTrack(1)
+		a.selectPlayerAudioTrack(0)
+		if got := audioTracksTestSnapshot(surf).audioTrack; got != 11 {
+			t.Errorf("last selection sent track %d, want 11", got)
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		idx     int
+		delayed bool
+	}{{"first track", 0, false}, {"late list", 1, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			initial := player.BackendSnapshot{State: "playing", ActiveEngine: "ksplayer", AudioTracks: []player.BackendTrack{{ID: 11}, {ID: 12}}}
+			a, surf, req := round70TestApp(t, initial)
+			a.player.audioTrackExplicit = true
+			a.player.audioTrackIdx = tc.idx
+			next := player.BackendSnapshot{State: "ready", ActiveEngine: "avplayer", DurationSec: 3600}
+			if tc.delayed {
+				a.applyNativeSnapshot(surf, req, next)
+			}
+			next.AudioTracks = []player.BackendTrack{{ID: 41}, {ID: 53}}
+			next.AudioTracks[1-tc.idx].Selected = true
+			a.applyNativeSnapshot(surf, req, next)
+			if got := audioTracksTestSnapshot(surf).audioTrack; got != next.AudioTracks[tc.idx].ID {
+				t.Fatalf("engine received track %d, want replacement engine ID %d for explicit ordinal %d", got, next.AudioTracks[tc.idx].ID, tc.idx)
+			}
+		})
+	}
+}
+
+func TestNativePiPTransportControlsFiniteCaptionCapture(t *testing.T) {
+	playing := player.BackendSnapshot{State: "playing", PositionSec: 12, DurationSec: 120, PiPActive: true}
+	a, surf, req := round70TestApp(t, playing)
+	a.player.channel = model.Channel{model.KeyURL: "https://example.test/video.mp4"}
+	a.player.playing = true
+	a.player.subtitleMode = 2
+	a.settings.asrModelName = "未选择"
+	a.dispatchFn = func(fn func()) { fn() }
+	old := subtitle.NewLiveASRSession(subtitle.LiveASRConfig{}, nil)
+	a.player.subSession = old
+	a.player.subSessionFinite = true
+	cancelled := false
+	a.player.subASRCancel = func() { cancelled = true }
+	paused := playing
+	paused.State = "paused"
+	a.applyNativeSnapshot(surf, req, paused)
+	if !cancelled || a.player.subSession != nil || a.player.playing {
+		t.Errorf("PiP Pause left capture attached=%v cancelled=%v playing=%v", a.player.subSession != nil, cancelled, a.player.playing)
+	}
+	a.applyNativeSnapshot(surf, req, playing)
+	if !a.player.playing || a.player.subSession == nil || a.player.subSession == old || !a.player.subSessionFinite {
+		t.Errorf("PiP Play did not create a new finite caption session: playing=%v fresh=%v", a.player.playing, a.player.subSession != nil && a.player.subSession != old)
+	}
+}

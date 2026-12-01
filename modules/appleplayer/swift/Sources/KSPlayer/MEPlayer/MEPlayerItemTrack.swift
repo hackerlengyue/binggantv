@@ -22,7 +22,7 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
 }
 
 class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomStringConvertible {
-    private var _seekTime = 0.0
+    fileprivate var _seekTime = 0.0
     var seekTime: TimeInterval {
         get { stateLock.withLock { _seekTime } }
         set { stateLock.withLock { _seekTime = newValue } }
@@ -109,9 +109,14 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             return _isEndOfFile
         }
         set {
-            stateLock.lock()
-            _isEndOfFile = newValue
-            stateLock.unlock()
+            stateLock.withLock {
+                _isEndOfFile = newValue
+                // Synchronous tracks have no worker to finish after demux EOF.
+                if newValue, _state == .decoding || _state == .flush {
+                    _state = .finished
+                    _seekTime = 0
+                }
+            }
         }
     }
     var packetCount: Int { 0 }
@@ -180,8 +185,8 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         }
     }
 
-    func getOutputRender(where predicate: ((Frame, Int) -> Bool)?) -> Frame? {
-        let outputFecthRender = outputRenderQueue.pop(where: predicate)
+    func getOutputRender(where predicate: (Frame, Int) -> Bool = { _, _ in true }) -> Frame? {
+        let outputFecthRender = outputRenderQueue.pop(waitWhile: { false }, where: predicate)
         if outputFecthRender == nil {
             if state == .finished, frameCount == 0 {
                 delegate?.codecDidFinished(track: self)
@@ -198,7 +203,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     fileprivate func shutdownDecoders() {
         decoderLock.lock()
         defer { decoderLock.unlock() }
-        let decoders = Array(decoderMap.values)
+        let decoders = decoderMap.values
         decoderMap.removeAll()
         decoders.forEach { $0.shutdown() }
     }
@@ -304,7 +309,13 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     private func decodePacket(_ packet: Packet) {
         guard state == .decoding else { return }
         let trackID = packet.assetTrack.trackID
-        let decoder = decoderMap.value(for: trackID, default: makeDecode(assetTrack: packet.assetTrack))
+        var decoder = decoderMap.value(for: trackID, default: makeDecode(assetTrack: packet.assetTrack))
+        if let fixedFormat = decoder as? VideoToolboxDecode, fixedFormat.retireIfFormatChanged(packet: packet) {
+            // Let libavcodec track the active parameter-set IDs and reconfigure
+            // VideoToolbox. Feed it the packet that introduced the change.
+            decoder = FFmpegDecode(assetTrack: packet.assetTrack, options: options)
+            decoderMap[trackID] = decoder
+        }
         let nominalFrameRate = packet.assetTrack.nominalFrameRate
 //        var startTime = CACurrentMediaTime()
         let completion: (Result<MEFrame, Error>, () -> Bool) -> Void = { [weak self] result, isCurrent in
@@ -396,11 +407,12 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     override var isEndOfFile: Bool {
         get { super.isEndOfFile }
         set {
-            super.isEndOfFile = newValue
+            let queue = stateLock.withLock {
+                _isEndOfFile = newValue
+                return _packetQueue
+            }
             if newValue {
-                // Wake a decodeThread sleeping in packetQueue.pop(wait: true)
-                // so it observes EOF and transitions to `.finished`.
-                packetQueue.wake()
+                queue.wake()
             }
         }
     }
@@ -504,19 +516,24 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 transition(from: .flush, to: .decoding)
                 decoderLock.unlock()
             case .decoding:
-                if isEndOfFile, packetQueue.count == 0 {
-                    transition(to: .finished)
-                } else {
-                    guard let packet = packetQueue.pop(wait: true), state != .flush, state != .closed else {
-                        continue
-                    }
-                    autoreleasepool {
-                        decoderLock.lock()
-                        if state == .decoding {
-                            doDecode(packet: packet)
+                let queue = packetQueue
+                guard let packet = queue.pop(waitWhile: {
+                    stateLock.withLock { _state == .decoding && !_isEndOfFile && _packetQueue === queue }
+                }) else {
+                    stateLock.withLock {
+                        if _state == .decoding, _isEndOfFile, _packetQueue === queue, queue.count == 0 {
+                            _state = .finished
+                            _seekTime = 0
                         }
-                        decoderLock.unlock()
                     }
+                    continue
+                }
+                autoreleasepool {
+                    decoderLock.lock()
+                    if stateLock.withLock({ _state == .decoding && _packetQueue === queue }) {
+                        doDecode(packet: packet)
+                    }
+                    decoderLock.unlock()
                 }
             }
         }

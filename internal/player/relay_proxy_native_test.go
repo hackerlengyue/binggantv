@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -417,20 +418,35 @@ func TestNativeProxySessionRoutesThroughCustomProxy(t *testing.T) {
 	}
 }
 
-func TestNativeProxySessionNeverSpawnsFFmpegOrProbes(t *testing.T) {
-	tmp := t.TempDir()
-	writeTrap := func(name, marker string) string {
-		path := filepath.Join(tmp, name)
-		script := "#!/bin/sh\ntouch \"" + marker + "\"\n"
-		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-			t.Fatalf("write fake %s: %v", name, err)
+// FFmpeg and FFprobe supply their own flags, so handle their invocations
+// before the testing package parses the command line.
+func TestMain(m *testing.M) {
+	if marker := os.Getenv("KANKAN_PLAYER_TEST_TOOL_MARKER"); marker != "" {
+		if err := os.WriteFile(marker, []byte(strings.Join(os.Args[1:], "\n")), 0o600); err != nil {
+			panic(err)
 		}
-		return path
+		os.Exit(0)
 	}
-	ffmpegMarker := filepath.Join(tmp, "ffmpeg-ran")
-	ffprobeMarker := filepath.Join(tmp, "ffprobe-ran")
-	ffmpegPath := writeTrap("ffmpeg", ffmpegMarker)
-	ffprobePath := writeTrap("ffprobe", ffprobeMarker)
+	os.Exit(m.Run())
+}
+
+func TestNativeProxySessionNeverSpawnsFFmpegOrProbes(t *testing.T) {
+	tool, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "media-tool-ran")
+	t.Setenv("KANKAN_PLAYER_TEST_TOOL_MARKER", marker)
+	if FindFFmpeg(tool) != tool || FindFFprobe(tool) != tool {
+		t.Fatalf("media tool override was not selected: %q", tool)
+	}
+	// Prove an actual child launch records the marker on this filesystem.
+	if err := exec.CommandContext(t.Context(), tool, "-version").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
 
 	payload := bytes.Repeat([]byte{0x47, 0x1f, 0xff, 0x10}, 47)
 	var hits atomic.Int32
@@ -446,8 +462,8 @@ func TestNativeProxySessionNeverSpawnsFFmpegOrProbes(t *testing.T) {
 
 	sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
 		URL:                origin.URL + "/live.ts",
-		FFmpegPath:         ffmpegPath,
-		FFprobePath:        ffprobePath,
+		FFmpegPath:         tool,
+		FFprobePath:        tool,
 		DisableSystemProxy: true,
 		HTTPClient:         origin.Client(),
 	})
@@ -458,16 +474,12 @@ func TestNativeProxySessionNeverSpawnsFFmpegOrProbes(t *testing.T) {
 
 	assertUnspawned := func(when string) {
 		t.Helper()
-		for name, marker := range map[string]string{"ffmpeg": ffmpegMarker, "ffprobe": ffprobeMarker} {
-			if _, err := os.Stat(marker); err == nil {
-				t.Fatalf("%s ran %s during %s", name, marker, when)
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("stat %s marker: %v", name, err)
-			}
+		if args, err := os.ReadFile(marker); err == nil {
+			t.Fatalf("media tool ran during %s with arguments %q", when, args)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
 		}
 	}
-	assertUnspawned("startup")
-	time.Sleep(50 * time.Millisecond)
 	assertUnspawned("startup")
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("startup probed upstream %d time(s)", n)
@@ -480,7 +492,8 @@ func TestNativeProxySessionNeverSpawnsFFmpegOrProbes(t *testing.T) {
 	if !bytes.Equal(body, payload) {
 		t.Fatal("relayed body differs from upstream")
 	}
-	assertUnspawned("playback")
+	sess.Stop()
+	assertUnspawned("playback or shutdown")
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("upstream hits = %d, want exactly 1", n)
 	}

@@ -186,7 +186,16 @@ var virtualLANPrefixes = []string{
 // vendor prefix or suffix precedes them. A Windows Hyper-V / WSL switch is named
 // "vEthernet (WSL)" or "vEthernet (Default Switch)", both of which contain a
 // primary LAN name and must not be preferred over the physical adapter.
-var virtualLANNames = []string{"hyper-v", "vethernet", "wsl", "zerotier", "hamachi", "radmin"}
+var virtualLANNames = []string{
+	"hyper-v", "vethernet", "wsl", "zerotier", "hamachi", "radmin",
+	"vmware", "virtualbox", "wireguard", "wintun", "openvpn", "tap-windows", "docker",
+}
+
+// IsVirtualLANInterface identifies common host-only switches, tunnels and
+// container bridges when choosing interfaces for a LAN service.
+func IsVirtualLANInterface(name string) bool {
+	return hasAnyPrefix(name, virtualLANPrefixes) || hasAnySubstring(name, virtualLANNames)
+}
 
 // selectLocalLANIPv4 picks the best IPv4 address to advertise on the LAN and
 // returns "127.0.0.1" when no candidate qualifies.
@@ -248,8 +257,7 @@ func lanCandidateIPv4(candidate lanCandidate) (netip.Addr, bool) {
 
 // lanCandidateRank maps a valid candidate to its preference rank.
 func lanCandidateRank(candidate lanCandidate, addr netip.Addr) int {
-	virtual := hasAnyPrefix(candidate.Interface, virtualLANPrefixes) ||
-		hasAnySubstring(candidate.Interface, virtualLANNames)
+	virtual := IsVirtualLANInterface(candidate.Interface)
 	// A virtual adapter never ranks as physical: Hyper-V's "vEthernet (WSL)"
 	// switch carries a primary LAN name inside it but is not the household NIC.
 	primary := !virtual && (hasAnyPrefix(candidate.Interface, primaryLANPrefixes) ||

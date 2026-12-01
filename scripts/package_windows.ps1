@@ -138,6 +138,7 @@ function Get-PeMachine([string]$FilePath) {
     try {
         if ($stream.Length -lt 0x40) { return $null }
         $reader = New-Object System.IO.BinaryReader($stream)
+        if ($reader.ReadUInt16() -ne 0x5A4D) { return $null } # "MZ"
         $stream.Position = 0x3C
         $eLfanew = $reader.ReadUInt32()
         if ($eLfanew -lt 0x40 -or ($eLfanew + 6) -gt $stream.Length) { return $null }
@@ -171,11 +172,21 @@ if (-not $Version) {
 $DisplayName = if ($manifest.name) { [string]$manifest.name } else { '饼干TV' }
 $BundleId = if ($manifest.identifier) { [string]$manifest.identifier } else { 'com.example.binggantv' }
 $UrlSchemes = if ($manifest.urlSchemes) { @($manifest.urlSchemes) -join ',' } else { 'aptv,binggantv,kankan' }
-$fileExtensions = @()
+$extensionNames = [ordered]@{}
 foreach ($association in @($manifest.fileAssociations)) {
-    if ($association -and $association.ext) { $fileExtensions += @($association.ext) }
+    if ($association -and $association.ext) {
+        foreach ($rawExt in @($association.ext)) {
+            $normExt = ([string]$rawExt).Trim().TrimStart('.').ToLowerInvariant()
+            if ($normExt -notmatch '\A[a-z0-9]+\z') {
+                throw "Invalid file extension in mygo.json: $rawExt"
+            }
+            if (-not $extensionNames.Contains($normExt)) {
+                $extensionNames[$normExt] = [string]$association.name
+            }
+        }
+    }
 }
-$FileExtensions = if ($fileExtensions.Count -gt 0) { $fileExtensions -join ',' } else { 'm3u,m3u8,txt,mp4,m4v,mkv,mov,ts,flv,webm,avi' }
+$FileExtensions = $extensionNames.Keys -join ','
 
 # The build tags mirror `mygo build`, as package_macos.sh does on its fallback
 # path: mygo_nodownload takes the downloader out of a release binary and
@@ -214,17 +225,28 @@ function New-GoBuildLdflags {
 
 $Ldflags = New-GoBuildLdflags
 
-$numericVersion = ($Version -split '-')[0]
-if ($numericVersion -notmatch '^\d+(\.\d+){0,3}$') {
-    $numericVersion = '0.1.0'
+# ProductVersion compares only the first three numeric components. Keep release
+# suffixes in the ZIP/MSI filenames and the executable's own version.
+if ($Version -notmatch '\A[0-9A-Za-z._+-]{1,32}\z') {
+    throw "Invalid artifact version: use 1-32 letters, digits, dots, underscores, plus signs or hyphens."
 }
-$versionParts = $numericVersion.Split('.')
-while ($versionParts.Count -lt 3) {
-    $versionParts += '0'
+$MsiVersion = $null
+$numericVersion = ($Version -split '[-+]', 2)[0]
+if ($numericVersion -match '\A[0-9]+(?:\.[0-9]+){0,3}\z') {
+    $parts = @($numericVersion.Split('.')) + @('0', '0')
+    $parsedVersion = [version]'0.0'
+    if ([version]::TryParse(($parts[0..2] -join '.'), [ref]$parsedVersion) -and
+        $parsedVersion.Major -le 255 -and $parsedVersion.Minor -le 255 -and $parsedVersion.Build -le 65535) {
+        $MsiVersion = $parsedVersion.ToString(3)
+    }
 }
-$MsiVersion = ($versionParts[0..2] -join '.')
+$msiVersionError = "Version '$Version' has no MSI ProductVersion within 255.255.65535."
 
-$DistDir = if ($OutputDir) { $OutputDir } else { Join-Path $Root 'dist' }
+$DistDir = if ($OutputDir) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
+} else {
+    Join-Path $Root 'dist'
+}
 $BuildDir = Join-Path $Root "build\windows-$Arch"
 # The staging tree lives under build\, not dist\, so dist\ holds only the
 # artifacts meant for release (the .zip, the .msi and their checksums) and
@@ -234,40 +256,47 @@ $ExePath = Join-Path $BuildDir 'binggantv.exe'
 $GoBuildCommandLine = 'build -trimpath -tags {0} {1} -o {2} .' -f $BuildTags,
     (ConvertTo-WindowsCommandLineArgument "-ldflags=$Ldflags"),
     (ConvertTo-WindowsCommandLineArgument $ExePath)
-$WixDir = Join-Path $Root 'build\wix'
+$WixDir = Join-Path $Root "build\wix-$Arch"
 $WxsPath = Join-Path $WixDir 'binggantv.wxs'
 $ZipPath = Join-Path $DistDir "binggantv-$Version-windows-$Arch.zip"
 $MsiPath = Join-Path $DistDir "binggantv-$Version-windows-$Arch.msi"
 $WixArch = if ($Arch -eq 'amd64') { 'x64' } else { 'arm64' }
 
+# An invalid or missing payload must not leave a previous release with this name.
+if (-not $DryRun) {
+    $oldWixPdb = [System.IO.Path]::ChangeExtension($MsiPath, '.wixpdb')
+    foreach ($path in @($ZipPath, "$ZipPath.sha256", $MsiPath, "$MsiPath.sha256", $oldWixPdb)) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Remove-Item -LiteralPath $path -Force
+        }
+    }
+}
+
 # --- Bundled binaries -----------------------------------------------------
 
-if ($env:BUNDLE_FFMPEG -eq '1') {
-    if (-not $FFmpegBin) {
-        $ffmpegCommand = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
-        if ($ffmpegCommand) { $FFmpegBin = $ffmpegCommand.Source }
-    }
-    if (-not $FFprobeBin) {
-        $ffprobeCommand = Get-Command ffprobe.exe -ErrorAction SilentlyContinue
-        if ($ffprobeCommand) { $FFprobeBin = $ffprobeCommand.Source }
-    }
-}
-
-if ($FFmpegBin -and -not (Test-Path -LiteralPath $FFmpegBin)) {
+if ($FFmpegBin -and -not (Test-Path -LiteralPath $FFmpegBin -PathType Leaf)) {
     throw "FFmpegBin does not exist: $FFmpegBin"
 }
-if ($FFprobeBin -and -not (Test-Path -LiteralPath $FFprobeBin)) {
+if ($FFprobeBin -and -not (Test-Path -LiteralPath $FFprobeBin -PathType Leaf)) {
     throw "FFprobeBin does not exist: $FFprobeBin"
 }
-if (-not $FFprobeBin -and $FFmpegBin) {
-    $sibling = Join-Path (Split-Path -Parent $FFmpegBin) 'ffprobe.exe'
-    if (Test-Path -LiteralPath $sibling) { $FFprobeBin = $sibling }
-}
 if (-not $FFmpegBin -and $FFprobeBin) {
-    $sibling = Join-Path (Split-Path -Parent $FFprobeBin) 'ffmpeg.exe'
-    if (Test-Path -LiteralPath $sibling) { $FFmpegBin = $sibling }
+    $sibling = Join-Path (Get-Item -LiteralPath $FFprobeBin).DirectoryName 'ffmpeg.exe'
+    if (Test-Path -LiteralPath $sibling -PathType Leaf) { $FFmpegBin = $sibling }
+}
+if ($env:BUNDLE_FFMPEG -eq '1' -and -not $FFmpegBin) {
+    $ffmpegCommand = Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($ffmpegCommand) { $FFmpegBin = $ffmpegCommand.Source }
+}
+if (-not $FFprobeBin -and $FFmpegBin) {
+    $sibling = Join-Path (Get-Item -LiteralPath $FFmpegBin).DirectoryName 'ffprobe.exe'
+    if (Test-Path -LiteralPath $sibling -PathType Leaf) { $FFprobeBin = $sibling }
 }
 if ($env:BUNDLE_FFMPEG -eq '1') {
+    if (-not $FFprobeBin) {
+        $ffprobeCommand = Get-Command ffprobe.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ffprobeCommand) { $FFprobeBin = $ffprobeCommand.Source }
+    }
     if (-not $FFmpegBin) { throw 'BUNDLE_FFMPEG=1 but ffmpeg.exe was not found; pass -FFmpegBin.' }
     if (-not $FFprobeBin) { throw 'BUNDLE_FFMPEG=1 but ffprobe.exe was not found; pass -FFprobeBin.' }
 }
@@ -285,12 +314,16 @@ if (-not $LibmpvDll -and $env:LIBMPV_DLL) {
     $LibmpvDll = $env:LIBMPV_DLL
 }
 if (-not $LibmpvDll) {
-    $vendorLibmpv = Join-Path $Root 'vendor\libmpv-2.dll'
-    if (Test-Path -LiteralPath $vendorLibmpv) {
-        $LibmpvDll = $vendorLibmpv
+    foreach ($candidate in @(
+            (Join-Path $Root "vendor\windows-$Arch\libmpv-2.dll"),
+            (Join-Path $Root 'vendor\libmpv-2.dll'))) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $LibmpvDll = $candidate
+            break
+        }
     }
 }
-if ($LibmpvDll -and -not (Test-Path -LiteralPath $LibmpvDll)) {
+if ($LibmpvDll -and -not (Test-Path -LiteralPath $LibmpvDll -PathType Leaf)) {
     throw "libmpv DLL does not exist: $LibmpvDll"
 }
 $hasLibmpv = [bool]$LibmpvDll
@@ -336,9 +369,14 @@ if ($DryRun) {
     } else {
         Write-Host '[dry-run] libmpv-2.dll not bundled: pass -LibmpvDll or set LIBMPV_DLL to package it'
     }
+    Write-Host "[dry-run] archive contents of $StageDir -> $ZipPath (before the .msi)"
+    if (-not $MsiVersion) {
+        if ($RequireMsi) { throw $msiVersionError }
+        Write-Warning "$msiVersionError Only the portable ZIP will be built."
+        return
+    }
     Write-Host "[dry-run] write WiX v4 manifest: $WxsPath"
-    Write-Host "[dry-run] Compress-Archive -Path $StageDir\* -DestinationPath $ZipPath  (always, before the .msi)"
-    Write-Host "[dry-run] wix build -arch $WixArch -o $MsiPath $WxsPath  (skipped when wix is not installed; a failure only warns unless -RequireMsi)"
+    Write-Host "[dry-run] wix build -arch $WixArch -bindpath payload=$StageDir -pdbtype none -o $MsiPath $WxsPath  (skipped when wix is not installed; a failure only warns unless -RequireMsi)"
     Write-Host "[dry-run] write SHA256 checksums next to the .zip (and .msi when built)"
     return
 }
@@ -361,9 +399,19 @@ try {
     Write-Step "Building $AppName for windows/$Arch"
     # Pass the encoded command line directly so Windows PowerShell 5.1
     # preserves the quotes cmd/go needs inside -ldflags.
-    $goProcess = Start-Process -FilePath 'go' -ArgumentList $GoBuildCommandLine -WorkingDirectory $Root -NoNewWindow -Wait -PassThru
-    if ($goProcess.ExitCode -ne 0) {
-        throw "go exited with code $($goProcess.ExitCode)"
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = (Get-Command go -CommandType Application | Select-Object -First 1).Source
+    $startInfo.WorkingDirectory = $Root
+    $startInfo.UseShellExecute = $false
+    $startInfo.Arguments = $GoBuildCommandLine
+    $goProcess = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $goProcess.WaitForExit()
+        if ($goProcess.ExitCode -ne 0) {
+            throw "go exited with code $($goProcess.ExitCode)"
+        }
+    } finally {
+        $goProcess.Dispose()
     }
 } finally {
     foreach ($key in $previousEnv.Keys) {
@@ -402,6 +450,42 @@ if ($hasLibmpv) {
     Write-Step "Bundled libmpv: $LibmpvDll -> $StageDir\libmpv-2.dll"
 }
 
+# --- Zip ------------------------------------------------------------------
+# The portable .zip is the artifact that always builds, so it is written
+# before the .msi: a missing or failing WiX toolchain must not take the
+# portable build down with it.
+
+if (-not (Test-Path -LiteralPath $DistDir)) {
+    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+}
+Write-Step "Creating $ZipPath"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+try {
+    # Windows PowerShell can target a .NET Framework that uses backslashes in
+    # CreateFromDirectory. Write ZIP entry names with portable separators.
+    $zip = [System.IO.Compression.ZipFile]::Open($ZipPath, 'Create')
+    try {
+        foreach ($file in [System.IO.Directory]::EnumerateFiles($StageDir, '*', 'AllDirectories')) {
+            $entry = $file.Substring($StageDir.Length + 1).Replace('\', '/')
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, $entry)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Write-Sha256 $ZipPath
+} catch {
+    foreach ($path in @($ZipPath, "$ZipPath.sha256")) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+    }
+    throw
+}
+
+if (-not $MsiVersion) {
+    if ($RequireMsi) { throw $msiVersionError }
+    Write-Warning "$msiVersionError Skipping the MSI; the portable ZIP is complete."
+    return
+}
+
 # --- WiX manifest ---------------------------------------------------------
 
 $upgradeCode = '{7F1D3C2A-9B44-4E6B-8C1D-5A2F0E9D7B31}'
@@ -409,11 +493,8 @@ $guidExecutable = '{2C9A6E14-8D3F-4B7A-9E52-1F6B8C0D4A73}'
 $guidFFmpeg = '{4E8B1D62-3A75-4C9F-8B21-6D0E5F7A9C48}'
 $guidFFprobe = '{9A3F7C25-6B18-4D84-A7E3-2C5B8F1D6E90}'
 $guidShortcut = '{5D2E9B47-1C68-4A3F-8E75-B9D0A2F6C318}'
-$guidAssociations = '{8B4C1F73-5E29-4D6A-9C38-7A1F0B5E2D64}'
 $guidProtocols = '{6C3B8E51-4D27-4A9F-8B63-2E7D1C9A5F40}'
 $guidLibmpv = '{C71D4A08-2F63-4B95-8E40-9A6B3D5F1C27}'
-
-$stageXml = [System.Security.SecurityElement]::Escape($StageDir)
 
 # Every component that installs a file under the user profile must key its
 # path off HKCU, never off the file itself: with Scope="perUser" the files live
@@ -424,7 +505,7 @@ $bundledComponents = ''
 if ($hasFFmpeg) {
     $bundledComponents += @"
       <Component Id="FFmpegComponent" Guid="$guidFFmpeg">
-        <File Id="FFmpegExe" Source="$stageXml\bin\ffmpeg.exe" />
+        <File Id="FFmpegExe" Source="!(bindpath.payload)\bin\ffmpeg.exe" />
         <RegistryValue Root="HKCU" Key="Software\binggantv" Name="FFmpegExe"
                        Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -433,7 +514,7 @@ if ($hasFFmpeg) {
 if ($hasFFprobe) {
     $bundledComponents += @"
       <Component Id="FFprobeComponent" Guid="$guidFFprobe">
-        <File Id="FFprobeExe" Source="$stageXml\bin\ffprobe.exe" />
+        <File Id="FFprobeExe" Source="!(bindpath.payload)\bin\ffprobe.exe" />
         <RegistryValue Root="HKCU" Key="Software\binggantv" Name="FFprobeExe"
                        Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -458,7 +539,7 @@ $libmpvComponent = ''
 if ($hasLibmpv) {
     $libmpvComponent = @"
       <Component Id="LibmpvDllComponent" Guid="$guidLibmpv">
-        <File Id="LibmpvDll" Source="$stageXml\libmpv-2.dll" />
+        <File Id="LibmpvDll" Source="!(bindpath.payload)\libmpv-2.dll" />
         <RegistryValue Root="HKCU" Key="Software\binggantv" Name="LibmpvDll"
                        Type="integer" Value="1" KeyPath="yes" />
       </Component>
@@ -480,6 +561,28 @@ if ($hasFFmpeg -or $hasFFprobe) {
 '@
 }
 
+# Register a named Open With choice for each supported extension. Its own
+# registry value is the component key path, so uninstall preserves other apps.
+$associationComponents = foreach ($ext in $extensionNames.Keys) {
+    $description = [System.Security.SecurityElement]::Escape($extensionNames[$ext])
+    @"
+      <Component Id="Association_$ext" Guid="*">
+        <RegistryKey Root="HKCU" Key="Software\Classes\.$ext\OpenWithProgids">
+          <RegistryValue Name="binggantv.$ext" Type="string" Value="" KeyPath="yes" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.$ext">
+          <RegistryValue Type="string" Value="$description" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.$ext\DefaultIcon">
+          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.$ext\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot; &quot;%1&quot;" />
+        </RegistryKey>
+      </Component>
+"@
+}
+
 $wxs = @'
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -490,7 +593,7 @@ $wxs = @'
            Language="1033"
            Scope="perUser"
            Compressed="yes">
-    <SummaryInformation Description="饼干TV IPTV player" Manufacturer="binggantv" />
+    <SummaryInformation Codepage="936" Description="饼干TV IPTV player" Manufacturer="binggantv" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of 饼干TV is already installed."
                   AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -517,7 +620,7 @@ __BIN_FOLDER__
   <Fragment>
     <ComponentGroup Id="MainComponents" Directory="INSTALLFOLDER">
       <Component Id="MainExecutable" Guid="__GUID_EXECUTABLE__">
-        <File Id="BingganTVExe" Source="__STAGE__\binggantv.exe" />
+        <File Id="BingganTVExe" Source="!(bindpath.payload)\binggantv.exe" />
         <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
         <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
 __BIN_REMOVE_FOLDERS__
@@ -543,32 +646,7 @@ __BUNDLED_GROUP__
     </ComponentGroup>
 
     <ComponentGroup Id="RegistryComponents" Directory="INSTALLFOLDER">
-      <Component Id="FileAssociations" Guid="__GUID_ASSOCIATIONS__">
-        <RegistryKey Root="HKCU" Key="Software\Classes\.m3u">
-          <RegistryValue Type="string" Value="binggantv.m3u" KeyPath="yes" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u">
-          <RegistryValue Type="string" Value="IPTV Playlist" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u\DefaultIcon">
-          <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u\shell\open\command">
-          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\.m3u8">
-          <RegistryValue Type="string" Value="binggantv.m3u8" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u8">
-          <RegistryValue Type="string" Value="IPTV Playlist" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u8\DefaultIcon">
-          <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u8\shell\open\command">
-          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
-        </RegistryKey>
-      </Component>
+__ASSOCIATION_COMPONENTS__
 
       <Component Id="UrlProtocols" Guid="__GUID_PROTOCOLS__">
         <RegistryKey Root="HKCU" Key="Software\Classes\aptv">
@@ -576,7 +654,7 @@ __BUNDLED_GROUP__
           <RegistryValue Name="URL Protocol" Type="string" Value="" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\aptv\DefaultIcon">
-          <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
+          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\aptv\shell\open\command">
           <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
@@ -586,7 +664,7 @@ __BUNDLED_GROUP__
           <RegistryValue Name="URL Protocol" Type="string" Value="" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\binggantv\DefaultIcon">
-          <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
+          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\binggantv\shell\open\command">
           <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
@@ -596,7 +674,7 @@ __BUNDLED_GROUP__
           <RegistryValue Name="URL Protocol" Type="string" Value="" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\kankan\DefaultIcon">
-          <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
+          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\kankan\shell\open\command">
           <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
@@ -611,9 +689,8 @@ $wxs = $wxs.Replace('__VERSION__', $MsiVersion)
 $wxs = $wxs.Replace('__UPGRADE_CODE__', $upgradeCode)
 $wxs = $wxs.Replace('__GUID_EXECUTABLE__', $guidExecutable)
 $wxs = $wxs.Replace('__GUID_SHORTCUT__', $guidShortcut)
-$wxs = $wxs.Replace('__GUID_ASSOCIATIONS__', $guidAssociations)
+$wxs = $wxs.Replace('__ASSOCIATION_COMPONENTS__', ($associationComponents -join [Environment]::NewLine))
 $wxs = $wxs.Replace('__GUID_PROTOCOLS__', $guidProtocols)
-$wxs = $wxs.Replace('__STAGE__', $stageXml)
 $wxs = $wxs.Replace('__BUNDLED_GROUP__', $bundledGroup)
 $wxs = $wxs.Replace('__BUNDLED_REF__', $bundledRef)
 $wxs = $wxs.Replace('__LIBMPV_COMPONENT__', $libmpvComponent)
@@ -631,39 +708,20 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($WxsPath, $wxs, $utf8NoBom)
 Write-Step "Wrote WiX manifest: $WxsPath"
 
-# --- Zip ------------------------------------------------------------------
-# The portable .zip is the artifact that always builds, so it is written
-# before the .msi: a missing or failing WiX toolchain must not take the
-# portable build down with it.
-
-if (-not (Test-Path -LiteralPath $DistDir)) {
-    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-}
-Write-Step "Creating $ZipPath"
-Compress-Archive -Path (Join-Path $StageDir '*') -DestinationPath $ZipPath -CompressionLevel Optimal -Force
-Write-Sha256 $ZipPath
-
 # --- MSI ------------------------------------------------------------------
-
-# A previous build of this version cannot satisfy -RequireMsi.
-foreach ($path in @($MsiPath, "$MsiPath.sha256")) {
-    if (Test-Path -LiteralPath $path -PathType Leaf) {
-        Remove-Item -LiteralPath $path -Force
-    }
-}
 
 $wixCommand = Get-Command wix -ErrorAction SilentlyContinue
 if ($wixCommand) {
     Write-Step "Building MSI: $MsiPath"
     try {
-        Invoke-CommandStep 'wix' @('build', '-arch', $WixArch, '-o', $MsiPath, $WxsPath)
+        Invoke-CommandStep 'wix' @('build', '-arch', $WixArch, '-bindpath', "payload=$StageDir", '-pdbtype', 'none', '-o', $MsiPath, $WxsPath)
     } catch {
         # WiX needs its extensions, a Windows SDK and a working .NET. A
         # portable-only run treats that as a warning, since the .zip is
         # already complete, but -RequireMsi (the release workflow) must fail
         # rather than publish a release with no installer at all.
         if (Test-Path -LiteralPath $MsiPath -PathType Leaf) {
-            Remove-Item -LiteralPath $MsiPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $MsiPath -Force
         }
         if ($RequireMsi) {
             throw "-RequireMsi was set and building the .msi failed: $_"

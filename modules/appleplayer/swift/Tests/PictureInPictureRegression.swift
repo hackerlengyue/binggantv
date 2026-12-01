@@ -1,9 +1,15 @@
-// Run from modules/appleplayer/swift after building the native module.
+// Run from modules/appleplayer/swift after swift test -c debug builds the objects.
+// debug="$PWD/.build/debug"
 // maps="$PWD/.build/out/Intermediates.noindex/GeneratedModuleMaps"
-// xcrun swiftc -parse-as-library -I .build/debug -F .build/debug -L .build/debug -lAppleplayer \
+// frameworks=()
+// for f in "$debug"/*.framework; do frameworks+=(-framework "$(basename "$f" .framework)"); done
+// xcrun swiftc -swift-version 5 -parse-as-library -I "$debug" -F "$debug" -L "$debug" \
 //   -Xcc "-fmodule-map-file=$maps/FFmpegKit.modulemap" -Xcc "-fmodule-map-file=$maps/DisplayCriteria.modulemap" \
-//   -Xlinker -rpath -Xlinker "$PWD/.build/debug" Tests/PictureInPictureRegression.swift -o /tmp/kankan-pip-test
-// /tmp/kankan-pip-test /absolute/path/to/a-16x9-clip.mp4
+//   "$debug"/{Appleplayer,KSPlayer,FFmpegKit,DisplayCriteria}.o "${frameworks[@]}" \
+//   -lMoltenVK -lbz2 -lc++ -lexpat -liconv -lresolv -lxml2 -lz \
+//   -framework DiskArbitration -framework IOKit -framework Security -framework VideoToolbox \
+//   Tests/PictureInPictureRegression.swift -o .build/kankan-pip-test
+// .build/kankan-pip-test /absolute/path/to/a-16x9-clip.mp4
 // Use a clip at least 15 seconds long and run in a logged-in macOS session.
 import AppKit
 import Appleplayer
@@ -48,7 +54,8 @@ struct PictureInPictureRegression {
             try? player.close()
             window.close()
         }
-        let request = OpenRequest(url: url, engine: "ksplayer", userAgent: "", referer: "", hardwareDecode: true,
+        let request = OpenRequest(url: url, engine: "ksplayer", userAgent: "", referer: "",
+                                  preferredDPI: "", timeoutSec: 0, forceAVSync: false, hardwareDecode: true,
                                   secondOpen: false, miniBufferSec: 0.2, autoDeinterlace: false,
                                   deinterlaceDoubleRate: false, rtspOverTCP: false, audioDelayMs: 0,
                                   qualityEnhance: false, frameInterp: false, aspectMode: 0, autoPlay: true,

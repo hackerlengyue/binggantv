@@ -17,11 +17,12 @@ func init() {
 
 // applyWindowsErrorMode suppresses blocking Windows modal dialogs for missing
 // DLLs, media/file-open errors, and helper faults so failures return directly
-// to Go error handling instead of stalling desktop or headless runs.
+// to Go error handling instead of stalling desktop or headless runs. Following
+// Microsoft's SetErrorMode guidance, existing process flags are preserved.
 func applyWindowsErrorMode() {
-	proc := syscall.NewLazyDLL("kernel32.dll").NewProc("SetErrorMode")
-	if err := proc.Find(); err != nil {
-		return
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	prev, _, _ := kernel32.NewProc("GetErrorMode").Call()
+	if combined := prev | uintptr(windowsDefaultErrorMode); combined != prev {
+		_, _, _ = kernel32.NewProc("SetErrorMode").Call(combined)
 	}
-	_, _, _ = proc.Call(uintptr(windowsDefaultErrorMode))
 }

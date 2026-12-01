@@ -7,17 +7,21 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/json"
-	_ "github.com/ncruces/go-sqlite3/driver"
+	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/driver"
 
 	"binggantv/internal/model"
 )
@@ -41,16 +45,11 @@ const storeSchemaVersion = 3
 
 // Store persists configurations, favorites, and settings in pure-Go SQLite.
 type Store struct {
-	db       *sql.DB
-	path     string
-	inMemory bool
-	// favKeysCanonical reports that every favorites row's SQL key already equals its
-	// channel's canonical RecomputeKey, so ToggleFavorite can treat a primary-key miss as
-	// "not favorited" instead of scanning and decoding the whole favorites table. It is set
-	// by init: true when this database was already at storeSchemaVersion, otherwise the
-	// result of the one migration pass that just ran.
-	favKeysCanonical        bool
-	restoredLegacyFavorites atomic.Bool
+	db        *sql.DB
+	path      string
+	inMemory  bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // IsInMemory reports whether this store was opened with ":memory:".
@@ -61,6 +60,22 @@ func (s *Store) IsInMemory() bool {
 // SQLite creates sidecars itself. Restrict the containing directory before opening
 // SQLite so a new sidecar is private even before its file mode is tightened.
 func privateDBDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// A junction anywhere in a yet-to-be-created path would redirect both
+		// directory creation and the protected ACL onto another directory tree.
+		for parent := dir; filepath.Dir(parent) != parent; parent = filepath.Dir(parent) {
+			info, err := os.Lstat(parent)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				return errors.New("database directory must be a real directory")
+			}
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -162,6 +177,9 @@ func DefaultDBPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("user configuration directory must be absolute")
+	}
 	appDir := filepath.Join(dir, "kankan")
 	if err := privateDBDir(appDir); err != nil {
 		return "", err
@@ -182,6 +200,14 @@ func Open(dbPath string) (*Store, error) {
 	}
 	inMem := dbPath == ":memory:"
 	if !inMem {
+		if runtime.GOOS == "windows" {
+			// Validate the supplied components before FullPath can trim trailing
+			// spaces/dots or resolve a device alias. A plain database filename is
+			// never a named stream, device namespace or volume root.
+			if !validWindowsDatabasePath(dbPath) {
+				return nil, fmt.Errorf("invalid Windows database path %q", dbPath)
+			}
+		}
 		abs, err := filepath.Abs(dbPath)
 		if err != nil {
 			return nil, fmt.Errorf("resolve db path: %w", err)
@@ -207,7 +233,14 @@ func Open(dbPath string) (*Store, error) {
 			}
 		}
 	}
-	db, err := sql.Open("sqlite3", dbPath)
+	var configure func(*sqlite3.Conn) error
+	if !inMem {
+		// A replacement connection must inherit the same timeout, sync and temp settings.
+		configure = func(conn *sqlite3.Conn) error {
+			return conn.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;`)
+		}
+	}
+	db, err := driver.Open(dbPath, configure)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -215,7 +248,7 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	s := &Store{db: db, path: dbPath, inMemory: inMem}
-	initErr := s.init(inMem)
+	initErr := s.init()
 	var permErr error
 	if !inMem {
 		permErr = tightenDBPermissions(dbPath)
@@ -233,6 +266,11 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	s.closeOnce.Do(func() { s.closeErr = s.close() })
+	return s.closeErr
+}
+
+func (s *Store) close() error {
 	if s.inMemory {
 		return s.db.Close()
 	}
@@ -251,15 +289,7 @@ func (s *Store) Close() error {
 	return errors.Join(closeErr, tightenDBPermissions(s.path))
 }
 
-func (s *Store) init(inMemory bool) error {
-	if !inMemory {
-		// WAL keeps readers and the single writer from blocking each other; NORMAL sync is
-		// durable across app crashes (only a power loss can lose the last transaction) and
-		// avoids an fsync on every commit; MEMORY temp tables keep sorts/grouping off disk.
-		if _, err := s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;`); err != nil {
-			return fmt.Errorf("sqlite pragmas: %w", err)
-		}
-	}
+func (s *Store) init() error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS configs (
 	id TEXT PRIMARY KEY,
@@ -311,56 +341,59 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	v TEXT NOT NULL
 );
 `
-	if _, err := s.db.Exec(schema); err != nil {
+	// Schema changes, canonicalized rows and the version marker must become
+	// visible together, including when another handle opens the same database.
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(schema); err != nil {
 		return fmt.Errorf("init schema: %w", err)
 	}
 	// Extra tables are created unconditionally: CREATE TABLE IF NOT EXISTS is a catalog lookup,
 	// not a scan, and a database created by a build that predates one of them still needs it.
-	if err := s.initExtraTables(); err != nil {
+	if err := initExtraTables(tx); err != nil {
 		return err
 	}
-	userVersion, err := s.schemaVersion()
+	userVersion, err := schemaVersion(tx)
 	if err != nil {
 		return err
 	}
 	if userVersion >= storeSchemaVersion {
-		// This database already ran every migration below on an earlier launch. Rows are only
-		// ever written with canonical favorite keys, so the favorite scan in ToggleFavorite
-		// can be skipped too.
-		s.favKeysCanonical = true
-		return nil
+		return tx.Commit()
 	}
-	if err := s.ensureConfigColumns(); err != nil {
+	if err := ensureConfigColumns(tx); err != nil {
 		return err
 	}
-	if err := s.createIndexes(); err != nil {
+	if err := createIndexes(tx); err != nil {
 		return err
 	}
-	canonicalFavKeys, err := s.migrateFavoriteKeys()
+	canonical, err := migrateFavoriteKeys(tx)
 	if err != nil {
 		return err
 	}
-	if err := s.migrateCanonicalHistoryKeys(); err != nil {
+	if err := migrateCanonicalHistoryKeys(tx); err != nil {
 		return err
 	}
-	if err := s.seedConfigRevSeq(); err != nil {
+	if err := seedConfigRevSeq(tx); err != nil {
 		return err
 	}
-	s.favKeysCanonical = canonicalFavKeys
-	if canonicalFavKeys {
-		return s.setSchemaVersion(storeSchemaVersion)
+	// A collision leaves a legacy row addressable under its stored key. Keep
+	// the old version so toggles can find it and the next open retries migration.
+	if canonical {
+		if err := setSchemaVersion(tx, storeSchemaVersion); err != nil {
+			return err
+		}
 	}
-	// A collision between two different favorite payloads leaves a legacy key behind. The
-	// database is not recorded as migrated so the next Open reruns this pass (and keeps
-	// ToggleFavorite's fallback scan) rather than silently orphaning that row forever.
-	return nil
+	return tx.Commit()
 }
 
 // schemaVersion reads PRAGMA user_version, the migration state marker SQLite stores inside
 // the database file itself (no extra table, no user-visible key).
-func (s *Store) schemaVersion() (int, error) {
+func schemaVersion(tx *sql.Tx) (int, error) {
 	var version int
-	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+	if err := tx.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return 0, fmt.Errorf("read schema version: %w", err)
 	}
 	return version, nil
@@ -368,8 +401,8 @@ func (s *Store) schemaVersion() (int, error) {
 
 // setSchemaVersion records that every migration up to version has completed. PRAGMA does not
 // accept bound parameters, so the version is formatted from an integer constant.
-func (s *Store) setSchemaVersion(version int) error {
-	if _, err := s.db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
+func setSchemaVersion(tx *sql.Tx, version int) error {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
 		return fmt.Errorf("record schema version: %w", err)
 	}
 	return nil
@@ -378,14 +411,14 @@ func (s *Store) setSchemaVersion(version int) error {
 // createIndexes adds the lookup/order indexes used by the hot list, history, resume and
 // bookmark queries. They are created after the tables exist so both fresh and upgraded
 // databases get them; CREATE INDEX IF NOT EXISTS makes the call idempotent on every open.
-func (s *Store) createIndexes() error {
+func createIndexes(tx *sql.Tx) error {
 	const indexes = `
 CREATE INDEX IF NOT EXISTS idx_recently_play_order ON recently_play(played_at DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_playback_progress_lookup ON playback_progress(kind, id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_favorites_order ON favorites(seq ASC, created_at DESC, key ASC);
 CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_removed, position ASC);
 `
-	if _, err := s.db.Exec(indexes); err != nil {
+	if _, err := tx.Exec(indexes); err != nil {
 		return fmt.Errorf("init indexes: %w", err)
 	}
 	return nil
@@ -394,16 +427,16 @@ CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_
 // seedConfigRevSeq raises the persistent revision sequence to at least the highest rev
 // currently persisted, so an upgraded database that predates the sequence can never hand a
 // restored config a revision below one that was already issued.
-func (s *Store) seedConfigRevSeq() error {
+func seedConfigRevSeq(tx *sql.Tx) error {
 	var maxRev int64
-	if err := s.db.QueryRow(`SELECT COALESCE(MAX(rev), 0) FROM configs`).Scan(&maxRev); err != nil {
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(rev), 0) FROM configs`).Scan(&maxRev); err != nil {
 		return fmt.Errorf("seed config rev sequence: %w", err)
 	}
-	return bumpConfigRevSeqTx(s.db, maxRev)
+	return bumpConfigRevSeqTx(tx, maxRev)
 }
 
-func (s *Store) ensureConfigColumns() error {
-	rows, err := s.db.Query(`SELECT name FROM pragma_table_info('configs')`)
+func ensureConfigColumns(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT name FROM pragma_table_info('configs')`)
 	if err != nil {
 		return fmt.Errorf("inspect configs columns: %w", err)
 	}
@@ -461,7 +494,7 @@ func (s *Store) ensureConfigColumns() error {
 		if existing[m.name] {
 			continue
 		}
-		if _, err := s.db.Exec(m.ddl); err != nil {
+		if _, err := tx.Exec(m.ddl); err != nil {
 			return fmt.Errorf("add configs.%s column: %w", m.name, err)
 		}
 	}
@@ -470,26 +503,29 @@ func (s *Store) ensureConfigColumns() error {
 
 // isSQLiteCorruptError reports whether err indicates a corrupted or non-SQLite database file.
 func isSQLiteCorruptError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "not a database") ||
-		strings.Contains(msg, "database disk image is malformed") ||
-		strings.Contains(msg, "sqlite_corrupt") ||
-		strings.Contains(msg, "sqlite_notadb") ||
-		strings.Contains(msg, "file is encrypted or is not a database")
+	return errors.Is(err, sqlite3.CORRUPT) || errors.Is(err, sqlite3.NOTADB)
 }
+
+// Serialize the rare recovery path so two concurrent openers cannot quarantine
+// a freshly recovered store based on the same stale corruption result.
+var recoveryMu sync.RWMutex
 
 // OpenOrRecover quarantines a corrupt SQLite database and its sidecars before
 // opening a fresh database. It returns the quarantined database path.
 func OpenOrRecover(path string) (*Store, string, error) {
+	recoveryMu.RLock()
 	st, err := Open(path)
+	recoveryMu.RUnlock()
 	if err == nil {
 		return st, "", nil
 	}
 	if path == "" || path == ":memory:" || !isSQLiteCorruptError(err) {
 		return nil, "", err
+	}
+	recoveryMu.Lock()
+	defer recoveryMu.Unlock()
+	if st, err = Open(path); err == nil || !isSQLiteCorruptError(err) {
+		return st, "", err
 	}
 	backupPath, quarantineErr := quarantineDatabase(path)
 	if quarantineErr != nil {
@@ -568,7 +604,7 @@ func quarantineDatabase(path string) (string, error) {
 // reports false. Identical snapshots under two legacy keys are the same record and are
 // deduplicated down to one row. Callers keep ToggleFavorite's fallback scan alive whenever
 // the pass reports false.
-func (s *Store) migrateFavoriteKeys() (bool, error) {
+func migrateFavoriteKeys(tx *sql.Tx) (bool, error) {
 	type favMigrationRow struct {
 		key       string
 		canonical model.Channel // canonicalized channel; nil for corrupt/unparseable rows
@@ -577,12 +613,6 @@ func (s *Store) migrateFavoriteKeys() (bool, error) {
 		seq       int
 		createdAt int64
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
 	rows, err := tx.Query(`SELECT key, channel_json, seq, created_at FROM favorites ORDER BY key`)
 	if err != nil {
 		return false, fmt.Errorf("scan legacy favorites: %w", err)
@@ -744,9 +774,6 @@ func (s *Store) migrateFavoriteKeys() (bool, error) {
 			return false, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
 	return canonical, nil
 }
 
@@ -776,21 +803,14 @@ type sqlExecer interface {
 // returning less than the highest rev currently persisted in configs. Callers that assign
 // a restored config's rev must allocate above the returned value.
 func configRevSeqValueTx(ex sqlExecer) (int64, error) {
-	var seq int64
-	err := ex.QueryRow(`SELECT CAST(v AS INTEGER) FROM kv_settings WHERE k = ?`, configRevSeqKey).Scan(&seq)
-	if errors.Is(err, sql.ErrNoRows) {
-		seq = 0
-	} else if err != nil {
+	var seq, maxRev int64
+	err := ex.QueryRow(`SELECT
+		COALESCE((SELECT CAST(v AS INTEGER) FROM kv_settings WHERE k = ?), 0),
+		COALESCE((SELECT MAX(rev) FROM configs), 0)`, configRevSeqKey).Scan(&seq, &maxRev)
+	if err != nil {
 		return 0, fmt.Errorf("read config rev sequence: %w", err)
 	}
-	var maxRev int64
-	if err := ex.QueryRow(`SELECT COALESCE(MAX(rev), 0) FROM configs`).Scan(&maxRev); err != nil {
-		return 0, fmt.Errorf("read max config rev: %w", err)
-	}
-	if maxRev > seq {
-		seq = maxRev
-	}
-	return seq, nil
+	return max(seq, maxRev), nil
 }
 
 // bumpConfigRevSeqTx raises the persistent revision sequence to at least rev. Every config
@@ -798,16 +818,10 @@ func configRevSeqValueTx(ex sqlExecer) (int64, error) {
 // revision strictly above anything already issued, even for rows that have since been
 // deleted. It only ever moves the sequence forward.
 func bumpConfigRevSeqTx(ex sqlExecer, rev int64) error {
-	var current int64
-	err := ex.QueryRow(`SELECT CAST(v AS INTEGER) FROM kv_settings WHERE k = ?`, configRevSeqKey).Scan(&current)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("read config rev sequence: %w", err)
-	}
-	if err == nil && current >= rev {
-		return nil
-	}
 	if _, err := ex.Exec(
-		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?)
+		ON CONFLICT(k) DO UPDATE SET v=excluded.v
+		WHERE CAST(kv_settings.v AS INTEGER) < CAST(excluded.v AS INTEGER)`,
 		configRevSeqKey, strconv.FormatInt(rev, 10),
 	); err != nil {
 		return fmt.Errorf("persist config rev sequence: %w", err)
@@ -914,12 +928,37 @@ func (s *Store) UpdateConfigMetadataChecked(cfg, origin *model.Config) (int64, e
 	return s.updateConfigMetadata(cfg, origin)
 }
 
+// The editor holds decoded values. Equivalent map key order, JSON whitespace,
+// or legacy null collections must not turn an unrelated edit into a conflict.
+func checkMetadataCollections(tx *sql.Tx, cfg, origin *model.Config) error {
+	var rawHeaders, rawMeta, rawMembers []byte
+	err := tx.QueryRow(`SELECT headers_json, meta_data_json, merge_source_ids_json FROM configs WHERE id = ?`, cfg.ID).
+		Scan(&rawHeaders, &rawMeta, &rawMembers)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrConfigConflict
+	}
+	if err != nil {
+		return err
+	}
+	var headers, meta map[string]string
+	var members []string
+	if json.Unmarshal(rawHeaders, &headers) != nil || (!maps.Equal(headers, origin.Headers) && !maps.Equal(headers, cfg.Headers)) {
+		return ErrConfigConflict
+	}
+	if json.Unmarshal(rawMeta, &meta) != nil || (!maps.Equal(meta, origin.MetaData) && !maps.Equal(meta, cfg.MetaData)) {
+		return ErrConfigConflict
+	}
+	if json.Unmarshal(rawMembers, &members) != nil || (!slices.Equal(members, origin.MergeSourceIDs) && !slices.Equal(members, cfg.MergeSourceIDs)) {
+		return ErrConfigConflict
+	}
+	return nil
+}
+
 func (s *Store) updateConfigMetadata(cfg, origin *model.Config) (int64, error) {
 	if cfg == nil || strings.TrimSpace(cfg.ID) == "" {
 		return 0, errors.New("invalid config")
 	}
-	// The single UPDATE is wrapped in a transaction only so the proxy guard shares it: the
-	// binding written here is checked against user_proxies atomically with the write.
+	// Keep the proxy and metadata checks in the same transaction as the update.
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -959,7 +998,10 @@ WHERE id = ?`
 		mergeIDsJSON, strings.TrimSpace(cfg.ProxyID), now.Unix(), cfg.ID,
 	}
 	if origin != nil {
-		// Each written column must still hold the value the form loaded, or the value being
+		if err := checkMetadataCollections(tx, cfg, origin); err != nil {
+			return 0, err
+		}
+		// Each scalar column must still hold the value the form loaded, or the value being
 		// written, and nothing else. A third value means another writer changed it after the
 		// form opened: the UPDATE matches no row and the caller reports a conflict.
 		q += `
@@ -968,14 +1010,11 @@ WHERE id = ?`
 	AND (username = ? OR username = ?)
 	AND (password = ? OR password = ?)
 	AND (epg_url = ? OR epg_url = ?)
-	AND (headers_json = ? OR headers_json = ?)
-	AND (meta_data_json = ? OR meta_data_json = ?)
 	AND (refresh_interval = ? OR refresh_interval = ?)
 	AND (auto_refresh = ? OR auto_refresh = ?)
 	AND (auto_refresh_preview = ? OR auto_refresh_preview = ?)
 	AND (no_preview = ? OR no_preview = ?)
 	AND (hide_delay = ? OR hide_delay = ?)
-	AND (merge_source_ids_json = ? OR merge_source_ids_json = ?)
 	AND (proxy_id = ? OR proxy_id = ?)`
 		args = append(args,
 			cfg.DisplayTitle(), origin.DisplayTitle(),
@@ -983,14 +1022,11 @@ WHERE id = ?`
 			cfg.Username, origin.Username,
 			cfg.Password, origin.Password,
 			cfg.EPGURL, origin.EPGURL,
-			headersJSON, mustMarshalJSON(origin.Headers, "{}"),
-			metaJSON, mustMarshalJSON(origin.MetaData, "{}"),
 			cfg.RefreshInterval, origin.RefreshInterval,
 			boolToInt(cfg.AutoRefresh), boolToInt(origin.AutoRefresh),
 			boolToInt(cfg.AutoRefreshPreview), boolToInt(origin.AutoRefreshPreview),
 			boolToInt(cfg.NoPreview), boolToInt(origin.NoPreview),
 			boolToInt(cfg.HideDelay), boolToInt(origin.HideDelay),
-			mergeIDsJSON, mustMarshalJSON(origin.MergeSourceIDs, "[]"),
 			strings.TrimSpace(cfg.ProxyID), strings.TrimSpace(origin.ProxyID),
 		)
 	}
@@ -1303,7 +1339,20 @@ func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) er
 	if err != nil {
 		return err
 	}
-	insertRev := revSeq + 1
+	insertRev := revSeq
+	if revSeq < math.MaxInt64 {
+		insertRev++
+	} else {
+		// The conflict path can still increment an existing row's own revision.
+		var currentRev int64
+		err := ex.QueryRow(`SELECT rev FROM configs WHERE id = ?`, cfg.ID).Scan(&currentRev)
+		if errors.Is(err, sql.ErrNoRows) || currentRev == math.MaxInt64 {
+			return errors.New("config revision exhausted")
+		}
+		if err != nil {
+			return fmt.Errorf("read config %s revision: %w", cfg.ID, err)
+		}
+	}
 	// last_play_json is written on INSERT but deliberately not on the ON CONFLICT update path:
 	// playback state belongs to UpdateConfigLastPlay, and a long-running source refresh that
 	// prepared its save from an older snapshot must not roll back the last played channel.
@@ -1770,10 +1819,7 @@ func (s *Store) ListFavorites() ([]model.Favorite, error) {
 			fav.Channel = model.Channel{}
 		}
 		// The persisted key still addresses this row if legacy key migration failed.
-		canonicalKey := fav.Channel.RecomputeKey()
-		if s.favKeysCanonical && !s.restoredLegacyFavorites.Load() {
-			fav.Key = canonicalKey
-		}
+		fav.Channel.RecomputeKey()
 		fav.Channel[model.KeyEntryID] = fav.Key
 		fav.CreatedAt = time.Unix(created, 0)
 		out = append(out, fav)
@@ -1841,33 +1887,30 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 	}
 	defer tx.Rollback()
 
-	// Fast path: the canonical key (and, when it differs, the caller's raw key) are primary
-	// keys, so a plain index lookup answers the common add/remove without decoding any stored
-	// favorite JSON. The legacy scan below only runs for a store whose startup migration could
-	// not canonicalize every row (a collision between two different payloads), where rows
-	// written before that pass could still hide under a non-canonical key; once
-	// favKeysCanonical is true a miss is definitive and no scan is needed.
-	matchKeys := []string{}
-	matches := make(map[string]struct{}, 2)
-	for _, k := range []string{key, rawKey} {
-		if k == "" {
-			continue
-		}
-		if _, dup := matches[k]; dup {
-			continue
-		}
-		var one int
-		err := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, k).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		matches[k] = struct{}{}
-		matchKeys = append(matchKeys, k)
+	// Both candidate keys are indexed. Delete them in one statement and look
+	// for unmigrated snapshots only when neither key matched.
+	if rawKey == "" {
+		rawKey = key
 	}
-	if len(matchKeys) == 0 && (!s.favKeysCanonical || s.restoredLegacyFavorites.Load()) {
+	deleted, err := tx.Exec(`DELETE FROM favorites WHERE key IN (?, ?)`, key, rawKey)
+	if err != nil {
+		return false, err
+	}
+	count, err := deleted.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if count > 0 {
+		return false, s.finishSensitiveWrite(tx.Commit())
+	}
+	var matchKeys []string
+	// Another handle can restore legacy keys at any time. The version marker
+	// and favorite rows are read from the same transaction.
+	version, err := schemaVersion(tx)
+	if err != nil {
+		return false, err
+	}
+	if version != storeSchemaVersion {
 		rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
 		if err != nil {
 			return false, err
@@ -1896,10 +1939,7 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 				return false, err
 			}
 		}
-		if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
-			return false, err
-		}
-		return false, nil
+		return false, s.finishSensitiveWrite(tx.Commit())
 	}
 	data, err := json.Marshal(cp)
 	if err != nil {
@@ -2278,6 +2318,12 @@ type rowScanner interface {
 // it directly. That removes the []byte(channelsJSON) copy and most of the per-string heap
 // allocations of a multi-megabyte channel list.
 func scanConfig(r rowScanner) (*model.Config, error) {
+	return scanConfigRow(r, false)
+}
+
+// A backup must surface damaged columns. Interactive reads can still display
+// the usable parts of a config saved by an older release.
+func scanConfigRow(r rowScanner, forBackup bool) (*model.Config, error) {
 	var cfg model.Config
 	var cfgType string
 	var urlTvgsJSON, headersJSON, metaJSON, catsJSON, banCatsJSON, mergeIDsJSON string
@@ -2298,18 +2344,31 @@ func scanConfig(r rowScanner) (*model.Config, error) {
 		return nil, err
 	}
 	cfg.Type = model.ConfigType(cfgType)
-	_ = json.Unmarshal([]byte(urlTvgsJSON), &cfg.URLTvgs)
-	_ = json.Unmarshal([]byte(headersJSON), &cfg.Headers)
-	_ = json.Unmarshal([]byte(metaJSON), &cfg.MetaData)
 	if len(bytes.TrimSpace(channelsRaw)) != 0 {
 		if uErr := json.UnmarshalNoCopy(channelsRaw, &cfg.Channels); uErr != nil {
 			return nil, fmt.Errorf("decode config %s channels_json: %w", cfg.ID, uErr)
 		}
 	}
-	_ = json.Unmarshal([]byte(catsJSON), &cfg.CategoryList)
-	_ = json.Unmarshal([]byte(banCatsJSON), &cfg.BanCategoryList)
-	_ = json.Unmarshal([]byte(mergeIDsJSON), &cfg.MergeSourceIDs)
-	decodeConfigCaches(&cfg, lastPlayJSON, catMapJSON)
+	for _, column := range []struct {
+		name, raw string
+		dest      any
+	}{
+		{"url_tvgs_json", urlTvgsJSON, &cfg.URLTvgs},
+		{"headers_json", headersJSON, &cfg.Headers},
+		{"meta_data_json", metaJSON, &cfg.MetaData},
+		{"category_list_json", catsJSON, &cfg.CategoryList},
+		{"ban_category_list_json", banCatsJSON, &cfg.BanCategoryList},
+		{"merge_source_ids_json", mergeIDsJSON, &cfg.MergeSourceIDs},
+	} {
+		if column.raw != "" {
+			if err := json.Unmarshal([]byte(column.raw), column.dest); err != nil && forBackup {
+				return nil, fmt.Errorf("invalid stored %s", column.name)
+			}
+		}
+	}
+	if err := decodeConfigCaches(&cfg, lastPlayJSON, catMapJSON); err != nil && forBackup {
+		return nil, err
+	}
 
 	cfg.AutoRefresh = autoRefresh != 0
 	cfg.AutoRefreshPreview = autoRefreshPreview != 0
@@ -2371,21 +2430,27 @@ func scanConfigMetadata(r rowScanner) (*model.Config, error) {
 // decodeConfigCaches decodes the two small per-config JSON caches. A corrupted value only
 // loses playback/derived state, so it is dropped instead of failing the whole config read, and
 // an empty column (a row written before the columns existed) leaves the field nil.
-func decodeConfigCaches(cfg *model.Config, lastPlayJSON, catMapJSON string) {
+func decodeConfigCaches(cfg *model.Config, lastPlayJSON, catMapJSON string) error {
+	var decodeErr error
 	cfg.LastPlay = nil
 	if raw := strings.TrimSpace(lastPlayJSON); raw != "" && raw != "null" {
 		var lastPlay model.Channel
-		if err := json.Unmarshal([]byte(raw), &lastPlay); err == nil && len(lastPlay) > 0 {
+		if err := json.Unmarshal([]byte(raw), &lastPlay); err != nil {
+			decodeErr = errors.New("invalid stored last_play_json")
+		} else if len(lastPlay) > 0 {
 			cfg.LastPlay = lastPlay
 		}
 	}
 	cfg.CategoryMap = nil
 	if raw := strings.TrimSpace(catMapJSON); raw != "" && raw != "null" {
 		var catMap map[string]int
-		if err := json.Unmarshal([]byte(raw), &catMap); err == nil && len(catMap) > 0 {
+		if err := json.Unmarshal([]byte(raw), &catMap); err != nil {
+			decodeErr = errors.New("invalid stored category_map_json")
+		} else if len(catMap) > 0 {
 			cfg.CategoryMap = catMap
 		}
 	}
+	return decodeErr
 }
 
 func mustMarshalJSON(v any, fallback string) string {
@@ -2393,7 +2458,9 @@ func mustMarshalJSON(v any, fallback string) string {
 	if err != nil || string(data) == "null" {
 		return fallback
 	}
-	return string(data)
+	// Marshal returns an owned slice. Publish it as an immutable string so
+	// a large channels_json payload doesn't need a second full-sized copy.
+	return unsafe.String(unsafe.SliceData(data), len(data))
 }
 
 func boolToInt(b bool) int {

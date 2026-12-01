@@ -4,71 +4,96 @@ package i18n
 
 import (
 	"strings"
+	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 var kernel32DLL = syscall.NewLazyDLL("kernel32.dll")
 
+const windowsLocaleCacheTTL = 5 * time.Second
+
+type windowsLocaleCacheEntry struct {
+	locale  string
+	expires time.Time
+}
+
+var windowsLocaleCache atomic.Pointer[windowsLocaleCacheEntry]
+
 // platformSystemLocale queries kernel32 GetUserPreferredUILanguages (display UI language,
 // falling back to GetUserDefaultLocaleName) without CGO so Windows desktop launches honor
-// the Windows Display Language and observe runtime display language changes.
+// the Windows Display Language. Results are briefly cached so hot UI frames avoid repeated
+// Win32 syscalls while still observing runtime display language changes.
 func platformSystemLocale() string {
-	if langs := readWindowsPreferredUILanguages(kernel32DLL); langs != "" {
+	now := time.Now()
+	if cached := windowsLocaleCache.Load(); cached != nil && now.Before(cached.expires) {
+		return cached.locale
+	}
+	locale := queryWindowsSystemLocale(kernel32DLL)
+	windowsLocaleCache.Store(&windowsLocaleCacheEntry{
+		locale:  locale,
+		expires: now.Add(windowsLocaleCacheTTL),
+	})
+	return locale
+}
+
+func queryWindowsSystemLocale(kernel32 *syscall.LazyDLL) string {
+	if langs := readWindowsPreferredUILanguages(kernel32); langs != "" {
 		return langs
 	}
 	const localeNameMaxLength = 85
 	buf := make([]uint16, localeNameMaxLength)
-	proc := kernel32DLL.NewProc("GetUserDefaultLocaleName")
+	proc := kernel32.NewProc("GetUserDefaultLocaleName")
 	if err := proc.Find(); err != nil {
 		return ""
 	}
 	r1, _, _ := proc.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	if r1 > 0 {
-		return syscall.UTF16ToString(buf[:r1])
+	if r1 > 0 && r1 <= uintptr(len(buf)) {
+		return strings.TrimSpace(syscall.UTF16ToString(buf[:r1]))
 	}
 	return ""
 }
 
 func readWindowsPreferredUILanguages(kernel32 *syscall.LazyDLL) string {
-	const muiLanguageName = 0x08
+	const (
+		muiLanguageName         = 0x08
+		errorInsufficientBuffer = 122
+		maxPreferredLangChars   = 4096
+	)
 	proc := kernel32.NewProc("GetUserPreferredUILanguages")
 	if err := proc.Find(); err != nil {
 		return ""
 	}
-	var numLangs, cchBuf uint32
-	r1, _, _ := proc.Call(
-		uintptr(muiLanguageName),
-		uintptr(unsafe.Pointer(&numLangs)),
-		0,
-		uintptr(unsafe.Pointer(&cchBuf)),
-	)
-	if r1 == 0 || cchBuf == 0 || cchBuf > 4096 {
-		return ""
-	}
-	buf := make([]uint16, cchBuf)
-	r1, _, _ = proc.Call(
-		uintptr(muiLanguageName),
-		uintptr(unsafe.Pointer(&numLangs)),
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&cchBuf)),
-	)
-	if r1 == 0 {
-		return ""
-	}
-	var out []string
-	for i := 0; i < len(buf); {
-		if buf[i] == 0 {
-			break
+	for attempt := 0; attempt < 2; attempt++ {
+		var numLangs, cchBuf uint32
+		r1, _, _ := proc.Call(
+			uintptr(muiLanguageName),
+			uintptr(unsafe.Pointer(&numLangs)),
+			0,
+			uintptr(unsafe.Pointer(&cchBuf)),
+		)
+		if r1 == 0 || cchBuf == 0 || cchBuf > maxPreferredLangChars {
+			return ""
 		}
-		start := i
-		for i < len(buf) && buf[i] != 0 {
-			i++
+		buf := make([]uint16, cchBuf)
+		r1, _, lastErr := proc.Call(
+			uintptr(muiLanguageName),
+			uintptr(unsafe.Pointer(&numLangs)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&cchBuf)),
+		)
+		if r1 == 0 {
+			if errno, ok := lastErr.(syscall.Errno); ok && errno == errorInsufficientBuffer {
+				continue
+			}
+			return ""
 		}
-		if tag := strings.TrimSpace(syscall.UTF16ToString(buf[start:i])); tag != "" {
-			out = append(out, tag)
+		limit := len(buf)
+		if int(cchBuf) > 0 && int(cchBuf) < limit {
+			limit = int(cchBuf)
 		}
-		i++
+		return parseUTF16MultiSZ(buf[:limit])
 	}
-	return strings.Join(out, ",")
+	return ""
 }

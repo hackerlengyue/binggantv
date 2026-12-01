@@ -1,6 +1,7 @@
 package preview
 
 import (
+	"bufio"
 	"container/list"
 	"image"
 	_ "image/png"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -23,7 +25,7 @@ const (
 	maxLogoPixels int64 = 16 << 20
 	// maxDecodedLogos bounds the decoded-image cache by entry count.
 	maxDecodedLogos = 256
-	// maxDecodedLogoBytes bounds the decoded-image cache by approximate RGBA footprint.
+	// maxDecodedLogoBytes bounds the decoded-image cache by estimated pixel storage.
 	maxDecodedLogoBytes int64 = 64 << 20
 )
 
@@ -46,7 +48,7 @@ type LogoResolver struct {
 	light    map[string]logoEntry // normalized key -> entry (-light variant)
 	hashed   map[string]logoEntry // custom-logo hash stem ("h~...") -> entry
 	decoded  map[string]image.Image
-	// decodedBytes approximates the memory held by decoded, in RGBA bytes.
+	// decodedBytes estimates the pixel storage held by decoded.
 	decodedBytes int64
 	// lru orders decoded cache keys by recency (front = most recently used)
 	// and lruIndex maps a cached path to its element, so budget enforcement
@@ -218,7 +220,9 @@ func (r *LogoResolver) CachedCount() (int, bool) {
 
 // ResolvePath finds the best matching local logo PNG path for channelName.
 func (r *LogoResolver) ResolvePath(channelName string, lightTheme bool) string {
-	r.Index()
+	if !r.indexed.Load() {
+		r.Index()
+	}
 	key := NormalizeLogoKey(channelName)
 	if key == "" {
 		return ""
@@ -234,8 +238,11 @@ func (r *LogoResolver) resolvePathLocked(key string, lightTheme bool) string {
 	// Directory priority applies across variants. Within a directory, the hash
 	// takes precedence over the plain name and light mode prefers the light asset.
 	best, found := r.normal[key]
-	if e, ok := r.hashed[customLogoStem(key)]; ok && (!found || e.dirIdx <= best.dirIdx) {
-		best, found = e, true
+	if len(r.hashed) != 0 && !legacyLogoStemOK(key) {
+		stem := hashedLogoStem(key)
+		if e, ok := r.hashed[string(stem[:])]; ok && (!found || e.dirIdx <= best.dirIdx) {
+			best, found = e, true
+		}
 	}
 	if e, ok := r.light[key]; ok && (!found || e.dirIdx < best.dirIdx || (lightTheme && e.dirIdx == best.dirIdx)) {
 		return e.path
@@ -346,7 +353,9 @@ func decodeLogoAsset(path string) (image.Image, bool) {
 	}
 	defer f.Close()
 
-	cfg, _, err := image.DecodeConfig(io.LimitReader(f, maxLogoFileBytes))
+	limit := io.LimitedReader{R: f, N: maxLogoFileBytes}
+	reader := bufio.NewReader(&limit)
+	cfg, _, err := image.DecodeConfig(reader)
 	if err != nil {
 		return nil, false
 	}
@@ -358,20 +367,28 @@ func decodeLogoAsset(path string) (image.Image, bool) {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, false
 	}
-	img, _, err := image.Decode(io.LimitReader(f, maxLogoFileBytes))
+	limit.N = maxLogoFileBytes
+	reader.Reset(&limit)
+	img, _, err := image.Decode(reader)
 	if err != nil || img == nil {
 		return nil, false
 	}
 	return img, true
 }
 
-// logoImageBytes approximates the decoded pixel memory of img (RGBA, 4 bytes per pixel).
+// logoImageBytes estimates pixel storage, allowing for 16-bit RGBA PNGs.
 func logoImageBytes(img image.Image) int64 {
 	if img == nil {
 		return 0
 	}
 	b := img.Bounds()
-	return int64(b.Dx()) * int64(b.Dy()) * 4
+	pixels := int64(b.Dx()) * int64(b.Dy())
+	switch img.(type) {
+	case *image.NRGBA64, *image.RGBA64:
+		return pixels * 8
+	default:
+		return pixels * 4
+	}
 }
 
 // ensureLRULocked lazily builds the recency list/index (zero-value resolvers
@@ -438,6 +455,10 @@ func (r *LogoResolver) storeDecodedIfGen(path string, img image.Image, gen uint6
 // storeDecodedLocked is storeDecoded's body. Caller must hold r.mu.
 func (r *LogoResolver) storeDecodedLocked(path string, img image.Image) {
 	size := logoImageBytes(img)
+	if size > maxDecodedLogoBytes {
+		r.removeDecodedLocked(path)
+		return
+	}
 	if r.decoded == nil {
 		r.decoded = make(map[string]image.Image)
 	}
@@ -453,12 +474,6 @@ func (r *LogoResolver) storeDecodedLocked(path string, img image.Image) {
 			break
 		}
 		oldPath, _ := oldest.Value.(string)
-		// Keep the entry just stored even when a single image alone reaches the
-		// byte budget: the decode guards already cap one image at that size, and
-		// dropping it would force an immediate re-decode of a visible logo.
-		if oldPath == path {
-			break
-		}
 		r.removeDecodedLocked(oldPath)
 	}
 }
@@ -467,21 +482,30 @@ func (r *LogoResolver) storeDecodedLocked(path string, img image.Image) {
 // full-width -> half-width, lowercase, strips spaces/hyphens and common resolution tags while preserving '+'.
 func NormalizeLogoKey(name string) string {
 	var b strings.Builder
-	b.Grow(len(name))
-	for _, r := range name {
-		// Convert full-width ASCII variants (FF01..FF5E) and full-width space (3000).
-		if r == 0x3000 {
-			continue
-		}
+	s := name
+	for i, r := range name {
+		canonical := r
 		if r >= 0xFF01 && r <= 0xFF5E {
-			r = r - 0xFF01 + 0x21
+			canonical = r - 0xFF01 + 0x21
 		}
-		if unicode.IsSpace(r) || r == '-' || r == '_' {
-			continue
+		skip := unicode.IsSpace(canonical) || canonical == '-' || canonical == '_'
+		canonical = unicode.ToLower(canonical)
+		if b.Cap() == 0 {
+			// Reuse the original bytes until a rune changes. Invalid UTF-8
+			// still goes through WriteRune, which emits a replacement rune.
+			if !skip && canonical == r && r != utf8.RuneError {
+				continue
+			}
+			b.Grow(len(name))
+			b.WriteString(name[:i])
 		}
-		b.WriteRune(unicode.ToLower(r))
+		if !skip {
+			b.WriteRune(canonical)
+		}
 	}
-	s := b.String()
+	if b.Cap() != 0 {
+		s = b.String()
+	}
 	// Strip trailing quality/codec tags commonly appended in IPTV lists (e.g. "CCTV-1 HD" -> "cctv1").
 	suffixes := []string{"uhd", "fhd", "hd", "sd", "超清", "高清", "标清", "蓝光", "hevc", "h265", "h264", "50fps", "60fps"}
 	changed := true

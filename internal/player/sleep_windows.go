@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 // SetThreadExecutionState flags.
@@ -17,7 +19,7 @@ const (
 )
 
 var (
-	kernel32                    = syscall.NewLazyDLL("kernel32.dll")
+	kernel32                    = windows.NewLazySystemDLL("kernel32.dll")
 	procSetThreadExecutionState = kernel32.NewProc("SetThreadExecutionState")
 
 	// setThreadExecutionState is the kernel call, kept in a variable so tests
@@ -78,10 +80,10 @@ func startWindowsSleepHolder() (sleepHolder, error) {
 		ready <- nil
 
 		<-h.quit
-		// ES_CONTINUOUS alone clears the request on this same thread. If the
+		// Restore the execution state the thread had before playback. If the
 		// reset call fails, exit without UnlockOSThread so Go's runtime retires
 		// this dirty OS thread instead of returning it to the thread pool.
-		resetPrev, resetErr := setThreadExecutionState(esContinuous)
+		resetPrev, resetErr := setThreadExecutionState(prev | esContinuous)
 		if resetErr != nil || resetPrev == 0 {
 			unlockOnExit = false
 		}

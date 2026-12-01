@@ -111,9 +111,12 @@ func (s *progressSink) record(result Result) {
 		s.progress.Found++
 	}
 	snapshot := s.progress
-	snapshot.Latest = &result
 	s.mu.Unlock()
-	s.deliver(snapshot)
+	if s.onProgress != nil {
+		latest := result
+		snapshot.Latest = &latest
+		s.onProgress(snapshot)
+	}
 }
 
 // snapshot returns a consistent view of the counters and collected results.
@@ -121,11 +124,6 @@ func (s *progressSink) snapshot() (Progress, []Result) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.progress, slices.Clone(s.results)
-}
-
-func (s *progressSink) resultsSnapshot() []Result {
-	_, results := s.snapshot()
-	return results
 }
 
 // Run probes candidates with a bounded worker pool and reports progress serially.
@@ -209,15 +207,18 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		cfg.Client = client
 		defer client.CloseIdleConnections()
 	}
-	// Share one guarded transport across public probes. HTTPProbe applies the
-	// per-request redirect policy. Local/LAN probes keep the original transport.
-	var publicProbeClient *http.Client
-	if cfg.Mode == ModeHTTP && slices.ContainsFunc(streamURLs, func(u *url.URL) bool {
-		return !source.IsRestrictedMediaHost(u.Hostname())
-	}) {
-		publicProbeClient = source.WithRestrictedDialGuard(cfg.Client)
-		if !source.IsRestrictedDialGuarded(cfg.Client) && source.IsRestrictedDialGuarded(publicProbeClient) {
-			defer publicProbeClient.CloseIdleConnections()
+	// Install redirect policies once. The prepared clients share the caller's
+	// pools when possible; the scan owns any new guarded transport it creates.
+	var localProbeClient, publicProbeClient *http.Client
+	if cfg.Mode == ModeHTTP {
+		localProbeClient = probeClient(cfg.Client, true)
+		if slices.ContainsFunc(streamURLs, func(u *url.URL) bool {
+			return !source.IsRestrictedMediaHost(u.Hostname())
+		}) {
+			publicProbeClient = probeClient(cfg.Client, false)
+			if !source.IsRestrictedDialGuarded(cfg.Client) && source.IsRestrictedDialGuarded(publicProbeClient) {
+				defer publicProbeClient.CloseIdleConnections()
+			}
 		}
 	}
 	probeProxy := cfg.ProxyURL
@@ -250,11 +251,11 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 				var meta ProbeMetadata
 				var err error
 				if cfg.Mode == ModeHTTP {
-					probeOn := cfg.Client
+					probeOn := localProbeClient
 					if !source.IsRestrictedMediaHost(streamURLs[i].Hostname()) {
 						probeOn = publicProbeClient
 					}
-					meta, err = HTTPProbe(probeCtx, probeOn, candidates[i].URL, wireUA, cfg.Headers)
+					meta, err = httpProbeWithClient(probeCtx, probeOn, candidates[i].URL, wireUA, cfg.Headers)
 				} else {
 					meta, err = probeMediaWithScanOptions(probeCtx, ffprobe, streamURLs[i], wireUA, cfg.Headers, scanProbeOptions{
 						proxyURL:           probeProxy,
@@ -281,7 +282,12 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		})
 	}
 	workers.Wait()
-	results := progress.resultsSnapshot()
+	// All workers have returned, so the collected slice can be sorted in place.
+	results := progress.results
+	if len(results) < cap(results) {
+		// A canceled scan may have finished only a few of its candidates.
+		_, results = progress.snapshot()
+	}
 	slices.SortFunc(results, func(a, b Result) int {
 		return cmp.Compare(a.Candidate.Index, b.Candidate.Index)
 	})

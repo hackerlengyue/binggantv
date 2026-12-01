@@ -98,7 +98,20 @@ func (s rendererService) supports(action string) bool {
 	return false
 }
 
+// The service schemas are fixed for every renderer run.
+var rendererDescriptions = func() map[string][]byte {
+	descriptions := make(map[string][]byte, len(rendererServices))
+	for _, service := range rendererServices {
+		descriptions[service.path] = service.buildDescription()
+	}
+	return descriptions
+}()
+
 func (s rendererService) description() []byte {
+	return rendererDescriptions[s.path]
+}
+
+func (s rendererService) buildDescription() []byte {
 	var b strings.Builder
 	b.WriteString(xml.Header + `<scpd xmlns="urn:schemas-upnp-org:service-1-0"><specVersion><major>1</major><minor>0</minor></specVersion><actionList>`)
 	for _, action := range s.actions {

@@ -130,8 +130,9 @@ type pagesExtraState struct {
 	// probe consumes them (BUG-173).
 	manualPreviewKeys map[string]struct{}
 
-	// The query the global search strip limits belong to.
+	// The query the global search strip limits belong to, and its normalized form.
 	globalSearchQuerySeen string
+	globalSearchQueryNorm string
 
 	// Per-frame network fingerprint and the probe keys memoized under it.
 	probeNetSig string
@@ -145,7 +146,9 @@ type pagesExtraState struct {
 	favProj    pagesChannelProjection
 	favProjOK  bool
 
-	searchProj pagesSearchProjection
+	searchProj         pagesSearchProjection
+	searchMatchIndexes []int
+	configsProj        pagesConfigsProjection
 
 	thumbLRU pagesBitmapLRU
 	logoLRU  pagesBitmapLRU
@@ -265,7 +268,7 @@ type pagesLoweredChannel struct {
 }
 
 type pagesChannelLowerKey struct {
-	cfgID    string
+	config   *model.Config
 	cfgRev   int64
 	memRev   uint64
 	channels int
@@ -349,7 +352,7 @@ func (p *pagesChannelProjection) indexOf(id string) int {
 }
 
 type pagesHomeProjectionKey struct {
-	configID string
+	config   *model.Config
 	cfgRev   int64
 	memRev   uint64
 	filter   string
@@ -369,38 +372,32 @@ type pagesFavProjectionKey struct {
 type pagesSearchGroup struct {
 	cfg  *model.Config
 	hits []model.Channel
-	ids  []string
+}
+
+type pagesSearchConfig struct {
+	cfg      *model.Config
+	rev      int64
+	memRev   uint64
+	channels int
+	archived bool
+	banned   []string
+	items    []model.Channel
+	lowered  []pagesLoweredChannel
 }
 
 type pagesSearchProjection struct {
-	valid       bool
-	query       string
-	scopeCfg    string
-	cfgPtrs     []*model.Config
-	cfgRevs     []int64
-	cfgMemRevs  []uint64
-	cfgLens     []int
-	cfgArch     []bool
-	cfgBanLists [][]string
-	groups      []pagesSearchGroup
-	totalHits   int
+	valid     bool
+	query     string
+	scopeCfg  string
+	configs   []pagesSearchConfig
+	groups    []pagesSearchGroup
+	totalHits int
 }
 
-// matches reports whether cfgs still has the generations and category visibility used
-// to build the projection.
-func (sp *pagesSearchProjection) matches(cfgs []*model.Config, memRevs map[string]uint64) bool {
-	if len(sp.cfgPtrs) != len(cfgs) {
-		return false
-	}
-	for i, cfg := range cfgs {
-		if sp.cfgPtrs[i] != cfg || sp.cfgRevs[i] != cfg.Rev || sp.cfgMemRevs[i] != memRevs[cfg.ID] || sp.cfgLens[i] != len(cfg.Channels) || sp.cfgArch[i] != cfg.Archive {
-			return false
-		}
-		if !slices.Equal(sp.cfgBanLists[i], cfg.BanCategoryList) {
-			return false
-		}
-	}
-	return true
+func (snapshot pagesSearchConfig) matches(cfg *model.Config, memRev uint64) bool {
+	return snapshot.cfg == cfg && snapshot.rev == cfg.Rev && snapshot.memRev == memRev &&
+		snapshot.channels == len(cfg.Channels) && snapshot.archived == cfg.Archive &&
+		slices.Equal(snapshot.banned, cfg.BanCategoryList)
 }
 
 // pagesBitmapLRU is the recency bookkeeping of one bitmap cache, so eviction drops the tiles
@@ -733,6 +730,9 @@ func (a *app) pagesProbeNetSignature() string {
 		b.WriteByte(';')
 	}
 	flag("system-http-proxy", a.settings.useSystemHTTPProxy)
+	if a.settings.useSystemHTTPProxy {
+		field("system-proxy-scope", remoteLogoSysProxyScope())
+	}
 	flag("custom-proxy", a.settings.useCustomProxy)
 	flag("rtsp-tcp", a.settings.rtspOverTCP)
 	field("custom-proxy-type", a.settings.customProxyType)
@@ -763,17 +763,24 @@ func (a *app) channelProbeCacheKeyCached(cfg *model.Config, ch model.Channel, en
 	if netSig == "" {
 		netSig = a.pagesProbeNetSignature()
 	}
-	cfgID := ""
-	cfgRev := int64(0)
+	key := pagesProbeKey{netSig: netSig, entryID: entryID}
 	if cfg != nil {
-		cfgID = cfg.ID
-		cfgRev = cfg.Rev
+		key.cfgID = cfg.ID
+		key.cfgRev = cfg.Rev
+		key.memRev = a.configRevs[cfg.ID]
+	} else {
+		key.memRev = a.favoritesRev
 	}
-	key := pagesProbeKey{cfgID: cfgID, cfgRev: cfgRev, memRev: a.configRevs[cfgID], netSig: netSig, entryID: entryID}
 	if cached, ok := extra.probeKeys[key]; ok {
 		return cached
 	}
 	cached := a.channelProbeCacheKey(cfg, ch)
+	// The UA session can discard resolved expressions when its cache fills.
+	// Expression-backed requests must use the current resolution even when the
+	// config and network settings are unchanged.
+	if a.uaSession != nil && a.probeUsesUAExpression(cfg, ch) {
+		return cached
+	}
 	if extra.probeKeys == nil {
 		extra.probeKeys = make(map[pagesProbeKey]string)
 	}
@@ -784,6 +791,21 @@ func (a *app) channelProbeCacheKeyCached(cfg *model.Config, ch model.Channel, en
 	return cached
 }
 
+func (a *app) probeUsesUAExpression(cfg *model.Config, ch model.Channel) bool {
+	if netx.HasUAExpressionSyntax(a.settings.customUserAgent) || netx.HasUAExpressionSyntax(a.settings.customHTTPHeaders) ||
+		netx.HasUAExpressionSyntax(ch[model.KeyHTTPUserAgent]) || netx.HasUAExpressionSyntax(ch[model.KeyHTTPHeader]) {
+		return true
+	}
+	if cfg != nil {
+		for name, value := range cfg.Headers {
+			if strings.EqualFold(strings.TrimSpace(name), "User-Agent") && netx.HasUAExpressionSyntax(value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // loweredChannelsForConfig caches lowercased (name, group) pairs per config revision so typing
 // in Home or Aggregated search allocates zero strings per channel.
 func (a *app) loweredChannelsForConfig(cfg *model.Config) []pagesLoweredChannel {
@@ -792,7 +814,7 @@ func (a *app) loweredChannelsForConfig(cfg *model.Config) []pagesLoweredChannel 
 	}
 	extra := a.pagesExtra()
 	key := pagesChannelLowerKey{
-		cfgID:    cfg.ID,
+		config:   cfg,
 		cfgRev:   cfg.Rev,
 		memRev:   a.configRevs[cfg.ID],
 		channels: len(cfg.Channels),
@@ -804,10 +826,7 @@ func (a *app) loweredChannelsForConfig(cfg *model.Config) []pagesLoweredChannel 
 	}
 	lowered := make([]pagesLoweredChannel, len(cfg.Channels))
 	for i, ch := range cfg.Channels {
-		lowered[i] = pagesLoweredChannel{
-			name:  strings.ToLower(ch.Name()),
-			group: strings.ToLower(ch.Group()),
-		}
+		lowered[i] = newPagesLoweredChannel(ch)
 	}
 	if extra.loweredChannels == nil {
 		extra.loweredChannels = make(map[string]pagesChannelLowerEntry)
@@ -836,10 +855,7 @@ func (a *app) loweredFavorites() []pagesLoweredChannel {
 	}
 	lowered := make([]pagesLoweredChannel, len(a.favorites))
 	for i, fav := range a.favorites {
-		lowered[i] = pagesLoweredChannel{
-			name:  strings.ToLower(fav.Channel.Name()),
-			group: strings.ToLower(fav.Channel.Group()),
-		}
+		lowered[i] = newPagesLoweredChannel(fav.Channel)
 	}
 	extra.favLowerKey = key
 	extra.favLowerItems = lowered
@@ -928,9 +944,9 @@ func (a *app) materializeSelectedIDs(items []model.Channel, isFavList bool) []st
 // config generation, the category filter or the search text changes.
 func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection {
 	extra := a.pagesExtra()
-	query := strings.TrimSpace(strings.ToLower(a.searchQuery))
+	query := strings.TrimSpace(a.searchQuery)
 	key := pagesHomeProjectionKey{
-		configID: cfg.ID,
+		config:   cfg,
 		cfgRev:   cfg.Rev,
 		memRev:   a.configRevs[cfg.ID],
 		filter:   a.selectedFilter,
@@ -941,41 +957,28 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 	if extra.homeProjOK && extra.homeProjKey == key {
 		return &extra.homeProj
 	}
-	banned := make(map[string]bool, len(cfg.BanCategoryList))
-	for _, b := range cfg.BanCategoryList {
-		banned[b] = true
-	}
-	var lowered []pagesLoweredChannel
-	if query != "" {
-		lowered = a.loweredChannelsForConfig(cfg)
-	}
-	items := make([]model.Channel, 0, len(cfg.Channels))
-	for i, ch := range cfg.Channels {
-		if banned[ch.Group()] {
-			continue
+	items := cfg.Channels
+	if key.filter != "" || key.query != "" || key.banned != 0 {
+		banned := groupSet(cfg.BanCategoryList)
+		query = strings.ToLower(query)
+		var lowered []pagesLoweredChannel
+		if query != "" {
+			lowered = a.loweredChannelsForConfig(cfg)
 		}
-		if a.selectedFilter != "" && ch.Group() != a.selectedFilter {
-			continue
+		items = make([]model.Channel, 0, len(cfg.Channels))
+		for i, ch := range cfg.Channels {
+			group := ch.Group()
+			if banned[group] || (key.filter != "" && group != key.filter) {
+				continue
+			}
+			if query != "" && !lowered[i].matches(query) {
+				continue
+			}
+			items = append(items, ch)
 		}
-		if query != "" && !strings.Contains(lowered[i].name, query) && !strings.Contains(lowered[i].group, query) {
-			continue
-		}
-		items = append(items, ch)
 	}
 	extra.projRev++
-	proj := pagesChannelProjection{
-		items:   items,
-		itemIDs: make([]string, len(items)),
-		index:   make(map[string]int, len(items)),
-		rev:     extra.projRev,
-	}
-	for i := range items {
-		id := items[i].EntryID()
-		proj.itemIDs[i] = id
-		if _, exists := proj.index[id]; !exists {
-			proj.index[id] = i
-		}
-	}
+	proj := buildChannelProjection(items, extra.projRev, false)
 	extra.homeProjKey, extra.homeProj, extra.homeProjOK = key, proj, true
 	return &extra.homeProj
 }
@@ -984,7 +987,7 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 // favorites generation or the search text changes.
 func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 	extra := a.pagesExtra()
-	query := strings.TrimSpace(strings.ToLower(a.favSearchQuery))
+	query := strings.TrimSpace(a.favSearchQuery)
 	key := pagesFavProjectionKey{rev: a.favoritesRev, query: query, count: len(a.favorites)}
 	if key.count > 0 {
 		key.first = a.favorites[0].Key
@@ -993,6 +996,7 @@ func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 	if extra.favProjOK && extra.favProjKey == key {
 		return &extra.favProj
 	}
+	query = strings.ToLower(query)
 	var lowered []pagesLoweredChannel
 	if query != "" {
 		lowered = a.loweredFavorites()
@@ -1000,27 +1004,55 @@ func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 	items := make([]model.Channel, 0, len(a.favorites))
 	for i, fav := range a.favorites {
 		ch := fav.Channel
-		if query != "" && !strings.Contains(lowered[i].name, query) && !strings.Contains(lowered[i].group, query) {
+		if query != "" && !lowered[i].matches(query) {
 			continue
 		}
 		items = append(items, ch)
 	}
 	extra.projRev++
+	proj := buildChannelProjection(items, extra.projRev, true)
+	extra.favProjKey, extra.favProj, extra.favProjOK = key, proj, true
+	return &extra.favProj
+}
+
+func buildChannelProjection(items []model.Channel, rev uint64, favorites bool) pagesChannelProjection {
 	proj := pagesChannelProjection{
 		items:   items,
 		itemIDs: make([]string, len(items)),
 		index:   make(map[string]int, len(items)),
-		rev:     extra.projRev,
+		rev:     rev,
 	}
-	for i := range items {
-		id := itemSelectionID(items[i], true)
+	for i, ch := range items {
+		id := itemSelectionID(ch, favorites)
 		proj.itemIDs[i] = id
 		if _, exists := proj.index[id]; !exists {
 			proj.index[id] = i
 		}
 	}
-	extra.favProjKey, extra.favProj, extra.favProjOK = key, proj, true
-	return &extra.favProj
+	return proj
+}
+
+func groupSet(groups []string) map[string]bool {
+	if len(groups) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(groups))
+	for _, group := range groups {
+		set[group] = true
+	}
+	return set
+}
+
+func normalizedChannelQuery(query string) string {
+	return strings.ToLower(strings.TrimSpace(query))
+}
+
+func newPagesLoweredChannel(ch model.Channel) pagesLoweredChannel {
+	return pagesLoweredChannel{name: strings.ToLower(ch.Name()), group: strings.ToLower(ch.Group())}
+}
+
+func (ch pagesLoweredChannel) matches(query string) bool {
+	return strings.Contains(ch.name, query) || strings.Contains(ch.group, query)
 }
 
 // globalSearchProjection returns the Aggregated Search page's per-config hits, rebuilt only when
@@ -1028,71 +1060,86 @@ func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 	extra := a.pagesExtra()
 	scopeCfg := ""
-	if extra.searchScope == pagesSearchScopeCurrent {
+	cfgs := a.configs
+	if extra.searchScope == pagesSearchScopeCurrent && a.activeConfigID != "" {
 		scopeCfg = a.activeConfigID
+		cfgs = nil
+		if cfg := a.findConfigByID(scopeCfg); cfg != nil {
+			cfgs = []*model.Config{cfg}
+		}
 	}
 	// A lazily listed inactive config has no channels in memory, and a config the user just
 	// switched to may not be hydrated yet either. Prepare every config this search scope will
 	// scan before building (or reusing) the projection, or their channels silently contribute
 	// zero hits. A store-backed app hydrates off the UI thread; a headless one loads inline.
-	a.ensureSearchScopeChannels(scopeCfg)
-	if extra.searchProj.valid && extra.searchProj.query == q && extra.searchProj.scopeCfg == scopeCfg &&
-		extra.searchProj.matches(a.configs, a.configRevs) {
+	a.ensureSearchScopeChannels(cfgs)
+	catalog := extra.searchProj.configs
+	sameCatalog := len(catalog) == len(cfgs)
+	if sameCatalog {
+		for i, cfg := range cfgs {
+			if !catalog[i].matches(cfg, a.configRevs[cfg.ID]) {
+				sameCatalog = false
+				break
+			}
+		}
+	}
+	if extra.searchProj.valid && sameCatalog && extra.searchProj.query == q && extra.searchProj.scopeCfg == scopeCfg {
 		return &extra.searchProj
 	}
-	sp := pagesSearchProjection{
-		valid:       true,
-		query:       q,
-		scopeCfg:    scopeCfg,
-		cfgPtrs:     make([]*model.Config, 0, len(a.configs)),
-		cfgRevs:     make([]int64, 0, len(a.configs)),
-		cfgMemRevs:  make([]uint64, 0, len(a.configs)),
-		cfgLens:     make([]int, 0, len(a.configs)),
-		cfgArch:     make([]bool, 0, len(a.configs)),
-		cfgBanLists: make([][]string, 0, len(a.configs)),
-	}
-	for _, cfg := range a.configs {
-		sp.cfgPtrs = append(sp.cfgPtrs, cfg)
-		sp.cfgRevs = append(sp.cfgRevs, cfg.Rev)
-		sp.cfgMemRevs = append(sp.cfgMemRevs, a.configRevs[cfg.ID])
-		sp.cfgLens = append(sp.cfgLens, len(cfg.Channels))
-		sp.cfgArch = append(sp.cfgArch, cfg.Archive)
-		sp.cfgBanLists = append(sp.cfgBanLists, slices.Clone(cfg.BanCategoryList))
-		if cfg.Archive {
-			continue
-		}
-		if scopeCfg != "" && cfg.ID != scopeCfg {
-			continue
-		}
-		var banned map[string]bool
-		if len(cfg.BanCategoryList) > 0 {
-			banned = make(map[string]bool, len(cfg.BanCategoryList))
-			for _, group := range cfg.BanCategoryList {
-				banned[group] = true
-			}
-		}
-		lowered := a.loweredChannelsForConfig(cfg)
-		var hits []model.Channel
-		for i, ch := range cfg.Channels {
-			if banned != nil && banned[ch.Group()] {
+	if !sameCatalog {
+		next := make([]pagesSearchConfig, len(cfgs))
+		for i, cfg := range cfgs {
+			memRev := a.configRevs[cfg.ID]
+			if i < len(catalog) && catalog[i].matches(cfg, memRev) {
+				next[i] = catalog[i]
 				continue
 			}
-			if strings.Contains(lowered[i].name, q) || strings.Contains(lowered[i].group, q) {
-				hits = append(hits, ch)
+			snapshot := pagesSearchConfig{
+				cfg: cfg, rev: cfg.Rev, memRev: memRev, channels: len(cfg.Channels),
+				archived: cfg.Archive, banned: slices.Clone(cfg.BanCategoryList),
+			}
+			if !cfg.Archive {
+				lowered := a.loweredChannelsForConfig(cfg)
+				banned := groupSet(snapshot.banned)
+				if len(banned) == 0 {
+					snapshot.items = slices.Clone(cfg.Channels)
+					snapshot.lowered = lowered
+				} else {
+					for i, ch := range cfg.Channels {
+						if !banned[ch.Group()] {
+							snapshot.items = append(snapshot.items, ch)
+							snapshot.lowered = append(snapshot.lowered, lowered[i])
+						}
+					}
+				}
+			}
+			next[i] = snapshot
+		}
+		catalog = next
+	}
+
+	sp := pagesSearchProjection{valid: true, query: q, scopeCfg: scopeCfg, configs: catalog}
+	for _, snapshot := range catalog {
+		indexes := extra.searchMatchIndexes[:0]
+		for i, item := range snapshot.lowered {
+			if item.matches(q) {
+				indexes = append(indexes, i)
 			}
 		}
-		if len(hits) == 0 {
+		extra.searchMatchIndexes = indexes[:0]
+		if len(indexes) == 0 {
 			continue
 		}
-		group := pagesSearchGroup{
-			cfg:  cfg,
-			hits: hits,
-			ids:  make([]string, len(hits)),
+		// A broad query can share the catalog snapshot. Partial matches own their
+		// slice so a subsequent keystroke cannot change an open menu's playlist.
+		hits := snapshot.items
+		if len(indexes) < len(hits) {
+			hits = make([]model.Channel, len(indexes))
+			for i, index := range indexes {
+				hits[i] = snapshot.items[index]
+			}
 		}
-		for i := range hits {
-			group.ids[i] = hits[i].EntryID()
-		}
-		sp.groups = append(sp.groups, group)
+		sp.groups = append(sp.groups, pagesSearchGroup{cfg: snapshot.cfg, hits: hits})
 		sp.totalHits += len(hits)
 	}
 	extra.searchProj = sp
@@ -1109,11 +1156,11 @@ func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 // large playlists would otherwise freeze the window inside the render pass. A headless app
 // (unit tests) keeps the synchronous read. Either way a config whose read failed is left alone
 // for searchHydrateBackoff, so a broken config cannot turn every 60fps frame into a retry.
-func (a *app) ensureSearchScopeChannels(scopeCfg string) {
+func (a *app) ensureSearchScopeChannels(cfgs []*model.Config) {
 	if a.store == nil || a.isShuttingDown() || a.baseContext().Err() != nil {
 		return
 	}
-	scope := a.searchScopeConfigs(scopeCfg)
+	scope := a.pendingSearchConfigs(cfgs)
 	if len(scope) == 0 {
 		return
 	}
@@ -1133,15 +1180,12 @@ func (a *app) ensureSearchScopeChannels(scopeCfg string) {
 	a.startSearchHydration(scope)
 }
 
-// searchScopeConfigs lists the non-archived configs the 聚合搜索 scope scans whose channels are
+// pendingSearchConfigs lists the non-archived configs the 聚合搜索 scope scans whose channels are
 // still lazy: the ones the store has not handed over to memory yet.
-func (a *app) searchScopeConfigs(scopeCfg string) []*model.Config {
+func (a *app) pendingSearchConfigs(cfgs []*model.Config) []*model.Config {
 	var pending []*model.Config
-	for _, cfg := range a.configs {
+	for _, cfg := range cfgs {
 		if cfg == nil || cfg.Archive {
-			continue
-		}
-		if scopeCfg != "" && cfg.ID != scopeCfg {
 			continue
 		}
 		// ensureConfigChannelsLoadedErr reads only while the config is not marked loaded; a
@@ -1251,6 +1295,7 @@ func (a *app) installSearchHydratedConfig(id string, rev int64, fresh *model.Con
 	} else {
 		fresh.Selected = cfg.Selected
 		*cfg = *fresh
+		a.bumpConfigRev(id)
 	}
 	a.markConfigChannelsLoaded(id)
 	extra := a.pagesExtra()
@@ -1558,7 +1603,22 @@ func (a *app) channelLatencyTagPropsKeyed(cfg *model.Config, ch model.Channel, p
 	} else if entry.DelayMs > 300 {
 		color = display.TagWarning
 	}
-	return fmt.Sprintf("%d ms", entry.DelayMs), color, true
+	return formatChannelLatency(entry.DelayMs), color, true
+}
+
+var commonChannelLatencyLabels = func() [1001]string {
+	var labels [1001]string
+	for i := range labels {
+		labels[i] = strconv.Itoa(i) + " ms"
+	}
+	return labels
+}()
+
+func formatChannelLatency(delayMs int) string {
+	if delayMs >= 0 && delayMs < len(commonChannelLatencyLabels) {
+		return commonChannelLatencyLabels[delayMs]
+	}
+	return strconv.Itoa(delayMs) + " ms"
 }
 
 func (a *app) renderLatencyBadge(c *ui.Context, cfg *model.Config, ch model.Channel, absolute bool) {
@@ -1671,17 +1731,17 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 		})
 		ui.ScrollHorizontal(c.Key("recent-strip-scroll")).Grow(1).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				recentChs := make([]model.Channel, len(visibleRecent))
-				recentCfgIDs := make([]string, len(visibleRecent))
-				for i, r := range visibleRecent {
-					recentChs[i] = r.Channel
-					recentCfgIDs[i] = r.ConfigID
-				}
 				for i, rec := range visibleRecent {
-					if action.Button(c.Key("recent-btn-"+rec.Key), rec.Channel.Name(), action.ButtonProps{
+					if action.Button(c.Key(rec.Key), rec.Channel.Name(), action.ButtonProps{
 						Variant: action.Filled,
 						Size:    theme.Small,
 					}).MaxWidth(160).Clip().Clicked() {
+						recentChs := make([]model.Channel, len(visibleRecent))
+						recentCfgIDs := make([]string, len(visibleRecent))
+						for i, r := range visibleRecent {
+							recentChs[i] = r.Channel
+							recentCfgIDs[i] = r.ConfigID
+						}
 						a.openChannelInPlayerWithPlaylistConfigIDs(rec.ConfigID, rec.Channel, recentChs, recentCfgIDs, i)
 					}
 				}
@@ -1803,15 +1863,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	}
 
 	// Ensure selectedFilter remains valid against non-banned categories.
-	opts := a.toolbarFilterStatsFor(cfg).opts
-	validFilter := false
-	for _, opt := range opts {
-		if opt.value == a.selectedFilter {
-			validFilter = true
-			break
-		}
-	}
-	if !validFilter {
+	if _, ok := a.toolbarFilterStatsFor(cfg).groupLabels[a.selectedFilter]; a.selectedFilter != "" && !ok {
 		a.selectedFilter = ""
 	}
 
@@ -2022,6 +2074,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 
 func (a *app) renderFavoritesPage(c *ui.Context) {
 	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
 	extra := a.pagesExtra()
 	extra.probeNetSig = a.pagesProbeNetSignature()
 
@@ -2029,9 +2082,9 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 	// unfavorites a batch.
 	if extra.batchDeleteConfirmOpen && extra.batchDeleteFav {
 		a.renderDestructiveConfirm(c, "modal-batch-delete-favs", &extra.batchDeleteConfirmOpen,
-			a.locText("删除选中频道？"),
-			fmt.Sprintf(a.locText("删除后无法恢复，确定删除选中的 %d 个频道吗？"), extra.batchDeleteCount),
-			a.locText("确认删除"),
+			tr("删除选中频道？"),
+			fmt.Sprintf(tr("删除后无法恢复，确定删除选中的 %d 个频道吗？"), extra.batchDeleteCount),
+			tr("确认删除"),
 			func() {
 				_ = a.batchDeleteFavorites(slices.Clone(extra.batchDeleteIDs))
 			})
@@ -2049,7 +2102,7 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 		syncBatchSession(c, a.batchSelectMode)
 		a.favSelectedID = ""
 		a.renderEmptyCentered(c, func() {
-			ui.Text(c, a.locText("右键频道可收藏")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
+			ui.Text(c, tr("右键频道可收藏")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
 		})
 		return
 	}
@@ -2062,20 +2115,20 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 		selectedCount := a.favBatchSelectedCount(items)
 		ui.Row(c.Key("fav-batch-bar")).FillWidth().Shrink(0).Wrap().Padding(8, 16).AlignItems(ui.Center).Gap(8).
 			Background(tk.BgContainer).Children(func() {
-			ui.Text(c, fmt.Sprintf(a.locText("已选 %d / %d 个频道"), selectedCount, len(items))).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine().Grow(1)
-			if action.Button(c.Key("fav-batch-sel-all"), a.locText("全选当前"), action.ButtonProps{
+			ui.Text(c, fmt.Sprintf(tr("已选 %d / %d 个频道"), selectedCount, len(items))).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine().Grow(1)
+			if action.Button(c.Key("fav-batch-sel-all"), tr("全选当前"), action.ButtonProps{
 				Variant: action.Filled,
 				Size:    theme.Small,
 			}).Disabled(len(items) == 0 || selectedCount == len(items)).Clicked() {
 				a.setListedChannelSelection(items, true, true)
 			}
-			if action.Button(c.Key("fav-batch-sel-none"), a.locText("取消全选"), action.ButtonProps{
+			if action.Button(c.Key("fav-batch-sel-none"), tr("取消全选"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Disabled(selectedCount == 0).Clicked() {
 				a.setListedChannelSelection(items, true, false)
 			}
-			if action.Button(c.Key("fav-batch-sel-invert"), a.locText("反选"), action.ButtonProps{
+			if action.Button(c.Key("fav-batch-sel-invert"), tr("反选"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Disabled(len(items) == 0).Clicked() {
@@ -2083,13 +2136,13 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 			}
 			// APTV Ch. 1.4: export the chosen favorites, not the whole list. Favorites span
 			// configs, so there is no single config to resolve routes through.
-			if action.Button(c.Key("fav-batch-export"), a.locText("导出 M3U"), action.ButtonProps{
+			if action.Button(c.Key("fav-batch-export"), tr("导出 M3U"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Disabled(selectedCount == 0).Clicked() {
 				a.exportSelectedChannelsM3UAsync(nil, a.materializeSelectedChannels(items, true))
 			}
-			if action.Button(c.Key("fav-batch-delete"), a.locText("删除选中"), action.ButtonProps{
+			if action.Button(c.Key("fav-batch-delete"), tr("删除选中"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Disabled(selectedCount == 0).TextColor(tk.Error).Clicked() {
@@ -2100,7 +2153,7 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 				extra.batchDeleteIDs = keys
 				extra.batchDeleteCount = len(keys)
 			}
-			if action.Button(c.Key("fav-batch-exit"), a.locText("完成"), action.ButtonProps{
+			if action.Button(c.Key("fav-batch-exit"), tr("完成"), action.ButtonProps{
 				Variant: action.Primary,
 				Size:    theme.Small,
 			}).Clicked() {
@@ -2119,7 +2172,7 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 		}
 		a.favSelectedID = ""
 		a.renderEmptyCentered(c, func() {
-			ui.Text(c, a.locText("暂无匹配的收藏频道")).FontSize(14).TextColor(tk.TextDescription)
+			ui.Text(c, tr("暂无匹配的收藏频道")).FontSize(14).TextColor(tk.TextDescription)
 		})
 		return
 	}
@@ -2595,9 +2648,26 @@ func (a *app) renderChannelActionMenuButton(c *ui.Context, key, cfgID string, ch
 	return btn
 }
 
+// Grid and compact cards reuse the three-digit labels on each visible row.
+var paddedChannelOrdinals = func() [1000]string {
+	var labels [1000]string
+	for n := range labels {
+		labels[n] = string([]byte{byte('0' + n/100), byte('0' + n/10%10), byte('0' + n%10)})
+	}
+	return labels
+}()
+
+func channelOrdinalLabel(n int) string {
+	if uint(n) < uint(len(paddedChannelOrdinals)) {
+		return paddedChannelOrdinals[n]
+	}
+	return strconv.Itoa(n)
+}
+
 // renderChannelCardGridView renders the APTV 宫格 layout (16:9 thumbnail + corner channel number/group/latency + clean title).
 func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pagesChannelProjection, prefix string, gs *ui.GridState, selectedID *string, isFavList, allowReorder bool) {
 	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
 	cfg := a.findConfigByID(cfgID)
 	showGroup := a.settings.showGroup && (cfg == nil || !cfg.HideGroup())
 	items := proj.items
@@ -2615,7 +2685,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 		dragGuard.setRenderedWithRev(itemIDs, proj.rev)
 	}
 
-	gs.Key = func(i int) any { return prefix + ":" + itemSelectionID(items[i], isFavList) }
+	gs.Key = func(i int) any { return itemIDs[i] }
 	gs.Label = func(i int) string { return items[i].Name() }
 	gs.Selected = &selIdx
 	sel := a.beginChannelGridSelection(gs, items, isFavList, batchMode)
@@ -2636,7 +2706,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 		gv = ui.GridView(c.Key(prefix+"-gridview"), gs, len(items), 208, 152, func(i int) {
 			wrapItem(func() {
 				ch := items[i]
-				eid := itemSelectionID(ch, isFavList)
+				eid := itemIDs[i]
 				isFav := a.isChannelFavorited(cfg, ch)
 				subCount := ch.SubChannelCount()
 				probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
@@ -2664,9 +2734,9 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 					a.buildChannelMenu(m, cfgID, ch, items, i, isFavList)
 				})
 				card.Children(func() {
-					playBtn := ui.ButtonBase(c.Key(prefix + "-play-" + eid)).
+					playBtn := ui.ButtonBase(c.Key("play")).
 						FillWidth().Grow(1).Padding(0).Radius(10).Clip().
-						Cursor(ui.CursorPointer).Label(a.locText("播放") + " " + ch.Name())
+						Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
 					switch {
 					case batchMode && a.batchSelected[eid]:
 						playBtn.Border(1.5, tk.Primary)
@@ -2697,7 +2767,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 							ui.Row(c).Absolute().Bottom(6).Left(6).AlignItems(ui.Center).Gap(4).Children(func() {
 								ui.Box(c).Padding(1, 5).Radius(tk.BorderRadiusXS).
 									Background(ui.Hex("#000000").Alpha(0.58)).Children(func() {
-									ui.Text(c, fmt.Sprintf("%03d", i+1)).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									ui.Text(c, channelOrdinalLabel(i+1)).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
 								})
 								if a.channelShowsIPv6Badge(ch) {
 									ui.Box(c).Padding(1, 5).Radius(tk.BorderRadiusXS).
@@ -2723,7 +2793,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 									if subCount > 0 {
 										ui.Box(c).Shrink(0).Padding(1, 5).Radius(tk.BorderRadiusXS).
 											Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-											ui.Text(c, fmt.Sprintf(a.locText("%d 线路"), subCount+1)).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+											ui.Text(c, fmt.Sprintf(tr("%d 线路"), subCount+1)).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
 										})
 									}
 								})
@@ -2737,8 +2807,8 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 					ui.Row(c).FillWidth().Height(24).AlignItems(ui.Center).Padding(0, 2).Gap(6).Shrink(0).Children(func() {
 						if batchMode {
 							checked := a.batchSelected[eid]
-							cb := choice.Checkbox(c.Key(prefix+"-bsel-"+eid), &checked, "", choice.CheckboxProps{Size: 15}).
-								Label(a.locText("勾选") + " " + ch.Name())
+							cb := choice.Checkbox(c.Key("select"), &checked, "", choice.CheckboxProps{Size: 15}).
+								Label(tr("勾选") + " " + ch.Name())
 							a.registerMarqueeExclude(prefix, cb)
 							if cb.Changed() {
 								mods := cb.ClickModifiers()
@@ -2749,7 +2819,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 								selectionDirty = true
 							}
 						}
-						titleBtn := ui.ButtonBase(c.Key(prefix + "-title-" + eid)).
+						titleBtn := ui.ButtonBase(c.Key("title")).
 							Row().Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).Justify(ui.Start).Gap(6).
 							Padding(0).Cursor(ui.CursorPointer)
 						titleBtn.Children(func() {
@@ -2779,7 +2849,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 	}
 	if gv.Changed() {
 		if selIdx >= 0 && selIdx < len(items) {
-			*selectedID = itemSelectionID(items[selIdx], isFavList)
+			*selectedID = itemIDs[selIdx]
 		} else {
 			*selectedID = ""
 		}
@@ -2790,7 +2860,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 	}
 	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
 		if batchMode {
-			eid := itemSelectionID(items[selIdx], isFavList)
+			eid := itemIDs[selIdx]
 			a.toggleChannelGridSelection(sel, gs, selIdx, eid)
 			if pivot != nil {
 				pivot.anchorID = eid
@@ -2809,6 +2879,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 // clean title + badges right, zero raw URL clutter, click card to play).
 func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pagesChannelProjection, prefix string, gs *ui.GridState, selectedID *string, isFavList, allowReorder bool) {
 	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
 	cfg := a.findConfigByID(cfgID)
 	showGroup := a.settings.showGroup && (cfg == nil || !cfg.HideGroup())
 	items := proj.items
@@ -2825,7 +2896,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 		dragGuard.setRenderedWithRev(itemIDs, proj.rev)
 	}
 
-	gs.Key = func(i int) any { return prefix + ":l:" + itemSelectionID(items[i], isFavList) }
+	gs.Key = func(i int) any { return itemIDs[i] }
 	gs.Label = func(i int) string { return items[i].Name() }
 	gs.Selected = &selIdx
 	sel := a.beginChannelGridSelection(gs, items, isFavList, batchMode)
@@ -2846,7 +2917,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 		gv = ui.GridView(c.Key(prefix+"-listview"), gs, len(items), 340, 74, func(i int) {
 			wrapItem(func() {
 				ch := items[i]
-				eid := itemSelectionID(ch, isFavList)
+				eid := itemIDs[i]
 				isFav := a.isChannelFavorited(cfg, ch)
 				probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
 
@@ -2860,8 +2931,8 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 				card.Children(func() {
 					if batchMode {
 						checked := a.batchSelected[eid]
-						cb := choice.Checkbox(c.Key(prefix+"-lbsel-"+eid), &checked, "", choice.CheckboxProps{Size: 15}).
-							Label(a.locText("勾选") + " " + ch.Name())
+						cb := choice.Checkbox(c.Key("select"), &checked, "", choice.CheckboxProps{Size: 15}).
+							Label(tr("勾选") + " " + ch.Name())
 						a.registerMarqueeExclude(prefix, cb)
 						if cb.Changed() {
 							mods := cb.ClickModifiers()
@@ -2872,8 +2943,8 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 							selectionDirty = true
 						}
 					}
-					playArea = ui.ButtonBase(c.Key(prefix + "-list-play-" + eid)).Row().Grow(1).MinWidth(0).Clip().
-						AlignItems(ui.Center).Justify(ui.Start).Gap(10).Padding(0).Cursor(ui.CursorPointer).Label(a.locText("播放") + " " + ch.Name())
+					playArea = ui.ButtonBase(c.Key("play")).Row().Grow(1).MinWidth(0).Clip().
+						AlignItems(ui.Center).Justify(ui.Start).Gap(10).Padding(0).Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
 					playArea.Children(func() {
 						ui.Box(c).Size(94, 54).Radius(tk.BorderRadiusSM).Clip().Shrink(0).
 							Background(tk.FillTertiary).Border(1, tk.BorderSecondary).Children(func() {
@@ -2887,7 +2958,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 								}
 							})
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Clip().Children(func() {
-								ui.Text(c, fmt.Sprintf("%03d", i+1)).FontSize(10.5).Font("monospace").TextColor(tk.TextDescription).SingleLine().Shrink(0)
+								ui.Text(c, channelOrdinalLabel(i+1)).FontSize(10.5).Font("monospace").TextColor(tk.TextDescription).SingleLine().Shrink(0)
 								if showGroup {
 									lobeTag(c, ch.Group(), "", display.TagFilled).MaxWidth(96).Clip().Shrink(1).MinWidth(0)
 								}
@@ -2897,7 +2968,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 								a.renderResolutionBadgeKeyed(c, cfg, ch, probeKey, false)
 								a.renderLatencyBadgeKeyed(c, cfg, ch, probeKey, false)
 								if ch.SubChannelCount() > 0 {
-									lobeTag(c, fmt.Sprintf(a.locText("%d 线路"), ch.SubChannelCount()+1), display.TagInfo, display.TagFilled).Shrink(0)
+									lobeTag(c, fmt.Sprintf(tr("%d 线路"), ch.SubChannelCount()+1), display.TagInfo, display.TagFilled).Shrink(0)
 								}
 							})
 						})
@@ -2916,7 +2987,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 						}
 					}
-					menuBtn := a.renderChannelActionMenuButton(c, prefix+"-list-menu-"+eid, cfgID, ch, items, i, isFavList)
+					menuBtn := a.renderChannelActionMenuButton(c, "menu", cfgID, ch, items, i, isFavList)
 					a.registerMarqueeExclude(prefix, menuBtn)
 				})
 				switch {
@@ -2947,7 +3018,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 	}
 	if gv.Changed() {
 		if selIdx >= 0 && selIdx < len(items) {
-			*selectedID = itemSelectionID(items[selIdx], isFavList)
+			*selectedID = itemIDs[selIdx]
 		} else {
 			*selectedID = ""
 		}
@@ -2958,7 +3029,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 	}
 	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
 		if batchMode {
-			eid := itemSelectionID(items[selIdx], isFavList)
+			eid := itemIDs[selIdx]
 			a.toggleChannelGridSelection(sel, gs, selIdx, eid)
 			if pivot != nil {
 				pivot.anchorID = eid
@@ -2975,6 +3046,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 
 func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pagesChannelProjection, prefix string, gs *ui.GridState, selectedID *string, isFavList, allowReorder bool) {
 	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
 	cfg := a.findConfigByID(cfgID)
 	showGroup := a.settings.showGroup && (cfg == nil || !cfg.HideGroup())
 	items := proj.items
@@ -2991,7 +3063,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 		dragGuard.setRenderedWithRev(itemIDs, proj.rev)
 	}
 
-	gs.Key = func(i int) any { return prefix + ":s:" + itemSelectionID(items[i], isFavList) }
+	gs.Key = func(i int) any { return itemIDs[i] }
 	gs.Label = func(i int) string { return items[i].Name() }
 	gs.Selected = &selIdx
 	sel := a.beginChannelGridSelection(gs, items, isFavList, batchMode)
@@ -3012,7 +3084,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 		gv = ui.GridView(c.Key(prefix+"-simpleview"), gs, len(items), 236, 46, func(i int) {
 			wrapItem(func() {
 				ch := items[i]
-				eid := itemSelectionID(ch, isFavList)
+				eid := itemIDs[i]
 				isFav := a.isChannelFavorited(cfg, ch)
 				probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
 				if a.isLiveUI() && !a.previewPaused && !a.isActivePlaybackBlockingBackgroundPreview() && a.settings.showDelay && (cfg == nil || !cfg.HideDelay) {
@@ -3028,8 +3100,8 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 				row.Children(func() {
 					if batchMode {
 						checked := a.batchSelected[eid]
-						cb := choice.Checkbox(c.Key(prefix+"-sbsel-"+eid), &checked, "", choice.CheckboxProps{Size: 15}).
-							Label(a.locText("勾选") + " " + ch.Name())
+						cb := choice.Checkbox(c.Key("select"), &checked, "", choice.CheckboxProps{Size: 15}).
+							Label(tr("勾选") + " " + ch.Name())
 						a.registerMarqueeExclude(prefix, cb)
 						if cb.Changed() {
 							mods := cb.ClickModifiers()
@@ -3040,9 +3112,9 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 							selectionDirty = true
 						}
 					}
-					playBtn = ui.ButtonBase(c.Key(prefix+"-s-play-"+eid)).Row().
+					playBtn = ui.ButtonBase(c.Key("play")).Row().
 						Grow(1).MinWidth(0).Clip().AlignItems(ui.Center).Justify(ui.Start).Gap(6).
-						Padding(4, 2).Cursor(ui.CursorPointer).Label(a.locText("播放") + " " + ch.Name())
+						Padding(4, 2).Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
 					playBtn.Children(func() {
 						ui.Text(c, ch.Name()).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine().Grow(1).MinWidth(0)
 						if showGroup {
@@ -3071,7 +3143,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 						}
 					}
-					menuBtn := a.renderChannelActionMenuButton(c, prefix+"-s-menu-"+eid, cfgID, ch, items, i, isFavList)
+					menuBtn := a.renderChannelActionMenuButton(c, "menu", cfgID, ch, items, i, isFavList)
 					a.registerMarqueeExclude(prefix, menuBtn)
 				})
 				switch {
@@ -3102,7 +3174,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 	}
 	if gv.Changed() {
 		if selIdx >= 0 && selIdx < len(items) {
-			*selectedID = itemSelectionID(items[selIdx], isFavList)
+			*selectedID = itemIDs[selIdx]
 		} else {
 			*selectedID = ""
 		}
@@ -3113,7 +3185,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 	}
 	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
 		if batchMode {
-			eid := itemSelectionID(items[selIdx], isFavList)
+			eid := itemIDs[selIdx]
 			a.toggleChannelGridSelection(sel, gs, selIdx, eid)
 			if pivot != nil {
 				pivot.anchorID = eid
@@ -3190,20 +3262,56 @@ func (a *app) localizedConfigTypeLabel(t model.ConfigType) string {
 	}
 }
 
-func (a *app) renderConfigsPage(c *ui.Context) {
-	tk := lobeTokens(c)
+type pagesConfigsProjection struct {
+	generation    uint64
+	query         string
+	showArchived  bool
+	configs       []*model.Config
+	ids           []string
+	index         map[string]int
+	archivedCount int
+	rev           uint64
+}
 
-	var visible []*model.Config
-	archivedCount := 0
+func (a *app) configsPageProjection() *pagesConfigsProjection {
+	extra := a.pagesExtra()
+	cached := &extra.configsProj
+	if cached.rev != 0 && cached.generation == a.configsViewRev &&
+		cached.query == a.cfgSearchQuery && cached.showArchived == a.showArchivedConfigs {
+		return cached
+	}
+
+	query := normalizedChannelQuery(a.cfgSearchQuery)
+	extra.projRev++
+	next := pagesConfigsProjection{
+		generation: a.configsViewRev, query: a.cfgSearchQuery,
+		showArchived: a.showArchivedConfigs, rev: extra.projRev,
+		index: make(map[string]int),
+	}
 	for _, cfg := range a.configs {
 		if cfg.Archive {
-			archivedCount++
+			next.archivedCount++
 		}
-		if !a.configShownOnConfigsPage(cfg) {
+		if !configMatchesPage(cfg, next.showArchived, query) {
 			continue
 		}
-		visible = append(visible, cfg)
+		if _, exists := next.index[cfg.ID]; !exists {
+			next.index[cfg.ID] = len(next.configs)
+		}
+		next.configs = append(next.configs, cfg)
+		next.ids = append(next.ids, cfg.ID)
 	}
+	// Callbacks and the drag guard retain the immutable slices from their build.
+	*cached = next
+	return cached
+}
+
+func (a *app) renderConfigsPage(c *ui.Context) {
+	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
+	proj := a.configsPageProjection()
+	visible, visibleIDs, visibleIndex := proj.configs, proj.ids, proj.index
+	archivedCount, visibleRev := proj.archivedCount, proj.rev
 
 	// Keyboard batch/edit keys: Esc leaves edit mode cleanly, and Cmd+A chooses every config the
 	// page lists (archived ones only while 显示已归档 shows them). Cmd+A stays with a text field
@@ -3231,9 +3339,9 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 	// IDs, and the dialog is only built while it is open, so a closed one never claims a key.
 	if a.configsBatchDeleteOpen {
 		a.renderDestructiveConfirm(c, "modal-batch-delete-cfgs", &a.configsBatchDeleteOpen,
-			a.locText("删除选中配置？"),
-			fmt.Sprintf(a.locText("删除后无法恢复，确定删除选中的 %d 项配置吗？"), len(a.configsBatchDeleteIDs)),
-			a.locText("确认删除"),
+			tr("删除选中配置？"),
+			fmt.Sprintf(tr("删除后无法恢复，确定删除选中的 %d 项配置吗？"), len(a.configsBatchDeleteIDs)),
+			tr("确认删除"),
 			func() {
 				idsToDelete := slices.Clone(a.configsBatchDeleteIDs)
 				for _, id := range idsToDelete {
@@ -3253,19 +3361,19 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 
 	if len(a.configs) == 0 {
 		a.renderEmptyCentered(c, func() {
-			ui.Text(c, a.locText("请点击右上角添加按钮添加配置")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
+			ui.Text(c, tr("请点击右上角添加按钮添加配置")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Margin(4, 0, 0, 0).Children(func() {
-				if action.Button(c.Key("cfg-empty-add-config"), a.locText("添加配置"), action.ButtonProps{
+				if action.Button(c.Key("cfg-empty-add-config"), tr("添加配置"), action.ButtonProps{
 					Variant: action.Primary,
 					Size:    theme.Small,
 				}).Clicked() {
 					a.openAddConfigModal(0)
 				}
-				if action.Button(c.Key("cfg-sync-tutorial"), a.locText("查看配置同步教程"), action.ButtonProps{
+				if action.Button(c.Key("cfg-sync-tutorial"), tr("查看配置同步教程"), action.ButtonProps{
 					Variant: action.Text,
 					Size:    theme.Small,
 				}).TextColor(tk.Info).Clicked() {
-					a.guideModalTitle = a.locText("配置导入与同步教程")
+					a.guideModalTitle = tr("配置导入与同步教程")
 					a.guideModalOpen = true
 				}
 			})
@@ -3276,9 +3384,9 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 	ui.Column(c.Key("configs-body-col")).Grow(1).FillWidth().MinHeight(0).Children(func() {
 		if archivedCount > 0 {
 			ui.Row(c).FillWidth().Padding(12, 20, 0, 20).Justify(ui.End).Children(func() {
-				lbl := fmt.Sprintf(a.locText("显示已归档 (%d)"), archivedCount)
+				lbl := fmt.Sprintf(tr("显示已归档 (%d)"), archivedCount)
 				if a.showArchivedConfigs {
-					lbl = a.locText("隐藏已归档")
+					lbl = tr("隐藏已归档")
 				}
 				if action.Button(c.Key("toggle-archived"), lbl, action.ButtonProps{
 					Variant: action.Filled,
@@ -3297,9 +3405,9 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 		}
 
 		if len(visible) == 0 {
-			emptyMsg := a.locText("未找到匹配的配置")
+			emptyMsg := tr("未找到匹配的配置")
 			if strings.TrimSpace(a.cfgSearchQuery) == "" && archivedCount > 0 && !a.showArchivedConfigs {
-				emptyMsg = a.locText("所有配置均已归档")
+				emptyMsg = tr("所有配置均已归档")
 			}
 			ui.Column(c).FillWidth().Padding(80, 20).Center().Children(func() {
 				ui.Text(c, emptyMsg).FontSize(14).TextColor(tk.TextDescription)
@@ -3310,12 +3418,8 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 		// A List keeps the page's place and lets a config row be dragged to another place;
 		// rows keep their state with the config id, so a drag or a refresh leaves them where
 		// the page shows them.
-		visibleIDs := make([]string, len(visible))
-		for i, cfg := range visible {
-			visibleIDs[i] = cfg.ID
-		}
 		dragGuard := dragOrderGuardState(c, "drag-guard:configs")
-		dragGuard.setRendered(visibleIDs)
+		dragGuard.setRenderedWithRev(visibleIDs, visibleRev)
 		extra := a.pagesExtra()
 		ls := ui.Local(c.Root(), "configs-list-state", func() ui.ListState { return ui.ListState{} })
 		ls.Key = func(i int) any { return visible[i].ID }
@@ -3323,7 +3427,9 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 		selIdx := -1
 		if a.configsEditMode {
 			if extra.configsSelectedID != "" {
-				selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == extra.configsSelectedID })
+				if i, ok := visibleIndex[extra.configsSelectedID]; ok {
+					selIdx = i
+				}
 			}
 			if selIdx < 0 && extra.configsSelectedID != "" {
 				extra.configsSelectedID = ""
@@ -3338,16 +3444,16 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 			// survives while it still names a visible row, and follows the active config again
 			// when that one moved from outside the list.
 			if extra.configsSelectedID != "" && extra.configsSelectedActiveCfg == a.activeConfigID {
-				selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool {
-					return cfg.ID == extra.configsSelectedID && cfg.Archive
-				})
+				if i, ok := visibleIndex[extra.configsSelectedID]; ok && visible[i].Archive {
+					selIdx = i
+				}
 			}
 			if selIdx < 0 {
 				extra.configsSelectedID = ""
 				if a.activeConfigID != "" {
-					selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == a.activeConfigID && !cfg.Archive })
-					if selIdx >= 0 {
-						extra.configsSelectedID = visible[selIdx].ID
+					if i, ok := visibleIndex[a.activeConfigID]; ok && !visible[i].Archive {
+						selIdx = i
+						extra.configsSelectedID = visible[i].ID
 					}
 				}
 			}
@@ -3389,61 +3495,61 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 						card.Background(tk.FillQuaternary).Border(1, tk.Border)
 					}
 					if !a.configsEditMode && !cfg.Archive && !active {
-						card.Cursor(ui.CursorPointer).Tooltip(a.locText("应用配置"))
+						card.Cursor(ui.CursorPointer).Tooltip(tr("应用配置"))
 					}
 					buildCfgMenu := func(m *ui.Menu) {
-						if !active && !cfg.Archive && m.Item(a.locText("应用配置")).Chosen() {
+						if !active && !cfg.Archive && m.Item(tr("应用配置")).Chosen() {
 							_ = a.selectConfig(cfg.ID)
 						}
-						if m.Item(a.locText("编辑配置")).Chosen() {
+						if m.Item(tr("编辑配置")).Chosen() {
 							a.openEditConfigModal(cfg)
 						}
-						if !cfg.Archive && m.Item(a.locText("刷新配置")).Chosen() {
+						if !cfg.Archive && m.Item(tr("刷新配置")).Chosen() {
 							if canRefresh {
 								a.refreshConfigAsync(cfg)
 							} else {
 								a.refreshLocalConfigAssets(cfg)
 							}
 						}
-						if m.Item(a.locText("分类管理...")).Chosen() {
+						if m.Item(tr("分类管理...")).Chosen() {
 							a.openCategoryManageModal(cfg)
 						}
 						if canWrite {
 							m.Separator()
-							if m.Item(a.locText("添加单个频道")).Chosen() {
+							if m.Item(tr("添加单个频道")).Chosen() {
 								a.openAddChannelModalTab(cfg.ID, 0)
 							}
-							if m.Item(a.locText("添加多个频道")).Chosen() {
+							if m.Item(tr("添加多个频道")).Chosen() {
 								a.openAddChannelModalTab(cfg.ID, 1)
 							}
-							if m.Item(a.locText("添加融合频道")).Chosen() {
+							if m.Item(tr("添加融合频道")).Chosen() {
 								a.openAddChannelModalTab(cfg.ID, 2)
 							}
 						}
 						m.Separator()
-						if cfg.RemoteURL != "" && m.Item(a.locText("拷贝链接")).Chosen() {
+						if cfg.RemoteURL != "" && m.Item(tr("拷贝链接")).Chosen() {
 							mygo.Clipboard.WriteText(cfg.RemoteURL)
-							a.setNotice(a.locText("已拷贝配置链接"), false)
+							a.setNotice(tr("已拷贝配置链接"), false)
 						}
-						if m.Item(a.locText("导出 M3U")).Chosen() {
+						if m.Item(tr("导出 M3U")).Chosen() {
 							a.exportConfigM3UAsync(cfg)
 						}
 						m.Separator()
-						if m.Item(a.locText("上移")).Disabled(a.configMoveTarget(cfg.ID, -1) < 0).Chosen() {
+						if m.Item(tr("上移")).Disabled(a.configMoveTarget(cfg.ID, -1) < 0).Chosen() {
 							a.moveConfigOrder(cfg.ID, -1)
 						}
-						if m.Item(a.locText("下移")).Disabled(a.configMoveTarget(cfg.ID, 1) < 0).Chosen() {
+						if m.Item(tr("下移")).Disabled(a.configMoveTarget(cfg.ID, 1) < 0).Chosen() {
 							a.moveConfigOrder(cfg.ID, 1)
 						}
-						archLbl := a.locText("归档")
+						archLbl := tr("归档")
 						if cfg.Archive {
-							archLbl = a.locText("移出归档")
+							archLbl = tr("移出归档")
 						}
 						if m.Item(archLbl).Chosen() {
 							_ = a.toggleArchiveConfig(cfg)
 						}
 						m.Separator()
-						if m.Item(a.locText("删除")).Chosen() {
+						if m.Item(tr("删除")).Chosen() {
 							a.requestDeleteConfig(cfg)
 						}
 					}
@@ -3473,10 +3579,10 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 									ui.Text(c, fmt.Sprintf("#%d", i+1)).FontSize(11).Font("monospace").TextColor(tk.TextQuaternary).SingleLine().Shrink(0)
 								}
 								if cfg.Invalid {
-									lobeTag(c, a.locText("已失效"), display.TagError, display.TagFilled).Shrink(0)
+									lobeTag(c, tr("已失效"), display.TagError, display.TagFilled).Shrink(0)
 								}
 								if cfg.Archive {
-									lobeTag(c, a.locText("已归档"), display.TagGray, display.TagOutlined).Shrink(0)
+									lobeTag(c, tr("已归档"), display.TagGray, display.TagOutlined).Shrink(0)
 								}
 								if hasEPG {
 									lobeTag(c, "EPG", "", display.TagFilled).Shrink(0)
@@ -3484,15 +3590,15 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 							})
 
 							stats := strings.ReplaceAll(
-								fmt.Sprintf(a.locText("%d 个频道  ·  %d 个分组"), cfg.ChannelCount, len(cfg.CategoryList)),
+								fmt.Sprintf(tr("%d 个频道  ·  %d 个分组"), cfg.ChannelCount, len(cfg.CategoryList)),
 								"  ·  ", " · ",
 							)
 							if len(cfg.BanCategoryList) > 0 {
-								stats += fmt.Sprintf(a.locText("（隐藏 %d）"), len(cfg.BanCategoryList))
+								stats += fmt.Sprintf(tr("（隐藏 %d）"), len(cfg.BanCategoryList))
 							}
 							meta := a.localizedConfigTypeLabel(cfg.Type) + " · " + stats
 							if cfg.ExpDate != "" {
-								meta += strings.ReplaceAll(a.locText("  ·  到期 "), "  ·  ", " · ") + cfg.ExpDate
+								meta += strings.ReplaceAll(tr("  ·  到期 "), "  ·  ", " · ") + cfg.ExpDate
 							}
 							if !cfg.UpdatedAt.IsZero() {
 								meta += " · " + cfg.UpdatedAt.Format("01-02 15:04")
@@ -3509,7 +3615,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 								}
 								sel := a.configsEditSelected[cfg.ID]
 								cb := choice.Checkbox(c.Key("cfg-esel-"+cfg.ID), &sel, "", choice.CheckboxProps{Size: 16}).
-									Label(a.locText("勾选") + " " + cfg.DisplayTitle())
+									Label(tr("勾选") + " " + cfg.DisplayTitle())
 								if cb.Changed() {
 									if sel {
 										a.configsEditSelected[cfg.ID] = true
@@ -3538,13 +3644,13 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 							// quiet icon actions in normal mode (clicking the card itself switches configs).
 							ui.Row(c).AlignItems(ui.Center).Gap(4).Shrink(0).Children(func() {
 								if a.configsEditMode {
-									if lobeActionIcon(c.Key("up-"+cfg.ID), lucide.ChevronUp(), a.locText("上移"), false, a.configMoveTarget(cfg.ID, -1) < 0) {
+									if lobeActionIcon(c.Key("up-"+cfg.ID), lucide.ChevronUp(), tr("上移"), false, a.configMoveTarget(cfg.ID, -1) < 0) {
 										a.moveConfigOrder(cfg.ID, -1)
 									}
-									if lobeActionIcon(c.Key("down-"+cfg.ID), lucide.ChevronDown(), a.locText("下移"), false, a.configMoveTarget(cfg.ID, 1) < 0) {
+									if lobeActionIcon(c.Key("down-"+cfg.ID), lucide.ChevronDown(), tr("下移"), false, a.configMoveTarget(cfg.ID, 1) < 0) {
 										a.moveConfigOrder(cfg.ID, 1)
 									}
-									if action.Button(c.Key("edit-"+cfg.ID), a.locText("编辑"), action.ButtonProps{
+									if action.Button(c.Key("edit-"+cfg.ID), tr("编辑"), action.ButtonProps{
 										Variant: action.Filled,
 										Size:    theme.Small,
 									}).Clicked() {
@@ -3556,7 +3662,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 											Variant:   action.ActionIconBorderless,
 											BlockSize: 28,
 											GlyphSize: 14,
-											Title:     a.locText("刷新配置"),
+											Title:     tr("刷新配置"),
 										})
 										if refreshBtn.Pressed() || refreshBtn.Clicked() {
 											trailingActionHandled = true
@@ -3573,7 +3679,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 										Variant:   action.ActionIconBorderless,
 										BlockSize: 28,
 										GlyphSize: 14,
-										Title:     a.locText("编辑配置"),
+										Title:     tr("编辑配置"),
 									})
 									if editBtn.Pressed() || editBtn.Clicked() {
 										trailingActionHandled = true
@@ -3585,7 +3691,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 										Variant:   action.ActionIconBorderless,
 										BlockSize: 28,
 										GlyphSize: 15,
-										Title:     a.locText("配置操作：") + cfg.DisplayTitle(),
+										Title:     tr("配置操作：") + cfg.DisplayTitle(),
 									})
 									if moreBtn.Pressed() || moreBtn.Clicked() {
 										trailingActionHandled = true
@@ -3761,21 +3867,21 @@ func listPadTop(archivedCount int) float32 {
 // with horizontally scrolling strips of playable channel cards (25-search-results.png).
 func (a *app) renderSearchPage(c *ui.Context) {
 	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
 	extra := a.pagesExtra()
 	extra.probeNetSig = a.pagesProbeNetSignature()
-	q := strings.TrimSpace(strings.ToLower(a.globalSearchQuery))
-
 	// A new query is a new result set: strip limits of the old one must not hide its hits.
 	if extra.globalSearchQuerySeen != a.globalSearchQuery {
 		extra.globalSearchQuerySeen = a.globalSearchQuery
+		extra.globalSearchQueryNorm = strings.ToLower(strings.TrimSpace(a.globalSearchQuery))
 		a.searchStripLimit = nil
 	}
-
+	q := extra.globalSearchQueryNorm
 	if q == "" {
 		a.renderEmptyCentered(c, func() {
 			ui.Icon(c, lucide.Search()).FontSize(34).TextColor(tk.TextQuaternary)
-			ui.Text(c, a.locText("请输入您想要搜索的频道名称")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
-			ui.Text(c, a.locText("不区分大小写")).FontSize(12.5).TextColor(tk.TextDescription)
+			ui.Text(c, tr("请输入您想要搜索的频道名称")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
+			ui.Text(c, tr("不区分大小写")).FontSize(12.5).TextColor(tk.TextDescription)
 		})
 		return
 	}
@@ -3790,7 +3896,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 			if hydrating > 0 {
 				a.renderSearchHydratingHint(c, tk, hydrating)
 			} else {
-				ui.Text(c, fmt.Sprintf(a.locText("未找到「%s」"), strings.TrimSpace(a.globalSearchQuery))).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
+				ui.Text(c, fmt.Sprintf(tr("未找到「%s」"), strings.TrimSpace(a.globalSearchQuery))).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
 			}
 		})
 		return
@@ -3798,7 +3904,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 
 	layout.ScrollArea(c.Key("search-results-scroll"), layout.ScrollAreaProps{}, func() {
 		ui.Column(c).FillWidth().Padding(16, 20, 24, 20).Gap(18).Children(func() {
-			ui.Text(c, fmt.Sprintf(a.locText("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
+			ui.Text(c, fmt.Sprintf(tr("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
 				FontSize(12).TextColor(tk.TextDescription).SingleLine()
 			if hydrating > 0 {
 				a.renderSearchHydratingHint(c, tk, hydrating)
@@ -3817,10 +3923,10 @@ func (a *app) renderSearchPage(c *ui.Context) {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Icon(c, configTypeIcon(cfg.Type)).FontSize(14).TextColor(tk.TextSecondary).Shrink(0)
 						ui.Text(c, cfg.DisplayTitle()).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-						ui.Text(c, fmt.Sprintf(a.locText("共 %d 个频道"), len(hits))).FontSize(12).TextColor(tk.TextDescription).SingleLine()
+						ui.Text(c, fmt.Sprintf(tr("共 %d 个频道"), len(hits))).FontSize(12).TextColor(tk.TextDescription).SingleLine()
 						ui.Spacer(c)
 						if remaining > 0 {
-							if action.Button(c.Key("sg-expand-"+cfg.ID), fmt.Sprintf(a.locText("展开更多 (+%d)"), remaining), action.ButtonProps{
+							if action.Button(c.Key("sg-expand-"+cfg.ID), fmt.Sprintf(tr("展开更多 (+%d)"), remaining), action.ButtonProps{
 								Variant: action.Text,
 								Size:    theme.Small,
 							}).Clicked() {
@@ -3836,7 +3942,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 						ui.Row(c).Gap(10).Padding(2, 0, 6, 0).Children(func() {
 							for i := 0; i < limit; i++ {
 								ch := hits[i]
-								eid := g.ids[i]
+								eid := ch.EntryID()
 								isFav := a.isChannelFavorited(cfg, ch)
 								probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
 								card := ui.Column(c.Key("sr-" + cfg.ID + "-" + eid)).Width(196).Height(142).Gap(6).Shrink(0)
@@ -3846,7 +3952,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 								card.Children(func() {
 									playBtn := ui.ButtonBase(c.Key("sr-play-" + cfg.ID + "-" + eid)).
 										FillWidth().Grow(1).Padding(0).Radius(10).Clip().
-										Cursor(ui.CursorPointer).Label(a.locText("播放") + " " + ch.Name())
+										Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
 									switch {
 									case playBtn.Pressed():
 										playBtn.Border(1, tk.TextTertiary)
@@ -3904,7 +4010,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 								moreBtn := ui.ButtonBase(c.Key("sr-more-page-"+cfg.ID)).
 									Column().Width(148).Height(142).Shrink(0).Center().Gap(6).Radius(tk.BorderRadius).
 									Background(tk.FillQuaternary).Border(1, tk.BorderSecondary).Cursor(ui.CursorPointer).
-									Label(fmt.Sprintf(a.locText("展开更多 (+%d)"), remaining))
+									Label(fmt.Sprintf(tr("展开更多 (+%d)"), remaining))
 								switch {
 								case moreBtn.Pressed():
 									moreBtn.Background(tk.FillTertiary)
@@ -3912,8 +4018,8 @@ func (a *app) renderSearchPage(c *ui.Context) {
 									moreBtn.Background(tk.FillSecondary)
 								}
 								moreBtn.Children(func() {
-									ui.Text(c, a.locText("展开更多")).FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
-									ui.Text(c, fmt.Sprintf(a.locText("剩余 %d 个频道"), remaining)).FontSize(11.5).TextColor(tk.TextDescription)
+									ui.Text(c, tr("展开更多")).FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
+									ui.Text(c, fmt.Sprintf(tr("剩余 %d 个频道"), remaining)).FontSize(11.5).TextColor(tk.TextDescription)
 								})
 								if moreBtn.Clicked() {
 									if a.searchStripLimit == nil {

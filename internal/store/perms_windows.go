@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+
+	"binggantv/internal/model"
 )
 
 // RestrictFileToCurrentUser rewrites path's DACL so that ONLY the account running this
@@ -105,6 +107,9 @@ func restrictPathToCurrentUser(path string, isDir bool) (err error) {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return errors.New("refusing to restrict a reparse point")
 	}
+	if !isDir && info.NumberOfLinks > 1 {
+		return errors.New("refusing to restrict a hard-linked file")
+	}
 	if (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != isDir {
 		return errors.New("unexpected file or directory type")
 	}
@@ -122,13 +127,20 @@ func restrictPathToCurrentUser(path string, isDir bool) (err error) {
 	}
 	secInfo := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
 	var newOwner *windows.SID
-	if hasWriteOwner {
-		if sd, sdErr := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION); sdErr == nil {
-			if owner, _, ownerErr := sd.Owner(); ownerErr == nil && (owner == nil || !owner.Equals(sid)) {
-				secInfo |= windows.OWNER_SECURITY_INFORMATION
-				newOwner = sid
-			}
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	if owner == nil || !owner.Equals(sid) {
+		if !hasWriteOwner {
+			return windows.ERROR_ACCESS_DENIED
 		}
+		secInfo |= windows.OWNER_SECURITY_INFORMATION
+		newOwner = sid
 	}
 	return windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, secInfo, newOwner, nil, dacl, nil)
 }
@@ -201,4 +213,36 @@ func ownerOnlyDACL(isDir bool) (*windows.ACL, *windows.SID, error) {
 		return nil, nil, err
 	}
 	return acl, sid, nil
+}
+
+// Check raw components before Windows can interpret reserved names or trim the
+// final dot/space. Extended drive and UNC paths still name ordinary files.
+func validWindowsDatabasePath(dbPath string) bool {
+	name := filepath.ToSlash(dbPath)
+	if extended, ok := strings.CutPrefix(name, "//?/"); ok {
+		switch {
+		case len(extended) >= 4 && strings.EqualFold(extended[:4], "UNC/"):
+			name = "//" + extended[4:]
+		case len(extended) >= 3 && extended[1:3] == ":/":
+			name = extended
+		default:
+			return false
+		}
+	}
+	if strings.HasPrefix(name, "//") {
+		_, ok := model.LocalFileURL(name, nil)
+		return ok && model.IsWindowsFilename(filepath.Base(name)) && !strings.HasSuffix(name, "/")
+	}
+	if len(name) >= 2 && name[1] == ':' && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) {
+		name = name[2:]
+	}
+	if !model.IsWindowsFilename(filepath.Base(name)) || strings.HasSuffix(name, "/") {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part != "" && part != "." && part != ".." && !model.IsWindowsFilename(part) {
+			return false
+		}
+	}
+	return true
 }

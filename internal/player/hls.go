@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"math"
 	"net/http"
 	"net/url"
@@ -92,11 +93,10 @@ func ParseMasterPlaylist(raw string, baseURLs ...*url.URL) (*MasterPlaylist, err
 		return nil, err
 	}
 	mp.variables = variables
-	lines := strings.Split(expanded, "\n")
 	var pendingInf string
 	var pendingAttrs map[string]string
 
-	for _, line := range lines {
+	for line := range strings.SplitSeq(expanded, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
@@ -219,7 +219,7 @@ func ReferencedRenditions(mp *MasterPlaylist, chosen Variant) []Rendition {
 	}
 	noClosedCaptions := false
 	if chosen.Attributes["CLOSED-CAPTIONS"] == "NONE" {
-		for _, attr := range streamInfAttributes(chosen.StreamInfLine) {
+		for attr := range streamInfAttributes(chosen.StreamInfLine) {
 			key, value := streamInfAttribute(attr)
 			if key == "CLOSED-CAPTIONS" && value == "NONE" {
 				noClosedCaptions = true
@@ -251,20 +251,23 @@ func isHLSRenditionType(typ string) bool {
 const streamInfTag = "#EXT-X-STREAM-INF:"
 
 // streamInfAttributes splits the list while preserving the spelling, order and quoting of each attribute.
-func streamInfAttributes(line string) []string {
+func streamInfAttributes(line string) iter.Seq[string] {
 	attrs := strings.TrimPrefix(line, streamInfTag)
-	var parts []string
-	start, quoted := 0, false
-	for i, c := range attrs {
-		switch {
-		case c == '"':
-			quoted = !quoted
-		case c == ',' && !quoted:
-			parts = append(parts, attrs[start:i])
-			start = i + 1
+	return func(yield func(string) bool) {
+		start, quoted := 0, false
+		for i := 0; i < len(attrs); i++ {
+			switch {
+			case attrs[i] == '"':
+				quoted = !quoted
+			case attrs[i] == ',' && !quoted:
+				if !yield(attrs[start:i]) {
+					return
+				}
+				start = i + 1
+			}
 		}
+		yield(attrs[start:])
 	}
-	return append(parts, attrs[start:])
 }
 
 func streamInfAttribute(attr string) (key, value string) {
@@ -277,34 +280,44 @@ func miniMasterStreamInf(line string, renditions []Rendition) string {
 	for _, rendition := range renditions {
 		included[strings.ToUpper(rendition.Attributes["TYPE"])] = rendition.Attributes["GROUP-ID"]
 	}
-	attrs := streamInfAttributes(line)
-	kept := attrs[:0]
-	for _, attr := range attrs {
+	var out strings.Builder
+	out.Grow(min(len(line), 256))
+	out.WriteString(streamInfTag)
+	first := true
+	for attr := range streamInfAttributes(line) {
 		key, value := streamInfAttribute(attr)
 		group := included[key]
 		if !isHLSRenditionType(key) || (group != "" && group == strings.Trim(value, `"`)) ||
 			(key == "CLOSED-CAPTIONS" && value == "NONE") {
-			kept = append(kept, normalizeStreamInfFrameRate(attr))
+			if !first {
+				out.WriteByte(',')
+			}
+			first = false
+			if key == "FRAME-RATE" {
+				writeStreamInfFrameRate(&out, attr)
+			} else {
+				out.WriteString(attr)
+			}
 		}
 	}
-	return streamInfTag + strings.Join(kept, ",")
+	return out.String()
 }
 
-// normalizeStreamInfFrameRate rewrites a FRAME-RATE attribute to APTV's fixed
+// writeStreamInfFrameRate writes a FRAME-RATE attribute with APTV's fixed
 // three-decimal spelling (Ch. 5.7): FRAME-RATE=25 becomes FRAME-RATE=25.000 and
 // FRAME-RATE=29.97 becomes FRAME-RATE=29.970. Attributes without a usable
-// positive rate are returned unchanged so malformed masters still pass through.
-func normalizeStreamInfFrameRate(attr string) string {
-	key, value, ok := strings.Cut(attr, "=")
-	if !ok || !strings.EqualFold(strings.TrimSpace(key), "FRAME-RATE") {
-		return attr
-	}
+// positive rate are written unchanged so malformed masters still pass through.
+func writeStreamInfFrameRate(out *strings.Builder, attr string) {
+	_, value, _ := strings.Cut(attr, "=")
 	raw := strings.TrimSpace(strings.Trim(value, `"`))
 	rate, err := strconv.ParseFloat(raw, 64)
-	if err != nil || !(rate > 0) || math.IsNaN(rate) || math.IsInf(rate, 0) {
-		return attr
+	if err != nil || !(rate > 0) || math.IsInf(rate, 0) {
+		out.WriteString(attr)
+		return
 	}
-	return "FRAME-RATE=" + strconv.FormatFloat(rate, 'f', 3, 64)
+	var buf [32]byte
+	out.WriteString("FRAME-RATE=")
+	out.Write(strconv.AppendFloat(buf[:0], rate, 'f', 3, 64))
 }
 
 // BuildMiniMaster retains the chosen variant, its renditions, and master session keys.
@@ -385,6 +398,26 @@ func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 	return b.String(), nil
 }
 
+// partialHLSResponse also recognizes origins that send part of a manifest
+// with status 200. A range covering the whole representation is usable on 200.
+func partialHLSResponse(resp *http.Response) bool {
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode == http.StatusPartialContent
+	}
+	value := resp.Header.Get("Content-Range")
+	if value == "" {
+		return false
+	}
+	match := probeContentRange.FindStringSubmatch(strings.ToLower(strings.TrimSpace(value)))
+	if match == nil {
+		return true
+	}
+	end, endErr := strconv.ParseInt(match[1], 10, 64)
+	total, totalErr := strconv.ParseInt(match[2], 10, 64)
+	return endErr != nil || totalErr != nil || total <= 0 || end != total-1 ||
+		(resp.ContentLength >= 0 && resp.ContentLength != total)
+}
+
 // ResolveHLSPreselect fetches masterURL and applies APTV's 3-path preselection:
 // direct variant, mini-master (when separated renditions exist), or fallback on Set-Cookie conflict.
 func ResolveHLSPreselect(
@@ -412,6 +445,10 @@ func ResolveHLSPreselect(
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// A 206 can end on a valid variant line while omitting later variants.
+	if partialHLSResponse(resp) {
+		return nil, fmt.Errorf("partial HLS playlist (HTTP %d)", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -433,9 +470,13 @@ func ResolveHLSPreselect(
 	if headErr == io.EOF {
 		bodyBytes = head[:headN]
 	} else {
-		rest, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)-int64(headN)))
+		const maxMasterBytes = 4 << 20
+		rest, err := io.ReadAll(io.LimitReader(resp.Body, maxMasterBytes+1-int64(headN)))
 		if err != nil {
 			return nil, err
+		}
+		if headN+len(rest) > maxMasterBytes {
+			return nil, source.ErrHLSPlaylistTooLarge
 		}
 		bodyBytes = append(head[:headN], rest...)
 	}

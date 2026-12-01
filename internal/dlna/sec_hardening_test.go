@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,7 +93,6 @@ func TestSecHardeningMSEARCHReplyPinnedToPeer(t *testing.T) {
 	// Off-peer first: the LOCATION names another loopback host, so the sender
 	// is on the LAN but never the announced device.
 	send("http://127.0.0.3:12345/description.xml")
-	time.Sleep(50 * time.Millisecond)
 	send("http://127.0.0.1:12345/description.xml")
 
 	devices, err := discoverScan(t.Context(), client, 700*time.Millisecond, discovery.LocalAddr().String(), nil, false)
@@ -452,6 +452,18 @@ func TestSecHardeningMetadataTitleTruncated(t *testing.T) {
 	}
 }
 
+type heldDownloadWriter struct {
+	http.ResponseWriter
+	started chan<- struct{}
+	release <-chan struct{}
+}
+
+func (w heldDownloadWriter) Write(p []byte) (int, error) {
+	w.started <- struct{}{}
+	<-w.release
+	return w.ResponseWriter.Write(p)
+}
+
 // TestSecHardeningDownloadConcurrencyCap proves the /media/<token> handler is
 // bounded: once maxConcurrentDownloads readers hold a slot, another request is
 // answered 503 instead of pinning another file descriptor, and the same URL
@@ -461,9 +473,7 @@ func TestSecHardeningDownloadConcurrencyCap(t *testing.T) {
 	receiver := &Receiver{FriendlyName: "Download Cap TV", OnReceive: func(m ReceivedMedia) { received <- m }}
 	addr := secStartReceiver(t, receiver)
 
-	// A multi-megabyte body keeps each reader busy in Write long enough to hold
-	// its slot while the extra request arrives.
-	payload := strings.Repeat("m", 8<<20)
+	const payload = "test media"
 	resp, err := http.Post("http://"+addr+mediaUploadPath+"?ext=.mp4&title=cap", "application/octet-stream", strings.NewReader(payload))
 	if err != nil {
 		t.Fatalf("upload: %v", err)
@@ -484,32 +494,24 @@ func TestSecHardeningDownloadConcurrencyCap(t *testing.T) {
 	endpoint := "http://" + addr + mediaURL.Path
 	run := round58aRun(t, receiver)
 
-	// Open maxConcurrentDownloads readers and hold them without draining their
-	// bodies, so every handler stays parked holding its slot.
-	held := make([]*http.Response, 0, maxConcurrentDownloads)
-	t.Cleanup(func() {
-		for _, reader := range held {
-			_ = reader.Body.Close()
-		}
-	})
-	for i := range maxConcurrentDownloads {
-		reader, err := http.Get(endpoint)
-		if err != nil {
-			t.Fatalf("hold download %d: %v", i, err)
-		}
-		if reader.StatusCode != http.StatusOK {
-			t.Fatalf("hold download %d status = %d, want 200", i, reader.StatusCode)
-		}
-		held = append(held, reader)
+	// Block each response at its first body write, independent of the host's
+	// TCP buffers. All handlers hold a real open media file at this point.
+	started, release := make(chan struct{}, maxConcurrentDownloads), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var workers sync.WaitGroup
+	defer func() { unblock(); workers.Wait() }()
+	for range maxConcurrentDownloads {
+		workers.Go(func() {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, endpoint, nil)
+			run.ServeHTTP(heldDownloadWriter{rec, started, release}, req)
+			if rec.Code != http.StatusOK || rec.Body.String() != payload {
+				t.Errorf("held download = %d, %q", rec.Code, rec.Body.String())
+			}
+		})
 	}
-
-	// Wait until every slot really is taken, then the next request is refused.
-	deadline := time.Now().Add(5 * time.Second)
-	for len(run.downloadSem) < maxConcurrentDownloads {
-		if time.Now().After(deadline) {
-			t.Fatalf("only %d of %d download slots were held", len(run.downloadSem), maxConcurrentDownloads)
-		}
-		time.Sleep(time.Millisecond)
+	for range maxConcurrentDownloads {
+		receive(t, started)
 	}
 	saturated, err := http.Get(endpoint)
 	if err != nil {
@@ -521,18 +523,8 @@ func TestSecHardeningDownloadConcurrencyCap(t *testing.T) {
 		t.Fatalf("saturated download status = %d, want %d", saturated.StatusCode, http.StatusServiceUnavailable)
 	}
 
-	// Release the held readers; the same URL serves normally again, so the 503
-	// above is the cap and not a broken upload.
-	for _, reader := range held {
-		_ = reader.Body.Close()
-	}
-	deadline = time.Now().Add(5 * time.Second)
-	for len(run.downloadSem) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d download slots stayed held after the readers closed", len(run.downloadSem))
-		}
-		time.Sleep(time.Millisecond)
-	}
+	unblock()
+	workers.Wait()
 	ok, err := http.Get(endpoint)
 	if err != nil {
 		t.Fatalf("GET after release: %v", err)

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"binggantv/internal/model"
@@ -161,12 +162,46 @@ func resolvePlaylistURLTvgs(base *url.URL, rawURLs []string) []string {
 
 // ImportLocalFile reads and parses a local .m3u / .m3u8 / .txt file into a Config.
 func ImportLocalFile(filePath, title string) (*model.Config, error) {
+	if len(filePath) >= 5 && strings.EqualFold(filePath[:5], "file:") {
+		u, ok := model.LocalFileURL(filePath, nil)
+		if !ok || (u.Host != "" && runtime.GOOS != "windows") {
+			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "无效的本地播放列表地址"}
+		}
+		filePath = u.Path
+		if u.Host != "" {
+			filePath = "//" + u.Host + filePath
+		} else if runtime.GOOS == "windows" && len(filePath) >= 4 && filePath[2:4] == ":/" {
+			filePath = filePath[1:]
+		}
+		filePath = filepath.FromSlash(filePath)
+	}
+	filePath, err := filepath.Abs(filePath)
+	if err != nil {
+		return nil, err
+	}
+	playlistPath := filepath.ToSlash(filePath)
+	if runtime.GOOS == "windows" && strings.HasPrefix(playlistPath, "//?/") {
+		rest := playlistPath[len("//?/"):]
+		switch {
+		case len(rest) >= 4 && strings.EqualFold(rest[:4], "UNC/"):
+			playlistPath = "//" + rest[4:]
+		case len(rest) >= 3 && rest[1:3] == ":/":
+			playlistPath = rest
+		}
+	}
+	base, ok := model.LocalFileURL(playlistPath, nil)
+	if !ok {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "无效的本地播放列表路径"}
+	}
 	info, err := os.Stat(filePath)
 	if err != nil {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: fmt.Sprintf("无法读取本地文件：%v", err), Err: err}
 	}
 	if info.IsDir() {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "无法读取本地文件：所选路径是一个文件夹，请选择播放列表文件"}
+	}
+	if !info.Mode().IsRegular() {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "请选择普通播放列表文件"}
 	}
 	if info.Size() > maxPlaylistBytes {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: fmt.Sprintf("本地文件体积超过上限（最大 %d MiB）", maxPlaylistBytes>>20)}
@@ -180,16 +215,23 @@ func ImportLocalFile(filePath, title string) (*model.Config, error) {
 	if err != nil {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: err.Error(), Err: err}
 	}
+	if isHLSSingleStreamPlaylist(raw) {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: "所选文件为单个 HLS 流而非频道列表"}
+	}
 	if strings.TrimSpace(title) == "" {
 		base := filepath.Base(filePath)
 		title = strings.TrimSuffix(base, filepath.Ext(base))
 	}
-	return ImportLocalBytes(title, raw)
+	return importLocalPlaylist(title, raw, base)
 }
 
 // ImportLocalBytes parses uploaded or pasted raw bytes into a local Config.
 func ImportLocalBytes(title string, raw []byte) (*model.Config, error) {
-	res, err := m3u.ParseBytes(raw)
+	return importLocalPlaylist(title, raw, nil)
+}
+
+func importLocalPlaylist(title string, raw []byte, base *url.URL) (*model.Config, error) {
+	res, err := m3u.ParseBytesWithBase(raw, base)
 	if err != nil {
 		return nil, err
 	}

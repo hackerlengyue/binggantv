@@ -154,27 +154,30 @@ public class CircularBuffer<Item: ObjectQueueItem> {
     }
 
     public func pop(wait: Bool = false, where predicate: ((Item, Int) -> Bool)? = nil) -> Item? {
+        pop(waitWhile: { wait }) { item, count in
+            predicate?(item, count) ?? true
+        }
+    }
+
+    // Check the caller's wait condition under the same lock used by wake().
+    // A wake before pop is safe because the condition is checked before sleeping.
+    func pop(waitWhile shouldWait: () -> Bool, where predicate: (Item, Int) -> Bool = { _, _ in true }) -> Item? {
         condition.lock()
         defer { condition.unlock() }
         if destroyed {
             return nil
         }
         if headIndex == tailIndex {
-            if wait {
-                condition.wait()
-                if destroyed || headIndex == tailIndex {
-                    return nil
-                }
-            } else {
-                return nil
-            }
+            guard shouldWait() else { return nil }
+            condition.wait()
+            guard !destroyed, headIndex != tailIndex else { return nil }
         }
         let index = Int(headIndex & mask)
         guard let item = _buffer[index] else {
             assertionFailure("value is nil of index: \(index) headIndex: \(headIndex),tailIndex: \(tailIndex), bufferCount: \(_buffer.count), mask: \(mask)")
             return nil
         }
-        if let predicate, !predicate(item, _count) {
+        if !predicate(item, _count) {
             return nil
         } else {
             headIndex &+= 1

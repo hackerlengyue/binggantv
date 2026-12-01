@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,9 +100,12 @@ type epgDayMeta struct {
 type playerChannelListKey struct {
 	length   int
 	revision uint64
-	filter   string
-	firstKey string
-	lastKey  string
+	first    *model.Channel
+}
+
+type epgRowTimeLabels struct {
+	start string
+	meta  string
 }
 
 type playerExtraState struct {
@@ -191,6 +195,8 @@ type playerExtraState struct {
 	speedSampleSess   *player.Session
 	speedLastSampleAt time.Time
 	speedDisplayBps   float64
+	speedReadoutBps   float64
+	speedReadoutText  string
 
 	// FusionSync dual-ready startup gate: a split-audio fusion attach keeps both
 	// players paused until each reports ready (or the timeout expires) so audio
@@ -209,7 +215,9 @@ type playerExtraState struct {
 	// Cached EPG day strip & effective stops, rebuilt only when the lookup changes.
 	epgCacheResult *epg.LookupResult
 	epgCacheLen    int
-	epgCacheLang   string
+	epgCacheLang   i18n.Lang
+	epgCacheZone   *time.Location
+	epgRowTimes    []epgRowTimeLabels
 	epgCacheToday  string
 	epgDays        []epgDayMeta
 	epgEffStops    []time.Time
@@ -240,6 +248,8 @@ type playerExtraState struct {
 	playlistRev    uint64
 	chListCacheKey playerChannelListKey
 	chListVisible  []int
+	chListFilter   string
+	chListSearch   []pagesLoweredChannel
 	chListState    ui.ListState
 
 	// Floating subtitle position adjustment mode. Adjustments live in a draft
@@ -261,15 +271,11 @@ type playerExtraState struct {
 	// from subStatus so an ASR line tick never wipes the warning.
 	subTransError string
 
-	// Cached player routes: the primary channel plus its subchannel list. The
-	// route list is read several times per frame by the HUD, drawer and fallback
-	// paths, and rebuilding it JSON-unmarshals the subchannel array every time.
-	// The cache is keyed by the channel map identity as well as its key, so a
-	// reopened channel (a fresh clone with the same key) never resolves against
-	// the superseded map and drops edits applied after the clone.
-	routesCacheKey string
-	routesCachePtr uintptr
-	routesCache    []model.Channel
+	// The cached primary route shares the channel map. Only a replacement map
+	// or a changed subchannel payload requires rebuilding the route list.
+	routesCachePayload string
+	routesCachePtr     uintptr
+	routesCache        []model.Channel
 }
 
 var (
@@ -1187,7 +1193,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.channel = ch.Clone()
 	a.player.playlist = playlist
 	a.player.playlistConfigIDs = playlistCfgIDs
-	a.playerExtra().playlistRev++
+	a.playerExtra().invalidateChannelList()
 	a.player.playlistIdx = idx
 	a.player.activeRoute = 0
 	a.player.lookback = nil
@@ -1304,7 +1310,13 @@ func (a *app) invalidatePendingEPG() {
 func (a *app) clearLivePlayerEPG() {
 	a.invalidatePendingEPG()
 	a.player.epgResult = nil
-	a.playerExtra().liveEPGResult = nil
+	ex := a.playerExtra()
+	ex.liveEPGResult = nil
+	ex.epgCacheResult = nil
+	ex.epgDays = nil
+	ex.epgEffStops = nil
+	ex.epgDayBuckets = nil
+	ex.epgRowTimes = nil
 }
 
 func canonicalURLPrefix(rawURL string) (origin, prefix string) {
@@ -1827,16 +1839,6 @@ func (a *app) stopNativePlayerSurface() {
 	}
 }
 
-// nativeAudioTrackID maps the menu index of an audio track to the backend track
-// id SelectAudioTrack expects. The native snapshot reports real stream ids,
-// while metrics.AudioTracks[].Index carries them into the menu.
-func (a *app) nativeAudioTrackID(idx int) int {
-	if a.player.metrics != nil && idx >= 0 && idx < len(a.player.metrics.AudioTracks) {
-		return a.player.metrics.AudioTracks[idx].Index
-	}
-	return idx
-}
-
 // nativeSubtitleTrackID maps the menu index of an embedded subtitle track to
 // the backend track id SelectSubtitleTrack expects. Callers must have a
 // non-empty native track list.
@@ -1854,7 +1856,7 @@ func (a *app) nativeSubtitleTrackID(idx int) int {
 func (a *app) playerAudioTrackLabel(m *player.StreamMetrics, idx int, fallback string) string {
 	if a.hasNativePlayer() && idx >= 0 && idx < len(a.player.nativeSnap.AudioTracks) &&
 		(m == nil || idx < len(m.AudioTracks)) {
-		return formatAudioTrackLabel(a.player.nativeSnap.AudioTracks[idx], idx)
+		return formatAudioTrackLabel(a.player.nativeSnap.AudioTracks[idx], idx, i18n.ResolveLanguage(a.settings.language))
 	}
 	if m != nil && idx >= 0 && idx < len(m.AudioTracks) {
 		return m.AudioTracks[idx].DisplayName(fallback)
@@ -1863,6 +1865,7 @@ func (a *app) playerAudioTrackLabel(m *player.StreamMetrics, idx int, fallback s
 }
 
 func (a *app) stopPlayerSubtitles() {
+	a.player.sidecarImportSeq++
 	a.player.subTransGen++
 	if a.player.subEmbedCancel != nil {
 		a.player.subEmbedCancel()
@@ -1871,7 +1874,7 @@ func (a *app) stopPlayerSubtitles() {
 	a.stopLiveASRCapture(true)
 	a.player.subCues = nil
 	a.player.subFromEmbedded = false
-	a.player.lastCueTranslated = ""
+	a.player.lastCueAttempt = subtitle.Cue{}
 	a.player.lastCueTriedAt = time.Time{}
 	ex := a.playerExtra()
 	ex.nativeSubBridge.Reset()
@@ -2264,13 +2267,10 @@ func fileURLToLocalPathForOS(rawURL, goos string) (string, bool) {
 			return strings.ReplaceAll(p[1:], "/", `\`), true
 		}
 	}
-	if goos == "windows" && strings.EqualFold(u.Host, "localhost") {
-		return `\\` + u.Host + strings.ReplaceAll(p, "/", `\`), true
-	}
 	if goos == "windows" {
 		return strings.ReplaceAll(p, "/", `\`), true
 	}
-	return filepath.FromSlash(p), true
+	return p, true
 }
 
 // nativeDecodeEligible reports whether the playback loader opens localPath with
@@ -3330,6 +3330,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	} else {
 		surf.Pause()
 	}
+	a.syncNativeAudioTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
 	a.reapplyNativeSubtitleTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
 
 	switch {
@@ -3407,24 +3408,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	a.player.nativeSnap = snap
 	a.maybeProbeNativeHLS(a.playerExtra())
 	a.player.metrics = mergeBackendMetrics(a.player.metrics, snap)
-	// Mirror the engine's own track selection until the user picks one
-	// explicitly, so the gear menu and the Info drawer agree with what plays.
-	if !a.player.audioTrackExplicit && len(snap.AudioTracks) > 0 {
-		for i, trk := range snap.AudioTracks {
-			if trk.Selected {
-				a.player.audioTrackIdx = i
-				break
-			}
-		}
-	}
-	// An engine handover (for example KSPlayer → AVPlayer) starts the new
-	// backend on its default track; re-apply the user's choice in place.
-	if len(snap.AudioTracks) > 0 && !strings.EqualFold(strings.TrimSpace(prev.ActiveEngine), strings.TrimSpace(snap.ActiveEngine)) &&
-		a.player.audioTrackIdx > 0 {
-		if id := a.nativeAudioTrackID(a.player.audioTrackIdx); id >= 0 {
-			surf.SelectAudioTrack(id)
-		}
-	}
+	a.syncNativeAudioTrack(surf, prev, snap)
 	// The engine's own controls — the KSPlayer floating panel on macOS and
 	// AVKit's Picture-in-Picture transport in particular — pause and resume
 	// playback inside Swift and only report the new state through a snapshot.
@@ -3537,12 +3521,18 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 		if a.player.playing && (prev.State == "playing" || snap.PiPActive || prev.PiPActive) {
 			a.player.playing = false
 			a.saveActivePlaybackProgress()
+			if a.captionCaptureFollowsTransport() {
+				a.stopLiveASRCapture(false)
+			}
 		}
 	case "playing":
 		if !a.player.playing && prev.State == "paused" {
 			a.player.playing = true
 			a.notePlayerInteraction()
 			a.claimMainPlayerAudio()
+			if a.captionCaptureFollowsTransport() {
+				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
+			}
 		}
 	}
 }
@@ -4440,30 +4430,36 @@ func (a *app) importSidecarSubtitleAsync() {
 	if !a.hasDispatcher() {
 		return
 	}
+	win := a.currentPlayerWindow()
 	reqID := a.player.loadReqID
+	a.player.sidecarImportSeq++
+	seq := a.player.sidecarImportSeq
 	lang := a.settings.language
+	dialogTitle := i18n.T(lang, "选择外挂字幕文件")
+	dialogFilterName := i18n.T(lang, "字幕文件 (SRT / WebVTT / ASS)")
 	go func() {
 		paths, err := playerSubtitleOpenDialog(mygo.OpenDialogOptions{
-			Title: i18n.T(lang, "选择外挂字幕文件"),
+			Parent: win,
+			Title:  dialogTitle,
 			Filters: []mygo.FileFilter{
-				{Name: i18n.T(lang, "字幕文件 (SRT / WebVTT / ASS)"), Extensions: []string{"srt", "vtt", "ass", "ssa"}},
+				{Name: dialogFilterName, Extensions: []string{"srt", "vtt", "ass", "ssa"}},
 			},
 		})
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		a.loadSidecarSubtitleFile(paths[0], reqID)
+		a.loadSidecarSubtitleFile(paths[0], reqID, seq)
 	}()
 }
 
-func (a *app) loadSidecarSubtitleFile(path string, reqID uint64) {
+func (a *app) loadSidecarSubtitleFile(path string, reqID, seq uint64) {
 	raw, readErr := os.ReadFile(path)
 	var cues []subtitle.Cue
 	if readErr == nil {
 		cues = subtitle.ParseAutoBytes(raw)
 	}
 	a.dispatchTo(winScopePlayer, func() {
-		if a.player.loadReqID != reqID {
+		if a.player.loadReqID != reqID || a.player.sidecarImportSeq != seq {
 			return
 		}
 		if readErr != nil {
@@ -6791,7 +6787,7 @@ func (a *app) clearDLNAReceivedMedia(throughSeq ...uint64) {
 		a.player.sessionActive = false
 		a.player.playlist = nil
 		a.player.playlistConfigIDs = nil
-		a.playerExtra().playlistRev++
+		a.playerExtra().invalidateChannelList()
 		a.player.playlistIdx = 0
 		a.player.configID = ""
 		a.player.lookback = nil
@@ -6908,6 +6904,9 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	if strings.TrimSpace(a.player.channel.URL()) != "" || strings.TrimSpace(a.player.channel[model.KeyStalkerCmd]) != "" {
 		a.recordRecentlyPlayed(a.player.configID, a.player.channel)
 	}
+	if !isAutoFailover {
+		a.claimMainPlayerAudio()
+	}
 	a.startPlayerPlayback()
 	if a.isLiveUI() {
 		a.loadPlayerEPGAsync()
@@ -6919,21 +6918,17 @@ func (a *app) currentPlayerRoutes() []model.Channel {
 	if ch == nil {
 		return nil
 	}
-	// Cache keyed by the channel map identity and its mutable route payload: a
-	// reopened channel (new map, same key) or an edited subchannel array
-	// invalidates the slice, while ordinary frames reuse it without re-parsing
-	// the subchannel JSON.
-	key := ch.Key() + "\x00" + ch[model.KeySubChannels]
+	payload := ch[model.KeySubChannels]
 	chPtr := reflect.ValueOf(ch).Pointer()
 	ex := a.playerExtra()
-	if ex.routesCacheKey == key && ex.routesCachePtr == chPtr && ex.routesCache != nil {
+	if ex.routesCachePayload == payload && ex.routesCachePtr == chPtr && ex.routesCache != nil {
 		return ex.routesCache
 	}
 	subs := ch.SubChannels()
 	routes := make([]model.Channel, 0, 1+len(subs))
 	routes = append(routes, ch)
 	routes = append(routes, subs...)
-	ex.routesCacheKey = key
+	ex.routesCachePayload = payload
 	ex.routesCachePtr = chPtr
 	ex.routesCache = routes
 	return routes
@@ -7003,7 +6998,7 @@ func (a *app) applySubtitleMenuChange(pos time.Duration) {
 	} else if a.player.subtitleMode == 1 && a.player.subCues != nil {
 		// Embedded cues translate lazily on the next visible line; clearing the
 		// retry memo makes that happen immediately for the current cue.
-		a.player.lastCueTranslated = ""
+		a.player.lastCueAttempt = subtitle.Cue{}
 		a.player.lastCueTriedAt = time.Time{}
 	}
 }
@@ -7043,17 +7038,28 @@ func (a *app) playerSubtitleLabel() string {
 }
 
 func formatMediaDuration(d time.Duration) string {
-	if d <= 0 {
-		return "00:00"
+	var buf [16]byte
+	return string(appendMediaDuration(buf[:0], d))
+}
+
+func formatMediaTimeReadout(pos, duration time.Duration) string {
+	var buf [40]byte
+	text := appendMediaDuration(buf[:0], pos)
+	text = append(text, " / "...)
+	return string(appendMediaDuration(text, duration))
+}
+
+func appendMediaDuration(dst []byte, d time.Duration) []byte {
+	secs := int64(max(0, d.Seconds()))
+	hours := secs / 3600
+	minutes := secs % 3600 / 60
+	seconds := secs % 60
+	if hours > 0 {
+		dst = strconv.AppendInt(dst, hours, 10)
+		dst = append(dst, ':')
 	}
-	secs := int(d.Seconds())
-	h := secs / 3600
-	m := (secs % 3600) / 60
-	s := secs % 60
-	if h > 0 {
-		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
-	}
-	return fmt.Sprintf("%02d:%02d", m, s)
+	return append(dst, byte('0'+minutes/10), byte('0'+minutes%10), ':',
+		byte('0'+seconds/10), byte('0'+seconds%10))
 }
 
 func (a *app) togglePlayerPlayPause() {
@@ -7072,12 +7078,17 @@ func (a *app) togglePlayerPlayPause() {
 	}
 }
 
+func (a *app) captionCaptureFollowsTransport() bool {
+	return a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 &&
+		(a.isCurrentMediaFinite(0) || a.isCurrentDLNAReceivedMedia())
+}
+
 func (a *app) setPlayerPlaying(playing bool) {
 	// Play during the settle delay takes over wake's reconnect immediately.
 	// The old live decoder or its queued startup result may already be gone.
 	if a.playerWakeReconnectPending() {
 		if playing {
-			a.reconnectDesktopPlayer()
+			a.reconnectDesktopPlayer(true)
 			return
 		}
 		a.playerExtra().playbackRecoveryDeferred = true
@@ -7094,12 +7105,12 @@ func (a *app) setPlayerPlaying(playing bool) {
 	if playing {
 		a.notePlayerInteraction()
 		if a.playerExtra().playbackRecoveryDeferred {
-			a.reconnectDesktopPlayer()
+			a.reconnectDesktopPlayer(true)
 			return
 		}
 		a.claimMainPlayerAudio()
 	}
-	captureFollowsPlayback := a.isCurrentMediaFinite(0) || a.isCurrentDLNAReceivedMedia()
+	captureFollowsPlayback := a.captionCaptureFollowsTransport()
 	if a.hasCurrentAttachedVideo() {
 		if playing {
 			pos := a.currentPlayerPosition()
@@ -7111,7 +7122,7 @@ func (a *app) setPlayerPlaying(playing bool) {
 			if a.player.fusionAudioVideo != nil {
 				a.player.fusionAudioVideo.Play()
 			}
-			if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && captureFollowsPlayback &&
+			if captureFollowsPlayback &&
 				(!wasPlaying || ended || a.player.subSession == nil) {
 				a.startCurrentLiveSubtitleSession(pos)
 			}
@@ -7130,7 +7141,7 @@ func (a *app) setPlayerPlaying(playing bool) {
 				pos = 0
 			}
 			surf.Play()
-			if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && captureFollowsPlayback &&
+			if captureFollowsPlayback &&
 				(!wasPlaying || ended || a.player.subSession == nil) {
 				a.startCurrentLiveSubtitleSession(pos)
 			}
@@ -7139,7 +7150,7 @@ func (a *app) setPlayerPlaying(playing bool) {
 			a.saveActivePlaybackProgress()
 		}
 	}
-	if !playing && a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && captureFollowsPlayback {
+	if !playing && captureFollowsPlayback {
 		a.stopLiveASRCapture(false)
 	}
 	a.syncDesktopPlaybackState()
@@ -7546,10 +7557,14 @@ func (a *app) retryWithEnhancedEngine() {
 // enterTerminalPlaybackFailure parks the transport (playing=false); without
 // restoring it the restarted attach would open paused behind a Play glyph.
 func (a *app) reconnectPlayerPlayback() {
+	a.claimMainPlayerAudio()
+	a.reloadPlayerAfterInterruption()
+}
+
+func (a *app) reloadPlayerAfterInterruption() {
 	a.resetPlaybackFallbackState()
 	a.player.autoNextHops = 0
 	a.player.playing = true
-	a.claimMainPlayerAudio()
 	if a.playerWakeReconnectPending() {
 		// Reload a parked live stream at its live edge.
 		a.startPlayerPlayback()
@@ -7644,19 +7659,44 @@ func stripStreamURLTokens(line string) string {
 }
 
 func formatAPTVCompactBitrate(bps int64) string {
+	var buf [32]byte
 	switch {
 	case bps <= 0:
 		return "--"
 	case bps < 1_000:
-		return fmt.Sprintf("%dbps", bps)
+		return string(append(strconv.AppendInt(buf[:0], bps, 10), "bps"...))
+	case bps >= 999_500:
+		// Pick the unit after rounding so 999_500 renders as 1.00M.
+		return string(append(strconv.AppendFloat(buf[:0], float64(bps)/1_000_000, 'f', 2, 64), 'M'))
+	default:
+		return string(append(strconv.AppendInt(buf[:0], (bps+500)/1000, 10), 'K'))
 	}
-	// Round before choosing the unit so 999_500 renders as 1.00M instead of
-	// 1000K.
-	k := math.Round(float64(bps) / 1000)
-	if k >= 1000 {
-		return fmt.Sprintf("%.2fM", float64(bps)/1_000_000)
+}
+
+func formatHUDResolution(width, height int, fps float64) string {
+	var buf [48]byte
+	text := buf[:0]
+	if width > 0 && height > 0 {
+		text = strconv.AppendInt(text, int64(width), 10)
+		text = append(text, " × "...)
+		text = strconv.AppendInt(text, int64(height), 10)
 	}
-	return fmt.Sprintf("%.0fK", k)
+	if fps > 0 {
+		if len(text) > 0 {
+			text = append(text, " · "...)
+		}
+		text = strconv.AppendFloat(text, fps, 'f', 0, 64)
+		text = append(text, " FPS"...)
+	}
+	return string(text)
+}
+
+func (ex *playerExtraState) networkSpeedReadout(bps float64) string {
+	if ex.speedReadoutText == "" || ex.speedReadoutBps != bps {
+		ex.speedReadoutBps = bps
+		ex.speedReadoutText = player.FormatNetworkSpeed(bps)
+	}
+	return ex.speedReadoutText
 }
 
 const playerSpeedSampleInterval = time.Second
@@ -7952,7 +7992,7 @@ func (ex *playerExtraState) observeRelayLivePosition(now time.Time, reqID uint64
 func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	_ = applyAPTVTheme(c, true, "")
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	ex := a.playerExtra()
 	// Consume the previous frame's menu evidence: a menu builder ran, so the
 	// chrome must stay up and the idle countdown must not expire beneath it.
@@ -8108,7 +8148,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.player.controlsHidden = true
 		}
 	})
-	c.OnShortcut(0, ui.KeyF, func() {
+	toggleFullScreenShortcut := func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -8117,7 +8157,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			return
 		}
 		a.togglePlayerFullScreen()
-	})
+	}
+	c.OnShortcut(0, ui.KeyF, toggleFullScreenShortcut)
+	c.OnShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
 	plusHandler := func() {
 		if c.ShortcutRepeated() {
 			return
@@ -8603,7 +8645,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 					if !a.player.isLocalFile {
 						spdText := "0 KB/s"
 						if loadSpeedBps > 0 {
-							spdText = player.FormatNetworkSpeed(loadSpeedBps)
+							spdText = ex.networkSpeedReadout(loadSpeedBps)
 						}
 						ui.Text(c, spdText).FontSize(11).Font("monospace").
 							TextColor(ui.RGBA(255, 255, 255, 0.44)).TextAlign(ui.Center).SingleLine()
@@ -8740,7 +8782,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				if winW > 0 && winW <= 760 {
 					hudW = min(368, max(264, winW*0.48))
 				}
-				var resFPSParts []string
+				var fps float64
 				var vw, vh int
 				if attached {
 					vw, vh = a.activePlayerSize()
@@ -8748,12 +8790,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				if (vw <= 0 || vh <= 0) && a.player.metrics != nil {
 					vw, vh = a.player.metrics.Width, a.player.metrics.Height
 				}
-				if vw > 0 && vh > 0 {
-					resFPSParts = append(resFPSParts, fmt.Sprintf("%d × %d", vw, vh))
+				if a.player.metrics != nil {
+					fps = a.player.metrics.FPS
 				}
-				if a.player.metrics != nil && a.player.metrics.FPS > 0 {
-					resFPSParts = append(resFPSParts, fmt.Sprintf("%.0f FPS", a.player.metrics.FPS))
-				}
+				resolution := formatHUDResolution(vw, vh, fps)
 				audioLayoutStr := formatAPTVAudioLayout(a.player.metrics, tr)
 				var bitrateVal int64
 				if a.player.metrics != nil {
@@ -8772,7 +8812,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				if attached {
 					speedBps = a.currentPlayerDisplaySpeedBps(c.Now())
 				}
-				hasMeta := len(resFPSParts) > 0 || audioLayoutStr != "" || a.player.connectLatencyMs > 0 ||
+				hasMeta := resolution != "" || audioLayoutStr != "" || a.player.connectLatencyMs > 0 ||
 					dynamicRange != ""
 				hasHUDContent := hasMeta || len(routes) > 1 || curProg != nil || nextProg != nil || attached
 
@@ -8820,11 +8860,11 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								})
 
 								// Row 2: Resolution · FPS · Audio · SDR/HDR + color-coded latency pill.
-								if len(resFPSParts) > 0 || audioLayoutStr != "" || dynamicRange != "" || a.player.connectLatencyMs > 0 {
+								if resolution != "" || audioLayoutStr != "" || dynamicRange != "" || a.player.connectLatencyMs > 0 {
 									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 										ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Clip().AlignItems(ui.Center).Gap(7).Children(func() {
-											if len(resFPSParts) > 0 {
-												ui.Text(c, strings.Join(resFPSParts, " · ")).FontSize(12).FontWeight(500).
+											if resolution != "" {
+												ui.Text(c, resolution).FontSize(12).FontWeight(500).
 													TextColor(ui.RGBA(255, 255, 255, 0.88)).Shrink(1).MinWidth(0).SingleLine()
 											}
 											if audioLayoutStr != "" {
@@ -8873,7 +8913,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 										if !a.player.isLocalFile {
 											spdText := "0 KB/s"
 											if attached && speedBps > 0 {
-												spdText = player.FormatNetworkSpeed(speedBps)
+												spdText = ex.networkSpeedReadout(speedBps)
 											}
 											if !compactHUD {
 												ui.Text(c, tr("下载")).FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.54)).Shrink(1).MinWidth(0).SingleLine()
@@ -9134,7 +9174,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									}
 								}
 							})
-							ui.Text(c, fmt.Sprintf("%s / %s", formatMediaDuration(pos), formatMediaDuration(effDur))).
+							ui.Text(c, formatMediaTimeReadout(pos, effDur)).
 								FontSize(12.5).FontWeight(500).Font("monospace").TextColor(ui.Hex("#FFFFFF")).Shrink(0).SingleLine()
 						} else {
 							localPlay := a.player.isLocalFile
@@ -9435,13 +9475,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									for i := range a.player.metrics.AudioTracks {
 										label := a.playerAudioTrackLabel(a.player.metrics, i, tr("音轨"))
 										if sm.Item(label).Checked(a.player.audioTrackIdx == i).Chosen() {
-											a.player.audioTrackIdx = i
-											a.player.audioTrackExplicit = true
-											// A native backend switches tracks in place; only the
-											// relay/ffmpeg pipeline needs the full reload.
-											if !applyLiveAudioTrack(a.activeNativeSurface(), a.nativeAudioTrackID(i)) {
-												a.restartPlayerPlayback()
-											}
+											a.selectPlayerAudioTrack(i)
 										}
 									}
 								})
@@ -9872,7 +9906,7 @@ func playerDrawerGeometry(c *ui.Context, bar ui.TitleBar) (width, rightInset flo
 
 func (a *app) renderPlayerCompanionPanel(c *ui.Context, routes []model.Channel, bar ui.TitleBar) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	panelW, rightInset := playerDrawerGeometry(c, bar)
 	barH := playerBarHeight(bar, a.player.fullScreen)
 	tabs := [...]nav.TabItem{
@@ -9928,6 +9962,7 @@ func (a *app) startCurrentLiveSubtitleSession(pos time.Duration) {
 		if len(a.player.subCues) > 0 {
 			a.stopPlayerSubtitles()
 		} else {
+			a.player.sidecarImportSeq++
 			a.stopLiveASRCapture(false)
 		}
 		return
@@ -10174,24 +10209,27 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 	ex := a.playerExtra()
 
 	var origText, transText string
-	finite := a.isCurrentMediaFinite(0)
-	const captionHold = 12 * time.Second
-	for i := len(a.player.subLiveLines) - 1; i >= 0; i-- {
-		line := a.player.subLiveLines[i]
-		if finite {
-			if line.MediaEnd == 0 || pos < line.MediaStart || pos-line.MediaEnd >= captionHold {
-				continue
+	if len(a.player.subLiveLines) > 0 {
+		finite := a.isCurrentMediaFinite(0)
+		const captionHold = 12 * time.Second
+		for i := len(a.player.subLiveLines) - 1; i >= 0; i-- {
+			line := a.player.subLiveLines[i]
+			if finite {
+				if line.MediaEnd == 0 || pos < line.MediaStart || pos-line.MediaEnd >= captionHold {
+					continue
+				}
+			} else if !line.Timestamp.IsZero() && time.Since(line.Timestamp) >= captionHold {
+				break
 			}
-		} else if !line.Timestamp.IsZero() && time.Since(line.Timestamp) >= captionHold {
+			origText, transText = line.Original, line.Translated
 			break
 		}
-		origText, transText = line.Original, line.Translated
-		break
 	}
 	if origText == "" && transText == "" && len(a.player.subCues) > 0 {
 		cueIdx := -1
 		var cue subtitle.Cue
 		found := false
+		var sidecarCue *subtitle.Cue
 		if a.hasNativePlayer() {
 			// Native path: O(log N) index lookup plus a repaint exactly when the
 			// caption changes. ActiveCue also returns the cue index so a bilingual
@@ -10202,9 +10240,9 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 			if hasNext && nextChange > pos {
 				c.After(nextChange - pos)
 			}
-		} else if c := subtitle.CueAtSorted(a.player.subCues, pos); c != nil {
-			cueIdx = subtitleCueIndex(a.player.subCues, c)
-			cue = *c
+		} else if active := subtitle.CueAtSorted(a.player.subCues, pos); active != nil {
+			sidecarCue = active
+			cue = *active
 			found = true
 		}
 		if found {
@@ -10215,14 +10253,17 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 			if transText != "" {
 				ex.subTransError = ""
 			}
-			canRetry := cue.Text != a.player.lastCueTranslated || time.Since(a.player.lastCueTriedAt) >= 30*time.Second
+			canRetry := cue != a.player.lastCueAttempt || time.Since(a.player.lastCueTriedAt) >= 30*time.Second
 			if a.cueTranslationEnabled() && cue.Translated == "" && canRetry && a.subTranslator != nil && a.hasDispatcher() {
-				a.player.lastCueTranslated = cue.Text
+				a.player.lastCueAttempt = cue
 				a.player.lastCueTriedAt = time.Now()
 				textCopy := cue.Text
 				// APTV Ch. 8.6: carry the channel/category/programme context and the
 				// preceding dialogue so the provider can disambiguate the line.
 				mediaCtx := a.subtitleMediaContext()
+				if sidecarCue != nil {
+					cueIdx = subtitleCueIndex(a.player.subCues, sidecarCue)
+				}
 				ctxLines := a.sidecarTranslationContextLines(cueIdx)
 				reqID := a.player.loadReqID
 				subGen := a.player.subGen
@@ -10253,13 +10294,18 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 							return
 						}
 						a.playerExtra().subTransError = ""
-						if cueIdx >= 0 && cueIdx < len(a.player.subCues) && a.player.subCues[cueIdx].Text == textCopy {
+						if cueIdx >= 0 && cueIdx < len(a.player.subCues) && a.player.subCues[cueIdx] == cue {
 							a.player.subCues[cueIdx].Translated = res
 							return
 						}
-						for i := range a.player.subCues {
-							if a.player.subCues[i].Text == textCopy {
-								a.player.subCues[i].Translated = res
+						// An embedded batch can insert cues ahead of this one while
+						// translation runs. Match its timing as well as its text.
+						cues := a.player.subCues
+						i := sort.Search(len(cues), func(i int) bool { return cues[i].Start >= cue.Start })
+						for ; i < len(cues) && cues[i].Start == cue.Start; i++ {
+							if cues[i] == cue {
+								cues[i].Translated = res
+								break
 							}
 						}
 					})
@@ -10331,7 +10377,7 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 	if !ex.fusionCalOpen || !isSplitFusionChannel(a.activeRouteChannel()) {
 		return
 	}
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	winW, _ := c.Size()
 	cardW := float32(430)
 	if winW > 0 && winW < 560 {
@@ -10403,7 +10449,7 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 }
 
 func (a *app) renderSubtitleAdjustBar(c *ui.Context) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	winW, _ := c.Size()
 	ui.Box(c).Absolute().Bottom(124).Left(12).Right(12).Center().PassThrough().Children(func() {
 		ui.Row(c.Key("pw-sub-adjust")).MaxWidthPercent(100).MinHeight(40).Radius(20).Padding(3, 6).
@@ -10457,7 +10503,7 @@ func (a *app) renderPlayerInfoDrawer(c *ui.Context) {
 
 func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	attached := a.activePlayerAttached()
 	// 播放内核 names the engine; 解码方式 only says hardware or software decode.
 	// The two are separate rows, so neither repeats the other (AUDIT-3).
@@ -10536,7 +10582,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 	}
 	speedStr := "--"
 	if attached && !a.player.isLocalFile && (a.player.relaySess != nil || a.hasNativePlayer()) {
-		speedStr = player.FormatNetworkSpeed(a.currentPlayerDisplaySpeedBps(c.Now()))
+		speedStr = a.playerExtra().networkSpeedReadout(a.currentPlayerDisplaySpeedBps(c.Now()))
 	}
 
 	rowPadV := float32(6)
@@ -10712,7 +10758,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 				ui.Column(c).FillWidth().Radius(12).Background(tk.BgContainer).Border(1, tk.BorderSecondary).Padding(9, 12).Gap(6).Children(func() {
 					for i := range a.player.metrics.AudioTracks {
 						trackName := a.playerAudioTrackLabel(a.player.metrics, i, tr("音轨"))
-						row := ui.ButtonBase(c.Key(fmt.Sprintf("info-audio-track-%d", i))).Row().FillWidth().
+						row := ui.ButtonBase(c.Key("info-audio-track-"+strconv.Itoa(i))).Row().FillWidth().
 							AlignItems(ui.Center).Gap(6).Padding(3, 4).Radius(6).Cursor(ui.CursorPointer).Label(trackName)
 						switch {
 						case row.Pressed():
@@ -10727,11 +10773,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 							}
 						})
 						if i != a.player.audioTrackIdx && row.Clicked() {
-							a.player.audioTrackIdx = i
-							a.player.audioTrackExplicit = true
-							if !applyLiveAudioTrack(a.activeNativeSurface(), a.nativeAudioTrackID(i)) {
-								a.restartPlayerPlayback()
-							}
+							a.selectPlayerAudioTrack(i)
 						}
 					}
 				})
@@ -10749,15 +10791,14 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 // the lookup result, its size, the UI language or the current day changes. All are
 // pure functions of the guide, so caching them removes a full guide rescan from
 // every drawer frame: redraws iterate only the selected day's bucket.
-func (a *app) cachedEPGDays(now time.Time, tr func(string) string) ([]epgDayMeta, []time.Time, map[string][]int) {
+func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) string) ([]epgDayMeta, []time.Time, map[string][]int) {
 	res := a.player.epgResult
 	if res == nil {
 		return nil, nil, nil
 	}
 	ex := a.playerExtra()
-	todayKey := now.Format("2006-01-02")
 	if ex.epgCacheResult == res && ex.epgCacheLen == len(res.Programs) &&
-		ex.epgCacheLang == a.settings.language && ex.epgCacheToday == todayKey &&
+		ex.epgCacheLang == lang && ex.epgCacheZone == time.Local && ex.epgCacheToday == todayKey &&
 		ex.epgDays != nil && ex.epgDayBuckets != nil {
 		return ex.epgDays, ex.epgEffStops, ex.epgDayBuckets
 	}
@@ -10817,7 +10858,9 @@ func (a *app) cachedEPGDays(now time.Time, tr func(string) string) ([]epgDayMeta
 
 	ex.epgCacheResult = res
 	ex.epgCacheLen = len(progs)
-	ex.epgCacheLang = a.settings.language
+	ex.epgCacheLang = lang
+	ex.epgCacheZone = time.Local
+	ex.epgRowTimes = make([]epgRowTimeLabels, len(progs))
 	ex.epgCacheToday = todayKey
 	ex.epgDays = dayList
 	ex.epgEffStops = effStops
@@ -10975,7 +11018,8 @@ func (a *app) renderPlayerEPGDays(c *ui.Context, tk *theme.Tokens, dayList []epg
 
 func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	lang := i18n.ResolveLanguage(a.settings.language)
+	tr := func(key string) string { return i18n.TForLang(lang, key) }
 	cfg := a.findConfigByID(a.player.configID)
 	activeCh := a.activeRouteChannel()
 	cfgCatchup, cfgSource := catchupConfigDefaults(cfg, activeCh)
@@ -11027,7 +11071,7 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 		// re-rendering the EPG drawer never rescans the whole guide.
 		now := time.Now()
 		todayKey := now.Format("2006-01-02")
-		dayList, effStops, dayBuckets := a.cachedEPGDays(now, tr)
+		dayList, effStops, dayBuckets := a.cachedEPGDays(todayKey, lang, tr)
 		// DIYP returns one civil day per request, so its drawer always offers
 		// the backfill calendar (today + the previous six days); XMLTV keeps
 		// its data-driven strip and behavior. A lookup that fell back to DIYP
@@ -11072,15 +11116,19 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 		// Render only the selected day's cached bucket; the full guide is scanned
 		// once when the day metadata is built, never on each redraw.
 		rowIndices := dayBuckets[a.player.epgSelectedDay]
-		if len(dayList) <= 1 && !diy {
-			rowIndices = make([]int, 0, len(progs))
-			for i := range progs {
-				rowIndices = append(rowIndices, i)
-			}
+		allRows := len(dayList) <= 1 && !diy
+		rowCount := len(rowIndices)
+		if allRows {
+			rowCount = len(progs)
 		}
+		rowTimes := a.playerExtra().epgRowTimes
 		ui.Column(c).FillWidth().Radius(12).Background(tk.BgContainer).Border(1, tk.BorderSecondary).Children(func() {
 			rowIdx := 0
-			for _, i := range rowIndices {
+			for row := range rowCount {
+				i := row
+				if !allRows {
+					i = rowIndices[row]
+				}
 				if i < 0 || i >= len(progs) {
 					continue
 				}
@@ -11092,7 +11140,18 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 				effStop := effStops[i]
 				isLive := !prog.Start.IsZero() && !prog.Start.After(now) && (effStop.IsZero() || effStop.After(now))
 				isPast := !effStop.IsZero() && !effStop.After(now)
-				rowBox := ui.Column(c.Key(fmt.Sprintf("epg-prog-%d", i))).FillWidth().Padding(10, 12).Gap(5)
+				labels := &rowTimes[i]
+				if labels.start == "" {
+					labels.start = prog.Start.Local().Format("15:04")
+					if !effStop.IsZero() {
+						labels.meta = "→ " + effStop.Local().Format("15:04")
+						if effStop.After(prog.Start) {
+							labels.meta += " · " + formatAPTVDurationHuman(effStop.Sub(prog.Start), tr)
+						}
+					}
+				}
+				rowKey := strconv.Itoa(i)
+				rowBox := ui.Column(c.Key("epg-prog-"+rowKey)).FillWidth().Padding(10, 12).Gap(5)
 				if isLive && !*scrolledToLive && !a.player.epgDiagOpen {
 					rowBox.ScrollIntoView()
 					*scrolledToLive = true
@@ -11106,18 +11165,11 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 						case isPast:
 							timeInk = tk.TextDescription
 						}
-						ui.Text(c, prog.Start.Local().Format("15:04")).FontSize(13.5).FontWeight(700).Font("monospace").TextColor(timeInk).Shrink(0).SingleLine()
+						ui.Text(c, labels.start).FontSize(13.5).FontWeight(700).Font("monospace").TextColor(timeInk).Shrink(0).SingleLine()
 						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 							ui.Text(c, prog.Title).FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
-							timeMeta := ""
-							if !effStop.IsZero() {
-								timeMeta = "→ " + effStop.Local().Format("15:04")
-								if effStop.After(prog.Start) {
-									timeMeta += " · " + formatAPTVDurationHuman(effStop.Sub(prog.Start), tr)
-								}
-							}
-							if timeMeta != "" {
-								ui.Text(c, timeMeta).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+							if labels.meta != "" {
+								ui.Text(c, labels.meta).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 							}
 						})
 						switch {
@@ -11144,13 +11196,13 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 							ui.Box(c).Width(52).Shrink(0)
 							ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
 								if hasCatchupActions {
-									if action.Button(c.Key(fmt.Sprintf("epg-replay-%d", i)), tr("回看"), action.ButtonProps{
+									if action.Button(c.Key("epg-replay-"+rowKey), tr("回看"), action.ButtonProps{
 										Variant: action.Filled,
 										Size:    theme.Small,
 									}).Clicked() {
 										a.startCatchupPlaybackWithEffectiveStop(prog, effStop)
 									}
-									if action.Button(c.Key(fmt.Sprintf("epg-copy-%d", i)), tr("拷贝"), action.ButtonProps{
+									if action.Button(c.Key("epg-copy-"+rowKey), tr("拷贝"), action.ButtonProps{
 										Variant: action.Text,
 										Size:    theme.Small,
 									}).Tooltip(tr("拷贝回看链接")).Clicked() {
@@ -11168,7 +11220,7 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 									}
 								}
 								if hasCalAction {
-									calBtn := ui.ButtonBase(c.Key(fmt.Sprintf("epg-cal-%d", i))).Padding(2, 6).Radius(5).
+									calBtn := ui.ButtonBase(c.Key("epg-cal-"+rowKey)).Padding(2, 6).Radius(5).
 										Cursor(ui.CursorPointer).Label(tr("加日历")).Tooltip(tr("添加到系统日历提醒"))
 									if calBtn.Hovered() {
 										calBtn.Background(tk.FillTertiary)
@@ -11288,7 +11340,7 @@ func epgAttemptStateLabelForLang(lang string, loading bool, att epg.AttemptResul
 
 func (a *app) renderEPGDiagnosticsCard(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	layout.Block(c.Key("card-epg-diag"), layout.BlockProps{
 		Variant: layout.BlockOutlined,
 	}).FillWidth().Padding(10).Gap(8).Children(func() {
@@ -11330,7 +11382,7 @@ func (a *app) renderEPGDiagnosticsCard(c *ui.Context) {
 				stateColor = tk.Error
 				hasFailedAttempt = true
 			}
-			layout.Block(c.Key(fmt.Sprintf("epg-att-%d", i)), layout.BlockProps{
+			layout.Block(c.Key("epg-att-"+strconv.Itoa(i)), layout.BlockProps{
 				Variant: layout.BlockFilled,
 			}).FillWidth().Padding(8, 10).Gap(4).Children(func() {
 				ui.Text(c, epg.RedactURL(att.SourceURL)).FillWidth().FontSize(11.5).TextColor(tk.Text)
@@ -11357,7 +11409,7 @@ func (a *app) renderEPGDiagnosticsCard(c *ui.Context) {
 
 func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		if len(routes) == 0 {
 			ui.Text(c, tr("暂无可用线路")).FontSize(13).TextColor(tk.TextDescription)
@@ -11369,7 +11421,7 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 			if i == 0 {
 				label += tr("（主线路）")
 			}
-			row := ui.ButtonBase(c.Key(fmt.Sprintf("route-row-%d", i))).FillWidth().Justify(ui.Start).
+			row := ui.ButtonBase(c.Key("route-row-"+strconv.Itoa(i))).FillWidth().Justify(ui.Start).
 				AlignItems(ui.Center).Padding(10, 12).Gap(8).Radius(tk.BorderRadiusLG).
 				Background(tk.FillTertiary).Label(label).Disabled(selected)
 			if selected {
@@ -11502,6 +11554,13 @@ func (a *app) togglePlayerPiP() {
 	}
 }
 
+func (ex *playerExtraState) invalidateChannelList() {
+	ex.playlistRev++
+	ex.chListCacheKey = playerChannelListKey{}
+	ex.chListVisible = nil
+	ex.chListSearch = nil
+}
+
 // playerChannelListVisible returns the cached indices of the playlist channels
 // matching the drawer filter. 10k-channel playlists stay cheap because the O(n)
 // filter runs only when the playlist, its revision, or the filter changes, and
@@ -11509,31 +11568,41 @@ func (a *app) togglePlayerPiP() {
 func (a *app) playerChannelListVisible() []int {
 	ex := a.playerExtra()
 	playlist := a.player.playlist
-	firstKey, lastKey := "", ""
-	if n := len(playlist); n > 0 {
-		firstKey = playlist[0].Key()
-		lastKey = playlist[n-1].Key()
+	key := playerChannelListKey{length: len(playlist), revision: ex.playlistRev}
+	if len(playlist) > 0 {
+		key.first = &playlist[0]
 	}
-	key := playerChannelListKey{
-		length:   len(playlist),
-		revision: ex.playlistRev,
-		filter:   a.player.channelFilter,
-		firstKey: firstKey,
-		lastKey:  lastKey,
+	if key != ex.chListCacheKey {
+		ex.chListCacheKey = key
+		ex.chListVisible = nil
+		ex.chListSearch = nil
 	}
-	if ex.chListVisible != nil && key == ex.chListCacheKey {
+	if ex.chListVisible != nil && ex.chListFilter == a.player.channelFilter {
 		return ex.chListVisible
 	}
-	q := strings.ToLower(strings.TrimSpace(a.player.channelFilter))
-	visible := make([]int, 0, len(playlist))
-	for i, item := range playlist {
-		if q != "" && !strings.Contains(strings.ToLower(item.Name()), q) &&
-			!strings.Contains(strings.ToLower(item.Group()), q) {
-			continue
+
+	query := normalizedChannelQuery(a.player.channelFilter)
+	var visible []int
+	if query == "" {
+		visible = make([]int, len(playlist))
+		for i := range visible {
+			visible[i] = i
 		}
-		visible = append(visible, i)
+	} else {
+		if ex.chListSearch == nil {
+			ex.chListSearch = make([]pagesLoweredChannel, len(playlist))
+			for i, item := range playlist {
+				ex.chListSearch[i] = newPagesLoweredChannel(item)
+			}
+		}
+		visible = make([]int, 0, min(128, len(playlist)))
+		for i, item := range ex.chListSearch {
+			if item.matches(query) {
+				visible = append(visible, i)
+			}
+		}
 	}
-	ex.chListCacheKey = key
+	ex.chListFilter = a.player.channelFilter
 	ex.chListVisible = visible
 	return visible
 }
@@ -11542,7 +11611,7 @@ func (a *app) playerChannelListVisible() []int {
 // (APTV Ch. 7.6). Every entry mirrors an existing control, so a mouse-only
 // session never needs the bottom dock.
 func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	a.notePlayerInteraction()
 	a.player.volumePopoverOpen = false
 	a.playerExtra().openMenuActive = true
@@ -11646,7 +11715,7 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 
 func (a *app) renderPlayerChannelListDrawer(c *ui.Context) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 	ex := a.playerExtra()
 	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Gap(8).Children(func() {
 		filterEl := lobeInput(c.Key("pw-ch-filter"), &a.player.channelFilter, tr("筛选播放列表频道..."), false, false).
@@ -11691,12 +11760,13 @@ func (a *app) renderPlayerChannelListDrawer(c *ui.Context) {
 				return
 			}
 			item := playlist[idx]
-			cfg := a.findConfigByID(a.player.configID)
+			configID := a.player.configID
 			if idx < len(a.player.playlistConfigIDs) {
-				cfg = a.findConfigByID(strings.TrimSpace(a.player.playlistConfigIDs[idx]))
+				configID = strings.TrimSpace(a.player.playlistConfigIDs[idx])
 			}
+			cfg := a.findConfigByID(configID)
 			selected := idx == a.player.playlistIdx
-			card := ui.ButtonBase(c.Key(fmt.Sprintf("pw-ch-row-%d", idx))).FillWidth().Justify(ui.Start).
+			card := ui.ButtonBase(c.Key("pw-ch-row-"+strconv.Itoa(idx))).FillWidth().Justify(ui.Start).
 				AlignItems(ui.Center).Padding(8, 10).Gap(8).Radius(tk.BorderRadiusLG).
 				Background(tk.FillTertiary).Label(item.Name()).Disabled(selected)
 			if selected {
@@ -11746,7 +11816,7 @@ func (a *app) renderPlayerDLNAModal(c *ui.Context, isVOD bool, dur time.Duration
 
 func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration, standalone bool) {
 	tk := lobeTokens(c)
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	tr := i18n.Translator(a.settings.language)
 
 	renderRescan := func() {
 		if action.Button(c.Key("pw-dlna-rescan"), tr("重新搜索"), action.ButtonProps{

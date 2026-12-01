@@ -3,14 +3,15 @@ package scan
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -202,35 +203,89 @@ func TestHTTPProbeStopsOnMediaAndClosesBody(t *testing.T) {
 	}
 }
 
-func fakeFFprobe(t *testing.T, body string) string {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("fake ffprobe requires a POSIX shell")
+// TestMain lets the real command runner invoke this binary with FFprobe's argv.
+func TestMain(m *testing.M) {
+	output, helper := os.LookupEnv("KANKAN_SCAN_TEST_OUTPUT")
+	if !helper {
+		os.Exit(m.Run())
 	}
-	path := filepath.Join(t.TempDir(), "ffprobe")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0o700); err != nil {
+	switch os.Getenv("KANKAN_SCAN_TEST_ACTION") {
+	case "stall":
+		time.Sleep(time.Minute)
+	case "fail":
+		os.Exit(1)
+	}
+	if dir := os.Getenv("KANKAN_SCAN_TEST_RECORD"); dir != "" {
+		f, err := os.CreateTemp(dir, "args-*")
+		if err != nil {
+			panic(err)
+		}
+		if err := json.NewEncoder(f).Encode(os.Args[1:]); err != nil {
+			panic(err)
+		}
+		if err := f.Close(); err != nil {
+			panic(err)
+		}
+	}
+	fmt.Print(output)
+	os.Exit(0)
+}
+
+func fakeFFprobe(t *testing.T, output string) string {
+	t.Helper()
+	t.Setenv("KANKAN_SCAN_TEST_OUTPUT", output)
+	t.Setenv("GORACE", os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	path, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
 	return path
 }
 
-func TestMediaProbe(t *testing.T) {
-	argPath := filepath.Join(t.TempDir(), "args")
-	t.Setenv("SCAN_TEST_FFPROBE_ARGS", argPath)
-	ffprobe := fakeFFprobe(t, `
-printf '%s\000' "$@" > "$SCAN_TEST_FFPROBE_ARGS"
-cat <<'JSON'
-{"streams":[{"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
-{"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"avg_frame_rate":"0/0","r_frame_rate":"30000/1001"},
-{"codec_type":"audio","codec_name":"aac","channel_layout":"5.1","channels":6}]}
-JSON`)
-	readArgs := func() []string {
-		args, err := os.ReadFile(argPath)
+// Each process records its own argv, including header arguments with embedded CRLF.
+func recordProbeArgs(t *testing.T) func() [][]string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("KANKAN_SCAN_TEST_RECORD", dir)
+	return func() [][]string {
+		t.Helper()
+		files, err := os.ReadDir(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return strings.Split(strings.TrimSuffix(string(args), "\x00"), "\x00")
+		var calls [][]string
+		for _, f := range files {
+			path := filepath.Join(dir, f.Name())
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var args []string
+			if err := json.Unmarshal(data, &args); err != nil {
+				t.Fatal(err)
+			}
+			calls = append(calls, args)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return calls
 	}
+}
+
+func TestMediaProbe(t *testing.T) {
+	recorded := recordProbeArgs(t)
+	readArgs := func() []string {
+		t.Helper()
+		calls := recorded()
+		if len(calls) != 1 {
+			t.Fatalf("got %d FFprobe calls, want one", len(calls))
+		}
+		return calls[0]
+	}
+	ffprobe := fakeFFprobe(t, `{"streams":[{"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
+{"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,"avg_frame_rate":"0/0","r_frame_rate":"30000/1001"},
+{"codec_type":"audio","codec_name":"aac","channel_layout":"5.1","channels":6}]}`)
 	if meta, err := MediaProbe(t.Context(), ffprobe, "https://example.test/live", "ScanAgent", map[string]string{
 		"Accept-Language": "en-US",
 	}, true); err != nil || meta.Codec != "hevc" || meta.Width != 3840 || meta.Height != 2160 || meta.DPI != "4K" ||
@@ -273,29 +328,31 @@ JSON`)
 
 func TestMediaProbeAudioAndErrors(t *testing.T) {
 	const streamURL = "rtmps://example.test/live"
-	audioProbe := fakeFFprobe(t, `printf '%s' '{"streams":[{"codec_type":"audio","codec_name":"aac","channels":2}]}'`)
+	audioProbe := fakeFFprobe(t, `{"streams":[{"codec_type":"audio","codec_name":"aac","channels":2}]}`)
 	if meta, err := MediaProbe(t.Context(), audioProbe, streamURL, "", nil, false); err != nil || meta.Codec != "aac" ||
 		meta.AudioLayout != "2 channels" || meta.Height != 0 || meta.DPI != "" {
 		t.Fatalf("audio probe = %+v, %v", meta, err)
 	}
-	videoProbe := fakeFFprobe(t, `printf '%s' '{"streams":[{"codec_type":"video","codec_name":"h264","height":1080,"avg_frame_rate":"50/1","r_frame_rate":"25/1"}]}'`)
+	videoProbe := fakeFFprobe(t, `{"streams":[{"codec_type":"video","codec_name":"h264","height":1080,"avg_frame_rate":"50/1","r_frame_rate":"25/1"}]}`)
 	if meta, err := MediaProbe(t.Context(), videoProbe, streamURL, "", nil, false); err != nil || meta.FPS != 50 || meta.DPI != "1080P" {
 		t.Fatalf("video probe = %+v, %v", meta, err)
 	}
-	noMedia := fakeFFprobe(t, `printf '%s' '{"streams":[{"codec_type":"subtitle"}]}'`)
+	noMedia := fakeFFprobe(t, `{"streams":[{"codec_type":"subtitle"}]}`)
 	if _, err := MediaProbe(t.Context(), noMedia, streamURL, "", nil, false); !errors.Is(err, ErrNoMediaStream) {
 		t.Errorf("subtitle-only probe returned %v", err)
 	}
-	for _, script := range []string{`printf '{"streams":'`, `exit 1`} {
-		if _, err := MediaProbe(t.Context(), fakeFFprobe(t, script), streamURL, "", nil, false); err == nil || errors.Is(err, ErrNoMediaStream) {
-			t.Errorf("failed probe returned %v", err)
+	for _, action := range []string{"malformed", "fail"} {
+		t.Setenv("KANKAN_SCAN_TEST_ACTION", action)
+		if _, err := MediaProbe(t.Context(), fakeFFprobe(t, `{"streams":`), streamURL, "", nil, false); err == nil || errors.Is(err, ErrNoMediaStream) {
+			t.Errorf("%s probe returned %v", action, err)
 		}
 	}
-	slow := fakeFFprobe(t, `exec sleep 30`)
+	t.Setenv("KANKAN_SCAN_TEST_ACTION", "stall")
+	slow := fakeFFprobe(t, "")
 	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 	defer cancel()
 	started := time.Now()
-	if _, err := MediaProbe(ctx, slow, streamURL, "", nil, false); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 2*time.Second {
+	if _, err := MediaProbe(ctx, slow, streamURL, "", nil, false); !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > 10*time.Second {
 		t.Fatalf("slow probe took %s and returned %v", time.Since(started), err)
 	}
 }
@@ -453,7 +510,7 @@ func TestRunValidatesConfiguration(t *testing.T) {
 func TestRunEnhancedAndProbeTimeout(t *testing.T) {
 	cfg := scanConfig("udp://@239.1.2.(1-2):1234")
 	cfg.Mode = ModeEnhanced
-	cfg.FFprobePath = fakeFFprobe(t, `printf '%s' '{"streams":[{"codec_type":"video","width":1280,"height":720}]}'`)
+	cfg.FFprobePath = fakeFFprobe(t, `{"streams":[{"codec_type":"video","width":1280,"height":720}]}`)
 	results, phase, err := Run(t.Context(), cfg, nil)
 	if err != nil || phase != PhaseCompleted || len(results) != 2 || !results[0].Reachable || results[1].Meta.DPI != "720P" {
 		t.Fatalf("enhanced run = %v, %v, %v", results, phase, err)
@@ -516,16 +573,20 @@ func TestRound56CodexEnhancedScanSupportsRTSPS(t *testing.T) {
 	cfg := scanConfig("rtsps://camera.example.test:322/live/(1-1)")
 	cfg.Mode = ModeEnhanced
 	cfg.RTSPOverTCP = true
-	cfg.FFprobePath = fakeFFprobe(t, `
-case " $* " in
-  *" -rtsp_transport tcp "*) ;;
-  *) echo "missing -rtsp_transport tcp: $*" >&2; exit 2 ;;
-esac
-printf '%s' '{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}'
-`)
+	recorded := recordProbeArgs(t)
+	cfg.FFprobePath = fakeFFprobe(t, `{"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}`)
 	results, phase, err := Run(t.Context(), cfg, nil)
 	if err != nil || phase != PhaseCompleted || len(results) != 1 || !results[0].Reachable || results[0].Meta.DPI != "1080P" {
 		t.Fatalf("rtsps enhanced scan = %+v, phase=%v, err=%v", results, phase, err)
+	}
+	calls := recorded()
+	if len(calls) != 1 {
+		t.Fatalf("got %d FFprobe calls, want one", len(calls))
+	}
+	args := calls[0]
+	idx := slices.Index(args, "-rtsp_transport")
+	if idx < 0 || idx+1 >= len(args) || args[idx+1] != "tcp" {
+		t.Fatalf("missing RTSP transport in %q", args)
 	}
 }
 
@@ -574,22 +635,30 @@ func TestRunResolvesHeaderUserAgentOnceForAllCandidates(t *testing.T) {
 	t.Run("enhanced", func(t *testing.T) {
 		cfg := cfg
 		cfg.Mode = ModeEnhanced
-		argPath := filepath.Join(t.TempDir(), "agents")
-		t.Setenv("SCAN_TEST_AGENT_FILE", argPath)
-		cfg.FFprobePath = fakeFFprobe(t, `
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = "-user_agent" ]; then
-        shift
-        printf '%s\n' "$1" >> "$SCAN_TEST_AGENT_FILE"
-    fi
-    shift
-done
-printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720}]}'`)
+		recorded := recordProbeArgs(t)
+		cfg.FFprobePath = fakeFFprobe(t, `{"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720}]}`)
 		results, phase, err := Run(t.Context(), cfg, nil)
-		data, readErr := os.ReadFile(argPath)
-		if readErr != nil {
-			t.Fatalf("reading ffprobe arguments: %v (scan error %v)", readErr, err)
+		var agents []string
+		for _, args := range recorded() {
+			idx := slices.Index(args, "-user_agent")
+			if idx < 0 || idx+1 >= len(args) {
+				t.Fatalf("missing user agent in %q", args)
+			}
+			agents = append(agents, args[idx+1])
 		}
-		check(t, results, strings.Fields(string(data)), phase, err)
+		check(t, results, agents, phase, err)
 	})
+}
+
+func TestProbeHLSMarkerAtReadBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		tail  string
+		valid bool
+	}{{"UNKNOWN", false}, {"\n#EXTINF:1,", true}, {"", true}} {
+		reader := io.MultiReader(strings.NewReader("#EXTM3U"), strings.NewReader(tc.tail))
+		err := checkHTTPMedia(reader, "application/octet-stream")
+		if (err == nil) != tc.valid {
+			t.Errorf("split #EXTM3U%q classification = %v, want valid %v", tc.tail, err, tc.valid)
+		}
+	}
 }

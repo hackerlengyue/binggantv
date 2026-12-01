@@ -113,7 +113,7 @@ func stripProxyEnvVars(baseEnv []string) []string {
 // LocalLoopbackDirectEnv strips inherited proxy environment variables so a subprocess talking
 // strictly to an internal 127.0.0.1 loopback proxy connects directly without parent proxy hijacking.
 func LocalLoopbackDirectEnv(baseEnv []string) []string {
-	return append(stripProxyEnvVars(baseEnv), "no_proxy=127.0.0.1,localhost,::1", "NO_PROXY=127.0.0.1,localhost,::1")
+	return append(stripProxyEnvVars(baseEnv), "NO_PROXY=127.0.0.1,localhost,::1", "no_proxy=127.0.0.1,localhost,::1")
 }
 
 // NoProxyEnv strips inherited proxy environment variables so a subprocess connects directly
@@ -160,14 +160,7 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 			return nil, noop, fmt.Errorf("invalid proxy port %q", port)
 		}
 		target := pu.String()
-		out := append(stripProxyEnvVars(baseEnv),
-			"http_proxy="+target,
-			"HTTP_PROXY="+target,
-			"https_proxy="+target,
-			"HTTPS_PROXY="+target,
-			"no_proxy="+noProxy,
-			"NO_PROXY="+noProxy,
-		)
+		out := mediaProxyEnv(baseEnv, target, noProxy)
 		return out, noop, nil
 	case "https":
 		if port, present, valid := proxyPort(pu.Host); present && !valid {
@@ -189,14 +182,7 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 		if bErr != nil {
 			return nil, noop, fmt.Errorf("start local HTTPS proxy bridge: %w", bErr)
 		}
-		out := append(stripProxyEnvVars(baseEnv),
-			"http_proxy="+localProxy,
-			"HTTP_PROXY="+localProxy,
-			"https_proxy="+localProxy,
-			"HTTPS_PROXY="+localProxy,
-			"no_proxy="+noProxy,
-			"NO_PROXY="+noProxy,
-		)
+		out := mediaProxyEnv(baseEnv, localProxy, noProxy)
 		return out, func() { _ = bridge.Close() }, nil
 	case "socks5", "socks5h":
 		port, present, valid := proxyPort(pu.Host)
@@ -220,16 +206,19 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 		if bErr != nil {
 			return nil, noop, fmt.Errorf("start local SOCKS5 proxy bridge: %w", bErr)
 		}
-		out := append(stripProxyEnvVars(baseEnv),
-			"http_proxy="+localProxy,
-			"HTTP_PROXY="+localProxy,
-			"https_proxy="+localProxy,
-			"HTTPS_PROXY="+localProxy,
-			"no_proxy="+noProxy,
-			"NO_PROXY="+noProxy,
-		)
+		out := mediaProxyEnv(baseEnv, localProxy, noProxy)
 		return out, func() { _ = bridge.Close() }, nil
 	default:
 		return nil, noop, fmt.Errorf("unsupported proxy scheme %q", pu.Scheme)
 	}
+}
+
+// Windows os/exec keeps only the last case-insensitive occurrence. Keep the
+// lowercase spelling consumed by POSIX-style media helpers in that position.
+func mediaProxyEnv(baseEnv []string, target, noProxy string) []string {
+	return append(stripProxyEnvVars(baseEnv),
+		"HTTP_PROXY="+target, "http_proxy="+target,
+		"HTTPS_PROXY="+target, "https_proxy="+target,
+		"NO_PROXY="+noProxy, "no_proxy="+noProxy,
+	)
 }

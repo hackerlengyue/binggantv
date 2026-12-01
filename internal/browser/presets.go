@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"binggantv/internal/model"
+	"binggantv/internal/winproc"
 )
 
 // PresetSite is one shortcut tile on the built-in browser's start page.
@@ -63,6 +64,12 @@ func NormalizeAddressInput(raw string) (string, error) {
 	cleaned := strings.TrimSpace(stripControlBytes(raw))
 	if cleaned == "" {
 		return "", errors.New("请输入网页地址或搜索内容")
+	}
+	// Explorer's “Copy as path” may include quotes, spaces or a UNC share.
+	// Keep local filenames out of the search query.
+	path := strings.TrimSuffix(strings.TrimPrefix(cleaned, `"`), `"`)
+	if winproc.IsAbsoluteWindowsDrivePath(path) || strings.HasPrefix(path, `\\`) {
+		return "", errors.New("不支持本地文件地址")
 	}
 	lower := strings.ToLower(cleaned)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {

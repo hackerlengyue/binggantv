@@ -66,7 +66,13 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 	if aspectIdx == 1 || aspectIdx == 3 {
 		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
 			Draw(func(p *ui.Painter, tile ui.Rect) {
+				if tile.W <= 0 || tile.H <= 0 {
+					return
+				}
 				w, h := nativeAspectBox(tile.W, tile.H, aspectIdx)
+				if w <= 0 || h <= 0 {
+					return
+				}
 				p.Image(bmp, ui.Rect{X: tile.X + (tile.W-w)/2, Y: tile.Y + (tile.H-h)/2, W: w, H: h}, ui.FillBox)
 			})
 		return
@@ -83,6 +89,9 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 	// 20-25% of the picture away.
 	ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
 		Draw(func(p *ui.Painter, tile ui.Rect) {
+			if tile.W <= 0 || tile.H <= 0 {
+				return
+			}
 			frameW, frameH := bmp.Size()
 			fit := nativeAspectFit(aspectIdx)
 			if nativeAspectMatchesTile(tile.W, tile.H, frameW, frameH) {
@@ -113,35 +122,98 @@ func (s *mpvNativeSurface) Open(req player.BackendOpenRequest) error {
 	return s.backend.Open(req)
 }
 
-func (s *mpvNativeSurface) Play()  { s.backend.Play() }
-func (s *mpvNativeSurface) Pause() { s.backend.Pause() }
-func (s *mpvNativeSurface) Stop()  { s.backend.Stop() }
+func (s *mpvNativeSurface) Play() {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.Play()
+}
 
-func (s *mpvNativeSurface) Seek(posSec float64) { s.backend.Seek(posSec) }
+func (s *mpvNativeSurface) Pause() {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.Pause()
+}
 
-func (s *mpvNativeSurface) SetVolume(v float64) { s.backend.SetVolume(v) }
+func (s *mpvNativeSurface) Stop() {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.Stop()
+}
 
-func (s *mpvNativeSurface) SetMuted(m bool) { s.backend.SetMuted(m) }
+func (s *mpvNativeSurface) Seek(posSec float64) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.Seek(posSec)
+}
 
-func (s *mpvNativeSurface) SetRate(r float64) { s.backend.SetRate(r) }
+func (s *mpvNativeSurface) SetVolume(v float64) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetVolume(v)
+}
+
+func (s *mpvNativeSurface) SetMuted(m bool) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetMuted(m)
+}
+
+func (s *mpvNativeSurface) SetRate(r float64) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetRate(r)
+}
 
 func (s *mpvNativeSurface) SetAspectMode(mode int) {
+	if s == nil || s.backend == nil {
+		return
+	}
 	s.aspectSet = true
 	s.lastAspectIdx = mode
 	s.backend.SetAspectMode(mode)
 }
 
-func (s *mpvNativeSurface) SetAudioDelayMs(ms int) { s.backend.SetAudioDelayMs(ms) }
+func (s *mpvNativeSurface) SetAudioDelayMs(ms int) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetAudioDelayMs(ms)
+}
 
-func (s *mpvNativeSurface) SelectAudioTrack(trackID int) { s.backend.SelectAudioTrack(trackID) }
+func (s *mpvNativeSurface) SelectAudioTrack(trackID int) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SelectAudioTrack(trackID)
+}
 
 func (s *mpvNativeSurface) SelectSubtitleTrack(trackID int) {
+	if s == nil || s.backend == nil {
+		return
+	}
 	s.backend.SelectSubtitleTrack(trackID)
 }
 
-func (s *mpvNativeSurface) SetQualityEnhance(enabled bool) { s.backend.SetQualityEnhance(enabled) }
+func (s *mpvNativeSurface) SetQualityEnhance(enabled bool) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetQualityEnhance(enabled)
+}
 
-func (s *mpvNativeSurface) SetFrameInterp(enabled bool) { s.backend.SetFrameInterp(enabled) }
+func (s *mpvNativeSurface) SetFrameInterp(enabled bool) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetFrameInterp(enabled)
+}
 
 // Snapshot implements player.PlaybackBackend.
 func (s *mpvNativeSurface) Snapshot() player.BackendSnapshot {
@@ -164,5 +236,7 @@ func (s *mpvNativeSurface) Close() error {
 	if s == nil || s.backend == nil {
 		return nil
 	}
+	// Backend.Close detaches the frame listener under its lock. frameServices
+	// is a weak UI handle owned by Render; split teardown can run off-thread.
 	return s.backend.Close()
 }

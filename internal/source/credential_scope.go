@@ -390,8 +390,15 @@ func (j *originScopedProxyJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	defer j.mu.Unlock()
 	cur, known := j.origins[orig]
 	if !known && len(j.origins) >= maxProxyJarOrigins {
-		// Bound the number of tracked origins instead of letting every upstream host grow the jar.
-		return
+		// Expired cookies on hosts we no longer visit must release their slots.
+		for origin, entries := range j.origins {
+			if !slices.ContainsFunc(entries, func(sc storedProxyCookie) bool { return !proxyCookieExpired(sc, now) }) {
+				delete(j.origins, origin)
+			}
+		}
+		if len(j.origins) >= maxProxyJarOrigins {
+			return
+		}
 	}
 	cur = slices.DeleteFunc(cur, func(sc storedProxyCookie) bool { return proxyCookieExpired(sc, now) })
 	for _, ck := range cookies {
@@ -484,10 +491,12 @@ func (j *originScopedProxyJar) Cookies(u *url.URL) []*http.Cookie {
 	cur := j.origins[orig]
 	if len(cur) > 0 {
 		pruned := slices.DeleteFunc(cur, func(sc storedProxyCookie) bool { return proxyCookieExpired(sc, now) })
-		if len(pruned) != len(cur) {
+		if len(pruned) == 0 {
+			delete(j.origins, orig)
+		} else if len(pruned) != len(cur) {
 			j.origins[orig] = pruned
-			cur = pruned
 		}
+		cur = pruned
 	}
 	var matched []storedProxyCookie
 	for _, sc := range cur {
