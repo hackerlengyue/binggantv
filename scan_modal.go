@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -405,8 +406,18 @@ func (a *app) startScanTool() {
 		}
 	}
 
+	scanProxyURL, proxyErr := a.resolveProxyURLForChannel(nil, nil)
+	if proxyErr != nil {
+		a.setScanErr(proxyErr.Error())
+		return
+	}
+	var resultUA string
+	if scanUA != "" {
+		resultUA = strings.TrimSpace(a.resolveUA(scanUA))
+	}
 	ctx, cancel := context.WithCancel(a.baseContext())
 	scanStateMu.Lock()
+	a.scanRunUA, a.scanRunUACaptured = resultUA, true
 	a.scanGen++
 	myGen := a.scanGen
 	a.scanCancel = cancel
@@ -420,16 +431,6 @@ func (a *app) startScanTool() {
 	a.scanErr = ""
 	scanStateMu.Unlock()
 
-	scanProxyURL, proxyErr := a.resolveProxyURLForChannel(nil, nil)
-	if proxyErr != nil {
-		cancel()
-		scanStateMu.Lock()
-		a.scanRunning = false
-		a.scanCancel = nil
-		a.scanErr = proxyErr.Error()
-		scanStateMu.Unlock()
-		return
-	}
 	cfg := scan.Config{
 		Template:           tpl,
 		Mode:               mode,
@@ -589,6 +590,12 @@ func (a *app) startScanTool() {
 }
 
 func (a *app) scanFallbackUserAgent() string {
+	scanStateMu.Lock()
+	ua, captured := a.scanRunUA, a.scanRunUACaptured
+	scanStateMu.Unlock()
+	if captured {
+		return ua
+	}
 	if raw := strings.TrimSpace(a.scanCustomUA); raw != "" {
 		return strings.TrimSpace(a.resolveUA(raw))
 	}
@@ -614,7 +621,7 @@ func (a *app) scanResultChannel(r scan.Result) model.Channel {
 
 func (a *app) scanResultChannels(minHeight int) []model.Channel {
 	scanStateMu.Lock()
-	results := a.scanResults
+	results := slices.Clone(a.scanResults)
 	scanStateMu.Unlock()
 	channels := scan.ResultsToChannels(results, i18n.T(a.settings.language, "扫源结果"), minHeight)
 	if fallbackUA := a.scanFallbackUserAgent(); fallbackUA != "" {
@@ -693,7 +700,14 @@ func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
 		return
 	}
 	myWinGen := a.scanWinGeneration()
-	dispatchCompletion := func(fn func()) { a.dispatchScanSaveCompletion(token, fn) }
+	dispatchCompletion := func(fn func()) {
+		a.dispatchScanSaveCompletion(token, func() {
+			// A restore can discard the config commit's UI effects. The save slot
+			// still needs to be released even when neither completion handler runs.
+			defer a.endScanSave(token)
+			fn()
+		})
+	}
 	a.commitPreparedNewConfigAndDispatch(prepared, nil, dispatchCompletion, func(saved *model.Config) {
 		// Only the save that still owns the slot, for the scanner the user is still looking
 		// at, may close the window or report success. Stop (or a reopened scanner) invalidates

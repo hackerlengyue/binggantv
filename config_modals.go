@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -33,6 +34,7 @@ import (
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
+	"golang.org/x/net/http/httpguts"
 )
 
 const proxyChoiceDirect = "__direct__"
@@ -52,6 +54,7 @@ type modalLinkProbe struct {
 	kind     source.SniffOutcomeKind
 	detail   string
 	url      string
+	headers  map[string]string
 }
 
 type appLinkProbes struct {
@@ -406,13 +409,22 @@ func configRemoteURLKey(raw string) string {
 
 // normalizeStalkerMAC compares MAC addresses in their common colon-uppercase spelling.
 func normalizeStalkerMAC(mac string) string {
-	return strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(mac), "-", ":"))
+	mac = strings.TrimSpace(mac)
+	if len(mac) == 12 && !strings.ContainsAny(mac, ":-.") {
+		mac = mac[:2] + ":" + mac[2:4] + ":" + mac[4:6] + ":" + mac[6:8] + ":" + mac[8:10] + ":" + mac[10:]
+	}
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+	return strings.ToUpper(hw.String())
 }
 
 // findDuplicateConfig reports an existing non-archived config that the pending add would
 // duplicate: the same remote URL, the same Xtream host + username, or the same Stalker
 // portal + MAC (APTV Ch. 14.1 duplicateConfig).
 func (a *app) findDuplicateConfig(kind, urlKey, username, mac string) *model.Config {
+	mac = normalizeStalkerMAC(mac)
 	for _, cfg := range a.configs {
 		if cfg == nil || cfg.Archive || configRemoteURLKey(cfg.RemoteURL) != urlKey {
 			continue
@@ -427,7 +439,7 @@ func (a *app) findDuplicateConfig(kind, urlKey, username, mac string) *model.Con
 				return cfg
 			}
 		case "stalker":
-			if cfg.Type == model.ConfigTypeStalker && normalizeStalkerMAC(cfg.Password) == normalizeStalkerMAC(mac) {
+			if cfg.Type == model.ConfigTypeStalker && mac != "" && normalizeStalkerMAC(cfg.Password) == mac {
 				return cfg
 			}
 		}
@@ -492,6 +504,20 @@ func (a *app) setAddLinkProbe(probe modalLinkProbe) {
 	p := a.linkProbes()
 	p.mu.Lock()
 	p.add = probe
+	p.mu.Unlock()
+}
+
+func (a *app) invalidateAddLinkProbe() {
+	p := a.linkProbes()
+	p.mu.Lock()
+	if p.addSubmitSeq == 0 {
+		p.addProbeSeq++
+		p.add = modalLinkProbe{}
+		if p.addCancel != nil {
+			p.addCancel()
+			p.addCtx, p.addCancel = nil, nil
+		}
+	}
 	p.mu.Unlock()
 }
 
@@ -568,10 +594,10 @@ func (a *app) addLinkProbeOwnedBy(seq uint64) bool {
 // addSubmitOwnsForm reports whether seq is still the sequence that owns the form's probe and
 // submit slots. Every submit completion checks this instead of addLinkProbeOwnedBy: the
 // submit's own sequence is by definition the one holding addSubmitSeq.
-func (a *app) addSubmitOwnsForm(seq uint64) bool {
+func (a *app) addSubmitOwnsForm(seq, epoch uint64) bool {
 	p := a.linkProbes()
 	p.mu.Lock()
-	owned := p.addProbeSeq == seq && p.addSubmitSeq == seq
+	owned := p.addProbeSeq == seq && p.addSubmitSeq == seq && epoch == a.storeEpoch.Load()
 	p.mu.Unlock()
 	return owned
 }
@@ -765,10 +791,18 @@ func (a *app) smartSingleStreamChannel() (model.Channel, bool) {
 
 // playSmartSingleStream plays the sniffed direct stream without saving a subscription.
 func (a *app) playSmartSingleStream() {
+	if !a.validateAddConfigHeaders() {
+		return
+	}
 	ch, ok := a.smartSingleStreamChannel()
 	if !ok {
 		a.formError = i18n.T(a.settings.language, "请输入有效的直播流地址（请检查协议和端口）")
 		return
+	}
+	if a.formProxyChoice == proxyChoiceDirect {
+		ch[model.KeySourceDirectProxy] = "1"
+	} else if a.formProxyChoice != "" {
+		ch[model.KeySourceProxyID] = a.formProxyChoice
 	}
 	a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
 }
@@ -779,7 +813,7 @@ func (a *app) saveSmartSingleStreamConfig() {
 	if a.addConfigSubmitBlocked() {
 		return
 	}
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -799,10 +833,14 @@ func (a *app) saveSmartSingleStreamConfig() {
 	a.setNotice(tr("已添加单频道配置「")+cfg.DisplayTitle()+"」", false)
 }
 
+func (a *app) addProbeRequestFields() [6]string {
+	return [6]string{a.formURL, a.formUA, a.formReferer, a.formHeaders, a.formProxyChoice, strconv.FormatBool(a.formFetchWithHeaders)}
+}
+
 // detectRemoteLinkAsync runs the smart-detect action: classify the typed address without
 // importing it, so the user learns what it is before saving.
 func (a *app) detectRemoteLinkAsync() {
-	if a.addConfigSubmitBlocked() {
+	if a.addConfigSubmitBlocked() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -827,6 +865,8 @@ func (a *app) detectRemoteLinkAsync() {
 	sniffer := a.playlistSnifferForRequest(draft, raw, client)
 	ctx := a.addConfigRequestContext()
 	myGen := a.addModalGen
+	epoch := a.storeEpoch.Load()
+	requestFields := a.addProbeRequestFields()
 	// Claim a fresh probe sequence: a submit that starts while this sniff is in flight takes
 	// the next one, which makes this callback stale (BUG-018).
 	myProbe := a.beginAddLinkProbe()
@@ -836,13 +876,17 @@ func (a *app) detectRemoteLinkAsync() {
 	go func() {
 		out := sniffer.Sniff(ctx, raw, sniffHeaders, "")
 		a.dispatchTo(smartAddDispatchScope, func() {
-			if a.addModalGen != myGen || !a.addModalOpen {
+			if a.addModalGen != myGen || !a.addModalOpen || a.storeEpoch.Load() != epoch {
 				return
 			}
 			// Drop the classification unless this probe still owns the form: a newer detect
 			// action or an in-flight submit supersedes it, and a standalone probe must never
 			// clobber the submit's busy flag or its error message.
 			if !a.addLinkProbeOwnedBy(myProbe) {
+				return
+			}
+			if requestFields != a.addProbeRequestFields() {
+				a.invalidateAddLinkProbe()
 				return
 			}
 			a.applyRemoteLinkOutcome(raw, out, failurePrefix)
@@ -1044,6 +1088,19 @@ func (a *app) resetConfigFormTransientState() {
 	a.clearModalWrites(modalWriteEditConfig)
 }
 
+// focusExistingConfigForm preserves an open form when another window hands off a URL.
+func (a *app) focusExistingConfigForm() bool {
+	if !a.addModalOpen && !a.editCfgModalOpen {
+		return false
+	}
+	if a.hasConfigFormWindow() {
+		a.openConfigFormWindow(a.locText(configFormTitleKeyForApp(a, "")))
+	} else {
+		a.focusMainWindow()
+	}
+	return true
+}
+
 func (a *app) openAddConfigModal(tab int) {
 	a.addModalGen++
 	a.resetConfigFormTransientState()
@@ -1117,6 +1174,35 @@ func splitStandardHeaders(h map[string]string) (ua, ref, rest string) {
 		}
 	}
 	return ua, ref, formatHeadersString(other)
+}
+
+func validCustomHeaderLines(raw string, allowEquals bool) bool {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.Trim(line, " \t")
+		if line == "" {
+			continue
+		}
+		delimiters := ":"
+		if allowEquals {
+			delimiters += "="
+		}
+		i := strings.IndexAny(line, delimiters)
+		if i < 0 || !httpguts.ValidHeaderFieldName(strings.TrimSpace(line[:i])) ||
+			!httpguts.ValidHeaderFieldValue(strings.TrimSpace(line[i+1:])) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *app) validateAddConfigHeaders() bool {
+	if validCustomHeaderLines(a.formHeaders, true) {
+		return true
+	}
+	a.formError = a.locText("自定义请求头 (每行 Key: Value)")
+	a.formAdvancedOpen = true
+	return false
 }
 
 func combineStandardHeaders(ua, ref, rawRest string) map[string]string {
@@ -1478,11 +1564,53 @@ func (a *app) openScanModal() {
 	}
 }
 
+type configDeleteTarget struct {
+	id            string
+	epoch, memRev uint64
+	rev           int64
+}
+
+func (a *app) captureConfigDeleteTarget(cfg *model.Config) configDeleteTarget {
+	return configDeleteTarget{id: cfg.ID, epoch: a.storeEpoch.Load(), memRev: a.configRevs[cfg.ID], rev: cfg.Rev}
+}
+
+func (a *app) captureConfigDeleteTargets(ids []string) []configDeleteTarget {
+	targets := make([]configDeleteTarget, 0, len(ids))
+	for _, id := range ids {
+		if cfg := a.findConfigByID(id); cfg != nil {
+			targets = append(targets, a.captureConfigDeleteTarget(cfg))
+		}
+	}
+	return targets
+}
+
+func (a *app) configDeleteTargetCurrent(target configDeleteTarget) bool {
+	cfg := a.findConfigByID(target.id)
+	return cfg != nil && a.storeEpoch.Load() == target.epoch &&
+		a.configRevs[target.id] == target.memRev && cfg.Rev == target.rev
+}
+
+func (a *app) confirmConfigDelete(target configDeleteTarget) error {
+	if !a.storeRestoreMu.TryRLock() {
+		return store.ErrConfigConflict
+	}
+	defer a.storeRestoreMu.RUnlock()
+	if !a.configDeleteTargetCurrent(target) {
+		return store.ErrConfigConflict
+	}
+	if a.store != nil {
+		if rev, err := a.store.GetConfigRev(target.id); err != nil || rev != target.rev {
+			return store.ErrConfigConflict
+		}
+	}
+	return a.deleteConfig(target.id)
+}
+
 func (a *app) requestDeleteConfig(cfg *model.Config) {
 	if cfg == nil {
 		return
 	}
-	a.deleteConfirmCfgID = cfg.ID
+	a.deleteConfirmTarget = a.captureConfigDeleteTarget(cfg)
 	a.deleteConfirmCfgTitle = cfg.DisplayTitle()
 	a.deleteConfirmOpen = true
 }
@@ -1843,8 +1971,14 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 		func() {
 			defer a.endStoreWrite()
 			_, err = st.MergeOrUpdateFavoriteChecked(origKey, expected, updated, destExpected)
+			if err == nil {
+				preserveRenamedChannelCalibration(st, "", expected.Channel, updated.Channel)
+			}
 		}()
 		a.dispatchTo(winScopeAll, func() {
+			if err == nil {
+				a.preserveRenamedChannelASR("", expected.Channel, updated.Channel)
+			}
 			a.endModalWrite(modalWriteEditChannel, editGen)
 			formCurrent := a.editChModalOpen && a.editChOrigKey == origKey &&
 				a.editChannelModalGen() == editGen
@@ -1973,7 +2107,7 @@ func (a *app) renderGuideModal(c *ui.Context) {
 				FontSize(13).TextColor(tk.TextSecondary)
 
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if action.Button(c.Key("guide-goto-cfg"), tr("前往配置中心"), action.ButtonProps{
+				if a.settings.showConfigTab && action.Button(c.Key("guide-goto-cfg"), tr("前往配置中心"), action.ButtonProps{
 					Variant: action.Default,
 				}).Clicked() {
 					a.guideModalOpen = false
@@ -2183,18 +2317,24 @@ func (a *app) renderConfigAdvancedSection(
 		}
 
 		ui.Box(c).FillWidth().Height(1).Background(tk.BorderSecondary)
+		requestInput := func(in ui.Element) {
+			clearOnChange(in, formErr)
+			if in.Changed() && open == &a.formAdvancedOpen {
+				a.invalidateAddLinkProbe()
+			}
+		}
 		ui.Column(c).FillWidth().Padding(14, 16, 16, 16).Gap(12).Children(func() {
 			configFormFieldRow(c, winW, func() {
 				ui.Field(c.Key(keyPrefix+"-f-ua"), "User-Agent", func() {
-					clearOnChange(lobeInput(c.Key(keyPrefix+"-ua"), ua, tr("可选"), disabled, false), formErr)
+					requestInput(lobeInput(c.Key(keyPrefix+"-ua"), ua, tr("可选"), disabled, false).Label("User-Agent"))
 				})
 			}, func() {
 				ui.Field(c.Key(keyPrefix+"-f-ref"), "Referer", func() {
-					clearOnChange(lobeInput(c.Key(keyPrefix+"-ref"), referer, tr("可选"), disabled, false), formErr)
+					requestInput(lobeInput(c.Key(keyPrefix+"-ref"), referer, tr("可选"), disabled, false))
 				})
 			})
 			ui.Field(c.Key(keyPrefix+"-f-hdr"), tr("自定义 Header"), func() {
-				clearOnChange(lobeTextArea(c.Key(keyPrefix+"-hdr"), headers, tr("每行一条 Name: Value 或 Name=Value"), 2, 4, disabled, false), formErr)
+				requestInput(lobeTextArea(c.Key(keyPrefix+"-hdr"), headers, tr("每行一条 Name: Value 或 Name=Value"), 2, 4, disabled, false))
 			})
 			if epgURL != nil {
 				epgError := tr("专属 EPG 地址必须为有效的 http:// 或 https:// 地址")
@@ -2204,8 +2344,8 @@ func (a *app) renderConfigAdvancedSection(
 				}).Error(fieldError(invalidEPG, epgError))
 			}
 			if showFetchConsent && fetchWithHeaders != nil {
-				clearOnChange(choice.Checkbox(c.Key(keyPrefix+"-fetch-hdr"), fetchWithHeaders,
-					tr("将以上请求头用于添加配置"), choice.CheckboxProps{}).Disabled(disabled), formErr)
+				requestInput(choice.Checkbox(c.Key(keyPrefix+"-fetch-hdr"), fetchWithHeaders,
+					tr("将以上请求头用于添加配置"), choice.CheckboxProps{}).Disabled(disabled))
 			}
 			if showProxy && proxyChoice != nil {
 				// A named proxy can dangle while this form stays open (deleted in Settings, or
@@ -2222,6 +2362,9 @@ func (a *app) renderConfigAdvancedSection(
 						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 							if lobeSelectOptions(c.Key(keyPrefix+"-proxy"), &choiceVal, opts, 0, disabled) {
 								*proxyChoice = choiceVal
+								if open == &a.formAdvancedOpen {
+									a.invalidateAddLinkProbe()
+								}
 								if formErr != nil {
 									*formErr = ""
 								}
@@ -2431,7 +2574,7 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 					})
 					clearOnChange(in, &a.formError)
 					if in.Changed() {
-						a.setAddLinkProbe(modalLinkProbe{})
+						a.invalidateAddLinkProbe()
 					}
 					if !a.addModalBusy && in.Submitted() {
 						a.submitRemoteConfig()
@@ -2564,7 +2707,7 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 									Variant: action.Default,
 									Size:    theme.Small,
 								}).Clicked() {
-									if !a.validateAddConfigEPGURL() {
+									if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 										return
 									}
 									rawStream := strings.TrimSpace(a.formURL)
@@ -2631,12 +2774,10 @@ func (a *app) renderAddLocalPasteForm(c *ui.Context, maxBodyH float32) {
 			ui.Field(c.Key("f-local-paste"), tr("M3U / TXT 内容"), func() {
 				clearOnChange(lobeTextArea(c.Key("form-local-paste"), &a.formPasteText, "#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://...", 6, 10, a.addModalBusy, a.formError != ""), &a.formError)
 			}).Error(a.formError)
-			if a.formAdvancedOpen && a.formEPGURL != "" {
-				ui.Field(c.Key("f-local-epg"), tr("专属 EPG 地址"), func() {
-					clearOnChange(lobeInput(c.Key("form-local-epg"), &a.formEPGURL, "https://...", a.addModalBusy,
-						!m3u.IsValidHTTPURL(strings.TrimSpace(a.formEPGURL))), &a.formError)
-				})
-			}
+			epgErr := validateOptionalEPGURL(a.formEPGURL)
+			ui.Field(c.Key("f-local-epg"), tr("专属 EPG 地址"), func() {
+				clearOnChange(lobeInput(c.Key("form-local-epg"), &a.formEPGURL, "https://...", a.addModalBusy, epgErr != ""), &a.formError)
+			}).Error(tr(epgErr))
 		})
 	}, func() {
 		if action.Button(c.Key("local-pick-file"), tr("选择本地文件..."), action.ButtonProps{
@@ -2664,7 +2805,7 @@ func (a *app) submitLocalPasteConfig() {
 	if a.addConfigSubmitBlocked() {
 		return
 	}
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -2678,6 +2819,7 @@ func (a *app) submitLocalPasteConfig() {
 	myGen := a.addModalGen
 	seq := a.nextConfigSeq()
 	// Supersede any standalone link probe and own the form's busy flag for this import.
+	epoch := a.storeEpoch.Load()
 	submitSeq := a.beginAddConfigSubmit()
 	finishSubmit := func() { a.endAddConfigSubmit(submitSeq) }
 	a.formError = ""
@@ -2694,7 +2836,7 @@ func (a *app) submitLocalPasteConfig() {
 			prepared, parseErr = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 				return
 			}
 			if parseErr != nil {
@@ -2703,7 +2845,7 @@ func (a *app) submitLocalPasteConfig() {
 				a.formError = scrubModalErrorCredentials(parseErr.Error())
 				return
 			}
-			a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+			a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
 				if a.addModalOpen && a.addModalGen == myGen {
 					a.closeAddConfigModal()
 				}
@@ -2749,7 +2891,7 @@ func (a *app) renderAddBlankForm(c *ui.Context, maxBodyH float32) {
 // submitBlankConfig creates the blank config of the 添加空白配置 form, shared by the
 // form's primary button and its Cmd/Ctrl+Enter shortcut.
 func (a *app) submitBlankConfig() {
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -2806,13 +2948,22 @@ func isMergeSourceAvailable(cfg *model.Config, excludeID string) bool {
 	return cfg != nil && cfg.ID != excludeID && !cfg.Archive && cfg.Type != model.ConfigTypeMerge
 }
 
+func mergeSourceAvailableForEdit(cfg, merge *model.Config) bool {
+	if merge == nil {
+		return isMergeSourceAvailable(cfg, "")
+	}
+	return isMergeSourceAvailable(cfg, merge.ID) ||
+		(cfg != nil && cfg.Archive && cfg.Type != model.ConfigTypeMerge && slices.Contains(merge.MergeSourceIDs, cfg.ID))
+}
+
 func (a *app) pruneMergeSelection(selected []string, excludeID string) []string {
 	if len(selected) == 0 {
 		return selected
 	}
 	available := make(map[string]bool, len(a.configs))
+	merge := a.findConfigByID(excludeID)
 	for _, cfg := range a.configs {
-		if isMergeSourceAvailable(cfg, excludeID) {
+		if mergeSourceAvailableForEdit(cfg, merge) {
 			available[cfg.ID] = true
 		}
 	}
@@ -2827,6 +2978,7 @@ func (a *app) pruneMergeSelection(selected []string, excludeID string) []string 
 
 func (a *app) renderMergeSourcePicker(c *ui.Context, key, label, excludeID string, selected *[]string, formErr *string, message string, disabled bool) {
 	*selected = a.pruneMergeSelection(*selected, excludeID)
+	merge := a.findConfigByID(excludeID)
 	tk := lobeTokens(c)
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	ui.Field(c.Key(key+"-field"), label, func() {
@@ -2849,7 +3001,7 @@ func (a *app) renderMergeSourcePicker(c *ui.Context, key, label, excludeID strin
 						available := false
 						var matches []*model.Config
 						for _, cfg := range a.configs {
-							if !isMergeSourceAvailable(cfg, excludeID) {
+							if !mergeSourceAvailableForEdit(cfg, merge) {
 								continue
 							}
 							available = true
@@ -2996,7 +3148,7 @@ func (a *app) submitMergeConfigAsync() {
 		return
 	}
 	a.mergeSelectedIDs = a.pruneMergeSelection(a.mergeSelectedIDs, "")
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -3020,6 +3172,7 @@ func (a *app) submitMergeConfigAsync() {
 	a.applyFormOptionsToConfig(optDraft, false)
 
 	// Supersede any standalone link probe and own the form's busy flag for this import.
+	epoch := a.storeEpoch.Load()
 	submitSeq := a.beginAddConfigSubmit()
 	finishSubmit := func() { a.endAddConfigSubmit(submitSeq) }
 	a.formError = ""
@@ -3088,7 +3241,7 @@ func (a *app) submitMergeConfigAsync() {
 			prepared, buildErr = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 				return
 			}
 			if buildErr != nil {
@@ -3111,7 +3264,7 @@ func (a *app) submitMergeConfigAsync() {
 					return
 				}
 			}
-			a.commitPreparedNewConfigWithDepsAsync(prepared, expectedDeps, func(saved *model.Config) {
+			a.commitPreparedNewConfigForEpoch(epoch, prepared, expectedDeps, a.dispatch, func(saved *model.Config) {
 				if a.addModalOpen && a.addModalGen == myGen {
 					a.closeAddConfigModal()
 				}
@@ -3254,7 +3407,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 	if !detect {
 		a.setAddLinkProbe(modalLinkProbe{url: strings.TrimSpace(a.formURL)})
 	}
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -3315,6 +3468,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 	// flight, and makes this import the only writer of a.addModalBusy until it finishes.
 	// finishSubmit hands the slot back on every terminal path, so a later probe is not
 	// dropped forever.
+	epoch := a.storeEpoch.Load()
 	submitSeq := a.beginAddConfigSubmit()
 	finishSubmit := func() { a.endAddConfigSubmit(submitSeq) }
 	a.formError = ""
@@ -3336,7 +3490,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 			sniffed = true
 			if out.Kind != source.SniffOutcomePlaylist {
 				a.dispatchTo(smartAddDispatchScope, func() {
-					if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+					if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 						return
 					}
 					finishSubmit()
@@ -3346,7 +3500,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 				return
 			}
 			a.dispatchTo(smartAddDispatchScope, func() {
-				if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+				if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 					return
 				}
 				a.setAddLinkProbe(modalLinkProbe{})
@@ -3371,7 +3525,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 			fallbackSniffed = true
 		}
 		a.dispatchTo(smartAddDispatchScope, func() {
-			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 				return
 			}
 			if fallbackSniffed && a.applySniffedLinkOutcome(rawURL, fallback, failurePrefix) {
@@ -3386,7 +3540,7 @@ func (a *app) submitRemoteConfigWithDetection(detect bool) {
 				return
 			}
 			a.rebindPreparedConfigProxy(prepared)
-			a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+			a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
 				if a.addModalOpen && a.addModalGen == myGen {
 					a.closeAddConfigModal()
 				}
@@ -3407,7 +3561,7 @@ func (a *app) submitXtreamConfig() {
 	if a.addConfigSubmitBlocked() {
 		return
 	}
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -3455,6 +3609,7 @@ func (a *app) submitXtreamConfig() {
 	seq := a.nextConfigSeq()
 	// The submit supersedes any standalone 检测链接 probe still in flight, so its late
 	// classification cannot re-enable the form while this import is writing (BUG-018).
+	epoch := a.storeEpoch.Load()
 	submitSeq := a.beginAddConfigSubmit()
 	finishSubmit := func() { a.endAddConfigSubmit(submitSeq) }
 	a.formError = ""
@@ -3472,7 +3627,7 @@ func (a *app) submitXtreamConfig() {
 			prepared, err = store.PrepareConfigSaveNormalized(reqCfg)
 		}
 		a.dispatch(func() {
-			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 				return
 			}
 			if err != nil {
@@ -3482,7 +3637,7 @@ func (a *app) submitXtreamConfig() {
 				return
 			}
 			a.rebindPreparedConfigProxy(prepared)
-			a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+			a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
 				if a.addModalOpen && a.addModalGen == myGen {
 					a.closeAddConfigModal()
 				}
@@ -3503,7 +3658,7 @@ func (a *app) submitStalkerConfig() {
 	if a.addConfigSubmitBlocked() {
 		return
 	}
-	if !a.validateAddConfigEPGURL() {
+	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -3517,8 +3672,13 @@ func (a *app) submitStalkerConfig() {
 		a.formError = tr("请输入有效的 http:// 或 https:// Portal 地址")
 		return
 	}
+	mac = normalizeStalkerMAC(mac)
+	if mac == "" {
+		a.formError = tr("请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
+		return
+	}
 	urlKey := configRemoteURLKey(portalURL)
-	fingerprint := urlKey + "\x00" + normalizeStalkerMAC(mac)
+	fingerprint := urlKey + "\x00" + mac
 	if !a.consumeDuplicateConfigApproval("stalker", fingerprint) {
 		if dup := a.findDuplicateConfig("stalker", urlKey, "", mac); dup != nil {
 			a.promptDuplicateConfig("stalker", fingerprint, dup.DisplayTitle())
@@ -3550,6 +3710,7 @@ func (a *app) submitStalkerConfig() {
 	seq := a.nextConfigSeq()
 	// The submit supersedes any standalone 检测链接 probe still in flight, so its late
 	// classification cannot re-enable the form while this import is writing (BUG-018).
+	epoch := a.storeEpoch.Load()
 	submitSeq := a.beginAddConfigSubmit()
 	finishSubmit := func() { a.endAddConfigSubmit(submitSeq) }
 	a.formError = ""
@@ -3567,7 +3728,7 @@ func (a *app) submitStalkerConfig() {
 			prepared, err = store.PrepareConfigSaveNormalized(reqCfg)
 		}
 		a.dispatch(func() {
-			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq) {
+			if a.addModalGen != myGen || !a.addModalOpen || !a.addSubmitOwnsForm(submitSeq, epoch) {
 				return
 			}
 			if err != nil {
@@ -3577,7 +3738,7 @@ func (a *app) submitStalkerConfig() {
 				return
 			}
 			a.rebindPreparedConfigProxy(prepared)
-			a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+			a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
 				if a.addModalOpen && a.addModalGen == myGen {
 					a.closeAddConfigModal()
 				}
@@ -3795,6 +3956,11 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 	meta.SetHideBuiltinLogo(a.editCfgHideBuiltinLogo)
 	meta.SetHideGroup(a.editCfgHideGroup)
 	meta.SetFetchWithHeaders(a.editCfgFetchWithHeaders)
+	if !validCustomHeaderLines(a.editCfgHeaders, true) {
+		a.editCfgError = tr("自定义请求头 (每行 Key: Value)")
+		a.editCfgAdvancedOpen = true
+		return
+	}
 	meta.Headers = combineStandardHeaders(a.editCfgUA, a.editCfgReferer, a.editCfgHeaders)
 
 	stalkerConnectionChanged := false
@@ -3834,7 +4000,15 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 		}
 		// Clear cached Stalker endpoint & token whenever portal URL or MAC changes so the new MAC
 		// is never sent to the previous portal (Round 17 P1-3).
-		stalkerConnectionChanged = u != cur.RemoteURL || mac != cur.Password
+		mac = normalizeStalkerMAC(mac)
+		if mac == "" {
+			a.editCfgError = tr("请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
+			return
+		}
+		stalkerConnectionChanged = u != cur.RemoteURL || mac != normalizeStalkerMAC(cur.Password)
+		if !stalkerConnectionChanged {
+			mac = cur.Password
+		}
 		if stalkerConnectionChanged {
 			delete(meta.MetaData, "endpoint")
 			delete(meta.MetaData, "token")
@@ -3965,7 +4139,7 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			expectedDeps = make(map[string]store.ExpectedDepState, len(meta.MergeSourceIDs))
 			for _, memberID := range meta.MergeSourceIDs {
 				member, err := st.GetConfig(memberID)
-				if errors.Is(err, sql.ErrNoRows) || (err == nil && (member.Archive || member.Type == model.ConfigTypeMerge)) {
+				if errors.Is(err, sql.ErrNoRows) || (err == nil && (member.Type == model.ConfigTypeMerge || (member.Archive && !slices.Contains(fresh.MergeSourceIDs, memberID)))) {
 					return store.ErrConfigConflict
 				}
 				if err != nil {
@@ -3973,7 +4147,7 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 				}
 				member.NormalizeDefaults()
 				members = append(members, member)
-				expectedDeps[memberID] = store.ExpectedDepState{Exists: true, Rev: member.Rev}
+				expectedDeps[memberID] = store.ExpectedDepState{Exists: true, Archive: member.Archive, Rev: member.Rev}
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -5167,12 +5341,8 @@ func (a *app) renderLANUploadModal(c *ui.Context) {
 	}
 }
 
-// renderDeleteConfirmDialog renders the guarded config-deletion confirmation. MyGo's
-// AlertDialog moves its focus to the default button when the user clicks the dialog title, so a
-// following Enter could confirm a deletion the user never chose. Here Cancel is built first,
-// takes the focus and is the dialog's Enter default, while the confirm button ignores the
-// keyboard: only an explicit click on it deletes. Escape and a click outside the panel close
-// the dialog without deleting.
+// The destructive dialog defaults to Cancel; keyboard confirmation requires
+// explicitly moving focus to the confirm button.
 func (a *app) renderDeleteConfirmDialog(c *ui.Context) {
 	if !a.deleteConfirmOpen {
 		return
@@ -5181,8 +5351,12 @@ func (a *app) renderDeleteConfirmDialog(c *ui.Context) {
 	title := tr("删除配置「") + a.deleteConfirmCfgTitle + "」"
 	if configConfirmationDialog(c, "modal-delete-cfg", &a.deleteConfirmOpen, title,
 		tr("删除后无法恢复，请问您确定删除该配置吗？"), tr("确认删除"), tr("取消")) == 0 {
-		if err := a.deleteConfig(a.deleteConfirmCfgID); err != nil {
-			a.deleteConfirmOpen = true
+		if err := a.confirmConfigDelete(a.deleteConfirmTarget); err != nil {
+			if errors.Is(err, store.ErrConfigConflict) {
+				a.setNotice(tr("删除配置失败：")+err.Error(), true)
+			} else {
+				a.deleteConfirmOpen = true
+			}
 		}
 	}
 }
@@ -5202,28 +5376,9 @@ func configConfirmationDialog(c *ui.Context, key string, open *bool, title, mess
 					*open = false
 					choice = 1
 				}
-				confirm := action.Button(c.Key(key+"-confirm"), confirmLabel, action.ButtonProps{
+				if action.Button(c.Key(key+"-confirm"), confirmLabel, action.ButtonProps{
 					Variant: action.Default,
-				}).TextColor(tk.Error)
-				confirm.HandleInput(func(ev ui.InputEvent) bool {
-					if ev.Kind != ui.InputKeyDown || ev.Mods != 0 {
-						return false
-					}
-					switch ev.Key {
-					case ui.KeyEnter:
-						// The keyboard default of a destructive dialog is always Cancel,
-						// wherever Tab left the focus.
-						*open = false
-						choice = 1
-						return true
-					case ui.KeySpace:
-						// Space activates a focused button as Enter does; this one asks for a
-						// click.
-						return true
-					}
-					return false
-				})
-				if confirm.Clicked() {
+				}).TextColor(tk.Error).Clicked() {
 					*open = false
 					choice = 0
 				}
@@ -5318,7 +5473,11 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 							}).Error(fieldError(audioDelayBad, err))
 						})
 					} else {
-						ui.Field(c.Key("f-edit-url"), tr("频道链接 *"), func() {
+						label := tr("频道链接 *")
+						if a.editChOrigStalkerCmd != "" && a.editChOrigURL == "" {
+							label = strings.TrimSuffix(label, " *")
+						}
+						ui.Field(c.Key("f-edit-url"), label, func() {
 							input("edit-ch-url", &a.editChURL, "", urlBad)
 						}).Error(fieldError(urlBad, err))
 					}
@@ -5608,6 +5767,63 @@ func (a *app) editChannelEditConfig() *model.Config {
 	return a.findConfigByID(a.editChCfgID)
 }
 
+func (a *app) preserveRenamedChannelASR(cfgID string, previous, current model.Channel) {
+	if previous == nil || current == nil || previous.Key() == current.Key() {
+		return
+	}
+	key := channelPreferenceEntryKey(cfgID, current)
+	if a.channelASRModelMap[key] == "" &&
+		a.updateChannelASRPreference(key, a.channelASRModelMap[previous.Key()]) {
+		a.persistChannelPreferenceMap(kvKeyChannelASRModels, a.channelASRModelMap)
+	}
+}
+
+func preserveRenamedChannelCalibration(st *store.Store, cfgID string, previous, current model.Channel) {
+	if st == nil || previous == nil || current == nil {
+		return
+	}
+	oldKey, newKey := previous.Key(), current.Key()
+	if oldKey == newKey || source.RouteFingerprint(previous) != source.RouteFingerprint(current) {
+		return
+	}
+	cal, ok, err := st.GetFusionCalibration(oldKey)
+	if err != nil || !ok {
+		return
+	}
+	stableKey := channelPreferenceEntryKey(cfgID, current)
+	if stableKey != newKey {
+		if saved, exists, _ := st.GetFusionCalibration(stableKey); exists && !saved.UpdatedAt.Before(cal.UpdatedAt) {
+			cal = saved
+		} else {
+			cal.ChannelKey = stableKey
+			_ = st.SaveFusionCalibration(cal)
+		}
+	}
+	cal.ChannelKey = newKey
+	_ = st.SaveFusionCalibration(cal)
+}
+
+func remoteEditedChannelURLsValid(ch, original model.Channel) bool {
+	commandOnly := ch.URL() == "" && original.URL() == "" &&
+		original[model.KeyStalkerCmd] != "" && ch[model.KeyStalkerCmd] == original[model.KeyStalkerCmd]
+	return (commandOnly || m3u.IsSupportedStreamURL(ch.URL())) &&
+		(ch[model.KeyFusionVideo] == "" || m3u.IsSupportedStreamURL(ch[model.KeyFusionVideo])) &&
+		(ch[model.KeyFusionAudio] == "" || m3u.IsSupportedStreamURL(ch[model.KeyFusionAudio]))
+}
+
+func (a *app) validEditedChannelURL(cfg *model.Config, rawURL string) bool {
+	origURL := strings.TrimSpace(a.editChOrigURL)
+	if rawURL == origURL {
+		if rawURL == "" && a.editChOrigStalkerCmd != "" {
+			return true
+		}
+		if a.editChIsFav && isValidEditableChannelURL(rawURL, origURL) {
+			return true
+		}
+	}
+	return isValidEditableChannelURLForConfig(cfg, rawURL, origURL)
+}
+
 func (a *app) saveEditedChannel() {
 	if a.editChannelModalWriteInFlight() {
 		return
@@ -5654,7 +5870,7 @@ func (a *app) saveEditedChannel() {
 		}
 		rawURL = vid
 		a.editChURL = vid
-	} else if !isValidEditableChannelURLForConfig(editCfg, rawURL, a.editChOrigURL) {
+	} else if !a.validEditedChannelURL(editCfg, rawURL) {
 		a.editChError = tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
 		return
 	}
@@ -5742,6 +5958,8 @@ func (a *app) saveEditedChannel() {
 			a.favoritesRev++
 			a.rebuildFavoriteIndex()
 		}
+		a.preserveRenamedChannelASR("", expected.Channel, updated)
+		preserveRenamedChannelCalibration(a.store, "", expected.Channel, updated)
 		a.favSelectedID = newKey
 		a.editChModalOpen = false
 		a.clearFavoriteEditSnapshot()
@@ -5855,10 +6073,7 @@ func (a *app) saveEditedChannel() {
 			return
 		}
 		// The field merge can retain stream addresses from a newer snapshot.
-		if !configAcceptsLocalChannelFiles(cp) &&
-			(!m3u.IsSupportedStreamURL(ch.URL()) ||
-				(ch[model.KeyFusionVideo] != "" && !m3u.IsSupportedStreamURL(ch[model.KeyFusionVideo])) ||
-				(ch[model.KeyFusionAudio] != "" && !m3u.IsSupportedStreamURL(ch[model.KeyFusionAudio]))) {
+		if !configAcceptsLocalChannelFiles(cp) && !remoteEditedChannelURLsValid(ch, orig) {
 			a.editChError = tr("远程直播源不允许访问本地文件路径")
 			return
 		}
@@ -5871,6 +6086,7 @@ func (a *app) saveEditedChannel() {
 		cp.NormalizeDefaults()
 
 		if a.store == nil {
+			a.preserveRenamedChannelASR(cur.ID, cur.Channels[idx], ch)
 			cp.Selected = cur.Selected
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
@@ -5885,6 +6101,8 @@ func (a *app) saveEditedChannel() {
 		}
 		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
 		if err == nil {
+			a.preserveRenamedChannelASR(cur.ID, cur.Channels[idx], ch)
+			preserveRenamedChannelCalibration(a.store, cur.ID, cur.Channels[idx], ch)
 			cp.Selected = cur.Selected
 			cp.Rev = newRev
 			*cur = *cp
@@ -6028,10 +6246,7 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 			return nil, observed, fmt.Errorf("%s", w.msgs.changedDuring)
 		}
 		// The field merge can retain stream addresses from a newer snapshot.
-		if !configAcceptsLocalChannelFiles(cp) &&
-			(!m3u.IsSupportedStreamURL(ch.URL()) ||
-				(ch[model.KeyFusionVideo] != "" && !m3u.IsSupportedStreamURL(ch[model.KeyFusionVideo])) ||
-				(ch[model.KeyFusionAudio] != "" && !m3u.IsSupportedStreamURL(ch[model.KeyFusionAudio]))) {
+		if !configAcceptsLocalChannelFiles(cp) && !remoteEditedChannelURLsValid(ch, orig) {
 			return nil, observed, fmt.Errorf("%s", w.msgs.remoteLocal)
 		}
 		if strings.TrimSpace(ch[model.KeyCatchupSource]) != "" && strings.TrimSpace(ch[model.KeyCatchup]) == "" {
@@ -6047,6 +6262,7 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 		}
 		newRev, saveErr := st.SavePreparedConfigCAS(prep, cur.Rev)
 		if saveErr == nil {
+			preserveRenamedChannelCalibration(st, cp.ID, cur.Channels[idx], ch)
 			cp.Selected = w.selected
 			cp.Rev = newRev
 			return cp, cur, nil
@@ -6175,6 +6391,9 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 				return
 			}
 			if target != nil && next != nil && next.Rev >= target.Rev {
+				if idx := findEntryIndex(next.Channels, w.entryID, false); idx >= 0 {
+					a.preserveRenamedChannelASR(w.cfgID, w.origSnap, next.Channels[idx])
+				}
 				next.Selected, next.Seq = target.Selected, target.Seq
 				*target = *next
 				a.markConfigChannelsLoaded(w.cfgID)

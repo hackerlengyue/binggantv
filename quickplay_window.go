@@ -144,7 +144,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 			}).FillWidth().Padding(8, 10).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Icon(c, lucide.ListVideo()).FontSize(14).TextColor(tk.TextSecondary)
-					ui.Text(c, tr("该地址是订阅播放列表，请导入为配置后播放")).FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+					ui.Text(c, tr("该地址是订阅播放列表，请导入为配置后播放")).FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0)
 					if action.Button(c.Key("qp-import-playlist"), tr("导入为订阅配置"), action.ButtonProps{
 						Variant: action.Primary,
 						Size:    theme.Small,
@@ -232,7 +232,11 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 
 	if len(filtered) == 0 {
 		ui.Column(c).FillWidth().Padding(28, 12).Center().Children(func() {
-			ui.Text(c, tr("暂无播放历史")).FontSize(13).TextColor(tk.TextDescription)
+			label := "暂无播放历史"
+			if len(a.quickPlayHistory) > 0 {
+				label = "暂无匹配频道"
+			}
+			ui.Text(c, tr(label)).FontSize(13).TextColor(tk.TextDescription)
 		})
 		return
 	}
@@ -648,15 +652,8 @@ func releaseQuickProbe(a *app, seq uint64) {
 // or "".
 func (a *app) quickPlayRecordInputError(rec quickPlayRecord) string {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	for _, line := range strings.Split(rec.Headers, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		key, _, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(key) == "" {
-			return tr("自定义请求头 (每行 Key: Value)") + "：" + line
-		}
+	if !validCustomHeaderLines(rec.Headers, false) {
+		return tr("自定义请求头 (每行 Key: Value)")
 	}
 	if s5 := strings.TrimSpace(rec.SOCKS5Proxy); s5 != "" {
 		if _, err := source.ParseProxyURL("SOCKS5", s5); err != nil {
@@ -785,9 +782,12 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 		SOCKS5Proxy: strings.TrimSpace(a.quickPlaySOCKS5Proxy),
 	}
 	probeCh := model.Channel{
-		model.KeyURL:         raw,
-		model.KeyHTTPProxy:   submittedRec.HTTPProxy,
-		model.KeySOCKS5Proxy: submittedRec.SOCKS5Proxy,
+		model.KeyURL:           raw,
+		model.KeyHTTPProxy:     submittedRec.HTTPProxy,
+		model.KeySOCKS5Proxy:   submittedRec.SOCKS5Proxy,
+		model.KeyHTTPUserAgent: submittedRec.UA,
+		model.KeyHTTPReferrer:  submittedRec.Referer,
+		model.KeyHTTPHeader:    submittedRec.Headers,
 	}
 	client, clientErr := a.httpClientForChannel(nil, probeCh)
 	if clientErr != nil {
@@ -798,7 +798,8 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	sniffer := a.playlistSnifferForChannelRequest(probeCh, raw, client)
 	ctx, cancel := context.WithCancel(a.baseContext())
 	registerQuickProbe(a, probeSeq, cancel)
-	headers := combineStandardHeaders(submittedRec.UA, submittedRec.Referer, submittedRec.Headers)
+	ua, _, headers := a.resolveChannelHeaders(nil, probeCh)
+	headers["User-Agent"] = ua
 	a.setQuickLinkProbe(modalLinkProbe{checking: true, url: raw})
 	go func() {
 		defer releaseQuickProbe(a, probeSeq)
@@ -824,7 +825,7 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			switch out.Kind {
 			case source.SniffOutcomePlaylist:
 				a.quickPlayError = ""
-				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw})
+				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: headers})
 			case source.SniffOutcomeSingleStream:
 				a.setQuickLinkProbe(modalLinkProbe{})
 				a.quickPlayError = ""
@@ -844,8 +845,23 @@ func (a *app) importQuickPlayPlaylist(rawURL string) {
 	if rawURL == "" {
 		return
 	}
+	if a.focusExistingConfigForm() {
+		return
+	}
+	probe := a.quickLinkProbeSnapshot()
+	headers := probe.headers
+	if probe.url != rawURL || headers == nil {
+		if !validCustomHeaderLines(a.quickPlayHeaders, false) {
+			a.quickPlayError = a.locText("自定义请求头 (每行 Key: Value)")
+			return
+		}
+		headers = combineStandardHeaders(a.quickPlayUA, a.quickPlayReferer, a.quickPlayHeaders)
+	}
 	a.openAddConfigModal(0)
 	a.formURL = rawURL
+	a.formUA, a.formReferer, a.formHeaders = splitStandardHeaders(headers)
+	a.formFetchWithHeaders = len(headers) != 0
+	a.formAdvancedOpen = a.formAdvancedOpen || a.formFetchWithHeaders
 	a.quickPlayError = ""
 	if strings.TrimSpace(a.formTitle) == "" {
 		if det := source.DetectURL(rawURL); det.Title != "" {

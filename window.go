@@ -359,6 +359,8 @@ func configFormTitleKeyForApp(a *app, explicitTitle string) string {
 
 type windowManager struct {
 	dropCancel            map[windowScope]context.CancelFunc
+	progressByScope       map[windowScope]scopedWindowProgress
+	progressOrder         uint64
 	mu                    sync.Mutex
 	mainWin               *mygo.Window
 	playerWin             *mygo.Window
@@ -1163,16 +1165,7 @@ func (m *windowManager) handleCloseWindowMenuClick(win *mygo.Window) {
 	target := m.resolveMenuTargetWindow(win)
 	if m.app != nil {
 		if bw, isBrowser := m.isBrowserWindowTarget(target); isBrowser {
-			st := m.app.browserState()
-			st.mu.Lock()
-			tabCount := len(st.tabs)
-			activeID := st.activeTabID
-			if activeID == "" && tabCount > 0 {
-				activeID = st.tabs[0].id
-			}
-			st.mu.Unlock()
-			if tabCount > 1 && activeID != "" {
-				m.app.browserCloseTab(st, activeID)
+			if m.app.closeActiveBrowserTab(m.app.browserState()) {
 				m.invalidateScope(winScopeBrowser)
 				return
 			}
@@ -1351,14 +1344,22 @@ func (m *windowManager) syncSidebarMenu(collapsed bool) {
 }
 
 func (m *windowManager) openBrowserFromMenu() {
-	if m == nil || m.app == nil || m.app.pageModalOpen() {
+	if m == nil || m.app == nil {
+		return
+	}
+	if m.app.pageModalOpen() {
+		m.app.focusMainWindow()
 		return
 	}
 	m.openBrowserWindow()
 }
 
 func (m *windowManager) openSplitFromMenu() {
-	if m == nil || m.app == nil || m.app.pageModalOpen() {
+	if m == nil || m.app == nil {
+		return
+	}
+	if m.app.pageModalOpen() {
+		m.app.focusMainWindow()
 		return
 	}
 	m.openSplitWindow()
@@ -1925,9 +1926,10 @@ func (m *windowManager) closePlayerCompanionWindows() {
 	}
 }
 
-func playerWindowOptions(title string, content mygo.Content) mygo.WindowOptions {
+func playerWindowOptions(title string, pinned bool, content mygo.Content) mygo.WindowOptions {
 	return mygo.WindowOptions{
 		Title:             title,
+		AlwaysOnTop:       pinned,
 		Width:             playerWindowWidth,
 		Height:            playerWindowHeight,
 		MinWidth:          playerWindowMinWidth,
@@ -1957,8 +1959,10 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
+	m.app.player.pinned = m.app.settings.floatPlayer
 	win := mygo.NewWindow(playerWindowOptions(
 		i18n.T(m.app.settings.language, "饼干TV 播放器"),
+		m.app.player.pinned,
 		ui.View(m.app.localizedWindowView(func(c *ui.Context) {
 			m.app.playerView(c, func(pinned bool) {
 				m.mu.Lock()
@@ -2052,7 +2056,7 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 
 	// Assign the field and register every listener before the first native
 	// call. MyGo shows a NewWindow window on the first method that reaches the
-	// platform (settleShow), so calling SetWindowButtonsTheme or SetAlwaysOnTop
+	// platform (settleShow), so calling SetWindowButtonsTheme
 	// any earlier would drop the initial OnShow and paint the first frame while
 	// m.playerWin was still nil.
 	m.mu.Lock()
@@ -2076,9 +2080,6 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 
 	m.app.notifyDesktopPlayerWindowHidden(false)
 	applyWindowButtonsTheme(win, mygo.ThemeDark)
-	if m.app.player.pinned {
-		win.SetAlwaysOnTop(true)
-	}
 	// Windows restores a StateKey fullscreen window synchronously during
 	// creation, before that initial state can be observed through
 	// OnEnterFullScreen; syncing it here keeps m.app.player.fullScreen from
@@ -2511,7 +2512,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	a.closeAddChannelModal()
 	// Configs-page delete confirmation, plus the target captured when it opened.
 	a.deleteConfirmOpen = false
-	a.deleteConfirmCfgID = ""
+	a.deleteConfirmTarget = configDeleteTarget{}
 	a.deleteConfirmCfgTitle = ""
 	a.editChModalOpen = false
 	a.detailChModalOpen = false

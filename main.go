@@ -572,7 +572,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		DeinterlaceDoubleRate:     s.deinterlaceDoubleRate,
 		CustomUserAgent:           s.customUserAgent,
 		CustomHTTPHeaders:         s.customHTTPHeaders,
-		PreviewConcurrency:        sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, 99),
+		PreviewConcurrency:        sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, maxSettingsPreviewConcurrency),
 		PreviewTimeout:            sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99),
 		UseSystemHTTPProxy:        s.useSystemHTTPProxy,
 		UseCustomProxy:            s.useCustomProxy,
@@ -747,7 +747,7 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		deinterlaceDoubleRate:     d.DeinterlaceDoubleRate,
 		customUserAgent:           d.CustomUserAgent,
 		customHTTPHeaders:         d.CustomHTTPHeaders,
-		previewConcurrency:        sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, -1, 99),
+		previewConcurrency:        sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, -1, maxSettingsPreviewConcurrency),
 		previewTimeout:            sanitizeFloat64(d.PreviewTimeout, def.previewTimeout, 1, 99),
 		useSystemHTTPProxy:        d.UseSystemHTTPProxy,
 		useCustomProxy:            d.UseCustomProxy,
@@ -1022,7 +1022,13 @@ func normalizeQuickPlayURL(raw string) string {
 	}
 	b.WriteString(host)
 	b.WriteString(path)
-	if enc := u.Query().Encode(); enc != "" {
+	query, queryErr := url.ParseQuery(u.RawQuery)
+	enc := query.Encode()
+	if queryErr != nil {
+		// Preserve query syntax that net/url cannot decode, including literal semicolons.
+		enc = u.RawQuery
+	}
+	if enc != "" {
 		b.WriteString("?")
 		b.WriteString(enc)
 	}
@@ -1207,6 +1213,8 @@ type app struct {
 	storeWriteMu          sync.Mutex
 	storeWriteClosed      bool
 	storeWriteWG          sync.WaitGroup
+	storeRestoreMu        sync.RWMutex
+	storeEpoch            atomic.Uint64
 	testBeforeStoreWrite  func()
 	// shutdownStoreWriteTimeout overrides shutdownStoreWriteWait for tests; zero
 	// means the package default.
@@ -1273,10 +1281,11 @@ type app struct {
 	toolbarFilterCacheKey toolbarFilterStatsKey
 	toolbarFilterCacheOK  bool
 
-	configs        []*model.Config
-	configsByID    map[string]*model.Config
-	configsViewRev uint64 // Changes when the ordered config list or its metadata changes.
-	configRevs     map[string]uint64
+	configs              []*model.Config
+	configsByID          map[string]*model.Config
+	configsViewRev       uint64 // Changes when the ordered config list or its metadata changes.
+	configRevs           map[string]uint64
+	localPlaylistImports map[string]pendingLocalPlaylistImport
 	// channelsLoaded tracks which configs' channel JSON has been hydrated from
 	// SQLite. Cold start lists summaries only and hydrates the active config plus
 	// whatever the user actually opens (Perf #1); nil bypasses lazy loading when
@@ -1355,7 +1364,8 @@ type app struct {
 	invalidateScopeFn        func(windowScope)
 
 	// Startup auto-play (APTV Ch. 13.1) is attempted at most once per process.
-	startupAutoPlayed bool
+	startupAutoPlayed      bool
+	startupAutoPlayWaiting bool
 	// launchIntentHandled records that an explicit cold-start URL/file delivery
 	// (or a user playback request) already chose media, so deferred startup
 	// auto-play stands down instead of overriding what the user asked to open.
@@ -1493,28 +1503,31 @@ type app struct {
 	lanConfirmGen      uint64
 
 	// Delete confirmation AlertDialog state.
-	deleteConfirmOpen     bool
-	deleteConfirmCfgID    string
-	deleteConfirmCfgTitle string
+	deleteConfirmOpen         bool
+	deleteConfirmCfgTitle     string
+	deleteConfirmTarget       configDeleteTarget
+	configsBatchDeleteTargets []configDeleteTarget
 
 	// Scan tool window / modal state.
-	scanModalOpen    bool
-	scanWinGen       uint64
-	scanTemplate     string
-	scanMode         int // 0=HTTP 模式 1=增强模式
-	scanConcurrency  float64
-	scanTimeout      float64
-	scanCustomUA     string
-	scanAdvancedOpen bool
-	scanGen          uint64
-	scanCancel       context.CancelFunc
-	scanRunning      bool
-	scanPhase        scan.Phase
-	scanTotal        int
-	scanCompleted    int
-	scanFound        int
-	scanResults      []scan.Result
-	scanErr          string
+	scanModalOpen     bool
+	scanWinGen        uint64
+	scanTemplate      string
+	scanMode          int // 0=HTTP 模式 1=增强模式
+	scanConcurrency   float64
+	scanTimeout       float64
+	scanCustomUA      string
+	scanRunUA         string
+	scanRunUACaptured bool
+	scanAdvancedOpen  bool
+	scanGen           uint64
+	scanCancel        context.CancelFunc
+	scanRunning       bool
+	scanPhase         scan.Phase
+	scanTotal         int
+	scanCompleted     int
+	scanFound         int
+	scanResults       []scan.Result
+	scanErr           string
 
 	// Category management modal state.
 	catModalOpen   bool
@@ -2787,13 +2800,31 @@ func (a *app) loadChannelPreferenceMaps() {
 	}
 }
 
-// channelASRModel returns the persisted per-channel ASR model override.
+func channelPreferenceEntryKey(cfgID string, ch model.Channel) string {
+	if entryID := strings.TrimSpace(ch[model.KeyEntryID]); cfgID != "" && entryID != "" {
+		return "entry:" + cfgID + ":" + entryID
+	}
+	return ch.Key()
+}
+
+func (a *app) playbackASRPreferenceKey(chKey string) string {
+	ch := a.player.channel
+	if ch != nil && ch.Key() == chKey {
+		return channelPreferenceEntryKey(a.player.configID, ch)
+	}
+	return chKey
+}
+
+// persistedChannelASRModel returns the stable entry preference or its legacy name-based value.
 func (a *app) persistedChannelASRModel(chKey string) string {
 	chKey = strings.TrimSpace(chKey)
 	if chKey == "" {
 		return ""
 	}
-	return strings.TrimSpace(a.channelASRModelMap[chKey])
+	if modelID := a.channelASRModelMap[a.playbackASRPreferenceKey(chKey)]; modelID != "" {
+		return modelID
+	}
+	return a.channelASRModelMap[chKey]
 }
 
 // setChannelASRModel persists a per-channel ASR model override; an empty model
@@ -2804,21 +2835,29 @@ func (a *app) setPersistedChannelASRModel(chKey, modelID string) {
 		return
 	}
 	modelID = strings.TrimSpace(modelID)
-	if a.channelASRModelMap == nil {
-		a.channelASRModelMap = make(map[string]string)
+	preferenceKey := a.playbackASRPreferenceKey(chKey)
+	changed := a.updateChannelASRPreference(preferenceKey, modelID)
+	if modelID == "" && preferenceKey != chKey {
+		changed = a.updateChannelASRPreference(chKey, "") || changed
+	}
+	if changed {
+		a.persistChannelPreferenceMap(kvKeyChannelASRModels, a.channelASRModelMap)
+	}
+}
+
+func (a *app) updateChannelASRPreference(key, modelID string) bool {
+	if a.channelASRModelMap[key] == modelID {
+		return false
 	}
 	if modelID == "" {
-		if _, ok := a.channelASRModelMap[chKey]; !ok {
-			return
-		}
-		delete(a.channelASRModelMap, chKey)
+		delete(a.channelASRModelMap, key)
 	} else {
-		if a.channelASRModelMap[chKey] == modelID {
-			return
+		if a.channelASRModelMap == nil {
+			a.channelASRModelMap = make(map[string]string)
 		}
-		a.channelASRModelMap[chKey] = modelID
+		a.channelASRModelMap[key] = modelID
 	}
-	a.persistChannelPreferenceMap(kvKeyChannelASRModels, a.channelASRModelMap)
+	return true
 }
 
 // channelAudioTrack returns the persisted per-channel audio track index.
@@ -3598,6 +3637,7 @@ func (a *app) maybePlayOnLaunch() bool {
 		return false
 	}
 	a.startupAutoPlayed = true
+	a.startupAutoPlayWaiting = false
 	// A deep link or restore may already have opened a channel before the main
 	// window became ready; never clobber that session.
 	if a.player.sessionActive {
@@ -3633,29 +3673,19 @@ func (a *app) maybePlayOnLaunch() bool {
 		if cfg == nil {
 			return false
 		}
-		// Prefer the config's persisted Config.LastPlay (APTV Ch. 3.2), then matching
-		// recent history, then its first visible channel.
-		if len(cfg.LastPlay) > 0 && strings.TrimSpace(cfg.LastPlay.URL()) != "" {
-			return play(cfg.ID, cfg.LastPlay)
-		}
-		for _, rec := range a.recentPlayed {
-			if rec.ConfigID == cfg.ID && rec.Channel != nil {
-				return play(cfg.ID, rec.Channel)
+		if a.store != nil && !a.channelsLoaded[cfg.ID] {
+			if a.activeChannelLoad != nil && a.activeChannelLoad.err == nil {
+				a.startupAutoPlayed = false
+				a.startupAutoPlayWaiting = true
 			}
+			return false
 		}
-		banned := make(map[string]bool, len(cfg.BanCategoryList))
-		for _, b := range cfg.BanCategoryList {
-			banned[b] = true
+		playlist, idx := a.startupConfigPlaylist(cfg)
+		if idx < 0 {
+			return false
 		}
-		for _, ch := range cfg.Channels {
-			if banned[ch.Group()] || strings.TrimSpace(ch.URL()) == "" {
-				continue
-			}
-			if play(cfg.ID, ch) {
-				return true
-			}
-		}
-		return false
+		a.openChannelInPlayerFromConfig(cfg.ID, playlist[idx], playlist, idx)
+		return true
 	default:
 		return false
 	}
@@ -4134,6 +4164,12 @@ func (a *app) activeConfig() *model.Config {
 					} else {
 						a.activeChannelLoad = nil
 					}
+					if a.startupAutoPlayWaiting {
+						a.startupAutoPlayWaiting = false
+						if current && err == nil {
+							a.autoPlayOnLaunchIfIdle()
+						}
+					}
 					a.invalidateOtherWindows()
 				})
 			}
@@ -4226,6 +4262,13 @@ func (a *app) commitPreparedNewConfigWithDepsAsync(prepared *store.PreparedConfi
 }
 
 func (a *app) commitPreparedNewConfigAndDispatch(prepared *store.PreparedConfigSave, expectedDeps map[string]store.ExpectedDepState, dispatchCompletion func(func()), onSuccess func(*model.Config), onError func(error)) {
+	a.commitPreparedNewConfigForEpoch(a.storeEpoch.Load(), prepared, expectedDeps, dispatchCompletion, onSuccess, onError)
+}
+
+func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.PreparedConfigSave, expectedDeps map[string]store.ExpectedDepState, dispatchCompletion func(func()), onSuccess func(*model.Config), onError func(error)) {
+	if a.storeEpoch.Load() != epoch {
+		return
+	}
 	if prepared == nil || prepared.Config == nil {
 		if onError != nil {
 			onError(fmt.Errorf("配置为空"))
@@ -4276,9 +4319,16 @@ func (a *app) commitPreparedNewConfigAndDispatch(prepared *store.PreparedConfigS
 			if beforeWrite != nil {
 				beforeWrite()
 			}
-			saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() == epoch {
+				saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
+			}
 		}()
 		dispatchCompletion(func() {
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			if saveErr != nil {
 				if onError != nil {
 					onError(saveErr)
@@ -4390,7 +4440,24 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 
 // deleteListedConfigs snapshots the confirmed IDs. A later selection change
 // owns the UI even if its callback arrives before this transaction's result.
+func (a *app) deleteConfirmedConfigs(ids []string, targets []configDeleteTarget) {
+	if len(ids) == 0 || len(ids) != len(targets) {
+		return
+	}
+	for _, target := range targets {
+		if !a.configDeleteTargetCurrent(target) {
+			a.setNotice(a.locText("删除配置失败：")+store.ErrConfigConflict.Error(), true)
+			return
+		}
+	}
+	a.deleteListedConfigsWithTargets(ids, targets)
+}
+
 func (a *app) deleteListedConfigs(ids []string) {
+	a.deleteListedConfigsWithTargets(ids, nil)
+}
+
+func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDeleteTarget) {
 	if len(ids) == 0 {
 		return
 	}
@@ -4401,11 +4468,22 @@ func (a *app) deleteListedConfigs(ids []string) {
 		return
 	}
 	epoch := a.selectionEpoch
+	storeEpoch := a.storeEpoch.Load()
 	removed := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		removed[id] = true
 	}
 	a.runStoreMutation(func(st *store.Store) func() {
+		a.storeRestoreMu.RLock()
+		defer a.storeRestoreMu.RUnlock()
+		if a.storeEpoch.Load() != storeEpoch {
+			return nil
+		}
+		for _, target := range targets {
+			if rev, err := st.GetConfigRev(target.id); err != nil || rev != target.rev || storeEpoch != target.epoch {
+				return func() { a.setNotice(a.locText("删除配置失败：")+store.ErrConfigConflict.Error(), true) }
+			}
+		}
 		var nextID string
 		var err error
 		if batch, ok := any(st).(interface {
@@ -4429,6 +4507,9 @@ func (a *app) deleteListedConfigs(ids []string) {
 			}
 		}
 		return func() {
+			if a.storeEpoch.Load() != storeEpoch {
+				return
+			}
 			if err != nil {
 				a.setNotice(a.locText("删除配置失败：")+err.Error(), true)
 				return
@@ -6397,30 +6478,92 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	}()
 }
 
-// importDroppedFileAsync parses, normalizes, marshals, and persists a drag-and-dropped playlist
-// completely off the UI thread so large drops never stall frame rendering.
+const localPlaylistPathKey = "localPlaylistPath"
+
+type pendingLocalPlaylistImport struct {
+	epoch, winGen uint64
+}
+
+func (a *app) findImportedLocalPlaylist(path string) *model.Config {
+	for _, cfg := range a.configs {
+		if cfg.Type == model.ConfigTypeLocal && !cfg.Archive && cfg.MetaData[localPlaylistPathKey] == path {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func (a *app) reuseImportedLocalPlaylist(path, pathKey string) bool {
+	cfg := a.findImportedLocalPlaylist(pathKey)
+	if cfg == nil {
+		return false
+	}
+	if a.selectConfig(cfg.ID) == nil {
+		a.recordRecentFiles(a.baseContext(), []string{path}, winScopeMain)
+	}
+	return true
+}
+
+// importDroppedFileAsync does playlist I/O off the UI thread and publishes recents after save.
 func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
+	abs, err := filepath.Abs(pathCopy)
+	if err != nil {
+		return
+	}
+	pathKey := launchEchoFileTargetForOS(abs, runtime.GOOS)
+	if a.reuseImportedLocalPlaylist(abs, pathKey) {
+		return
+	}
+	epoch := a.storeEpoch.Load()
+	if pending, ok := a.localPlaylistImports[pathKey]; ok && pending.epoch == epoch {
+		// A reopened Main window can adopt the already-running import.
+		pending.winGen = winGen
+		a.localPlaylistImports[pathKey] = pending
+		return
+	}
+	if a.localPlaylistImports == nil {
+		a.localPlaylistImports = make(map[string]pendingLocalPlaylistImport)
+	}
+	a.localPlaylistImports[pathKey] = pendingLocalPlaylistImport{epoch: epoch, winGen: winGen}
+	finish := func() {
+		if pending, ok := a.localPlaylistImports[pathKey]; ok && pending.epoch == epoch {
+			delete(a.localPlaylistImports, pathKey)
+		}
+	}
 	seq := a.nextConfigSeq()
 	go func() {
-		cfg, err := source.ImportLocalFile(pathCopy, "")
+		cfg, err := source.ImportLocalFile(abs, "")
 		var prepared *store.PreparedConfigSave
 		if err == nil {
+			if cfg.MetaData == nil {
+				cfg.MetaData = make(map[string]string)
+			}
+			cfg.MetaData[localPlaylistPathKey] = pathKey
 			cfg.ID = store.NewID("cfg")
 			cfg.Seq = seq
 			cfg.Selected = true
 			prepared, err = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			if a.currentMainWinGen() != winGen {
+			if a.currentMainWinGen() != a.localPlaylistImports[pathKey].winGen || a.storeEpoch.Load() != epoch {
+				finish()
 				return
 			}
 			if err != nil {
+				finish()
 				a.setNotice(i18n.T(a.settings.language, "拖入导入失败：")+err.Error(), true)
 				return
 			}
-			a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+			if a.reuseImportedLocalPlaylist(abs, pathKey) {
+				finish()
+				return
+			}
+			a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
+				finish()
+				a.recordRecentFiles(a.baseContext(), []string{abs}, winScopeMain)
 				a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入拖入文件「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
 			}, func(saveErr error) {
+				finish()
 				a.setNotice(i18n.T(a.settings.language, "保存失败：")+saveErr.Error(), true)
 			})
 		})
@@ -6430,6 +6573,7 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 	win := a.mainWindow()
 	modalGen := a.addModalGen
+	epoch := a.storeEpoch.Load()
 	winGen := a.currentMainWinGen()
 	customTitle, epgURL := "", ""
 	if fromAddModal {
@@ -6484,13 +6628,22 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 		var prepared *store.PreparedConfigSave
 		if importErr == nil {
 			cfg.EPGURL = epgURL
+			if abs, absErr := filepath.Abs(paths[0]); absErr == nil {
+				if cfg.MetaData == nil {
+					cfg.MetaData = make(map[string]string)
+				}
+				cfg.MetaData[localPlaylistPathKey] = launchEchoFileTargetForOS(abs, runtime.GOOS)
+			}
 			cfg.ID = store.NewID("cfg")
 			cfg.Seq = seq
 			cfg.Selected = true
 			prepared, importErr = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			a.applyPreparedLocalFileImportResult(fromAddModal, modalGen, winGen, prepared, importErr)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
+			a.applyPreparedLocalFileImportResultForEpoch(epoch, fromAddModal, modalGen, winGen, prepared, importErr)
 		})
 	}()
 }
@@ -6530,6 +6683,13 @@ func (a *app) applyLocalFileImportResult(fromAddModal bool, modalGen, winGen uin
 }
 
 func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, winGen uint64, prepared *store.PreparedConfigSave, importErr error) {
+	a.applyPreparedLocalFileImportResultForEpoch(a.storeEpoch.Load(), fromAddModal, modalGen, winGen, prepared, importErr)
+}
+
+func (a *app) applyPreparedLocalFileImportResultForEpoch(epoch uint64, fromAddModal bool, modalGen, winGen uint64, prepared *store.PreparedConfigSave, importErr error) {
+	if a.storeEpoch.Load() != epoch {
+		return
+	}
 	if fromAddModal {
 		if !a.addModalOpen || a.addModalGen != modalGen {
 			return
@@ -6539,7 +6699,7 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 			a.formError = a.locText("导入本地文件失败：") + importErr.Error()
 			return
 		}
-		a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+		a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
 			if a.addModalOpen && a.addModalGen == modalGen {
 				a.closeAddConfigModal()
 			}
@@ -6560,7 +6720,7 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 		a.setNotice(i18n.T(a.settings.language, "导入本地文件失败：")+importErr.Error(), true)
 		return
 	}
-	a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
+	a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
 		a.guideModalOpen = false
 		a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
 	}, func(err error) {
@@ -7930,6 +8090,9 @@ func (a *app) renderFavoritesToolbar(c *ui.Context) {
 		if a.renderToolbarToggleButton(c, "fav-batch-toggle", batchLabel, batchLabel, "", lucide.ListChecks(), a.batchSelectMode, len(a.favorites) == 0 && !a.batchSelectMode) {
 			a.batchSelectMode = !a.batchSelectMode
 			a.clearBatchSelection()
+			if a.batchSelectMode {
+				a.contentHeaderHandle.Focus(c)
+			}
 		}
 		styleBtn := action.ActionIcon(c.Key("fav-style-menu"), lucide.LayoutGrid(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
@@ -8000,6 +8163,7 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 				Size:    theme.Small,
 			}).Disabled(selectedCount == 0).TextColor(lobeTokens(c).Error).Clicked() {
 				a.configsBatchDeleteIDs = slices.Clone(selectedVisible)
+				a.configsBatchDeleteTargets = a.captureConfigDeleteTargets(selectedVisible)
 				a.configsBatchDeleteOpen = true
 			}
 			if action.Button(c.Key("cfg-edit-done"), tr("完成"), action.ButtonProps{
@@ -8066,6 +8230,7 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 		}).Disabled(len(a.configs) == 0).Clicked() {
 			a.configsEditMode = true
 			clear(a.configsEditSelected)
+			a.contentHeaderHandle.Focus(c)
 		}
 	}).Label(tr("配置操作")).Shrink(1)
 	a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
@@ -8075,7 +8240,6 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 	switch classifyDroppedFile(path) {
 	case droppedFilePlaylist:
 		a.noteLaunchIntent()
-		a.recordRecentFiles(a.baseContext(), []string{path}, winScopeMain)
 		openMainWindow()
 		importDroppedPlaylist(a, path, a.currentMainWinGen())
 	case droppedFileVideo:
@@ -8083,18 +8247,53 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 		if !ok {
 			return false
 		}
-		a.noteLaunchIntent()
-		a.recordRecentFiles(a.baseContext(), []string{cleanPath}, winScopePlayer)
-		openDroppedLocalVideo(a, ch, []model.Channel{ch}, 0)
+		a.openDesktopVideos([]model.Channel{ch}, []string{cleanPath})
 	default:
 		return false
 	}
 	return true
 }
 
+func (a *app) openDesktopVideos(playlist []model.Channel, paths []string) {
+	if len(playlist) == 0 {
+		return
+	}
+	a.noteLaunchIntent()
+	a.recordRecentFiles(a.baseContext(), paths, winScopePlayer)
+	openDroppedLocalVideo(a, playlist[0], playlist, 0)
+}
+
+// MyGo dispatches each file in a native batch in the same main-loop turn. Gather
+// that batch before opening the player so Finder and Dock opens keep every video.
+func (a *app) desktopOpenFileHandler(openMainWindow func() *mygo.Window, post func(func())) func(string) {
+	var pending []model.Channel
+	var recent []string
+	return func(path string) {
+		if classifyDroppedFile(path) != droppedFileVideo {
+			a.openDesktopFile(path, openMainWindow)
+			return
+		}
+		ch, clean, ok := buildDroppedLocalVideoChannel(path)
+		if !ok {
+			return
+		}
+		a.noteLaunchIntent()
+		pending = append(pending, ch)
+		recent = append(recent, clean)
+		if len(pending) == 1 {
+			post(func() {
+				playlist, paths := pending, recent
+				pending, recent = nil, nil
+				a.openDesktopVideos(playlist, paths)
+			})
+		}
+	}
+}
+
 // MyGo's second-instance callback and the cold-start caller both supply args without argv[0].
 func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMainWindow func() *mygo.Window) []string {
-	var opened []string
+	var opened, recentVideos []string
+	var videos []model.Channel
 	for _, arg := range args {
 		switch arg {
 		case "--quick-play":
@@ -8143,10 +8342,20 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 			}
 		}
 		path = filepath.Clean(path)
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && a.openDesktopFile(path, openMainWindow) {
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if classifyDroppedFile(path) == droppedFileVideo {
+			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(path); ok {
+				videos = append(videos, ch)
+				recentVideos = append(recentVideos, cleanPath)
+				opened = append(opened, path)
+			}
+		} else if a.openDesktopFile(path, openMainWindow) {
 			opened = append(opened, path)
 		}
 	}
+	a.openDesktopVideos(videos, recentVideos)
 	return opened
 }
 
@@ -8257,9 +8466,10 @@ func main() {
 		a.noteLaunchIntent()
 		a.handleDeepLink(rawURL)
 	})
+	openDesktopFile := a.desktopOpenFileHandler(wm.openMainWindow, mygo.App.WhenReady)
 	mygo.App.OnOpenFile(func(path string) {
 		if !consumeLaunchEcho(launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(path, runtime.GOOS)}) {
-			a.openDesktopFile(path, wm.openMainWindow)
+			openDesktopFile(path)
 		}
 	})
 	mygo.App.OnWindowAllClosed(func() {

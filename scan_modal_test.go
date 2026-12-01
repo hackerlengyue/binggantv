@@ -24,7 +24,7 @@ func testScanModalUserAgentTemplate(t *testing.T, origin, expr string) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		agents <- r.UserAgent()
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		_, _ = fmt.Fprint(w, "#EXTM3U\n#EXTINF:1,\nsegment.ts\n")
+		_, _ = fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n")
 	}))
 	defer server.Close()
 	a := newApp()
@@ -65,5 +65,42 @@ func testScanModalUserAgentTemplate(t *testing.T, origin, expr string) {
 		if result.UserAgent != expr || a.scanResultChannel(result)[model.KeyHTTPUserAgent] != expr {
 			t.Errorf("scan result and saved channel should keep the template, got %+v", result)
 		}
+	}
+}
+
+func TestScanRejectedStartPreservesResultsAndRunUserAgent(t *testing.T) {
+	a := newApp()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n")
+	}))
+	defer server.Close()
+	a.scanTemplate, a.scanCustomUA = server.URL+"/(1-2)", "Original-UA"
+	jobs := laneCDispatchQueue(a)
+	a.startScanTool()
+	drainDispatchUntil(t, jobs, 3*time.Second, func() bool { return !a.snapshotScanState().running })
+	before := a.snapshotScanState()
+	if len(before.results) != 2 {
+		t.Fatalf("scan did not find both hits: %+v", before)
+	}
+	a.scanCustomUA = "Edited-UA"
+	a.scanTemplate = "invalid"
+	a.startScanTool()
+	after := a.snapshotScanState()
+	if after.err == "" || len(after.results) != 2 || after.total != before.total {
+		t.Fatalf("rejected template changed prior results: %+v", after)
+	}
+	a.scanTemplate = server.URL + "/(1-2)"
+	a.httpClient = server.Client() // Route validation still runs with an injected client.
+	a.settings.useCustomProxy, a.settings.customProxyType, a.settings.customProxyAddr = true, "HTTP", "invalid address"
+	a.startScanTool()
+	after = a.snapshotScanState()
+	if after.running || after.err == "" || len(after.results) != 2 || after.total != before.total {
+		t.Fatalf("rejected proxy changed prior results: %+v", after)
+	}
+	result := after.results[0]
+	result.UserAgent = "" // Exercise results whose probe did not supply a UA.
+	if got := a.scanResultChannel(result)[model.KeyHTTPUserAgent]; got != "Original-UA" {
+		t.Fatalf("scan result changed after input edit: %q", got)
 	}
 }

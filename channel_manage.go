@@ -2904,6 +2904,40 @@ func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch mod
 	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch), forcePreview, showToast)
 }
 
+// startupConfigPlaylist resolves history against the current channels by entry ID.
+func (a *app) startupConfigPlaylist(cfg *model.Config) ([]model.Channel, int) {
+	banned := groupSet(cfg.BanCategoryList)
+	playlist := make([]model.Channel, 0, len(cfg.Channels))
+	for _, ch := range cfg.Channels {
+		if ch == nil || banned[ch.Group()] ||
+			(strings.TrimSpace(ch.URL()) == "" && strings.TrimSpace(ch[model.KeyStalkerCmd]) == "") {
+			continue
+		}
+		playlist = append(playlist, ch)
+	}
+	if len(playlist) == 0 {
+		return nil, -1
+	}
+	find := func(ch model.Channel) int {
+		if len(ch) == 0 {
+			return -1
+		}
+		id := ch.EntryID()
+		return slices.IndexFunc(playlist, func(candidate model.Channel) bool { return candidate.EntryID() == id })
+	}
+	if idx := find(cfg.LastPlay); idx >= 0 {
+		return playlist, idx
+	}
+	for _, rec := range a.recentPlayed {
+		if rec.ConfigID == cfg.ID {
+			if idx := find(rec.Channel); idx >= 0 {
+				return playlist, idx
+			}
+		}
+	}
+	return playlist, 0
+}
+
 // recordRecentlyPlayed persists a channel visit when showRecently or playback history is active.
 // Playback starts from the Player, Quick Play and Scan windows too, so the Channels page, which
 // lists 最近播放, is asked to repaint.
@@ -4961,7 +4995,7 @@ func (a *app) renderChannelDetailRows(c *ui.Context, ch model.Channel, maxBodyH 
 		}
 	}
 	if ch.SubChannelCount() > 0 {
-		rows = append(rows, detailRow{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()+1), false})
+		rows = append(rows, detailRow{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()), false})
 	}
 	layout.Block(c, layout.BlockProps{
 		Variant: layout.BlockOutlined,
@@ -5015,6 +5049,20 @@ func (a *app) rejectDeepLinkPlayURL() {
 
 // handleDeepLink handles aptv:// and kankan:// URLs (APTV Ch. 4.10).
 func (a *app) handleDeepLink(rawURL string) {
+	// The model parser accepts legacy type parameters and normalizes all other
+	// actions to remote. Check the explicit action before that normalization.
+	if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		action := strings.ToLower(strings.TrimSpace(parsed.Host))
+		if action == "" {
+			action = strings.ToLower(strings.Trim(parsed.Path, "/"))
+		}
+		switch action {
+		case "", "add", "play", "xtream", "stalker", "remote", "blank":
+		default:
+			a.setNotice(strings.TrimRight(strings.TrimSpace(a.locText("深链解析失败：")), ":："), true)
+			return
+		}
+	}
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
 		// The parser can reject the target before returning a play action.
@@ -5069,6 +5117,9 @@ func (a *app) handleDeepLink(rawURL string) {
 		}
 		ch.EnsureKey()
 		a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+		return
+	}
+	if dl.Type == model.ConfigTypeBlank && a.focusExistingConfigForm() {
 		return
 	}
 	a.focusMainWindow()

@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"binggantv/internal/browser"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -140,5 +142,37 @@ func TestBrowserBookmarkWritesAndRefreshDispatch(t *testing.T) {
 	applyUpdate()
 	if a.browserIsBookmarked(st, tab.url) {
 		t.Fatal("drawer action did not delete saved bookmark")
+	}
+}
+
+func TestBrowserToolbarNewTabFocusAndCloseShortcut(t *testing.T) {
+	a := newApp()
+	var windowCloses int
+	a.setWindowHooks(windowHooks{closeBrowser: func() { windowCloses++ }})
+	st := a.browserState()
+	tt := ui.NewTester(a.browserWindowView, 1080, 720)
+	if err := tt.Click("新建标签页 (1/8)"); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.tabs) != 2 || !tt.Focused("地址栏") {
+		t.Fatalf("toolbar new tab did not focus address: tabs=%d focus=%t", len(st.tabs), tt.Focused("地址栏"))
+	}
+	tt.Key(ui.Cmd, ui.KeyW)
+	if len(st.tabs) != 1 || windowCloses != 0 {
+		t.Fatal("Close shortcut did not close only the active tab")
+	}
+	tt.Key(ui.Cmd, ui.KeyW)
+	if windowCloses != 1 {
+		t.Fatal("Close shortcut did not close the last-tab browser window")
+	}
+}
+
+func TestBrowserToolbarAndDrawerShareSnifferTotal(t *testing.T) {
+	tab := newBrowserTab()
+	for _, kind := range []browser.StreamKind{browser.StreamPrimary, browser.StreamBackup, browser.StreamAd} {
+		tab.collector.Add(browser.SniffedStream{URL: "https://example.test/" + string(kind) + ".m3u8", Kind: kind})
+	}
+	if got := tab.snifferBadgeCount(); got != 3 || got != len(tab.snifferDrawerEntries("all")) {
+		t.Fatalf("toolbar count=%d drawer=%v", got, tab.snifferDrawerEntries("all"))
 	}
 }

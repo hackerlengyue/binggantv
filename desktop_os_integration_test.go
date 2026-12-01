@@ -76,6 +76,10 @@ func TestDesktopOSWindowProgressClampingAndRouting(t *testing.T) {
 	wm.playerInfoWin = playerInfoWin
 	wm.mu.Unlock()
 
+	prevPlatform := appWideProgressPlatform
+	appWideProgressPlatform = func() bool { return false }
+	t.Cleanup(func() { appWideProgressPlatform = prevPlatform })
+
 	prevTheme, prevDock, prevJump, prevProg := nativeSetThemeSource, nativeSetDockMenu, nativeSetJumpListTasks, windowProgressApplier
 	t.Cleanup(func() {
 		nativeSetThemeSource = prevTheme
@@ -246,6 +250,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	}
 	droppedLocalVideoOpener = func(a *app, ch model.Channel, playlist []model.Channel, idx int) {
 		a.player.loadReqID++
+		a.player.channel = ch
 		videoCalls = append(videoCalls, videoCall{ch: ch, playlist: playlist, idx: idx})
 	}
 	droppedSubtitleLoader = func(_ *app, path string, reqID uint64) {
@@ -281,7 +286,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 		}
 	}
 
-	// 1. Main window: playlists import + recent, videos play + recent, unknown ignored.
+	// 1. Main window: videos are recorded immediately; playlist recents wait for import.
 	reset()
 	wm.handleMainWindowFileDrop(&mygo.FileDropEvent{
 		Paths: []string{playlistPath, videoPath, unknownPath},
@@ -293,8 +298,8 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 		t.Fatalf("main drop videoCalls = %+v", videoCalls)
 	}
 	publishRecents()
-	if !reflect.DeepEqual(recentDocs, []string{playlistPath, videoPath}) {
-		t.Fatalf("main drop recentDocs = %v, want [%s %s]", recentDocs, playlistPath, videoPath)
+	if !reflect.DeepEqual(recentDocs, []string{videoPath}) {
+		t.Fatalf("main drop recentDocs = %v, want [%s]", recentDocs, videoPath)
 	}
 
 	// 2. Player window: video + subtitle dropped together opens video first then attaches subtitle to new loadReqID.
@@ -325,9 +330,8 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	if len(playlistCalls) != 1 || playlistCalls[0].path != txtPlaylistPath || playlistCalls[0].winGen != 8 {
 		t.Fatalf("player playlist drop calls = %+v, want gen=8", playlistCalls)
 	}
-	publishRecents()
-	if !reflect.DeepEqual(recentDocs, []string{txtPlaylistPath}) {
-		t.Fatalf("player playlist drop recentDocs = %v", recentDocs)
+	if len(recentDocs) != 0 {
+		t.Fatalf("pending player playlist appeared in recent documents: %v", recentDocs)
 	}
 
 	// 4. QuickPlay window: video plays + recent; playlist & subtitle ignored.
@@ -569,5 +573,140 @@ func TestDesktopOSRecordRecentDocumentValidation(t *testing.T) {
 
 	if len(recorded) != 1 || recorded[0] != file {
 		t.Fatalf("recorded = %v, want [%s]", recorded, file)
+	}
+}
+
+func TestWave3DesktopProgressSurvivesAnotherTaskEnding(t *testing.T) {
+	mainWin, scanWin := &mygo.Window{}, &mygo.Window{}
+	wm := &windowManager{mainWin: mainWin, scanWin: scanWin}
+	oldApplier, oldPlatform := windowProgressApplier, appWideProgressPlatform
+	t.Cleanup(func() { windowProgressApplier, appWideProgressPlatform = oldApplier, oldPlatform })
+	appWideProgressPlatform = func() bool { return true }
+	var last mygo.ProgressBar
+	windowProgressApplier = func(_ *mygo.Window, bar mygo.ProgressBar) { last = bar }
+	wm.setWindowProgress(winScopeScan, 0.25, mygo.ProgressNormal)
+	wm.setWindowProgress(winScopeMain, 0, mygo.ProgressIndeterminate)
+	wm.setWindowProgress(winScopeMain, 0, mygo.ProgressNone)
+	if last != (mygo.ProgressBar{State: mygo.ProgressNormal, Value: 0.25}) {
+		t.Fatalf("clearing refresh discarded scan progress: %+v", last)
+	}
+	wm.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
+	if last.State != mygo.ProgressNone {
+		t.Fatalf("final task ending left progress on: %+v", last)
+	}
+}
+
+func TestWave3ExternalDropDoesNotAttachSubtitleToOldPlayer(t *testing.T) {
+	a := newApp()
+	a.settings.defaultPlayer = "IINA"
+	a.player.loadReqID = 7
+	wm := &windowManager{app: a}
+	oldVideo, oldSub := droppedLocalVideoOpener, droppedSubtitleLoader
+	t.Cleanup(func() { droppedLocalVideoOpener, droppedSubtitleLoader = oldVideo, oldSub })
+	opened := 0
+	droppedLocalVideoOpener = func(_ *app, _ model.Channel, _ []model.Channel, _ int) { opened++ }
+	droppedSubtitleLoader = func(_ *app, _ string, req uint64) { t.Errorf("attached subtitle to old request %d", req) }
+	wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{Paths: []string{"B.mp4", "B.srt"}})
+	if opened != 1 {
+		t.Fatalf("external video handoffs = %d, want 1", opened)
+	}
+}
+
+func TestWave3LaunchMultipleVideosAsPlaylist(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"B.mp4", "A.mp4"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newApp()
+	oldVideo := droppedLocalVideoOpener
+	t.Cleanup(func() { droppedLocalVideoOpener = oldVideo })
+	opens := 0
+	droppedLocalVideoOpener = func(_ *app, ch model.Channel, playlist []model.Channel, index int) {
+		opens++
+		if index != 0 || ch.Name() != "B.mp4" || len(playlist) != 2 || playlist[1].Name() != "A.mp4" {
+			t.Errorf("launch playlist: ch=%v list=%v index=%d", ch, playlist, index)
+		}
+	}
+	if got := a.handleDesktopLaunchArgs([]string{"B.mp4", "A.mp4"}, dir, nil); len(got) != 2 || opens != 1 {
+		t.Fatalf("recognized=%v handoffs=%d", got, opens)
+	}
+}
+
+func TestWave3SuccessfulLocalPlaylistRecentAndReuse(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	jobs := make(chan func(), 16)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	dir := t.TempDir()
+	valid, invalid := filepath.Join(dir, "Accepted.m3u"), filepath.Join(dir, "Rejected.m3u")
+	if err := os.WriteFile(valid, []byte("#EXTM3U\n#EXTINF:-1,Local\nhttps://example.test/live.m3u8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalid, []byte("not a channel list"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldRecent := nativeAddRecentDocument
+	t.Cleanup(func() { nativeAddRecentDocument = oldRecent })
+	var recent []string
+	nativeAddRecentDocument = func(path string) { recent = append(recent, path) }
+	openMain := func() *mygo.Window { return nil }
+
+	a.openDesktopFile(invalid, openMain)
+	drainDispatchUntil(t, jobs, 3*time.Second, func() bool { return len(a.localPlaylistImports) == 0 })
+	if len(recent) != 0 || len(a.configs) != 0 {
+		t.Fatalf("rejected playlist published: recent=%v configs=%v", recent, a.configs)
+	}
+	a.openDesktopFile(valid, openMain)
+	a.openDesktopFile(valid, openMain) // The first parse has not published, so reuse its pending import.
+	drainDispatchUntil(t, jobs, 3*time.Second, func() bool { return len(recent) == 1 })
+	if len(a.configs) != 1 || filepath.Base(recent[0]) != "Accepted.m3u" {
+		t.Fatalf("successful playlist import: recent=%v configs=%v", recent, a.configs)
+	}
+	id := a.configs[0].ID
+	a.reloadFromStore()
+	a.openDesktopFile(valid, openMain)
+	drainDispatchUntil(t, jobs, 3*time.Second, func() bool { return len(recent) == 2 })
+	if len(a.configs) != 1 || a.activeConfigID != id {
+		t.Fatalf("reopen did not apply same config: configs=%v selected=%q", a.configs, a.activeConfigID)
+	}
+}
+
+func TestWave3DockToolsReturnFocusToBlockingMainModal(t *testing.T) {
+	a := newApp()
+	a.guideModalOpen = true
+	refocuses := 0
+	a.setWindowHooks(windowHooks{focusMain: func() { refocuses++ }})
+	wm := &windowManager{app: a}
+	menu := wm.buildDockMenu()
+	for _, key := range []string{"dock-browser", "dock-split"} {
+		item := menu.ItemByID(key)
+		if item == nil || item.Click == nil {
+			t.Fatalf("missing Dock action %s", key)
+		}
+		item.Click(item, nil)
+	}
+	if refocuses != 2 || wm.browserWin != nil || wm.splitWin != nil {
+		t.Fatalf("Dock menu did not route both blocked actions to Main: refocuses=%d", refocuses)
+	}
+}
+
+func TestWave3NativeOpenFileBatchKeepsPlaylist(t *testing.T) {
+	a := newApp()
+	oldVideo := droppedLocalVideoOpener
+	t.Cleanup(func() { droppedLocalVideoOpener = oldVideo })
+	var current []model.Channel
+	droppedLocalVideoOpener = func(_ *app, _ model.Channel, playlist []model.Channel, _ int) { current = playlist }
+	var jobs []func()
+	open := a.desktopOpenFileHandler(nil, func(fn func()) { jobs = append(jobs, fn) })
+	open("B.mp4")
+	open("A.mp4")
+	if len(jobs) != 1 || len(current) != 0 || !a.launchIntentHandled.Load() {
+		t.Fatal("native file events did not form one pending batch")
+	}
+	jobs[0]()
+	if len(current) != 2 || current[0].Name() != "B.mp4" || current[1].Name() != "A.mp4" {
+		t.Fatalf("native open-file playlist: %v", current)
 	}
 }

@@ -764,13 +764,17 @@ main() {
 	# without a new artifact cannot pass the output check.
 	rm -f "$appimage" "$appimage.sha256"
 	if command -v appimagetool >/dev/null 2>&1; then
-		if ! create_appimage; then
-			rm -f "$appimage"
-			die "appimagetool failed to produce $appimage"
+		if create_appimage; then
+			artifacts+=("$appimage")
+			log "Note: the .AppImage needs libfuse2 to mount; without it, run it as"
+			log "  ./$(basename "$appimage") --appimage-extract-and-run"
+		else
+			rm -f "$appimage" "$appimage.sha256"
+			if [[ "${REQUIRE_APPIMAGE:-0}" == 1 ]]; then
+				die "appimagetool failed to produce $appimage"
+			fi
+			log "Warning: appimagetool failed; continuing without .AppImage (set REQUIRE_APPIMAGE=1 to fail)."
 		fi
-		artifacts+=("$appimage")
-		log "Note: the .AppImage needs libfuse2 to mount; without it, run it as"
-		log "  ./$(basename "$appimage") --appimage-extract-and-run"
 	elif [[ "${REQUIRE_APPIMAGE:-0}" == 1 ]]; then
 		die "appimagetool is required to produce $appimage"
 	fi

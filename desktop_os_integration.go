@@ -268,6 +268,11 @@ func applyWindowProgress(w *mygo.Window, pb mygo.ProgressBar) bool {
 	return true
 }
 
+type scopedWindowProgress struct {
+	bar   mygo.ProgressBar
+	order uint64
+}
+
 // setWindowProgress updates the native taskbar/Dock progress bar on every live
 // window matched by scope. On platforms where progress is app-wide (macOS Dock,
 // Linux launcher), clearing progress after the scoped window closed falls back
@@ -280,9 +285,27 @@ func (m *windowManager) setWindowProgress(scope windowScope, value float64, stat
 	if state == mygo.ProgressNone {
 		clamped = 0
 	}
-	pb := mygo.ProgressBar{
-		State: state,
-		Value: clamped,
+	pb := mygo.ProgressBar{State: state, Value: clamped}
+	appWide := appWideProgressPlatform()
+	if appWide {
+		m.mu.Lock()
+		if state == mygo.ProgressNone {
+			delete(m.progressByScope, scope)
+			var latest uint64
+			for activeScope, active := range m.progressByScope {
+				if active.order > latest {
+					latest = active.order
+					scope, pb = activeScope, active.bar
+				}
+			}
+		} else {
+			if m.progressByScope == nil {
+				m.progressByScope = make(map[windowScope]scopedWindowProgress)
+			}
+			m.progressOrder++
+			m.progressByScope[scope] = scopedWindowProgress{bar: pb, order: m.progressOrder}
+		}
+		m.mu.Unlock()
 	}
 	applied := false
 	for _, w := range m.windowsForScope(scope) {
@@ -290,7 +313,7 @@ func (m *windowManager) setWindowProgress(scope windowScope, value float64, stat
 			applied = true
 		}
 	}
-	if !applied && state == mygo.ProgressNone && appWideProgressPlatform() {
+	if !applied && appWide {
 		for _, w := range m.windowsForScope(winScopeAll) {
 			if applyWindowProgress(w, pb) {
 				break
@@ -735,7 +758,7 @@ func (m *windowManager) dropContext(scope windowScope) context.Context {
 }
 
 func (a *app) recordRecentFiles(ctx context.Context, paths []string, scope windowScope) {
-	if len(paths) == 0 {
+	if len(paths) == 0 || (nativeAddRecentDocument == nil && !mygo.App.IsReady()) {
 		return
 	}
 	if !a.hasDispatcher() {
@@ -865,7 +888,6 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 	for _, p := range e.Paths {
 		switch classifyDroppedFile(p) {
 		case droppedFilePlaylist:
-			recent = append(recent, p)
 			importDroppedPlaylist(m.app, p, winGen)
 		case droppedFileVideo:
 			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
@@ -908,10 +930,16 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 			playlists = append(playlists, p)
 		}
 	}
+	canLoadSubtitle := true
 	if len(videos) > 0 {
+		oldReqID := m.app.player.loadReqID
 		openDroppedLocalVideo(m.app, videos[0], videos, 0)
+		// An external handoff may leave the old built-in request in place or
+		// close it. Attach the sidecar only when this video owns a new request.
+		canLoadSubtitle = m.app.player.loadReqID != oldReqID &&
+			m.app.player.channel != nil && m.app.player.channel.URL() == videos[0].URL()
 	}
-	if len(subtitles) > 0 {
+	if len(subtitles) > 0 && canLoadSubtitle {
 		reqID := m.app.player.loadReqID
 		loadDroppedSubtitle(m.app, subtitles[0], reqID)
 	}
@@ -919,7 +947,6 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 		openDroppedMainWindow(m)
 		winGen := m.app.currentMainWinGen()
 		for _, p := range playlists {
-			recent = append(recent, p)
 			importDroppedPlaylist(m.app, p, winGen)
 		}
 	}

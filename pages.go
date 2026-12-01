@@ -1408,13 +1408,16 @@ func (a *app) invertListedChannelSelection(items []model.Channel, isFavList bool
 // too when it holds the keyboard; both paths select the same listed set.
 func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, isFavList bool) {
 	if a.batchSelectMode && !c.FocusTakesText() {
-		c.OnShortcut(ui.Cmd, ui.KeyA, func() {
-			if a.batchSelectMode {
+		c.OnWindowShortcut(ui.Cmd, ui.KeyA, func() {
+			if a.batchSelectMode && !a.pageModalOpen() {
 				a.setListedChannelSelection(items, isFavList, true)
 			}
 		})
 	}
-	c.OnShortcut(0, ui.KeyEscape, func() {
+	if !a.batchSelectMode {
+		return
+	}
+	c.OnWindowShortcut(0, ui.KeyEscape, func() {
 		if !a.batchSelectMode || a.pageModalOpen() {
 			return
 		}
@@ -3441,26 +3444,30 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 	visible, visibleIDs, visibleIndex := proj.configs, proj.ids, proj.index
 	archivedCount, visibleRev := proj.archivedCount, proj.rev
 
-	// Keyboard batch/edit keys: Esc leaves edit mode cleanly, and Cmd+A chooses every config the
-	// page lists (archived ones only while 显示已归档 shows them). Cmd+A stays with a text field
-	// that has the focus so it still selects the text being typed.
-	c.OnShortcut(0, ui.KeyEscape, func() {
-		if !a.configsEditMode || a.pageModalOpen() {
-			return
-		}
-		a.configsEditMode = false
-		clear(a.configsEditSelected)
-		a.configsBatchDeleteIDs = nil
-	})
-	if a.configsEditMode && !c.FocusTakesText() {
-		c.OnShortcut(ui.Cmd, ui.KeyA, func() {
-			if a.configsEditSelected == nil {
-				a.configsEditSelected = make(map[string]bool)
+	// The toolbar and list are siblings, so both share window-level batch shortcuts.
+	if a.configsEditMode {
+		c.OnWindowShortcut(0, ui.KeyEscape, func() {
+			if a.pageModalOpen() {
+				return
 			}
-			for _, cfg := range visible {
-				a.configsEditSelected[cfg.ID] = true
-			}
+			a.configsEditMode = false
+			clear(a.configsEditSelected)
+			a.configsBatchDeleteIDs = nil
+			a.configsBatchDeleteTargets = nil
 		})
+		if !c.FocusTakesText() {
+			c.OnWindowShortcut(ui.Cmd, ui.KeyA, func() {
+				if a.pageModalOpen() {
+					return
+				}
+				if a.configsEditSelected == nil {
+					a.configsEditSelected = make(map[string]bool)
+				}
+				for _, id := range visibleIDs {
+					a.configsEditSelected[id] = true
+				}
+			})
+		}
 	}
 
 	// Safe confirmation dialog for batch delete in Edit mode: operates ONLY on the captured visible
@@ -3472,10 +3479,11 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 			tr("确认删除"),
 			func() {
 				idsToDelete := slices.Clone(a.configsBatchDeleteIDs)
-				a.deleteListedConfigs(idsToDelete)
+				a.deleteConfirmedConfigs(idsToDelete, a.configsBatchDeleteTargets)
 			})
 		if !a.configsBatchDeleteOpen {
 			a.configsBatchDeleteIDs = nil
+			a.configsBatchDeleteTargets = nil
 		}
 	}
 

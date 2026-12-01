@@ -1085,6 +1085,11 @@ func (a *app) fusionCastAudioOffsetMs(ch model.Channel) int {
 	if ch == nil || a.store == nil {
 		return off
 	}
+	if key := a.activeRouteFusionCalibrationKey(ch); key != "" {
+		if cal, ok, err := a.store.GetFusionCalibration(key); err == nil && ok {
+			return clampFusionAudioOffsetMs(cal.AudioDelayMs)
+		}
+	}
 	if cal, ok, err := a.store.GetFusionCalibration(ch.Key()); err == nil && ok {
 		off = clampFusionAudioOffsetMs(cal.AudioDelayMs)
 	}
@@ -5673,14 +5678,30 @@ func (a *app) activeRouteFusionCalibrationKey(ch model.Channel) string {
 	if ch == nil {
 		return ""
 	}
-	key := ch.Key()
+	return a.activeRouteFusionCalibrationKeyWithBase(ch, channelPreferenceEntryKey(a.player.configID, ch))
+}
+
+func (a *app) activeRouteFusionCalibrationLegacyKey(ch model.Channel) string {
+	if ch == nil {
+		ch = a.player.channel
+	}
+	if ch == nil {
+		return ""
+	}
+	return a.activeRouteFusionCalibrationKeyWithBase(ch, ch.Key())
+}
+
+func (a *app) activeRouteFusionCalibrationKeyWithBase(ch model.Channel, key string) string {
+	if ch == nil || key == "" {
+		return ""
+	}
 	if idx := a.player.activeRoute; idx > 0 {
 		routes := a.currentPlayerRoutes()
 		if idx >= len(routes) || routes[idx] == nil {
 			return key
 		}
 		for i, route := range routes {
-			if i != idx && route != nil && route.Key() == key {
+			if i != idx && route != nil && route.Key() == ch.Key() {
 				// Routes can use the same video URL with different audio or delays.
 				return key + ":" + source.RouteFingerprint(ch)
 			}
@@ -5699,6 +5720,12 @@ func (a *app) syncActiveRouteFusionOffset() {
 		if key := a.activeRouteFusionCalibrationKey(ch); key != "" {
 			if cal, ok, err := a.store.GetFusionCalibration(key); err == nil && ok {
 				a.player.audioOffsetM = clampFusionAudioOffsetMs(cal.AudioDelayMs)
+				return
+			}
+			if legacy := a.activeRouteFusionCalibrationLegacyKey(ch); legacy != "" && legacy != key {
+				if cal, ok, err := a.store.GetFusionCalibration(legacy); err == nil && ok {
+					a.player.audioOffsetM = clampFusionAudioOffsetMs(cal.AudioDelayMs)
+				}
 			}
 		}
 	}

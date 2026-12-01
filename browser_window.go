@@ -150,11 +150,6 @@ type browserTab struct {
 	displayTitleVal  string
 
 	// Memoized playable and primary counts, keyed by (collectorRev, collectorTotal).
-	playableCountRev   uint64
-	playableCountTotal int
-	playableCount      int
-	primaryCount       int
-	playableCountOK    bool
 
 	// Memoized sorted sniffer drawer list and keys, keyed by (collectorRev, collectorTotal, filter).
 	drawerCacheRev      uint64
@@ -1274,19 +1269,6 @@ func browserFilterStreams(streams []browser.SniffedStream, filter string) []brow
 	return out
 }
 
-func browserPlayableCounts(streams []browser.SniffedStream) (playable, primary int) {
-	for _, stream := range streams {
-		switch stream.Kind {
-		case browser.StreamPrimary:
-			primary++
-			playable++
-		case browser.StreamBackup:
-			playable++
-		}
-	}
-	return playable, primary
-}
-
 // Tabs.
 
 // browserEnsureTab returns the active tab, creating the first one when the window has none.
@@ -1389,6 +1371,25 @@ func (a *app) browserStepTab(st *browserWindowState, delta int) {
 	id := st.tabs[next].id
 	st.mu.Unlock()
 	a.browserActivateTab(st, id)
+}
+
+func (a *app) browserNewTabFocusAddress(st *browserWindowState) {
+	if tab := a.browserNewTab(st); tab != nil {
+		st.addressFocus = tab.id
+	}
+}
+
+// closeActiveBrowserTab handles Close only when a neighbouring tab remains.
+func (a *app) closeActiveBrowserTab(st *browserWindowState) bool {
+	st.mu.Lock()
+	if len(st.tabs) <= 1 {
+		st.mu.Unlock()
+		return false
+	}
+	id := st.activeTabLocked().id
+	st.mu.Unlock()
+	a.browserCloseTab(st, id)
+	return true
 }
 
 // browserCloseTab closes a tab, destroys its web view, and picks a neighbour. Closing the last
@@ -3194,15 +3195,12 @@ func layoutBrowserBody(c *ui.Context, content, drawers func()) {
 // new/close/switch tab, focus the address bar, reload, back/forward, zoom, find, and bookmarking.
 func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) {
 	c.OnShortcut(ui.Cmd, ui.KeyT, func() {
-		if tab := a.browserNewTab(st); tab != nil {
-			st.addressFocus = tab.id
-		}
+		a.browserNewTabFocusAddress(st)
 	})
 	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
-		st.mu.Lock()
-		id := st.activeTabID
-		st.mu.Unlock()
-		a.browserCloseTab(st, id)
+		if !a.closeActiveBrowserTab(st) {
+			a.closeBrowserWindow()
+		}
 	})
 	focusAddress := func() {
 		st.addressHandle.SelectAll(c)
@@ -3397,7 +3395,7 @@ func (a *app) renderBrowserTabBar(c *ui.Context, st *browserWindowState, tk *the
 				Title:     fmt.Sprintf("%s (%d/%d)", tr("新建标签页"), len(tabs), browser.MaxTabs),
 			}).Shrink(0).Disabled(!canAdd)
 			if newTab.Clicked() {
-				a.browserNewTab(st)
+				a.browserNewTabFocusAddress(st)
 			}
 			ui.Box(c).Grow(1).MinWidth(32).FillHeight().DragWindow()
 		})
@@ -4043,29 +4041,11 @@ func browserStreamCardKey(stream browser.SniffedStream, seen map[string]int) str
 	return base + "-" + strconv.Itoa(n)
 }
 
-// playableStreamCount returns the memoized playable stream count for tab, recomputed only when
-// the collector revision or item count changes.
-func (tab *browserTab) playableStreamCount() int {
+func (tab *browserTab) snifferBadgeCount() int {
 	if tab == nil || tab.collector == nil {
 		return 0
 	}
-	total := tab.collector.Count()
-	if tab.playableCountOK && tab.playableCountRev == tab.collectorRev && tab.playableCountTotal == total {
-		return tab.playableCount
-	}
-	tab.playableCount, tab.primaryCount = browserPlayableCounts(tab.collector.List())
-	tab.playableCountRev = tab.collectorRev
-	tab.playableCountTotal = total
-	tab.playableCountOK = true
-	return tab.playableCount
-}
-
-func (tab *browserTab) snifferBadgeCount() int {
-	playable := tab.playableStreamCount()
-	if tab != nil && tab.primaryCount > 0 {
-		return tab.primaryCount
-	}
-	return playable
+	return tab.collector.Count()
 }
 
 type browserSnifferCard struct {
@@ -4137,7 +4117,8 @@ func (tab *browserTab) snifferDrawerChannelKey(i int, lang i18n.Lang) string {
 func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, tab *browserTab, tk *theme.Tokens, tr func(string) string) {
 	st.mu.Lock()
 	cards := tab.snifferDrawerEntries(st.snifferFilter)
-	canClear := tab != nil && tab.collector.Count() > 0
+	total := tab.snifferBadgeCount()
+	canClear := total > 0
 	st.mu.Unlock()
 	onStartPage := tab == nil || strings.TrimSpace(tab.url) == ""
 	var lang i18n.Lang
@@ -4191,7 +4172,7 @@ func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, 
 			}).Disabled(!canClear).Clicked() {
 				a.browserClearSniffer(st)
 			}
-			ui.Text(c, i18n.Tf(a.settings.language, "%d 个视频流", len(cards))).
+			ui.Text(c, i18n.Tf(a.settings.language, "%d 个视频流", total)).
 				FontSize(11).TextColor(tk.TextDescription).Grow(1).SingleLine()
 		})
 		layout.Divider(c, layout.DividerProps{})

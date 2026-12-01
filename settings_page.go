@@ -42,6 +42,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
 	"binggantv/internal/player"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
@@ -628,18 +629,21 @@ type settingsNavItem struct {
 	danger   bool
 }
 
+// Matches the preview manager's unlimited-mode capture cap.
+const maxSettingsPreviewConcurrency = 16
+
 var aptvSettingsNav = []settingsNavItem{
-	{"general", "通用", "外观与基础设置", iconSettings, "#3B82F6", false},
-	{"language", "语言", "界面语言", iconGlobe, "#06B6D4", false},
-	{"cache", "缓存", "缓存管理", iconDisk, "#F97316", false},
-	{"video", "视频", "播放器与播放设置", iconQuickPlay, "#6366F1", false},
-	{"channel", "频道", "频道列表显示", iconListIcon, "#10B981", false},
-	{"epg", "EPG", "节目单配置", iconEPG, "#14B8A6", false},
+	{"general", "通用", "外观与基础设置", iconSettings, "#2563EB", false},
+	{"language", "语言", "界面语言", iconGlobe, "#0E7490", false},
+	{"cache", "缓存", "缓存管理", iconDisk, "#C2410C", false},
+	{"video", "视频", "播放器与播放设置", iconQuickPlay, "#5145CD", false},
+	{"channel", "频道", "频道列表显示", iconListIcon, "#047857", false},
+	{"epg", "EPG", "节目单配置", iconEPG, "#0F766E", false},
 	{"advanced", "高级", "高级选项", iconSliders, "#64748B", false},
-	{"ai", "AI 字幕", "实时识别与翻译", iconSubtitle, "#8B5CF6", false},
-	{"lab", "实验室", "实验性功能", iconFlask, "#F59E0B", false},
+	{"ai", "AI 字幕", "实时识别与翻译", iconSubtitle, "#7447D4", false},
+	{"lab", "实验室", "实验性功能", iconFlask, "#A45408", false},
 	{"about", "关于", "版本与信息", iconInfo, "#71717A", false},
-	{"reset", "恢复所有设置", "重置为默认", iconRefresh, "#EF4444", true},
+	{"reset", "恢复所有设置", "重置为默认", iconRefresh, "#C93131", true},
 }
 
 // pendingProxyDeletePrefix marks a pending named-proxy delete confirmation stored in
@@ -1575,16 +1579,8 @@ func (a *app) settingsWindowView(c *ui.Context) {
 			}
 		}
 		if a.settings.enableSubTranslation != prevSettings.enableSubTranslation {
-			if !a.settings.enableSubTranslation && a.player.subtitleMode == 3 {
-				a.player.subtitleMode = 2
-			} else if a.settings.enableSubTranslation && a.player.subtitleMode == 2 {
-				a.player.subtitleMode = 3
-			}
 			a.player.subTransGen++
-			a.playerExtra().subTransError = ""
-			if a.player.sessionActive && a.player.subtitleMode >= 2 {
-				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
-			}
+			a.setSubtitleTranslationEnabled(a.settings.enableSubTranslation, a.currentPlayerPosition())
 		}
 		if a.settings.recentlyMax != prevSettings.recentlyMax {
 			limit := max(1, int(a.settings.recentlyMax))
@@ -2233,6 +2229,14 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	prevAspect := a.settings.defaultAspect
 	prevSubSel := a.settings.subtitleSelection
 	prevAppearance := a.settings.appearance
+	if a.addModalOpen {
+		// Retire I/O from the previous store snapshot while keeping the draft editable.
+		a.addModalGen++
+		a.addModalBusy = false
+		a.resetConfigFormTransientState()
+	}
+	a.stopLANUploadServer()
+	clear(a.localPlaylistImports)
 	if mode == store.BackupRestoreReplace {
 		a.settings = defaultUISettings()
 		a.sidebarWidth = a.resetWidth()
@@ -2363,7 +2367,7 @@ func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) er
 		return err
 	}
 	a.suspendUIStatePersist()
-	summary, err := a.store.ImportBackup(raw, mode)
+	summary, err := a.restoreBackup(a.store, raw, mode)
 	if err != nil {
 		a.resumeUIStatePersist(false)
 		return err
@@ -2511,6 +2515,16 @@ func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted 
 	return true, writeFileAtomic(outPath, data, 0o600)
 }
 
+func (a *app) restoreBackup(st *store.Store, raw []byte, mode store.BackupRestoreMode) (store.BackupRestoreSummary, error) {
+	a.storeRestoreMu.Lock()
+	defer a.storeRestoreMu.Unlock()
+	summary, err := st.ImportBackup(raw, mode)
+	if err == nil {
+		a.storeEpoch.Add(1)
+	}
+	return summary, err
+}
+
 func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.BackupRestoreMode) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
 	if !a.beginStoreWrite() {
 		return false, store.BackupRestoreSummary{}, nil, nil
@@ -2527,7 +2541,7 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 		a.resumeUIStatePersist(false)
 		return true, store.BackupRestoreSummary{}, rErr, nil
 	}
-	sum, iErr := st.ImportBackup(raw, mode)
+	sum, iErr := a.restoreBackup(st, raw, mode)
 	if iErr != nil {
 		a.resumeUIStatePersist(false)
 		return true, sum, nil, iErr
@@ -3296,7 +3310,7 @@ func validateOptionalEPGURL(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" || !m3u.IsValidHTTPURL(s) {
 		return "请输入有效的 http:// 或 https:// 地址"
 	}
 	return ""
@@ -3346,6 +3360,30 @@ func (a *app) scheduleLiveSettingsEPG() {
 	})
 }
 
+type settingsEPGURLDraft struct {
+	input, committed string
+}
+
+func settingsEPGURLField(c *ui.Context, key, label string, value *string, tr func(string) string) {
+	group := ui.Column(c.Key("epg-draft-" + key)).FillWidth()
+	draft := ui.Local(group, "url", func() settingsEPGURLDraft {
+		return settingsEPGURLDraft{input: *value, committed: *value}
+	})
+	if draft.committed != *value {
+		draft.input, draft.committed = *value, *value
+	}
+	group.Children(func() {
+		err := validateOptionalEPGURL(draft.input)
+		ui.Field(c.Key("f-epg-"+key), label, func() {
+			in := lobeInput(c.Key("set-epg-"+key), &draft.input, "https://...", false, err != "").Label(label)
+			if in.Changed() && validateOptionalEPGURL(draft.input) == "" {
+				*value = strings.TrimSpace(draft.input)
+				draft.committed = *value
+			}
+		}).Error(tr(err))
+	})
+}
+
 func (a *app) renderAPTVSettingsEPG(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
 	lobeSettingsGroup(c.Key("fs-epg"), tr("节目单配置"), func() {
@@ -3355,22 +3393,10 @@ func (a *app) renderAPTVSettingsEPG(c *ui.Context) {
 		})
 		layout.Divider(c, layout.DividerProps{})
 		ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Children(func() {
-			defErr := validateOptionalEPGURL(a.settings.epgDefaultURL)
-			b1Err := validateOptionalEPGURL(a.settings.epgBackupURL1)
-			b2Err := validateOptionalEPGURL(a.settings.epgBackupURL2)
-			b3Err := validateOptionalEPGURL(a.settings.epgBackupURL3)
-			ui.Field(c.Key("f-epg-def"), tr("默认 EPG 地址"), func() {
-				lobeInput(c.Key("set-epg-def"), &a.settings.epgDefaultURL, "https://...", false, defErr != "")
-			}).Error(tr(defErr))
-			ui.Field(c.Key("f-epg-b1"), tr("备用地址 1"), func() {
-				lobeInput(c.Key("set-epg-b1"), &a.settings.epgBackupURL1, "https://...", false, b1Err != "")
-			}).Error(tr(b1Err))
-			ui.Field(c.Key("f-epg-b2"), tr("备用地址 2"), func() {
-				lobeInput(c.Key("set-epg-b2"), &a.settings.epgBackupURL2, "https://...", false, b2Err != "")
-			}).Error(tr(b2Err))
-			ui.Field(c.Key("f-epg-b3"), tr("备用地址 3"), func() {
-				lobeInput(c.Key("set-epg-b3"), &a.settings.epgBackupURL3, "https://...", false, b3Err != "")
-			}).Error(tr(b3Err))
+			settingsEPGURLField(c, "def", tr("默认 EPG 地址"), &a.settings.epgDefaultURL, tr)
+			settingsEPGURLField(c, "b1", tr("备用地址 1"), &a.settings.epgBackupURL1, tr)
+			settingsEPGURLField(c, "b2", tr("备用地址 2"), &a.settings.epgBackupURL2, tr)
+			settingsEPGURLField(c, "b3", tr("备用地址 3"), &a.settings.epgBackupURL3, tr)
 			ui.Row(c).Justify(ui.End).Children(func() {
 				if action.Button(c.Key("set-epg-reset"), tr("恢复默认地址"), action.ButtonProps{
 					Variant: action.Default,
@@ -4030,7 +4056,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 
 	lobeSettingsGroup(c.Key("fs-preview"), tr("预览图"), func() {
 		lobeSettingsRow(c, tr("并发数量"), tr("-1 表示不限"), false, func() {
-			lobeNumberInput(c.Key("set-prev-conc"), &a.settings.previewConcurrency, -1, 99, 1, false)
+			lobeNumberInput(c.Key("set-prev-conc"), &a.settings.previewConcurrency, -1, maxSettingsPreviewConcurrency, 1, false)
 		})
 		lobeSettingsRow(c, tr("超时时间（秒）"), tr("单次预览图截取与测速探测的超时上限"), true, func() {
 			lobeNumberInput(c.Key("set-prev-to"), &a.settings.previewTimeout, 1, 99, 1, false)

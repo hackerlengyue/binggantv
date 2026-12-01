@@ -182,7 +182,7 @@ func TestPlayerEPGCatchupFusionAndSubtitleOverlay(t *testing.T) {
 	if err := pt.Click("+100"); err != nil {
 		t.Fatalf("click +100: %v", err)
 	}
-	cal, ok, err := st.GetFusionCalibration(a.player.channel.Key())
+	cal, ok, err := st.GetFusionCalibration(a.activeRouteFusionCalibrationKey(a.player.channel))
 	if err != nil || !ok || cal.AudioDelayMs != 100 {
 		t.Fatalf("expected persisted Fusion calibration +100ms, ok=%v cal=%+v err=%v", ok, cal, err)
 	}

@@ -2641,3 +2641,208 @@ func TestRound8HeadersXtreamTvgIDMergeDropAndZeroAllocRefresh(t *testing.T) {
 		t.Fatalf("unexpected state after resumed callback: busy=%q rev=%d wantRev=%d len=%d", a.busyMessage, liveBig.Rev, wantRev, len(liveBig.Channels))
 	}
 }
+
+func TestWave3RestoreRejectsStaleDeleteAndImport(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	cfg := &model.Config{ID: "same-id", Title: "Restored", Type: model.ConfigTypeBlank}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "backup.json")
+	if err := os.WriteFile(path, backup, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jobs := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	runJob := func(run bool) func() {
+		t.Helper()
+		select {
+		case fn := <-jobs:
+			if run {
+				fn()
+			}
+			return fn
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing queued import completion")
+			return nil
+		}
+	}
+	a.requestDeleteConfig(a.findConfigByID(cfg.ID))
+
+	// The loader returns, but its commit callback is delayed until after restore.
+	a.openAddConfigModal(1)
+	a.formPasteText = "#EXTM3U\n#EXTINF:-1,Old import\nhttps://example.test/live.m3u8\n"
+	a.submitLocalPasteConfig()
+	runJob(true)
+	publishOldCommit := runJob(false)
+	if err := a.importBackupFromPath(path, store.BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	publishOldCommit()
+	if err := a.confirmConfigDelete(a.deleteConfirmTarget); err == nil {
+		t.Fatal("stale confirmation accepted for an ID reused by restore")
+	}
+	rows, err := st.ListConfigSummaries()
+	if err != nil || len(rows) != 1 || rows[0].ID != cfg.ID || len(a.configs) != 1 {
+		t.Fatalf("stale completion changed restored rows: stored=%v memory=%v err=%v", rows, a.configs, err)
+	}
+	if a.addModalBusy || !a.addModalOpen || a.formPasteText == "" {
+		t.Fatal("restoring should leave the draft editable")
+	}
+
+	a.requestDeleteConfig(a.findConfigByID(cfg.ID))
+	a.bumpConfigRev(cfg.ID)
+	if err := a.confirmConfigDelete(a.deleteConfirmTarget); err == nil {
+		t.Fatal("confirmation accepted a config changed since the dialog opened")
+	}
+}
+
+func TestWave3RestoreRejectsImportBeforePendingWrite(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	backup, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := store.PrepareConfigSaveNormalized(&model.Config{ID: "old-import", Type: model.ConfigTypeBlank})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release, jobs := make(chan struct{}), make(chan struct{}), make(chan func(), 1)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		a.waitStoreWrites(0)
+	})
+	a.testBeforeStoreWrite = func() { close(started); <-release }
+	a.commitPreparedNewConfigAndDispatch(prepared, nil, func(fn func()) { jobs <- fn },
+		func(*model.Config) { t.Error("stale write called success") },
+		func(err error) { t.Errorf("stale write published error: %v", err) })
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("write did not reach its barrier")
+	}
+	if _, err := a.restoreBackup(st, backup, store.BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case fn := <-jobs:
+		fn()
+	case <-time.After(3 * time.Second):
+		t.Fatal("stale writer did not settle")
+	}
+	if rows, err := st.ListConfigSummaries(); err != nil || len(rows) != 0 {
+		t.Fatalf("stale import reached the restored database: %v %v", rows, err)
+	}
+}
+
+func TestWave3DeleteConfirmationKeyboard(t *testing.T) {
+	for _, key := range []ui.Key{ui.KeySpace, ui.KeyEnter, ui.KeyEscape} {
+		a := newApp()
+		a.setConfigs([]*model.Config{{ID: "cfg", Title: "Delete target", Type: model.ConfigTypeBlank}})
+		a.requestDeleteConfig(a.findConfigByID("cfg"))
+		tt := ui.NewTester(a.view, 1080, 720)
+		tt.Frame()
+		if !tt.Focused("取消") {
+			t.Fatalf("modal should initially focus Cancel, got %v", tt.Texts())
+		}
+		tt.Key(0, ui.KeyTab)
+		if !tt.Focused("确认删除") {
+			t.Fatalf("Tab did not reach Confirm: %v", tt.Texts())
+		}
+		tt.Key(0, key)
+		tt.Frame()
+		if a.deleteConfirmOpen || (a.findConfigByID("cfg") != nil) != (key == ui.KeyEscape) {
+			t.Fatalf("unexpected result for key %v", key)
+		}
+	}
+}
+
+func TestWave3BatchShortcutsAfterToolbarClick(t *testing.T) {
+	for _, tab := range []string{"favorites", "configs"} {
+		t.Run(tab, func(t *testing.T) {
+			a := newApp()
+			a.collapsed, a.activeTab = true, tab
+			a.setConfigs([]*model.Config{{ID: "cfg", Title: "Config", Type: model.ConfigTypeBlank}})
+			ch := model.Channel{model.KeyName: "Favorite", model.KeyURL: "https://example.test/live"}
+			a.favorites = []model.Favorite{{Key: ch.Key(), Channel: ch}}
+			search, button := "搜索收藏", "批量选择频道"
+			if tab == "configs" {
+				search, button = "搜索配置", "编辑"
+			}
+			tt := ui.NewTester(a.view, 1080, 720)
+			if err := tt.Click(search); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.Click(button); err != nil {
+				t.Fatal(err)
+			}
+			tt.Key(ui.Cmd, ui.KeyA)
+			if len(a.configsEditSelected)+len(a.batchSelected) != 1 {
+				t.Fatal("first Cmd+A did not select the visible row")
+			}
+			tt.Key(0, ui.KeyEscape)
+			if a.configsEditMode || a.batchSelectMode || len(a.configsEditSelected)+len(a.batchSelected) != 0 {
+				t.Fatal("first Escape did not leave batch mode")
+			}
+		})
+	}
+}
+
+func TestWave3AutoplayUsesCurrentEntryAndVisiblePlaylist(t *testing.T) {
+	channel := func(id, name, group string) model.Channel {
+		return model.Channel{model.KeyEntryID: id, model.KeyName: name, model.KeyGroupTitle: group, model.KeyURL: "https://example.test/" + id}
+	}
+	a := newApp()
+	first := channel("a", "First", "shown")
+	second := channel("b", "Renamed", "shown")
+	hidden := channel("c", "Hidden", "hidden")
+	cfg := &model.Config{ID: "cfg", Type: model.ConfigTypeBlank, Channels: []model.Channel{first, hidden, second}, BanCategoryList: []string{"hidden"}, LastPlay: channel("z", "Deleted", "shown")}
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.recentPlayed = []model.RecentlyPlay{{ConfigID: cfg.ID, Channel: hidden}, {ConfigID: cfg.ID, Channel: channel("b", "Old name", "shown")}}
+	a.settings.playOnLaunch, a.settings.launchPlaySource = true, "config"
+	if !a.maybePlayOnLaunch() || a.player.channel.Name() != "Renamed" || len(a.player.playlist) != 2 || a.player.playlistIdx != 1 {
+		t.Fatalf("autoplay selected %v with playlist %v", a.player.channel, a.player.playlist)
+	}
+}
+
+func TestWave3DeepLinksPreserveDraftAndRejectUnknownAction(t *testing.T) {
+	a := newApp()
+	a.openAddConfigModal(1)
+	a.formPasteText, a.formTitle = "unsaved playlist", "untitled draft"
+	gen := a.addModalGen
+	a.handleDeepLink("aptv://blank?title=New")
+	if a.addModalGen != gen || a.addTabIndex != 1 || a.formPasteText != "unsaved playlist" || a.formTitle != "untitled draft" {
+		t.Fatal("blank link replaced the current draft")
+	}
+	a.closeAddConfigModal()
+	a.handleDeepLink("aptv://paly?url=https://example.test/live")
+	if a.addModalOpen {
+		t.Fatal("misspelled action opened the subscription form")
+	}
+}
+
+func focusWave3Input(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	if err := tt.Click(label); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 24 && !tt.Focused(label); i++ {
+		tt.Key(0, ui.KeyTab)
+	}
+	if !tt.Focused(label) {
+		t.Fatalf("could not focus input %q", label)
+	}
+}
