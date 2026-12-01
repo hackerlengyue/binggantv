@@ -133,8 +133,11 @@ func TestHTTPProbe(t *testing.T) {
 		{"WebM", "text/plain", 200, "\x1a\x45\xdf\xa3\x01", false},
 		{"video MIME", "video/mp4; charset=utf-8", 200, "sample bytes", false},
 		{"audio MIME", "audio/aac", 200, "sample bytes", false},
-		{"HLS MIME", "application/vnd.apple.mpegurl", 200, "sample bytes", false},
-		{"alternate HLS MIME", "application/x-mpegurl", 200, "sample bytes", false},
+		{"HLS MIME", "application/vnd.apple.mpegurl", 200, "#EXTM3U\n#EXT-X-VERSION:3\n", false},
+		{"mislabeled playlist MIME", "application/x-mpegurl", 200, "sample bytes", true},
+		{"M3U subscription", "audio/x-mpegurl", 200, "#EXTM3U\n#EXTINF:-1,News #EXT-X-KEY\nhttps://example.test/news\n", true},
+		{"raw MP3", "application/octet-stream", 200, "\xff\xfb\x90\x64", false},
+		{"invalid MP3 header", "application/octet-stream", 200, "\xff\xfb\xfc\x64", true},
 		{"binary TS MIME", "application/octet-stream", 200, string(ts), false},
 		{"JSON with binary MIME", "application/octet-stream", 200, `{"error":"channel offline"}`, true},
 		{"arbitrary binary MIME", "application/octet-stream", 200, "\x01\x02\x03", true},
@@ -173,7 +176,7 @@ func TestHTTPProbe(t *testing.T) {
 			time.Sleep(25 * time.Millisecond)
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.WriteHeader(http.StatusOK)
-			fmt.Fprint(w, "#EXTM3U\n#EXTINF:4,\nseg.ts\n")
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n")
 		}))
 		defer server.Close()
 		meta, err := HTTPProbe(t.Context(), server.Client(), server.URL, "fallback", nil)
@@ -197,7 +200,7 @@ func TestHTTPProbeStopsOnMediaAndClosesBody(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(closed)
 		w.Header().Set("Content-Type", "text/plain")
-		fmt.Fprint(w, "#EXTM3U\n")
+		fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))
@@ -401,7 +404,7 @@ func TestRunConcurrentProgress(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprintln(w, "#EXTM3U")
+		fmt.Fprintln(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4")
 	}))
 	defer server.Close()
 	var events []Progress
@@ -463,7 +466,7 @@ func TestRunCancellationPreservesPartialResults(t *testing.T) {
 			<-r.Context().Done()
 			return
 		}
-		fmt.Fprintln(w, "#EXTM3U")
+		fmt.Fprintln(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4")
 	}))
 	defer server.Close()
 	var final Progress
@@ -638,7 +641,7 @@ func TestRunResolvesHeaderUserAgentOnceForAllCandidates(t *testing.T) {
 		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			agents <- r.UserAgent()
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = fmt.Fprint(w, "#EXTM3U\n#EXTINF:1,\nsegment.ts\n")
+			_, _ = fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:1,\nsegment.ts\n")
 		}))
 		defer origin.Close()
 		cfg.Mode = ModeHTTP
@@ -674,7 +677,7 @@ func TestProbeHLSMarkerAtReadBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		tail  string
 		valid bool
-	}{{"UNKNOWN", false}, {"\n#EXTINF:1,", true}, {"", true}} {
+	}{{"UNKNOWN", false}, {"\n#EXTINF:1,", false}, {"\n#EXT-X-ENDLIST", true}, {"", false}} {
 		reader := io.MultiReader(strings.NewReader("#EXTM3U"), strings.NewReader(tc.tail))
 		err := checkHTTPMedia(reader, "application/octet-stream")
 		if (err == nil) != tc.valid {
@@ -695,5 +698,24 @@ func TestProxyProbeRetryHTTPStatus(t *testing.T) {
 		if err == nil || len(calls()) != test.calls {
 			t.Fatalf("HTTP %s: want %d calls and a failure", test.code, test.calls)
 		}
+	}
+}
+
+func TestEnhancedProbeSupportsSRTAndMMST(t *testing.T) {
+	for _, target := range []string{"srt://example.test:9000", "mmst://example.test/radio"} {
+		if got, err := validateStreamURL(target, ModeEnhanced); got == nil || err != nil {
+			t.Errorf("enhanced scan of %s: %v", target, err)
+		}
+		if _, err := validateStreamURL(target, ModeHTTP); err == nil {
+			t.Errorf("HTTP scan accepted %s", target)
+		}
+	}
+}
+
+func TestMediaMetadataExcludesAudioCoverArt(t *testing.T) {
+	data := []byte(`{"streams":[{"codec_type":"video","codec_name":"mjpeg","width":1920,"height":1080,"disposition":{"attached_pic":1}},{"codec_type":"audio","codec_name":"mp3","channels":2}]}`)
+	meta, err := parseMediaMetadata(ProbeMetadata{}, data)
+	if err != nil || meta.Codec != "mp3" || meta.DPI != "" || meta.Width != 0 || meta.Height != 0 || meta.AudioLayout != "2 channels" {
+		t.Fatalf("audio metadata = %+v, %v", meta, err)
 	}
 }

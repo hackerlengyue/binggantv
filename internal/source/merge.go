@@ -469,15 +469,27 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 		}
 
 		for _, rawCh := range src.Channels {
-			if !isPlayableMergeRoute(rawCh) {
-				continue
+			existingSubs := rawCh.SubChannels()
+			ch := rawCh.Clone()
+			if !isPlayableMergeRoute(ch) {
+				i := slices.IndexFunc(existingSubs, isPlayableMergeRoute)
+				if i < 0 {
+					continue
+				}
+				ch = existingSubs[i]
+				existingSubs = slices.Delete(existingSubs, i, i+1)
+				for _, key := range []string{model.KeyName, model.KeyGroupTitle, model.KeyTvgID, model.KeyTvgName, model.KeyTvgLogo} {
+					if strings.TrimSpace(ch[key]) == "" && rawCh[key] != "" {
+						ch[key] = rawCh[key]
+					}
+				}
 			}
-			ch := snapshot(rawCh.Clone())
+			ch = snapshot(ch)
 			normName := normalizeMergeName(ch.Name())
 			if idx, exists := indexByName[normName]; exists {
 				entry := &entries[idx]
 				appendRoute(entry, ch)
-				for _, sub := range rawCh.SubChannels() {
+				for _, sub := range existingSubs {
 					if isPlayableMergeRoute(sub) {
 						appendRoute(entry, snapshot(sub))
 					}
@@ -486,7 +498,6 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			}
 
 			primary := ch
-			existingSubs := rawCh.SubChannels()
 			delete(primary, model.KeySubChannels)
 			delete(primary, model.KeySubChannelsCount)
 			// A pre-materialization key (legacy Stalker channels carry one scoped to

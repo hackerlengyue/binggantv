@@ -995,7 +995,7 @@ func DetectURL(rawURL string) URLDetection {
 	schemeLower := strings.ToLower(u.Scheme)
 	// Non-HTTP stream protocols are always single channels.
 	switch schemeLower {
-	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp", "mms", "mmsh":
+	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp", "mms", "mmsh", "mmst", "srt":
 		return URLDetection{
 			Kind:  URLKindSingleChannel,
 			Title: guessTitleFromURL(u),

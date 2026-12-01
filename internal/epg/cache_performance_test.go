@@ -132,7 +132,7 @@ func TestDIYPCacheByteBudgetEvictsOldestAndBypassesOversizedSchedules(t *testing
 	newKey := diypScheduleKey{"new", now.Location()}
 
 	for _, key := range []diypScheduleKey{one, two, six} {
-		mgr.storeDIYPSchedule(key, spec, now, programs, 0)
+		mgr.storeDIYPSchedule(key, spec, now, programs, diypLookupVersion{})
 	}
 	if entry := mgr.diyp[two]; entry == nil ||
 		unsafe.StringData(entry.programs[0].Desc) == unsafe.StringData(programs[0].Desc) {
@@ -148,8 +148,8 @@ func TestDIYPCacheByteBudgetEvictsOldestAndBypassesOversizedSchedules(t *testing
 	}
 	got[0].Title = "Edited result"
 	oversized := []Programme{{Desc: strings.Repeat("x", int(mgr.maxDIYPBytes)+1)}}
-	mgr.storeDIYPSchedule(six, spec, now, oversized, 0)
-	mgr.storeDIYPSchedule(newKey, spec, now, oversized, 0)
+	mgr.storeDIYPSchedule(six, spec, now, oversized, diypLookupVersion{})
+	mgr.storeDIYPSchedule(newKey, spec, now, oversized, diypLookupVersion{})
 	if len(mgr.diyp) != 2 || mgr.diypBytes != 2*entryBytes || mgr.diyp[newKey] != nil {
 		t.Fatalf("oversized writes left %d entries and %d bytes", len(mgr.diyp), mgr.diypBytes)
 	}
@@ -160,7 +160,7 @@ func TestDIYPCacheByteBudgetEvictsOldestAndBypassesOversizedSchedules(t *testing
 
 	shorter := []Programme{{Title: "Shorter"}}
 	shorterBytes := estimateDIYPBytes("six", diypSpecKey(spec), shorter, nil)
-	mgr.storeDIYPSchedule(six, spec, now, shorter, 0)
+	mgr.storeDIYPSchedule(six, spec, now, shorter, diypLookupVersion{})
 	if mgr.diypBytes != entryBytes+shorterBytes {
 		t.Fatalf("replacement left %d bytes, want %d", mgr.diypBytes, entryBytes+shorterBytes)
 	}

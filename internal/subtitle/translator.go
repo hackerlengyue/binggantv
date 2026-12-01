@@ -175,13 +175,17 @@ func (e *TranslationRequestError) Unwrap() error {
 	return e.Err
 }
 
+const deepLQuotaExceededStatus = 456
+
+var errLLMTruncated = errors.New("LLM translation was truncated")
+
 // translationStatusErrorCode maps an HTTP status onto APTV's error branches so
 // callers can react to auth, quota, and rate-limit failures separately.
 func translationStatusErrorCode(status int) TranslationErrorCode {
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return TransErrAuthFailed
-	case http.StatusPaymentRequired:
+	case http.StatusPaymentRequired, deepLQuotaExceededStatus:
 		return TransErrQuotaExceeded
 	case http.StatusTooManyRequests:
 		return TransErrRateLimited
@@ -268,13 +272,16 @@ const (
 // breakerTripsOn reports whether err is a provider rejection that should open
 // the circuit breaker.
 func breakerTripsOn(err error) bool {
-	code, ok := providerStatusCode(err)
-	if !ok {
-		return false
-	}
-	switch code {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
-		return true
+	var reqErr *TranslationRequestError
+	if errors.As(err, &reqErr) {
+		switch translationStatusErrorCode(reqErr.StatusCode) {
+		case TransErrAuthFailed, TransErrQuotaExceeded, TransErrRateLimited:
+			return true
+		}
+		switch reqErr.Code {
+		case TransErrAuthFailed, TransErrQuotaExceeded, TransErrRateLimited:
+			return true
+		}
 	}
 	return false
 }
@@ -551,7 +558,7 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 		delete(t.inFlight, key)
 		if call.err == nil {
 			t.cacheTranslationLocked(key, call.result)
-		} else if ctx.Err() == nil {
+		} else if ctx.Err() == nil && !errors.Is(call.err, errLLMTruncated) {
 			now := time.Now()
 			if len(t.failureCache) >= maxCacheEntries {
 				for key, failed := range t.failureCache {

@@ -458,7 +458,7 @@ var (
 	// sniffStreamSchemes are the schemes a TXT channel line may point at.
 	sniffStreamSchemes = [...]string{
 		"http://", "https://", "rtsp://", "rtsps://", "rtmp://", "rtmps://",
-		"rtp://", "udp://", "mms://", "mmsh://",
+		"rtp://", "udp://", "mms://", "mmsh://", "mmst://", "srt://",
 	}
 )
 
@@ -613,15 +613,23 @@ func hasHLSDirective(upper string) bool {
 		} else {
 			upper = ""
 		}
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "#EXT-X-") {
-			continue
+		if IsHLSDirective(line) {
+			return true
 		}
-		name, _, _ := strings.Cut(line, ":")
-		for _, marker := range hlsSingleStreamMarkers {
-			if name == marker {
-				return true
-			}
+	}
+	return false
+}
+
+// IsHLSDirective reports whether a playlist line contains a recognized HLS tag.
+func IsHLSDirective(line string) bool {
+	line = strings.TrimSpace(line)
+	name, _, _ := strings.Cut(line, ":")
+	if len(name) < len("#EXT-X-") || !strings.EqualFold(name[:len("#EXT-X-")], "#EXT-X-") {
+		return false
+	}
+	for _, marker := range hlsSingleStreamMarkers {
+		if strings.EqualFold(name, marker) {
+			return true
 		}
 	}
 	return false

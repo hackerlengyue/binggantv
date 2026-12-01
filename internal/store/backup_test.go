@@ -1457,3 +1457,105 @@ func TestBackupRestoreKeepsNewestLegacyHistorySnapshot(t *testing.T) {
 		t.Fatalf("restored history = %v, err = %v", items, err)
 	}
 }
+
+func TestBackupRoundTripLargeAlternateRoutes(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	ch := model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	routes := make([]model.Channel, 8192)
+	for i := range routes {
+		routes[i] = model.Channel{model.KeyURL: "https://example.test/alternate", model.KeyName: strings.Repeat("a", 140)}
+	}
+	ch.SetSubChannels(routes)
+	cfg := &model.Config{ID: "large-routes", Title: "Large routes", Type: model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u", Channels: []model.Channel{ch}}
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.UpdateConfigLastPlay(cfg.ID, ch); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range []model.Channel{got.Channels[0], got.LastPlay} {
+		if count := len(snapshot.SubChannels()); count != len(routes) {
+			t.Fatalf("restored %d routes, want %d", count, len(routes))
+		}
+	}
+
+	cfg.Channels[0].SetSubChannels(append(routes, routes[0]))
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.ExportBackup(); err == nil || !strings.Contains(err.Error(), "备用线路数量超过上限") {
+		t.Fatalf("export beyond route limit = %v", err)
+	}
+}
+
+func TestBackupPlaybackProgressRespectsMergeTimestamp(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	incoming := model.PlaybackProgress{ID: "net:https://example.test/movie", Kind: "network",
+		PositionSec: 20, DurationSec: 300, UpdatedAt: time.Unix(1_700_000_000, 0)}
+	if err := src.SavePlaybackProgress(incoming); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mode   BackupRestoreMode
+		offset time.Duration
+		want   float64
+	}{
+		{"newer local", BackupRestoreMerge, time.Second, 90},
+		{"equal timestamp", BackupRestoreMerge, 0, 90},
+		{"newer backup", BackupRestoreMerge, -time.Second, 20},
+		{"replace", BackupRestoreReplace, time.Second, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			local := incoming
+			local.PositionSec = 90
+			local.UpdatedAt = local.UpdatedAt.Add(tc.offset)
+			if err := dst.SavePlaybackProgress(local); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dst.ImportBackup(raw, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			got, ok, err := dst.GetPlaybackProgress(incoming.ID)
+			if err != nil || !ok || got.PositionSec != tc.want {
+				t.Fatalf("progress = %+v, present = %t, error = %v, want position %v", got, ok, err, tc.want)
+			}
+		})
+	}
+}

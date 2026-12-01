@@ -302,12 +302,12 @@ func TestDIYPFreshnessRequiresProgrammesInRequestedDay(t *testing.T) {
 	today := civilDayStart(now, time.UTC)
 	providerDay := addCivilDays(today, -1)
 	key := diypCacheKey(spec, ch.TvgName(), providerDay)
-	mgr.storeDIYPSchedule(key, spec, providerDay, []Programme{{Start: providerDay, Stop: providerDay.Add(time.Hour)}}, 0)
+	mgr.storeDIYPSchedule(key, spec, providerDay, []Programme{{Start: providerDay, Stop: providerDay.Add(time.Hour)}}, diypLookupVersion{})
 	if mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, today, now, time.Hour) {
 		t.Error("an out-of-day schedule suppressed a channel refresh")
 	}
 	key = diypCacheKey(spec, ch.Name(), providerDay)
-	mgr.storeDIYPSchedule(key, spec, providerDay, []Programme{{Start: today.Add(-time.Hour), Stop: today}}, 0)
+	mgr.storeDIYPSchedule(key, spec, providerDay, []Programme{{Start: today.Add(-time.Hour), Stop: today}}, diypLookupVersion{})
 	if !mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, today, now, time.Hour) {
 		t.Error("a shifted schedule covering the requested day was reported stale")
 	}
@@ -384,6 +384,7 @@ func TestXMLTVMatchPriority(t *testing.T) {
 		{model.Channel{model.KeyTvgID: " BY-ID ", model.KeyTvgName: "CCTV5+"}, "ID", "tvg-id", "BY-ID"},
 		{model.Channel{model.KeyTvgID: "empty-id", model.KeyTvgName: "CCTV5+"}, "Exact", "tvg-name", "CCTV5+"},
 		{model.Channel{model.KeyTvgName: "ＣＣＴＶ５＋", model.KeyName: "by-id"}, "Normalized", "tvg-name", "ＣＣＴＶ５＋"},
+		{model.Channel{model.KeyTvgName: "CCTV5+ FHD", model.KeyName: "CCTV5+"}, "Exact", "name", "CCTV5+"},
 		{model.Channel{model.KeyName: "Undeclared"}, "Undeclared", "name", "Undeclared"},
 	}
 	for _, test := range tests {
@@ -745,5 +746,104 @@ func TestXMLTVRecoveryMatchesStrictTitleLimit(t *testing.T) {
 		if items[0].Title != prefix {
 			t.Fatalf("recovered title has %d bytes, want %d", len(items[0].Title), len(prefix))
 		}
+	}
+}
+
+func TestExpiredProviderScheduleFallsThroughToCurrentGuide(t *testing.T) {
+	now := time.Date(2026, 1, 1, 4, 30, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/diyp":
+			fmt.Fprint(w, `{"epg_data":[{"start":"00:00","end":"02:00","title":"Expired DIYP"}]}`)
+		case "/player_api.php":
+			fmt.Fprint(w, `{"epg_listings":[{"title":"Expired Xtream","start":"2026-01-01T00:00:00Z","end":"2026-01-01T02:00:00Z"}]}`)
+		case "/guide.xml":
+			fmt.Fprint(w, xmlGuide)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ch := model.Channel{model.KeyName: "News", model.KeyTvgID: "station-5", model.KeyStreamID: "42"}
+	for _, provider := range []SourceSpec{
+		{Kind: formatDIYP, URL: server.URL + "/diyp"},
+		{Kind: formatXtream, URL: server.URL, Username: "user", Password: "password"},
+	} {
+		t.Run(provider.Kind, func(t *testing.T) {
+			m := NewManager("", time.Hour)
+			result := m.Lookup(t.Context(), server.Client(), ch,
+				[]SourceSpec{provider, {URL: server.URL + "/guide.xml"}}, now)
+			if !result.Attempts[0].Success || result.Current == nil || result.Current.Title != "News & Sports" || result.SourceURL != server.URL+"/guide.xml" {
+				t.Fatalf("lookup with expired first provider = %+v", result)
+			}
+			only := m.Lookup(t.Context(), server.Client(), ch, []SourceSpec{provider}, now)
+			if len(only.Programs) != 1 || only.Current != nil || only.SourceURL != provider.URL || only.UsedDIYP != (provider.Kind == formatDIYP) {
+				t.Fatalf("lookup with expired provider alone = %+v", only)
+			}
+		})
+	}
+}
+
+func TestXMLLookingDIYPForceRefreshKeepsNewestScheduleOffline(t *testing.T) {
+	oldStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOld) }) }
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		title := "Fresh"
+		if r.URL.Query().Get("ch") == "News" && r.Header.Get("X-Test-Old-Lookup") != "" {
+			close(oldStarted)
+			select {
+			case <-releaseOld:
+			case <-r.Context().Done():
+				return
+			}
+			title = "Old"
+		}
+		fmt.Fprintf(w, `{"epg_data":[{"start":"00:00","end":"23:00","title":%q}]}`, title)
+	}))
+	defer server.Close()
+	defer release()
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	ch := model.Channel{model.KeyName: "News"}
+	spec := SourceSpec{URL: server.URL + "/guide.xml"}
+	force := spec
+	force.ForceRefresh = true
+	m := NewManager("", time.Hour)
+	oldClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		req = req.Clone(req.Context())
+		req.Header.Set("X-Test-Old-Lookup", "1")
+		return http.DefaultTransport.RoundTrip(req)
+	})}
+	oldDone := make(chan LookupResult, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() { oldDone <- m.Lookup(ctx, oldClient, ch, []SourceSpec{spec}, now) }()
+	select {
+	case <-oldStarted:
+	case <-ctx.Done():
+		t.Fatal("old lookup never reached DIYP")
+	}
+	freshResult := m.Lookup(ctx, server.Client(), ch, []SourceSpec{force}, now)
+	if freshResult.Current == nil || freshResult.Current.Title != "Fresh" {
+		t.Fatalf("forced lookup = %+v", freshResult)
+	}
+	release()
+	if old := <-oldDone; old.Current == nil || old.Current.Title != "Old" {
+		t.Fatalf("older lookup = %+v", old)
+	}
+	if cached := m.Lookup(ctx, server.Client(), ch, []SourceSpec{spec}, now); cached.Current == nil || cached.Current.Title != "Fresh" {
+		t.Errorf("older lookup overwrote the refreshed schedule: %+v", cached)
+	}
+	requests := calls.Load()
+	offlineClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Error("warm DIYP lookup attempted network access")
+		return nil, errors.New("offline")
+	})}
+	offline := m.Lookup(ctx, offlineClient, ch, []SourceSpec{spec}, now)
+	if !offline.UsedDIYP || offline.Current == nil || offline.Current.Title != "Fresh" || requests != calls.Load() {
+		t.Fatalf("offline lookup = %+v", offline)
 	}
 }

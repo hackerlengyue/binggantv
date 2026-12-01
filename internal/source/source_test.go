@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -956,8 +960,8 @@ func TestStalkerPaginationCountsEachFilteredIDOnce(t *testing.T) {
 	}
 }
 
-func TestDetectMMSStreams(t *testing.T) {
-	for _, raw := range []string{"mms://media.example/radio", "mmsh://media.example/live/a/b/station"} {
+func TestDetectMMSAndSRTStreams(t *testing.T) {
+	for _, raw := range []string{"mms://media.example/radio", "mmsh://media.example/live/a/b/station", "mmst://media.example/radio", "srt://media.example:9000"} {
 		if got := DetectURL(raw); got.Kind != URLKindSingleChannel {
 			t.Errorf("%s detected as %s", raw, got.Kind)
 		}
@@ -1004,7 +1008,7 @@ func TestStalkerStopsOnRepeatedFilteredPage(t *testing.T) {
 			switch q.Get("p") {
 			case "1":
 				io.WriteString(w, `{"js":{"data":[{"id":"1","cmd":"first"}]}}`)
-			case "2", "4", "6", "7":
+			case "2", "4", "6", "7", "8":
 				io.WriteString(w, `{"js":{"data":[{"id":"2"}]}}`)
 			case "5":
 				io.WriteString(w, `{"js":{"data":[{"id":"4","cmd":"fourth"}]}}`)
@@ -1021,7 +1025,9 @@ func TestStalkerStopsOnRepeatedFilteredPage(t *testing.T) {
 	client := &StalkerClient{PortalURL: server.URL, MAC: "00:1A:79:11:22:33", Client: server.Client()}
 	client.SeedSession(server.URL+"/portal.php", "session")
 	got, err := client.FetchLive(t.Context())
-	if err != nil || len(got.Channels) != 3 || got.Channels[2][model.KeyStreamID] != "4" {
+	var sourceErr *model.SourceError
+	if got != nil || !errors.As(err, &sourceErr) || sourceErr.Kind != model.ErrKindInvalidContent ||
+		!strings.Contains(sourceErr.Detail, "收到 4，预期 7") {
 		t.Fatalf("catalog = %v, err = %v", got, err)
 	}
 }
@@ -1039,5 +1045,113 @@ func TestProxyJarReusesExpiredOriginCapacity(t *testing.T) {
 	jar.SetCookies(newOrigin, []*http.Cookie{token})
 	if got := jar.Cookies(newOrigin); len(got) != 1 || got[0].Value != token.Value {
 		t.Fatalf("fresh origin cookies = %v", got)
+	}
+}
+
+func TestStalkerProfileFirstAfterUnauthorizedHandshakeAndRepeatedPages(t *testing.T) {
+	var incomplete atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("action") {
+		case "handshake":
+			if r.Header.Get("Authorization") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer profile-token" || q.Get("token") != "profile-token" {
+				t.Errorf("follow-up handshake lacks profile token")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			io.WriteString(w, `{"js":{}}`)
+		case "get_profile":
+			if r.Header.Get("Authorization") != "" {
+				t.Errorf("initial profile carried a token")
+			}
+			io.WriteString(w, `{"js":{"token":"profile-token"}}`)
+		case "get_all_channels":
+			io.WriteString(w, `{"js":{"total_items":2,"data":[]}}`)
+		case "get_ordered_list":
+			switch q.Get("p") {
+			case "1", "2":
+				io.WriteString(w, `{"js":{"data":[{"id":"1","cmd":"https://example.test/one"}]}}`)
+			case "3":
+				if incomplete.Load() {
+					io.WriteString(w, `{"js":{"data":[]}}`)
+				} else {
+					io.WriteString(w, `{"js":{"data":[{"id":"2","cmd":"https://example.test/two"}]}}`)
+				}
+			default:
+				t.Errorf("unexpected page %s", q.Get("p"))
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		default:
+			io.WriteString(w, `{"js":[]}`)
+		}
+	}))
+	defer server.Close()
+	cfg := &model.Config{Type: model.ConfigTypeStalker, RemoteURL: server.URL + "/portal.php", Password: "00:1A:79:11:22:33"}
+	if err := RefreshConfig(t.Context(), server.Client(), cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Channels) != 2 || cfg.Channels[1][model.KeyStreamID] != "2" {
+		t.Fatalf("catalog after repeated page = %+v", cfg.Channels)
+	}
+	incomplete.Store(true)
+	var sourceErr *model.SourceError
+	if err := RefreshConfig(t.Context(), server.Client(), cfg, nil); !errors.As(err, &sourceErr) || sourceErr.Kind != model.ErrKindInvalidContent {
+		t.Fatalf("truncated refresh error = %v", err)
+	}
+	if len(cfg.Channels) != 2 || cfg.Channels[1][model.KeyStreamID] != "2" {
+		t.Fatalf("truncated refresh replaced previous catalog: %+v", cfg.Channels)
+	}
+}
+
+func TestMergePromotesRemoteRoutesFromLocalPlaylist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "playlist.m3u")
+	if err := os.WriteFile(path, []byte("#EXTM3U\n#EXTINF:-1,News\nclip.mp4#https://example.test/one#https://example.test/two|User-Agent=Alternate\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ImportLocalFile(path, "Local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := BuildMergeResult([]*model.Config{cfg})
+	if err != nil || len(got.Channels) != 1 {
+		t.Fatalf("merged playlist = %+v, %v", got, err)
+	}
+	primary := got.Channels[0]
+	subs := primary.SubChannels()
+	if primary.URL() != "https://example.test/one" || primary.Name() != "News" || len(subs) != 1 ||
+		subs[0].URL() != "https://example.test/two" || subs[0][model.KeyHTTPUserAgent] != "Alternate" {
+		t.Fatalf("merged primary = %+v, alternates = %+v", primary, subs)
+	}
+}
+
+func TestStalkerOverlappingCatalogPagesStillMakeProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch q.Get("action") {
+		case "get_all_channels":
+			io.WriteString(w, `{"js":{"total_items":4,"data":[{"id":"1","cmd":"one"},{"id":"2","cmd":"two"},{"id":"3","cmd":"three"}]}}`)
+		case "get_ordered_list":
+			switch q.Get("p") {
+			case "1", "2", "3", "4":
+				id := q.Get("p")
+				fmt.Fprintf(w, `{"js":{"data":[{"id":%q,"cmd":%q}]}}`, id, "stream-"+id)
+			default:
+				t.Errorf("unexpected page %s", q.Get("p"))
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		default:
+			io.WriteString(w, `{"js":[]}`)
+		}
+	}))
+	defer server.Close()
+	client := &StalkerClient{PortalURL: server.URL, MAC: "00:1A:79:11:22:33", Client: server.Client()}
+	client.SeedSession(server.URL+"/portal.php", "session")
+	result, err := client.FetchLive(t.Context())
+	if err != nil || len(result.Channels) != 4 || result.Channels[3][model.KeyStreamID] != "4" {
+		t.Fatalf("overlapping catalog = %+v, %v", result, err)
 	}
 }

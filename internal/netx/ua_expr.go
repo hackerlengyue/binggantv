@@ -3,6 +3,7 @@ package netx
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math/rand/v2"
 	"strconv"
 	"strings"
@@ -759,19 +760,20 @@ func EvaluateUAExpr(expr string, rng *rand.Rand, maxLen int) (string, error) {
 type UASession struct {
 	mu       sync.Mutex
 	resolved map[string]string
-	rng      *rand.Rand
+	seed     maphash.Seed
 }
 
 // maxUASessionResolved bounds the per-session resolution cache so a long-running session fed
 // many distinct expressions (e.g. a malicious subscription rotating UA strings) cannot grow
-// the map without limit. When the cap is reached the cache resets cleanly before re-inserting.
+// the map without limit. Once full, new expressions use the same seeded
+// resolution without being retained.
 const maxUASessionResolved = 1024
 
 // NewUASession returns a new User-Agent resolution session.
 func NewUASession() *UASession {
 	return &UASession{
 		resolved: make(map[string]string),
-		rng:      rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+		seed:     maphash.MakeSeed(),
 	}
 }
 
@@ -787,15 +789,19 @@ func (s *UASession) Resolve(raw string) string {
 	if cached, ok := s.resolved[trimmed]; ok {
 		return cached
 	}
-	val, err := EvaluateUAExpr(trimmed, s.rng, DefaultMaxUAOutputLen)
+	if s.resolved == nil {
+		s.resolved = make(map[string]string)
+		s.seed = maphash.MakeSeed()
+	}
+	hash := maphash.String(s.seed, trimmed)
+	val, err := EvaluateUAExpr(trimmed, rand.New(rand.NewPCG(hash, 0)), DefaultMaxUAOutputLen)
 	if err != nil {
 		// Fall back to raw text on invalid user-typed UA so requests are never silently emptied.
 		return trimmed
 	}
-	if len(s.resolved) >= maxUASessionResolved {
-		clear(s.resolved)
+	if len(s.resolved) < maxUASessionResolved {
+		s.resolved[trimmed] = val
 	}
-	s.resolved[trimmed] = val
 	return val
 }
 
@@ -817,5 +823,6 @@ func ValidateUAExpr(raw string) error {
 func (s *UASession) Reset() {
 	s.mu.Lock()
 	clear(s.resolved)
+	s.seed = maphash.MakeSeed()
 	s.mu.Unlock()
 }

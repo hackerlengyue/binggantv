@@ -110,7 +110,7 @@ func validateStreamURL(rawURL string, mode Mode) (*url.URL, error) {
 	switch strings.ToLower(streamURL.Scheme) {
 	case "http", "https":
 		return streamURL, nil
-	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp":
+	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp", "srt", "mmst":
 		if mode == ModeEnhanced {
 			return streamURL, nil
 		}
@@ -240,15 +240,20 @@ var httpProbeSamplePool = sync.Pool{
 
 func checkHTTPMedia(body io.Reader, contentType string) error {
 	mediaType := netx.HTTPMediaType(contentType)
-	if netx.IsHTMLMediaType(mediaType) {
+	if netx.IsHTMLMediaType(mediaType) || mediaType == "audio/x-scpls" || mediaType == "application/pls+xml" {
 		return errUnsupportedContent
 	}
-	mediaTypeMatches := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/") ||
-		mediaType == "application/vnd.apple.mpegurl" || mediaType == "application/x-mpegurl"
+	mediaTypeMatches := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/")
+	switch mediaType {
+	case "audio/mpegurl", "audio/x-mpegurl":
+		mediaTypeMatches = false
+	}
 
 	const bom = "\xef\xbb\xbf"
 	sample := httpProbeSamplePool.Get().(*[maxHTTPProbeBytes]byte)
 	defer httpProbeSamplePool.Put(sample)
+	playlist := false
+	var playlistLineStart, playlistScanned int
 	for size := 0; size < len(sample); {
 		n, readErr := body.Read(sample[size:])
 		size += n
@@ -262,10 +267,38 @@ func checkHTTPMedia(body io.Reader, contentType string) error {
 			return fmt.Errorf("reading HTTP media sample: %w", readErr)
 		}
 		last := readErr != nil || size == len(sample)
+		if !playlist && netx.HasExtendedM3UHeader(prefix, last) {
+			playlist = true
+			playlistLineStart = len(data[:min(size, 512)]) - len(prefix)
+			playlistScanned = playlistLineStart
+		}
+		if playlist {
+			// Inspect each directive once, including when it spans two reads.
+			for playlistScanned < size {
+				end := bytes.IndexAny(data[playlistScanned:], "\r\n")
+				if end < 0 {
+					playlistScanned = size
+					break
+				}
+				end += playlistScanned
+				if source.IsHLSDirective(string(data[playlistLineStart:end])) {
+					return nil
+				}
+				playlistLineStart, playlistScanned = end+1, end+1
+			}
+			if last {
+				if source.IsHLSDirective(string(data[playlistLineStart:])) {
+					return nil
+				}
+				return errUnsupportedContent
+			}
+			continue
+		}
 		// Wait for more bytes if the body could start with a split BOM, HTML/XML tag, or JSON.
 		uncertainPrefix := len(prefix) == 0 || prefix[0] == '<' || prefix[0] == '{' || prefix[0] == '[' ||
-			(len(prefix) < len(bom) && bytes.HasPrefix([]byte(bom), prefix))
-		if looksLikeMedia(data, prefix, last) ||
+			(len(prefix) < len(bom) && bytes.HasPrefix([]byte(bom), prefix)) ||
+			bytes.HasPrefix([]byte("#EXTM3U"), prefix)
+		if looksLikeMedia(data, last) ||
 			(mediaTypeMatches && len(prefix) > 0 && (!uncertainPrefix || last)) {
 			return nil
 		}
@@ -292,9 +325,8 @@ func isJSONText(prefix []byte) bool {
 	return true
 }
 
-func looksLikeMedia(data, prefix []byte, last bool) bool {
-	if netx.HasExtendedM3UHeader(prefix, last) ||
-		isFLVHeader(data) ||
+func looksLikeMedia(data []byte, last bool) bool {
+	if isFLVHeader(data) ||
 		bytes.HasPrefix(data, []byte("\x1a\x45\xdf\xa3")) || // EBML (MKV/WebM)
 		(len(data) >= 5 && bytes.HasPrefix(data, []byte("OggS")) && data[4] == 0x00) ||
 		(len(data) >= 5 && bytes.HasPrefix(data, []byte("fLaC")) && (data[4]&0x7f) <= 6) ||
@@ -304,6 +336,7 @@ func looksLikeMedia(data, prefix []byte, last bool) bool {
 		bytes.HasPrefix(data, []byte("\x00\x00\x01\xb3")) || // MPEG video
 		isISOBMFFHeader(data) ||
 		isRIFFMediaHeader(data) ||
+		isMP3FrameHeader(data) ||
 		(len(data) >= 7 && data[0] == 0xff && (data[1]&0xf6) == 0xf0 && ((data[2]&0x3c)>>2) < 13) { // AAC ADTS
 		return true
 	}
@@ -317,6 +350,12 @@ func looksLikeMedia(data, prefix []byte, last bool) bool {
 	// adaptation_field_control (01/10/11) and non-text binary content (never plain "G").
 	return last && len(data) >= 4 && len(data) <= 204 && data[0] == 0x47 && (data[3]&0x30) != 0 &&
 		http.DetectContentType(data) == "application/octet-stream"
+}
+
+func isMP3FrameHeader(data []byte) bool {
+	return len(data) >= 4 && data[0] == 0xff && data[1]&0xe0 == 0xe0 &&
+		data[1]&0x18 != 0x08 && data[1]&0x06 == 0x02 && // Valid version, Layer III.
+		data[2]&0xf0 != 0xf0 && data[2]&0x0c != 0x0c && data[3]&0x03 != 0x02
 }
 
 func isFLVHeader(data []byte) bool {
@@ -618,7 +657,7 @@ func parseMediaMetadata(meta ProbeMetadata, data []byte) (ProbeMetadata, error) 
 	for _, stream := range ojson.ParseBytes(data).Get("streams").Array() {
 		switch stream.Get("codec_type").String() {
 		case "video":
-			if !video.Exists() || (video.Get("disposition.attached_pic").Int() != 0 && stream.Get("disposition.attached_pic").Int() == 0) {
+			if !video.Exists() && stream.Get("disposition.attached_pic").Int() == 0 {
 				video = stream
 			}
 		case "audio":

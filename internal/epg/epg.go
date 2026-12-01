@@ -328,6 +328,7 @@ func ProgrammeCivilDays(start, stop time.Time, loc *time.Location) iter.Seq[time
 }
 
 func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now time.Time, day lookupDay) LookupResult {
+	version := m.beginDIYPLookup()
 	result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
 	today := civilDayStart(now, now.Location())
 	for i, spec := range sources {
@@ -340,7 +341,7 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		attempt := &result.Attempts[i]
 		attempt.Attempted = true
 		started := time.Now()
-		programs, err := m.lookupSource(ctx, client, ch, spec, now, day, attempt)
+		programs, err := m.lookupSource(ctx, client, ch, spec, now, day, attempt, version)
 		attempt.Duration = time.Since(started)
 		var shiftedAcrossZero bool
 		if err == nil {
@@ -375,11 +376,12 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		} else {
 			current, next = FindNowNextSorted(programs, now)
 		}
-		if !day.explicit && current == nil && next == nil && !hasProgrammeOnDay(programs, today) &&
-			(result.Programs != nil || (!attempt.IsDIYP && attempt.MatchField != model.KeyStreamID)) {
-			// Keep the first expired XMLTV match in case no later source can
+		if !day.explicit && current == nil && next == nil &&
+			(attempt.IsDIYP || attempt.MatchField == model.KeyStreamID || !hasProgrammeOnDay(programs, today)) {
+			// Keep the first expired match in case no later source can
 			// supply a programme today or an upcoming programme.
 			if result.Programs == nil {
+				result.UsedDIYP = attempt.IsDIYP
 				result.Programs = programs
 				result.SourceURL = attempt.SourceURL
 				result.MatchField, result.MatchValue = attempt.MatchField, attempt.MatchValue
@@ -397,7 +399,7 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 	return result
 }
 
-func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult) ([]Programme, error) {
+func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult, version diypLookupVersion) ([]Programme, error) {
 	if spec.ClientErr != nil {
 		return nil, spec.ClientErr
 	}
@@ -414,9 +416,20 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 	}
 	switch kind {
 	case formatXMLTV:
+		var diypErr error
+		if !spec.ForceRefresh && m.hasDetectedDIYP(spec) {
+			programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt, version)
+			if err == nil {
+				return programs, nil
+			}
+			diypErr = err
+		}
 		entry, cached, err := m.loadGuide(ctx, client, spec)
 		if errors.Is(err, errDIYPResponse) {
-			return m.lookupDIYP(ctx, client, ch, spec, now, day, attempt)
+			if diypErr != nil {
+				return nil, diypErr
+			}
+			return m.lookupDIYP(ctx, client, ch, spec, now, day, attempt, version)
 		}
 		attempt.FromCache = cached
 		if err != nil {
@@ -443,7 +456,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 				return matched, nil
 			}
 		}
-		programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt)
+		programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt, version)
 		if err != nil && (errors.Is(err, errXMLTVResponse) || errors.Is(err, errMissingDIYPChannelName) || strings.TrimSpace(spec.Kind) == "") {
 			entry, cached, xmlErr := m.loadGuide(ctx, client, spec)
 			if xmlErr == nil {
@@ -496,7 +509,7 @@ func inferredFormat(endpoint string) string {
 // lookupDIYP queries the DIYP endpoint for the lookup's civil day (now for a
 // normal lookup, the requested day for a catch-up lookup), caching each parsed
 // schedule per (URL, channel, date).
-func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult) ([]Programme, error) {
+func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult, version diypLookupVersion) ([]Programme, error) {
 	candidates := diypChannelNames(ch)
 	if len(candidates) == 0 {
 		return nil, errMissingDIYPChannelName
@@ -510,13 +523,12 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 	last := addCivilDays(requestedDay, 1).Add(-shift).Add(-time.Nanosecond)
 	firstDate := civilDayStart(threshold, threshold.Location())
 	lastDate := civilDayStart(last, last.Location())
-	gen := m.currentCacheGen()
 	var failures []error
 	for _, candidate := range candidates {
 		attempt.MatchField, attempt.MatchValue = candidate.field, candidate.value
 		var programs []Programme
 		for date := firstDate; !date.After(lastDate); date = addCivilDays(date, 1) {
-			schedule, err := m.fetchDIYPForDate(ctx, client, spec, candidate.value, date, gen)
+			schedule, err := m.fetchDIYPForDate(ctx, client, spec, candidate.value, date, version)
 			if errors.Is(err, errXMLTVResponse) {
 				return nil, err
 			}
@@ -525,7 +537,7 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 			}
 			programs = append(programs, schedule...)
 			if err == nil && date.Equal(firstDate) && (len(schedule) == 0 || schedule[0].Start.After(threshold)) && ctx.Err() == nil {
-				previous, _ := m.fetchDIYPForDate(ctx, client, spec, candidate.value, addCivilDays(date, -1), gen)
+				previous, _ := m.fetchDIYPForDate(ctx, client, spec, candidate.value, addCivilDays(date, -1), version)
 				for i, p := range previous {
 					// Only bring in an overnight programme that reaches the
 					// requested interval. Keep today's schedule first on ties.
@@ -608,7 +620,7 @@ func diypChannelNames(ch model.Channel) []diypChannelName {
 // fetchDIYPForDate returns one channel's DIYP schedule for date, answering from
 // the bounded in-memory cache when the (URL, transport, channel, date) entry is
 // fresh and still belongs to this lookup's proxy route.
-func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spec SourceSpec, channelName string, date time.Time, gen uint64) ([]Programme, error) {
+func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spec SourceSpec, channelName string, date time.Time, version diypLookupVersion) ([]Programme, error) {
 	key := diypCacheKey(spec, channelName, date)
 	if !spec.ForceRefresh {
 		if programs, ok := m.cachedDIYPSchedule(spec, key, time.Now()); ok {
@@ -623,16 +635,9 @@ func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spe
 	// permits. Use the lookup's original generation across all its date requests
 	// so a cache clear also covers secondary requests from the same lookup.
 	if spec.CacheValid == nil || spec.CacheValid() {
-		m.storeDIYPSchedule(key, spec, date, programs, gen)
+		m.storeDIYPSchedule(key, spec, date, programs, version)
 	}
 	return programs, nil
-}
-
-// currentCacheGen snapshots the DIYP cache generation under mu.
-func (m *Manager) currentCacheGen() uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.cacheGen
 }
 
 // programmesOnDay keeps programmes whose [Start, Stop) interval overlaps the
@@ -1159,7 +1164,7 @@ func indexGuide(guide *Guide) *guideEntry {
 	}
 	for _, ch := range guide.Channels {
 		if id := entry.exactIDs[ch.ID]; id != "" {
-			addName(ch.ID, id)
+			add(entry.normalized, NormalizeChannelName(ch.ID), id)
 		}
 	}
 	undeclared := make([]string, 0, len(entry.exactIDs))
@@ -1168,7 +1173,7 @@ func indexGuide(guide *Guide) *guideEntry {
 	}
 	slices.Sort(undeclared)
 	for _, id := range undeclared {
-		addName(id, entry.exactIDs[id])
+		add(entry.normalized, NormalizeChannelName(id), entry.exactIDs[id])
 	}
 	return entry
 }
@@ -1187,10 +1192,19 @@ func (entry *guideEntry) match(ch model.Channel) ([]Programme, string, string) {
 			}
 		}
 	}
-	for _, candidate := range []struct{ field, value string }{
+	candidates := []struct{ field, value string }{
 		{model.KeyTvgName, ch.TvgName()}, {model.KeyName, ch.Name()},
-	} {
-		id := entry.names[foldKey(candidate.value)]
+	}
+	for _, candidate := range candidates {
+		if id := entry.names[foldKey(candidate.value)]; id != "" {
+			return entry.guide.ProgramsByChannel[id], candidate.field, candidate.value
+		}
+	}
+	for _, candidate := range candidates {
+		id := entry.exactIDs[candidate.value]
+		if id == "" {
+			id = entry.foldedIDs[foldKey(candidate.value)]
+		}
 		if id == "" {
 			id = entry.normalized[NormalizeChannelName(candidate.value)]
 		}

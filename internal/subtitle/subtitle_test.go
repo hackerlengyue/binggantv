@@ -1021,3 +1021,56 @@ func TestASRStreamHeaders(t *testing.T) {
 		t.Error("accepted a multiline header value")
 	}
 }
+
+func TestLLMTruncatedTranslationIsRetried(t *testing.T) {
+	var requests atomic.Int32
+	server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			fmt.Fprint(w, `{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}`)
+		} else {
+			fmt.Fprint(w, `{"choices":[{"finish_reason":"stop","message":{"content":"complete"}}]}`)
+		}
+	})
+	tr := NewTranslator(TranslatorConfig{Provider: ProviderLLM, LLMModel: "test-model", LLMAPIKey: "test-provider-credential", EndpointOverride: server.URL})
+	got, err := tr.Translate(t.Context(), "subtitle", nil, MediaContext{})
+	if err == nil || got != "" {
+		t.Fatalf("truncated translate = %q, %v", got, err)
+	}
+	expectTranslation(t, tr, "subtitle", "complete", nil, MediaContext{})
+	expectTranslation(t, tr, "subtitle", "complete", nil, MediaContext{})
+	equal(t, "provider requests", requests.Load(), int32(2))
+}
+
+func TestProviderQuotaRepliesStartCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		config TranslatorConfig
+		status int
+		reply  string
+		code   TranslationErrorCode
+	}{
+		{TranslatorConfig{Provider: ProviderTencent, SourceLang: "en", TencentSecretID: "test-id", TencentSecretKey: "test-provider-credential"},
+			http.StatusOK, `{"Response":{"Error":{"Code":"RequestLimitExceeded"}}}`, TransErrRateLimited},
+		{TranslatorConfig{Provider: ProviderDeepL, DeepLCustom: true, DeepLAuthKey: "test-provider-credential"},
+			456, `{"message":"Quota exceeded"}`, TransErrQuotaExceeded},
+	} {
+		t.Run(string(tc.config.Provider), func(t *testing.T) {
+			var requests atomic.Int32
+			server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.reply)
+			})
+			tc.config.EndpointOverride = server.URL
+			tr := NewTranslator(tc.config)
+			_, err := tr.Translate(t.Context(), "first", nil, MediaContext{})
+			var requestErr *TranslationRequestError
+			if !errors.As(err, &requestErr) || requestErr.Code != tc.code {
+				t.Fatalf("provider error = %v, want code %v", err, tc.code)
+			}
+			if _, err := tr.Translate(t.Context(), "second line", nil, MediaContext{}); !errors.Is(err, ErrTranslationRecentlyFailed) {
+				t.Fatalf("provider did not cool down: %v", err)
+			}
+			equal(t, "provider requests", requests.Load(), int32(1))
+		})
+	}
+}

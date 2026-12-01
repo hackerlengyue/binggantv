@@ -113,7 +113,8 @@ type Manager struct {
 	// it before its request starts and only publishes its parsed schedule if the
 	// generation is still current, so a fetch that was in flight across a clear
 	// cannot repopulate the cache the user just emptied.
-	cacheGen uint64
+	cacheGen   uint64
+	diypLookup uint64
 	// gen is advanced by a full cache clear. keyGen tracks updates and
 	// invalidations per key under mu so an older warmup or normal load cannot
 	// overwrite a newer result. keyGenEpoch is advanced whenever the whole map is
@@ -175,6 +176,33 @@ type diypEntry struct {
 	specKey       string
 	nativeHops    map[string]string
 	retainedBytes int64
+	lookup        uint64
+}
+
+type diypLookupVersion struct {
+	generation uint64
+	order      uint64
+}
+
+func (m *Manager) beginDIYPLookup() diypLookupVersion {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.diypLookup++
+	return diypLookupVersion{generation: m.cacheGen, order: m.diypLookup}
+}
+
+// A cached schedule also records the format detected for this source. It
+// shares the schedule's bounded lifetime and route identity.
+func (m *Manager) hasDetectedDIYP(spec SourceSpec) bool {
+	key := diypSpecKey(spec)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.diyp {
+		if entry.specKey == key {
+			return true
+		}
+	}
+	return false
 }
 
 type diypScheduleKey struct {
@@ -220,7 +248,7 @@ func (m *Manager) cachedDIYPSchedule(spec SourceSpec, key diypScheduleKey, now t
 // bound to spec's transport route so switching proxies can never serve it, and
 // to the cache generation captured before its fetch began so a ClearCache that
 // ran while the fetch was in flight keeps its result out of the cache.
-func (m *Manager) storeDIYPSchedule(key diypScheduleKey, spec SourceSpec, date time.Time, programs []Programme, gen uint64) {
+func (m *Manager) storeDIYPSchedule(key diypScheduleKey, spec SourceSpec, date time.Time, programs []Programme, version diypLookupVersion) {
 	if len(programs) == 0 {
 		return
 	}
@@ -235,11 +263,14 @@ func (m *Manager) storeDIYPSchedule(key diypScheduleKey, spec SourceSpec, date t
 	}
 	entry := &diypEntry{
 		programs: cloneDIYPCacheProgrammes(programs), date: date, fetchedAt: time.Now(),
-		specKey: specKey, nativeHops: maps.Clone(hops), retainedBytes: size,
+		specKey: specKey, nativeHops: maps.Clone(hops), retainedBytes: size, lookup: version.order,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cacheGen != gen {
+	if m.cacheGen != version.generation {
+		return
+	}
+	if current := m.diyp[key]; current != nil && current.lookup > version.order {
 		return
 	}
 	if m.diyp == nil {

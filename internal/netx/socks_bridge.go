@@ -292,11 +292,25 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 	var handlers sync.WaitGroup
 	defer close(run.drained)
 	defer handlers.Wait()
+	var retryDelay time.Duration
 	for {
 		conn, err := run.ln.Accept()
 		if err != nil {
-			return
+			var temporary interface{ Temporary() bool }
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || !errors.As(err, &temporary) || !temporary.Temporary() {
+				return
+			}
+			retryDelay = min(max(5*time.Millisecond, 2*retryDelay), time.Second)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		retryDelay = 0
 		if err := b.trackConn(ctx, conn); err != nil {
 			_ = conn.Close()
 			return
@@ -363,15 +377,17 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		return
 	}
 
-	// Plain HTTP proxy forwarding (e.g. FFmpeg http_proxy=http://127.0.0.1:<port> for http:// streams).
-	if req.URL == nil || strings.TrimSpace(req.URL.Host) == "" {
-		_, _ = io.WriteString(client, "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+	// Absolute-form HTTP(S) forwarding for clients that do not use CONNECT.
+	if req.URL == nil || req.URL.Hostname() == "" ||
+		(!strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https")) {
+		proxyBridgeWriteStatus(client, "405 Method Not Allowed")
 		return
 	}
+	useTLS := strings.EqualFold(req.URL.Scheme, "https")
 	target := strings.TrimSpace(req.URL.Host)
 	if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {
 		port := "80"
-		if strings.EqualFold(req.URL.Scheme, "https") {
+		if useTLS {
 			port = "443"
 		}
 		target = net.JoinHostPort(stripHostBrackets(target), port)
@@ -382,15 +398,28 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		return
 	}
 	var resp *http.Response
+	tracked := up
 	defer func() {
-		b.untrackConn(up)
+		b.untrackConn(tracked)
 		// A response body can drain unread data on Close. Close the socket first
 		// so cleanup after a downstream write failure cannot wait on the origin.
-		_ = up.Close()
+		_ = tracked.Close()
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 	}()
+	if useTLS {
+		secure := tls.Client(up, &tls.Config{
+			ServerName: req.URL.Hostname(),
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    proxyBridgeDefaultTLSRootCAs,
+		})
+		if err := secure.HandshakeContext(ctx); err != nil {
+			writeSocksRouteError(ctx, client, err)
+			return
+		}
+		up = secure
+	}
 
 	// Rewrite proxy-form request URI to origin-form before writing upstream.
 	// The bridge serves exactly one request per local connection, so ask the

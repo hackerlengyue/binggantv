@@ -587,3 +587,58 @@ func TestImportStandardExtInfDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestKodiHeadersAndGlobalShift(t *testing.T) {
+	result, err := ParseString(`#EXTM3U tvg-shift="2"
+#EXTINF:-1,First
+#KODIPROP:inputstream.adaptive.common_headers=User-Agent=Kodi&X-Common=one%20two
+#KODIPROP:inputstream.adaptive.manifest_headers=Referer=https%3A%2F%2Fexample.test&X-Manifest=manifest
+https://example.test/first
+#EXTINF:-1 tvg-shift="0",Second
+https://example.test/second
+`)
+	if err != nil || len(result.Channels) != 2 {
+		t.Fatalf("playlist = %+v, %v", result, err)
+	}
+	first, second := result.Channels[0], result.Channels[1]
+	headers := ParseCustomHeaders(first[model.KeyHTTPHeader])
+	if first[model.KeyTvgShift] != "2" ||
+		first[model.KeyHTTPUserAgent] != "Kodi" || first[model.KeyHTTPReferrer] != "https://example.test" ||
+		headers["X-Common"] != "one two" || headers["X-Manifest"] != "manifest" {
+		t.Fatalf("first = %+v, headers = %+v", first, headers)
+	}
+	if second[model.KeyTvgShift] != "0" || second[model.KeyHTTPHeader] != "" {
+		t.Fatalf("second = %+v", second)
+	}
+}
+
+func TestM3UImportsSRTAndMMST(t *testing.T) {
+	const srt = "srt://example.test:9000"
+	const mmst = "mmst://example.test/radio"
+	got, err := ParseString("#EXTM3U\n#EXTINF:-1,First\n" + srt + "\n#EXTINF:-1,Second\n" + mmst + "\n")
+	if err != nil || len(got.Channels) != 2 || got.Channels[0].URL() != srt || got.Channels[1].URL() != mmst {
+		t.Fatalf("playlist = %+v, %v", got, err)
+	}
+}
+
+func TestExportRoundTripSplitFusionWithEmptyPrimaryURL(t *testing.T) {
+	fusion := model.Channel{model.KeyName: "Fusion", model.KeyIsFusion: "1",
+		model.KeyFusionVideo: "https://example.test/video", model.KeyFusionAudio: "https://example.test/audio"}
+	alternate := fusion.Clone()
+	alternate[model.KeyFusionAudio] = "https://example.test/audio2"
+	fusion.SetSubChannels([]model.Channel{alternate})
+	data, exported, skipped := ExportM3UWithStats(&model.PlaylistResult{Channels: []model.Channel{fusion}})
+	if exported != 2 || skipped != 0 || !strings.Contains(data, "\nhttps://example.test/video\n") {
+		t.Fatalf("export = %d, skipped = %d, data = %q", exported, skipped, data)
+	}
+	got, err := ParseString(data)
+	if err != nil || len(got.Channels) != 1 {
+		t.Fatalf("reimport = %+v, %v", got, err)
+	}
+	ch := got.Channels[0]
+	subs := ch.SubChannels()
+	if ch.URL() != "" || ch.FusionIdentity() != fusion.FusionIdentity() || len(subs) != 1 ||
+		subs[0].URL() != "" || subs[0].FusionIdentity() != alternate.FusionIdentity() {
+		t.Fatalf("reimported fusion = %+v, routes = %+v", ch, subs)
+	}
+}

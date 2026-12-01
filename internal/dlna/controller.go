@@ -531,13 +531,13 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 			c.deleteOpenHomeEntry(id, dev, openHomeEntry)
 		}
 	}()
-	openHomeEntry, playbackTouched, err = c.connectRenderer(id, request, dev, address, title)
+	openHomeEntry, playbackTouched, err = c.connectRenderer(request, dev, address, title)
 	if err != nil {
 		// Only stop the device when this cast could have started or modified
 		// playback: a rejected OpenHome Insert must not interrupt the track the
 		// user is already playing.
 		if playbackTouched {
-			c.stopDevice(id, dev)
+			c.stopDevice(id, dev, openHomeEntry)
 		}
 		return err
 	}
@@ -547,7 +547,7 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 	forwardCancellation()
 	status.State = CastCasting
 	if err := c.activate(request, id, status, dev, res); err != nil {
-		c.stopDevice(id, dev)
+		c.stopDevice(id, dev, openHomeEntry)
 		return err
 	}
 	cleanupRelay = nil
@@ -560,9 +560,9 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 // when the renderer tracks the URI directly. playbackTouched reports whether the
 // renderer may have started or modified playback, so a failed cast only stops a
 // device it could have disturbed.
-func (c *Controller) connectRenderer(requestID uint64, ctx context.Context, dev Device, streamURL, title string) (entryID uint64, playbackTouched bool, err error) {
+func (c *Controller) connectRenderer(ctx context.Context, dev Device, streamURL, title string) (entryID uint64, playbackTouched bool, err error) {
 	if dev.usesOpenHomePlaylist() {
-		return c.connectOpenHomeRenderer(requestID, ctx, dev, streamURL, title)
+		return c.connectOpenHomeRenderer(ctx, dev, streamURL, title)
 	}
 	if err := c.client.SetAVTransportURIWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), streamURL, title); err != nil {
 		// The renderer may have accepted the URI before failing; the existing
@@ -579,21 +579,16 @@ func (c *Controller) connectRenderer(requestID uint64, ctx context.Context, dev 
 // removes only the entry this cast inserted. When Insert itself is rejected the
 // renderer's playlist and playback are untouched, so playbackTouched stays false
 // and the caller must not stop the device.
-func (c *Controller) connectOpenHomeRenderer(requestID uint64, ctx context.Context, dev Device, streamURL, title string) (uint64, bool, error) {
+func (c *Controller) connectOpenHomeRenderer(ctx context.Context, dev Device, streamURL, title string) (uint64, bool, error) {
 	controlURL := dev.OpenHomePlaylistControlURL
 	entryID, err := c.client.OpenHomeInsert(ctx, controlURL, 0, streamURL, BuildDIDLLite(title, streamURL))
 	if err != nil {
 		return 0, false, err
 	}
 	if err := c.client.OpenHomeSeekID(ctx, controlURL, entryID); err != nil {
-		c.deleteOpenHomeEntry(requestID, dev, entryID)
-		return 0, true, err
+		return entryID, true, err
 	}
-	if err := c.client.OpenHomePlay(ctx, controlURL); err != nil {
-		c.deleteOpenHomeEntry(requestID, dev, entryID)
-		return 0, true, err
-	}
-	return entryID, true, nil
+	return entryID, true, c.client.OpenHomePlay(ctx, controlURL)
 }
 
 // deleteOpenHomeEntry removes a cast-owned OpenHome playlist entry best
@@ -629,7 +624,7 @@ func (c *Controller) Pause(ctx context.Context) error {
 func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
 		if dev.usesOpenHomePlaylist() {
-			return errors.New("投屏设备不支持进度调整")
+			return c.client.openHomeSeekSecondAbsolute(ctx, dev.OpenHomePlaylistControlURL, d)
 		}
 		return c.client.SeekWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), d)
 	})
@@ -1178,23 +1173,24 @@ func (c *Controller) stopActive(ctx context.Context) error {
 		}()
 		defer current.release()
 		defer current.closeRelay()
-		err := c.client.stopPlayback(ctx, current.device)
+		entryID := current.openHomeEntry()
+		err := c.client.stopPlayback(ctx, current.device, entryID)
 		// The renderer's playlist is not ours to clear: remove only the entry
 		// this cast inserted. Close() ends the session first and never sends a
 		// late DeleteId for it.
-		c.deleteOpenHomeEntry(current.requestID, current.device, current.openHomeEntry())
+		c.deleteOpenHomeEntry(current.requestID, current.device, entryID)
 		return err
 	}
 	return nil
 }
 
-func (c *Controller) stopDevice(id uint64, dev Device) {
+func (c *Controller) stopDevice(id uint64, dev Device, entryID uint64) {
 	ctx, cancel, ok := c.cleanupContextFor(id)
 	if !ok {
 		return
 	}
 	defer cancel()
-	_ = c.client.stopPlayback(ctx, dev)
+	_ = c.client.stopPlayback(ctx, dev, entryID)
 }
 
 // Close ends any active cast session without sending SOAP commands to the
@@ -1408,7 +1404,12 @@ func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (string, err
 	ctx, cancel := context.WithTimeout(monitor.commandsCtx, monitorPollTimeout)
 	defer cancel()
 	if monitor.device.usesOpenHomePlaylist() {
-		return c.client.OpenHomeTransportState(ctx, monitor.device.OpenHomePlaylistControlURL)
+		controlURL := monitor.device.OpenHomePlaylistControlURL
+		id, err := c.client.openHomeID(ctx, controlURL)
+		if err == nil && id != monitor.session.openHomeEntry() {
+			return "STOPPED", nil
+		}
+		return c.client.OpenHomeTransportState(ctx, controlURL)
 	}
 	info, err := c.client.GetTransportInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService())
 	return info.CurrentTransportState, err

@@ -3,6 +3,7 @@ package source
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,6 +162,7 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 
 type stalkerPageStats struct {
 	filteredIDs  []string
+	unidentified [][sha256.Size]byte
 	entries      int
 	bytes        int64
 	totalItems   int64
@@ -190,7 +191,7 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 	}
 
 	channels, groups, all, err := fetchPage("get_all_channels")
-	if err != nil || (len(channels) > 0 && all.totalItems <= int64(all.entries)) {
+	if err != nil || (len(channels) > 0 && all.totalItems == 0) {
 		return channels, groups, err
 	}
 	id := func(ch model.Channel) string {
@@ -203,10 +204,41 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 	for _, ch := range channels {
 		seen[id(ch)] = struct{}{}
 	}
-	ordered := make(map[string]struct{})
+	// The bool records whether an entry has appeared in get_ordered_list.
+	// Newly visited pages still count as progress when they happen to overlap
+	// the partial get_all_channels result.
+	catalog := make(map[string]bool, len(seen))
+	for key := range seen {
+		catalog[key] = false
+	}
+	unidentified := make(map[[sha256.Size]byte]bool)
+	var orderedCount int
+	recordID := func(key string, ordered bool) {
+		if ordered && !catalog[key] {
+			orderedCount++
+		}
+		catalog[key] = ordered
+	}
+	recordFiltered := func(stats stalkerPageStats, ordered bool) {
+		for _, filteredID := range stats.filteredIDs {
+			recordID("id:"+filteredID, ordered)
+		}
+		for _, digest := range stats.unidentified {
+			if ordered && !unidentified[digest] {
+				orderedCount++
+			}
+			unidentified[digest] = ordered
+		}
+	}
+	recordFiltered(all, false)
 	total := all.totalItems
-	var pageSize, unidentifiedEntries int64
-	var previousFilteredPage []string
+	catalogSize := func() int64 { return int64(len(catalog) + len(unidentified)) }
+	if len(channels) > 0 && catalogSize() >= total {
+		return channels, groups, nil
+	}
+	const maxRepeatedStalkerPages = 2
+	var pageSize int64
+	var repeatedPages int
 	for page := 1; ; page++ {
 		if entriesLeft <= 0 || bytesLeft <= 0 {
 			return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 分页频道列表超过上限", Err: errPlaylistTooLarge}
@@ -215,40 +247,35 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 		if err != nil {
 			return nil, nil, err
 		}
-		unidentifiedEntries += int64(stats.entries - len(items) - len(stats.filteredIDs))
-		before := len(ordered)
-		for _, filteredID := range stats.filteredIDs {
-			ordered["id:"+filteredID] = struct{}{}
-		}
+		before := orderedCount
+		recordFiltered(stats, true)
 		for _, ch := range items {
 			key := id(ch)
-			ordered[key] = struct{}{}
+			recordID(key, true)
 			if _, exists := seen[key]; !exists {
 				seen[key] = struct{}{}
 				channels = append(channels, ch)
 				groups[ch.Group()] = struct{}{}
 			}
 		}
-		if stats.totalItems > 0 {
-			total = stats.totalItems
-		}
+		total = max(total, stats.totalItems)
 		if stats.maxPageItems > 0 {
 			pageSize = stats.maxPageItems
 		}
-		// Count filtered records toward the reported total, without counting
-		// IDs twice when adjacent pages overlap, even if a record has no command.
-		// An entirely filtered page can overlap an earlier page before more
-		// playable channels arrive. An identical consecutive page signals a portal
-		// repeating its final page despite the reported total.
-		repeatedFilteredPage := len(stats.filteredIDs) == stats.entries && len(previousFilteredPage) != 0 &&
-			slices.Equal(previousFilteredPage, stats.filteredIDs)
-		previousFilteredPage = nil
-		if len(stats.filteredIDs) == stats.entries {
-			previousFilteredPage = stats.filteredIDs
+		if orderedCount == before {
+			repeatedPages++
+		} else {
+			repeatedPages = 0
 		}
-		stalled := len(ordered) == before && (len(items) > 0 || repeatedFilteredPage || total == 0 && pageSize == 0)
-		if stats.entries == 0 || stalled || (total > 0 && (int64(len(ordered))+unidentifiedEntries >= total || int64(len(seen)) >= total)) ||
+		if total > 0 && catalogSize() >= total {
+			return channels, groups, nil
+		}
+		if stats.entries == 0 || repeatedPages > maxRepeatedStalkerPages ||
 			(total == 0 && pageSize > 0 && int64(stats.entries) < pageSize) {
+			if total > 0 {
+				return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker",
+					Detail: fmt.Sprintf("Stalker 分页频道列表不完整（收到 %d，预期 %d）", catalogSize(), total)}
+			}
 			return channels, groups, nil
 		}
 	}
@@ -572,15 +599,20 @@ func decodeStalkerChannelPage(
 			}
 
 			item := ojson.ParseBytes(rawElem)
-			if cap(rawElem) > 64<<10 {
-				rawElem = nil
-			}
 			cmd := xtreamText(item.Get("cmd"))
 			if cmd == "" {
 				if cid := xtreamText(item.Get("id")); cid != "" {
 					stats.filteredIDs = append(stats.filteredIDs, cid)
+				} else {
+					stats.unidentified = append(stats.unidentified, sha256.Sum256(rawElem))
+				}
+				if cap(rawElem) > 64<<10 {
+					rawElem = nil
 				}
 				continue
+			}
+			if cap(rawElem) > 64<<10 {
+				rawElem = nil
 			}
 			name := xtreamText(item.Get("name"))
 			if name == "" {
@@ -792,11 +824,14 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 				timeoutErr = err
 			}
 			var sourceErr *model.SourceError
-			if authErr == nil && errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth {
+			isAuth := errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth
+			if authErr == nil && isAuth {
 				authErr = sourceErr
 			}
 			lastErr = err
-			continue
+			if !isAuth || sourceErr.StatusCode != http.StatusUnauthorized {
+				continue
+			}
 		}
 		handshakeTok := xtreamText(ojson.ParseBytes(raw).Get("js.token"))
 		tok := handshakeTok

@@ -323,14 +323,25 @@ func writeICSFileAtomic(dir *os.Root, name, content string) (string, error) {
 }
 
 // CleanupCalendarTempDir removes generated exports older than one minute from
-// the verified default directory, leaving recently handed-off files available.
+// verified default and fallback directories.
 func CleanupCalendarTempDir() {
-	dir, err := openCalendarDir(filepath.Join(os.TempDir(), defaultCalendarDirName), true)
+	tempDir := os.TempDir()
+	entries, err := os.ReadDir(tempDir)
 	if err != nil {
 		return
 	}
-	defer dir.Close()
-	pruneStaleICSFiles(dir, time.Now().Add(-icsShutdownStaleAge))
+	cutoff := time.Now().Add(-icsShutdownStaleAge)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || (name != defaultCalendarDirName && !strings.HasPrefix(name, defaultCalendarDirName+"-")) {
+			continue
+		}
+		dir, err := openCalendarDir(filepath.Join(tempDir, name), true)
+		if err == nil {
+			pruneStaleICSFiles(dir, cutoff)
+			dir.Close()
+		}
+	}
 }
 
 func pruneStaleICSFiles(dir *os.Root, cutoff time.Time) {

@@ -48,6 +48,7 @@ var knownChannelAttrKeys = map[string]struct{}{
 
 const (
 	keyKankanRouteMarker = "x-kankan-route"
+	keyKankanSplitFusion = "x-kankan-split-fusion"
 	keyKankanNameMarker  = "x-kankan-name"
 	keyHTTPRefererAlias  = "http-referer"
 	keyCatchupTypeAlias  = "catchup-type"
@@ -67,11 +68,11 @@ const (
 	// tiny entries.
 	maxParsedChannels = 250_000
 
-	// maxSubChannelsPerChannel caps alternate routes attached to any single
+	// MaxSubChannelsPerChannel caps alternate routes attached to any single
 	// channel (via '#' multi-route lines or x-kankan-route="1" entries),
 	// preventing single-channel quadratic cloning and JSON blowup while
 	// preserving large merged channels (e.g. 4,000-route round6 regression).
-	maxSubChannelsPerChannel = 8_192
+	MaxSubChannelsPerChannel = 8_192
 
 	// maxTotalParsedBytes caps cumulative materialized channel + sub-channel
 	// string bytes across a playlist so large inherited metadata (e.g. a 500 KB
@@ -95,7 +96,7 @@ var (
 	// ErrLineTooLong reports a single playlist line above maxPlaylistLineBytes.
 	ErrLineTooLong = errors.New("m3u: playlist line exceeds 1 MiB")
 	// ErrTooManyChannels reports a playlist above maxParsedChannels entries or
-	// a single channel above maxSubChannelsPerChannel alternate routes.
+	// a single channel above MaxSubChannelsPerChannel alternate routes.
 	ErrTooManyChannels = errors.New("m3u: playlist exceeds channel or route limit")
 	// ErrPlaylistTooLarge reports a playlist whose materialized channels exceed
 	// maxTotalParsedBytes.
@@ -120,7 +121,7 @@ func checkChannelBudget(totalChannels, totalBytes *int, ch model.Channel, routes
 		return nil
 	}
 	subCount := len(routes) - 1
-	if subCount > maxSubChannelsPerChannel {
+	if subCount > MaxSubChannelsPerChannel {
 		return ErrTooManyChannels
 	}
 	if *totalChannels+len(routes) > maxParsedChannels {
@@ -202,7 +203,7 @@ func isChannelAttrKey(key string) bool {
 	if _, ok := knownChannelAttrKeys[key]; ok {
 		return true
 	}
-	return key == keyKankanRouteMarker || key == keyKankanNameMarker || key == keyCatchupTypeAlias || isSingleLineHeaderAttr(key)
+	return key == keyKankanRouteMarker || key == keyKankanSplitFusion || key == keyKankanNameMarker || key == keyCatchupTypeAlias || isSingleLineHeaderAttr(key)
 }
 
 // parseChannelAttrsInto extracts the recognized #EXTINF attributes from raw
@@ -478,6 +479,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	globalRef := hdrAttrs[model.KeyHTTPReferrer]
 	globalProxy := hdrAttrs[model.KeyHTTPProxy]
 	globalSOCKS5 := hdrAttrs[model.KeySOCKS5Proxy]
+	globalShift := hdrAttrs[model.KeyTvgShift]
 
 	var (
 		hasInfo           bool
@@ -587,7 +589,9 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 				_, opt, _ := strings.Cut(trimmed, ":")
 				if k, v, ok := strings.Cut(opt, "="); ok {
 					k, v = strings.ToLower(strings.TrimSpace(k)), unquotePlaylistOption(v)
-					if hasASCIIPrefixFold(trimmed, "#kodiprop:") && (k == "inputstream.adaptive.stream_headers" || k == "inputstream.ffmpegdirect.stream_headers") {
+					kodiHeaders := k == "inputstream.adaptive.stream_headers" || k == "inputstream.ffmpegdirect.stream_headers" ||
+						k == "inputstream.adaptive.common_headers" || k == "inputstream.adaptive.manifest_headers"
+					if hasASCIIPrefixFold(trimmed, "#kodiprop:") && kodiHeaders {
 						options, _ := parsePlaylistHeaderOptions(v)
 						if pendingHeaders.Len()+len(options.headers)+1 > maxPlaylistLineBytes {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrLineTooLong}
@@ -614,10 +618,15 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 					}
 					ch := buildM3UChannelMeta(attrScratch, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
 						pendingOptions, pendingHeaders.String(), globalUA, globalRef, globalProxy, globalSOCKS5)
+					if ch[model.KeyTvgShift] == "" && globalShift != "" {
+						ch[model.KeyTvgShift] = globalShift
+					}
 					if logo := ch[model.KeyTvgLogo]; logo != "" && base != nil {
 						ch[model.KeyTvgLogo] = resolvePlaylistReference(logo, base)
 					}
 					isAltRoute := hasInfo && attrScratch[keyKankanRouteMarker] == "1"
+					splitFusion := hasInfo && attrScratch[keyKankanSplitFusion] == "1" && len(routes) == 1 &&
+						routes[0].url == splitFusionExportURL(ch)
 					clear(attrScratch)
 					if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes); berr != nil {
 						return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: berr}
@@ -629,7 +638,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 						// Every '#'-delimited URL on the line becomes its own flat
 						// alternate route, so all of them share the per-channel cap
 						// and no route may be dropped to dodge it.
-						if len(pendingSubs)+len(routes) > maxSubChannelsPerChannel {
+						if len(pendingSubs)+len(routes) > MaxSubChannelsPerChannel {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrTooManyChannels}
 						}
 						// Account for the JSON serialization copy produced by
@@ -649,11 +658,17 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 								alt = ch.Clone()
 							}
 							route.apply(alt)
+							if splitFusion {
+								delete(alt, model.KeyURL)
+							}
 							alt.EnsureKey()
 							pendingSubs = append(pendingSubs, alt)
 						}
 					} else {
 						applyStreamRoutes(ch, routes)
+						if splitFusion {
+							delete(ch, model.KeyURL)
+						}
 						ch.EnsureKey()
 						flushPendingSubs()
 						res.Channels = append(res.Channels, ch)
@@ -1497,11 +1512,15 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 	}
 	b.WriteByte('\n')
 
-	writeEntry := func(ch model.Channel, isAltRoute bool) {
+	writeEntry := func(ch model.Channel, isAltRoute bool) bool {
 		u := ch.URL()
+		splitFusion := u == ""
+		if splitFusion {
+			u = splitFusionExportURL(ch)
+		}
 		if u == "" {
 			skipped++
-			return
+			return false
 		}
 		exported++
 		b.WriteString("#EXTINF:")
@@ -1522,6 +1541,9 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		if isAltRoute {
 			b.WriteString(` x-kankan-route="1"`)
 		}
+		if splitFusion {
+			b.WriteString(` x-kankan-split-fusion="1"`)
+		}
 		rawName := ch.Name()
 		displayName := rawName
 		if strings.ContainsAny(rawName, "\r\n") {
@@ -1535,11 +1557,11 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		b.WriteByte('\n')
 		b.WriteString(u)
 		b.WriteByte('\n')
+		return true
 	}
 
 	for _, ch := range res.Channels {
-		writeEntry(ch, false)
-		hasPrimary := ch.URL() != ""
+		hasPrimary := writeEntry(ch, false)
 		for _, sub := range ch.SubChannels() {
 			merged := sub.Clone()
 			for _, inheritKey := range []string{model.KeyName, model.KeyGroupTitle, model.KeyTvgID, model.KeyTvgName, model.KeyTvgLogo} {
@@ -1547,15 +1569,25 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 					merged[inheritKey] = ch[inheritKey]
 				}
 			}
-			writeEntry(merged, hasPrimary)
-			hasPrimary = hasPrimary || merged.URL() != ""
+			written := writeEntry(merged, hasPrimary)
+			hasPrimary = hasPrimary || written
 		}
 	}
 	return b.String(), exported, skipped
 }
 
+// A split Fusion entry uses its video as the standard M3U URL. The marker lets
+// Kankan restore the original empty primary URL when re-importing the entry.
+func splitFusionExportURL(ch model.Channel) string {
+	video, audio := strings.TrimSpace(ch[model.KeyFusionVideo]), strings.TrimSpace(ch[model.KeyFusionAudio])
+	if IsSupportedStreamURL(video) && IsSupportedStreamURL(audio) {
+		return video
+	}
+	return ""
+}
+
 var supportedStreamSchemes = []string{
-	"http://", "https://", "rtp://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "udp://", "mms://", "mmsh://",
+	"http://", "https://", "rtp://", "rtsp://", "rtsps://", "rtmp://", "rtmps://", "udp://", "mms://", "mmsh://", "mmst://", "srt://",
 }
 
 // maxSchemeProbeLen bounds how many leading bytes are inspected for a stream

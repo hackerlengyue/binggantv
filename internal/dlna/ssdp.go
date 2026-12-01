@@ -468,10 +468,14 @@ type deviceService struct {
 }
 
 func ParseDeviceDescription(location string, xmlBody []byte) (*Device, error) {
-	return parseDeviceDescription(location, xmlBody, nil)
+	devices, err := parseDeviceDescriptions(location, xmlBody, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &devices[0], nil
 }
 
-func parseDeviceDescription(location string, xmlBody []byte, allowed func(*url.URL) bool) (*Device, error) {
+func parseDeviceDescriptions(location string, xmlBody []byte, allowed func(*url.URL) bool) ([]Device, error) {
 	base, err := parseHTTPURL(location)
 	if err != nil {
 		return nil, fmt.Errorf("invalid UPnP description location: %w", err)
@@ -495,17 +499,20 @@ func parseDeviceDescription(location string, xmlBody []byte, allowed func(*url.U
 		// control URLs still live inside that path.
 		baseIsPrefix = override.Path != "" && !strings.HasSuffix(override.Path, "/")
 	}
-	device := root.Device.renderer(base, baseIsPrefix)
-	if device == nil {
+	devices := root.Device.appendRenderers(nil, base, baseIsPrefix, allowed)
+	if len(devices) == 0 {
 		return nil, fmt.Errorf("UPnP description has no device with a UDN and AVTransport or OpenHome Playlist control URL")
 	}
-	device.Location = location
-	device.LastSeen = time.Now()
-	return device, nil
+	now := time.Now()
+	for i := range devices {
+		devices[i].Location = location
+		devices[i].LastSeen = now
+	}
+	return devices, nil
 }
 
-func (d deviceDescription) renderer(base *url.URL, baseIsPrefix bool) *Device {
-	device := &Device{
+func (d deviceDescription) appendRenderers(devices []Device, base *url.URL, baseIsPrefix bool, allowed func(*url.URL) bool) []Device {
+	device := Device{
 		ID:           strings.TrimSpace(d.UDN),
 		FriendlyName: strings.TrimSpace(d.FriendlyName),
 		Manufacturer: strings.TrimSpace(d.Manufacturer),
@@ -517,7 +524,7 @@ func (d deviceDescription) renderer(base *url.URL, baseIsPrefix bool) *Device {
 			continue
 		}
 		resolved, err := resolveControlURL(base, endpoint, baseIsPrefix)
-		if err != nil || !isHTTPURL(resolved) {
+		if err != nil || !isHTTPURL(resolved) || (allowed != nil && !allowed(resolved)) {
 			continue
 		}
 		// Devices ship both the UPnP 1.0 (AVTransport:1) and MediaServer:4-era
@@ -535,14 +542,12 @@ func (d deviceDescription) renderer(base *url.URL, baseIsPrefix bool) *Device {
 		}
 	}
 	if device.ID != "" && (device.AVTransportURL != "" || device.OpenHomePlaylistControlURL != "") {
-		return device
+		devices = append(devices, device)
 	}
 	for _, child := range d.Devices {
-		if device := child.renderer(base, baseIsPrefix); device != nil {
-			return device
-		}
+		devices = child.appendRenderers(devices, base, baseIsPrefix, allowed)
 	}
-	return nil
+	return devices
 }
 
 // resolveControlURL joins a service control URL onto the description base.
@@ -713,12 +718,14 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 				if scan.Err() != nil {
 					return
 				}
-				device, err := fetchDiscoveredDescription(scan, client, candidate.location, candidate.peer, allowLoopback)
+				foundDevices, err := fetchDiscoveredDescriptions(scan, client, candidate.location, candidate.peer, allowLoopback)
 				if err == nil {
 					resultsMu.Lock()
-					existing, found := byID[device.ID]
-					if !found || device.Location < existing.Location {
-						byID[device.ID] = *device
+					for _, device := range foundDevices {
+						existing, found := byID[device.ID]
+						if !found || device.Location < existing.Location {
+							byID[device.ID] = device
+						}
 					}
 					resultsMu.Unlock()
 				}
@@ -1106,10 +1113,14 @@ func readSSDPPacket(packet []byte) (string, textproto.MIMEHeader, error) {
 }
 
 func fetchDescription(ctx context.Context, client *http.Client, location string) (*Device, error) {
-	return fetchDescriptionWithPolicy(ctx, client, location, nil)
+	devices, err := fetchDescriptionsWithPolicy(ctx, client, location, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &devices[0], nil
 }
 
-func fetchDescriptionWithPolicy(ctx context.Context, client *http.Client, location string, allowed func(*url.URL) bool) (*Device, error) {
+func fetchDescriptionsWithPolicy(ctx context.Context, client *http.Client, location string, allowed func(*url.URL) bool) ([]Device, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if err != nil {
 		return nil, err
@@ -1129,7 +1140,7 @@ func fetchDescriptionWithPolicy(ctx context.Context, client *http.Client, locati
 	if resp.Request != nil {
 		location = resp.Request.URL.String()
 	}
-	return parseDeviceDescription(location, body, allowed)
+	return parseDeviceDescriptions(location, body, allowed)
 }
 
 // fetchDescriptionForPeer fetches an explicitly selected announcement and
@@ -1141,14 +1152,22 @@ func fetchDescriptionForPeer(ctx context.Context, client *http.Client, location 
 	return fetchDiscoveredDescription(ctx, client, location, peer, peer.IsLoopback())
 }
 
-// fetchDiscoveredDescription fetches one discovered renderer description.
+func fetchDiscoveredDescription(ctx context.Context, client *http.Client, location string, peer net.IP, allowLoopback bool) (*Device, error) {
+	devices, err := fetchDiscoveredDescriptions(ctx, client, location, peer, allowLoopback)
+	if err != nil {
+		return nil, err
+	}
+	return &devices[0], nil
+}
+
+// fetchDiscoveredDescriptions fetches every renderer in one description.
 //
 // peer is the LAN host the discovery packet came from and is never nil for a
 // candidate produced by a scan: the description, every redirect it leads to,
 // and every control URL it publishes must all name that same host. A forged
 // LOCATION or controlURL therefore cannot steer this host at an unrelated
 // service.
-func fetchDiscoveredDescription(ctx context.Context, client *http.Client, location string, peer net.IP, allowLoopback bool) (*Device, error) {
+func fetchDiscoveredDescriptions(ctx context.Context, client *http.Client, location string, peer net.IP, allowLoopback bool) ([]Device, error) {
 	allowed := func(target *url.URL) bool {
 		return isHTTPURL(target) && dlnaHostAllowed(target.Hostname(), allowLoopback) &&
 			(peer == nil || isLANPeerURL(target, peer))
@@ -1158,26 +1177,7 @@ func fetchDiscoveredDescription(ctx context.Context, client *http.Client, locati
 		return nil, errors.New("UPnP description points outside the LAN")
 	}
 	checked := withDLNARedirectCheck(client, allowed)
-	device, err := fetchDescriptionWithPolicy(ctx, &checked, location, allowed)
-	if err != nil {
-		return nil, err
-	}
-	// Control URLs are validated against the peer too: a description served by
-	// the announcing host may otherwise publish a controlURL that points the
-	// later SOAP calls somewhere else entirely.
-	for _, endpoint := range []*string{&device.AVTransportURL, &device.RenderingControlURL, &device.OpenHomePlaylistControlURL} {
-		if *endpoint == "" {
-			continue
-		}
-		u, err := parseHTTPURL(*endpoint)
-		if err != nil || !allowed(u) {
-			*endpoint = ""
-		}
-	}
-	if device.AVTransportURL == "" && device.OpenHomePlaylistControlURL == "" {
-		return nil, errors.New("UPnP renderer has no usable transport control URL")
-	}
-	return device, nil
+	return fetchDescriptionsWithPolicy(ctx, &checked, location, allowed)
 }
 
 // dlnaHostAllowed filters addresses a LAN sender could use to target services

@@ -47,9 +47,11 @@ const (
 
 	maxBackupJSONDepth = 32
 	maxBackupStringLen = 64 << 10
-	maxBackupSubRoutes = 1024
-	maxBackupRouteKeys = 128
-	maxBackupEPGURLs   = 256
+	maxBackupSubRoutes = m3u.MaxSubChannelsPerChannel
+	// Route JSON is charged both as a channel field and as decoded routes.
+	maxBackupSubRoutesBytes = maxBackupChannelPayloadBytes / 2
+	maxBackupRouteKeys      = 128
+	maxBackupEPGURLs        = 256
 
 	// maxBackupJSONTokens bounds the total number of JSON tokens the validator walks, so a
 	// tiny-but-pathological payload (an array of millions of empty objects, or deeply nested
@@ -571,8 +573,10 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 				kind=excluded.kind,
 				position_sec=excluded.position_sec,
 				duration_sec=excluded.duration_sec,
-				updated_at=excluded.updated_at`,
+				updated_at=excluded.updated_at
+			 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
 			prog.ID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
+			mode == BackupRestoreReplace,
 		); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
 		}
@@ -1060,7 +1064,7 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 			case depth == 2 && section == "settings":
 				limit, label = maxBackupSettingValueLen, "备份设置的值过大"
 			case !name && channelObject && subChannels:
-				limit = maxBackupSettingValueLen
+				limit = maxBackupSubRoutesBytes
 			}
 			// Unescaped UTF-8 never expands. A JSON-escaped string can use up to
 			// six encoded bytes per decoded byte. Only decode to measure when needed.
@@ -2127,12 +2131,15 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 }
 
 func walkBackupRoutes(raw string, depth int, visit func(model.Channel, int) error) error {
+	if len(raw) > maxBackupSubRoutesBytes {
+		return errors.New("备份备用线路长度超过上限")
+	}
 	routes := strings.TrimSpace(raw)
 	if routes == "" {
 		return nil
 	}
-	if depth >= 4 || len(routes) > maxBackupSettingValueLen {
-		return errors.New("备份备用线路嵌套或长度超过上限")
+	if depth >= 4 {
+		return errors.New("备份备用线路嵌套超过上限")
 	}
 	dec := jsontext.NewDecoder(strings.NewReader(routes))
 	if dec.PeekKind() != jsontext.KindBeginArray {
@@ -2380,7 +2387,7 @@ func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
 		value := token.String()
 		limit := maxBackupStringLen
 		if key == model.KeySubChannels {
-			limit = maxBackupSettingValueLen
+			limit = maxBackupSubRoutesBytes
 		}
 		if len(value) > limit {
 			return nil, errors.New("备份备用线路字段值过长")

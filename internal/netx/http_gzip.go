@@ -17,7 +17,11 @@ const hlsSignature = "#EXTM3U"
 
 func hasGzipEncoding(resp *http.Response) bool {
 	values := resp.Header.Values("Content-Encoding")
-	return len(values) == 1 && strings.EqualFold(strings.TrimSpace(values[0]), "gzip")
+	if len(values) != 1 {
+		return false
+	}
+	encoding := strings.TrimSpace(values[0])
+	return strings.EqualFold(encoding, "gzip") || strings.EqualFold(encoding, "x-gzip")
 }
 
 type pooledGzipReader struct {

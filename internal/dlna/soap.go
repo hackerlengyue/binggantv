@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -29,10 +30,15 @@ const (
 
 func BuildDIDLLite(title, streamURL string) string {
 	protocol := httpProtocol
+	class := "object.item.videoItem"
 	scheme, _, _ := strings.Cut(streamURL, ":")
 	switch strings.ToLower(scheme) {
 	case "rtsp", "rtp", "udp":
 		protocol = rtspProtocol
+	}
+	if mime := castAudioMIME(streamURL); mime != "" {
+		protocol = strings.Replace(protocol, "video/*", mime, 1)
+		class = "object.item.audioItem.audioBroadcast"
 	}
 
 	return `<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"
@@ -42,10 +48,35 @@ func BuildDIDLLite(title, streamURL string) string {
   <item id="f-0" parentID="0" restricted="0">
     <dc:title>` + escapeXML(title) + `</dc:title>
     <dc:creator>APTV</dc:creator>
-    <upnp:class>object.item.videoItem</upnp:class>
+    <upnp:class>` + class + `</upnp:class>
     <res protocolInfo="` + protocol + `">` + escapeXML(streamURL) + `</res>
   </item>
 </DIDL-Lite>`
+}
+
+func castAudioMIME(streamURL string) string {
+	u, err := url.Parse(streamURL)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(path.Ext(u.Path)) {
+	case ".mp3", ".mp2", ".mpa":
+		return "audio/mpeg"
+	case ".aac", ".adts":
+		return "audio/aac"
+	case ".m4a", ".m4b":
+		return "audio/mp4"
+	case ".ogg", ".oga", ".opus":
+		return "audio/ogg"
+	case ".flac":
+		return "audio/flac"
+	case ".wav":
+		return "audio/wav"
+	case ".wma":
+		return "audio/x-ms-wma"
+	default:
+		return ""
+	}
 }
 
 func BuildSOAPEnvelope(serviceType, action, bodyXML string) []byte {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // OpenHomePlaylistServiceType is the service type of the OpenHome Playlist
@@ -57,6 +58,32 @@ func (c *Client) OpenHomeInsert(ctx context.Context, controlURL string, afterID 
 // Stop take no arguments.
 func (c *Client) OpenHomeSeekID(ctx context.Context, controlURL string, entryID uint64) error {
 	return c.openHomeAction(ctx, controlURL, "SeekId", soapArgument("Value", strconv.FormatUint(entryID, 10)))
+}
+
+func (c *Client) openHomeSeekSecondAbsolute(ctx context.Context, controlURL string, target time.Duration) error {
+	seconds := target / time.Second
+	if target < 0 || seconds > 1<<32-1 {
+		return fmt.Errorf("seek position outside OpenHome range")
+	}
+	return c.openHomeAction(ctx, controlURL, "SeekSecondAbsolute", soapArgument("Value", strconv.FormatInt(int64(seconds), 10)))
+}
+
+func (c *Client) openHomeID(ctx context.Context, controlURL string) (uint64, error) {
+	inner, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "Id", "")
+	if err != nil {
+		return 0, err
+	}
+	var result struct {
+		Value string `xml:"Value"`
+	}
+	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
+		return 0, fmt.Errorf("decode Id response: %w", err)
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(result.Value), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid current track ID: %w", err)
+	}
+	return id, nil
 }
 
 // OpenHomeDeleteID removes a single playlist entry, leaving the rest of the
@@ -123,11 +150,19 @@ func (c *Client) pauseDevice(ctx context.Context, device Device) error {
 	return c.PauseWithService(ctx, device.AVTransportURL, device.AVTransportService())
 }
 
-// stopPlayback ends playback on a renderer, routing OpenHome Playlist-only
-// devices through their playlist service.
-func (c *Client) stopPlayback(ctx context.Context, device Device) error {
+// stopPlayback ends playback on a renderer. An OpenHome playlist may already
+// have advanced to a track that belongs to someone else.
+func (c *Client) stopPlayback(ctx context.Context, device Device, entryID uint64) error {
 	if device.usesOpenHomePlaylist() {
-		return c.OpenHomeStop(ctx, device.OpenHomePlaylistControlURL)
+		if entryID == 0 {
+			return nil
+		}
+		controlURL := device.OpenHomePlaylistControlURL
+		id, err := c.openHomeID(ctx, controlURL)
+		if err != nil || id != entryID {
+			return err
+		}
+		return c.OpenHomeStop(ctx, controlURL)
 	}
 	return c.StopWithService(ctx, device.AVTransportURL, device.AVTransportService())
 }

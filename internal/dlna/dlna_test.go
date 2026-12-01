@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -472,8 +473,18 @@ func TestDiscoverDeduplicatesAndSorts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		name := strings.TrimPrefix(r.URL.Path, "/")
-		fmt.Fprintf(w, "<root><device><UDN>uuid:%s</UDN><friendlyName>%s</friendlyName><serviceList>"+
-			"<service><serviceType>%s</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>", name, name, avTransportType)
+		renderer := func(name, endpoint string) string {
+			return fmt.Sprintf("<device><UDN>uuid:%s</UDN><friendlyName>%s</friendlyName><serviceList>"+
+				"<service><serviceType>%s</serviceType><controlURL>%s</controlURL></service></serviceList></device>", name, name, avTransportType, endpoint)
+		}
+		if name == "alpha" {
+			fmt.Fprint(w, "<root><device><deviceList>",
+				renderer("off-peer", "http://192.0.2.1/control"),
+				renderer("beta", "/beta-control"), renderer(name, "/control"),
+				"</deviceList></device></root>")
+			return
+		}
+		fmt.Fprint(w, "<root>", renderer(name, "/control"), "</root>")
 	}))
 	defer server.Close()
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -511,8 +522,9 @@ func TestDiscoverDeduplicatesAndSorts(t *testing.T) {
 	receive(t, done)
 	targetsMu.Lock()
 	defer targetsMu.Unlock()
-	if err != nil || calls.Load() != 2 || len(devices) != 2 ||
-		devices[0].FriendlyName != "alpha" || devices[1].FriendlyName != "Zebra" ||
+	if err != nil || calls.Load() != 2 || len(devices) != 3 ||
+		devices[0].FriendlyName != "alpha" || devices[1].FriendlyName != "beta" ||
+		devices[1].AVTransportURL != server.URL+"/beta-control" || devices[2].FriendlyName != "Zebra" ||
 		!slices.Equal(targets, []string{avTransportType, mediaRendererType}) {
 		t.Fatalf("devices = %+v, %v; requests = %d; targets = %v", devices, err, calls.Load(), targets)
 	}
@@ -718,5 +730,74 @@ func TestClientReadsSOAP12Fault(t *testing.T) {
 				t.Fatalf("lost SOAP fault detail: %+v", f)
 			}
 		})
+	}
+}
+
+func TestOpenHomeSeekAndStopRespectCastTrack(t *testing.T) {
+	for _, current := range []string{"7", "8", "invalid"} {
+		t.Run(current, func(t *testing.T) {
+			var actions []string
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPAction"), `"`), "#")
+				mu.Lock()
+				actions = append(actions, action)
+				mu.Unlock()
+				var reply string
+				switch action {
+				case "Insert":
+					reply = "<NewId>7</NewId>"
+				case "Id":
+					reply = "<Value>" + current + "</Value>"
+				case "SeekSecondAbsolute", "DeleteId":
+					body, err := io.ReadAll(r.Body)
+					want := "<Value>7</Value>"
+					if action == "SeekSecondAbsolute" {
+						want = "<Value>65</Value>"
+					}
+					if err != nil || !strings.Contains(string(body), want) {
+						t.Errorf("%s = %q, %v", action, body, err)
+					}
+				}
+				writeXML(w, http.StatusOK, BuildSOAPEnvelope(OpenHomePlaylistServiceType, action+"Response", reply))
+			}))
+			defer srv.Close()
+			c := NewController(NewClient(srv.Client()))
+			defer c.Close()
+			c.SetPollInterval(time.Hour)
+			dev := Device{ID: "uuid:track-" + current, OpenHomePlaylistControlURL: srv.URL}
+			if err := c.Cast(t.Context(), dev, "Radio", "http://example.test/radio.mp3", nil, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Seek(t.Context(), 65*time.Second+time.Millisecond); err != nil {
+				t.Error(err)
+			}
+			if err := c.Stop(t.Context()); (err != nil) != (current == "invalid") {
+				t.Fatalf("stop %s: %v", current, err)
+			}
+			want := []string{"Insert", "SeekId", "Play", "SeekSecondAbsolute", "Id"}
+			if current == "7" {
+				want = append(want, "Stop")
+			}
+			want = append(want, "DeleteId")
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(actions, want) {
+				t.Fatalf("SOAP actions = %v, want %v", actions, want)
+			}
+		})
+	}
+}
+
+func TestDIDLLiteAdvertisesAudioBroadcastMIME(t *testing.T) {
+	for _, tc := range []struct{ url, mime string }{
+		{"https://stream.example/radio.MP3?token=1", "audio/mpeg"},
+		{"http://stream.example/listen.aac", "audio/aac"},
+		{"rtsp://stream.example/live.m4a", "audio/mp4"},
+	} {
+		got := BuildDIDLLite("Radio", tc.url)
+		if !strings.Contains(got, ":*:"+tc.mime+":") || !strings.Contains(got, "object.item.audioItem.audioBroadcast") {
+			t.Fatalf("DIDL-Lite for %s = %s", tc.url, got)
+		}
 	}
 }

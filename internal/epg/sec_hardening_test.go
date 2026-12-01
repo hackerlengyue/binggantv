@@ -761,3 +761,30 @@ func TestSecHardeningEPGFetchClientInstallsDialGuard(t *testing.T) {
 		t.Fatal("a custom RoundTripper must come back unchanged: it has no dialer to guard")
 	}
 }
+
+func TestCleanupCalendarPrunesExpiredFallbackExports(t *testing.T) {
+	secSetTempDir(t, t.TempDir())
+	shared := filepath.Join(os.TempDir(), defaultCalendarDirName)
+	if err := os.WriteFile(shared, []byte("occupy default directory name"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := WriteProgrammeICSFile("", "News", secCalendarProbe(), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := WriteProgrammeICSFile("", "News", secCalendarProbe(), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	then := time.Now().Add(-2 * icsShutdownStaleAge)
+	if err := os.Chtimes(stale, then, then); err != nil {
+		t.Fatal(err)
+	}
+	CleanupCalendarTempDir()
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale fallback export still exists: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("recent export was pruned: %v", err)
+	}
+}

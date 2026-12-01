@@ -414,7 +414,8 @@ func requestLLM(ctx context.Context, config TranslatorConfig, userMessage string
 	}
 	var response struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				// Content is a string for OpenAI-style endpoints and an array of
 				// typed parts for Anthropic- and Responses-style gateways.
 				Content json.RawMessage `json:"content"`
@@ -427,7 +428,11 @@ func requestLLM(ctx context.Context, config TranslatorConfig, userMessage string
 	if len(response.Choices) == 0 {
 		return "", errors.New("missing choices in LLM response")
 	}
-	text := strings.TrimSpace(stripThinkBlocks(llmMessageText(response.Choices[0].Message.Content)))
+	choice := response.Choices[0]
+	if choice.FinishReason == "length" {
+		return "", errLLMTruncated
+	}
+	text := strings.TrimSpace(stripThinkBlocks(llmMessageText(choice.Message.Content)))
 	for _, pair := range [...][2]string{{`"`, `"`}, {"'", "'"}, {"“", "”"}, {"‘", "’"}, {"「", "」"}, {"『", "』"}, {"«", "»"}} {
 		left, right := pair[0], pair[1]
 		if len(text) >= len(left)+len(right) && strings.HasPrefix(text, left) && strings.HasSuffix(text, right) {
@@ -1123,7 +1128,11 @@ func requestTencent(ctx context.Context, config TranslatorConfig, text string) (
 		return "", errors.New("invalid Tencent response")
 	}
 	if response.Response.Error != nil {
-		return "", fmt.Errorf("Tencent API rejected the request (%q)", response.Response.Error.Code)
+		code := response.Response.Error.Code
+		if code == "RequestLimitExceeded" || strings.HasPrefix(code, "RequestLimitExceeded.") {
+			return "", &TranslationRequestError{Code: TransErrRateLimited, Provider: ProviderTencent, Message: "Tencent request limit exceeded"}
+		}
+		return "", fmt.Errorf("Tencent API rejected the request (%q)", code)
 	}
 	return response.Response.TargetText, nil
 }
