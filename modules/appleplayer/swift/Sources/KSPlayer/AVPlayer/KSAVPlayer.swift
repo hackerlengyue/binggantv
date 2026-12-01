@@ -418,6 +418,8 @@ extension KSAVPlayer {
             }
             duration = item.duration.seconds
             fileSize = Double(mediaPlayerTracks.reduce(Float.zero) { $0 + $1.estimatedDataRate }) * duration / 8
+            updateBufferState(item: item)
+            updatePlayableDuration(item: item)
             isReadyToPlay = true
         } else if item.status == .failed {
             error = item.error
@@ -456,12 +458,24 @@ extension KSAVPlayer {
         if let first {
             playableTime = first.timeRangeValue.end.seconds
             guard playableTime > 0 else { return }
-            let loadedTime = playableTime - currentPlaybackTime
-            guard loadedTime > 0 else { return }
-            bufferingProgress = Int(min(loadedTime * 100 / item.preferredForwardBufferDuration, 100))
+            if duration.isFinite, duration > 0, playableTime >= duration {
+                bufferingProgress = 100
+            } else {
+                let loadedTime = playableTime - currentPlaybackTime
+                guard loadedTime > 0 else { return }
+                bufferingProgress = Int(min(loadedTime * 100 / item.preferredForwardBufferDuration, 100))
+            }
             if bufferingProgress >= 100 {
                 loadState = .playable
             }
+        }
+    }
+
+    private func updateBufferState(item: AVPlayerItem) {
+        if item.isPlaybackBufferEmpty {
+            loadState = .loading
+        } else if item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull {
+            loadState = .playable
         }
     }
 
@@ -552,17 +566,12 @@ extension KSAVPlayer {
         let changeHandler: @Sendable (AVPlayerItem, NSKeyValueObservedChange<Bool>) -> Void = { [weak self] item, _ in
             runOnMainThread { [weak self] in
                 guard let self, self.player.currentItem === item else { return }
-                // 在主线程更新进度
-                if item.isPlaybackBufferEmpty {
-                    self.loadState = .loading
-                } else if item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull {
-                    self.loadState = .playable
-                }
+                self.updateBufferState(item: item)
             }
         }
         bufferEmptyObservation = playerItem.observe(\.isPlaybackBufferEmpty, changeHandler: changeHandler)
-        likelyToKeepUpObservation = playerItem.observe(\.isPlaybackLikelyToKeepUp, changeHandler: changeHandler)
-        bufferFullObservation = playerItem.observe(\.isPlaybackBufferFull, changeHandler: changeHandler)
+        likelyToKeepUpObservation = playerItem.observe(\.isPlaybackLikelyToKeepUp, options: [.initial, .new], changeHandler: changeHandler)
+        bufferFullObservation = playerItem.observe(\.isPlaybackBufferFull, options: [.initial, .new], changeHandler: changeHandler)
     }
 }
 

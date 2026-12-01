@@ -154,6 +154,7 @@ public class KSMEPlayer: NSObject {
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(2)
         #endif
         NotificationCenter.default.removeObserver(self)
+        stopAudioOutput()
         videoOutput?.invalidate()
         playerItem.shutdown()
     }
@@ -162,6 +163,16 @@ public class KSMEPlayer: NSObject {
 // MARK: - private functions
 
 private extension KSMEPlayer {
+    func stopAudioOutput() {
+        audioOutput.renderSource = nil
+        if let engine = audioOutput as? AudioEnginePlayer {
+            engine.shutdown()
+        } else {
+            audioOutput.pause()
+            audioOutput.flush()
+        }
+    }
+
     func playOrPause() {
         runOnMainThread { [weak self] in
             guard let self else { return }
@@ -233,28 +244,46 @@ extension KSMEPlayer: MEPlayerDelegate {
         }
     }
 
-    func sourceDidFailed(error: NSError?) {
-        runOnMainThread { [weak self] in
-            guard let self else { return }
+    func sourceDidFailed(_ item: MEPlayerItem, error: NSError) {
+        runOnMainThread { [weak self, weak item] in
+            guard let self, let item, self.playerItem === item, !item.isClosed() else { return }
             self.delegate?.finish(player: self, error: error)
         }
     }
 
-    func sourceDidFinished() {
-        runOnMainThread { [weak self] in
-            guard let self else { return }
+    func sourceDidFinished(_ item: MEPlayerItem) {
+        runOnMainThread { [weak self, weak item] in
+            guard let self, let item, self.playerItem === item, !item.isClosed() else { return }
             if self.options.isLoopPlay {
                 self.loopCount += 1
+                if let renderer = self.audioOutput as? AudioRendererPlayer {
+                    // Stop pulling audio before the item hands off to its
+                    // next loop queue. Resume after the handoff on main.
+                    renderer.pause()
+                    renderer.flush()
+                }
                 self.delegate?.playBack(player: self, loopCount: self.loopCount)
-                self.audioOutput.play()
-                self.videoOutput?.play()
+                DispatchQueue.main.async { [weak self, weak item] in
+                    guard let self, let item, self.playerItem === item, !item.isClosed(),
+                          self.playbackState == .playing, self.loadState == .playable else { return }
+                    self.audioOutput.play()
+                    self.videoOutput?.play()
+                }
             } else {
                 self.playbackState = .finished
             }
         }
     }
 
-    func sourceDidChange(loadingState: LoadingState) {
+    func sourceDidChange(_ item: MEPlayerItem, loadingState: LoadingState) {
+        runOnMainThread { [weak self, weak item] in
+            guard let self, let item, self.playerItem === item, !item.isClosed() else { return }
+            self.updateLoadingState(loadingState)
+        }
+    }
+
+    @MainActor
+    private func updateLoadingState(_ loadingState: LoadingState) {
         if loadingState.isEndOfFile {
             playableTime = duration
         } else {
@@ -264,10 +293,7 @@ extension KSMEPlayer: MEPlayerDelegate {
             if !loadingState.isEndOfFile, loadingState.isStarved, options.preferredForwardBufferDuration != 0 {
                 loadState = .loading
                 if playbackState == .playing {
-                    runOnMainThread { [weak self] in
-                        // 在主线程更新进度
-                        self?.bufferingProgress = 0
-                    }
+                    bufferingProgress = 0
                 }
             }
         } else {
@@ -296,10 +322,7 @@ extension KSMEPlayer: MEPlayerDelegate {
                 }
             }
             if playbackState == .playing {
-                runOnMainThread { [weak self] in
-                    // 在主线程更新进度
-                    self?.bufferingProgress = progress
-                }
+                bufferingProgress = progress
             }
         }
         if duration == 0, playbackState == .playing, loadState == .playable {
@@ -343,7 +366,6 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func replace(url: URL, options: KSOptions) {
         KSLog("replaceUrl \(self)")
         shutdown()
-        playerItem.delegate = nil
         playerItem = MEPlayerItem(url: url, options: options)
         if options.videoDisable {
             videoOutput = nil
@@ -380,6 +402,17 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        runOnMainThread { [weak self] in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.seekOnMainThread(time: time, completion: completion)
+        }
+    }
+
+    @MainActor
+    private func seekOnMainThread(time: TimeInterval, completion: @escaping (Bool) -> Void) {
         guard time.isFinite else {
             completion(false)
             return
@@ -396,37 +429,35 @@ extension KSMEPlayer: MediaPlayerProtocol {
         seekGeneration &+= 1
         let generation = seekGeneration
         let restoreState = stateBeforeSeek
+        let item = playerItem
+        let seekTime = time >= duration && options.isLoopPlay ? 0 : time
         playbackState = .seeking
-        runOnMainThread { [weak self] in
-            self?.bufferingProgress = 0
+        bufferingProgress = 0
+        guard playerItem === item, generation == seekGeneration else {
+            completion(false)
+            return
         }
-        let seekTime: TimeInterval
-        if time >= duration, options.isLoopPlay {
-            seekTime = 0
-        } else {
-            seekTime = time
-        }
-        playerItem.seek(time: seekTime) { [weak self] result in
-            guard let self else { return }
-            guard generation == self.seekGeneration else {
-                completion(false)
-                return
-            }
-            if result {
-                self.audioOutput.flush()
-                runOnMainThread { [weak self] in
-                    guard let self else { return }
+        item.seek(time: seekTime) { [weak self, weak item] result in
+            runOnMainThread { [weak self, weak item] in
+                guard let self, let item, self.playerItem === item, !item.isClosed(),
+                      generation == self.seekGeneration else {
+                    completion(false)
+                    return
+                }
+                if result {
+                    self.audioOutput.flush()
                     if let controlTimebase = self.videoOutput?.displayLayer.controlTimebase {
                         let position = self.currentPlaybackTime
-                        guard position.isFinite else { return }
-                        CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: clampToInt64(max(0, position)), timescale: 1))
+                        if position.isFinite {
+                            CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: clampToInt64(max(0, position)), timescale: 1))
+                        }
                     }
                 }
+                if self.playbackState == .seeking {
+                    self.playbackState = restoreState
+                }
+                completion(result)
             }
-            if self.playbackState == .seeking {
-                self.playbackState = restoreState
-            }
-            completion(result)
         }
     }
 
@@ -463,9 +494,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func shutdown() {
         KSLog("shutdown \(self)")
         seekGeneration &+= 1
-        // Release the audio hardware now rather than on the async
-        // playOrPause() hop that follows the state change.
-        audioOutput.pause()
+        stopAudioOutput()
         playbackState = .stopped
         loadState = .idle
         isReadyToPlay = false
@@ -531,8 +560,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func select(track: some MediaPlayerTrack) {
-        let isSeek = playerItem.select(track: track)
-        if isSeek {
+        if playerItem.select(track: track) {
             audioOutput.flush()
         }
     }

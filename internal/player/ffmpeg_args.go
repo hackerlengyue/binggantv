@@ -242,7 +242,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		}
 		audioInput, _ = ResolveMediaInput(audioInput)
 		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
-			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex)))
+			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
 	} else if opts.ExplicitAudioTrack || opts.AudioTrackIndex > 0 {
 		// Split Fusion audio sources may have no video stream.
 		args = append(args, "-map", "0:v:0?", "-map", "0:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")

@@ -263,9 +263,9 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 		return 0, true
 	}
 
-	if audioEnded {
-		// An ended audio track cannot catch up. Let the video continue and
-		// clear escalation so a later seek back into audio can sync again.
+	videoEnded := fusionPlaybackEnded(f.video)
+	if audioEnded || videoEnded {
+		// Let the remaining track finish and clear escalation for a later seek.
 		if f.correctingRole != "" {
 			f.restoreBaseRatesLocked(base)
 		}

@@ -40,10 +40,10 @@ protocol CodecCapacityDelegate: AnyObject {
 }
 
 protocol MEPlayerDelegate: AnyObject {
-    func sourceDidChange(loadingState: LoadingState)
+    func sourceDidChange(_ item: MEPlayerItem, loadingState: LoadingState)
     func sourceDidOpened(_ item: MEPlayerItem)
-    func sourceDidFailed(error: NSError?)
-    func sourceDidFinished()
+    func sourceDidFailed(_ item: MEPlayerItem, error: NSError)
+    func sourceDidFinished(_ item: MEPlayerItem)
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64)
 }
 

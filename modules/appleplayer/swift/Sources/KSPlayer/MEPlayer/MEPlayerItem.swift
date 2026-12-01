@@ -236,9 +236,17 @@ public final class MEPlayerItem: @unchecked Sendable {
                 return false
             }
         }
-        seek(time: currentPlaybackTime) { _ in
+        if seekable, !options.isLiveStream {
+            seek(time: currentPlaybackTime) { _ in }
+            return true
         }
-        return true
+        // Both audio streams use the same decode queue. Drop the old stream's
+        // buffered audio, leaving the video queue and demux position intact.
+        if assetTrack.mediaType == .audio {
+            audioTrack?.flushDecodedFrames()
+            return true
+        }
+        return false
     }
 }
 
@@ -253,7 +261,7 @@ extension MEPlayerItem {
         }
         state = .failed
         condition.unlock()
-        delegate?.sourceDidFailed(error: error)
+        delegate?.sourceDidFailed(self, error: error)
         setTimerFireDate(.distantFuture)
     }
 
@@ -401,7 +409,7 @@ extension MEPlayerItem {
             }
             condition.unlock()
             if !wasClosed {
-                delegate?.sourceDidFinished()
+                delegate?.sourceDidFinished(self)
             }
             return
         }
@@ -475,16 +483,7 @@ extension MEPlayerItem {
             startRecord(url: outputURL)
         }
         if videoTrack == nil, audioTrack == nil {
-            condition.lock()
-            let wasClosed = (state == .closed)
-            if !wasClosed {
-                state = .failed
-            }
-            condition.unlock()
-            if !wasClosed {
-                delegate?.sourceDidFailed(error: nil)
-                setTimerFireDate(.distantFuture)
-            }
+            fail(NSError(errorCode: .videoTracksUnplayable))
         } else {
             condition.lock()
             let wasClosed = (state == .closed)
@@ -1153,7 +1152,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
             // Trimming may have emptied a queue: only start when still playable.
             loadingState = options.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
         }
-        delegate?.sourceDidChange(loadingState: loadingState)
+        delegate?.sourceDidChange(self, loadingState: loadingState)
         if loadingState.isPlayable {
             isFirst = false
             isSeek = false
@@ -1288,7 +1287,7 @@ extension MEPlayerItem: CodecCapacityDelegate {
     private func handleCodecDidFinished() {
         let allSatisfy = videoAudioTracks.allSatisfy(\.isDrained)
         if allSatisfy {
-            delegate?.sourceDidFinished()
+            delegate?.sourceDidFinished(self)
             timer.fireDate = Date.distantFuture
             if options.isLoopPlay {
                 setAudioStalled(audioTrack == nil)

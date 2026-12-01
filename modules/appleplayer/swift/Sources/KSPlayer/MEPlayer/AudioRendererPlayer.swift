@@ -9,10 +9,14 @@ import AVFoundation
 import Foundation
 
 public class AudioRendererPlayer: AudioOutput {
-    public var playbackRate: Float = 1 {
-        didSet {
-            if !isPaused {
-                synchronizer.rate = playbackRate
+    public var playbackRate: Float {
+        get { serializationQueue.sync { desiredRate } }
+        set {
+            serializationQueue.sync {
+                desiredRate = newValue
+                if isPlaying, !needsAnchor {
+                    synchronizer.rate = newValue
+                }
             }
         }
     }
@@ -35,14 +39,20 @@ public class AudioRendererPlayer: AudioOutput {
         }
     }
 
-    public weak var renderSource: OutputRenderSourceDelegate?
+    public var renderSource: OutputRenderSourceDelegate? {
+        get { serializationQueue.sync { source } }
+        set { serializationQueue.sync { source = newValue } }
+    }
+
+    private weak var source: OutputRenderSourceDelegate?
     private var periodicTimeObserver: Any?
-    private let renderer = AVSampleBufferAudioRenderer()
+    let renderer = AVSampleBufferAudioRenderer()
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let serializationQueue = DispatchQueue(label: "ks.player.serialization.queue")
-    var isPaused: Bool {
-        synchronizer.rate == 0
-    }
+    private var desiredRate: Float = 1
+    private var isPlaying = false
+    private var needsAnchor = true
+    private var pendingFrame: AudioFrame?
 
     public required init() {
         synchronizer.addRenderer(renderer)
@@ -62,50 +72,31 @@ public class AudioRendererPlayer: AudioOutput {
     }
 
     public func play() {
-        let time: CMTime
-        if #available(macOS 11.3, iOS 14.5, tvOS 14.5, *) {
-            // 判断是否有足够的缓存，有的话就用当前的时间。seek的话，需要清空缓存，这样才能取到最新的时间。
-            if renderer.hasSufficientMediaDataForReliablePlaybackStart {
-                time = synchronizer.currentTime()
-            } else {
-                if let currentRender = renderSource?.getAudioOutputRender() {
-                    time = currentRender.cmtime
-                } else {
-                    time = .zero
+        serializationQueue.sync {
+            renderer.stopRequestingMediaData()
+            isPlaying = true
+            if !needsAnchor {
+                synchronizer.rate = desiredRate
+            }
+            renderer.requestMediaDataWhenReady(on: serializationQueue) { [weak self] in
+                self?.request()
+            }
+            if periodicTimeObserver == nil {
+                periodicTimeObserver = synchronizer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.01), queue: serializationQueue) { [weak self] time in
+                    guard let self, self.isPlaying, !self.needsAnchor else { return }
+                    self.source?.setAudio(time: time, position: -1)
                 }
             }
-        } else {
-            if let currentRender = renderSource?.getAudioOutputRender() {
-                time = currentRender.cmtime
-            } else {
-                time = .zero
-            }
-        }
-        synchronizer.setRate(playbackRate, time: time)
-        // 要手动的调用下，这样才能及时的更新音频的时间
-        renderSource?.setAudio(time: time, position: -1)
-        renderer.requestMediaDataWhenReady(on: serializationQueue) { [weak self] in
-            guard let self else {
-                return
-            }
-            self.request()
-        }
-        // play() runs on every resume. Registering a second observer without
-        // removing the first leaked one time observer per resume, and every
-        // later render tick was then delivered N times.
-        removePeriodicTimeObserver()
-        periodicTimeObserver = synchronizer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.01), queue: .main) { [weak self] time in
-            guard let self else {
-                return
-            }
-            self.renderSource?.setAudio(time: time, position: -1)
         }
     }
 
     public func pause() {
-        synchronizer.rate = 0
-        renderer.stopRequestingMediaData()
-        removePeriodicTimeObserver()
+        serializationQueue.sync {
+            isPlaying = false
+            synchronizer.rate = 0
+            renderer.stopRequestingMediaData()
+            removePeriodicTimeObserver()
+        }
     }
 
     private func removePeriodicTimeObserver() {
@@ -123,31 +114,46 @@ public class AudioRendererPlayer: AudioOutput {
     }
 
     public func flush() {
-        renderer.flush()
+        serializationQueue.sync {
+            synchronizer.rate = 0
+            pendingFrame = nil
+            needsAnchor = true
+            renderer.flush()
+        }
     }
 
     private func request() {
-        while renderer.isReadyForMoreMediaData, !isPaused {
-            guard let render = renderSource?.getAudioOutputRender() else {
-                break
-            }
-            guard render.numberOfSamples > 0 else { continue }
-            var array = [render]
-            let loopCount = Int32(render.audioFormat.sampleRate) / 20 / Int32(render.numberOfSamples) - 2
-            if loopCount > 0 {
-                for _ in 0 ..< loopCount {
-                    guard let render = renderSource?.getAudioOutputRender() else { break }
-                    array.append(render)
+        while renderer.isReadyForMoreMediaData, isPlaying {
+            let first = pendingFrame ?? source?.getAudioOutputRender()
+            pendingFrame = nil
+            guard let first else { break }
+            guard first.numberOfSamples > 0 else { continue }
+            var frames = [first]
+            let samplesPerBatch = Int(exactly: (first.sampleRate / 20).rounded(.down)) ?? 0
+            let extraFrames = max(0, samplesPerBatch / Int(first.numberOfSamples) - 2)
+            for _ in 0 ..< extraFrames {
+                guard let next = source?.getAudioOutputRender() else { break }
+                guard next.numberOfSamples > 0 else { continue }
+                guard next.audioFormat == first.audioFormat else {
+                    pendingFrame = next
+                    break
                 }
+                frames.append(next)
             }
-            if array.count > 1, let merged = AudioFrame(array: array) {
-                array = [merged]
+            if frames.count > 1, let merged = AudioFrame(array: frames) {
+                frames = [merged]
             }
-            for frame in array {
+            for frame in frames {
                 guard let sampleBuffer = frame.toCMSampleBuffer() else { continue }
                 let channelCount = frame.channelCount
                 renderer.audioTimePitchAlgorithm = channelCount > 2 ? .spectral : .timeDomain
                 renderer.enqueue(sampleBuffer)
+                if needsAnchor {
+                    // Wait for a real sample before starting the clock. Live inputs can begin at any PTS.
+                    needsAnchor = false
+                    synchronizer.setRate(desiredRate, time: frame.cmtime)
+                    source?.setAudio(time: frame.cmtime, position: -1)
+                }
                 #if !os(macOS)
                 if AVAudioSession.sharedInstance().preferredInputNumberOfChannels != channelCount {
                     try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(channelCount))

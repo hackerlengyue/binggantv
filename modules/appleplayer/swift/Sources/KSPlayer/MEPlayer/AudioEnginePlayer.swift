@@ -122,7 +122,12 @@ public class AudioEnginePlayer: AudioOutput {
     private let engineLock = NSLock()
     private var desiredVolume: Float = 1.0
     private var isPlayingDesired = false
+    private var outputGraphNeedsRebuild = false
+    private var configurationGeneration: UInt64 = 0
     private var configurationChangeObserver: NSObjectProtocol?
+    var outputCallbacksInstalled: (configurationChange: Bool, renderNotify: Bool) {
+        engineLock.withLock { (configurationChangeObserver != nil, renderNotifyRegistration != nil) }
+    }
     public var renderSource: OutputRenderSourceDelegate? {
         get { renderState.renderSource }
         set { renderState.renderSource = newValue }
@@ -166,26 +171,26 @@ public class AudioEnginePlayer: AudioOutput {
     public required init() {
         engine.attach(timePitch)
         timePitch.bypass = abs(timePitch.rate - 1.0) < 0.001
-        addRenderNotify(outputNode: engine.outputNode)
-        renderState.updateLatency(currentOutputLatency())
-        renderState.prepareAudioFormat = { [weak self] format in
+        renderState.prepareAudioFormat = { [weak self] format, generation in
             guard let self else { return }
-            self.prepare(audioFormat: format)
-            self.renderState.finishPreparingFormat()
+            self.prepare(audioFormat: format, renderGeneration: generation)
+            self.renderState.finishPreparingFormat(generation: generation)
         }
+    }
+
+    private func observeConfigurationChanges() {
         #if os(macOS)
+        guard configurationChangeObserver == nil else { return }
+        let generation = configurationGeneration
         configurationChangeObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
-                self?.rebuildAfterOutputFormatChange()
+                self?.rebuildAfterOutputFormatChange(configurationGeneration: generation)
             }
         }
         #endif
     }
 
     deinit {
-        if let configurationChangeObserver {
-            NotificationCenter.default.removeObserver(configurationChangeObserver)
-        }
         shutdown()
     }
 
@@ -195,16 +200,38 @@ public class AudioEnginePlayer: AudioOutput {
         guard renderState.beginShutdown() else { return }
         pendingOutputRebuild?.cancel()
         pendingOutputRebuild = nil
+        outputRebuildAttempts = 0
+        outputGraphNeedsRebuild = false
         isPlayingDesired = false
-        removeRenderNotify()
+        configurationGeneration &+= 1
+        if let configurationChangeObserver {
+            NotificationCenter.default.removeObserver(configurationChangeObserver)
+            self.configurationChangeObserver = nil
+        }
         engine.stop()
+        removeRenderNotify()
         engine.reset()
+        if let sourceNode {
+            engine.detach(sourceNode)
+            self.sourceNode = nil
+        }
+        sourceNodeAudioFormat = nil
     }
 
     public func prepare(audioFormat: AVAudioFormat) {
+        prepare(audioFormat: audioFormat, renderGeneration: nil)
+    }
+
+    private func prepare(audioFormat: AVAudioFormat, renderGeneration: UInt64?) {
         engineLock.lock()
         defer { engineLock.unlock() }
-        guard !renderState.shuttingDown, sourceNodeAudioFormat != audioFormat else { return }
+        if let renderGeneration {
+            guard renderState.canPrepareFormat(generation: renderGeneration) else { return }
+        } else {
+            renderState.resumeAfterShutdown()
+            observeConfigurationChanges()
+        }
+        guard sourceNodeAudioFormat != audioFormat else { return }
         sourceNodeAudioFormat = audioFormat
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
@@ -258,7 +285,7 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     private func scheduleOutputRebuild() {
-        guard pendingOutputRebuild == nil,
+        guard isPlayingDesired, pendingOutputRebuild == nil,
               outputRebuildAttempts < AudioEnginePlayer.maxOutputRebuildAttempts
         else { return }
         outputRebuildAttempts += 1
@@ -271,14 +298,17 @@ public class AudioEnginePlayer: AudioOutput {
         DispatchQueue.main.asyncAfter(deadline: .now() + AudioEnginePlayer.outputRebuildRetryDelay, execute: work)
     }
 
-    private func rebuildAfterOutputFormatChange(retryGeneration: UInt64? = nil) {
+    private func rebuildAfterOutputFormatChange(retryGeneration: UInt64? = nil, configurationGeneration: UInt64? = nil) {
         engineLock.lock()
         defer { engineLock.unlock() }
         guard !renderState.shuttingDown else { return }
+        if let configurationGeneration, configurationGeneration != self.configurationGeneration { return }
         if let retryGeneration {
             guard pendingOutputRebuild != nil, outputRebuildGeneration == retryGeneration else { return }
             pendingOutputRebuild = nil
         }
+        outputGraphNeedsRebuild = true
+        guard isPlayingDesired else { return }
         engine.stop()
         engine.reset()
         rebuildOutputGraph()
@@ -291,12 +321,14 @@ public class AudioEnginePlayer: AudioOutput {
             addRenderNotify(outputNode: outputNode)
         }
         guard connectMainMixerToOutput(fallbackFormat: sourceNodeAudioFormat) else {
+            outputGraphNeedsRebuild = true
             scheduleOutputRebuild()
             return
         }
         pendingOutputRebuild?.cancel()
         pendingOutputRebuild = nil
         outputRebuildAttempts = 0
+        outputGraphNeedsRebuild = false
         if let sourceNode, let sourceNodeAudioFormat {
             engine.connect(nodes: [sourceNode] + audioNodes(), format: sourceNodeAudioFormat)
         }
@@ -339,12 +371,15 @@ public class AudioEnginePlayer: AudioOutput {
         defer { engineLock.unlock() }
         guard !renderState.shuttingDown else { return }
         isPlayingDesired = true
-        guard !engine.isRunning else { return }
-        if pendingOutputRebuild != nil || outputRebuildAttempts != 0 {
+        guard sourceNode != nil, !engine.isRunning else { return }
+        if outputGraphNeedsRebuild || pendingOutputRebuild != nil || outputRebuildAttempts != 0 {
+            engine.stop()
+            engine.reset()
             rebuildOutputGraph()
         } else {
             let format = engine.outputNode.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else {
+                outputGraphNeedsRebuild = true
                 scheduleOutputRebuild()
                 return
             }
@@ -364,6 +399,9 @@ public class AudioEnginePlayer: AudioOutput {
         engineLock.lock()
         defer { engineLock.unlock() }
         isPlayingDesired = false
+        pendingOutputRebuild?.cancel()
+        pendingOutputRebuild = nil
+        outputRebuildAttempts = 0
         if engine.isRunning {
             engine.pause()
         }
@@ -428,7 +466,7 @@ final class AudioEngineRenderState {
     // A short frame can be consumed and dequeued before the output unit's
     // post-render notification. Keep its clock sample until that notification.
     private var pendingClock: (frame: AudioFrame, readOffset: UInt32)?
-    var prepareAudioFormat: ((AVAudioFormat) -> Void)?
+    var prepareAudioFormat: ((AVAudioFormat, UInt64) -> Void)?
 
     deinit {
         renderLock.deinitialize(count: 1)
@@ -462,9 +500,17 @@ final class AudioEngineRenderState {
         currentRender = nil
         pendingClock = nil
         currentRenderReadOffset = 0
+        renderGeneration &+= 1
+        pendingFormatPrepare = false
         os_unfair_lock_unlock(renderLock)
         withExtendedLifetime(oldRender) {}
         return !wasShuttingDown
+    }
+
+    func resumeAfterShutdown() {
+        os_unfair_lock_lock(renderLock)
+        isShuttingDown = false
+        os_unfair_lock_unlock(renderLock)
     }
 
     func setFormat(_ format: AVAudioFormat) {
@@ -477,9 +523,17 @@ final class AudioEngineRenderState {
         os_unfair_lock_unlock(renderLock)
     }
 
-    func finishPreparingFormat() {
+    func canPrepareFormat(generation: UInt64) -> Bool {
         os_unfair_lock_lock(renderLock)
-        pendingFormatPrepare = false
+        defer { os_unfair_lock_unlock(renderLock) }
+        return !isShuttingDown && renderGeneration == generation
+    }
+
+    func finishPreparingFormat(generation: UInt64) {
+        os_unfair_lock_lock(renderLock)
+        if renderGeneration == generation {
+            pendingFormatPrepare = false
+        }
         os_unfair_lock_unlock(renderLock)
     }
 
@@ -496,6 +550,7 @@ final class AudioEngineRenderState {
         pendingClock = nil
         currentRenderReadOffset = 0
         renderGeneration &+= 1
+        pendingFormatPrepare = false
         outputLatency = latency
         os_unfair_lock_unlock(renderLock)
         withExtendedLifetime(oldRender) {}
@@ -563,13 +618,13 @@ final class AudioEngineRenderState {
                 || expectedIsInterleaved != activeRender.isInterleaved
             {
                 os_unfair_lock_lock(renderLock)
-                let shouldSchedule = !pendingFormatPrepare
-                pendingFormatPrepare = true
+                let shouldSchedule = !isShuttingDown && renderGeneration == generation && !pendingFormatPrepare
+                if shouldSchedule { pendingFormatPrepare = true }
                 os_unfair_lock_unlock(renderLock)
                 if shouldSchedule {
                     let format = activeRender.audioFormat
                     DispatchQueue.main.async { [prepareAudioFormat] in
-                        prepareAudioFormat?(format)
+                        prepareAudioFormat?(format, generation)
                     }
                 }
                 break

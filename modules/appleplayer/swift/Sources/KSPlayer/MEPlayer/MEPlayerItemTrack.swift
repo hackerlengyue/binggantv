@@ -167,12 +167,16 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func seek(time: TimeInterval) {
+        flushDecodedFrames(seekTarget: options.isAccurateSeek ? time : 0)
+    }
+
+    func flushDecodedFrames(seekTarget: TimeInterval = 0) {
         stateLock.lock()
         guard _state != .closed else {
             stateLock.unlock()
             return
         }
-        _seekTime = options.isAccurateSeek ? time : 0
+        _seekTime = seekTarget
         _isEndOfFile = false
         _state = .flush
         stateLock.unlock()
@@ -314,7 +318,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
     // Called with decoderLock held, including synchronous retries of this packet.
     private func decodePacket(_ packet: Packet) {
-        guard state == .decoding else { return }
+        guard state == .decoding, let assetTrack = packet.assetTrack else { return }
+        // A packet may already have been popped when a live audio switch
+        // flushes the queue. Its disabled stream must not refill that queue.
+        guard assetTrack.mediaType != .audio || assetTrack.isEnabled else { return }
         let trackID = packet.assetTrack.trackID
         var decoder = decoderMap.value(for: trackID, default: makeDecode(assetTrack: packet.assetTrack))
         if let fixedFormat = decoder as? VideoToolboxDecode, fixedFormat.retireIfFormatChanged(packet: packet) {
@@ -346,6 +353,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                     self.outputRenderQueue.push(frame) {
                         let state = self.state
                         return state != .flush && state != .closed && isCurrent()
+                            && (assetTrack.mediaType != .audio || assetTrack.isEnabled)
                     }
                     // A container that declares no frame rate (0/0) must not
                     // zero the pacing rate: loadedTime divides by it.
@@ -554,12 +562,12 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         }
     }
 
-    override func seek(time: TimeInterval) {
+    override func flushDecodedFrames(seekTarget: TimeInterval) {
         decode()
         let queues = stateLock.withLock { (_packetQueue, loopPacketQueue) }
         queues.0.flush()
         queues.1?.flush()
-        super.seek(time: time)
+        super.flushDecodedFrames(seekTarget: seekTarget)
     }
 
     override func shutdown() {

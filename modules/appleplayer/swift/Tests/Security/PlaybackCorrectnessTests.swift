@@ -30,9 +30,9 @@ private final class SourceProbe: MEPlayerDelegate {
     var bitrateChanges: Int { lock.withLock { adaptations } }
 
     func sourceDidOpened(_ item: MEPlayerItem) { lock.withLock { opened = true } }
-    func sourceDidFinished() { lock.withLock { finished = true } }
-    func sourceDidFailed(error: NSError?) { lock.withLock { failure = error } }
-    func sourceDidChange(loadingState: LoadingState) {}
+    func sourceDidFinished(_: MEPlayerItem) { lock.withLock { finished = true } }
+    func sourceDidFailed(_: MEPlayerItem, error: NSError) { lock.withLock { failure = error } }
+    func sourceDidChange(_: MEPlayerItem, loadingState: LoadingState) {}
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64) { lock.withLock { adaptations += 1 } }
 }
 
@@ -333,6 +333,9 @@ struct PlaybackCorrectnessTests {
         options.videoAdaptable = true
         options.syncDecodeVideo = true
         options.maxBufferDuration = 0
+        // The fixture has only 0.4 s of audio. A track switch can happen
+        // after initial buffering, where the usual seek target is 1.5 s.
+        options.preferredForwardBufferDuration = 0
         let item = MEPlayerItem(url: fixture("variants.mp4"), options: options)
         defer { item.shutdown() }
         let probe = SourceProbe()
@@ -371,5 +374,246 @@ struct PlaybackCorrectnessTests {
         }
         #expect(!result)
         #expect(item.currentPlaybackTime == before)
+    }
+}
+
+private final class LiveSelectionOptions: KSOptions {
+    private(set) var capacities: [CapacityProtocol] = []
+
+    override func videoFrameMaxCount(fps _: Float, naturalSize _: CGSize, isLive _: Bool) -> UInt8 { 4 }
+
+    override func playable(capacitys: [CapacityProtocol], isFirst: Bool, isSeek: Bool) -> LoadingState {
+        capacities = capacitys
+        return super.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
+    }
+}
+
+private final class EnginePlaybackProbe: MediaPlayerDelegate {
+    var completions = 0
+    func readyToPlay(player _: some MediaPlayerProtocol) {}
+    func changeLoadState(player _: some MediaPlayerProtocol) {}
+    func changeBuffering(player _: some MediaPlayerProtocol, progress _: Int) {}
+    func playBack(player _: some MediaPlayerProtocol, loopCount _: Int) {}
+    func finish(player _: some MediaPlayerProtocol, error _: Error?) { completions += 1 }
+}
+
+private final class RendererSource: OutputRenderSourceDelegate {
+    private let lock = NSLock()
+    private var frames = [AudioFrame]()
+    private var times = [CMTime]()
+    private var requests = 0
+
+    func provide(_ frames: [AudioFrame]) { lock.withLock { self.frames.append(contentsOf: frames) } }
+    func takeReportedTimes() -> [CMTime] {
+        lock.withLock {
+            let reported = times
+            times.removeAll()
+            return reported
+        }
+    }
+
+    var requestCount: Int { lock.withLock { requests } }
+
+    func getAudioOutputRender() -> AudioFrame? {
+        lock.withLock {
+            requests += 1
+            return frames.isEmpty ? nil : frames.removeFirst()
+        }
+    }
+
+    func setAudio(time: CMTime, position _: Int64) { lock.withLock { times.append(time) } }
+    func getVideoOutputRender(force _: Bool) -> VideoVTBFrame? { nil }
+    func setVideo(time _: CMTime, position _: Int64) {}
+}
+
+@MainActor
+struct Wave7PlaybackRegressionTests {
+    @Test func noPlayableTracksReportAnErrorAndAllowFallback() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".srt")
+        try Data("1\n00:00:00,000 --> 00:00:02,000\nCaption only\n\n".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let sourceProbe = SourceProbe()
+        let item = MEPlayerItem(url: url, options: KSOptions())
+        defer { item.shutdown() }
+        item.delegate = sourceProbe
+        item.prepareToPlay()
+        try await eventually { sourceProbe.error != nil }
+        #expect(sourceProbe.error?.domain == KSPlayerErrorDomain)
+        #expect(sourceProbe.error?.code == KSPlayerErrorCode.videoTracksUnplayable.rawValue)
+        #expect(!sourceProbe.isFinished)
+
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        options.secondPlayerTypeOverride = KSAVPlayer.self
+        let layer = KSPlayerLayer(url: url, isAutoPlay: true, options: options)
+        defer { layer.stop() }
+        try await eventually { layer.player is KSAVPlayer }
+    }
+
+    @Test(arguments: [false, true])
+    func liveAudioSelectionPreservesVideoQueue(seekableLiveInput: Bool) async throws {
+        var url = fixture("variants.mp4")
+        var server: PlaybackHTTPFixture?
+        if !seekableLiveInput {
+            let content = try Data(contentsOf: url)
+            let fixtureServer = try PlaybackHTTPFixture { _ in
+                .init(status: 200, type: "video/mp4", body: content)
+            }
+            server = fixtureServer
+            url = try await fixtureServer.url("/variants.mp4")
+        }
+        defer { server?.stop() }
+        let options = LiveSelectionOptions()
+        options.hardwareDecode = false
+        options.syncDecodeVideo = true
+        options.syncDecodeAudio = false
+        options.seekFlags = AVSEEK_FLAG_BYTE | AVSEEK_FLAG_BACKWARD
+        let item = MEPlayerItem(url: url, options: options)
+        let probe = SourceProbe()
+        item.delegate = probe
+        defer { item.shutdown() }
+        item.prepareToPlay()
+        try await eventually { probe.isOpen }
+        try #require(item.seekable == seekableLiveInput)
+        let alternate = try #require(item.assetTracks.first { $0.mediaType == .audio && !$0.isEnabled })
+        try await eventually {
+            options.capacities.first { $0.mediaType == .video }?.frameCount == 4
+        }
+        let video = try #require(options.capacities.first { $0.mediaType == .video } as? SyncPlayerItemTrack<VideoVTBFrame>)
+        let bufferedFrame = try #require(video.outputRenderQueue.peek())
+        options.isLiveStream = seekableLiveInput
+        #expect(item.select(track: alternate))
+        #expect(alternate.isEnabled)
+        #expect(video.outputRenderQueue.peek() === bufferedFrame)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(options.seekFlags & AVSEEK_FLAG_BACKWARD != 0)
+        #expect(!probe.isFinished)
+    }
+
+    @Test func queuedCallbacksFromReplacedItemAreIgnored() async throws {
+        let options = KSOptions()
+        options.videoDisable = true
+        let player = KSMEPlayer(url: fixture("variants.mp4"), options: options)
+        defer { player.shutdown() }
+        let oldItem = try #require(player.audioOutput.renderSource as? MEPlayerItem)
+        let probe = EnginePlaybackProbe()
+        player.delegate = probe
+        // Hold the main actor until the old callbacks have been queued.
+        func postOldCallbacks() -> DispatchTimeoutResult {
+            let posted = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                player.sourceDidFailed(oldItem, error: NSError(errorCode: .videoTracksUnplayable))
+                player.sourceDidFinished(oldItem)
+                player.sourceDidChange(oldItem, loadingState: .init(loadedTime: 1, progress: 100, packetCount: 1,
+                                                                  frameCount: 1, isEndOfFile: false, isPlayable: true,
+                                                                  isFirst: false, isSeek: false, isStarved: false))
+                posted.signal()
+            }
+            return posted.wait(timeout: .now() + 2)
+        }
+        try #require(postOldCallbacks() == .success)
+        player.replace(url: fixture("ungrouped-audio.mp4"), options: options)
+        player.play()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(player.playbackState == .playing)
+        #expect(player.loadState == .idle)
+        #expect(probe.completions == 0)
+
+        let newItem = try #require(player.audioOutput.renderSource as? MEPlayerItem)
+        player.sourceDidFinished(newItem)
+        #expect(player.playbackState == .finished)
+        #expect(probe.completions == 1)
+    }
+
+    @Test func fullyBufferedShortVODStartsWithLongBufferTarget() async throws {
+        let options = KSOptions()
+        options.preferredForwardBufferDuration = 30
+        let player = KSAVPlayer(url: fixture("silent.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        player.play()
+        try await eventually { player.isReadyToPlay && player.loadState == .playable && player.currentPlaybackTime > 0 }
+        #expect(player.duration < options.preferredForwardBufferDuration)
+        #expect(player.bufferingProgress == 100)
+    }
+
+    @Test func engineShutdownUninstallsAudioCallbacksAndReplaceRestoresThem() async throws {
+        let options = KSOptions()
+        options.videoDisable = true
+        let player = KSMEPlayer(url: fixture("variants.mp4"), options: options)
+        defer { player.shutdown() }
+        let audio = try #require(player.audioOutput as? AudioEnginePlayer)
+        player.prepareToPlay()
+        try await eventually { player.isReadyToPlay }
+        #expect(audio.outputCallbacksInstalled.configurationChange)
+        #expect(audio.outputCallbacksInstalled.renderNotify)
+
+        player.pause()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: audio.engine)
+        player.shutdown()
+        await Task.yield()
+        #expect(!audio.outputCallbacksInstalled.configurationChange)
+        #expect(!audio.outputCallbacksInstalled.renderNotify)
+        #expect(audio.renderSource == nil)
+        #expect(!audio.engine.isRunning)
+
+        player.replace(url: fixture("ungrouped-audio.mp4"), options: options)
+        #expect(player.audioOutput === audio)
+        player.prepareToPlay()
+        try await eventually { player.isReadyToPlay }
+        #expect(audio.outputCallbacksInstalled.configurationChange)
+        #expect(audio.outputCallbacksInstalled.renderNotify)
+    }
+
+    @Test func rendererEnqueuesFirstFrameAndReanchorsAfterEmptyLoopRestart() async throws {
+        let renderer = AudioRendererPlayer()
+        let source = RendererSource()
+        renderer.renderSource = source
+        defer { renderer.pause() }
+        let firstFormat = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                                    channels: 1, interleaved: true))
+        let secondFormat = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                                     channels: 1, interleaved: true))
+        func frame(at timestamp: Int64, samples: UInt32, format: AVAudioFormat) -> AudioFrame {
+            let size = Int(samples) * Int(format.streamDescription.pointee.mBytesPerFrame)
+            let frame = AudioFrame(dataSize: size, audioFormat: format)
+            frame.data.first??.initialize(repeating: 0, count: size)
+            frame.timebase = Timebase(num: 1, den: 1_000)
+            frame.timestamp = timestamp
+            frame.duration = Int64(Double(samples) * 1_000 / format.sampleRate)
+            frame.numberOfSamples = samples
+            return frame
+        }
+
+        source.provide([frame(at: 3_000, samples: 800, format: firstFormat)])
+        renderer.play()
+        var firstTime: CMTime?
+        try await eventually {
+            firstTime = source.takeReportedTimes().first
+            return firstTime != nil
+        }
+        try await eventually { renderer.renderer.status == .rendering }
+        #expect(firstTime?.seconds == 3)
+
+        renderer.flush()
+        renderer.play()
+        _ = source.takeReportedTimes()
+        let requests = source.requestCount
+        try await eventually { source.requestCount > requests }
+        #expect(source.takeReportedTimes().isEmpty)
+
+        source.provide([
+            frame(at: 9_000, samples: 100, format: firstFormat),
+            frame(at: 9_006, samples: 0, format: firstFormat),
+            frame(at: 9_007, samples: 2_400, format: secondFormat),
+        ])
+        var resumedTime: CMTime?
+        try await eventually {
+            resumedTime = source.takeReportedTimes().first
+            return resumedTime != nil
+        }
+        #expect(resumedTime?.seconds == 9)
+        #expect(renderer.renderer.status == .rendering)
     }
 }

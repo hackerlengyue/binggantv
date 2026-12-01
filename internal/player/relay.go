@@ -1343,6 +1343,17 @@ func isHTTPRelayInput(rawURL string) bool {
 	return hasURLPrefix(rawURL, "http://") || hasURLPrefix(rawURL, "https://")
 }
 
+func requiresGuardedHTTPInput(rawURL string) bool {
+	if !isHTTPRelayInput(rawURL) {
+		return false
+	}
+	if !isRelayRestrictedHost(relayURLHostname(rawURL)) {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	return err == nil && u.User != nil
+}
+
 func newSessionID() string {
 	// 128 bits of entropy: session IDs appear in LAN-visible URLs, so a
 	// guessable value (the old 48 bits) would let another host on the network
@@ -2760,7 +2771,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 	probeCodec := copyVideo && flvCopyCodec == "" && (opts.AllowLocalFile && isLocalRelayInput(opts.URL) ||
 		probe.unknownMP4Codec || probe.unknownVideoCodec || probe.isRawTS || probe.isPlaylist ||
 		(runtime.GOOS != "darwin" && probe.isMP4 && !probe.isHEVC && !probe.audioOnly))
-	useProxyUpstream := isHTTP && (opts.proxyRTSPRedirect || probeCodec || flvCopyCodec != "" || hasFusionAudio || hasCredentialHeaders(opts.Headers) || opts.HTTPClient != nil ||
+	useProxyUpstream := isHTTP && (requiresGuardedHTTPInput(opts.URL) || opts.proxyRTSPRedirect || probeCodec || flvCopyCodec != "" || hasFusionAudio || hasCredentialHeaders(opts.Headers) || opts.HTTPClient != nil ||
 		strings.TrimSpace(opts.Referer) != "" || probe.isPlaylist || probe.isFLV || probe.rejectedRange || opts.cacheHTTPInput)
 	localProxyAddr := baseAddr
 	if r.bindLAN {
@@ -2768,18 +2779,17 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 			localProxyAddr = net.JoinHostPort("127.0.0.1", port)
 		}
 	}
-	startInputProxy := func(inputURL string, media httpMediaProbe, primary bool) (*Session, error) {
-		upOpts := opts
-		upOpts.URL = inputURL
+	startInputProxy := func(upOpts StreamOptions, media httpMediaProbe, primary bool) (*Session, error) {
 		upOpts.probedPlaylist = media.isPlaylist
-		upOpts.HLSPreselect = primary && media.isPlaylist && opts.HLSPreselect
-		if opts.disableHTTPSeeking && primary {
-			upOpts.Headers = make(map[string]string, len(opts.Headers))
-			for name, value := range opts.Headers {
+		upOpts.HLSPreselect = primary && media.isPlaylist && upOpts.HLSPreselect
+		if upOpts.disableHTTPSeeking && primary {
+			headers := make(map[string]string, len(upOpts.Headers))
+			for name, value := range upOpts.Headers {
 				if !strings.EqualFold(strings.TrimSpace(name), "Range") {
-					upOpts.Headers[name] = value
+					headers[name] = value
 				}
 			}
+			upOpts.Headers = headers
 		}
 		ext := ""
 		switch {
@@ -2789,28 +2799,34 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 			ext = ".flv"
 		case media.isRawTS:
 			ext = ".ts"
-		case media.isMP4 && relayInputExtension(inputURL) == "":
+		case media.isMP4 && relayInputExtension(upOpts.URL) == "":
 			ext = ".mp4"
 		}
 		return r.startHTTPProxySession(ctx, localProxyAddr, startEpoch, upOpts, ext, media.hlsPreselection)
 	}
 	var err error
 	if useProxyUpstream {
-		upSess, err = startInputProxy(opts.URL, probe, true)
+		upSess, err = startInputProxy(opts, probe, true)
 		if err != nil {
 			return nil, err
 		}
 		ffmpegInput = upSess.LocalURL
 	}
+	// HTTP Fusion audio always uses its own proxy, including restricted hosts.
 	if isHTTPRelayInput(opts.FusionAudioURL) {
 		audioOpts := opts
 		audioOpts.URL = opts.FusionAudioURL
 		audioOpts.HLSPreselect = false
+		// Both the probe and relay treat this URL as the origin of their headers.
+		if canonicalOrigin(audioOpts.URL) != canonicalOrigin(opts.URL) {
+			audioOpts.Headers = source.StripCredentialHeaders(opts.Headers)
+			audioOpts.Referer = ""
+		}
 		audioProbe := probeHTTPMedia(ctx, audioOpts)
 		if audioProbe.flvAudioCodec == "aac" {
 			opts.CopyAudioAAC = true
 		}
-		audioUpSess, err = startInputProxy(audioOpts.URL, audioProbe, false)
+		audioUpSess, err = startInputProxy(audioOpts, audioProbe, false)
 		if err != nil {
 			return nil, fmt.Errorf("融合音频：%w", err)
 		}
@@ -4316,7 +4332,7 @@ func ProbeStreamInfoWithProxyOpts(ctx context.Context, ffprobeOverride, rawURL, 
 		RTSPOverTCP:        rtspOverTCP,
 		Timeout:            8 * time.Second,
 	}
-	useProxyUpstream := isHTTP && hasCredentialHeaders(headers)
+	useProxyUpstream := isHTTP && (requiresGuardedHTTPInput(rawURL) || hasCredentialHeaders(headers))
 	out, err := runStreamInfoProbe(ctx, fp, opts, isHTTP, useProxyUpstream)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) {
