@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -2294,7 +2295,7 @@ func (a *app) renderConfigAdvancedSection(
 				ui.Text(c, tr("高级设置")).FontSize(13).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
 				ui.Text(c, subtitle).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
 			})
-			chev := lucide.ChevronRight()
+			chev := lobeDisclosureChevron(c)
 			if *open {
 				chev = lucide.ChevronDown()
 			}
@@ -2776,13 +2777,13 @@ func (a *app) renderAddLocalPasteForm(c *ui.Context, maxBodyH float32) {
 			}).Error(a.formError)
 			epgErr := validateOptionalEPGURL(a.formEPGURL)
 			ui.Field(c.Key("f-local-epg"), tr("专属 EPG 地址"), func() {
-				clearOnChange(lobeInput(c.Key("form-local-epg"), &a.formEPGURL, "https://...", a.addModalBusy, epgErr != ""), &a.formError)
+				lobeInput(c.Key("form-local-epg"), &a.formEPGURL, "https://...", a.addModalBusy, epgErr != "")
 			}).Error(tr(epgErr))
 		})
 	}, func() {
 		if action.Button(c.Key("local-pick-file"), tr("选择本地文件..."), action.ButtonProps{
 			Variant: action.Default,
-		}).Disabled(a.addModalBusy).Clicked() {
+		}).Disabled(a.addModalBusy).Clicked() && validateOptionalEPGURL(a.formEPGURL) == "" {
 			a.importLocalFileDialogAsync(true)
 		}
 		ui.Spacer(c)
@@ -2805,7 +2806,7 @@ func (a *app) submitLocalPasteConfig() {
 	if a.addConfigSubmitBlocked() {
 		return
 	}
-	if !a.validateAddConfigEPGURL() || !a.validateAddConfigHeaders() {
+	if validateOptionalEPGURL(a.formEPGURL) != "" || !a.validateAddConfigHeaders() {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
@@ -3912,6 +3913,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 		a.editCfgError = tr("目标配置不存在或已被删除")
 		return
 	}
+	prevEPGURL := cur.EPGURL
 	title := strings.TrimSpace(a.editCfgTitle)
 	if title == "" {
 		a.editCfgError = tr("配置名称不能为空")
@@ -4087,11 +4089,18 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 		applyConfigMetadata(cur, &meta, cur.Rev)
 	}
 	a.bumpConfigRev(cur.ID)
+	a.reloadEditedConfigEPG(cur, prevEPGURL)
 	a.closeEditConfigModal()
 	a.setNotice(tr("已更新配置「")+cur.DisplayTitle()+"」", false)
 	a.invalidateOtherWindows()
 	if andRefresh && isConfigRefreshable(cur) {
 		a.refreshConfigInScopeAsync(cur, configLoadForTarget)
+	}
+}
+
+func (a *app) reloadEditedConfigEPG(cfg *model.Config, prevEPGURL string) {
+	if cfg.ID == a.player.configID && cfg.EPGURL != prevEPGURL {
+		a.reloadLiveSettingsEPG()
 	}
 }
 
@@ -4200,10 +4209,12 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 				return
 			}
 			if current.Rev <= rebuilt.Rev {
+				prevEPGURL := current.EPGURL
 				rebuilt.Selected, rebuilt.Seq = current.Selected, current.Seq
 				*current = *rebuilt
 				a.markConfigChannelsLoaded(current.ID)
 				a.bumpConfigRev(current.ID)
+				a.reloadEditedConfigEPG(current, prevEPGURL)
 			}
 			if formCurrent {
 				a.closeEditConfigModal()
@@ -4462,10 +4473,12 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 				return
 			}
 			if live.Rev < written.Rev {
+				prevEPGURL := live.EPGURL
 				written.Selected, written.Seq = live.Selected, live.Seq
 				*live = *written
 				a.markConfigChannelsLoaded(id)
 				a.bumpConfigRev(id)
+				a.reloadEditedConfigEPG(live, prevEPGURL)
 			}
 			if formCurrent {
 				a.closeEditConfigModal()
@@ -5145,7 +5158,10 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 }
 
 func (a *app) submitBatchChannelsAsync() {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	if a.channelModalBusy || a.addChannelModalWriteInFlight() {
+		return
+	}
+	tr := i18n.Translator(a.settings.language)
 	cur := a.findConfigByID(a.channelModalCfgID)
 	if cur == nil {
 		a.channelFormError = tr("目标配置不存在")
@@ -5155,120 +5171,172 @@ func (a *app) submitBatchChannelsAsync() {
 		a.channelFormError = tr("仅本地配置和空白配置支持手动添加频道")
 		return
 	}
-	// A lazy cold-start config carries no channels in memory; the batch must append to the
-	// persisted list, not replace it with just the pasted channels.
-	if a.store != nil && !a.ensureConfigChannelsLoaded(cur.ID) {
-		a.channelFormError = tr("读取配置失败，请重试")
-		return
-	}
 	snippet := a.chFormBatchText
 	if strings.TrimSpace(snippet) == "" {
 		a.channelFormError = tr("请先粘贴 M3U 或 TXT 频道内容")
 		return
 	}
-	cfgID := cur.ID
-	startRev := a.configRevs[cfgID]
-	expectedDBRev := cur.Rev
-	myGen := a.channelModalGen
-	baseSnap := shallowCloneConfig(cur)
-
+	cfgID, myGen := cur.ID, a.channelModalGen
+	startRev, epoch := a.configRevs[cfgID], a.storeEpoch.Load()
+	st, beforeRead := a.store, a.testBeforeStoreWrite
+	var base *model.Config
+	if st == nil {
+		base = shallowCloneConfig(cur)
+	}
+	if !a.beginModalWrite(modalWriteAddChannel, myGen) {
+		return
+	}
+	formCurrent := func() bool {
+		return a.channelModalOpen && a.channelModalCfgID == cfgID && a.channelModalGen == myGen
+	}
+	fail := func(err error) {
+		a.endModalWrite(modalWriteAddChannel, myGen)
+		if formCurrent() {
+			a.channelModalBusy = false
+			a.channelFormError = err.Error()
+		}
+	}
+	conflict := errors.New(tr("目标配置在保存期间已变更或被删除，请重试"))
+	if st != nil && !a.beginStoreWrite() {
+		fail(errors.New(tr("应用正在退出")))
+		return
+	}
 	a.channelFormError = ""
 	a.channelModalBusy = true
 
-	go func() {
-		res, parseErr := m3u.ParseString(snippet)
+	run := func() {
+		var addedCount int
 		var prepared *store.PreparedConfigSave
-		var prepErr error
-		if parseErr == nil {
-			combined := make([]model.Channel, 0, len(baseSnap.Channels)+len(res.Channels))
-			combined = append(combined, baseSnap.Channels...)
-			combined = append(combined, res.Channels...)
-			baseSnap.Channels = combined
-			baseSnap.CategoryList = model.MergeCategoriesPreservingExisting(baseSnap.CategoryList, baseSnap.Channels)
-			prepared, prepErr = store.PrepareConfigSave(baseSnap)
+		prepare := func() error {
+			if st != nil {
+				defer a.endStoreWrite()
+				if beforeRead != nil {
+					beforeRead()
+				}
+			}
+			res, err := m3u.ParseString(snippet)
+			if err != nil {
+				return err
+			}
+			if st != nil {
+				// The UI may hold only a lazy summary or an older playlist revision.
+				base, err = st.GetConfig(cfgID)
+				if errors.Is(err, sql.ErrNoRows) {
+					return errors.New(tr("目标配置不存在或已被删除"))
+				}
+				if err != nil {
+					return errors.New(tr("读取配置失败，请重试"))
+				}
+				if !isConfigWritable(base) {
+					return errors.New(tr("仅本地配置和空白配置支持手动添加频道"))
+				}
+			}
+			addedCount = len(res.Channels)
+			base.Channels = append(base.Channels, res.Channels...)
+			base.CategoryList = model.MergeCategoriesPreservingExisting(base.CategoryList, base.Channels)
+			if st == nil {
+				base.NormalizeDefaults()
+				base.UpdatedAt = time.Now()
+				return nil
+			}
+			prepared, err = store.PrepareConfigSave(base)
+			if err != nil {
+				return fmt.Errorf("%s%w", tr("保存准备失败："), err)
+			}
+			return nil
+		}
+		prepErr := prepare()
+		publish := func(live *model.Config) {
+			base.Selected, base.Seq = live.Selected, live.Seq
+			*live = *base
+			a.markConfigChannelsLoaded(cfgID)
+			a.bumpConfigRev(cfgID)
+		}
+		succeed := func() {
+			a.endModalWrite(modalWriteAddChannel, myGen)
+			if formCurrent() {
+				a.closeAddChannelModal()
+			}
+			a.setNotice(fmt.Sprintf(tr("已批量添加 %d 个频道"), addedCount), false)
+			a.invalidateOtherWindows()
 		}
 		a.dispatch(func() {
-			if !a.channelModalOpen || a.channelModalGen != myGen {
-				return
-			}
-			if parseErr != nil {
-				a.channelModalBusy = false
-				a.channelFormError = parseErr.Error()
+			if !formCurrent() {
+				a.endModalWrite(modalWriteAddChannel, myGen)
 				return
 			}
 			if prepErr != nil {
-				a.channelModalBusy = false
-				a.channelFormError = tr("保存准备失败：") + prepErr.Error()
+				fail(prepErr)
 				return
 			}
 			live := a.findConfigByID(cfgID)
-			if live == nil {
-				a.channelModalBusy = false
-				a.channelFormError = tr("目标配置不存在或已被删除")
+			if live == nil || a.storeEpoch.Load() != epoch {
+				fail(conflict)
 				return
 			}
 			if !isConfigWritable(live) {
-				a.channelModalBusy = false
-				a.channelFormError = tr("仅本地配置和空白配置支持手动添加频道")
+				fail(errors.New(tr("仅本地配置和空白配置支持手动添加频道")))
 				return
 			}
-			if a.configRevs[cfgID] != startRev {
-				a.channelModalBusy = false
-				a.channelFormError = tr("目标配置在解析期间已变更，请重试")
+			if st == nil {
+				if a.configRevs[cfgID] != startRev {
+					fail(conflict)
+					return
+				}
+				publish(live)
+				succeed()
 				return
 			}
-			prepared.Config.Selected = live.Selected
-			if a.store == nil {
-				*live = *prepared.Config
-				a.markConfigChannelsLoaded(cfgID)
-				a.bumpConfigRev(cfgID)
-				a.closeAddChannelModal()
-				a.setNotice(fmt.Sprintf(tr("已批量添加 %d 个频道"), len(res.Channels)), false)
-				return
-			}
-			st := a.store
-			addedCount := len(res.Channels)
 			if !a.beginStoreWrite() {
-				a.channelModalBusy = false
+				fail(errors.New(tr("应用正在退出")))
 				return
 			}
-			go func() {
-				newRev, saveErr := st.SavePreparedConfigCAS(prepared, expectedDBRev)
-				a.endStoreWrite()
+			save := func() {
+				saveErr := func() error {
+					defer a.endStoreWrite()
+					// A batch prepared before a restore belongs to the old catalog.
+					a.storeRestoreMu.RLock()
+					defer a.storeRestoreMu.RUnlock()
+					if a.storeEpoch.Load() != epoch {
+						return store.ErrConfigConflict
+					}
+					_, err := st.SavePreparedConfigCAS(prepared, base.Rev)
+					return err
+				}()
 				a.dispatch(func() {
-					if saveErr != nil {
-						if a.channelModalOpen && a.channelModalGen == myGen {
-							a.channelModalBusy = false
-							if errors.Is(saveErr, store.ErrConfigConflict) {
-								a.channelFormError = tr("目标配置在保存期间已变更或被删除，请重试")
-							} else {
-								a.channelFormError = tr("保存失败：") + saveErr.Error()
-							}
-						}
+					if errors.Is(saveErr, store.ErrConfigConflict) || a.storeEpoch.Load() != epoch {
+						fail(conflict)
 						return
 					}
-					if liveNow := a.findConfigByID(cfgID); liveNow != nil {
-						if a.configRevs[cfgID] == startRev {
-							prepared.Config.Selected = liveNow.Selected
-							prepared.Config.Rev = newRev
-							*liveNow = *prepared.Config
-							a.markConfigChannelsLoaded(cfgID)
-							a.bumpConfigRev(cfgID)
-						} else if liveNow.Rev < newRev {
-							a.reloadConfigFromStoreAsync(cfgID, newRev)
-						}
-						if a.channelModalOpen && a.channelModalGen == myGen {
-							a.closeAddChannelModal()
-						}
-						a.setNotice(fmt.Sprintf(tr("已批量添加 %d 个频道"), addedCount), false)
-					} else if a.channelModalOpen && a.channelModalGen == myGen {
-						a.channelModalBusy = false
-						a.channelFormError = tr("目标配置已被删除")
+					if saveErr != nil {
+						fail(fmt.Errorf("%s%w", tr("保存失败："), saveErr))
+						return
 					}
+					live := a.findConfigByID(cfgID)
+					if live == nil {
+						fail(conflict)
+						return
+					}
+					if a.configRevs[cfgID] == startRev && live.Rev <= base.Rev {
+						publish(live)
+					} else if live.Rev < base.Rev {
+						a.reloadConfigFromStoreAsync(cfgID, base.Rev)
+					}
+					succeed()
 				})
-			}()
+			}
+			if a.hasDispatcher() {
+				go save()
+			} else {
+				save()
+			}
 		})
-	}()
+	}
+	if a.hasDispatcher() {
+		go run()
+	} else {
+		run()
+	}
 }
 
 func (a *app) renderLANUploadModal(c *ui.Context) {

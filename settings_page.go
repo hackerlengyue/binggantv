@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"weak"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -1530,10 +1531,11 @@ func (a *app) settingsWindowView(c *ui.Context) {
 					if idx < 0 || idx >= len(a.player.metrics.SubtitleTracks) {
 						idx = 0
 					}
+					a.player.subTrackIdx = idx
 					a.stopPlayerSubtitles()
-					playURL := ""
-					if ch := a.activeRouteChannel(); ch != nil {
-						playURL = ch.URL()
+					playURL := a.activePlayerURL()
+					if lb := a.player.lookback; lb != nil && strings.TrimSpace(lb.CatchupURL) != "" {
+						playURL = lb.CatchupURL
 					}
 					target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(playURL, false)
 					a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, idx, a.player.loadReqID, a.player.subGen)
@@ -1688,19 +1690,23 @@ func settingsAffectSubtitleTranslator(prev, cur uiSettings) bool {
 // settingsAffectManagedHTTPClient reports whether any proxy/timeout/UA/header/network
 // setting changed between prev and cur.
 func settingsAffectManagedHTTPClient(prev, cur uiSettings) bool {
-	return prev.useSystemHTTPProxy != cur.useSystemHTTPProxy ||
-		prev.useCustomProxy != cur.useCustomProxy ||
-		prev.customProxyType != cur.customProxyType ||
-		prev.customProxyAddr != cur.customProxyAddr ||
-		prev.selectProxyID != cur.selectProxyID ||
-		prev.customUserAgent != cur.customUserAgent ||
-		prev.customHTTPHeaders != cur.customHTTPHeaders ||
+	return settingsGlobalRequestOptionsChanged(prev, cur) ||
 		prev.playTimeout != cur.playTimeout ||
 		prev.previewTimeout != cur.previewTimeout ||
 		prev.previewConcurrency != cur.previewConcurrency ||
 		prev.rtspRedirect != cur.rtspRedirect ||
 		prev.rtspOverTCP != cur.rtspOverTCP ||
 		prev.optimizeMulticast != cur.optimizeMulticast
+}
+
+func settingsGlobalRequestOptionsChanged(prev, cur uiSettings) bool {
+	return prev.useSystemHTTPProxy != cur.useSystemHTTPProxy ||
+		prev.useCustomProxy != cur.useCustomProxy ||
+		prev.customProxyType != cur.customProxyType ||
+		prev.customProxyAddr != cur.customProxyAddr ||
+		prev.selectProxyID != cur.selectProxyID ||
+		prev.customUserAgent != cur.customUserAgent ||
+		prev.customHTTPHeaders != cur.customHTTPHeaders
 }
 
 // settingsOnlyTextOrNumericChanged reports whether the Settings diff only touched
@@ -1790,6 +1796,8 @@ func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed
 		prev.recentlyMax != cur.recentlyMax ||
 		prev.previewConcurrency != cur.previewConcurrency ||
 		prev.previewTimeout != cur.previewTimeout ||
+		settingsGlobalRequestOptionsChanged(prev, cur) ||
+		prev.rtspOverTCP != cur.rtspOverTCP ||
 		prev.playOnLaunch != cur.playOnLaunch ||
 		prev.launchPlaySource != cur.launchPlaySource ||
 		prev.showBlankConfigTip != cur.showBlankConfigTip ||
@@ -2129,6 +2137,7 @@ func (a *app) performResetSettings() {
 	prevRecentlyMax := a.settings.recentlyMax
 	prevAppearance := a.settings.appearance
 	a.settings = defaultUISettings()
+	a.resetSettingsEPGURLDrafts()
 	if a.settings.appearance != prevAppearance {
 		a.applyNativeAppearance()
 	}
@@ -2214,8 +2223,117 @@ func (a *app) exportBackupToPath(path string) error {
 	return writeFileAtomic(path, data, 0o600)
 }
 
+func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActiveConfigID string) {
+	replace := mode == store.BackupRestoreReplace
+	extra := a.pagesExtra()
+	// Confirmations and popovers were built against the pre-restore snapshot.
+	a.channelMenuOpenKey = ""
+	a.deleteConfirmOpen = false
+	a.deleteConfirmTarget = configDeleteTarget{}
+	a.deleteConfirmCfgTitle = ""
+	a.configsBatchDeleteOpen = false
+	a.configsBatchDeleteIDs = nil
+	a.configsBatchDeleteTargets = nil
+	a.clearBatchDeleteConfirm(extra)
+	extra.catDeleteConfirmName = ""
+
+	if replace {
+		a.resetPrimaryTabSelection()
+		a.resetGridSelectionCaches()
+	} else {
+		for id := range a.configsEditSelected {
+			if a.findConfigByID(id) == nil {
+				delete(a.configsEditSelected, id)
+			}
+		}
+	}
+
+	if a.catModalOpen {
+		cfg := a.findConfigByID(a.catModalCfgID)
+		if replace || cfg == nil {
+			a.catModalOpen = false
+		}
+		if !a.catModalOpen || !slices.Contains(cfg.CategoryList, a.catRenameOrig) {
+			a.catRenameOrig, a.catRenameNew, a.catModalError = "", "", ""
+		}
+	}
+	if a.channelModalOpen && (replace || !isConfigWritable(a.findConfigByID(a.channelModalCfgID))) {
+		a.closeAddChannelModal()
+	}
+	if a.editCfgModalOpen && (replace || a.findConfigByID(a.editCfgID) == nil) {
+		a.closeEditConfigModal()
+	}
+
+	channels := func(id string) []model.Channel {
+		if cfg := a.findConfigByID(id); cfg != nil && a.ensureConfigChannelsLoaded(id) {
+			return cfg.Channels
+		}
+		return nil
+	}
+	hasFavorite := func(key string) bool {
+		return slices.ContainsFunc(a.favorites, func(fav model.Favorite) bool {
+			return fav.Key == key
+		})
+	}
+	if a.editChModalOpen {
+		if replace || (a.editChIsFav && !hasFavorite(a.editChOrigKey)) ||
+			(!a.editChIsFav && findEntryIndex(channels(a.editChCfgID), a.editChEntryID, false) < 0) {
+			a.editChModalOpen = false
+			a.bumpEditChannelModalGen()
+			a.clearModalWrites(modalWriteEditChannel)
+			a.clearFavoriteEditSnapshot()
+		}
+	}
+	if a.detailChModalOpen {
+		if replace || (a.detailChCfgID == "" && !hasFavorite(itemSelectionID(a.detailCh, true))) ||
+			(a.detailChCfgID != "" && findEntryIndex(channels(a.detailChCfgID), a.detailCh.EntryID(), false) < 0) {
+			a.detailChModalOpen = false
+		}
+	}
+
+	if !replace && (a.batchSelectMode || len(a.batchSelected) != 0 || a.batchMoveModalOpen) {
+		var valid map[string]bool
+		switch a.activeTab {
+		case "favorites":
+			valid = make(map[string]bool, len(a.favorites))
+			for _, fav := range a.favorites {
+				valid[fav.Key] = true
+			}
+			a.batchMoveModalOpen = false
+		case "home", "channels":
+			if cfg := a.findConfigByID(a.activeConfigID); cfg != nil && !cfg.Archive && cfg.ID == prevActiveConfigID {
+				rows := channels(cfg.ID)
+				valid = make(map[string]bool, len(rows))
+				for _, ch := range rows {
+					valid[ch.EntryID()] = true
+				}
+			}
+		}
+		if valid == nil {
+			a.batchSelectMode = false
+			a.clearBatchSelection()
+			a.batchMoveModalOpen = false
+		} else {
+			for id := range a.batchSelected {
+				if !valid[id] {
+					a.setBatchSelected(id, false)
+					a.batchMoveModalOpen = false
+				}
+			}
+		}
+		if len(a.batchSelected) == 0 {
+			a.batchMoveModalOpen = false
+		}
+	}
+	if !a.batchMoveModalOpen {
+		a.batchMoveGroup = ""
+	}
+}
+
 func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary store.BackupRestoreSummary) {
 	a.cancelUIStatePersist()
+	a.resetSettingsEPGURLDrafts()
+	prevActiveConfigID := a.activeConfigID
 	prevSettings := a.settings
 	prevPlayerVol := a.player.volume
 	prevHomePod := a.settings.homePodMode
@@ -2295,6 +2413,7 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.activeTab == "" {
 		a.activeTab = a.resolveStartupTab()
 	}
+	a.reconcileRestoredModalState(mode, prevActiveConfigID)
 	if a.uaSession != nil {
 		a.uaSession.Reset()
 	}
@@ -3359,15 +3478,31 @@ func (a *app) scheduleLiveSettingsEPG() {
 
 type settingsEPGURLDraft struct {
 	input, committed string
+	resetGen         uint64
 }
 
-func settingsEPGURLField(c *ui.Context, key, label string, value *string, tr func(string) string) {
+// A weak key lets a draft reset outlive the Settings window without retaining its app.
+var settingsEPGURLResetGens sync.Map // weak.Pointer[app] -> uint64
+
+func (a *app) resetSettingsEPGURLDrafts() {
+	key := weak.Make(a)
+	if gen, ok := settingsEPGURLResetGens.Load(key); ok {
+		settingsEPGURLResetGens.Store(key, gen.(uint64)+1)
+	} else {
+		settingsEPGURLResetGens.Store(key, uint64(1))
+		runtime.AddCleanup(a, func(key weak.Pointer[app]) { settingsEPGURLResetGens.Delete(key) }, key)
+	}
+	runtime.KeepAlive(a)
+}
+
+func settingsEPGURLField(c *ui.Context, key, label string, value *string, resetGen uint64, tr func(string) string) {
 	group := ui.Column(c.Key("epg-draft-" + key)).FillWidth()
 	draft := ui.Local(group, "url", func() settingsEPGURLDraft {
-		return settingsEPGURLDraft{input: *value, committed: *value}
+		return settingsEPGURLDraft{input: *value, committed: *value, resetGen: resetGen}
 	})
-	if draft.committed != *value {
+	if draft.resetGen != resetGen || draft.committed != *value {
 		draft.input, draft.committed = *value, *value
+		draft.resetGen = resetGen
 	}
 	group.Children(func() {
 		err := validateOptionalEPGURL(draft.input)
@@ -3383,6 +3518,8 @@ func settingsEPGURLField(c *ui.Context, key, label string, value *string, tr fun
 
 func (a *app) renderAPTVSettingsEPG(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
+	gen, _ := settingsEPGURLResetGens.Load(weak.Make(a))
+	resetGen, _ := gen.(uint64)
 	lobeSettingsGroup(c.Key("fs-epg"), tr("节目单配置"), func() {
 		lobeSettingsSwitchRow(c, "set-epg-on", tr("自动加载 EPG"), tr("播放频道时自动拉取并显示当前节目单"), &a.settings.enableEPG, false)
 		lobeSettingsRow(c, tr("缓存刷新间隔（分钟）"), tr("本地节目单缓存自动更新的时间间隔"), true, func() {
@@ -3390,10 +3527,10 @@ func (a *app) renderAPTVSettingsEPG(c *ui.Context) {
 		})
 		layout.Divider(c, layout.DividerProps{})
 		ui.Column(c).FillWidth().Padding(12, 14).Gap(10).Children(func() {
-			settingsEPGURLField(c, "def", tr("默认 EPG 地址"), &a.settings.epgDefaultURL, tr)
-			settingsEPGURLField(c, "b1", tr("备用地址 1"), &a.settings.epgBackupURL1, tr)
-			settingsEPGURLField(c, "b2", tr("备用地址 2"), &a.settings.epgBackupURL2, tr)
-			settingsEPGURLField(c, "b3", tr("备用地址 3"), &a.settings.epgBackupURL3, tr)
+			settingsEPGURLField(c, "def", tr("默认 EPG 地址"), &a.settings.epgDefaultURL, resetGen, tr)
+			settingsEPGURLField(c, "b1", tr("备用地址 1"), &a.settings.epgBackupURL1, resetGen, tr)
+			settingsEPGURLField(c, "b2", tr("备用地址 2"), &a.settings.epgBackupURL2, resetGen, tr)
+			settingsEPGURLField(c, "b3", tr("备用地址 3"), &a.settings.epgBackupURL3, resetGen, tr)
 			ui.Row(c).Justify(ui.End).Children(func() {
 				if action.Button(c.Key("set-epg-reset"), tr("恢复默认地址"), action.ButtonProps{
 					Variant: action.Default,
@@ -3404,6 +3541,7 @@ func (a *app) renderAPTVSettingsEPG(c *ui.Context) {
 					a.settings.epgBackupURL1 = def.epgBackupURL1
 					a.settings.epgBackupURL2 = def.epgBackupURL2
 					a.settings.epgBackupURL3 = def.epgBackupURL3
+					a.resetSettingsEPGURLDrafts()
 					a.setNotice(tr("已恢复默认 EPG 地址"), false)
 				}
 			})

@@ -1012,7 +1012,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			advBtn.Background(tk.FillQuaternary)
 		}
 		advBtn.Children(func() {
-			chev := lucide.ChevronRight()
+			chev := lobeDisclosureChevron(c)
 			if a.scanAdvancedOpen {
 				chev = lucide.ChevronDown()
 			}
