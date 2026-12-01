@@ -2183,28 +2183,18 @@ func (a *app) resetSubtitlePipelines() {
 }
 
 func (a *app) performResetSettings() {
-	if a.isShuttingDown() {
+	finish, err := a.beginUIStoreBarrier("恢复默认设置失败：")
+	if err != nil {
 		return
 	}
-	tr := i18n.Translator(a.settings.language)
-	if !a.storeRestoreMu.TryRLock() {
-		a.setNotice(tr("恢复默认设置失败：")+tr("正在导入..."), true)
-		return
-	}
-	defer a.storeRestoreMu.RUnlock()
-	if a.store != nil {
-		if !a.beginStoreWrite() {
-			return
-		}
-		defer a.endStoreWrite()
-	}
+	defer finish()
 	// Cancel any pending debounced UI-state write before deleting kvKeyUIState so a
 	// 300ms timer cannot re-write pre-reset preferences right after the delete.
 	a.cancelUIStatePersist()
 	if a.store != nil {
 		if err := a.store.DeleteSetting(kvKeyUIState); err != nil {
 			a.scheduleUIStatePersist()
-			a.setNotice(tr("恢复默认设置失败：")+err.Error(), true)
+			a.setNotice(a.locText("恢复默认设置失败：")+err.Error(), true)
 			return
 		}
 	}

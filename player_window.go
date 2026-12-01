@@ -1124,15 +1124,14 @@ func (a *app) fusionCastAudioOffsetMsForConfig(cfgID string, ch model.Channel) i
 
 func (a *app) savedFusionAudioOffsetMs(key, legacy string, fallback int) int {
 	fallback = clampFusionAudioOffsetMs(fallback)
-	if a.store == nil || a.isShuttingDown() || !a.storeRestoreMu.TryRLock() {
+	if a.store == nil {
 		return fallback
 	}
-	defer a.storeRestoreMu.RUnlock()
-	// Shutdown drains tracked store work before closing SQLite, including reads.
-	if !a.beginStoreWrite() {
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
 		return fallback
 	}
-	defer a.endStoreWrite()
+	defer finish()
 	for i, lookup := range [2]string{key, legacy} {
 		if lookup == "" || (i == 1 && lookup == key) {
 			continue
@@ -2199,18 +2198,6 @@ type playbackProgressWrite struct {
 	epoch    uint64
 }
 
-// A synchronous resume lookup can write when it migrates a legacy ID.
-func (a *app) tryBeginPlaybackProgressWrite() bool {
-	if a.isShuttingDown() || !a.storeRestoreMu.TryRLock() {
-		return false
-	}
-	if !a.beginStoreWrite() {
-		a.storeRestoreMu.RUnlock()
-		return false
-	}
-	return true
-}
-
 func writePlaybackProgress(st *store.Store, progress model.PlaybackProgress) {
 	var err error
 	if progress.PositionSec == 0 {
@@ -2227,12 +2214,13 @@ func (a *app) persistPlaybackProgress(progress model.PlaybackProgress) {
 	st := a.store
 	epoch := a.storeEpoch.Load()
 	if !a.hasDispatcher() {
-		if a.tryBeginPlaybackProgressWrite() {
-			defer a.endStoreWrite()
-			defer a.storeRestoreMu.RUnlock()
-			if a.storeEpoch.Load() == epoch {
-				writePlaybackProgress(st, progress)
-			}
+		finish, err := a.beginUIStoreBarrier("")
+		if err != nil {
+			return
+		}
+		defer finish()
+		if a.storeEpoch.Load() == epoch {
+			writePlaybackProgress(st, progress)
 		}
 		return
 	}
@@ -3107,11 +3095,12 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 }
 
 func (a *app) tryApplySavedPlaybackProgress(id string, epoch uint64) {
-	if !a.tryBeginPlaybackProgressWrite() {
+	// A synchronous resume lookup can write when it migrates a legacy ID.
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
 		return
 	}
-	defer a.endStoreWrite()
-	defer a.storeRestoreMu.RUnlock()
+	defer finish()
 	if a.storeEpoch.Load() != epoch {
 		return
 	}
