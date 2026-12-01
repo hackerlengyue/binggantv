@@ -162,10 +162,6 @@ func isLocalTarget(s string) bool {
 	return !isRemoteTarget(s)
 }
 
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
 // uncHostOfLocalPath returns the server from a UNC path, including shareless
 // paths, extended paths (\\?\UNC), and device namespace paths (\\.\UNC).
 func uncHostOfLocalPath(localPath string) string {
@@ -222,22 +218,45 @@ var (
 )
 
 func extractDeepLinkInnerURL(raw string) string {
-	lower := strings.ToLower(raw)
-	if strings.HasPrefix(lower, "vlc://") {
+	if hasURLPrefix(raw, "vlc://") {
 		inner := raw[len("vlc://"):]
-		if !isRemoteTarget(inner) {
-			if decoded, err := url.QueryUnescape(inner); err == nil {
-				return decoded
-			}
-		}
-		return inner
-	}
-	if u, err := url.Parse(raw); err == nil {
-		if inner := u.Query().Get("url"); inner != "" {
+		if isRemoteStreamURL(inner) {
 			return inner
 		}
+		decoded, _ := url.QueryUnescape(inner)
+		return decoded
 	}
-	return ""
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || strings.Contains(raw, "#") {
+		return ""
+	}
+	switch {
+	case u.Scheme == "iina" && strings.EqualFold(u.Host, "weblink") && u.EscapedPath() == "":
+	case u.Scheme == "infuse" && strings.EqualFold(u.Host, "x-callback-url") && u.EscapedPath() == "/play":
+	default:
+		return ""
+	}
+	// Restrict playback wrappers to one URL so the player sees the same target
+	// we validate and cannot act on extra player options or callback URLs.
+	q, err := url.ParseQuery(u.RawQuery)
+	urls := q["url"]
+	if err != nil || len(q) != 1 || len(urls) != 1 {
+		return ""
+	}
+	return urls[0]
+}
+
+func isAllowedExternalDeepLink(raw string) bool {
+	inner := extractDeepLinkInnerURL(raw)
+	if !isRemoteStreamURL(inner) {
+		return false
+	}
+	u, err := url.Parse(inner)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	decoded, err := url.PathUnescape(inner)
+	return err == nil && !strings.ContainsFunc(decoded, unicode.IsControl)
 }
 
 // infusePlayURL builds Infuse's x-callback-url playback deep link (APTV Ch. 7.9).
@@ -288,15 +307,15 @@ func hasControlByte(s string) bool {
 // command-line option. A relative path such as "-v" or "--extraintf=rc" is
 // parsed as a switch by `open` or by the player, and on Windows a leading "/"
 // is one too: PotPlayer reads "/clipboard" or "/config=..." as its own
-// command switch. Neither spelling may reach a player.
-// It prefixes dash-led relative paths with "./" (or ".\" on Windows) so
+// command switch. VLC interprets a leading ":" as a per-item option.
+// It prefixes dash- or colon-led relative paths with "./" (or ".\" on Windows) so
 // their interpretation stays relative and any ".." components survive.
 func defuseLeadingOption(target, goos string) string {
 	if goos == "windows" && strings.HasPrefix(target, "/") {
 		// Backslashes preserve both drive-rooted paths and checked UNC paths.
 		return strings.ReplaceAll(target, "/", `\`)
 	}
-	if !strings.HasPrefix(target, "-") {
+	if !strings.HasPrefix(target, "-") && !strings.HasPrefix(target, ":") {
 		return target
 	}
 	if goos == "windows" {
@@ -326,11 +345,15 @@ func prepareExternalTarget(streamURL, goos string) (target string, isLocal bool,
 	if trimmed == "" {
 		return "", false, errors.New("当前没有可播放的流地址")
 	}
-	if isRemoteTarget(trimmed) {
+	isDeepLink := isDeepLinkURL(trimmed)
+	if isDeepLink || isRemoteStreamURL(trimmed) {
 		// Reject control bytes on the raw input BEFORE trimming so leading or
 		// trailing \r/\n/\t/\x00 cannot bypass control-byte rejection.
 		if hasControlByte(streamURL) {
 			return "", false, errors.New("流地址包含非法控制字符")
+		}
+		if isDeepLink && !isAllowedExternalDeepLink(trimmed) {
+			return "", false, errors.New("外部播放器深链包含无效的流地址")
 		}
 		return trimmed, false, nil
 	}
@@ -475,22 +498,22 @@ func windowsExternalInstallPaths(kind ExternalPlayerKind) []string {
 
 // Check Windows path syntax even when running discovery tests on Unix.
 func isAbsoluteWindowsEXE(path string) bool {
-	path = strings.ReplaceAll(path, "/", `\`)
-	if !strings.HasSuffix(strings.ToLower(path), ".exe") {
+	if !winproc.IsAbsoluteWindowsDrivePath(path) || !strings.HasSuffix(strings.ToLower(path), ".exe") {
 		return false
 	}
-	if len(path) >= 3 && isASCIIAlpha(path[0]) && path[1] == ':' && path[2] == '\\' {
-		return true
+	for part := range strings.SplitSeq(strings.ReplaceAll(path[3:], "/", `\`), `\`) {
+		if part == ".." {
+			return false
+		}
 	}
-	if unc, ok := strings.CutPrefix(path, `\\`); ok {
-		server, rest, hasShare := strings.Cut(unc, `\`)
-		share, _, hasFile := strings.Cut(rest, `\`)
-		return hasShare && hasFile && server != "" && server != "." && share != ""
-	}
-	return false
+	return true
 }
 
 func launchDarwinApp(appName, bundleName, target string, isLocal bool, deepLink func(string) string) error {
+	isDeepLink := isDeepLinkURL(target)
+	if isDeepLink && !hasURLPrefix(target, strings.ToLower(appName)+"://") {
+		return errors.New("深链协议与所选外部播放器不匹配")
+	}
 	systemApp := "/Applications/" + bundleName
 	if externalAppExists(systemApp) {
 		return externalCommandRunner("open", "-a", systemApp, target)
@@ -507,7 +530,7 @@ func launchDarwinApp(appName, bundleName, target string, isLocal bool, deepLink 
 		return fmt.Errorf("当前系统未安装 %s，无法打开本地文件：%w", appName, err)
 	}
 	dl := target
-	if !isDeepLinkURL(target) {
+	if !isDeepLink {
 		dl = deepLink(target)
 	}
 	return externalCommandRunner("open", dl)

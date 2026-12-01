@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -246,16 +247,35 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 		return nil, errors.New("深链缺少目标地址 url")
 	}
 	// Playback validates stream URLs and shows its own fixed refusal message.
-	if dl.URL != "" && dl.Action != "play" {
-		target, err := url.Parse(dl.URL)
-		if err != nil {
-			return nil, errors.New("无效深链地址：目标地址格式错误")
-		}
-		if _, err := url.QueryUnescape(target.RawQuery); err != nil {
-			return nil, errors.New("无效深链地址：目标地址格式错误")
-		}
+	if dl.URL != "" && dl.Action != "play" && !validDeepLinkEndpoint(dl.URL, "http", "https") {
+		return nil, errors.New("无效深链地址：目标地址格式错误")
+	}
+	// Ignore invalid optional prefill values so a valid source can still open.
+	if !validDeepLinkEndpoint(dl.EPGURL, "http", "https") {
+		dl.EPGURL = ""
+	}
+	if !validDeepLinkEndpoint(dl.Proxy, "http", "https", "socks5", "socks5h") {
+		dl.Proxy = ""
 	}
 	return dl, nil
+}
+
+func validDeepLinkEndpoint(raw string, allowedSchemes ...string) bool {
+	if raw == "" || strings.Contains(raw, " ") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !slices.Contains(allowedSchemes, u.Scheme) || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n <= 0 || n > 65535 {
+			return false
+		}
+	}
+	_, err = url.QueryUnescape(u.RawQuery)
+	return err == nil
 }
 
 // parseDeepLinkBool reads a boolean prefill flag: "1", "true", "yes" and "on" (any case)
