@@ -187,18 +187,18 @@ func standardBinaryDirsForOS(goos string) []string {
 			add(filepath.Join(home, "bin"))
 		}
 	case "windows":
-		if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+		if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); isLocalASRBinaryPath(pf, goos) {
 			add(filepath.Join(pf, "ffmpeg", "bin"))
 			add(filepath.Join(pf, "whisper.cpp"))
 			add(filepath.Join(pf, "sherpa-onnx"))
 		}
-		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); isLocalASRBinaryPath(localAppData, goos) {
 			add(filepath.Join(localAppData, "Microsoft", "WinGet", "Links"))
 		}
-		if progData := strings.TrimSpace(os.Getenv("ProgramData")); progData != "" {
+		if progData := strings.TrimSpace(os.Getenv("ProgramData")); isLocalASRBinaryPath(progData, goos) {
 			add(filepath.Join(progData, "chocolatey", "bin"))
 		}
-		if home != "" {
+		if isLocalASRBinaryPath(home, goos) {
 			add(filepath.Join(home, "scoop", "shims"))
 		}
 	default:
@@ -213,16 +213,6 @@ func standardBinaryDirsForOS(goos string) []string {
 		}
 	}
 	return dirs
-}
-
-func binaryCandidateNames(name, goos string) []string {
-	if goos != "windows" || strings.EqualFold(filepath.Ext(name), ".exe") || isWhisperBatchFile(name) {
-		return []string{name}
-	}
-	if strings.EqualFold(filepath.Base(name), asrWhisper) {
-		return []string{name + ".exe", name + ".cmd", name + ".bat"}
-	}
-	return []string{name + ".exe"}
 }
 
 func isWhisperBatchFile(name string) bool {
@@ -240,7 +230,7 @@ func isExecutableFile(path, goos string) bool {
 		return false
 	}
 	if goos == "windows" {
-		return strings.EqualFold(filepath.Ext(path), ".exe") || isWhisperBatchFile(path)
+		return strings.EqualFold(filepath.Ext(path), ".exe")
 	}
 	return fi.Mode().Perm()&0o111 != 0
 }
@@ -256,42 +246,39 @@ func findBinaryInDirs(dirs []string, goos string, names ...string) string {
 	bundled := bundledBinaryDirs(goos)
 	for _, raw := range names {
 		name := strings.TrimSpace(raw)
-		if name == "" {
+		if name == "" || strings.ContainsAny(name, `/\`) || (goos == "windows" && strings.ContainsRune(name, ':')) {
 			continue
 		}
-		candidates := binaryCandidateNames(name, goos)
-		isBareName := !strings.ContainsAny(name, `/\`)
-		if isBareName {
-			if p := findBinaryInDirList(bundled, candidates, goos); p != "" {
-				return p
-			}
+		if goos == "windows" && !strings.EqualFold(filepath.Ext(name), ".exe") {
+			name += ".exe"
+		}
+		if p := findBinaryInDirList(bundled, name, goos); p != "" {
+			return p
 		}
 		if goos == runtime.GOOS {
-			for _, candName := range candidates {
-				if p, err := exec.LookPath(candName); err == nil && isExecutableFile(p, goos) {
-					return p
-				}
+			lookup := exec.LookPath
+			if goos == "windows" {
+				lookup = winproc.LookPathEXE
 			}
-		}
-		if isBareName {
-			if p := findBinaryInDirList(dirs, candidates, goos); p != "" {
+			if p, err := lookup(name); err == nil && isExecutableFile(p, goos) {
 				return p
 			}
+		}
+		if p := findBinaryInDirList(dirs, name, goos); p != "" {
+			return p
 		}
 	}
 	return ""
 }
 
-func findBinaryInDirList(dirs, candidates []string, goos string) string {
+func findBinaryInDirList(dirs []string, name, goos string) string {
 	for _, dir := range dirs {
 		dir = strings.TrimSpace(dir)
-		if dir == "" {
+		if !isLocalASRBinaryPath(dir, goos) {
 			continue
 		}
-		for _, name := range candidates {
-			if candidate := filepath.Join(dir, name); isExecutableFile(candidate, goos) {
-				return candidate
-			}
+		if candidate := filepath.Join(dir, name); isExecutableFile(candidate, goos) {
+			return candidate
 		}
 	}
 	return ""
@@ -306,19 +293,8 @@ func lookPathOrDirs(name string, dirs []string, goos string) (string, error) {
 	if name == "" {
 		return "", exec.ErrNotFound
 	}
-	if strings.ContainsAny(name, `/\`) {
-		if goos == "windows" {
-			for _, cand := range binaryCandidateNames(name, goos) {
-				if isExecutableFile(cand, goos) {
-					return cand, nil
-				}
-			}
-			return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
-		}
-		if goos == runtime.GOOS {
-			return exec.LookPath(name)
-		}
-		if isExecutableFile(name, goos) {
+	if strings.ContainsAny(name, `/\`) || (goos == "windows" && strings.ContainsRune(name, ':')) {
+		if isASRBinaryOverridePath(name, goos) && isExecutableFile(name, goos) {
 			return name, nil
 		}
 		return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
@@ -327,6 +303,22 @@ func lookPathOrDirs(name string, dirs []string, goos string) (string, error) {
 		return p, nil
 	}
 	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
+}
+
+func isLocalASRBinaryPath(path, goos string) bool {
+	if subtitleNetworkFilePath(path) || slices.Contains(strings.FieldsFunc(path, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}), "..") {
+		return false
+	}
+	if goos == "windows" {
+		return winproc.IsAbsoluteWindowsDrivePath(path)
+	}
+	return filepath.IsAbs(path)
+}
+
+func isASRBinaryOverridePath(path, goos string) bool {
+	return isLocalASRBinaryPath(path, goos) && (goos != "windows" || strings.EqualFold(filepath.Ext(path), ".exe"))
 }
 
 func canonicalPath(p string) string {
@@ -862,7 +854,11 @@ func unpinASRModelDir(dir string) {
 
 // SupportsAutoDownload reports whether the model provides a file manifest or a .tar.bz2 archive.
 func SupportsAutoDownload(spec ASRModelSpec) bool {
-	return len(spec.Files) > 0 || strings.HasSuffix(strings.ToLower(strings.TrimSpace(spec.DownloadURL)), ".tar.bz2")
+	if len(spec.Files) > 0 {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(spec.DownloadURL))
+	return err == nil && strings.HasSuffix(strings.ToLower(u.Path), ".tar.bz2")
 }
 
 // BuiltinASRModelIDs returns the built-in model IDs in catalog order. Unlike
@@ -2229,6 +2225,8 @@ var asrDownloadSchemeError = errors.New("模型下载地址必须使用 HTTPS")
 
 var asrDownloadRestrictedError = errors.New("模型下载地址指向受限主机")
 
+var asrDownloadLoopbackRedirectError = errors.New("模型下载禁止从回环地址重定向到非回环地址")
+
 // asrDownloadClient selects the transport per initial URL, so files in the
 // same manifest can use both public origins and explicit loopback mirrors.
 // The caller must release the private connection pools via the returned cleanup.
@@ -2255,7 +2253,11 @@ func asrDownloadClient(client *http.Client) (func(*url.URL) *http.Client, func()
 			return errors.New("stopped after 10 redirects")
 		}
 		if len(via) > 0 {
-			if !source.IsRestrictedMediaHost(via[0].URL.Hostname()) && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+			initialHost, nextHost := via[0].URL.Hostname(), req.URL.Hostname()
+			if asrDownloadLoopbackHost(initialHost) && !asrDownloadLoopbackHost(nextHost) {
+				return asrDownloadLoopbackRedirectError
+			}
+			if !source.IsRestrictedMediaHost(initialHost) && source.IsRestrictedMediaHost(nextHost) {
 				return asrDownloadRestrictedError
 			}
 			if err := checkASRDownloadURL(req.URL.String()); err != nil {
@@ -2355,7 +2357,6 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 		return "", err
 	}
 	CleanupStaleASRTempDirs(targetDir)
-	report(ASRDownloadProgress{Status: ASRStatusDownloading, FileName: filepath.Base(spec.DownloadURL)})
 	clientForURL, cleanup, err := asrDownloadClient(client)
 	if err != nil {
 		return "", err
@@ -2366,11 +2367,13 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.DownloadURL, nil)
 	if err != nil {
-		return "", err
+		return "", source.ScrubURLError(err)
 	}
+	name := path.Base(req.URL.Path)
+	report(ASRDownloadProgress{Status: ASRStatusDownloading, FileName: name})
 	resp, err := clientForURL(req.URL).Do(req)
 	if err != nil {
-		return "", err
+		return "", source.ScrubURLError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -2404,7 +2407,7 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	progressBody := &asrDownloadProgressReader{
 		reader:     io.LimitReader(resp.Body, maxArchiveBytes+1),
 		report:     report,
-		fileName:   filepath.Base(spec.DownloadURL),
+		fileName:   name,
 		totalBytes: max(0, resp.ContentLength),
 	}
 	bzr := bzip2.NewReader(progressBody)
@@ -2422,7 +2425,7 @@ func downloadASRModelArchive(ctx context.Context, client *http.Client, spec ASRM
 	// Also verify the underlying HTTP response body reached true EOF.
 	var extra [1]byte
 	if n, bodyErr := resp.Body.Read(extra[:]); bodyErr != nil && !errors.Is(bodyErr, io.EOF) {
-		return "", fmt.Errorf("下载模型归档未完整结束：%w", bodyErr)
+		return "", fmt.Errorf("下载模型归档未完整结束：%w", source.ScrubURLError(bodyErr))
 	} else if n > 0 {
 		return "", errors.New("模型归档尾部包含多余数据或超出大小限制")
 	}
@@ -2785,13 +2788,19 @@ func publishASRStage(targetDir, stageDir string, entries []os.DirEntry) error {
 	return nil
 }
 
-// maxASRModelFileBytes bounds one multi-file model download.
-const maxASRModelFileBytes = 512 << 20
+const (
+	maxASRModelFileBytes  = 512 << 20
+	maxASRModelTotalBytes = 1 << 30
+)
 
 // downloadASRModelFiles installs a multi-file model one file at a time. Each
 // file lands in the staging directory, is optionally verified against its
 // SHA-256 checksum, and the complete download is validated before publication.
 func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRModelSpec, modelDir string, report func(ASRDownloadProgress)) (string, error) {
+	return downloadASRModelFilesWithLimit(ctx, client, spec, modelDir, maxASRModelTotalBytes, report)
+}
+
+func downloadASRModelFilesWithLimit(ctx context.Context, client *http.Client, spec ASRModelSpec, modelDir string, maxTotalBytes int64, report func(ASRDownloadProgress)) (string, error) {
 	if len(spec.Files) > maxASRArchiveEntries {
 		return "", fmt.Errorf("模型文件清单条目过多（上限 %d）", maxASRArchiveEntries)
 	}
@@ -2884,7 +2893,7 @@ func downloadASRModelFiles(ctx context.Context, client *http.Client, spec ASRMod
 			index:      index,
 			count:      len(files),
 		}
-		written, err := downloadASRModelFile(ctx, clientForURL, stageDir, file, progress, report)
+		written, err := downloadASRModelFile(ctx, clientForURL, stageDir, file, min(maxASRModelFileBytes, maxTotalBytes-done), progress, report)
 		if err != nil {
 			return "", err
 		}
@@ -2922,25 +2931,31 @@ type asrFileProgress struct {
 
 // downloadASRModelFile streams one manifest file into the staging directory and
 // returns the number of bytes written.
-func downloadASRModelFile(ctx context.Context, clientForURL func(*url.URL) *http.Client, stageDir string, file ASRDownloadFile, progress asrFileProgress, report func(ASRDownloadProgress)) (int64, error) {
+func downloadASRModelFile(ctx context.Context, clientForURL func(*url.URL) *http.Client, stageDir string, file ASRDownloadFile, limit int64, progress asrFileProgress, report func(ASRDownloadProgress)) (int64, error) {
 	dest := filepath.Join(stageDir, filepath.FromSlash(file.RelativePath))
+	name := filepath.Base(dest)
+	if file.Size > limit {
+		return 0, fmt.Errorf("模型文件 %s 超出大小限制", name)
+	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return 0, err
 	}
-	name := filepath.Base(dest)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, file.URL, nil)
 	if err != nil {
-		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, err)
+		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, source.ScrubURLError(err))
 	}
 	// Ask for raw bytes so Size (when provided) can be verified exactly.
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := clientForURL(req.URL).Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, err)
+		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, source.ScrubURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("下载模型文件 %s 失败：HTTP %d", name, resp.StatusCode)
+	}
+	if resp.ContentLength > limit {
+		return 0, fmt.Errorf("模型文件 %s 超出大小限制", name)
 	}
 	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
@@ -2957,19 +2972,23 @@ func downloadASRModelFile(ctx context.Context, clientForURL func(*url.URL) *http
 		totalBytes: progress.totalBytes, offset: progress.offset,
 		fileTotalBytes: fileTotalBytes, fallbackStart: fallbackStart, fallbackEnd: fallbackEnd,
 	}
-	written, copyErr := io.Copy(io.MultiWriter(out, hasher), io.LimitReader(reader, maxASRModelFileBytes+1))
+	written, copyErr := io.Copy(io.MultiWriter(out, hasher), io.LimitReader(reader, limit))
 	closeErr := out.Close()
+	if copyErr == nil && written == limit {
+		// Verify EOF without writing past the remaining staging budget.
+		if _, err := io.CopyN(io.Discard, resp.Body, 1); err == nil {
+			copyErr = errors.New("超出大小限制")
+		} else if !errors.Is(err, io.EOF) {
+			copyErr = err
+		}
+	}
 	if copyErr != nil {
 		_ = os.Remove(dest)
-		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, copyErr)
+		return 0, fmt.Errorf("下载模型文件 %s 失败：%w", name, source.ScrubURLError(copyErr))
 	}
 	if closeErr != nil {
 		_ = os.Remove(dest)
 		return 0, closeErr
-	}
-	if written > maxASRModelFileBytes {
-		_ = os.Remove(dest)
-		return 0, fmt.Errorf("模型文件 %s 超出大小限制", name)
 	}
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".onnx", ".bin", ".pt":

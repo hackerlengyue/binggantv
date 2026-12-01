@@ -421,6 +421,13 @@ func TestNativeProxySessionRoutesThroughCustomProxy(t *testing.T) {
 // FFmpeg and FFprobe supply their own flags, so handle their invocations
 // before the testing package parses the command line.
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(wave11FFmpegTestMode); mode != "" {
+		runWave11FFmpegJobHelper(mode)
+	}
+	if diagnostic := os.Getenv("KANKAN_PLAYER_TEST_TOOL_STDERR"); diagnostic != "" {
+		_, _ = io.WriteString(os.Stderr, diagnostic)
+		os.Exit(1)
+	}
 	if marker := os.Getenv("KANKAN_PLAYER_TEST_TOOL_MARKER"); marker != "" {
 		if err := os.WriteFile(marker, []byte(strings.Join(os.Args[1:], "\n")), 0o600); err != nil {
 			panic(err)

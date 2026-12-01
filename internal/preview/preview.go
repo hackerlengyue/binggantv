@@ -515,7 +515,11 @@ func previewNormalizedMediaInput(target string) (string, error) {
 	}
 	scheme, hasScheme := previewFFmpegProtocol(target)
 	if !hasScheme {
-		return normalizeMediaInput(target), nil
+		input := normalizeMediaInput(target)
+		if previewIsNetworkFilePath(target) || previewIsNetworkFilePath(input) {
+			return "", errors.New("预览路径必须指向本地文件")
+		}
+		return input, nil
 	}
 	if previewFirstControlByte(target) >= 0 {
 		return "", errors.New("媒体地址包含 ASCII 控制字符")
@@ -700,6 +704,8 @@ type Manager struct {
 	failedAt             map[string]time.Time
 	latencies            map[string]LatencyEntry
 	latInFlight          map[string]*latencyProbeJob
+	latPending           []*latencyProbeJob
+	latDispatching       bool
 	activeRun            map[*thumbJob]context.CancelFunc
 	gen                  uint64
 	runCtx               context.Context
@@ -1199,7 +1205,7 @@ func (m *Manager) IsPendingOrCooling(key string) (thumbBusy bool, latBusy bool) 
 	} else if failedAt, cooling := m.failedAt[key]; cooling && time.Since(failedAt) < thumbnailFailCooldown {
 		thumbBusy = true
 	}
-	if _, busy := m.latInFlight[key]; busy {
+	if job := m.latInFlight[key]; job != nil && job.parentCtx.Err() == nil {
 		latBusy = true
 	} else if _, cached := m.getLatencyLocked(key); cached {
 		latBusy = true
@@ -1404,9 +1410,12 @@ func (m *Manager) InvalidateLatencies(keys []string) {
 		delete(m.latencies, key)
 		if job := m.latInFlight[key]; job != nil {
 			delete(m.latInFlight, key)
-			job.cancel()
+			if job.cancel != nil {
+				job.cancel()
+			}
 		}
 	}
+	m.prunePendingLatencyLocked()
 }
 
 // refreshDiskKeys rebuilds the in-memory mirror of the on-disk thumbnail cache
@@ -2523,6 +2532,7 @@ func (m *Manager) jobSupersededLocked(job *thumbJob) bool {
 func (m *Manager) clearPendingLocked() {
 	clear(m.inFlight)
 	clear(m.latInFlight)
+	m.latPending = nil
 	clear(m.pending)
 	m.pending = m.pending[:0]
 }
@@ -2639,7 +2649,7 @@ func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride strin
 			return nil, "", StreamMeta{}, fmt.Errorf("预览请求配置无效：%w", err)
 		}
 	}
-	useProxyUpstream := isHTTP && (source.HasCredentialHeaders(req.Headers) || strings.TrimSpace(req.Referer) != "")
+	useProxyUpstream := isHTTP && thumbnailHTTPInputNeedsProxy(req)
 	img, output, meta, err := m.grabFrame(ctx, ff, req, opts, isHTTP, useProxyUpstream)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) {
@@ -2647,6 +2657,13 @@ func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride strin
 		return m.grabFrame(ctx, ff, req, opts, true, true)
 	}
 	return img, output, meta, err
+}
+
+func thumbnailHTTPInputNeedsProxy(req ThumbnailRequest) bool {
+	u, err := url.Parse(strings.TrimSpace(req.StreamURL))
+	return err != nil || u.Hostname() == "" || u.User != nil ||
+		!source.IsRestrictedMediaHost(u.Hostname()) || source.HasCredentialHeaders(req.Headers) ||
+		strings.TrimSpace(req.Referer) != ""
 }
 
 // boundedStderrWriter is an io.Writer for FFmpeg stderr that retains a prefix
@@ -3263,8 +3280,15 @@ func (m *Manager) getLatencyLocked(key string) (LatencyEntry, bool) {
 	return e, true
 }
 
+const maxPendingLatencyProbes = 4096
+
 type latencyProbeJob struct {
-	cancel context.CancelFunc
+	key, streamURL, ua string
+	headers            map[string]string
+	client             *http.Client
+	parentCtx          context.Context
+	onDone             func(LatencyEntry)
+	cancel             context.CancelFunc // set only for active probes, under Manager.mu
 }
 
 // RequestLatency measures stream connect/response latency asynchronously (ms) for showDelay badges.
@@ -3301,12 +3325,26 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	if m.latInFlight == nil {
 		m.latInFlight = make(map[string]*latencyProbeJob)
 	}
-	if _, busy := m.latInFlight[key]; busy {
+	if job := m.latInFlight[key]; job != nil && job.parentCtx.Err() == nil {
 		m.mu.Unlock()
 		return
 	}
 	sem := m.ensureLatencySemLocked()
+	if force && len(m.latPending) >= maxPendingLatencyProbes {
+		m.prunePendingLatencyLocked()
+		if len(m.latPending) >= maxPendingLatencyProbes {
+			m.mu.Unlock()
+			if onDone != nil && parentCtx.Err() == nil {
+				onDone(LatencyEntry{DelayMs: -1, ProbedAt: time.Now()})
+			}
+			return
+		}
+	}
 	if !force {
+		if len(m.latPending) > 0 {
+			m.mu.Unlock()
+			return
+		}
 		select {
 		case sem <- struct{}{}:
 		default:
@@ -3315,50 +3353,111 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 			return
 		}
 	}
-	ctx, cancel := context.WithCancel(parentCtx)
-	job := &latencyProbeJob{cancel: cancel}
+	job := &latencyProbeJob{
+		key: key, streamURL: streamURL, ua: ua, headers: maps.Clone(headers),
+		parentCtx: parentCtx, client: client, onDone: onDone,
+	}
 	m.latInFlight[key] = job
+	if force {
+		m.latPending = append(m.latPending, job)
+		if !m.latDispatching {
+			m.latDispatching = true
+			go m.dispatchLatency(sem)
+		}
+	} else {
+		m.startLatencyProbeLocked(job, sem)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) prunePendingLatencyLocked() {
+	m.latPending = slices.DeleteFunc(m.latPending, func(job *latencyProbeJob) bool {
+		if m.latInFlight[job.key] != job {
+			return true
+		}
+		if job.parentCtx.Err() != nil {
+			delete(m.latInFlight, job.key)
+			return true
+		}
+		return false
+	})
+}
+
+// One dispatcher waits for capacity on behalf of the entire manual FIFO.
+// Cancelled entries are discarded before they acquire a probe context.
+func (m *Manager) dispatchLatency(sem chan struct{}) {
+	for {
+		m.mu.Lock()
+		if len(m.latPending) == 0 {
+			m.latDispatching = false
+			m.mu.Unlock()
+			return
+		}
+		mgrCtx := m.ensureRunCtxLocked()
+		m.mu.Unlock()
+
+		select {
+		case sem <- struct{}{}:
+		case <-mgrCtx.Done():
+			continue
+		}
+
+		m.mu.Lock()
+		launched := false
+		for len(m.latPending) != 0 {
+			job := m.latPending[0]
+			m.latPending[0] = nil
+			m.latPending = m.latPending[1:]
+			if m.latInFlight[job.key] != job {
+				continue
+			}
+			if job.parentCtx.Err() != nil {
+				delete(m.latInFlight, job.key)
+				continue
+			}
+			m.startLatencyProbeLocked(job, sem)
+			launched = true
+			break
+		}
+		// A launched probe owns its slot until its callback returns.
+		if !launched {
+			<-sem
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{}) {
+	ctx, cancel := context.WithCancel(job.parentCtx)
+	job.cancel = cancel
 	mgrCtx := m.ensureRunCtxLocked()
 	stopMgrCancel := context.AfterFunc(mgrCtx, cancel)
-	headers = maps.Clone(headers)
-	m.mu.Unlock()
 
 	go func() {
-		acquired := !force
 		defer stopMgrCancel()
 		defer cancel()
 		defer func() {
 			m.mu.Lock()
-			if m.latInFlight[key] == job {
-				delete(m.latInFlight, key)
+			if m.latInFlight[job.key] == job {
+				delete(m.latInFlight, job.key)
 			}
 			m.mu.Unlock()
-			if acquired {
-				<-sem
-			}
+			<-sem
 		}()
-		if force {
-			select {
-			case sem <- struct{}{}:
-				acquired = true
-			case <-ctx.Done():
-				return
-			}
-		}
 		if ctx.Err() != nil || mgrCtx.Err() != nil {
 			return
 		}
 		probeCtx, stopProbe := context.WithTimeout(ctx, 4*time.Second)
-		entry := ProbeStreamLatency(probeCtx, client, streamURL, ua, headers)
+		entry := ProbeStreamLatency(probeCtx, job.client, job.streamURL, job.ua, job.headers)
 		stopProbe()
 		m.mu.Lock()
-		stale := m.latInFlight[key] != job || mgrCtx.Err() != nil || parentCtx.Err() != nil
+		stale := m.latInFlight[job.key] != job || mgrCtx.Err() != nil || job.parentCtx.Err() != nil
 		if !stale {
-			m.storeLatencyLocked(key, entry)
+			m.storeLatencyLocked(job.key, entry)
 		}
 		m.mu.Unlock()
-		if !stale && onDone != nil {
-			onDone(entry)
+		if !stale && job.onDone != nil {
+			job.onDone(entry)
 		}
 	}()
 }

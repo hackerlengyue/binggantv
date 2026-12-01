@@ -866,7 +866,7 @@ func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL strin
 	defer cleanup()
 	resp, err := doClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("下载字幕失败：%w", err)
+		return nil, fmt.Errorf("下载字幕失败：%w", source.ScrubURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1283,21 +1283,42 @@ func validatedFFmpegMediaInput(raw string) (string, error) {
 	if err := validateFFmpegMediaInput(raw); err != nil {
 		return "", err
 	}
-	input := normalizeMediaInput(raw)
-	if input != raw {
-		// Decoding a file URL can introduce bytes that were escaped in raw.
-		if err := validateFFmpegMediaInput(input); err != nil {
-			return "", err
+	scheme, hasScheme := ffmpegProtocolScheme(raw)
+	if !hasScheme {
+		input := normalizeMediaInput(raw)
+		if subtitleNetworkFilePath(raw) || subtitleNetworkFilePath(input) {
+			return "", errors.New("media path must point to a local file")
 		}
+		return input, nil
 	}
-	if scheme, ok := ffmpegProtocolScheme(input); ok {
-		prefix, rest, _ := strings.Cut(input, ":")
-		if prefix != scheme {
-			// FFmpeg's protocol lookup expects lowercase scheme names.
-			input = scheme + ":" + rest
+	if scheme == "file" {
+		u, err := url.Parse(raw)
+		if err != nil || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
+			u.Path == "" || u.Path[0] != '/' || u.Opaque != "" {
+			return "", errors.New("file URL must point to a local file")
 		}
+		// Parse has already unescaped URL.Path, including encoded separators.
+		if strings.ContainsFunc(u.Path, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+			return "", errors.New("file URL path contains an ASCII control character")
+		}
+		if subtitleNetworkFilePath(u.Path) {
+			return "", errors.New("file URL must point to a local file")
+		}
+		input := u.Path
+		if runtime.GOOS == "windows" {
+			if isWindowsDrivePath(input[1:]) {
+				input = input[1:]
+			}
+			input = strings.ReplaceAll(input, "/", `\`)
+		}
+		return input, nil
 	}
-	return input, nil
+	// FFmpeg's protocol lookup expects lowercase scheme names.
+	return scheme + raw[len(scheme):], nil
+}
+
+func subtitleNetworkFilePath(path string) bool {
+	return len(path) >= 2 && strings.ContainsRune(`/\`, rune(path[0])) && strings.ContainsRune(`/\`, rune(path[1]))
 }
 
 // ExtractEmbeddedSubtitles reads one zero-indexed subtitle track via FFmpeg.

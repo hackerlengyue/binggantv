@@ -21,6 +21,9 @@ func TestBundledSubtitleBinaryDiscovery(t *testing.T) {
 			if goos == "darwin" && runtime.GOOS == "windows" {
 				t.Skip("POSIX execute bits are not represented on Windows NTFS")
 			}
+			if goos == "windows" && runtime.GOOS != "windows" {
+				t.Skip("Windows executable discovery requires a drive-rooted filesystem")
+			}
 			exeDir := t.TempDir()
 			ext := ".exe"
 			if goos == "darwin" {
@@ -65,23 +68,29 @@ func writeBinaryFixture(t *testing.T, dir, name string) string {
 }
 
 func TestWindowsDottedBinaryNamesAndWhisperShims(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows executable discovery requires a drive-rooted filesystem")
+	}
 	t.Setenv("PATH", t.TempDir())
 	dir := t.TempDir()
 	for _, name := range []string{"whisper.cpp", "sherpa-onnx-1.10"} {
 		exe := writeBinaryFixture(t, dir, name+".exe")
 		equal(t, name, findBinaryInDirs([]string{dir}, "windows", name), exe)
-		got, err := lookPathOrDirs(filepath.Join(dir, name), nil, "windows")
+		got, err := lookPathOrDirs(exe, nil, "windows")
 		if err != nil || got != exe {
 			t.Errorf("explicit %s: resolved %q (%v), want %q", name, got, err, exe)
+		}
+		if got, err := lookPathOrDirs(filepath.Join(dir, name), nil, "windows"); got != "" || err == nil {
+			t.Errorf("extensionless override %s resolved to %q (%v)", name, got, err)
 		}
 	}
 	for _, ext := range []string{".cmd", ".bat"} {
 		shimDir := t.TempDir()
 		shim := writeBinaryFixture(t, shimDir, "whisper"+ext)
-		equal(t, ext, findBinaryInDirs([]string{shimDir}, "windows", "whisper"), shim)
+		equal(t, ext, findBinaryInDirs([]string{shimDir}, "windows", "whisper"), "")
 		got, err := lookPathOrDirs(shim, nil, "windows")
-		if err != nil || got != shim {
-			t.Errorf("explicit %s: resolved %q (%v), want %q", ext, got, err, shim)
+		if got != "" || err == nil {
+			t.Errorf("explicit %s resolved to %q (%v)", ext, got, err)
 		}
 	}
 }

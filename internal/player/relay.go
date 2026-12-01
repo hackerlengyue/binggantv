@@ -2980,8 +2980,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	doneCh := make(chan struct{})
 	sess.cmdDone = doneCh
 	go func() {
-		err := cmd.Wait()
-		releaseJob()
+		err := waitFFmpegHLSProcess(cmd, releaseJob)
 		endList := false
 		if err == nil {
 			if raw, rErr := readRelayFile(playlistPath); rErr == nil {
@@ -3040,7 +3039,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 					return sess, nil
 				}
 			}
-			msg := strings.TrimSpace(stderr.String())
+			msg := stderr.summary(opts.URL, opts.FusionAudioURL)
 			if msg == "" && cmdErr != nil {
 				msg = cmdErr.Error()
 			}
@@ -3067,6 +3066,16 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 }
 
 const ffmpegWaitDelay = 3 * time.Second
+
+func waitFFmpegHLSProcess(cmd *exec.Cmd, releaseJob func()) error {
+	err := winproc.WaitInJob(cmd, releaseJob)
+	if runtime.GOOS != "windows" && cmd.Cancel != nil {
+		// The root may exit without cancellation, leaving members of its
+		// Unix process group behind.
+		_ = cmd.Cancel()
+	}
+	return err
+}
 
 func newFFmpegCommand(ctx context.Context, executable string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, executable, args...)
@@ -3116,8 +3125,9 @@ const ffmpegStderrLimit = 64 << 10
 
 // ffmpegStderr keeps the end of the diagnostic stream. Read it after cmd.Wait.
 type ffmpegStderr struct {
-	tail  []byte
-	start int // oldest byte when tail is full
+	tail      []byte
+	start     int // oldest byte when tail is full
+	truncated bool
 }
 
 func (b *ffmpegStderr) Write(p []byte) (int, error) {
@@ -3128,6 +3138,7 @@ func (b *ffmpegStderr) Write(p []byte) (int, error) {
 	if b.tail == nil {
 		b.tail = make([]byte, 0, ffmpegStderrLimit)
 	}
+	b.truncated = b.truncated || n > ffmpegStderrLimit-len(b.tail)
 	if n >= ffmpegStderrLimit {
 		b.tail = append(b.tail[:0], p[n-ffmpegStderrLimit:]...)
 		b.start = 0
@@ -3153,6 +3164,36 @@ func (b *ffmpegStderr) String() string {
 	msg.Write(b.tail[b.start:])
 	msg.Write(b.tail[:b.start])
 	return msg.String()
+}
+
+var (
+	relayDiagnosticHeader = regexp.MustCompile(`(?i)(\b(?:proxy-authorization|authorization|set-cookie|cookie)[ \t]*[:=][ \t]*)[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*`)
+	relayDiagnosticURL    = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*(?:://|%3a%2f%2f)[^\s"'<>]+`)
+)
+
+func (b *ffmpegStderr) summary(targets ...string) string {
+	msg := b.String()
+	if b.truncated {
+		// The first retained line may start inside a URL or header value.
+		_, msg, _ = strings.Cut(msg, "\n")
+		for strings.HasPrefix(msg, " ") || strings.HasPrefix(msg, "\t") {
+			_, msg, _ = strings.Cut(msg, "\n")
+		}
+	}
+	msg = relayDiagnosticHeader.ReplaceAllString(msg, "${1}***")
+	for _, target := range targets {
+		msg = scrubStreamSecrets(msg, target)
+	}
+	msg = relayDiagnosticURL.ReplaceAllString(msg, "<流地址>")
+	var tail []string
+	lines := strings.Split(msg, "\n")
+	for i := len(lines) - 1; i >= 0 && len(tail) < 3; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			tail = append(tail, line)
+		}
+	}
+	slices.Reverse(tail)
+	return strings.Join(tail, "\n")
 }
 
 // probeVideoOutputStrategy inspects a local file or the loopback proxy used for playback.
@@ -3439,6 +3480,7 @@ type relayIdleBody struct {
 	mu       sync.Mutex
 	timer    *time.Timer
 	deadline time.Time
+	closed   bool
 }
 
 func (b *relayIdleBody) expireRead() {
@@ -3452,6 +3494,10 @@ func (b *relayIdleBody) expireRead() {
 
 func (b *relayIdleBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return 0, net.ErrClosed
+	}
 	b.deadline = time.Now().Add(b.timeout)
 	if b.timer == nil {
 		b.timer = time.AfterFunc(b.timeout, b.expireRead)
@@ -3473,6 +3519,13 @@ func (b *relayIdleBody) Read(p []byte) (int, error) {
 }
 
 func (b *relayIdleBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.deadline = time.Time{}
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.mu.Unlock()
 	b.cancel(nil)
 	return b.body.Close()
 }

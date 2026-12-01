@@ -140,6 +140,31 @@ func TestIsAbsoluteWindowsDrivePath(t *testing.T) {
 	}
 }
 
+func TestWave11EXEOverrideRejectsNetworkAndParentPaths(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "ffmpeg.exe")
+	writeTestEXE(t, exe)
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	separator := string(os.PathSeparator)
+	for _, path := range []string{
+		`\\fixture.invalid\share\ffmpeg.exe`, "//fixture.invalid/share/ffmpeg.exe",
+		`\\?\C:\bin\ffmpeg.exe`, `\\.\pipe\ffmpeg.exe`,
+		filepath.Join(dir, "sub") + separator + ".." + separator + "ffmpeg.exe",
+	} {
+		if got := resolveEXEOverride(path); got != "" {
+			t.Errorf("override %q resolved to %q", path, got)
+		}
+		if isEXEFile(path) {
+			t.Errorf("bundled candidate %q was accepted", path)
+		}
+	}
+	if got := resolveEXEOverride(exe); got != exe {
+		t.Fatalf("local override = %q, want %q", got, exe)
+	}
+}
+
 func TestDiscoveryNormalizesQuotedPathsAndVersionedOverrides(t *testing.T) {
 	cwd := t.TempDir()
 	t.Chdir(cwd)

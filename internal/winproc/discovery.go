@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -18,10 +19,13 @@ func IsAbsoluteWindowsDrivePath(path string) bool {
 }
 
 func isAbsoluteDiscoveryRoot(path string) bool {
+	if slices.Contains(strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }), "..") {
+		return false
+	}
 	if runtime.GOOS == "windows" {
 		return IsAbsoluteWindowsDrivePath(path)
 	}
-	return filepath.IsAbs(path)
+	return filepath.IsAbs(path) && !strings.HasPrefix(path, "//") && !strings.HasPrefix(path, `/\`)
 }
 
 func trimDiscoveryPath(path string) string {
@@ -104,7 +108,7 @@ func resolveEXEOverride(path string) string {
 		resolved, _ := LookPathEXE(path)
 		return resolved
 	}
-	if !filepath.IsAbs(path) {
+	if !isAbsoluteDiscoveryRoot(path) {
 		return ""
 	}
 	if abs := filepath.Clean(path); isEXEFile(abs) {
@@ -114,7 +118,7 @@ func resolveEXEOverride(path string) string {
 }
 
 func isEXEFile(path string) bool {
-	if !filepath.IsAbs(path) || !strings.EqualFold(filepath.Ext(path), ".exe") {
+	if !isAbsoluteDiscoveryRoot(path) || !strings.EqualFold(filepath.Ext(path), ".exe") {
 		return false
 	}
 	info, err := os.Stat(path)
