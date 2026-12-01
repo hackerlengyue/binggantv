@@ -3690,6 +3690,20 @@ func (a *app) saveUserProxyForm() {
 		return
 	}
 	if a.store != nil {
+		if a.isShuttingDown() {
+			a.proxyFormErr = tr("应用正在退出")
+			return
+		}
+		if !a.storeRestoreMu.TryRLock() {
+			a.proxyFormErr = tr("保存代理失败：") + tr("正在导入...")
+			return
+		}
+		defer a.storeRestoreMu.RUnlock()
+		if !a.beginStoreWrite() {
+			a.proxyFormErr = tr("应用正在退出")
+			return
+		}
+		defer a.endStoreWrite()
 		var (
 			saved   model.UserProxy
 			saveErr error

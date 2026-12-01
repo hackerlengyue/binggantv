@@ -1605,6 +1605,12 @@ func (a *app) confirmConfigDelete(target configDeleteTarget) error {
 		return store.ErrConfigConflict
 	}
 	if a.store != nil {
+		if a.isShuttingDown() || !a.beginStoreWrite() {
+			err := errors.New(a.locText("应用正在退出"))
+			a.setNotice(a.locText("删除配置失败：")+err.Error(), true)
+			return err
+		}
+		defer a.endStoreWrite()
 		if rev, err := a.store.GetConfigRev(target.id); err != nil || rev != target.rev {
 			return store.ErrConfigConflict
 		}
@@ -4070,6 +4076,20 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 			return
 		}
 	} else if a.store != nil {
+		if a.isShuttingDown() {
+			a.editCfgError = tr("应用正在退出")
+			return
+		}
+		if !a.storeRestoreMu.TryRLock() {
+			a.editCfgError = tr("保存失败：") + tr("正在导入...")
+			return
+		}
+		defer a.storeRestoreMu.RUnlock()
+		if !a.beginStoreWrite() {
+			a.editCfgError = tr("应用正在退出")
+			return
+		}
+		defer a.endStoreWrite()
 		var newRev int64
 		var err error
 		if origin, ok := a.editConfigOrigin(); ok {
