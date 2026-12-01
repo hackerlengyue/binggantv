@@ -263,11 +263,12 @@ public final class MEPlayerItem: @unchecked Sendable {
 extension MEPlayerItem {
     private func fail(_ error: NSError, duringRead: Bool = false) {
         condition.lock()
-        guard state != .closed, !(duringRead && state == .seeking) else {
+        guard state != .closed, state != .failed, !(duringRead && state == .seeking) else {
             condition.unlock()
             return
         }
         state = .failed
+        condition.broadcast()
         condition.unlock()
         delegate?.sourceDidFailed(self, error: error)
         setTimerFireDate(.distantFuture)
@@ -894,10 +895,8 @@ extension MEPlayerItem {
                 if becameReading {
                     setTimerFireDate(.distantPast)
                 }
-            } else {
-                autoreleasepool {
-                    _ = reading(httpStatus: httpStatus)
-                }
+            } else if !autoreleasepool(invoking: { readNextPacket(httpStatus: httpStatus) }) {
+                break
             }
         }
     }
@@ -923,10 +922,12 @@ extension MEPlayerItem {
         KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
     }
 
-    private func reading(httpStatus: DemuxHTTPStatus) -> Int32 {
+    /// Returns false once this read operation has published terminal EOF. A
+    /// seek from that state schedules its own operation on the serial queue.
+    private func readNextPacket(httpStatus: DemuxHTTPStatus) -> Bool {
         let packet = Packet()
         guard let corePacket = packet.corePacket else {
-            return 0
+            return true
         }
         httpStatus.code = 0
         let readResult = av_read_frame(formatCtx, corePacket)
@@ -936,7 +937,7 @@ extension MEPlayerItem {
             updateBytesRead(force: true)
         }
         let readStillCurrent = condition.withLock { state == .reading || state == .paused }
-        guard readStillCurrent else { return readResult }
+        guard readStillCurrent else { return true }
         if readResult >= 0 {
             consecutiveReadErrors = 0
             // Live containers (HLS, DASH, IPTV) rewrite `metadata` while
@@ -949,7 +950,7 @@ extension MEPlayerItem {
             }
             writeRecordedPacket(corePacket)
             if corePacket.pointee.size <= 0 {
-                return 0
+                return true
             }
             let first = assetTrackMap[corePacket.pointee.stream_index]
             if let first, first.isEnabled {
@@ -975,31 +976,34 @@ extension MEPlayerItem {
             let readError = readResult == AVError.eof.code && io?.pointee.error == -Int32(EAGAIN)
                 ? -Int32(EAGAIN) : readResult
             if retryTransientReadError(readError) {
-                return readResult
+                return true
             }
             let ioReachedEOF = io?.pointee.eof_reached == 1 && io?.pointee.error == 0
             if httpStatus.code == 0, readError == AVError.eof.code || ioReachedEOF {
                 let tracks = tracksSnapshot()
                 if options.isLoopPlay, tracks.allSatisfy({ !$0.isLoopModel }) {
-                    guard condition.withLock({ state == .reading || state == .paused }) else { return readResult }
+                    guard condition.withLock({ state == .reading || state == .paused }) else { return true }
                     tracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
                     condition.lock()
-                    let finished = state == .reading || state == .paused
-                    if finished {
-                        state = .finished
+                    guard state == .reading || state == .paused else {
+                        condition.unlock()
+                        return true
                     }
+                    // Publish EOF on every track before a synchronous decoder
+                    // can block on a full render queue. A seek can still wake it.
+                    state = .finished
+                    tracks.forEach { $0.signalEndOfFile() }
                     condition.unlock()
-                    if finished {
-                        tracks.forEach { $0.isEndOfFile = true }
-                    }
+                    tracks.forEach { $0.finishSynchronousDecoding() }
+                    return false
                 }
             } else {
                 fail(.init(errorCode: .readFrame, avErrorCode: readError, httpStatus: httpStatus.code), duringRead: true)
             }
         }
-        return readResult
+        return true
     }
 
     /// Decides whether a non-EOF `av_read_frame` failure is worth retrying.
@@ -1180,6 +1184,9 @@ extension MEPlayerItem: MediaPlayback {
             // openThread schedules the read for .opened. Publish this seek
             // now so it is processed before the first packet read.
             shouldStartRead = state == .finished
+            // A synchronous EOF drain can still be waiting for render space
+            // on the serial demux queue needed by the replacement read.
+            shouldFlushTracks = shouldStartRead && readOperation?.isExecuting == true
             seekTime = time
             state = .seeking
             seekingCompletionHandler = completion
@@ -1214,7 +1221,8 @@ extension MEPlayerItem: MediaPlayback {
                 seekFlushPending = false
                 condition.broadcast()
             }
-        } else if shouldStartRead {
+        }
+        if shouldStartRead {
             read()
         }
     }
@@ -1222,7 +1230,7 @@ extension MEPlayerItem: MediaPlayback {
 
 extension MEPlayerItem: CodecCapacityDelegate {
     func codecDidChangeCapacity() {
-        let capacitys = bufferingCapacities()
+        guard let capacitys = bufferingCapacities() else { return }
         var loadingState = options.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
         if isFirst, loadingState.isPlayable, options.isLiveStream {
             alignLiveTracksForStart()
@@ -1245,30 +1253,35 @@ extension MEPlayerItem: CodecCapacityDelegate {
         }
     }
 
-    /// alignLiveTracksForStart trims pre-IDR audio (or stale video) accumulated
-    /// while waiting for the first decodable live HEVC/H.264 keyframe and snaps
-    /// both clocks to the aligned start timestamp. Without this, audio and video
-    /// start 0.4-1.2 s apart on live MPEG-TS streams, causing a visible ~1 s
-    /// shake/catch-up burst right after the first frame appears.
-    /// The tracks that gate buffering. On a live stream with video, an audio
-    /// track whose decoder failed, or that has delivered nothing for a few
-    /// seconds while video flows, would otherwise keep `playable` false forever
-    /// (endless buffering); drop it and drive the clock from video until audio
-    /// data shows up again.
-    private func bufferingCapacities() -> [CapacityProtocol] {
-        guard options.isLiveStream, let videoTrack, let audioTrack, !options.videoDisable else {
+    private var requiredDecoderError: NSError? {
+        let hasVideo = videoAudioTracks.contains { $0.mediaType == .video }
+        if hasVideo, let error = videoTrack?.decodeError { return error }
+        return hasVideo ? nil : audioTrack?.decodeError
+    }
+
+    private func bufferingCapacities() -> [CapacityProtocol]? {
+        if let error = requiredDecoderError {
+            fail(error, duringRead: true)
+            return nil
+        }
+        guard let videoTrack, let audioTrack else { return videoAudioTracks }
+        if audioTrack.decodeError != nil {
             liveAudioSilentSince = nil
+            isAudioIgnoredForBuffering = true
+            setAudioStalled(true)
+            return [videoTrack]
+        }
+        guard options.isLiveStream else {
             if isAudioIgnoredForBuffering {
                 isAudioIgnoredForBuffering = false
+                setAudioStalled(false)
             }
             return videoAudioTracks
         }
         let audioHasData = audioTrack.frameCount > 0 || audioTrack.packetCount > 0
         let videoHasData = videoTrack.frameCount > 0 || videoTrack.packetCount > 0
         var ignoreAudio = false
-        if audioTrack.isDecodeFailed {
-            ignoreAudio = true
-        } else if audioHasData {
+        if audioHasData {
             liveAudioSilentSince = nil
         } else if !audioTrack.isEndOfFile, videoHasData {
             let now = CACurrentMediaTime()
@@ -1363,6 +1376,10 @@ extension MEPlayerItem: CodecCapacityDelegate {
 
     private func handleCodecDidFinished() {
         guard videoAudioTracks.allSatisfy(\.isDrained) else { return }
+        if let error = requiredDecoderError {
+            fail(error, duringRead: true)
+            return
+        }
         delegate?.sourceDidFinished(self)
         guard options.isLoopPlay else {
             setTimerFireDate(.distantFuture)

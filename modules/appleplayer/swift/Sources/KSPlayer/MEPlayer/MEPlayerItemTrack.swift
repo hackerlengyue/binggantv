@@ -18,6 +18,8 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     func decode()
     func seek(time: TimeInterval)
     func putPacket(packet: Packet)
+    func signalEndOfFile()
+    func finishSynchronousDecoding()
 //    func getOutputRender<Frame: ObjectQueueItem>(where predicate: ((Frame) -> Bool)?) -> Frame?
     func shutdown()
 }
@@ -103,10 +105,20 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     /// The decoder hit an unrecoverable error (e.g. unsupported audio codec).
-    var isDecodeFailed: Bool { state == .failed }
+    private var failure: NSError?
+    var decodeError: NSError? { stateLock.withLock { _state == .failed ? failure : nil } }
+
+    fileprivate func failDecoding(_ error: Error) {
+        stateLock.withLock {
+            guard _state == .decoding else { return }
+            failure = error as NSError
+            _state = .failed
+        }
+    }
 
     var isDrained: Bool {
-        stateLock.withLock { _isEndOfFile && (_state == .finished || _state == .failed) } && frameCount == 0
+        let eofState = stateLock.withLock { _isEndOfFile ? _state : nil }
+        return eofState == .failed || (eofState == .finished && frameCount == 0)
     }
 
     var isEndOfFile: Bool {
@@ -116,16 +128,29 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             return _isEndOfFile
         }
         set {
-            stateLock.withLock {
-                _isEndOfFile = newValue
-                // Synchronous tracks have no worker to finish after demux EOF.
-                if newValue, _state == .decoding || _state == .flush {
-                    _state = .finished
-                    _seekTime = 0
-                }
+            if newValue {
+                signalEndOfFile()
+                finishSynchronousDecoding()
+            } else {
+                stateLock.withLock { _isEndOfFile = false }
             }
         }
     }
+
+    func signalEndOfFile() {
+        stateLock.withLock { _isEndOfFile = true }
+    }
+
+    func finishSynchronousDecoding() {
+        drainDecoders { self.stateLock.withLock { self._state == .decoding && self._isEndOfFile } }
+        stateLock.withLock {
+            if _isEndOfFile, _state == .decoding || _state == .flush {
+                _state = .finished
+                _seekTime = 0
+            }
+        }
+    }
+
     var packetCount: Int { 0 }
     let description: String
     weak var delegate: CodecCapacityDelegate?
@@ -241,6 +266,39 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         }
     }
 
+    private func enqueue(_ frame: MEFrame, from assetTrack: FFmpegAssetTrack, isCurrent: () -> Bool) {
+        guard self.shouldOutput(frame, isCurrent: isCurrent) else { return }
+        if let frame = frame as? Frame {
+            self.outputRenderQueue.push(frame) {
+                let state = self.state
+                return state != .flush && state != .closed && isCurrent()
+                    && (assetTrack.mediaType != .audio || assetTrack.isEnabled)
+            }
+            // A container that declares no frame rate (0/0) must not
+            // zero the pacing rate: loadedTime divides by it.
+            if assetTrack.nominalFrameRate > 0 {
+                self.outputRenderQueue.fps = assetTrack.nominalFrameRate
+            }
+        }
+    }
+
+    /// A seek sets .flush and wakes blocked render producers before the worker
+    /// takes decoderLock to flush the codec. Check validity at both boundaries.
+    fileprivate func drainDecoders(whileValid: () -> Bool) {
+        decoderLock.withLock {
+            for case let decoder as FFmpegDecode in decoderMap.values where decoder.assetTrack.isEnabled {
+                decoder.drain(whileValid: whileValid) { result in
+                    switch result {
+                    case let .success(frame):
+                        self.enqueue(frame, from: decoder.assetTrack, isCurrent: { true })
+                    case let .failure(error):
+                        self.failDecoding(error)
+                    }
+                }
+            }
+        }
+    }
+
     /// Records one healthy hardware frame, including on the VT callback thread.
     private func noteHardwareFrame(isCurrent: () -> Bool) {
         stateLock.lock()
@@ -330,7 +388,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             decoder = FFmpegDecode(assetTrack: packet.assetTrack, options: options)
             decoderMap[trackID] = decoder
         }
-        let nominalFrameRate = packet.assetTrack.nominalFrameRate
         let hardwareDecoder = decoder as? VideoToolboxDecode
         let usesVideoToolbox = hardwareDecoder != nil
 //        var startTime = CACurrentMediaTime()
@@ -351,23 +408,11 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 if usesVideoToolbox {
                     self.noteHardwareFrame(isCurrent: isCurrent)
                 }
-                guard self.shouldOutput(frame, isCurrent: isCurrent) else { return }
-                if let frame = frame as? Frame {
-                    self.outputRenderQueue.push(frame) {
-                        let state = self.state
-                        return state != .flush && state != .closed && isCurrent()
-                            && (assetTrack.mediaType != .audio || assetTrack.isEnabled)
-                    }
-                    // A container that declares no frame rate (0/0) must not
-                    // zero the pacing rate: loadedTime divides by it.
-                    if nominalFrameRate > 0 {
-                        self.outputRenderQueue.fps = nominalFrameRate
-                    }
-                }
+                self.enqueue(frame, from: assetTrack, isCurrent: isCurrent)
             } catch {
                 KSLog("Decoder did Failed : \(error)")
                 guard usesVideoToolbox else {
-                    self.transition(from: .decoding, to: .failed)
+                    self.failDecoding(error)
                     return
                 }
                 // VideoToolbox callbacks only record failures. The decoder
@@ -433,18 +478,16 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private var _packetQueue = CircularBuffer<Packet>(initialCapacity: 256, expanding: true, maxCapacity: 4096)
     var packetQueue: CircularBuffer<Packet> { stateLock.withLock { _packetQueue } }
     override var packetCount: Int { packetQueue.count }
-    override var isEndOfFile: Bool {
-        get { super.isEndOfFile }
-        set {
-            let queue = stateLock.withLock {
-                _isEndOfFile = newValue
-                return _packetQueue
-            }
-            if newValue {
-                queue.wake()
-            }
+    override func signalEndOfFile() {
+        let queue = stateLock.withLock {
+            _isEndOfFile = true
+            return _packetQueue
         }
+        queue.wake()
     }
+
+    // The worker drains after consuming the last queued packet.
+    override func finishSynchronousDecoding() {}
 
     override var isLoopModel: Bool {
         get { super.isLoopModel }
@@ -572,6 +615,13 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 }, where: { _, _ in
                     stateLock.withLock { _state == .decoding && _packetQueue === queue }
                 }) else {
+                    let atEOF = {
+                        self.stateLock.withLock {
+                            self._state == .decoding && self._isEndOfFile && self._packetQueue === queue
+                        }
+                    }
+                    guard queue.count == 0, atEOF() else { continue }
+                    drainDecoders(whileValid: atEOF)
                     stateLock.withLock {
                         if _state == .decoding, _isEndOfFile, _packetQueue === queue, queue.count == 0 {
                             _state = .finished

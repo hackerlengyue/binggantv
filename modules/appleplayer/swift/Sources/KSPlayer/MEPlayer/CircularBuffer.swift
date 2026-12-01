@@ -51,7 +51,19 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         os_unfair_lock_unlock(countLock)
     }
 
-    public internal(set) var fps: Float = 24
+    private var _fps: Float = 24
+    public internal(set) var fps: Float {
+        get {
+            os_unfair_lock_lock(countLock)
+            defer { os_unfair_lock_unlock(countLock) }
+            return _fps
+        }
+        set {
+            os_unfair_lock_lock(countLock)
+            _fps = newValue
+            os_unfair_lock_unlock(countLock)
+        }
+    }
     public private(set) var maxCount: Int
 
     /// Hard ceiling on the backing array, 0 for unbounded growth. When the buffer

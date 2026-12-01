@@ -21,7 +21,7 @@ class FFmpegDecode: DecodeProtocol {
     private var hardwareDecode: Bool
     private(set) var isHardwareDecoding = false
     private var didRebuildHardware = false
-    private let assetTrack: FFmpegAssetTrack
+    let assetTrack: FFmpegAssetTrack
     private let frameChange: FrameChange
     private let filter: MEFilter
     init(assetTrack: FFmpegAssetTrack, options: KSOptions, forceSoftware: Bool = false) {
@@ -95,34 +95,46 @@ class FFmpegDecode: DecodeProtocol {
         }
     }
 
-    private func decodePacket(_ packet: Packet, codecContext: UnsafeMutablePointer<AVCodecContext>, completionHandler: (Result<MEFrame, Error>) -> Void) -> HardwareFailure? {
-        let sendRet = avcodec_send_packet(codecContext, packet.corePacket)
+    func drain(whileValid: () -> Bool, completionHandler: (Result<MEFrame, Error>) -> Void) {
+        resourceLock.lock()
+        defer { resourceLock.unlock() }
+        guard !isShutDown, !isDecoding, let codecContext, whileValid() else { return }
+        isDecoding = true
+        defer {
+            isDecoding = false
+            if isShutDown { releaseResources() }
+        }
+        _ = decodePacket(nil, codecContext: codecContext, whileValid: whileValid, completionHandler: completionHandler)
+    }
+
+    private func decodePacket(_ packet: Packet?, codecContext: UnsafeMutablePointer<AVCodecContext>, whileValid: () -> Bool = { true }, completionHandler: (Result<MEFrame, Error>) -> Void) -> HardwareFailure? {
+        let sendRet = avcodec_send_packet(codecContext, packet?.corePacket)
         var sentPacket = sendRet == 0
         if !sentPacket, sendRet != AVError.tryAgain.code {
             return hardwareDecode && sendRet == AVError.external.code ? .external : nil
         }
         // 需要avcodec_send_packet之后，properties的值才会变成FF_CODEC_PROPERTY_CLOSED_CAPTIONS
-        if packet.assetTrack.mediaType == .video, options.autoSelectEmbedSubtitle {
-            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, packet.assetTrack.closedCaptionsTrack == nil {
+        if packet != nil, assetTrack.mediaType == .video, options.autoSelectEmbedSubtitle {
+            if Int32(codecContext.pointee.properties) & FF_CODEC_PROPERTY_CLOSED_CAPTIONS != 0, assetTrack.closedCaptionsTrack == nil {
                 var codecpar = AVCodecParameters()
                 codecpar.codec_type = AVMEDIA_TYPE_SUBTITLE
                 codecpar.codec_id = AV_CODEC_ID_EIA_608
                 if let subtitleAssetTrack = FFmpegAssetTrack(codecpar: codecpar) {
                     subtitleAssetTrack.name = "Closed Captions"
-                    subtitleAssetTrack.startTime = packet.assetTrack.startTime
-                    subtitleAssetTrack.timebase = packet.assetTrack.timebase
+                    subtitleAssetTrack.startTime = assetTrack.startTime
+                    subtitleAssetTrack.timebase = assetTrack.timebase
                     let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
                     subtitleAssetTrack.subtitle = subtitle
-                    packet.assetTrack.closedCaptionsTrack = subtitleAssetTrack
+                    assetTrack.closedCaptionsTrack = subtitleAssetTrack
                     subtitle.decode()
                 }
             }
         }
-        while !isShutDown {
+        while !isShutDown, whileValid() {
             let result = avcodec_receive_frame(codecContext, coreFrame)
             if result == 0, let inputFrame = coreFrame {
                 isHardwareDecoding = inputFrame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue
-                if hardwareDecode, inputFrame.pointee.format != AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
+                if packet != nil, hardwareDecode, inputFrame.pointee.format != AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
                     av_frame_unref(inputFrame)
                     return .softwareFormat
                 }
@@ -136,7 +148,7 @@ class FFmpegDecode: DecodeProtocol {
                         if let sideData = inputFrame.pointee.side_data[Int(i)]?.pointee {
                             if sideData.type == AV_FRAME_DATA_A53_CC {
                                 if options.autoSelectEmbedSubtitle,
-                                   let closedCaptionsTrack = packet.assetTrack.closedCaptionsTrack,
+                                   let closedCaptionsTrack = assetTrack.closedCaptionsTrack,
                                    let subtitle = closedCaptionsTrack.subtitle,
                                    let captions = Self.closedCaptionsPacket(sideData: sideData, frame: inputFrame.pointee, source: packet, track: closedCaptionsTrack)
                                 {
@@ -214,15 +226,15 @@ class FFmpegDecode: DecodeProtocol {
                         var frame = try frameChange.change(avframe: avframe, hasHDRVivid: hasHDRVivid)
                         if let videoFrame = frame as? VideoVTBFrame, let pixelBuffer = videoFrame.corePixelBuffer {
                             if let pixelBuffer = pixelBuffer as? PixelBuffer {
-                                pixelBuffer.formatDescription = packet.assetTrack.formatDescription
+                                pixelBuffer.formatDescription = assetTrack.formatDescription
                             }
                             if displayData != nil || contentData != nil || ambientViewingEnvironment != nil {
                                 videoFrame.edrMetaData = EDRMetaData(displayData: displayData, contentData: contentData, ambientViewingEnvironment: ambientViewingEnvironment)
                             }
                         }
                         frame.timebase = sinkTimebase ?? filter.timebase
-                        frame.size = packet.size
-                        frame.position = packet.position
+                        frame.size = packet?.size ?? 0
+                        frame.position = packet?.position ?? -1
                         frame.duration = avframe.pointee.duration
                         if frame.duration == 0, avframe.pointee.sample_rate != 0, frame.timebase.num != 0 {
                             frame.duration = Int64(avframe.pointee.nb_samples) * Int64(frame.timebase.den) / (Int64(avframe.pointee.sample_rate) * Int64(frame.timebase.num))
@@ -249,11 +261,10 @@ class FFmpegDecode: DecodeProtocol {
                 av_frame_unref(inputFrame)
             } else {
                 if result == AVError.eof.code {
-                    avcodec_flush_buffers(codecContext)
                     break
                 } else if result == AVError.tryAgain.code {
                     if !sentPacket {
-                        let retryRet = avcodec_send_packet(codecContext, packet.corePacket)
+                        let retryRet = avcodec_send_packet(codecContext, packet?.corePacket)
                         sentPacket = true
                         if retryRet == 0 {
                             continue
@@ -269,7 +280,7 @@ class FFmpegDecode: DecodeProtocol {
                     // Transient corrupt packets (common on live MPEG-TS / UDP / RTP
                     // streams) return AVERROR_INVALIDDATA or decoder warnings. Log
                     // and skip this packet instead of looping or killing the track.
-                    let error = NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
+                    let error = NSError(errorCode: assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
                     KSLog(error)
                     break
                 }
@@ -278,20 +289,20 @@ class FFmpegDecode: DecodeProtocol {
         return nil
     }
 
-    static func closedCaptionsPacket(sideData: AVFrameSideData, frame: AVFrame, source: Packet, track: FFmpegAssetTrack) -> Packet? {
-        guard let bytes = sideData.data, let size = Int32(exactly: sideData.size), size > 0,
-              let original = source.corePacket?.pointee else { return nil }
+    static func closedCaptionsPacket(sideData: AVFrameSideData, frame: AVFrame, source: Packet?, track: FFmpegAssetTrack) -> Packet? {
+        guard let bytes = sideData.data, let size = Int32(exactly: sideData.size), size > 0 else { return nil }
+        let original = source?.corePacket?.pointee
         let captions = Packet()
         // Frame side data is a slice. av_new_packet also supplies the zero
         // padding required when the caption decoder reads a compressed packet.
         guard let packet = captions.corePacket, av_new_packet(packet, size) == 0 else { return nil }
         packet.pointee.data.update(from: bytes, count: Int(size))
         let framePTS = frame.best_effort_timestamp == Int64.min ? frame.pts : frame.best_effort_timestamp
-        packet.pointee.pts = framePTS == Int64.min ? original.pts : framePTS
-        packet.pointee.dts = original.dts
-        packet.pointee.pos = original.pos
-        packet.pointee.time_base = original.time_base
-        packet.pointee.stream_index = original.stream_index
+        packet.pointee.pts = framePTS == Int64.min ? original?.pts ?? Int64.min : framePTS
+        packet.pointee.dts = original?.dts ?? frame.pkt_dts
+        packet.pointee.pos = original?.pos ?? -1
+        packet.pointee.time_base = original?.time_base ?? track.timebase.rational
+        packet.pointee.stream_index = original?.stream_index ?? track.trackID
         packet.pointee.flags |= AV_PKT_FLAG_KEY
         captions.assetTrack = track
         return captions
