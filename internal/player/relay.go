@@ -1407,7 +1407,8 @@ var (
 	relayIPv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96") // RFC 2765 SIIT
 	// relayCGNAT is RFC 6598 shared address space: it reaches other subscribers'
 	// private addresses through the carrier, never a public origin.
-	relayCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+	relayCGNAT                = netip.MustParsePrefix("100.64.0.0/10")
+	relayIPv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
 )
 
 // relayEmbeddedIPv4 returns the IPv4 endpoints carried by an IPv6 transition address.
@@ -1434,9 +1435,9 @@ func relayEmbeddedIPv4(addr netip.Addr) [3]netip.Addr {
 }
 
 // isRelayRestrictedAddr reports whether addr is an internal destination: loopback,
-// RFC1918 / ULA, link-local, unspecified, multicast, carrier-grade NAT, or any other
-// non-global-unicast address. It also checks the IPv4 endpoints carried by IPv6
-// transition addresses.
+// RFC1918 / ULA, link-local, 0.0.0.0/8, limited broadcast, carrier-grade NAT, or
+// any other non-global-unicast address. It also checks the IPv4 endpoints carried
+// by IPv6 transition addresses.
 func isRelayRestrictedAddr(addr netip.Addr) bool {
 	addr = addr.Unmap().WithZone("")
 	if !addr.IsValid() {
@@ -1445,7 +1446,8 @@ func isRelayRestrictedAddr(addr netip.Addr) bool {
 	// The direct ranges come first: ::1 and :: look like IPv4-compatible
 	// transition addresses, and unwrapping them would judge the embedded
 	// 0.0.0.1 instead of the loopback address they actually are.
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || relayCGNAT.Contains(addr) || relayNAT64Local.Contains(addr) {
+	if (addr.Is4() && addr.As4()[0] == 0) || addr == relayIPv4LimitedBroadcast ||
+		!addr.IsGlobalUnicast() || addr.IsPrivate() || relayCGNAT.Contains(addr) || relayNAT64Local.Contains(addr) {
 		return true
 	}
 	for _, inner := range relayEmbeddedIPv4(addr) {
@@ -1523,6 +1525,10 @@ func isRelayRestrictedName(name string) bool {
 	// RFC 6761 reserves localhost and every name under it for the loopback
 	// interface.
 	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
+		return true
+	}
+	// RFC 6762 reserves .local for mDNS. An IPv6 zone can also end in .local.
+	if name == "local" || (strings.HasSuffix(name, ".local") && !strings.ContainsRune(name, ':')) {
 		return true
 	}
 	if _, ok := relayMetadataHostNames[name]; ok {

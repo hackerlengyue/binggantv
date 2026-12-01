@@ -668,6 +668,7 @@ func parseHostIP(host string) netip.Addr {
 }
 
 var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
+var ipv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
 
 var (
 	// The well-known NAT64 prefix carries an IPv4 address in the low 32 bits (RFC 6052).
@@ -721,14 +722,15 @@ func embeddedMediaIPv4(addr netip.Addr) [3]netip.Addr {
 
 // isRestrictedMediaAddr reports whether addr reaches a host the media proxy must not
 // contact: loopback, RFC1918 / ULA, link-local (including cloud metadata), unspecified,
-// multicast, carrier-grade NAT or the local-use NAT64 prefix. It also checks the IPv4 host
-// embedded in transition addresses with a fixed layout.
+// multicast, carrier-grade NAT, the local-use NAT64 prefix, 0.0.0.0/8 or limited
+// broadcast. It also checks the IPv4 host embedded in transition addresses with a fixed layout.
 func isRestrictedMediaAddr(addr netip.Addr) bool {
 	addr = addr.Unmap().WithZone("")
 	if !addr.IsValid() {
 		return false
 	}
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+	if (addr.Is4() && addr.As4()[0] == 0) || addr == ipv4LimitedBroadcast ||
+		!addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() ||
 		carrierGradeNAT.Contains(addr) || nat64LocalUse.Contains(addr) {
 		return true

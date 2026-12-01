@@ -1938,7 +1938,8 @@ func remoteMediaURIAllowed(ctx context.Context, raw string) bool {
 }
 
 func canReceiveURI(value string) bool {
-	if value == "" || len(value) > maxURILength || hasControlRune(value) {
+	// Playback backends can interpret a raw backslash as a URL separator.
+	if value == "" || len(value) > maxURILength || hasControlRune(value) || strings.ContainsRune(value, '\\') {
 		return false
 	}
 	if !m3u.IsSupportedStreamURL(value) {
