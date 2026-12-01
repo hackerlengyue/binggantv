@@ -222,7 +222,10 @@ open class KSPlayerLayer: NSObject {
     // Pause changes playback intent even before this engine has been opened.
     private var hasStartedPreparing = false
     #if os(macOS)
-    private var holdsSleepAssertion = false
+    private(set) var holdsSleepAssertion = false
+    private var sleepPreventionRequested = false
+    private var playbackWindowHidden = false
+    private weak var playbackWindow: NSWindow?
     #endif
     private var isWirelessRouteActive = false
     private var bufferedCount = 0
@@ -325,19 +328,52 @@ open class KSPlayerLayer: NSObject {
     private func setPlaybackSleepPrevention(_ enabled: Bool) {
         runOnMainThread { [weak self] in
             #if os(macOS)
-            guard let self, enabled != self.holdsSleepAssertion else { return }
-            if enabled {
-                self.holdsSleepAssertion = DisplaySleepAssertion.acquire()
-            } else {
-                self.holdsSleepAssertion = false
-                DisplaySleepAssertion.release()
-            }
+            guard let self else { return }
+            self.sleepPreventionRequested = enabled
+            self.updateDisplaySleepAssertion()
             #else
             guard self != nil else { return }
             UIApplication.shared.isIdleTimerDisabled = enabled
             #endif
         }
     }
+
+    #if os(macOS)
+    @MainActor
+    public func setPlaybackWindow(_ window: NSWindow?) {
+        let center = NotificationCenter.default
+        let notifications = [NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                             NSWindow.willCloseNotification]
+        for name in notifications {
+            center.removeObserver(self, name: name, object: playbackWindow)
+        }
+        playbackWindow = window
+        playbackWindowHidden = window?.isMiniaturized ?? true
+        if let window {
+            for name in notifications {
+                center.addObserver(self, selector: #selector(playbackWindowChanged(_:)), name: name, object: window)
+            }
+        }
+        updateDisplaySleepAssertion()
+    }
+
+    @objc private func playbackWindowChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === playbackWindow else { return }
+        playbackWindowHidden = notification.name != NSWindow.didDeminiaturizeNotification
+        updateDisplaySleepAssertion()
+    }
+
+    private func updateDisplaySleepAssertion() {
+        let enabled = sleepPreventionRequested && !playbackWindowHidden
+        guard enabled != holdsSleepAssertion else { return }
+        if enabled {
+            holdsSleepAssertion = DisplaySleepAssertion.acquire()
+        } else {
+            holdsSleepAssertion = false
+            DisplaySleepAssertion.release()
+        }
+    }
+    #endif
 
     open func play() {
         setPlaybackSleepPrevention(true)
@@ -552,8 +588,10 @@ extension KSPlayerLayer: MediaPlayerDelegate {
     public func finish(player: some MediaPlayerProtocol, error: Error?) {
         guard player === self.player else { return }
         if let error {
+            let item = (player as? KSAVPlayer)?.player.currentItem
+            let status = PlaybackHTTPError.statusCode(for: error, item: item)
             let fallbackType: MediaPlayerProtocol.Type? = options.disableFallbackPlayer ? nil : (options.secondPlayerTypeOverride ?? KSOptions.secondPlayerType)
-            if type(of: player) != fallbackType, let secondPlayerType = fallbackType {
+            if !PlaybackHTTPError.isTerminal(status), type(of: player) != fallbackType, let secondPlayerType = fallbackType {
                 let position = player.currentPlaybackTime
                 if pendingSeekTime == nil, player.seekable, position.isFinite, position > 0 {
                     pendingSeekTime = position

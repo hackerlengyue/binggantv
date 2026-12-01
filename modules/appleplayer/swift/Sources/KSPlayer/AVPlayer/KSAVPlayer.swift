@@ -168,6 +168,7 @@ public class KSAVPlayer {
     private var loopCountObservation: NSKeyValueObservation?
     private var loopStatusObservation: NSKeyValueObservation?
     private var mediaPlayerTracks = [AVMediaPlayerTrack]()
+    private var alternateAudioTracks = [AVMediaSelectionAudioTrack]()
     private var stateBeforeSeek = MediaPlaybackState.idle
     private var seekGeneration = 0
     private var error: Error? {
@@ -388,7 +389,7 @@ extension KSAVPlayer {
                 playError = NSError(domain: "AVMoviePlayer", code: errorCode, userInfo: nil)
             }
         }
-        delegate?.finish(player: self, error: playError)
+        delegate?.finish(player: self, error: playError ?? player.currentItem?.error)
     }
 
     private func updateStatus(item: AVPlayerItem) {
@@ -398,13 +399,14 @@ extension KSAVPlayer {
             mediaPlayerTracks = itemTracks.map {
                 AVMediaPlayerTrack(track: $0)
             }
+            configureAudioTracks(item: item)
             let playableVideo = mediaPlayerTracks.first {
                 $0.mediaType == .video && $0.isPlayable
             }
             if let playableVideo {
                 naturalSize = playableVideo.naturalSize
             } else if !mediaPlayerTracks.contains(where: { $0.mediaType == .video }),
-                      mediaPlayerTracks.contains(where: { $0.mediaType == .audio && $0.isPlayable })
+                      (!alternateAudioTracks.isEmpty || mediaPlayerTracks.contains(where: { $0.mediaType == .audio && $0.isPlayable }))
             {
                 // Audio-only stream (radio, audio HLS): nothing to show, but
                 // perfectly playable. Unplayable video still errors so the
@@ -414,13 +416,25 @@ extension KSAVPlayer {
                 error = NSError(errorCode: .videoTracksUnplayable)
                 return
             }
-            // 默认选择第一个声道
-            mediaPlayerTracks.lazy.filter { $0.mediaType == .audio }.dropFirst().forEach { $0.isEnabled = false }
             duration = item.duration.seconds
             fileSize = Double(mediaPlayerTracks.reduce(Float.zero) { $0 + $1.estimatedDataRate }) * duration / 8
             isReadyToPlay = true
         } else if item.status == .failed {
             error = item.error
+        }
+    }
+
+    private func configureAudioTracks(item: AVPlayerItem) {
+        let audioTracks = mediaPlayerTracks.filter { $0.mediaType == .audio }
+        alternateAudioTracks.removeAll()
+        // An HLS variant usually exposes only its current audio stream in
+        // item.tracks. The audible group describes the renditions it can switch to.
+        if audioTracks.count <= 1,
+           let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
+           let tracks = AVMediaSelectionAudioTrack.renditions(item: item, group: group) {
+            alternateAudioTracks = tracks
+        } else if let index = fallbackAudioTrackIndex(audioTracks.map({ ($0.isPlayable, $0.isEnabled, $0.isEnabledInAsset) })) {
+            audioTracks[index].isEnabled = true
         }
     }
 
@@ -503,10 +517,12 @@ extension KSAVPlayer {
 
     private func observer(playerItem: AVPlayerItem?) {
         removeItemObservers()
+        mediaPlayerTracks.removeAll()
+        alternateAudioTracks.removeAll()
         guard let playerItem else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(moviePlayDidEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
         NotificationCenter.default.addObserver(self, selector: #selector(playerItemFailedToPlayToEndTime), name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
-        statusObservation = playerItem.observe(\.status) { [weak self] item, _ in
+        statusObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             runOnMainThread { [weak self] in
                 guard let self, self.player.currentItem === item else { return }
                 self.updateStatus(item: item)
@@ -648,6 +664,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         playbackState = .stopped
         loadState = .idle
         mediaPlayerTracks.removeAll()
+        alternateAudioTracks.removeAll()
         urlAsset.cancelLoading()
         // Detach synchronously: the currentItem KVO hop that would otherwise
         // remove these runs later on the main queue.
@@ -702,6 +719,9 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     }
 
     public func tracks(mediaType: AVFoundation.AVMediaType) -> [MediaPlayerTrack] {
+        if mediaType == .audio, !alternateAudioTracks.isEmpty {
+            return alternateAudioTracks
+        }
         if !mediaPlayerTracks.isEmpty {
             return mediaPlayerTracks.filter { $0.mediaType == mediaType }
         }
@@ -709,8 +729,78 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     }
 
     public func select(track: some MediaPlayerTrack) {
-        player.currentItem?.tracks.filter { $0.assetTrack?.mediaType == track.mediaType }.forEach { $0.isEnabled = false }
-        track.isEnabled = true
+        guard let item = player.currentItem else { return }
+        if let rendition = track as? AVMediaSelectionAudioTrack {
+            guard rendition.item === item else { return }
+            rendition.isEnabled = true
+        } else if let track = track as? AVMediaPlayerTrack, track.isPlayable,
+                  item.tracks.contains(where: { $0 === track.itemTrack }) {
+            for itemTrack in item.tracks where itemTrack.assetTrack?.mediaType == track.mediaType {
+                itemTrack.isEnabled = (itemTrack === track.itemTrack)
+            }
+        }
+    }
+}
+
+func fallbackAudioTrackIndex(_ tracks: [(playable: Bool, selected: Bool, isDefault: Bool)]) -> Int? {
+    guard !tracks.contains(where: { $0.playable && $0.selected }) else { return nil }
+    return tracks.firstIndex { $0.playable && $0.isDefault } ?? tracks.firstIndex { $0.playable }
+}
+
+final class AVMediaSelectionAudioTrack: MediaPlayerTrack {
+    private(set) weak var item: AVPlayerItem?
+    private let option: AVMediaSelectionOption
+    private let group: AVMediaSelectionGroup
+    let trackID: Int32
+    let name: String
+    let languageCode: String?
+    let formatDescription: CMFormatDescription? = nil
+    let mediaType: AVFoundation.AVMediaType = .audio
+    var nominalFrameRate: Float = 0
+    let naturalSize = CGSize.zero
+    let bitRate: Int64 = 0
+    let bitDepth: Int32 = 0
+    let isImageSubtitle = false
+    let rotation: Int16 = 0
+    let dovi: DOVIDecoderConfigurationRecord? = nil
+    let fieldOrder: FFmpegFieldOrder = .unknown
+    var description: String { name }
+
+    @MainActor
+    var isEnabled: Bool {
+        get { item?.currentMediaSelection.selectedMediaOption(in: group) == option }
+        set {
+            if newValue {
+                item?.select(option, in: group)
+            } else if isEnabled, group.allowsEmptySelection {
+                item?.select(nil, in: group)
+            }
+        }
+    }
+
+    @MainActor
+    static func renditions(item: AVPlayerItem, group: AVMediaSelectionGroup) -> [AVMediaSelectionAudioTrack]? {
+        let options = group.options.filter(\.isPlayable)
+        guard options.count > 1 else { return nil }
+        let tracks = options.enumerated().map { index, option in
+            AVMediaSelectionAudioTrack(item: item, group: group, option: option, index: index)
+        }
+        if !tracks.contains(where: { $0.isEnabled }) {
+            let preferred = tracks.first { $0.option == group.defaultOption } ?? tracks[0]
+            preferred.isEnabled = true
+        }
+        return tracks
+    }
+
+    private init(item: AVPlayerItem, group: AVMediaSelectionGroup, option: AVMediaSelectionOption, index: Int) {
+        self.item = item
+        self.group = group
+        self.option = option
+        // These IDs are scoped to the audible group. They cannot collide with
+        // item-track IDs if the stream is reopened without alternate renditions.
+        trackID = Int32.max - Int32(clamping: index)
+        name = option.displayName
+        languageCode = option.extendedLanguageTag ?? option.locale?.language.languageCode?.identifier
     }
 }
 
@@ -737,6 +827,8 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
     let formatDescription: CMFormatDescription?
     let description: String
     private let track: AVPlayerItemTrack
+    var itemTrack: AVPlayerItemTrack { track }
+    var isEnabledInAsset: Bool { track.assetTrack?.isEnabled ?? false }
     private let preferredTransform: CGAffineTransform
     var nominalFrameRate: Float
     let trackID: Int32

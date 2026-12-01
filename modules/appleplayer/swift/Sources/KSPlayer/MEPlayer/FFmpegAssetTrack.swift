@@ -25,6 +25,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public private(set) var realFrameRate = Timebase.defaultValue
     public private(set) var bitRate: Int64 = 0
     public let mediaType: AVFoundation.AVMediaType
+    private(set) var isAttachedPicture = false
     public let formatName: String?
     public let bitDepth: Int32
     /// Guards `_stream`. `AVStream` pointers belong to the `AVFormatContext`,
@@ -102,6 +103,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     convenience init?(stream: UnsafeMutablePointer<AVStream>, selectionChanged: @escaping () -> Void) {
         let codecpar = stream.pointee.codecpar.pointee
         self.init(codecpar: codecpar)
+        isAttachedPicture = stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC != 0
         self.selectionChanged = selectionChanged
         streamLock.withLock { _stream = stream }
         let metadata = toDictionary(stream.pointee.metadata)
@@ -365,6 +367,11 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
 extension FFmpegAssetTrack {
     var pixelFormatType: OSType? {
         let format = AVPixelFormat(codecpar.format)
+        // VideoToolbox supplies a Core Video buffer and can request a packed
+        // destination even when FFmpeg describes the source as planar.
+        if format.isPlanar444Alpha {
+            return kCVPixelFormatType_4444AYpCbCr16
+        }
         return format.osType(fullRange: formatDescription?.fullRangeVideo ?? format.isFullRange(codecpar.color_range))
     }
 

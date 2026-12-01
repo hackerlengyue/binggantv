@@ -16,6 +16,7 @@ import AppKit
 public class KSMEPlayer: NSObject {
     private var loopCount = 1
     private var playerItem: MEPlayerItem
+    public var isHardwareDecoding: Bool { playerItem.isHardwareDecoding }
     public let audioOutput: AudioOutput
     private var options: KSOptions
     private var bufferingCountDownTimer: Timer?
@@ -87,6 +88,7 @@ public class KSMEPlayer: NSObject {
 
     public var playbackRate: Float = 1 {
         didSet {
+            playerItem.setVideoPlaybackRate(playbackRate)
             if playbackRate != audioOutput.playbackRate {
                 audioOutput.playbackRate = playbackRate
                 if audioOutput is AudioUnitPlayer {
@@ -164,6 +166,7 @@ private extension KSMEPlayer {
         runOnMainThread { [weak self] in
             guard let self else { return }
             let isPaused = !(self.playbackState == .playing && self.loadState == .playable)
+            self.playerItem.setVideoPlaybackRunning(!isPaused)
             if isPaused {
                 self.audioOutput.pause()
                 self.videoOutput?.pause()
@@ -350,6 +353,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
         }
         self.options = options
         playerItem.delegate = self
+        playerItem.setVideoPlaybackRate(playbackRate)
         audioOutput.flush()
         audioOutput.renderSource = playerItem
         videoOutput?.renderSource = playerItem

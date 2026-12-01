@@ -155,6 +155,7 @@ final class ApplePlayerView: NSView, Player {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        playerLayer?.setPlaybackWindow(window)
         if let win = window {
             win.backgroundColor = .black
             win.titlebarAppearsTransparent = true
@@ -239,6 +240,7 @@ final class ApplePlayerView: NSView, Player {
 
         let layer = KSPlayerLayer(url: resolvedURL, isAutoPlay: req.autoPlay, options: options, delegate: self)
         playerLayer = layer
+        layer.setPlaybackWindow(window)
         bindAirPlayPickerPlayer()
         attachCurrentPlayerView()
         applyPlaybackSettings()
@@ -718,7 +720,8 @@ final class ApplePlayerView: NSView, Player {
     /// fail too.
     private func describePlaybackError(_ error: Error, player: MediaPlayerProtocol) -> (message: String, httpStatus: Int) {
         var parts: [String] = []
-        var httpStatus = 0
+        let item = (player as? KSAVPlayer)?.player.currentItem
+        let httpStatus = PlaybackHTTPError.statusCode(for: error, item: item)
 
         func append(_ text: String?) {
             guard let text else { return }
@@ -730,15 +733,7 @@ final class ApplePlayerView: NSView, Player {
 
         // The AVPlayerItem error log carries the real HTTP status and the
         // server's own comment for AVPlayer failures.
-        if let avPlayer = player as? KSAVPlayer,
-           let events = avPlayer.player.currentItem?.errorLog()?.events,
-           let last = events.last
-        {
-            if (400 ... 599).contains(last.errorStatusCode) {
-                httpStatus = Int(last.errorStatusCode)
-            }
-            append(last.errorComment)
-        }
+        append(item?.errorLog()?.events.last?.errorComment)
 
         var current: NSError? = error as NSError
         var depth = 0
@@ -758,9 +753,6 @@ final class ApplePlayerView: NSView, Player {
             depth += 1
         }
 
-        if httpStatus == 0 {
-            httpStatus = Self.httpStatus(in: parts.joined(separator: " "))
-        }
         if httpStatus > 0 {
             // "HTTP error 404" is the marker Go's PermanentPlaybackFailure
             // matches, so a detected status always reaches the classifier.
@@ -768,29 +760,6 @@ final class ApplePlayerView: NSView, Player {
         }
         let message = parts.isEmpty ? (error as NSError).localizedDescription : parts.joined(separator: " / ")
         return (message, httpStatus)
-    }
-
-    /// httpStatus(in:) extracts an HTTP status from engine error text using the
-    /// phrasings FFmpeg and AVFoundation use ("Server returned 404 Not Found",
-    /// "HTTP error 403", "status=410").
-    private static func httpStatus(in text: String) -> Int {
-        let lower = text.lowercased()
-        for marker in ["http error ", "http ", "server returned ", "status=", "status: ", "status "] {
-            var searchRange = lower.startIndex ..< lower.endIndex
-            while let range = lower.range(of: marker, range: searchRange) {
-                let rest = lower[range.upperBound...]
-                let digits = rest.prefix(3)
-                let afterDigits = rest.dropFirst(3).first
-                if digits.count == 3,
-                   afterDigits.map({ !$0.isNumber }) ?? true,
-                   let code = Int(digits), (400 ... 599).contains(code)
-                {
-                    return code
-                }
-                searchRange = range.upperBound ..< lower.endIndex
-            }
-        }
-        return 0
     }
 
     private func attachCurrentPlayerView() {
@@ -1357,11 +1326,7 @@ final class ApplePlayerView: NSView, Player {
             audioChannels: audioChannels,
             audioSampleRate: audioSampleRate,
             audioLayout: audioLayout,
-            // currentOptions is only populated for the engine the request built;
-            // after an engine fallback the live player may not match it, so read
-            // it only once the engine is up, and fall back to the requested
-            // value while opening or after a failed open.
-            hardwareDecode: isAV || (readyToPlay ? (currentOptions?.hardwareDecode ?? true) : (currentRequest?.hardwareDecode ?? true)),
+            hardwareDecode: isAV || (readyToPlay && mePlayer?.isHardwareDecoding == true),
             piPActive: pipActive,
             piPSupported: pipSupported,
             audioTracks: mappedAudioTracks,

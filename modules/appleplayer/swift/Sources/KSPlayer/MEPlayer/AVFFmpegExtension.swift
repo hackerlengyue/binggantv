@@ -263,6 +263,10 @@ extension AVPixelFormat {
         UInt8(clamping: av_pix_fmt_count_planes(self))
     }
 
+    var isPlanar444Alpha: Bool {
+        self == AV_PIX_FMT_YUVA444P || self == AV_PIX_FMT_YUVA444P16LE || self == AV_PIX_FMT_YUVA444P16BE
+    }
+
     var leftShift: UInt8 {
         guard let descriptor = av_pix_fmt_desc_get(self)?.pointee,
               supportsMetalPlanes, (9 ... 16).contains(descriptor.comp.0.depth)
@@ -348,11 +352,9 @@ extension AVPixelFormat {
         case AV_PIX_FMT_P210BE, AV_PIX_FMT_P210LE, AV_PIX_FMT_YUV422P10BE, AV_PIX_FMT_YUV422P10LE: return fullRange ? kCVPixelFormatType_422YpCbCr10BiPlanarFullRange : kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
         case AV_PIX_FMT_P216BE, AV_PIX_FMT_P216LE, AV_PIX_FMT_YUV422P16BE, AV_PIX_FMT_YUV422P16LE: return kCVPixelFormatType_422YpCbCr16BiPlanarVideoRange
         case AV_PIX_FMT_NV24, AV_PIX_FMT_YUV444P: return fullRange ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
-        case AV_PIX_FMT_YUVA444P: return kCVPixelFormatType_4444YpCbCrA8R
         case AV_PIX_FMT_P410BE, AV_PIX_FMT_P410LE, AV_PIX_FMT_YUV444P10BE, AV_PIX_FMT_YUV444P10LE: return fullRange ? kCVPixelFormatType_444YpCbCr10BiPlanarFullRange : kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
         case AV_PIX_FMT_P416BE, AV_PIX_FMT_P416LE: return kCVPixelFormatType_444YpCbCr16BiPlanarVideoRange
         case AV_PIX_FMT_AYUV64BE, AV_PIX_FMT_AYUV64LE: return kCVPixelFormatType_4444AYpCbCr16
-        case AV_PIX_FMT_YUVA444P16BE, AV_PIX_FMT_YUVA444P16LE: return kCVPixelFormatType_4444AYpCbCr16
         default:
             return nil
         }
@@ -559,9 +561,13 @@ extension String {
 }
 
 public extension NSError {
-    convenience init(errorCode: KSPlayerErrorCode, avErrorCode: Int32) {
+    convenience init(errorCode: KSPlayerErrorCode, avErrorCode: Int32, httpStatus: Int = 0) {
         let underlyingError = AVError(code: avErrorCode)
-        self.init(errorCode: errorCode, userInfo: [NSUnderlyingErrorKey: underlyingError])
+        var userInfo: [String: Any] = [NSUnderlyingErrorKey: underlyingError]
+        if httpStatus > 0 {
+            userInfo[PlaybackHTTPError.statusKey] = httpStatus
+        }
+        self.init(errorCode: errorCode, userInfo: userInfo)
     }
 }
 

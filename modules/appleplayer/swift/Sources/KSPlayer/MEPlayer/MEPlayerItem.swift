@@ -18,7 +18,9 @@ public final class MEPlayerItem: @unchecked Sendable {
     private let operationQueue = OperationQueue()
     private let condition = NSCondition()
     private let bytesLock = NSLock()
-    private let clocks = OSAllocatedUnfairLock(initialState: (video: KSClock(), audio: KSClock(), audioStalled: true))
+    private let clocks = OSAllocatedUnfairLock(initialState: (
+        video: KSClock(), audio: KSClock(), audioStalled: true, videoPlayback: VideoPlaybackClock()
+    ))
     /// Leaf lock for flags read from FFmpeg's interrupt callback and the
     /// CoreAudio render thread, which must never block on `condition`.
     private let flags = OSAllocatedUnfairLock(initialState: (ioInterruptRequested: false, codecFinishPending: false))
@@ -63,12 +65,14 @@ public final class MEPlayerItem: @unchecked Sendable {
     /// `av_find_best_stream` walks the whole `AVFormatContext` and must never
     /// run on the main thread while close can free it.
     private var bestAudioForVideo = [Int32: Int32]()
+    private var hasManualAudioSelection = false // guarded by condition
     private var isFirst = true
     private var isSeek = false
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
     private var maxFrameDuration = 10.0
-    private var videoAudioTracks = [CapacityProtocol]()
+    private var videoAudioTracks = [PlayerItemTrackProtocol]()
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
+    var isHardwareDecoding: Bool { videoTrack?.isHardwareDecoding ?? false }
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
     private var selectionGeneration: UInt64 = 0 // guarded by condition
     private var _assetTracks = [FFmpegAssetTrack]()
@@ -80,11 +84,7 @@ public final class MEPlayerItem: @unchecked Sendable {
     private var lastVideoDisplayTime = CACurrentMediaTime()
     public private(set) var chapters: [Chapter] = []
     public var currentPlaybackTime: TimeInterval {
-        condition.lock()
-        let isSeeking = (state == .seeking)
-        let targetSeek = seekTime
-        condition.unlock()
-        return isSeeking ? targetSeek : (mainClock().time - startTime).seconds
+        condition.withLock { (mainClock().time - startTime).seconds }
     }
 
     private var seekTime = TimeInterval(0)
@@ -151,7 +151,7 @@ public final class MEPlayerItem: @unchecked Sendable {
     }
 
     private static var onceInitial: Void = {
-        var result = avformat_network_init()
+        avformat_network_init()
         av_log_set_callback { ptr, level, format, args in
             guard let format else {
                 return
@@ -166,7 +166,8 @@ public final class MEPlayerItem: @unchecked Sendable {
             }
             // Skip formatting on hot decode/demux threads when the log level is
             // filtered out.
-            guard isFilterLog || level <= KSOptions.logLevel.rawValue else {
+            let httpStatus = strncmp(format, "HTTP error ", 11) == 0 ? DemuxHTTPStatus.current : nil
+            guard isFilterLog || httpStatus != nil || level <= KSOptions.logLevel.rawValue else {
                 return
             }
             // Format with C printf semantics: FFmpeg format strings use C
@@ -182,6 +183,10 @@ public final class MEPlayerItem: @unchecked Sendable {
                 }
                 return String(cString: base)
             }
+            if let httpStatus {
+                httpStatus.code = PlaybackHTTPError.statusCode(in: log)
+            }
+            guard isFilterLog || level <= KSOptions.logLevel.rawValue else { return }
             if isFilterLog, let ptr {
                 let context = ptr.assumingMemoryBound(to: AVFilterContext.self).pointee
                 if let opaque = context.graph?.pointee.opaque {
@@ -209,15 +214,17 @@ public final class MEPlayerItem: @unchecked Sendable {
     }
 
     func select(track: some MediaPlayerTrack) -> Bool {
-        if track.isEnabled {
-            return false
+        let tracks = assetTracks
+        if track.mediaType == .audio {
+            guard tracks.contains(where: { $0 === track }) else { return false }
+            // Re-selecting the current audio also pins it against adaptation.
+            condition.withLock { hasManualAudioSelection = true }
         }
-        assetTracks.filter { $0.mediaType == track.mediaType }.forEach {
-            $0.isEnabled = track === $0
+        guard !track.isEnabled else { return false }
+        for candidate in tracks where candidate.mediaType == track.mediaType {
+            candidate.isEnabled = (candidate === track)
         }
-        guard let assetTrack = track as? FFmpegAssetTrack else {
-            return false
-        }
+        guard let assetTrack = track as? FFmpegAssetTrack else { return false }
         if assetTrack.mediaType == .video {
             findBestAudio(videoTrack: assetTrack)
         } else if assetTrack.mediaType == .subtitle {
@@ -285,11 +292,26 @@ extension MEPlayerItem {
         clocks.withLock {
             $0.video.time = videoTime
             $0.audio.time = audioTime
+            $0.videoPlayback.reset()
         }
     }
 
     private func setAudioStalled(_ stalled: Bool) {
-        clocks.withLock { $0.audioStalled = stalled }
+        clocks.withLock {
+            guard $0.audioStalled != stalled else { return }
+            $0.audioStalled = stalled
+            if stalled {
+                $0.videoPlayback.reset(to: $0.videoPlayback.lastVideoTime)
+            }
+        }
+    }
+
+    func setVideoPlaybackRate(_ rate: Float) {
+        clocks.withLock { $0.videoPlayback.setRate(Double(rate), at: CACurrentMediaTime()) }
+    }
+
+    func setVideoPlaybackRunning(_ running: Bool) {
+        clocks.withLock { $0.videoPlayback.setRunning(running, at: CACurrentMediaTime()) }
     }
 
     // The serial demux queue owns formatCtx and samples it while it is alive.
@@ -315,6 +337,8 @@ extension MEPlayerItem {
     }
 
     private func openThread() {
+        let httpStatus = DemuxHTTPStatus.begin()
+        defer { httpStatus.end() }
         pendingPacketBytes = 0
         pendingPacketCount = 0
         consecutiveReadErrors = 0
@@ -368,7 +392,7 @@ extension MEPlayerItem {
             closeInput()
             return
         }
-        if result == AVError.eof.code {
+        if result == AVError.eof.code, httpStatus.code == 0 {
             closeInput()
             condition.lock()
             let wasClosed = (state == .closed)
@@ -382,7 +406,7 @@ extension MEPlayerItem {
             return
         }
         guard result == 0 else {
-            fail(.init(errorCode: .formatOpenInput, avErrorCode: result))
+            fail(.init(errorCode: .formatOpenInput, avErrorCode: result, httpStatus: httpStatus.code))
             closeInput()
             return
         }
@@ -397,6 +421,7 @@ extension MEPlayerItem {
         if let maxAnalyzeDuration = options.maxAnalyzeDuration {
             formatCtx.pointee.max_analyze_duration = maxAnalyzeDuration
         }
+        httpStatus.code = 0
         result = avformat_find_stream_info(formatCtx, nil)
         updateBytesRead()
         guard !isClosed() else {
@@ -404,7 +429,7 @@ extension MEPlayerItem {
             return
         }
         guard result == 0 else {
-            fail(.init(errorCode: .formatFindStreamInfo, avErrorCode: result))
+            fail(.init(errorCode: .formatFindStreamInfo, avErrorCode: result, httpStatus: httpStatus.code))
             closeInput()
             return
         }
@@ -420,8 +445,10 @@ extension MEPlayerItem {
         options.formatName = String(cString: formatCtx.pointee.iformat.pointee.name)
         seekByBytes = (flags & AVFMT_NO_BYTE_SEEK == 0) && (flags & AVFMT_TS_DISCONT != 0) && options.formatName != "ogg"
         if formatCtx.pointee.start_time != Int64.min {
-            startTime = CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
-            updateClocks(videoTime: startTime, audioTime: startTime)
+            condition.withLock {
+                startTime = CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE)
+                updateClocks(videoTime: startTime, audioTime: startTime)
+            }
         }
         duration = TimeInterval(max(formatCtx.pointee.duration, 0)) / TimeInterval(AV_TIME_BASE)
         options.isLiveStream = (duration == 0)
@@ -592,7 +619,7 @@ extension MEPlayerItem {
                 track.delegate = self
                 newPlayerItemTracks.append(track)
                 videoTrack = track
-                if first.codecpar.codec_id != AV_CODEC_ID_MJPEG {
+                if !first.isAttachedPicture {
                     videoAudioTracks.append(track)
                 }
                 let bitRates = videos.map(\.bitRate).filter {
@@ -638,6 +665,8 @@ extension MEPlayerItem {
             audioTrack = track
             videoAudioTracks.append(track)
             setAudioStalled(false)
+        } else if let videoTrack, videoAudioTracks.isEmpty {
+            videoAudioTracks.append(videoTrack)
         }
         condition.lock()
         _assetTracks = assetTracks
@@ -666,6 +695,8 @@ extension MEPlayerItem {
     }
 
     private func readThread() {
+        let httpStatus = DemuxHTTPStatus.begin()
+        defer { httpStatus.end() }
         condition.lock()
         let isOpened = (state == .opened)
         condition.unlock()
@@ -675,7 +706,9 @@ extension MEPlayerItem {
                 let flags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
                 let seekStartTime = CACurrentMediaTime()
                 let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
-                updateClocks(videoTime: timestamp, audioTime: timestamp)
+                if result >= 0 {
+                    updateClocks(videoTime: timestamp, audioTime: timestamp)
+                }
                 KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
             }
             condition.lock()
@@ -754,21 +787,25 @@ extension MEPlayerItem {
                 if seekChanged {
                     continue
                 }
-                isSeek = true
-                tracksSnapshot().forEach { $0.seek(time: seekToTime) }
-                let (_, timeTarget, _) = demuxSeekParameters(to: seekToTime, start: startTime.seconds, clock: clockTime, byteSeek: nil)
-                let soughtTime = CMTime(value: timeTarget, timescale: AV_TIME_BASE)
+                let succeeded = result >= 0
+                let soughtTime = startTime + CMTime(seconds: seekToTime)
+                if succeeded {
+                    isSeek = true
+                    tracksSnapshot().forEach { $0.seek(time: soughtTime.seconds) }
+                }
                 condition.lock()
                 let becameReading = state == .seeking && requestID == seekRequestID
                 let completionHandler = becameReading ? seekingCompletionHandler : nil
                 if becameReading {
                     seekingCompletionHandler = nil
-                    updateClocks(videoTime: soughtTime, audioTime: soughtTime)
+                    if succeeded {
+                        updateClocks(videoTime: soughtTime, audioTime: soughtTime)
+                        setAudioStalled(audioTrack == nil)
+                    }
                     state = .reading
                 }
                 condition.unlock()
                 if let completionHandler {
-                    let succeeded = result >= 0
                     DispatchQueue.main.async {
                         completionHandler(succeeded)
                     }
@@ -778,17 +815,18 @@ extension MEPlayerItem {
                 }
             } else {
                 autoreleasepool {
-                    _ = reading()
+                    _ = reading(httpStatus: httpStatus)
                 }
             }
         }
     }
 
-    private func reading() -> Int32 {
+    private func reading(httpStatus: DemuxHTTPStatus) -> Int32 {
         let packet = Packet()
         guard let corePacket = packet.corePacket else {
             return 0
         }
+        httpStatus.code = 0
         let readResult = av_read_frame(formatCtx, corePacket)
         if readResult >= 0 {
             updateBytesRead(packetSize: Int64(max(0, corePacket.pointee.size)), force: false)
@@ -854,7 +892,7 @@ extension MEPlayerItem {
                 return readResult
             }
             let ioReachedEOF = io?.pointee.eof_reached == 1 && io?.pointee.error == 0
-            if readError == AVError.eof.code || ioReachedEOF {
+            if httpStatus.code == 0, readError == AVError.eof.code || ioReachedEOF {
                 let tracks = tracksSnapshot()
                 if options.isLoopPlay, tracks.allSatisfy({ !$0.isLoopModel }) {
                     guard condition.withLock({ state == .reading || state == .paused }) else { return readResult }
@@ -872,7 +910,7 @@ extension MEPlayerItem {
                     }
                 }
             } else {
-                fail(.init(errorCode: .readFrame, avErrorCode: readError), duringRead: true)
+                fail(.init(errorCode: .readFrame, avErrorCode: readError, httpStatus: httpStatus.code), duringRead: true)
             }
         }
         return readResult
@@ -1093,7 +1131,9 @@ extension MEPlayerItem: MediaPlayback {
             return
         }
         if shouldFlushTracks {
-            tracks.forEach { $0.seek(time: time) }
+            // Unblock a producer waiting on a full queue. The accurate seek
+            // target is applied after the demuxer confirms the seek.
+            tracks.forEach { $0.seek(time: 0) }
             condition.withLock {
                 seekFlushPending = false
                 condition.broadcast()
@@ -1101,7 +1141,6 @@ extension MEPlayerItem: MediaPlayback {
         } else if shouldStartRead {
             read()
         }
-        setAudioStalled(audioTrack == nil || isAudioIgnoredForBuffering)
     }
 }
 
@@ -1166,9 +1205,12 @@ extension MEPlayerItem: CodecCapacityDelegate {
         if ignoreAudio != isAudioIgnoredForBuffering {
             isAudioIgnoredForBuffering = ignoreAudio
             KSLog("[audio] live audio \(ignoreAudio ? "failed/silent, buffering on video only" : "recovered")")
-            setAudioStalled(ignoreAudio)
+            if !ignoreAudio {
+                setAudioStalled(false)
+            }
         }
         if ignoreAudio {
+            setAudioStalled(true)
             return videoAudioTracks.filter { $0.mediaType != .audio }
         }
         return videoAudioTracks
@@ -1244,12 +1286,13 @@ extension MEPlayerItem: CodecCapacityDelegate {
     }
 
     private func handleCodecDidFinished() {
-        let allSatisfy = videoAudioTracks.allSatisfy { $0.isEndOfFile && $0.frameCount == 0 && $0.packetCount == 0 }
+        let allSatisfy = videoAudioTracks.allSatisfy(\.isDrained)
         if allSatisfy {
             delegate?.sourceDidFinished()
             timer.fireDate = Date.distantFuture
             if options.isLoopPlay {
                 setAudioStalled(audioTrack == nil)
+                clocks.withLock { $0.videoPlayback.reset() }
                 audioTrack?.isLoopModel = false
                 videoTrack?.isLoopModel = false
                 condition.lock()
@@ -1295,7 +1338,9 @@ extension MEPlayerItem: CodecCapacityDelegate {
         // `bestAudioForVideo` is precomputed on the open thread. Calling
         // av_find_best_stream here would walk formatCtx from the main thread
         // while the close thread can free it.
-        guard let index = condition.withLock({ bestAudioForVideo[videoTrack.trackID] }) else {
+        guard let index = condition.withLock({
+            hasManualAudioSelection ? nil : bestAudioForVideo[videoTrack.trackID]
+        }) else {
             return
         }
         if index != first.trackID {
@@ -1314,6 +1359,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         let lastMediaTime = clocks.withLock {
             $0.video.time = time
             $0.video.position = position
+            $0.videoPlayback.noteFrame(time.seconds, at: $0.video.lastMediaTime)
             return $0.video.lastMediaTime
         }
         let diff = lastMediaTime - lastVideoDisplayTime
@@ -1351,9 +1397,13 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         if force {
             return videoTrack.getOutputRender()
         }
+        let (audioStalled, audioClock) = clocks.withLock { ($0.audioStalled, $0.audio) }
+        if audioStalled {
+            return pacedVideoFrame(from: videoTrack)
+        }
         var type = ClockProcessType.remain
         let frame = videoTrack.getOutputRender { frame, count in
-            (dynamicInfo.audioVideoSyncDiff, type) = options.videoClockSync(main: mainClock(), nextVideoTime: frame.seconds, fps: Double(frame.fps), frameCount: count)
+            (dynamicInfo.audioVideoSyncDiff, type) = options.videoClockSync(main: audioClock, nextVideoTime: frame.seconds, fps: Double(frame.fps), frameCount: count)
             return type != .remain
         }
         switch type {
@@ -1395,6 +1445,29 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         return frame
     }
 
+    private func pacedVideoFrame(from track: SyncPlayerItemTrack<VideoVTBFrame>) -> VideoVTBFrame? {
+        dynamicInfo.audioVideoSyncDiff = 0
+        let now = CACurrentMediaTime()
+        let mediaTime = clocks.withLock { $0.videoPlayback.time(at: now) }
+        guard let mediaTime else {
+            // The first displayed frame anchors the video-only timeline.
+            return track.getOutputRender()
+        }
+        var result: VideoVTBFrame?
+        // At high rates several frames can become due between display ticks.
+        // Keep the newest one, bounded by the frames queued at the start.
+        for _ in 0 ..< max(1, track.frameCount) {
+            guard let frame = track.getOutputRender(where: { frame, _ in
+                !frame.seconds.isFinite || frame.seconds <= mediaTime
+            }) else { break }
+            if result != nil {
+                dynamicInfo.droppedVideoFrameCount += 1
+            }
+            result = frame
+        }
+        return result
+    }
+
     public func getAudioOutputRender() -> AudioFrame? {
         if let frame = audioTrack?.getOutputRender() {
             SubtitleModel.audioRecognizes.first {
@@ -1404,6 +1477,63 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         } else {
             return nil
         }
+    }
+}
+
+/// FFmpeg folds statuses such as 410 into AVERROR_HTTP_OTHER_4XX. Its HTTP
+/// protocol reports the exact response synchronously to av_log on the demux
+/// thread, so associate that status with this input operation only.
+private final class DemuxHTTPStatus {
+    private static let key = "KSPlayer.DemuxHTTPStatus"
+    var code = 0
+
+    static var current: DemuxHTTPStatus? { Thread.current.threadDictionary[key] as? DemuxHTTPStatus }
+
+    static func begin() -> DemuxHTTPStatus {
+        let status = DemuxHTTPStatus()
+        Thread.current.threadDictionary[key] = status
+        return status
+    }
+
+    func end() {
+        Thread.current.threadDictionary.removeObject(forKey: Self.key)
+    }
+}
+
+// A host-clock anchor independent of renderer tick frequency and audio offsets.
+struct VideoPlaybackClock {
+    private var anchor: (media: TimeInterval, host: TimeInterval)?
+    private var rate = 1.0
+    private var running = false
+    private(set) var lastVideoTime: TimeInterval?
+
+    func time(at host: TimeInterval) -> TimeInterval? {
+        anchor.map { $0.media + (running ? max(0, host - $0.host) * rate : 0) }
+    }
+
+    mutating func reset(to time: TimeInterval? = nil, at host: TimeInterval = CACurrentMediaTime()) {
+        anchor = time.map { ($0, host) }
+        lastVideoTime = time
+    }
+
+    mutating func noteFrame(_ time: TimeInterval, at host: TimeInterval) {
+        guard time.isFinite else { return }
+        lastVideoTime = time
+        if anchor == nil {
+            anchor = (time, host)
+        }
+    }
+
+    mutating func setRate(_ rate: Double, at host: TimeInterval) {
+        guard rate.isFinite, rate > 0, self.rate != rate else { return }
+        anchor = time(at: host).map { ($0, host) }
+        self.rate = rate
+    }
+
+    mutating func setRunning(_ running: Bool, at host: TimeInterval) {
+        guard self.running != running else { return }
+        anchor = time(at: host).map { ($0, host) }
+        self.running = running
     }
 }
 

@@ -22,9 +22,11 @@ class VideoToolboxDecode: DecodeProtocol {
     private var pendingError: OSStatus?
     /// Set by `shutdown()`; a later `decodeFrame` never touches the invalidated session.
     private var isShutDown = false
+    let isHardwareDecoding: Bool
 
     init(session: DecompressionSession, wakeFrameProducers: @escaping () -> Void) {
         self.session = session
+        isHardwareDecoding = session.isHardwareDecoding
         self.wakeFrameProducers = wakeFrameProducers
     }
 
@@ -172,6 +174,7 @@ class DecompressionSession {
     fileprivate let assetTrack: FFmpegAssetTrack
     private let nalLengthSize: Int
     private let parameterSets: [Data]
+    let isHardwareDecoding: Bool
     init?(assetTrack: FFmpegAssetTrack, options: KSOptions) {
         self.assetTrack = assetTrack
         guard let pixelFormatType = assetTrack.pixelFormatType, let formatDescription = assetTrack.formatDescription else {
@@ -219,6 +222,14 @@ class DecompressionSession {
                                  value: pixelTransferProperties as CFDictionary)
         }
         self.decompressionSession = decompressionSession
+        #if os(macOS)
+        var usingHardware: Unmanaged<CFBoolean>?
+        VTSessionCopyProperty(decompressionSession, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                              allocator: kCFAllocatorDefault, valueOut: &usingHardware)
+        isHardwareDecoding = usingHardware.map { CFBooleanGetValue($0.takeRetainedValue()) } ?? false
+        #else
+        isHardwareDecoding = true
+        #endif
     }
 
     fileprivate func configurationChanged(in packet: UnsafeMutablePointer<AVPacket>) -> Bool {

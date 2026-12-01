@@ -16,6 +16,7 @@ class FFmpegDecode: DecodeProtocol {
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var nextTimestamp: (value: Int64, timebase: Timebase)?
     private var hardwareDecode: Bool
+    private(set) var isHardwareDecoding = false
     private var didRebuildHardware = false
     private let assetTrack: FFmpegAssetTrack
     private let frameChange: FrameChange
@@ -48,6 +49,7 @@ class FFmpegDecode: DecodeProtocol {
 
     private func openSoftwareCodec() -> Bool {
         hardwareDecode = false
+        isHardwareDecoding = false
         return openCodec(hardware: false)
     }
 
@@ -105,6 +107,7 @@ class FFmpegDecode: DecodeProtocol {
         while true {
             let result = avcodec_receive_frame(codecContext, coreFrame)
             if result == 0, let inputFrame = coreFrame {
+                isHardwareDecoding = inputFrame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue
                 if hardwareDecode, inputFrame.pointee.format != AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
                     av_frame_unref(inputFrame)
                     return .softwareFormat

@@ -38,7 +38,7 @@ class VideoSwscale: FrameTransfer {
         self.height = height
         self.width = width
         av_frame_free(&outFrame)
-        if format.osType() != nil {
+        if format.osType() != nil || format.isPlanar444Alpha {
             sws_freeContext(imgConvertCtx)
             imgConvertCtx = nil
         } else {
@@ -205,10 +205,38 @@ class VideoSwresample: FrameChange {
                     i < pbuf.planeCount ? pbuf.baseAddressOfPlane(at: i)?.assumingMemoryBound(to: UInt8.self) : nil
                 }
                 let dstStrides = (0 ..< 4).map { i in
-                    i < pbuf.planeCount ? Int32(pbuf.bytesPerRowOfPlane(at: i)) : 0
+                    i < pbuf.planeCount ? Int32(clamping: pbuf.bytesPerRowOfPlane(at: i)) : 0
                 }
                 guard sws_scale(imgConvertCtx, srcData, srcStrides, 0, height, dstData, dstStrides) > 0 else { return nil }
+                if format.isPlanar444Alpha, CVPixelBufferGetPixelFormatType(pbuf) == kCVPixelFormatType_4444AYpCbCr16,
+                   let alpha = data[3], let packed = dstData[0] {
+                    // The bundled swscale writes opaque alpha for planar
+                    // YUVA444 -> AYUV64. Restore source alpha in the first word
+                    // of each packed pixel, sampling it at the output size.
+                    let alphaStride = Int(linesize[3])
+                    let packedStride = Int(dstStrides[0])
+                    let outputWidth = pbuf.width
+                    let outputHeight = pbuf.height
+                    for y in 0 ..< outputHeight {
+                        let source = alpha + (y * Int(height) / outputHeight) * alphaStride
+                        let destination = UnsafeMutableRawPointer(packed + y * packedStride).assumingMemoryBound(to: UInt16.self)
+                        for x in 0 ..< outputWidth {
+                            let index = x * Int(width) / outputWidth
+                            let value: UInt16
+                            if format == AV_PIX_FMT_YUVA444P {
+                                value = UInt16(source[index]) * 257
+                            } else {
+                                let sample = UnsafeRawPointer(source).loadUnaligned(fromByteOffset: index * 2, as: UInt16.self)
+                                value = format == AV_PIX_FMT_YUVA444P16BE ? UInt16(bigEndian: sample) : UInt16(littleEndian: sample)
+                            }
+                            destination[4 * x] = value.littleEndian
+                        }
+                    }
+                }
             } else {
+                // Direct copy requires matching layouts, except for the
+                // explicit U/V interleave used by bi-planar Core Video formats.
+                guard pbuf.planeCount == planeCount || (pbuf.planeCount == 2 && planeCount == 3) else { return nil }
                 for plane in 0 ..< pbuf.planeCount {
                     guard plane < planeCount, let source = data[plane], let destination = pbuf.baseAddressOfPlane(at: plane) else { return nil }
                     let srcStride = Int(linesize[plane])

@@ -57,6 +57,48 @@ struct FrameConversionTests {
         #expect(AV_PIX_FMT_NV12.planeCount == 2)
     }
 
+    @Test(arguments: [false, true])
+    func planar444AlphaConvertsAllFourComponents(sixteenBit: Bool) throws {
+        let format = sixteenBit ? AV_PIX_FMT_YUVA444P16LE : AV_PIX_FMT_YUVA444P
+        let scale = VideoSwresample(isDovi: false)
+        let thumbnail = VideoSwresample(dstWidth: 16, dstHeight: 8, isDovi: false)
+        defer {
+            scale.shutdown()
+            thumbnail.shutdown()
+        }
+        try withFrame(format: format) { frame in
+            let planes = Array(tuple: frame.pointee.data)
+            let strides = Array(tuple: frame.pointee.linesize)
+            let samples: [UInt16] = [60, 100, 180, 130]
+            for (plane, sample) in samples.enumerated() {
+                let base = try #require(planes[plane])
+                for row in 0 ..< Int(frame.pointee.height) {
+                    let address = base + row * Int(strides[plane])
+                    if sixteenBit {
+                        UnsafeMutableRawPointer(address).assumingMemoryBound(to: UInt16.self)
+                            .update(repeating: sample * 256, count: Int(frame.pointee.width))
+                    } else {
+                        address.update(repeating: UInt8(sample), count: Int(frame.pointee.width))
+                    }
+                }
+            }
+            for converter in [scale, thumbnail] {
+                let buffer = try #require(converter.transfer(frame: frame.pointee)?.cvPixelBuffer)
+                #expect(CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_4444AYpCbCr16)
+                try #require(CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess)
+                defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+                let base = try #require(buffer.baseAddressOfPlane(at: 0))
+                let last = (buffer.height - 1) * buffer.bytesPerRowOfPlane(at: 0) + (buffer.width - 1) * 8
+                for offset in [0, last] {
+                    let packed = base.advanced(by: offset).assumingMemoryBound(to: UInt16.self)
+                    for (index, sample) in [samples[3], samples[0], samples[1], samples[2]].enumerated() {
+                        #expect(abs(Int(packed[index]) - Int(sample) * 256) <= (sixteenBit ? 0 : 256))
+                    }
+                }
+            }
+        }
+    }
+
     @Test func scalerReleasesOutputOnFormatChangeAndDestruction() throws {
         var scaler: VideoSwscale? = VideoSwscale()
         try withFrame(format: AV_PIX_FMT_GBRP) { input in

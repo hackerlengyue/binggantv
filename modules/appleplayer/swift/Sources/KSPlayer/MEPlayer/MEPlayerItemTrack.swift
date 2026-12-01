@@ -13,6 +13,7 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     // 是否无缝循环
     var isLoopModel: Bool { get set }
     var isEndOfFile: Bool { get set }
+    var isDrained: Bool { get }
     var delegate: CodecCapacityDelegate? { get set }
     func decode()
     func seek(time: TimeInterval)
@@ -38,6 +39,8 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     fileprivate let stateLock = NSLock()
     fileprivate var _state = MECodecState.idle
     fileprivate var _isEndOfFile = false
+    private var _isHardwareDecoding = false
+    var isHardwareDecoding: Bool { stateLock.withLock { _isHardwareDecoding } }
 
     // MARK: VideoToolbox mid-stream recovery state
 
@@ -101,6 +104,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
     /// The decoder hit an unrecoverable error (e.g. unsupported audio codec).
     var isDecodeFailed: Bool { state == .failed }
+
+    var isDrained: Bool {
+        stateLock.withLock { _isEndOfFile && (_state == .finished || _state == .failed) } && frameCount == 0
+    }
 
     var isEndOfFile: Bool {
         get {
@@ -383,7 +390,15 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             }
         }
         if let decoder = decoder as? VideoToolboxDecode {
+            stateLock.withLock { _isHardwareDecoding = decoder.isHardwareDecoding }
             decoder.decodeFrameWithValidity(from: packet, completionHandler: completion)
+        } else if let decoder = decoder as? FFmpegDecode, mediaType == .video {
+            decoder.decodeFrame(from: packet) { result in
+                self.stateLock.withLock { self._isHardwareDecoding = decoder.isHardwareDecoding }
+                completion(result) { true }
+            }
+            // Codec re-open can switch to software before another frame arrives.
+            stateLock.withLock { _isHardwareDecoding = decoder.isHardwareDecoding }
         } else {
             decoder.decodeFrame(from: packet) { completion($0) { true } }
         }

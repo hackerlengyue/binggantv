@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Testing
 @testable import KSPlayer
 
@@ -104,5 +105,57 @@ struct PlayerLayerRecoveryTests {
         backup.becomeReady()
         #expect(backup.seeks == (seekable ? [42.5] : []))
         #expect(backup.isPlaying)
+    }
+
+    @Test(arguments: [401, 403, 404, 410])
+    func terminalHTTPFailureKeepsItsEngineAndStatus(status: Int) throws {
+        let layer = makeLayer(autoplay: true)
+        defer { layer.stop() }
+        let primary = try #require(layer.player as? RecordingPlayer)
+        let underlying = NSError(domain: "CoreMediaErrorDomain", code: -1,
+                                 userInfo: ["NSDescription": "HTTP \(status): unavailable"])
+        let error = NSError(domain: NSURLErrorDomain, code: NSURLErrorResourceUnavailable,
+                            userInfo: [NSUnderlyingErrorKey: underlying])
+
+        layer.finish(player: primary, error: error)
+
+        #expect(layer.player === primary)
+        #expect(layer.state == .error)
+        #expect(PlaybackHTTPError.statusCode(for: error) == status)
+    }
+
+    @Test(arguments: [408, 429, 503])
+    func retryableHTTPFailureAllowsFallback(status: Int) {
+        let layer = makeLayer(autoplay: true)
+        defer { layer.stop() }
+        let error = NSError(domain: "PlaybackTest", code: -1, userInfo: [NSLocalizedDescriptionKey: "HTTP \(status)"])
+        layer.finish(player: layer.player, error: error)
+        #expect(layer.player is BackupPlayer)
+    }
+
+    @Test func displaySleepAssertionFollowsThePlaybackWindow() throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        let unrelatedWindow = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        layer.setPlaybackWindow(window)
+        layer.play()
+        try #require(layer.holdsSleepAssertion)
+
+        let center = NotificationCenter.default
+        center.post(name: NSWindow.didMiniaturizeNotification, object: unrelatedWindow)
+        #expect(layer.holdsSleepAssertion)
+        center.post(name: NSWindow.didMiniaturizeNotification, object: window)
+        #expect(!layer.holdsSleepAssertion)
+        layer.play()
+        #expect(!layer.holdsSleepAssertion)
+        center.post(name: NSWindow.didDeminiaturizeNotification, object: window)
+        #expect(layer.holdsSleepAssertion)
+        layer.pause()
+        #expect(!layer.holdsSleepAssertion)
+        layer.play()
+        #expect(layer.holdsSleepAssertion)
+        center.post(name: NSWindow.willCloseNotification, object: window)
+        #expect(!layer.holdsSleepAssertion)
     }
 }
