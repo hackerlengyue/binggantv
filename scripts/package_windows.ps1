@@ -360,17 +360,17 @@ if ($LibmpvDll) {
 }
 $hasLibmpv = [bool]$LibmpvDll
 
-# The DLL must be built for the same architecture as binggantv.exe; see
-# Get-PeMachine. This is checked before a dry run prints its plan, so a wrong
-# DLL is reported even to someone only previewing the build.
-if ($hasLibmpv) {
-    $machine = Get-PeMachine $LibmpvDll
+# Ship native binaries for the selected target, including helpers discovered
+# via PATH or beside an explicit binary. Validate before dry-run or staging.
+$expectedMachine = if ($Arch -eq 'amd64') { 0x8664 } else { 0xAA64 }
+foreach ($binary in @($FFmpegBin, $FFprobeBin, $LibmpvDll)) {
+    if (-not $binary) { continue }
+    $machine = Get-PeMachine $binary
     if ($null -eq $machine) {
-        throw "The libmpv DLL is not a PE image (no PE header): $LibmpvDll"
+        throw "Bundled binary is not a PE image (no PE header): $binary"
     }
-    $expectedMachine = if ($Arch -eq 'amd64') { 0x8664 } else { 0xAA64 }
     if ($machine -ne $expectedMachine) {
-        throw ("The libmpv DLL is built for another architecture (Machine 0x{0:X4}, expected 0x{1:X4} for windows/{2}): {3}. Bundle a windows/{2} build." -f $machine, $expectedMachine, $Arch, $LibmpvDll)
+        throw ("Bundled binary is built for another architecture (Machine 0x{0:X4}, expected 0x{1:X4} for windows/{2}): {3}" -f $machine, $expectedMachine, $Arch, $binary)
     }
 }
 

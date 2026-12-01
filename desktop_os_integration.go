@@ -899,6 +899,16 @@ func filterDroppedFiles(ctx context.Context, paths []string, stat func(string) (
 }
 
 func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, route func(context.Context, []droppedFile)) {
+	// A later media drop owns playback even while its own metadata is pending.
+	if m.app.launchFileCancel != nil {
+		for _, path := range paths {
+			kind := classifyDroppedFile(path)
+			if kind == droppedFileVideo || (kind == droppedFilePlaylist && scope != winScopeQuick) {
+				m.app.noteLaunchIntent()
+				break
+			}
+		}
+	}
 	ctx := m.dropContext(scope)
 	apply := func(files []droppedFile) {
 		if ctx.Err() == nil && !m.app.isShuttingDown() {
@@ -928,8 +938,6 @@ func buildDroppedLocalVideoChannel(path string, language ...string) (model.Chann
 	if cleanPath == "" {
 		return nil, "", false
 	}
-	// OS file-open callers use the canonical group name; window drops pass
-	// the current UI language.
 	lang := string(i18n.LangZhHans)
 	if len(language) != 0 {
 		lang = language[0]

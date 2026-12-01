@@ -1372,6 +1372,7 @@ type app struct {
 	// (or a user playback request) already chose media, so deferred startup
 	// auto-play stands down instead of overriding what the user asked to open.
 	launchIntentHandled atomic.Bool
+	launchFileCancel    context.CancelFunc // UI-owned, invalidates the pending metadata batch
 
 	// Settings → About sheets & destructive Settings confirmations.
 	updateLogModalOpen bool
@@ -3817,6 +3818,10 @@ const launchAutoPlayGraceWindow = 150 * time.Millisecond
 // request) already chose media.
 func (a *app) noteLaunchIntent() {
 	a.launchIntentHandled.Store(true)
+	if a.launchFileCancel != nil {
+		a.launchFileCancel()
+		a.launchFileCancel = nil
+	}
 }
 
 // hasPlayerSession reports whether the player already holds a channel or an
@@ -8540,6 +8545,10 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 	a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
 }
 
+func (a *app) desktopVideoChannel(path string) (model.Channel, string, bool) {
+	return buildDroppedLocalVideoChannel(path, a.settings.language)
+}
+
 func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) bool {
 	switch classifyDroppedFile(path) {
 	case droppedFilePlaylist:
@@ -8547,7 +8556,7 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 		openMainWindow()
 		importDroppedPlaylist(a, path, a.currentMainWinGen())
 	case droppedFileVideo:
-		ch, cleanPath, ok := buildDroppedLocalVideoChannel(path)
+		ch, cleanPath, ok := a.desktopVideoChannel(path)
 		if !ok {
 			return false
 		}
@@ -8577,7 +8586,7 @@ func (a *app) desktopOpenFileHandler(openMainWindow func() *mygo.Window, post fu
 			a.openDesktopFile(path, openMainWindow)
 			return
 		}
-		ch, clean, ok := buildDroppedLocalVideoChannel(path)
+		ch, clean, ok := a.desktopVideoChannel(path)
 		if !ok {
 			return
 		}
@@ -8594,47 +8603,41 @@ func (a *app) desktopOpenFileHandler(openMainWindow func() *mygo.Window, post fu
 	}
 }
 
-// MyGo's second-instance callback and the cold-start caller both supply args without argv[0].
-func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMainWindow func() *mygo.Window) []string {
-	var opened, recentVideos []string
-	var videos []model.Channel
+// MyGo v0.10 runs fileArgs on the UI thread after our launch callbacks. Take
+// ownership of file arguments before that replay can stat the same slow mount.
+// Keep URL arguments available for MyGo, including its scheme:opaque form.
+func takeDesktopLaunchArgs(replay []string) []string {
+	args := slices.Clone(replay)
+	for i, arg := range args {
+		scheme, _, hasScheme := strings.Cut(arg, ":")
+		if hasScheme && (strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
+			continue
+		}
+		if strings.EqualFold(scheme, "file") || classifyDroppedFile(arg) != droppedFileUnknown {
+			replay[i] = ""
+		}
+	}
+	return args
+}
+
+func desktopLaunchTargets(args []string, workingDir string) (targets []string) {
 	for _, arg := range args {
 		switch arg {
-		case "--quick-play":
-			a.noteLaunchIntent()
-			a.openQuickPlayWindow()
-			opened = append(opened, arg)
-			continue
-		case "--browser":
-			a.noteLaunchIntent()
-			a.openBrowserWindow()
-			opened = append(opened, arg)
-			continue
-		case "--split":
-			a.noteLaunchIntent()
-			a.openSplitWindow()
-			opened = append(opened, arg)
-			continue
-		case "--settings":
-			a.noteLaunchIntent()
-			a.openSettingsWindow()
-			opened = append(opened, arg)
+		case "--quick-play", "--browser", "--split", "--settings":
+			targets = append(targets, arg)
 			continue
 		}
 		if arg == "" || strings.HasPrefix(arg, "-") {
 			continue
 		}
-		scheme, _, isURL := strings.Cut(arg, "://")
-		if isURL && (strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
-			a.noteLaunchIntent()
-			a.handleDeepLink(arg)
-			opened = append(opened, arg)
+		if launchEchoKeyFor(arg).kind == "url" {
+			targets = append(targets, arg)
 			continue
 		}
 		path := arg
 		if localPath, ok := fileURLToLocalPath(arg); ok {
 			path = localPath
-		} else if strings.EqualFold(scheme, "file") && isURL {
+		} else if strings.Contains(arg, "://") {
 			continue
 		}
 		if !filepath.IsAbs(path) {
@@ -8646,21 +8649,100 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 			}
 		}
 		path = filepath.Clean(path)
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			continue
+		switch classifyDroppedFile(path) {
+		case droppedFileVideo, droppedFilePlaylist:
+			targets = append(targets, path)
 		}
-		if classifyDroppedFile(path) == droppedFileVideo {
-			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(path); ok {
-				videos = append(videos, ch)
-				recentVideos = append(recentVideos, cleanPath)
-				opened = append(opened, path)
+	}
+	return
+}
+
+func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMainWindow func() *mygo.Window, reserveEchoes ...func([]string)) []string {
+	targets := desktopLaunchTargets(args, workingDir)
+	for _, reserve := range reserveEchoes {
+		reserve(targets)
+	}
+	if len(targets) == 0 {
+		if openMainWindow != nil {
+			openMainWindow()
+		}
+		return nil
+	}
+	a.noteLaunchIntent()
+	// Flags and deep links have no filesystem dependency.
+	var paths []string
+	for _, target := range targets {
+		switch target {
+		case "--quick-play":
+			a.openQuickPlayWindow()
+		case "--browser":
+			a.openBrowserWindow()
+		case "--split":
+			a.openSplitWindow()
+		case "--settings":
+			a.openSettingsWindow()
+		default:
+			if launchEchoKeyFor(target).kind == "url" {
+				a.handleDeepLink(target)
+			} else {
+				paths = append(paths, target)
 			}
-		} else if a.openDesktopFile(path, openMainWindow) {
-			opened = append(opened, path)
+		}
+	}
+	if len(paths) == 0 {
+		return targets
+	}
+
+	ctx, cancel := context.WithCancel(a.baseContext())
+	a.launchFileCancel = cancel
+	work := func() {
+		var accepted []string
+		for _, path := range paths {
+			if ctx.Err() != nil {
+				return
+			}
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				accepted = append(accepted, path)
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.dispatch(func() {
+			// A newer launch or user playback action cancels this generation,
+			// even if the worker had already queued its result.
+			if ctx.Err() != nil || a.isShuttingDown() {
+				return
+			}
+			a.launchFileCancel = nil
+			cancel()
+			if len(accepted) == 0 && len(paths) == len(targets) && openMainWindow != nil {
+				openMainWindow()
+				return
+			}
+			a.routeDesktopLaunchFiles(accepted, openMainWindow)
+		})
+	}
+	if a.hasDispatcher() {
+		runFileMetadata(ctx, work)
+	} else {
+		work() // Headless callers have no UI event loop.
+	}
+	return targets
+}
+
+func (a *app) routeDesktopLaunchFiles(paths []string, openMainWindow func() *mygo.Window) {
+	var videos []model.Channel
+	var recentVideos []string
+	for _, path := range paths {
+		if classifyDroppedFile(path) == droppedFilePlaylist {
+			a.openDesktopFile(path, openMainWindow)
+		} else if ch, clean, ok := a.desktopVideoChannel(path); ok {
+			videos = append(videos, ch)
+			recentVideos = append(recentVideos, clean)
 		}
 	}
 	a.openDesktopVideos(videos, recentVideos)
-	return opened
 }
 
 // launchEchoFileTargetForOS normalizes a local file path for launch-echo deduplication.
@@ -8754,12 +8836,9 @@ func main() {
 		return secondInstanceEchoes.consume(key) || startupEchoes.consume(key)
 	}
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
-		secondInstanceEchoes = nil
-		opened := a.handleDesktopLaunchArgs(args, workingDir, wm.openMainWindow)
-		secondInstanceEchoes = newLaunchEchoes(opened, mygo.App.WhenReady)
-		if len(opened) == 0 {
-			wm.openMainWindow()
-		}
+		a.handleDesktopLaunchArgs(takeDesktopLaunchArgs(args), workingDir, wm.openMainWindow, func(targets []string) {
+			secondInstanceEchoes = newLaunchEchoes(targets, mygo.App.WhenReady)
+		})
 	})
 	mygo.App.OnOpenURL(func(rawURL string) {
 		if consumeLaunchEcho(launchEchoKey{kind: "url", target: rawURL}) {
@@ -8825,11 +8904,16 @@ func main() {
 		cleanupOS = wm.initDesktopOSIntegration()
 		cleanupMediaPower = a.initDesktopMediaAndPower()
 		wm.openMainWindow()
-		if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+		if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && len(os.Args) > 1 {
 			cwd, _ := os.Getwd()
-			opened := a.handleDesktopLaunchArgs(os.Args[1:], cwd, wm.openMainWindow)
-			startupEchoes = newLaunchEchoes(opened, func(expire func()) {
-				mygo.App.WhenReady(func() { mygo.App.WhenReady(expire) })
+			startupArgs := takeDesktopLaunchArgs(os.Args[1:])
+			// Restore argv after MyGo's queued launchArgs pass (e.g. for relaunch).
+			afterReplay := func(fn func()) {
+				mygo.App.WhenReady(func() { mygo.App.WhenReady(fn) })
+			}
+			afterReplay(func() { copy(os.Args[1:], startupArgs) })
+			a.handleDesktopLaunchArgs(startupArgs, cwd, wm.openMainWindow, func(targets []string) {
+				startupEchoes = newLaunchEchoes(targets, afterReplay)
 			})
 		}
 		a.startAutoRefreshScheduler(schedulerCtx)

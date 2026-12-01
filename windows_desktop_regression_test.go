@@ -201,8 +201,8 @@ func TestWindowsPackagerBOMAndWiXManifestValid(t *testing.T) {
 		filepath.Join(dir, "go.mod"):       []byte("module example.org/fixture\n\ngo 1.23\n"),
 		filepath.Join(dir, "main.go"):      []byte("package main\nfunc main() {}\n"),
 		filepath.Join(dir, "libmpv-2.dll"): dll,
-		filepath.Join(dir, "ffmpeg.exe"):   []byte("fixture"),
-		filepath.Join(dir, "ffprobe.exe"):  []byte("fixture"),
+		filepath.Join(dir, "ffmpeg.exe"):   dll,
+		filepath.Join(dir, "ffprobe.exe"):  dll,
 	} {
 		if err := os.WriteFile(name, data, 0600); err != nil {
 			t.Fatal(err)
