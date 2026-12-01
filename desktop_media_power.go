@@ -280,7 +280,7 @@ func (a *app) publishDesktopNowPlaying(seeked bool) {
 	info := desktopNowPlayingMetadata{
 		title:     ch.Name(),
 		artist:    ch.Group(),
-		album:     "饼干爱看电视",
+		album:     i18n.T(a.settings.language, desktopAppName),
 		duration:  a.effectivePlayerDuration(),
 		rate:      1,
 		commands:  mygo.MediaPlay | mygo.MediaPause | mygo.MediaStop,
@@ -399,7 +399,7 @@ func (a *app) desktopPlayerActivelyPlaying() bool {
 }
 
 // desktopWakeRequirement decides the wake assertion the current playback
-// needs: a visible playing split window or player keeps the display on; while
+// needs: a visible playing window or native PiP keeps the display on; while
 // the screen is locked or every playing video window is minimized/hidden, keep
 // just the system awake so the display may turn off; when nothing is playing,
 // release the assertion.
@@ -415,7 +415,7 @@ func (a *app) desktopWakeRequirement(s *desktopMediaPowerState) (keep, display b
 	if splitPlaying && !a.desktopSplitWindowHidden(s) {
 		return true, true
 	}
-	if playerPlaying && !a.desktopPlayerWindowHidden(s) {
+	if playerPlaying && (!a.desktopPlayerWindowHidden(s) || (a.hasNativePlayer() && a.player.nativeSnap.PiPActive)) {
 		return true, true
 	}
 	return true, false
@@ -527,7 +527,7 @@ func (a *app) syncDesktopDisplayAwake() {
 	}
 	reason := s.hooks.wakeReason
 	if reason == "" {
-		reason = "饼干爱看电视 视频播放"
+		reason = desktopWakeLockReason
 	}
 	// Acquire the new level before dropping the old one so playback is never
 	// briefly unprotected while switching between display and system-only.

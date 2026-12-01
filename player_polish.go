@@ -398,7 +398,11 @@ func (o *playerGestureOSD) ShowVolume(now time.Time, volume float64, muted bool,
 
 // ShowMute arms the OSD for a mute toggle.
 func (o *playerGestureOSD) ShowMute(now time.Time, muted bool, tr func(string) string) {
-	o.Show(playerGestureOSDMute, playerMuteOSDLabel(tr, muted), 0, now)
+	progress := 0.0
+	if !muted {
+		progress = 1
+	}
+	o.Show(playerGestureOSDMute, playerMuteOSDLabel(tr, muted), progress, now)
 }
 
 // ShowSpeed arms the OSD for a playback-rate change.
@@ -597,7 +601,10 @@ func playerGestureOSDIcon(kind playerGestureOSDKind, progress float64) *ui.SVG {
 			return lucide.Volume2()
 		}
 	case playerGestureOSDMute:
-		return lucide.VolumeX()
+		if progress <= 0 {
+			return lucide.VolumeX()
+		}
+		return lucide.Volume2()
 	case playerGestureOSDSpeed:
 		return lucide.Gauge()
 	case playerGestureOSDAudioDelay:

@@ -380,28 +380,36 @@ func mergeBackendMetrics(existing *player.StreamMetrics, snap player.BackendSnap
 // formatNativeEngineBadge returns the compact engine/decode tag shown next to
 // native playback status ("KSPlayer · 硬解", "AVPlayer · 软解", "libmpv · 硬解").
 // Engine tokens are matched case-insensitively; unknown non-empty tokens are
-// kept verbatim, and an empty engine yields no badge. The known-engine results
-// are string constants, so the per-frame HUD path does not allocate.
-func formatNativeEngineBadge(engine string, hwDecode bool) string {
-	name := strings.TrimSpace(engine)
-	switch {
-	case strings.EqualFold(name, "ksplayer"):
+// kept verbatim, and an empty engine yields no badge. Without a translator,
+// known engines use the base-language constants without allocating.
+func formatNativeEngineBadge(engine string, hwDecode bool, translators ...func(string) string) string {
+	name := nativePlayerEngineDisplayName(engine)
+	if name == "" {
+		return ""
+	}
+	if len(translators) > 0 && translators[0] != nil {
+		tr := translators[0]
+		if hwDecode {
+			return name + " · " + tr("硬解")
+		}
+		return name + " · " + tr("软解")
+	}
+	switch name {
+	case "KSPlayer":
 		if hwDecode {
 			return "KSPlayer · 硬解"
 		}
 		return "KSPlayer · 软解"
-	case strings.EqualFold(name, "avplayer"):
+	case "AVPlayer":
 		if hwDecode {
 			return "AVPlayer · 硬解"
 		}
 		return "AVPlayer · 软解"
-	case strings.EqualFold(name, "mpv"), strings.EqualFold(name, "libmpv"):
+	case "libmpv":
 		if hwDecode {
 			return "libmpv · 硬解"
 		}
 		return "libmpv · 软解"
-	case name == "":
-		return ""
 	}
 	if hwDecode {
 		return name + " · 硬解"
@@ -411,9 +419,13 @@ func formatNativeEngineBadge(engine string, hwDecode bool) string {
 
 // formatDroppedFramesBadge renders the dropped-frame counter as a compact tag,
 // hiding the badge entirely while no frames have been dropped.
-func formatDroppedFramesBadge(dropped int) string {
+func formatDroppedFramesBadge(dropped int, translators ...func(string) string) string {
 	if dropped <= 0 {
 		return ""
+	}
+	if len(translators) > 0 && translators[0] != nil {
+		tr := translators[0]
+		return tr("丢帧") + " " + strconv.Itoa(dropped)
 	}
 	return "丢帧 " + strconv.Itoa(dropped)
 }

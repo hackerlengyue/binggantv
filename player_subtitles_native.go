@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"binggantv/internal/i18n"
 	"binggantv/internal/player"
 	"binggantv/internal/subtitle"
 )
@@ -91,10 +92,16 @@ func mergeSubtitleTrackOptions(embedded []player.BackendTrack, sidecarLabel stri
 		EmbedIdx: -1,
 	})
 	for i, trk := range embedded {
+		// Keep the locale-independent metadata used by these track choices.
+		rawLanguage := strings.TrimSpace(trk.Language)
+		languageLabel := strings.ToUpper(rawLanguage)
+		if strings.EqualFold(rawLanguage, "und") {
+			languageLabel = ""
+		}
 		choices = append(choices, subtitleTrackChoice{
 			Kind:     subtitleTrackEmbedded,
-			Label:    nativeSubtitleTrackLabel(trk),
-			Language: strings.TrimSpace(trk.Language),
+			Label:    subtitleTrackMetadataLabel(trk.Name, languageLabel, trk.Codec),
+			Language: rawLanguage,
 			Codec:    strings.TrimSpace(trk.Codec),
 			TrackID:  trk.ID,
 			EmbedIdx: i,
@@ -112,18 +119,30 @@ func mergeSubtitleTrackOptions(embedded []player.BackendTrack, sidecarLabel stri
 	return choices
 }
 
-// nativeSubtitleTrackLabel formats an embedded track's own metadata as
-// "name · LANGUAGE · CODEC". It returns "" when the engine reported nothing,
-// letting MenuLabel apply the localized fallback.
-func nativeSubtitleTrackLabel(trk player.BackendTrack) string {
+// nativeSubtitleTrackLabel formats an embedded track's localized metadata.
+// An empty label lets the menu supply a fallback.
+func nativeSubtitleTrackLabel(trk player.BackendTrack, lang i18n.Lang) string {
+	name := strings.TrimSpace(trk.Name)
+	rawLanguage := strings.TrimSpace(trk.Language)
+	languageLabel := audioLanguageDisplayName(rawLanguage, lang)
+	if languageLabel != "" && strings.EqualFold(name, rawLanguage) {
+		name = ""
+	}
+	if strings.EqualFold(languageLabel, name) {
+		languageLabel = ""
+	}
+	return subtitleTrackMetadataLabel(name, languageLabel, trk.Codec)
+}
+
+func subtitleTrackMetadataLabel(name, languageLabel, codec string) string {
 	parts := make([]string, 0, 3)
-	if name := strings.TrimSpace(trk.Name); name != "" {
+	if name = strings.TrimSpace(name); name != "" {
 		parts = append(parts, name)
 	}
-	if lang := strings.TrimSpace(trk.Language); lang != "" && !strings.EqualFold(lang, "und") {
-		parts = append(parts, strings.ToUpper(lang))
+	if languageLabel != "" {
+		parts = append(parts, languageLabel)
 	}
-	if codec := strings.TrimSpace(trk.Codec); codec != "" {
+	if codec = strings.TrimSpace(codec); codec != "" {
 		parts = append(parts, strings.ToUpper(codec))
 	}
 	return strings.Join(parts, " · ")

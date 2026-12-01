@@ -478,10 +478,9 @@ func clampFloatingSubtitleCenter(x, y float64) (float64, float64) {
 	return min(0.9, max(0.1, x)), min(0.95, max(0.1, y))
 }
 
-// floatingSubtitleDefaultCenter returns the built-in center for the current
-// playback surface (regular vs fullscreen).
-func (a *app) floatingSubtitleDefaultCenter() (float64, float64) {
-	if a.player.fullScreen {
+// floatingSubtitleDefaultCenter returns the built-in center for a playback surface.
+func floatingSubtitleDefaultCenter(fullScreen bool) (float64, float64) {
+	if fullScreen {
 		return 0.5, 0.88
 	}
 	return 0.5, 0.85
@@ -495,7 +494,7 @@ func (a *app) floatingSubtitleCenter() (float64, float64) {
 	if ex.subAdjustMode {
 		return clampFloatingSubtitleCenter(ex.subAdjustDraftX, ex.subAdjustDraftY)
 	}
-	defX, defY := a.floatingSubtitleDefaultCenter()
+	defX, defY := floatingSubtitleDefaultCenter(a.player.fullScreen)
 	x, y := a.settings.subFloatCenterX, a.settings.subFloatCenterY
 	if a.player.fullScreen {
 		x, y = a.settings.subFloatFullCenterX, a.settings.subFloatFullCenterY
@@ -582,16 +581,16 @@ func (a *app) cancelSubtitlePositionAdjust() {
 	a.playerExtra().subAdjustMode = false
 }
 
-// resetFloatingSubtitlePosition restores the built-in caption center for the
-// surface the adjustment started on and persists it.
+// resetFloatingSubtitlePosition restores the built-in center of the draft or
+// saves it for the current surface when no adjustment is in progress.
 func (a *app) resetFloatingSubtitlePosition() {
-	defX, defY := a.floatingSubtitleDefaultCenter()
 	ex := a.playerExtra()
 	if ex.subAdjustMode {
-		ex.subAdjustDraftX, ex.subAdjustDraftY = clampFloatingSubtitleCenter(defX, defY)
+		ex.subAdjustDraftX, ex.subAdjustDraftY = floatingSubtitleDefaultCenter(ex.subAdjustDraftFullScreen)
 		a.notePlayerInteraction()
 		return
 	}
+	defX, defY := floatingSubtitleDefaultCenter(a.player.fullScreen)
 	a.setFloatingSubtitleCenter(defX, defY)
 	_ = a.persistUIState()
 	a.invalidateOtherWindows()
@@ -3626,13 +3625,13 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	a.syncNativeAudioTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
 	a.reapplyNativeSubtitleTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
 
-	switch {
-	case a.player.lookback != nil:
+	if a.player.lookback != nil {
 		a.player.statusHint = a.trPlayer("回看中：") + a.player.lookback.ProgramTitle
-	case formatNativeEngineBadge(a.player.nativeSnap.ActiveEngine, a.player.nativeSnap.HardwareDecode) != "":
-		a.player.statusHint = formatNativeEngineBadge(a.player.nativeSnap.ActiveEngine, a.player.nativeSnap.HardwareDecode)
-	default:
-		a.player.statusHint = a.trPlayer("原生播放器")
+	} else {
+		a.player.statusHint = formatNativeEngineBadge(a.player.nativeSnap.ActiveEngine, a.player.nativeSnap.HardwareDecode, a.trPlayer)
+		if a.player.statusHint == "" {
+			a.player.statusHint = a.trPlayer("原生播放器")
+		}
 	}
 
 	a.subscribeNativePlayer(surf, reqID)
@@ -4851,7 +4850,7 @@ func (a *app) loadSidecarSubtitleFile(ctx context.Context, path string, reqID, s
 		}
 		a.stopPlayerSubtitles()
 		a.replacePlayerSubtitleCues(cues)
-		if a.player.subtitleMode == 0 {
+		if a.player.subtitleMode == 0 || a.player.subtitleMode == 2 {
 			a.player.subtitleMode = 1
 		}
 		// An external sidecar replaces embedded captions; keep the engine from
@@ -7311,6 +7310,18 @@ func (a *app) switchPlayerChannel(delta int, fromKeyboard bool) {
 	a.switchPlayerChannelInternal(delta, fromKeyboard, false)
 }
 
+// Calibration, subtitle position drafts and track selections belong to the old route.
+func (a *app) resetPlayerRouteControls() {
+	ex := a.playerExtra()
+	ex.fusionCalOpen = false
+	ex.fusionCalDraftMs = 0
+	ex.fusionDriftMs = 0
+	ex.subAdjustMode = false
+	a.player.audioTrackIdx = 0
+	a.player.audioTrackExplicit = false
+	a.player.subTrackIdx = 0
+}
+
 func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailover bool) {
 	if len(a.player.playlist) <= 1 {
 		return
@@ -7345,13 +7356,8 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.player.activeRoute = 0
 	a.player.lookback = nil
 	a.player.playing = true
-	ex := a.playerExtra()
-	// The calibration card and its draft belong to the channel that was open;
-	// carrying them across a switch would apply one channel's offset to another.
-	ex.fusionCalOpen = false
-	ex.fusionCalDraftMs = 0
-	ex.fusionDriftMs = 0
-	ex.seekDragging = false
+	a.resetPlayerRouteControls()
+	a.playerExtra().seekDragging = false
 	a.player.epgDiagOpen = false
 	a.setPlayerWindowTitle(playerChannelWindowTitle(a.player.channel))
 	a.player.dlnaModalOpen = false
@@ -7364,9 +7370,6 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
 	a.syncActiveRouteFusionOffset()
-	a.player.audioTrackIdx = 0
-	a.player.audioTrackExplicit = false
-	a.player.subTrackIdx = 0
 	a.resetPlaybackFallbackState()
 	a.player.connectLatencyMs = 0
 	a.player.volumePopoverOpen = false
@@ -7479,6 +7482,7 @@ func (a *app) applySubtitleMenuChange(pos time.Duration) {
 	_ = a.persistUIState()
 	a.syncSubtitleTranslator()
 	a.playerExtra().subTransError = ""
+	a.invalidateOtherWindows()
 	if a.hasImportedSubtitleCues() {
 		return
 	}
@@ -7520,7 +7524,11 @@ func (a *app) setSubtitleTranslationMode(mode string, pos time.Duration) {
 func (a *app) setSubtitleTranslationEnabled(enabled bool, pos time.Duration) {
 	a.settings.enableSubTranslation = enabled
 	if !enabled && a.player.subtitleMode == 3 {
-		a.player.subtitleMode = 2
+		if a.hasImportedSubtitleCues() {
+			a.player.subtitleMode = 1
+		} else {
+			a.player.subtitleMode = 2
+		}
 	}
 	if enabled && a.player.subtitleMode == 2 {
 		a.player.subtitleMode = 3
@@ -9845,6 +9853,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								subBtn.Menu(func(m *ui.Menu) {
 									a.player.volumePopoverOpen = false
 									ex.openMenuActive = true
+									sidecarSelected := a.hasImportedSubtitleCues() && (a.player.subtitleMode == 1 || a.player.subtitleMode == 3)
+									embeddedSelected := a.player.subtitleMode == 1 && !sidecarSelected
 									if m.Item(tr("关闭字幕")).Checked(a.player.subtitleMode == 0).Chosen() {
 										a.player.subtitleMode = 0
 										applyLiveSubtitleTrack(a.activeNativeSurface(), subtitleTrackOffID)
@@ -9854,7 +9864,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 										lang := i18n.ResolveLanguage(a.settings.language)
 										labels := subtitleTrackMenuLabels(lang, a.player.metrics.SubtitleTracks, tr("内嵌字幕"))
 										for i, label := range labels {
-											if m.Item(label).Checked(a.player.subtitleMode == 1 && a.player.subTrackIdx == i).Chosen() {
+											if m.Item(label).Checked(embeddedSelected && a.player.subTrackIdx == i).Chosen() {
 												a.player.subtitleMode = 1
 												a.player.subTrackIdx = i
 												a.stopPlayerSubtitles()
@@ -9866,10 +9876,13 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 											}
 										}
 									} else {
-										if m.Item(tr("自动内嵌字幕")).Checked(a.player.subtitleMode == 1).Chosen() {
+										if m.Item(tr("自动内嵌字幕")).Checked(embeddedSelected).Chosen() {
 											a.player.subtitleMode = 1
 											a.stopPlayerSubtitles()
 										}
+									}
+									if sidecarSelected {
+										m.Item(tr("外挂字幕")).Checked(true).Disabled(true)
 									}
 									m.Separator()
 									if m.Item(tr("内嵌显示")).Checked(!a.settings.subFloating).Chosen() {
@@ -9901,7 +9914,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 										applyLiveSubtitleTrack(a.activeNativeSurface(), subtitleTrackOffID)
 										a.startCurrentLiveSubtitleSession(pos)
 									}
-									if m.Item(tr("AI 双语翻译字幕")).Checked(a.player.subtitleMode == 3).Chosen() {
+									if m.Item(tr("AI 双语翻译字幕")).Checked(a.player.subtitleMode == 3 && !sidecarSelected).Chosen() {
 										if a.hasImportedSubtitleCues() {
 											a.stopPlayerSubtitles()
 										}
@@ -10413,28 +10426,12 @@ func subtitleTrackMenuLabels(lang i18n.Lang, tracks []player.TrackItem, fallback
 	labels := make([]string, len(tracks))
 	counts := make(map[string]int, len(tracks))
 	for i, track := range tracks {
-		rawLanguage := strings.TrimSpace(track.Language)
-		languageLabel := audioLanguageDisplayName(rawLanguage, lang)
-		title := strings.TrimSpace(track.Title)
-		if languageLabel != "" && strings.EqualFold(title, rawLanguage) {
-			title = ""
+		label := nativeSubtitleTrackLabel(player.BackendTrack{Name: track.Title, Language: track.Language, Codec: track.Codec}, lang)
+		if label == "" {
+			label = fmt.Sprintf("%s #%d", fallback, track.Index+1)
 		}
-		var parts []string
-		if title != "" {
-			parts = append(parts, title)
-		}
-		if languageLabel != "" && !strings.EqualFold(languageLabel, title) {
-			parts = append(parts, languageLabel)
-		}
-		if codec := strings.ToUpper(strings.TrimSpace(track.Codec)); codec != "" {
-			parts = append(parts, codec)
-		}
-		if len(parts) == 0 {
-			labels[i] = fmt.Sprintf("%s #%d", fallback, track.Index+1)
-		} else {
-			labels[i] = strings.Join(parts, " · ")
-		}
-		counts[labels[i]]++
+		labels[i] = label
+		counts[label]++
 	}
 	for i, label := range labels {
 		if counts[label] > 1 {
@@ -10834,6 +10831,17 @@ func (a *app) sidecarTranslationContextLines(cueIdx int) []string {
 	return out
 }
 
+func nativeSubtitleRepaintDelay(playing bool, hasNext bool, pos, nextChange time.Duration, rateIdx int) time.Duration {
+	if !playing || !hasNext || nextChange <= pos {
+		return 0
+	}
+	rate := 1.0
+	if rateIdx >= 0 && rateIdx < len(rateValues) {
+		rate = rateValues[rateIdx]
+	}
+	return max(time.Millisecond, time.Duration(float64(nextChange-pos)/rate))
+}
+
 func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, paintControls ...bool) {
 	if a.player.subtitleMode == 0 {
 		return
@@ -10869,8 +10877,8 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 			var nextChange time.Duration
 			var hasNext bool
 			cueIdx, cue, nextChange, hasNext, found = ex.nativeSubBridge.ActiveCue(a.player.subCues, ex.subCuesGen, pos, 0)
-			if hasNext && nextChange > pos {
-				c.After(nextChange - pos)
+			if wait := nativeSubtitleRepaintDelay(a.player.playing, hasNext, pos, nextChange, a.player.rateIdx); wait > 0 {
+				c.After(wait)
 			}
 		} else if active := ex.nativeSubBridge.SortedCueAt(a.player.subCues, ex.subCuesGen, pos); active != nil {
 			sidecarCue = active
@@ -11335,6 +11343,11 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 		}
 		if attached {
 			pills = append(pills, engineStr)
+		}
+		if a.hasNativePlayer() {
+			if dropped := formatDroppedFramesBadge(a.player.nativeSnap.DroppedFrames, tr); dropped != "" {
+				pills = append(pills, dropped)
+			}
 		}
 		if len(pills) > 0 {
 			pillBg := ui.Hex("#52525B")
@@ -12204,6 +12217,7 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 			row.OnClick(func() {
 				a.saveActivePlaybackProgress()
 				a.player.activeRoute = i
+				a.resetPlayerRouteControls()
 				a.syncActiveRouteFusionOffset()
 				a.player.lookback = nil
 				a.resetPlaybackFallbackState()
@@ -12215,6 +12229,7 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 				a.clearLivePlayerEPG()
 				a.player.epgSelectedDay = ""
 				a.resetPlayerEPGDateSelection()
+				a.claimMainPlayerAudio()
 				a.startPlayerPlayback()
 				if a.isLiveUI() || (hadEPG && a.hasDispatcher()) {
 					a.loadPlayerEPGAsync()

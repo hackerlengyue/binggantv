@@ -44,7 +44,7 @@ func (s *desktopMediaPowerTestSystem) OnCommand(fn func(mygo.MediaCommand, time.
 }
 
 func (s *desktopMediaPowerTestSystem) KeepAwake(reason string, display bool) func() {
-	if reason != "饼干爱看电视 视频播放" || !display {
+	if reason != desktopWakeLockReason || !display {
 		s.t.Fatalf("KeepAwake(%q, %t)", reason, display)
 	}
 	s.awake++
