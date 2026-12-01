@@ -800,6 +800,21 @@ func (a *app) hasNonLocalRecentEntry(ch model.Channel) bool {
 	return false
 }
 
+func isLocalVideoGroupTitle(group string) bool {
+	trimmed := strings.TrimSpace(group)
+	// Alternate labels can appear in saved channel records.
+	switch trimmed {
+	case "本地视频", "Local Video", "로컬 동영상", "本地視頻":
+		return true
+	}
+	for _, lang := range i18n.SupportedLanguages() {
+		if trimmed == i18n.TForLang(lang.Code, "本地视频") {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) allowsLocalFileOrigin(cfgID string, cfg *model.Config, ch model.Channel, rawURL string, isLookback bool, stalkerCmd string, launchCtx localFileLaunchContext, trustedLocal bool) bool {
 	if isLookback || stalkerCmd != "" {
 		return false
@@ -829,8 +844,10 @@ func (a *app) allowsLocalFileOrigin(cfgID string, cfg *model.Config, ch model.Ch
 	if a.isQuickPlayLocalVideoPath(localPath) {
 		return true
 	}
-	// OS file association (OnOpenFile) creates a direct local-video channel not tied to any remote config.
-	if ch != nil && strings.TrimSpace(ch[model.KeyGroupTitle]) == "本地视频" && !a.isChannelInNonLocalConfig(ch) {
+	// OS file opens and drops create standalone channels for the selected file.
+	if isLocalVideoGroupTitle(ch[model.KeyGroupTitle]) &&
+		strings.TrimSpace(rawURL) == strings.TrimSpace(ch.URL()) &&
+		len(ch.SubChannels()) == 0 && !a.isChannelInNonLocalConfig(ch) {
 		return true
 	}
 	switch launchCtx {
@@ -8607,10 +8624,17 @@ func playerBarHeight(bar ui.TitleBar, fullScreen bool) float32 {
 	return resolvedTitleBarHeight(bar)
 }
 
+type playerCaptionWindow interface {
+	Minimize()
+	IsMaximized() bool
+	ToggleMaximize()
+	Close()
+}
+
 // The hidden-titlebar API fixes native button visibility at window creation.
 // On Windows and Linux the player draws the desktop's button layout inside
 // the fading titlebar, including the Windows snap-layout hit target.
-func playerCaptionButtons(c *ui.Context, buttons []string, win *mygo.Window, tr func(string) string) {
+func playerCaptionButtons(c *ui.Context, buttons []string, win playerCaptionWindow, miniMode bool, tr func(string) string) {
 	for _, button := range buttons {
 		var label string
 		var icon *ui.SVG
@@ -8619,6 +8643,9 @@ func playerCaptionButtons(c *ui.Context, buttons []string, win *mygo.Window, tr 
 		case "minimize":
 			label, icon, action = tr("最小化"), lucide.Minus(), win.Minimize
 		case "maximize":
+			if miniMode {
+				continue
+			}
 			label, icon, action = tr("最大化"), lucide.Square(), win.ToggleMaximize
 			if win.IsMaximized() {
 				label, icon = tr("还原窗口"), lucide.Copy()
@@ -8875,6 +8902,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		})
 	}
 	c.OnShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		a.notePlayerInteraction()
 		if ex.fusionCalOpen {
 			a.cancelFusionCalibrationOverlay()
@@ -9178,7 +9208,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	a.syncDesktopPlaybackState()
 
 	ch := a.player.channel
-	chName := "未选择频道"
+	chName := tr("未选择频道")
 	if ch != nil {
 		chName = ch.Name()
 	}
@@ -10290,7 +10320,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 							buttons = mygo.Theme.WindowButtons()
 						}
 					}
-					playerCaptionButtons(c, buttons.Start, win, tr)
+					playerCaptionButtons(c, buttons.Start, win, a.player.miniMode, tr)
 					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Text(c, chName).FontSize(13.5).FontWeight(600).
 							TextColor(ui.Hex("#FFFFFF")).
@@ -10381,7 +10411,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 						toolbarEl.Height(26).Radius(13).Padding(0, 4).Gap(1).Clip().KeepFocus().
 							Background(aptvCinemaGlassFill).Border(1, aptvCinemaGlassBorder)
 					})
-					playerCaptionButtons(c, buttons.End, win, tr)
+					playerCaptionButtons(c, buttons.End, win, a.player.miniMode, tr)
 				})
 			}
 
@@ -10547,6 +10577,9 @@ func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if c.WindowActive() {
 			if win := mygo.FocusedWindow(); win != nil && !win.IsDestroyed() {
 				win.Close()
