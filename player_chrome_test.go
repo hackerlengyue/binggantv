@@ -91,6 +91,24 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	tt.SetWindowActive(false)
 	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
 	checkHidden(true)
+
+	// Keep the pointer stationary on the canvas while focus leaves and returns.
+	tt.SetWindowActive(true)
+	tt.Move(380, 240)
+	tt.SetWindowActive(false)
+	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
+	checkHidden(true)
+	tt.SetWindowActive(true)
+	checkHidden(false)
+	tt.Advance(playerControlsIdleTimeout - time.Millisecond)
+	checkHidden(false)
+	tt.Advance(time.Millisecond + playerControlsFadeDuration)
+	checkHidden(true)
+
+	a.player.controlsHidden = true
+	tt.SetWindowActive(false)
+	tt.SetWindowActive(true)
+	checkHidden(true)
 }
 
 func TestPlayerChromeDeadline(t *testing.T) {

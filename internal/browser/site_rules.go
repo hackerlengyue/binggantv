@@ -34,6 +34,11 @@ func matchesDomain(host, domain string) bool {
 	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
+func (r *siteRule) mediaHost(host string) bool {
+	host = strings.ToLower(host)
+	return slices.ContainsFunc(r.Media, func(domain string) bool { return matchesDomain(host, domain) })
+}
+
 func siteForPage(page *url.URL) (*siteRule, string) {
 	if page == nil {
 		return nil, ""

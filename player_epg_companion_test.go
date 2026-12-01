@@ -3,6 +3,9 @@ package main
 import (
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +15,84 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 )
+
+func TestEPGCivilDayBucketsIncludeOvernightProgrammes(t *testing.T) {
+	a := &app{}
+	day := time.Date(2026, time.January, 12, 0, 0, 0, 0, time.Local)
+	yesterday := day.AddDate(0, 0, -1).Format(time.DateOnly)
+	today := day.Format(time.DateOnly)
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
+		{Title: "Midnight boundary", Start: day.Add(-3 * time.Hour), Stop: day},
+		{Title: "Inferred overnight", Start: day.Add(-2 * time.Hour)},
+		{Title: "Explicit overnight", Start: day.Add(-2 * time.Hour), Stop: day.Add(time.Hour)},
+		{Title: "Morning", Start: day.Add(time.Hour)},
+	}}
+	_, _, buckets := a.cachedEPGDays(today, i18n.ResolveLanguage("简体中文"), func(s string) string { return s })
+	if !slices.Equal(buckets[yesterday], []int{0, 1, 2}) || !slices.Equal(buckets[today], []int{1, 2, 3}) {
+		t.Fatalf("unexpected daily buckets: %v", buckets)
+	}
+}
+
+func TestEPGBackfillFetchesCompleteDayAndIgnoresQueuedResultOnReturnToToday(t *testing.T) {
+	now := time.Now()
+	today := now.Format(time.DateOnly)
+	yesterday := now.AddDate(0, 0, -1).Format(time.DateOnly)
+	midnight := playerEPGDayFromKey(today)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("date") == yesterday {
+			fmt.Fprint(w, `{"epg_data":[{"start":"00:00","end":"01:00","title":"Full day"}]}`)
+			return
+		}
+		http.Error(w, "unexpected day", http.StatusBadRequest)
+	}))
+	defer origin.Close()
+	a := &app{epgMgr: epg.NewManager("", time.Hour)}
+	a.settings.enableEPG = true
+	a.settings.epgDefaultURL = origin.URL + "/diyp"
+	a.player.channel = model.Channel{model.KeyName: "News", model.KeyURL: "https://example.test/stream"}
+	queued := make(chan func(), 1)
+	a.dispatchFn = func(fn func()) { queued <- fn }
+	live := &epg.LookupResult{UsedDIYP: true, Programs: []epg.Programme{
+		{Title: "Overnight", Start: midnight.Add(-time.Hour), Stop: midnight.Add(time.Hour)},
+	}}
+	a.applyPlayerEPGLookup(a.player.epgReqID, time.Time{}, now, live)
+	_, _, buckets := a.cachedEPGDays(today, i18n.ResolveLanguage("简体中文"), func(s string) string { return s })
+	if len(buckets[yesterday]) != 1 {
+		t.Fatal("the live result must contain yesterday's partial programme")
+	}
+	takeResult := func() func() {
+		t.Helper()
+		select {
+		case fn := <-queued:
+			return fn
+		case <-time.After(5 * time.Second):
+			t.Fatal("backfill did not dispatch a result")
+			return nil
+		}
+	}
+
+	a.selectPlayerEPGDay(yesterday, today, true, true)
+	if !a.player.epgLoading {
+		t.Fatal("an overnight programme was mistaken for a full day")
+	}
+	stale := takeResult()
+	a.selectPlayerEPGDay(today, today, true, true)
+	stale()
+	if a.player.epgResult != live || a.player.epgSelectedDay != today || a.player.epgLoading {
+		t.Fatal("queued backfill result replaced the reselected live guide")
+	}
+
+	a.selectPlayerEPGDay(yesterday, today, true, true)
+	takeResult()()
+	res := a.player.epgResult
+	if len(res.Programs) != 1 || res.Programs[0].Title != "Full day" {
+		t.Fatalf("yesterday's full guide was not displayed: %+v", res)
+	}
+	a.selectPlayerEPGDay(yesterday, today, true, true)
+	if a.player.epgLoading || a.player.epgResult != res {
+		t.Fatal("reselecting the fully fetched date triggered another load")
+	}
+}
 
 func TestEPGDayPillsFitNarrowViews(t *testing.T) {
 	now := time.Date(2026, time.November, 29, 12, 0, 0, 0, time.Local)

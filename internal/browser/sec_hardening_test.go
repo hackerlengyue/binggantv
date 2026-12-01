@@ -55,12 +55,12 @@ func TestSecFix08RefererCannotBeForgedCrossOrigin(t *testing.T) {
 	const page = "https://video.example/watch"
 	streams := ParseSniffedJSON(`[
 		{"url":"https://cdn.example/live.m3u8","mime":"application/vnd.apple.mpegurl","href":"https://bank.example/account","top":true},
-		{"url":"https://cdn.example/third.m3u8","mime":"application/vnd.apple.mpegurl","href":"https://video.example/other-episode","top":true}
+		{"url":"https://video.example/third.m3u8","mime":"application/vnd.apple.mpegurl","href":"https://video.example/other-episode","top":true}
 	]`, page, "", "")
 	if len(streams) != 2 {
 		t.Fatalf("parsed %d streams, want 2: %+v", len(streams), streams)
 	}
-	if got := streams[0].Referer; got != page {
+	if got := streams[0].Referer; got != "https://video.example/" {
 		t.Errorf("forged top-frame href gave Referer %q, want the observed page %q", got, page)
 	}
 	if got := streams[1].Referer; got != "https://video.example/other-episode" {
@@ -113,7 +113,7 @@ func TestSecFix08VerifiedIframeRefererStillWorks(t *testing.T) {
 	const page = "https://video.example/watch"
 	const frame = "https://embed.example/player"
 	payload := `[
-		{"url":"https://cdn.example/frame.m3u8","mime":"application/vnd.apple.mpegurl","frame":"f1","href":"https://embed.example/player"},
+		{"url":"https://embed.example/frame.m3u8","mime":"application/vnd.apple.mpegurl","frame":"f1","href":"https://embed.example/player"},
 		{"url":"https://cdn.example/spoof.m3u8","mime":"application/vnd.apple.mpegurl","frame":"f1","href":"https://bank.example/account"},
 		{"__kankanPage":{"href":"https://video.example/watch","epoch":0,"document":"doc"},
 		 "__kankanFrameOrigins":{"f1":"https://embed.example"}}
@@ -125,7 +125,7 @@ func TestSecFix08VerifiedIframeRefererStillWorks(t *testing.T) {
 	if got := streams[0].Referer; got != frame {
 		t.Errorf("verified iframe Referer = %q, want %q", got, frame)
 	}
-	if got := streams[1].Referer; got != page {
+	if got := streams[1].Referer; got != "https://video.example/" {
 		t.Errorf("cross-origin iframe claim Referer = %q, want the observed page %q", got, page)
 	}
 

@@ -4362,6 +4362,13 @@ func channelFormInput(c *ui.Context, value *string, placeholder string, invalid 
 	return clearOnChange(lobeInput(c, value, placeholder, false, invalid), formErr).OnSubmit(submit)
 }
 
+func channelLogoFormInput(c *ui.Context, value *string, rev *uint64, placeholder string, formErr *string, submit func()) {
+	in := channelFormInput(c, value, placeholder, false, formErr, submit)
+	if in.Changed() {
+		(*rev)++
+	}
+}
+
 type addFavoriteSession struct {
 	gen   uint64
 	added map[string]bool
@@ -4441,7 +4448,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 						ui.Field(c.Key("f-ch-logo"), tr("台标链接 (tvg-logo)"), func() {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 								ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-									input("ch-logo", &a.chFormLogo, tr("https://...（可选）"), false)
+									channelLogoFormInput(c.Key("ch-logo"), &a.chFormLogo, &a.chFormLogoRev, tr("https://...（可选）"), &a.channelFormError, submit)
 								})
 								a.renderChannelLogoImportButton(c)
 							})
@@ -5333,7 +5340,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 					ui.Field(c.Key("f-edit-logo"), tr("台标链接 (tvg-logo)"), func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 							ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-								input("edit-ch-logo", &a.editChLogo, "", false)
+								channelLogoFormInput(c.Key("edit-ch-logo"), &a.editChLogo, &a.editChLogoRev, "", &a.editChError, a.saveEditedChannel)
 							})
 							a.renderEditChannelLogoImportButton(c)
 						})
@@ -5402,6 +5409,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 // channel while the picker is up can neither race it nor let it write the wrong form.
 type editChannelLogoImportScope struct {
 	gen     uint64
+	logoRev uint64
 	cfgID   string
 	origKey string
 	chName  string
@@ -5433,8 +5441,10 @@ func (a *app) renderEditChannelLogoImportButton(c *ui.Context) {
 // captureEditChannelLogoImport records the form generation, channel identity and localized
 // strings of an import, on the UI thread, before the blocking file picker starts.
 func (a *app) captureEditChannelLogoImport() editChannelLogoImportScope {
+	a.editChLogoRev++
 	return editChannelLogoImportScope{
 		gen:             a.editChannelModalGen(),
+		logoRev:         a.editChLogoRev,
 		cfgID:           a.editChCfgID,
 		origKey:         a.editChOrigKey,
 		chName:          strings.TrimSpace(a.editChName),
@@ -5490,6 +5500,9 @@ func (a *app) importEditChannelLogoFromFile(scope editChannelLogoImportScope) {
 	a.dispatch(func() {
 		if cleanup != nil {
 			defer cleanup()
+		}
+		if a.editChLogoRev != scope.logoRev {
+			return
 		}
 		if !a.sameEditChannelLogoForm(scope) {
 			a.setNotice(scope.staleNotice, true)

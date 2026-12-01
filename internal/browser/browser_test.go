@@ -310,7 +310,7 @@ func TestParseSniffedJSON(t *testing.T) {
 	if streams[0].URL != "https://cdn.example.com/live/index.m3u8" || streams[0].Kind != StreamPrimary || streams[0].Format != "hls" {
 		t.Fatalf("unexpected first stream: %+v", streams[0])
 	}
-	if streams[0].Referer != "https://www.example.com/watch?v=1" || streams[0].PageTitle != "测试页面" || streams[0].UserAgent != "Mozilla/5.0 kankan" {
+	if streams[0].Referer != "https://www.example.com/" || streams[0].PageTitle != "测试页面" || streams[0].UserAgent != "Mozilla/5.0 kankan" {
 		t.Fatalf("stream context not propagated: %+v", streams[0])
 	}
 	if streams[0].DetectedAt.IsZero() {
@@ -378,7 +378,7 @@ func TestAddressBarKeepsWindowsPathsOutOfSearch(t *testing.T) {
 
 func TestSniffedMediaRefererKeepsOnlyHTTPFields(t *testing.T) {
 	const page = "https://viewer@example.test/watch?q=movie#chapter-1"
-	const want = "https://example.test/watch?q=movie"
+	const want = "https://example.test/"
 	const stream = "https://cdn.example.test/film.mp4"
 	got := ParseSniffedJSON(`[{"url":"https://cdn.example.test/film.mp4"}]`, page, "", "")
 	if len(got) != 1 || got[0].Referer != want {
@@ -388,5 +388,32 @@ func TestSniffedMediaRefererKeepsOnlyHTTPFields(t *testing.T) {
 	c.Add(SniffedStream{URL: stream, Referer: page})
 	if items := c.List(); len(items) != 1 || items[0].Referer != want {
 		t.Fatalf("stored streams = %+v", items)
+	}
+}
+
+func TestMediaRefererPolicy(t *testing.T) {
+	const page = "https://viewer@example.test/watch/token-in-path?token=share#fragment"
+	for _, tc := range []struct{ policy, target, want string }{
+		{"", "https://example.test/film.mp4", "https://example.test/watch/token-in-path"},
+		{"", "https://cdn.example.test/film.mp4", "https://example.test/"},
+		{"unsafe-url", "https://cdn.example.test/film.mp4", "https://example.test/"},
+		{"no-referrer", "https://example.test/film.mp4", ""},
+		{"same-origin", "https://cdn.example.test/film.mp4", ""},
+		{"strict-origin-when-cross-origin", "http://cdn.example.test/film.mp4", ""},
+		{"origin", "http://cdn.example.test/film.mp4", "https://example.test/"},
+		{"origin", "https://example.test/film.mp4", "https://example.test/"},
+	} {
+		t.Run(tc.policy+"/"+tc.target, func(t *testing.T) {
+			raw := `[{"url":"` + tc.target + `","refPolicy":"` + tc.policy + `"}]`
+			streams := ParseSniffedJSON(raw, page, "", "")
+			c := NewStreamCollector()
+			if len(streams) != 1 || !c.Add(streams[0]) {
+				t.Fatalf("captures %+v", streams)
+			}
+			got, _ := c.List()[0].PlaybackContext()
+			if got != tc.want {
+				t.Fatalf("Referer = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

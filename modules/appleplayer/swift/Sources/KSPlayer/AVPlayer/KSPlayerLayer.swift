@@ -101,6 +101,7 @@ open class KSPlayerLayer: NSObject {
             // reporting into this layer and release its decoder/network/audio
             // resources instead of running on in the background.
             if oldValue !== player {
+                hasStartedPreparing = false
                 seekGeneration &+= 1
                 oldValue.delegate = nil
                 oldValue.shutdown()
@@ -142,7 +143,7 @@ open class KSPlayerLayer: NSObject {
             player.isMuted = oldValue.isMuted
             player.delegate = self
             player.contentMode = oldValue.contentMode
-            if isAutoPlay {
+            if isAutoPlay || pendingSeekTime != nil {
                 prepareToPlay()
             }
         }
@@ -191,6 +192,7 @@ open class KSPlayerLayer: NSObject {
     }
 
     open func prepareToPlay() {
+        hasStartedPreparing = true
         state = .preparing
         startTime = CACurrentMediaTime()
         bufferedCount = 0
@@ -217,6 +219,8 @@ open class KSPlayerLayer: NSObject {
 
     private var urls = [URL]()
     private var isAutoPlay: Bool
+    // Pause changes playback intent even before this engine has been opened.
+    private var hasStartedPreparing = false
     #if os(macOS)
     private var holdsSleepAssertion = false
     #endif
@@ -338,7 +342,7 @@ open class KSPlayerLayer: NSObject {
     open func play() {
         setPlaybackSleepPrevention(true)
         isAutoPlay = true
-        if state == .error || state == .initialized {
+        if state == .error || !hasStartedPreparing {
             prepareToPlay()
         }
         if player.isReadyToPlay {
@@ -384,6 +388,7 @@ open class KSPlayerLayer: NSObject {
 
     private func stop(resetPlaybackSettings: Bool) {
         KSLog("stop Player")
+        hasStartedPreparing = false
         seekGeneration &+= 1
         pendingSeekTime = nil
         timer?.invalidate()
@@ -549,6 +554,10 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         if let error {
             let fallbackType: MediaPlayerProtocol.Type? = options.disableFallbackPlayer ? nil : (options.secondPlayerTypeOverride ?? KSOptions.secondPlayerType)
             if type(of: player) != fallbackType, let secondPlayerType = fallbackType {
+                let position = player.currentPlaybackTime
+                if pendingSeekTime == nil, player.seekable, position.isFinite, position > 0 {
+                    pendingSeekTime = position
+                }
                 self.player = secondPlayerType.init(url: url, options: options)
                 return
             }

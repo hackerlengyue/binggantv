@@ -1,13 +1,191 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
+	"binggantv/internal/player"
 )
+
+type zeroDurationVODDecoder struct{ round58SplitDecoder }
+
+func (*zeroDurationVODDecoder) Duration() time.Duration { return 0 }
+
+func (d *zeroDurationVODDecoder) Seek(pos time.Duration) (time.Duration, error) {
+	d.sent = false
+	return pos, nil
+}
+
+func testVODPlayer(t *testing.T) *app {
+	t.Helper()
+	a := newTestAppWithStore(t)
+	a.player.channel = model.Channel{
+		model.KeyName:             "VOD",
+		model.KeyURL:              "https://example.test/video",
+		model.KeyMediaMode:        "vod",
+		model.KeyMediaDurationSec: "185",
+	}
+	a.player.knownDuration = a.player.channel.MediaDuration()
+	a.player.playing = true
+	a.player.loadReqID = 1
+	a.player.statusHint = ""
+	return a
+}
+
+func TestPlayerVODProgressUsesPageDurationForSaveAndResume(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		name := "relay"
+		if native {
+			name = "native"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := testVODPlayer(t)
+			var seekPosition func() time.Duration
+			if native {
+				surf := newFakeNativePlayerSurface(backendKindAppleplayer)
+				a.player.nativeSurf, a.player.nativeActive = surf, true
+				a.player.nativeSnap = player.BackendSnapshot{State: "playing", PositionSec: 33}
+				seekPosition = func() time.Duration { return time.Duration(surf.seekPos * float64(time.Second)) }
+			} else {
+				vp, err := ui.NewVideoPlayer(&zeroDurationVODDecoder{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(vp.Close)
+				vp.Seek(33 * time.Second)
+				a.player.video, a.player.videoReqID = vp, a.player.loadReqID
+				seekPosition = vp.Position
+			}
+			a.saveActivePlaybackProgress()
+			id, _ := a.currentPlaybackProgressID()
+			saved, ok := readPlaybackProgress(a.store, id, nil)
+			if !ok || saved.PositionSec != 33 || saved.DurationSec != 185 {
+				t.Fatalf("saved progress = %+v (found=%v)", saved, ok)
+			}
+			a.player.resumeSec = saved.PositionSec
+			a.player.nativeSnap.PositionSec = 0
+			if a.player.video != nil {
+				a.player.video.Seek(0)
+			}
+			ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			if got := seekPosition(); got != 33*time.Second || !a.player.appliedResume {
+				t.Fatalf("resume seek = %v, applied = %v", got, a.player.appliedResume)
+			}
+		})
+	}
+}
+
+func TestPlayerFusionAudioRecoveryKeepsVODPositionWithoutRecording(t *testing.T) {
+	for _, relayExit := range []bool{false, true} {
+		name := "decoder error"
+		if relayExit {
+			name = "FFmpeg exit"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := testVODPlayer(t)
+			a.settings.recordPlaybackProgress = false
+			a.settings.defaultPlayer = "自动 1"
+			a.player.channel[model.KeyFusionVideo] = a.player.channel.URL()
+			a.player.channel[model.KeyFusionAudio] = "https://example.test/audio"
+			vp, err := ui.NewVideoPlayer(&zeroDurationVODDecoder{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(vp.Close)
+			vp.Seek(63 * time.Second)
+			reqID := a.player.loadReqID
+			a.player.video, a.player.videoReqID = vp, reqID
+			if relayExit {
+				a.player.fusionAudioRelaySess = exitedFusionAudioRelay(t)
+				ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			} else {
+				a.failFusionAudioPlayback(reqID, "融合音轨播放失败", errors.New("decoder failed"))
+			}
+			seek := a.player.pendingSeek
+			if a.player.loadReqID == reqID || !a.player.triedEnhancedFallback || a.player.video != nil ||
+				seek == nil || seek.target != 63*time.Second || seek.duration != 185*time.Second || !seek.needsApply {
+				t.Fatalf("recovery seek = %+v, request %d -> %d, enhanced=%v", seek, reqID, a.player.loadReqID, a.player.triedEnhancedFallback)
+			}
+		})
+	}
+}
+
+func exitedFusionAudioRelay(t *testing.T) *player.Session {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX shell as the FFmpeg subprocess")
+	}
+	dir := t.TempDir()
+	tool := filepath.Join(dir, "ffmpeg")
+	exitSignal := filepath.Join(dir, "exit")
+	t.Setenv("KANKAN_TEST_AUDIO_EXIT", exitSignal)
+	// Publish one segment so startup succeeds, then wait for the test to
+	// signal the controlled process failure.
+	script := `#!/bin/sh
+for playlist; do :; done
+printf audio > seg_00000.ts
+printf '#EXTM3U\n#EXTINF:1,\nseg_00000.ts\n' > "$playlist"
+while [ ! -f "$KANKAN_TEST_AUDIO_EXIT" ]; do sleep 0.01; done
+exit 7
+`
+	if err := os.WriteFile(tool, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "audio.aac")
+	if err := os.WriteFile(input, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relay := player.NewRelayServer(false)
+	t.Cleanup(func() { _ = relay.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sess, err := relay.StartSession(ctx, player.StreamOptions{
+		URL: input, AllowLocalFile: true, ForceTransmux: true, TranscodeVideo: true, IsFinite: true, FFmpegPath: tool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exitSignal, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for sess.ExitErr() == nil {
+		select {
+		case <-ctx.Done():
+			t.Fatal("audio relay did not observe subprocess exit")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return sess
+}
+
+func TestPlayerFusionASRUsesAudioPositionAndVideoTimeBase(t *testing.T) {
+	a := testVODPlayer(t)
+	a.player.fusionAudioVideo = &ui.VideoPlayer{}
+	a.player.fusionEngine = player.NewFusionSyncEngine(nil, nil)
+	a.player.fusionEngine.SetOffsetMs(750)
+	at := 30 * time.Second
+	audio, correction := a.liveASRPlaybackOffsets(at, true)
+	if audio != 29250*time.Millisecond || correction != 750*time.Millisecond || audio+correction != at {
+		t.Fatalf("capture starts at %v with subtitle clock correction %v", audio, correction)
+	}
+	audio, correction = a.liveASRPlaybackOffsets(200*time.Millisecond, true)
+	if audio != 0 || correction != 200*time.Millisecond {
+		t.Fatalf("clamped capture = %v, correction = %v", audio, correction)
+	}
+	audio, correction = a.liveASRPlaybackOffsets(0, false)
+	if audio != 0 || correction != 0 {
+		t.Fatalf("live capture should stay at the live edge: %v, %v", audio, correction)
+	}
+	a.player.fusionAudioVideo = nil
+}
 
 func TestPlayerSniffedVODSeekableAndNotMisclassifiedAsLive(t *testing.T) {
 	t.Run("known duration shows seek slider and skips live label", func(t *testing.T) {
@@ -91,6 +269,35 @@ func TestPlayerSniffedVODSeekableAndNotMisclassifiedAsLive(t *testing.T) {
 		}
 		if nativeHLSProbeCandidate("https://cdn.example.test/vod/track.m4s") {
 			t.Fatal("expected .m4s DASH track not to be probed as live HLS")
+		}
+	})
+
+	t.Run("stable media-id keeps resume key across CDN signature rotation", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		ch1 := model.Channel{
+			model.KeyName:        "B站分P",
+			model.KeyURL:         "https://cdn.bilivideo.com/v1.m4s?deadline=100",
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: "https://cdn.bilivideo.com/v1.m4s?deadline=100",
+			model.KeyFusionAudio: "https://cdn.bilivideo.com/a1.m4s?deadline=100",
+			model.KeyMediaMode:   "vod",
+			model.KeyMediaID:     "bilibili:BV1test:9981",
+		}
+		ch2 := model.Channel{
+			model.KeyName:        "B站分P",
+			model.KeyURL:         "https://cdn.bilivideo.com/v2.m4s?deadline=999",
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: "https://cdn.bilivideo.com/v2.m4s?deadline=999",
+			model.KeyFusionAudio: "https://cdn.bilivideo.com/a2.m4s?deadline=999",
+			model.KeyMediaMode:   "vod",
+			model.KeyMediaID:     "bilibili:BV1test:9981",
+		}
+		a.player.channel = ch1
+		id1, kind1 := a.currentPlaybackProgressID()
+		a.player.channel = ch2
+		id2, kind2 := a.currentPlaybackProgressID()
+		if id1 == "" || id1 != id2 || kind1 != "network" || kind2 != "network" {
+			t.Fatalf("expected identical stable media progress ID across CDN rotation: (%q,%q) vs (%q,%q)", id1, kind1, id2, kind2)
 		}
 	})
 }

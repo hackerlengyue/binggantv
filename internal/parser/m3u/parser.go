@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -20,28 +21,29 @@ import (
 // lines. Attribute parsing itself is a hand-written scanner (see
 // parseQuotedAttrsInto) so the hot path never pays regexp bookkeeping costs.
 var knownChannelAttrKeys = map[string]struct{}{
-	model.KeyTvgID:         {},
-	model.KeyTvgName:       {},
-	model.KeyTvgLogo:       {},
-	model.KeyTvgCountry:    {},
-	model.KeyTvgLanguage:   {},
-	model.KeyTvgChno:       {},
-	model.KeyTvgShift:      {},
-	model.KeyGroupTitle:    {},
-	model.KeyCatchup:       {},
-	model.KeyCatchupSource: {},
-	model.KeyHTTPUserAgent: {},
-	model.KeyHTTPReferrer:  {},
-	model.KeyHTTPHeader:    {},
-	model.KeyHTTPProxy:     {},
-	model.KeySOCKS5Proxy:   {},
-	model.KeyIsFusion:      {},
-	model.KeyFusionVideo:   {},
-	model.KeyFusionAudio:   {},
+	model.KeyTvgID:            {},
+	model.KeyTvgName:          {},
+	model.KeyTvgLogo:          {},
+	model.KeyTvgCountry:       {},
+	model.KeyTvgLanguage:      {},
+	model.KeyTvgChno:          {},
+	model.KeyTvgShift:         {},
+	model.KeyGroupTitle:       {},
+	model.KeyCatchup:          {},
+	model.KeyCatchupSource:    {},
+	model.KeyHTTPUserAgent:    {},
+	model.KeyHTTPReferrer:     {},
+	model.KeyHTTPHeader:       {},
+	model.KeyHTTPProxy:        {},
+	model.KeySOCKS5Proxy:      {},
+	model.KeyIsFusion:         {},
+	model.KeyFusionVideo:      {},
+	model.KeyFusionAudio:      {},
 	model.KeyVideoDelay:       {},
 	model.KeyAudioDelay:       {},
 	model.KeyMediaMode:        {},
 	model.KeyMediaDurationSec: {},
+	model.KeyMediaID:          {},
 }
 
 const (
@@ -380,6 +382,7 @@ var exportAttrOrder = []string{
 	model.KeyAudioDelay,
 	model.KeyMediaMode,
 	model.KeyMediaDurationSec,
+	model.KeyMediaID,
 }
 
 // ParseBytes decodes arbitrary charset bytes and parses either M3U or TXT playlists.
@@ -607,6 +610,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 							titlePart = strings.TrimSpace(currentInfo[infoComma+1:])
 						}
 						parseChannelAttrsInto(attrScratch, attrPart)
+						importExtInfDuration(attrScratch, attrPart)
 					}
 					ch := buildM3UChannelMeta(attrScratch, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
 						pendingOptions, pendingHeaders.String(), globalUA, globalRef, globalProxy, globalSOCKS5)
@@ -932,6 +936,28 @@ func isExtInfDirective(line string) bool {
 		return true
 	}
 	return false
+}
+
+func importExtInfDuration(attrs map[string]string, header string) {
+	if _, explicit := attrs[model.KeyMediaMode]; explicit {
+		return
+	}
+	if _, explicit := attrs[model.KeyMediaDurationSec]; explicit {
+		return
+	}
+	body := strings.TrimSpace(strings.TrimPrefix(header[len("#EXTINF"):], ":"))
+	if end := strings.IndexAny(body, " \t\r\n"); end >= 0 {
+		body = body[:end]
+	}
+	if seconds, ok := positiveExtInfDuration(body); ok {
+		attrs[model.KeyMediaMode] = "vod"
+		attrs[model.KeyMediaDurationSec] = strconv.FormatFloat(seconds, 'f', -1, 64)
+	}
+}
+
+func positiveExtInfDuration(value string) (float64, bool) {
+	seconds, err := strconv.ParseFloat(value, 64)
+	return seconds, err == nil && seconds > 0 && !math.IsInf(seconds, 0)
 }
 
 func scanExtInfSeparator(text string, open bool) (comma int, openQuote bool) {
@@ -1478,7 +1504,12 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 			return
 		}
 		exported++
-		b.WriteString("#EXTINF:-1")
+		b.WriteString("#EXTINF:")
+		if seconds, ok := positiveExtInfDuration(ch[model.KeyMediaDurationSec]); ch.IsMediaVOD() && ok {
+			b.WriteString(strconv.FormatFloat(seconds, 'f', -1, 64))
+		} else {
+			b.WriteString("-1")
+		}
 		for _, k := range exportAttrOrder {
 			if val := ch[k]; val != "" {
 				b.WriteByte(' ')

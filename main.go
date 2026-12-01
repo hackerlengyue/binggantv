@@ -1281,11 +1281,12 @@ type app struct {
 	// SQLite. Cold start lists summaries only and hydrates the active config plus
 	// whatever the user actually opens (Perf #1); nil bypasses lazy loading when
 	// the app has no store.
-	channelsLoaded map[string]bool
-	selectionEpoch uint64
-	favorites      []model.Favorite
-	favoritesRev   uint64
-	favoriteKeys   map[string]bool
+	channelsLoaded    map[string]bool
+	activeChannelLoad *activeConfigChannelLoad
+	selectionEpoch    uint64
+	favorites         []model.Favorite
+	favoritesRev      uint64
+	favoriteKeys      map[string]bool
 	// favoriteLookup memoizes isChannelFavorited by (cfgID, cfgRev, favoritesRev,
 	// entryID) so a 60fps grid never re-marshals SubChannels per tile (Perf #3).
 	favoriteLookup map[favoriteLookupCacheKey]bool
@@ -1456,6 +1457,7 @@ type app struct {
 	chFormTvgID         string
 	chFormTvgName       string
 	chFormLogo          string
+	chFormLogoRev       uint64
 	chFormUA            string
 	chFormReferer       string
 	chFormHeaders       string
@@ -1630,6 +1632,7 @@ type app struct {
 	editChTvgID          string
 	editChTvgName        string
 	editChLogo           string
+	editChLogoRev        uint64
 	editChUA             string
 	editChReferer        string
 	editChHeaders        string
@@ -3774,10 +3777,6 @@ func (a *app) reloadFromStore() {
 		a.setNotice(i18n.T(a.settings.language, "读取本地数据异常：")+firstErr.Error(), true)
 	}
 	a.reconcileActiveConfig()
-	// Boot hydrates exactly the config the UI is about to render.
-	if a.activeConfigID != "" {
-		a.ensureConfigChannelsLoaded(a.activeConfigID)
-	}
 }
 
 // normalizeConfigSummary applies metadata-only defaults to a lazily listed
@@ -3853,6 +3852,101 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 	return nil
 }
 
+type configChannelLoad struct {
+	config *model.Config
+	id     string
+	rev    int64
+	memRev uint64
+}
+
+func (a *app) captureConfigChannelLoad(cfg *model.Config) configChannelLoad {
+	return configChannelLoad{config: cfg, id: cfg.ID, rev: cfg.Rev, memRev: a.configRevs[cfg.ID]}
+}
+
+func (a *app) configChannelLoadCurrent(load configChannelLoad) bool {
+	cur := a.findConfigByID(load.id)
+	return cur != nil && cur == load.config && !cur.Archive && cur.Rev == load.rev && a.configRevs[load.id] == load.memRev
+}
+
+type activeConfigChannelLoad struct {
+	target configChannelLoad
+	epoch  uint64
+	err    error
+}
+
+// loadConfigChannelsAsync loads the missing snapshots on a worker. The
+// continuation can use the requested configs only while their revisions and
+// the selection still match the request.
+func (a *app) loadConfigChannelsAsync(configs []*model.Config, done func(current bool, err error)) bool {
+	if a.store == nil || !a.hasDispatcher() {
+		return false
+	}
+	type readJob struct {
+		target configChannelLoad
+		fresh  *model.Config
+		needed bool
+		err    error
+	}
+	jobs := make([]readJob, 0, len(configs))
+	needed := false
+	for _, cfg := range configs {
+		read := !a.channelsLoaded[cfg.ID]
+		needed = needed || read
+		jobs = append(jobs, readJob{target: a.captureConfigChannelLoad(cfg), needed: read})
+	}
+	if !needed {
+		return false
+	}
+	epoch, selected := a.selectionEpoch, a.activeConfigID
+	st, ctx := a.store, a.baseContext()
+	go func() {
+		for i := range jobs {
+			job := &jobs[i]
+			if !job.needed || ctx.Err() != nil {
+				continue
+			}
+			job.fresh, job.err = st.GetConfig(job.target.id)
+			if job.err == nil {
+				if job.fresh.ID != job.target.id || job.fresh.Archive || job.fresh.Rev < job.target.rev {
+					job.err = store.ErrConfigConflict
+				} else {
+					job.fresh.NormalizeDefaults()
+				}
+			}
+		}
+		a.dispatchConfigLoad(func() {
+			if a.isShuttingDown() || ctx.Err() != nil {
+				return
+			}
+			if a.store != st || a.selectionEpoch != epoch || a.activeConfigID != selected {
+				done(false, nil)
+				return
+			}
+			for _, job := range jobs {
+				if !a.configChannelLoadCurrent(job.target) {
+					done(false, nil)
+					return
+				}
+			}
+			var firstErr error
+			for _, job := range jobs {
+				if !job.needed || a.channelsLoaded[job.target.id] {
+					continue
+				}
+				if job.err != nil {
+					if firstErr == nil {
+						firstErr = job.err
+					}
+				} else {
+					a.installConfigChannels(job.target.id, job.target.rev, job.fresh)
+				}
+			}
+			done(true, firstErr)
+		})
+	}()
+	return true
+}
+
 // ensureAllActiveConfigsLoaded hydrates every non-archived config, for features
 // that genuinely need the full corpus (aggregate search, backup export).
 func (a *app) ensureAllActiveConfigsLoaded() {
@@ -3873,19 +3967,29 @@ func (a *app) ensureAllActiveConfigsLoaded() {
 // building the merge from the remaining members would silently persist a partial
 // playlist that drops the failed member's channels (P0 #1b).
 func (a *app) ensureMergeMembersLoaded(cfg *model.Config) error {
-	if a.store == nil || cfg == nil || cfg.Type != model.ConfigTypeMerge {
+	if a.store == nil {
 		return nil
 	}
-	for _, id := range cfg.MergeSourceIDs {
-		member := a.findConfigByID(id)
-		if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
-			continue
-		}
-		if err := a.ensureConfigChannelsLoadedErr(id); err != nil {
+	for _, member := range a.mergeConfigMembers(cfg) {
+		if err := a.ensureConfigChannelsLoadedErr(member.ID); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (a *app) mergeConfigMembers(cfg *model.Config) []*model.Config {
+	if cfg == nil || cfg.Type != model.ConfigTypeMerge {
+		return nil
+	}
+	var members []*model.Config
+	for _, id := range cfg.MergeSourceIDs {
+		member := a.findConfigByID(id)
+		if member != nil && !member.Archive && member.Type != model.ConfigTypeMerge {
+			members = append(members, member)
+		}
+	}
+	return members
 }
 
 func (a *app) reloadFavoritesFromStore() error {
@@ -3939,23 +4043,16 @@ func (a *app) refreshFavoritesAsync() {
 	}()
 }
 
-// adoptActiveConfig records the active config settled by a store reconciliation
-// or a selection change and hydrates its channels immediately. A lazily listed
-// replacement keeps Channels empty until first use, so a config that becomes
-// active (for example after deleting or archiving the previous one) must be
-// hydrated here instead of rendering as an empty playlist (P1).
+// adoptActiveConfig records the active config settled by store reconciliation
+// and starts loading its channels if it was listed as a summary.
 func (a *app) adoptActiveConfig(id string) {
 	a.activeConfigID = id
-	if id != "" {
-		a.ensureConfigChannelsLoaded(id)
-	}
+	a.activeConfig()
 }
 
 func (a *app) reconcileActiveConfig() {
 	if cur := a.findConfigByID(a.activeConfigID); cur != nil && !cur.Archive {
-		// The reconciled config is about to render: hydration is a no-op when it
-		// already happened and a SQLite read when a cold start listed summaries.
-		a.ensureConfigChannelsLoaded(a.activeConfigID)
+		a.activeConfig()
 		return
 	}
 	a.activeConfigID = ""
@@ -4019,11 +4116,30 @@ func (a *app) activeConfig() *model.Config {
 		return nil
 	}
 	if a.store != nil && !a.channelsLoaded[cfg.ID] {
-		// A replacement adopted after delete/archive is hydrated on adoption, but a
-		// transient SQLite failure there must not leave the applied playlist empty
-		// forever. Retry here; ensureConfigChannelsLoadedErr only marks the config
-		// loaded on success, so a readable store heals the active config.
-		a.ensureConfigChannelsLoaded(cfg.ID)
+		if !a.hasDispatcher() {
+			a.ensureConfigChannelsLoaded(cfg.ID)
+		} else {
+			target := a.captureConfigChannelLoad(cfg)
+			epoch := a.selectionEpoch
+			load := a.activeChannelLoad
+			if load == nil || load.target != target || load.epoch != epoch {
+				load = &activeConfigChannelLoad{target: target, epoch: epoch}
+				a.activeChannelLoad = load
+				a.loadConfigChannelsAsync([]*model.Config{cfg}, func(current bool, err error) {
+					if a.activeChannelLoad != load {
+						return
+					}
+					if current && err != nil {
+						load.err = err
+					} else {
+						a.activeChannelLoad = nil
+					}
+					a.invalidateOtherWindows()
+				})
+			}
+		}
+	} else {
+		a.activeChannelLoad = nil
 	}
 	return cfg
 }
@@ -4048,11 +4164,8 @@ func (a *app) selectConfig(id string) error {
 			return err
 		}
 	}
-	// The newly active config is about to render: hydrate its channels once.
-	if id != "" {
-		a.ensureConfigChannelsLoaded(id)
-	}
 	a.selectionEpoch++
+	a.activeChannelLoad = nil
 	a.previewPaused = false
 	a.activeConfigID = id
 	a.selectedFilter = ""
@@ -4064,6 +4177,7 @@ func (a *app) selectConfig(id string) error {
 	for _, cfg := range a.configs {
 		cfg.Selected = cfg.ID == id
 	}
+	a.activeConfig()
 	// The applied playlist changed, so every other open window still paints the
 	// previous one: the split picker, the Edit Config merge checkbox list and the
 	// player's own config-bound chrome must repaint instead of serving stale rows
@@ -5408,16 +5522,11 @@ type mergeMemberRefreshOutcome struct {
 	failed    bool
 }
 
-// mergeMemberRefreshJobs collects cfg's refreshable, non-merge upstream members.
-// It hydrates the members as a convenience for direct callers; production refresh
-// paths first check ensureMergeMembersLoaded's error and abort, because snapshots
-// taken from a member that failed hydration would rebuild the merge without its
-// channels (P0 #1b).
+// mergeMemberRefreshJobs collects cfg's already hydrated, refreshable upstream members.
 func (a *app) mergeMemberRefreshJobs(cfg *model.Config) []mergeMemberRefreshJob {
 	if cfg == nil || cfg.Type != model.ConfigTypeMerge || len(cfg.MergeSourceIDs) == 0 {
 		return nil
 	}
-	_ = a.ensureMergeMembersLoaded(cfg)
 	jobs := make([]mergeMemberRefreshJob, 0, len(cfg.MergeSourceIDs))
 	seen := make(map[string]bool, len(cfg.MergeSourceIDs))
 	for _, id := range cfg.MergeSourceIDs {
@@ -5458,6 +5567,24 @@ func (a *app) setRefreshBusyMessage(message string) {
 func (a *app) refreshConfigAsync(cfg *model.Config) {
 	if !isConfigRefreshable(cfg) || a.busyMessage != "" {
 		return
+	}
+	if a.hasDispatcher() && a.store != nil {
+		targets := append([]*model.Config{cfg}, a.mergeConfigMembers(cfg)...)
+		if a.loadConfigChannelsAsync(targets, func(current bool, err error) {
+			a.setRefreshBusyMessage("")
+			if !current {
+				return
+			}
+			if err != nil {
+				a.setNoticeFor(winScopeMain, a.locText("刷新失败：读取配置失败：")+err.Error(), true)
+				return
+			}
+			// A newer SQLite snapshot can name a different set of merge members.
+			a.refreshConfigAsync(cfg)
+		}) {
+			a.setRefreshBusyMessage(a.locText("刷新中") + " · " + cfg.DisplayTitle())
+			return
+		}
 	}
 	// Lazy summaries carry no channels: hydrate the target before snapshotting so
 	// refresh reconciliation never re-issues every channel's EntryID. A failed read

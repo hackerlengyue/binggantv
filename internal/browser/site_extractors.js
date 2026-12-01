@@ -7,11 +7,14 @@ var blobSource = "";
 var endsWith = bindCall(String.prototype.endsWith);
 var startsWith = bindCall(String.prototype.startsWith);
 var stateSeen = new WeakMap();
+var stateText = "";
+var parsedState = null;
+var routeExcluded = new Set();
 var apiReads = 0;
 var maxJSONBytes = 512 * 1024;
 
 function currentBlobTimeline() {
-  return blobVideo && blobVideo.isConnected !== false && blobVideo.currentSrc === blobSource ? blobTimeline : null;
+  return blobVideo && blobVideo.isConnected !== false && blobVideo.readyState >= 1 && blobVideo.currentSrc === blobSource ? blobTimeline : null;
 }
 
 try {
@@ -24,9 +27,9 @@ try {
 function videoTimeline(video) {
   var seconds = video.duration;
   if (isFiniteNumber(seconds) && seconds > 0) {
-    return { __proto__: null, mediaMode: "vod", durationSec: seconds };
+    return { __proto__: null, mediaMode: "vod", durationSec: seconds, domTimeline: true };
   }
-  return seconds === Infinity ? { __proto__: null, mediaMode: "live" } : null;
+  return seconds === Infinity ? { __proto__: null, mediaMode: "live", domTimeline: true } : null;
 }
 
 function applyBlobTimeline(video, timeline) {
@@ -43,10 +46,9 @@ function applyBlobTimeline(video, timeline) {
   if (replaced) { return; }
   for (var i = 0; i < mediaHistory.length; i++) {
     var item = mediaHistory[i];
-    if (item.frame !== (topFrame ? "" : batchPrefix) || item.epoch !== epoch || item.durationSec || item.source === "media.hint") { continue; }
-    var info = { __proto__: null, mediaMode: timeline.mediaMode, durationSec: timeline.durationSec,
-      audioURL: item.audioURL, quality: item.quality };
-    report(item.url, item.mime, item.source, item.at, info);
+    if (item.frame !== (topFrame ? "" : batchPrefix) || item.epoch !== epoch ||
+        item.durationSec || item.source === "media.hint" || item.source === "site.chapter") { continue; }
+    report(item.url, item.mime, item.source, item.at, timeline);
   }
 }
 
@@ -74,7 +76,7 @@ function siteMediaMime(raw) {
   if (!site || typeof raw !== "string" || raw.length > MAX_URL_LEN) { return ""; }
   try {
     var u = new nativeURL(raw);
-    if (!mediaHost(u.hostname) || pathExtension(urlPath(raw)) || !u.pathname.slice(1) || playAPI(raw)) { return ""; }
+    if (routeExcluded.has(urlHref(u)) || !mediaHost(u.hostname) || pathExtension(urlPath(raw)) || !u.pathname.slice(1) || playAPI(raw)) { return ""; }
     // Only dedicated playback hosts and distinctive media paths qualify without
     // a MIME type or a player-state reference. The page/API hosts also serve HTML.
     if ((site.directHosts || []).some(d => inDomain(u.hostname, d)) ||
@@ -106,8 +108,27 @@ function mediaURL(value, allowBase64) {
   return "";
 }
 
-function trackURL(track) {
-  return mediaURL(own(track, "baseUrl") || own(track, "base_url") || own(track, "main_url") || own(track, "mainUrl"), site.id === "ixigua");
+function trackURLs(track) {
+  var urls = [];
+  var allowBase64 = site.id === "ixigua";
+  function add(value) {
+    var url = mediaURL(value, allowBase64);
+    if (url) { urls.push(url); }
+  }
+  ["baseUrl", "base_url", "main_url", "mainUrl"].forEach(key => add(own(track, key)));
+  ["backupUrl", "backup_url", "backupUrls", "backup_urls"].forEach(key => {
+    var backup = own(track, key);
+    if (!Array.isArray(backup)) { add(backup); return; }
+    for (var i = 0; i < Math.min(16, backup.length); i++) { add(own(backup, i)); }
+  });
+  return urls;
+}
+
+function excludeSiteURL(url) {
+  if (!url || routeExcluded.has(url) || routeExcluded.size >= 512) { return; }
+  routeExcluded.add(url);
+  var key = captureKey({ url: url, frame: topFrame ? "" : batchPrefix, epoch: epoch });
+  if (mediaHistory[mediaHistoryMap[key]] || emittedMedia[key]) { report(url, "", "site.suppressed"); }
 }
 
 function seconds(value) {
@@ -138,12 +159,16 @@ function extractTracks(obj, duration, emit) {
   var audios = own(obj, "audio") || own(obj, "dynamic_audio_list");
   var audio = "";
   if (Array.isArray(audios)) {
-    for (var a = 0; a < Math.min(32, audios.length) && !audio; a++) { audio = trackURL(own(audios, a)); }
+    for (var a = 0; a < Math.min(32, audios.length); a++) {
+      var candidates = trackURLs(own(audios, a));
+      audio = audio || candidates[0];
+      candidates.forEach(excludeSiteURL);
+    }
   }
   for (var v = 0; v < Math.min(32, videos.length); v++) {
     var track = own(videos, v);
     var height = seconds(own(track, "height") || own(track, "vheight"));
-    emit(trackURL(track), "video/mp4", duration, height ? height + "P" : own(track, "definition"), audio, "site.dash");
+    emit(trackURLs(track)[0], "video/mp4", duration, height ? height + "P" : own(track, "definition"), audio, "site.dash");
   }
   return true;
 }
@@ -172,26 +197,150 @@ function extractTencentLines(obj, duration, emit) {
   }
 }
 
+function identifier(value) {
+  if (isSafeInteger(value) && value > 0) { value = String(value); }
+  return typeof value === "string" && /^[a-zA-Z0-9_=-]{1,96}$/.test(value) ? value : "";
+}
+
+function routeMedia() {
+  var u = new nativeURL(frameHref()), path = urlPathname(u), query = u.searchParams;
+  var match;
+  switch (site.id) {
+  case "bilibili":
+    match = /^\/video\/(BV[\w]+|av\d+)(?:\/|$)/.exec(path);
+    return { id: match ? match[1] : "", cid: identifier(query.get("cid")) };
+  case "ixigua": match = /^\/(?:video\/)?(\d+)(?:\/|$)/.exec(path); break;
+  case "douyin": match = /^\/video\/(\d+)(?:\/|$)/.exec(path); break;
+  case "xiaohongshu": match = /^\/(?:explore|discovery\/item)\/([\w-]+)(?:\/|$)/.exec(path); break;
+  case "youku":
+    match = /^\/v_show\/id_([\w=-]+)(?:\.html|\/|$)/.exec(path);
+    return { id: match ? identifier(match[1]).replace(/=+$/, "") : "" };
+  case "tencent-video": match = /^\/x\/(?:page\/|cover\/[\w-]+\/)([\w-]+)(?:\.html|\/|$)/.exec(path); break;
+  case "mgtv": match = /^\/(?:b\/\d+\/|l\/)(\d+)(?:\.html|\/|$)/.exec(path); break;
+  }
+  return { id: match ? identifier(match[1]) : "" };
+}
+
+function objectMedia(obj) {
+  function first(keys) {
+    for (var i = 0; i < keys.length; i++) {
+      var value = identifier(own(obj, keys[i]));
+      if (value) { return value; }
+    }
+    return "";
+  }
+  switch (site.id) {
+  case "bilibili":
+    var aid = first(["aid", "avid"]);
+    return { id: first(["bvid"]) || (aid ? "av" + aid : ""), cid: first(["cid"]) };
+  case "ixigua": return { id: first(["item_id", "itemId", "group_id", "groupId"]) };
+  case "douyin": return { id: first(["aweme_id", "awemeId"]) };
+  case "xiaohongshu": return { id: first(["note_id", "noteId", "id"]) };
+  case "iqiyi": return { id: first(["tvid", "tvId"]) };
+  case "youku": return { id: first(["encodeid", "encodeId", "vid"]).replace(/=+$/, "") };
+  case "tencent-video": return { id: first(["vid"]) };
+  case "mgtv": return { id: first(["clip_id", "clipId", "videoId", "vid"]) };
+  case "cctv": return { id: first(["guid", "pid", "videoCenterId"]) };
+  }
+  return { id: "" };
+}
+
+function apiMedia(raw) {
+  var query = new nativeURL(raw).searchParams;
+  var obj = create(null);
+  ["bvid", "avid", "aid", "cid", "item_id", "group_id", "aweme_id", "tvid", "vid", "clip_id", "videoId", "guid", "pid"].forEach(key => {
+    obj[key] = query.get(key);
+  });
+  // The Youku API names the same value in the page path "vid".
+  return objectMedia(obj);
+}
+
+function siteIdentity(identity) {
+  if (!identity.id) { return ""; }
+  if (site.id === "bilibili") { return identity.cid ? "bilibili:" + identity.id + ":" + identity.cid : ""; }
+  return (site.id === "tencent-video" ? "tencent" : site.id) + ":" + identity.id;
+}
+
+function selectCurrentNote(root, id) {
+  if (!id) { return undefined; }
+  var map = own(own(root, "note"), "noteDetailMap");
+  if (map) { return own(map, id); }
+  var items = own(own(root, "data"), "items") || own(root, "items");
+  if (!Array.isArray(items)) { return undefined; }
+  for (var i = 0; i < Math.min(items.length, 128); i++) {
+    var item = own(items, i);
+    var card = own(item, "note_card") || own(item, "noteCard");
+    if ((objectMedia(card).id || objectMedia(item).id) === id) { return card || item; }
+  }
+}
+
+function playbackObject(obj) {
+  if (site.id === "bilibili") { return own(obj, "data") || own(obj, "result") || obj; }
+  if (site.id === "ixigua") {
+    var packer = own(own(own(obj, "anyVideo"), "gidInformation"), "packerData");
+    var resource = own(obj, "videoResource");
+    if (typeof resource === "string" && resource.length <= maxJSONBytes) {
+      if (resource !== stateText) {
+        parsedState = parseJSON(resource);
+        stateText = resource;
+      }
+      return parsedState;
+    }
+    return own(packer, "video") || resource || own(obj, "data") || obj;
+  }
+  return obj;
+}
+
+function compatibleMedia(route, identity) {
+  if (route.id && identity.id && route.id !== identity.id) {
+    // A Bilibili API can name a BV route by its numeric AV alias.
+    if (site.id === "ixigua" || site.id === "douyin" ||
+        site.id === "bilibili" && route.id.startsWith("av") === identity.id.startsWith("av")) { return false; }
+  }
+  return !route.cid || !identity.cid || route.cid === identity.cid;
+}
+
 // Walk a bounded portion of each response. Read data properties only, skip ad
 // branches, and emit only named playback fields on this site's media hosts.
-function extractSite(root) {
+function extractSite(root, route, requestMedia) {
   var remaining = 1600, outputs = 0;
   var visited = new WeakSet();
-  function emit(raw, mime, duration, quality, audio, source) {
-    var url = mediaURL(raw, site.id === "ixigua");
-    if (!url || outputs >= 64) { return; }
+  var chapters = [];
+  var hasManifest = false;
+  var data = own(root, "data") || root;
+  var related = site.id === "mgtv" ? own(data, "info") : own(data, "video");
+  var dataMedia = objectMedia(related);
+  if (!compatibleMedia(route, requestMedia) || !compatibleMedia(route, dataMedia)) { return 0; }
+  var rootMedia = {
+    id: requestMedia.id || dataMedia.id || route.id,
+    cid: requestMedia.cid || dataMedia.cid || route.cid
+  };
+  if (site.id === "bilibili" && route.id.startsWith("BV") && rootMedia.id.startsWith("av")) { rootMedia.id = route.id; }
+  function publish(url, mime, duration, quality, audio, source, mediaID) {
+    if (routeExcluded.has(url) || outputs >= 64) { return; }
     outputs++;
-    var timeline = currentBlobTimeline();
-    duration = duration || (timeline && timeline.durationSec);
     if (typeof quality !== "string" || quality.length > 32) { quality = undefined; }
-    report(url, mime, source || "site.playurl", undefined, {
-      __proto__: null, durationSec: duration, mediaMode: duration ? "vod" : undefined,
-      audioURL: audio || undefined, quality: quality || undefined
+    report(url, mime, source, undefined, {
+      __proto__: null, durationSec: duration, mediaMode: duration || source === "site.chapter" ? "vod" : undefined,
+      audioURL: audio || undefined, quality: quality || undefined, mediaID: mediaID
     });
   }
-  function walk(obj, depth, parent, inherited) {
+  function walk(obj, depth, parent, inherited, identity, suppressed) {
     if (!obj || typeof obj !== "object" || depth > 14 || remaining <= 0 || outputs >= 64 || visited.has(obj)) { return; }
     visited.add(obj);
+    suppressed = suppressed || (site.adFlags || []).some(key => own(obj, key) === true || own(obj, key) === 1);
+    var local = site.id === "xiaohongshu" ? { id: "" } : objectMedia(obj);
+    if (!suppressed && !compatibleMedia(route, local)) { return; }
+    identity = { id: local.id || identity.id, cid: local.cid || identity.cid };
+    if (site.id === "bilibili" && route.id.startsWith("BV") && identity.id.startsWith("av")) { identity.id = route.id; }
+    var mediaID = siteIdentity(identity);
+    function emit(raw, mime, duration, quality, audio, source) {
+      var url = mediaURL(raw, site.id === "ixigua");
+      if (!url) { return; }
+      if (suppressed) { excludeSiteURL(url); return; }
+      if (site.id === "cctv" && (mime === "application/vnd.apple.mpegurl" || pathExtension(urlPath(url)) === ".m3u8")) { hasManifest = true; }
+      publish(url, mime, duration, quality, audio, source || "site.playurl", mediaID);
+    }
     var duration = playbackDuration(obj, inherited);
     var dash = (site.id === "bilibili" || site.id === "ixigua") && extractTracks(obj, duration, emit);
     if (site.id === "bilibili" && own(obj, "base_url")) { extractLiveLines(obj, duration, emit); }
@@ -203,7 +352,18 @@ function extractSite(root) {
           (key === "video" && dash)) { continue; }
       var val = own(obj, key);
       if (val && typeof val === "object") {
-        walk(val, depth + 1, Array.isArray(obj) ? parent : key, duration);
+        if (site.id === "cctv" && /^chapters\d*$/i.test(key) && Array.isArray(val)) {
+          for (var c = 0; c < val.length && c < 64 && chapters.length < 64; c++) {
+            var chapter = own(val, c), chapterURL = mediaURL(own(chapter, "url"), false);
+            if (chapterURL) {
+              var index = c + 1;
+              chapters.push([chapterURL, "video/mp4", playbackDuration(chapter, 0), "#" + index,
+                "", "site.chapter", mediaID ? mediaID + ":chapter:" + index : ""]);
+            }
+          }
+        } else {
+          walk(val, depth + 1, Array.isArray(obj) ? parent : key, duration, identity, suppressed);
+        }
       } else if (typeof val === "string") {
         var field = Array.isArray(obj) ? parent : key;
         if (/^(hls_url|hls[1-6]?|m3u8_?url|m3u8|m3u|hls_pull_url|hls_pull_url_map)$/i.test(field) || parent === "hls_pull_url_map") {
@@ -213,39 +373,55 @@ function extractSite(root) {
                    (field === "url" && /^(durl|chapters\d*|stream|streams|video|data)$/i.test(parent))) {
           emit(val, parent === "flv_pull_url" ? "video/x-flv" : "video/mp4", duration, own(obj, "qualityType"));
         } else if ((field === "vinfo" || field === "videoResource") && val.length <= maxJSONBytes && val[0] === "{") {
-          try { walk(parseJSON(val), depth + 1, field, duration); } catch (e) {}
+          try { walk(parseJSON(val), depth + 1, field, duration, identity, suppressed); } catch (e) {}
         }
       }
     }
   }
-  walk(root, 0, "", 0);
+  var programDuration = site.id === "cctv" ? playbackDuration(related, 0) : 0;
+  walk(root, 0, "", programDuration, rootMedia, false);
+  if (!hasManifest) { chapters.forEach(args => publish.apply(null, args)); }
   return outputs;
 }
 
 function scanSiteState(force) {
   if (!site || !site.globals) { return; }
+  var route = routeMedia();
   for (var i = 0; i < site.globals.length; i++) {
-    var obj = own(pageWindow, site.globals[i]);
-    if (site.id === "xiaohongshu") {
-      var id = urlPathname(new nativeURL(frameHref())).split("/").filter(Boolean).pop();
-      var notes = own(own(obj, "note"), "noteDetailMap");
-      if (notes && id) { obj = own(notes, id); }
-    }
-    if (!obj || typeof obj !== "object") { continue; }
-    // A retained global from the previous SPA route must never be relabelled.
-    var previous = stateSeen.get(obj);
-    if (previous !== undefined && (!force || previous !== epoch)) { continue; }
-    try { if (extractSite(obj)) { stateSeen.set(obj, epoch); } } catch (e) {}
+    try {
+      var root = own(pageWindow, site.globals[i]);
+      var obj = site.id === "xiaohongshu" ? selectCurrentNote(root, route.id) : playbackObject(root);
+      if (!obj || typeof obj !== "object") { continue; }
+      // Track the playback payload so a reused state container can publish a
+      // replacement without recycling the previous route's streams.
+      var payload = own(obj, "dash") || own(obj, "durl") || own(obj, "dynamic_video") || obj;
+      if (typeof payload !== "object") { payload = obj; }
+      var previous = stateSeen.get(payload);
+      if (previous && (previous.epoch !== epoch || previous.emitted && !force)) { continue; }
+      var identity = objectMedia(obj);
+      if (site.id === "xiaohongshu") { identity.id = route.id; }
+      if (!compatibleMedia(route, identity)) { continue; }
+      stateSeen.set(payload, { epoch: epoch, emitted: extractSite(obj, route, identity) > 0 });
+    } catch (e) {}
   }
+}
+
+function extractResponse(body, raw) {
+  var route = routeMedia();
+  if (site.id === "xiaohongshu") {
+    extractSite(selectCurrentNote(body, route.id), route, { id: route.id });
+    return;
+  }
+  extractSite(body, route, apiMedia(raw));
 }
 
 function inspectXHR(xhr, raw) {
   if (!playAPI(raw)) { return; }
   if (Number(xhr.getResponseHeader("content-length")) > maxJSONBytes) { return; }
-  if (xhr.responseType === "json") { extractSite(xhr.response); return; }
+  if (xhr.responseType === "json") { extractResponse(xhr.response, raw); return; }
   if (xhr.responseType && xhr.responseType !== "text") { return; }
   var body = xhr.responseText;
-  if (typeof body === "string" && body.length <= maxJSONBytes) { extractSite(parseJSON(body)); }
+  if (typeof body === "string" && body.length <= maxJSONBytes) { extractResponse(parseJSON(body), raw); }
 }
 
 async function inspectFetch(response, raw, generation) {
@@ -271,7 +447,7 @@ async function inspectFetch(response, raw, generation) {
       if (size > maxJSONBytes) { reader.cancel().catch(function () {}); return; }
       text += decoder.decode(part.value, { stream: true });
     }
-    extractSite(parseJSON(text + decoder.decode()));
+    extractResponse(parseJSON(text + decoder.decode()), raw);
   } catch (e) {} finally {
     if (timeout !== undefined) { clearTimeout(timeout); }
     if (reader) { apiReads--; try { reader.releaseLock(); } catch (e) {} }

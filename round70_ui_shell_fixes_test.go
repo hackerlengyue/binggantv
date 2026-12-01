@@ -173,11 +173,13 @@ func TestRound70DiskBackedRefreshOnlyInvalidatesTargetProbes(t *testing.T) {
 		t.Fatal("expected persisted target config with automatic preview refresh disabled")
 	}
 	a.refreshLocalConfigAssets(cfg)
-	select {
-	case finish := <-dispatch:
-		finish()
-	case <-time.After(5 * time.Second):
-		t.Fatal("disk-backed refresh did not publish to the dispatcher")
+	for _, step := range []string{"config load", "probe invalidation"} {
+		select {
+		case finish := <-dispatch:
+			finish()
+		case <-time.After(5 * time.Second):
+			t.Fatalf("disk-backed refresh did not publish %s to the dispatcher", step)
+		}
 	}
 
 	target, other := keys[0], keys[1]

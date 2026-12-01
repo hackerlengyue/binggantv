@@ -3264,6 +3264,16 @@ type latencyProbeJob struct {
 
 // RequestLatency measures stream connect/response latency asynchronously (ms) for showDelay badges.
 func (m *Manager) RequestLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, onDone func(LatencyEntry)) {
+	m.requestLatency(parentCtx, client, key, streamURL, ua, headers, false, onDone)
+}
+
+// RefreshLatency requests a new measurement even while a cached result is fresh.
+// A probe already running for the same key still owns the measurement.
+func (m *Manager) RefreshLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, onDone func(LatencyEntry)) {
+	m.requestLatency(parentCtx, client, key, streamURL, ua, headers, true, onDone)
+}
+
+func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, force bool, onDone func(LatencyEntry)) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -3274,12 +3284,14 @@ func (m *Manager) RequestLatency(parentCtx context.Context, client *http.Client,
 		return
 	}
 	m.mu.Lock()
-	if e, ok := m.getLatencyLocked(key); ok {
-		m.mu.Unlock()
-		if onDone != nil {
-			onDone(e)
+	if !force {
+		if e, ok := m.getLatencyLocked(key); ok {
+			m.mu.Unlock()
+			if onDone != nil {
+				onDone(e)
+			}
+			return
 		}
-		return
 	}
 	if m.latInFlight == nil {
 		m.latInFlight = make(map[string]*latencyProbeJob)

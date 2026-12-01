@@ -532,9 +532,13 @@ func TestExportParseRoundTripMediaMetadata(t *testing.T) {
 		model.KeyURL:              "https://example.com/vod/video.m4s",
 		model.KeyMediaMode:        "vod",
 		model.KeyMediaDurationSec: "312.5",
+		model.KeyMediaID:          "bilibili:BV123:42",
 	}
 	ch.EnsureKey()
 	exported := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{ch}})
+	if !strings.Contains(exported, "#EXTINF:312.5 ") {
+		t.Fatalf("exported VOD without standard duration: %s", exported)
+	}
 	parsed, err := ParseString(exported)
 	if err != nil {
 		t.Fatalf("ParseString exported: %v", err)
@@ -543,7 +547,43 @@ func TestExportParseRoundTripMediaMetadata(t *testing.T) {
 		t.Fatalf("got %d channels, want 1", len(parsed.Channels))
 	}
 	got := parsed.Channels[0]
-	if !got.IsMediaVOD() || got.MediaDuration() != 312500*1e6 {
+	if !got.IsMediaVOD() || got.MediaDuration() != 312500*1e6 || got.MediaID() != ch.MediaID() {
 		t.Fatalf("round-trip media metadata lost: mode=%q dur=%q (%v)", got[model.KeyMediaMode], got[model.KeyMediaDurationSec], got.MediaDuration())
+	}
+}
+
+func TestImportStandardExtInfDuration(t *testing.T) {
+	cases := []struct {
+		header, mode, duration, exported string
+	}{
+		{`#EXTINF:45.25 tvg-id="clip"`, "vod", "45.25", "45.25"},
+		{`#EXTINF 60`, "vod", "60", "60"},
+		{`#EXTINF:30 media-mode="live"`, "live", "", "-1"},
+		{`#EXTINF:30 media-mode="vod"`, "vod", "", "-1"},
+		{`#EXTINF:30 media-mode="vod" media-duration-sec="12.5"`, "vod", "12.5", "12.5"},
+		{`#EXTINF:30 media-duration-sec="13"`, "", "13", "-1"},
+		{`#EXTINF:0`, "", "", "-1"},
+		{`#EXTINF:-1`, "", "", "-1"},
+		{`#EXTINF:NaN`, "", "", "-1"},
+		{`#EXTINF:+Inf`, "", "", "-1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.header, func(t *testing.T) {
+			parsed, err := ParseString("#EXTM3U\n" + tc.header + ",Film\nhttps://example.com/media.mp4\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(parsed.Channels) != 1 {
+				t.Fatalf("parsed %+v", parsed.Channels)
+			}
+			ch := parsed.Channels[0]
+			if ch[model.KeyMediaMode] != tc.mode || ch[model.KeyMediaDurationSec] != tc.duration {
+				t.Fatalf("parsed %+v, want mode %q and duration %q", ch, tc.mode, tc.duration)
+			}
+			line := strings.SplitN(ExportM3U(parsed), "\n", 3)[1]
+			if duration := strings.SplitN(strings.TrimPrefix(line, "#EXTINF:"), " ", 2)[0]; duration != tc.exported {
+				t.Fatalf("exported %q, want %s", line, tc.exported)
+			}
+		})
 	}
 }

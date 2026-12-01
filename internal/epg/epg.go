@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math"
 	"net/http"
@@ -307,6 +308,25 @@ func addCivilDays(day time.Time, days int) time.Time {
 	return start
 }
 
+// ProgrammeCivilDays yields the local dates touched by [start, stop).
+// A programme with no usable stop belongs to its start date only.
+func ProgrammeCivilDays(start, stop time.Time, loc *time.Location) iter.Seq[time.Time] {
+	return func(yield func(time.Time) bool) {
+		if start.IsZero() {
+			return
+		}
+		day := civilDayStart(start.In(loc), loc)
+		if !yield(day) || !stop.After(start) {
+			return
+		}
+		for day = addCivilDays(day, 1); day.Before(stop); day = addCivilDays(day, 1) {
+			if !yield(day) {
+				return
+			}
+		}
+	}
+}
+
 func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now time.Time, day lookupDay) LookupResult {
 	result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
 	today := civilDayStart(now, now.Location())
@@ -482,12 +502,12 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 		return nil, errMissingDIYPChannelName
 	}
 	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
-	threshold := now.Add(-shift)
-	last := threshold
+	requestedDay := civilDayStart(now, now.Location())
 	if day.explicit {
-		threshold = day.date.Add(-shift)
-		last = addCivilDays(day.date, 1).Add(-shift).Add(-time.Nanosecond)
+		requestedDay = day.date
 	}
+	threshold := requestedDay.Add(-shift)
+	last := addCivilDays(requestedDay, 1).Add(-shift).Add(-time.Nanosecond)
 	firstDate := civilDayStart(threshold, threshold.Location())
 	lastDate := civilDayStart(last, last.Location())
 	gen := m.currentCacheGen()

@@ -119,7 +119,6 @@ type playerExtraState struct {
 	catchupEndedVP             *ui.VideoPlayer
 	chrome                     playerChromeState
 	lastPointerWasInside       bool
-	lastPointerOver            bool
 	lastPointerX, lastPointerY float32
 	keyWasDown                 bool
 	shortExitTimeout           bool
@@ -231,6 +230,10 @@ type playerExtraState struct {
 	// subtitle context and the desktop Now Playing card read the live one, so
 	// browsing a past day never blanks the current programme.
 	liveEPGResult *epg.LookupResult
+	epgLiveDay    string
+	// The displayed result of a date-specific lookup covers only this day,
+	// even when it includes fragments of programmes from neighbouring days.
+	epgFetchedDay string
 	// epgSelectedDate pins a past civil day requested from a DIYP guide (zero =
 	// today / the normal live lookup). DIYP returns one day per request, so the
 	// drawer's backfill calendar must remember which day is loaded.
@@ -1339,6 +1342,8 @@ func (a *app) clearLivePlayerEPG() {
 	a.player.epgResult = nil
 	ex := a.playerExtra()
 	ex.liveEPGResult = nil
+	ex.epgLiveDay = ""
+	ex.epgFetchedDay = ""
 	ex.epgCacheResult = nil
 	ex.epgDays = nil
 	ex.epgEffStops = nil
@@ -1970,6 +1975,14 @@ func (a *app) currentPlaybackProgressID() (id, kind string) {
 	hdrID := ""
 	if activeCh != nil {
 		hdrID = source.SnapshotChannelWithSource(activeCh, cfg).RequestHeaderIdentity()
+		if !a.player.isLocalFile {
+			if mediaID := activeCh.MediaID(); mediaID != "" {
+				if hdrID != "" {
+					return "media:" + mediaID + "\x00" + hdrID, "network"
+				}
+				return "media:" + mediaID, "network"
+			}
+		}
 	}
 	if fusion := activeCh.FusionIdentity(); fusion != "" {
 		if a.player.isLocalFile {
@@ -2173,13 +2186,7 @@ func (a *app) captureActivePlaybackProgress(periodic bool) {
 		return
 	}
 	pos := a.currentPlayerPosition()
-	var dur time.Duration
-	if attached {
-		dur = a.activePlayerDuration()
-	}
-	if dur <= 0 && seek != nil {
-		dur = seek.duration
-	}
+	dur := a.effectivePlayerDuration()
 	id, kind := a.currentPlaybackProgressID()
 	if id == "" {
 		return
@@ -2943,6 +2950,19 @@ func checkFusionAudioRelay(ctx context.Context, localURL string) error {
 }
 
 func (a *app) failFusionAudioPlayback(reqID uint64, message string, err error) {
+	if a.player.loadReqID != reqID || a.player.failoverHandled {
+		return
+	}
+	// Keep the video timeline available to the restart even with progress
+	// recording disabled, or when a previous retry is still seeking.
+	if a.isCurrentMediaFinite(0) {
+		pos, dur := a.currentPlayerPosition(), a.effectivePlayerDuration()
+		a.player.knownDuration = dur
+		if pos > 0 {
+			a.queuePlayerSeek(pos)
+			a.player.pendingSeek.duration = dur
+		}
+	}
 	a.closeActiveVideosAndRelays()
 	a.player.loading = false
 	a.player.loadErr = a.trPlayer(message) + "：" + err.Error()
@@ -4749,12 +4769,13 @@ func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[s
 	}
 
 	finite := a.isCurrentMediaFinite(0)
+	audioStart, captionOffset := a.liveASRPlaybackOffsets(startOffset, finite)
 
 	sess := subtitle.NewLiveASRSession(subtitle.LiveASRConfig{
 		ModelID:            modelID,
 		StreamURL:          streamURL,
 		IsFinite:           finite,
-		StartOffset:        startOffset,
+		StartOffset:        audioStart,
 		UserAgent:          ua,
 		Headers:            hdrs,
 		ProxyURL:           proxyURL,
@@ -4770,6 +4791,12 @@ func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[s
 			a.handleLiveTranslationError(reqID, subGen, err)
 		},
 	}, func(line subtitle.LiveSubtitleLine) {
+		// ASR reports positions relative to its input. Captions are displayed
+		// against the video playhead, even when the two streams are offset.
+		if line.MediaEnd > 0 {
+			line.MediaStart += captionOffset
+			line.MediaEnd += captionOffset
+		}
 		a.dispatchTo(winScopePlayer, func() {
 			if a.player.loadReqID != reqID || a.player.subGen != subGen {
 				return
@@ -4913,10 +4940,7 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 	sources := a.buildPlayerEPGSources(ch, forceRefresh)
 	a.playerExtra().epgSourcesDIYPAvailable = playerEPGSourcesIncludeDIYP(sources)
 	if len(sources) == 0 {
-		a.player.epgResult = &epg.LookupResult{}
-		if date.IsZero() {
-			a.playerExtra().liveEPGResult = a.player.epgResult
-		}
+		a.applyPlayerEPGLookup(reqID, date, time.Now(), &epg.LookupResult{})
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.baseContext(), 20*time.Second)
@@ -4951,25 +4975,29 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 			res = a.epgMgr.LookupForDate(ctx, nil, ch, sources, now, date)
 		}
 		a.dispatchTo(winScopePlayer, func() {
-			if a.player.epgReqID != reqID {
-				return
-			}
-			a.player.epgLoading = false
-			a.player.epgCancel = nil
-			a.player.epgResult = &res
-			if date.IsZero() {
-				a.playerExtra().liveEPGResult = &res
-			}
-			// DIYP serves one civil day per request, and an empty backfill day
-			// reports UsedDIYP=false. Keep the route's DIYP evidence sticky so a
-			// past day with no programmes cannot hide the seven-day date strip
-			// (and its way back to Today). Only a channel/route change clears it.
-			if res.UsedDIYP {
-				a.playerExtra().epgRouteUsedDIYP = true
-			}
-			a.syncDesktopNowPlaying()
+			a.applyPlayerEPGLookup(reqID, date, now, &res)
 		})
 	}()
+}
+
+func (a *app) applyPlayerEPGLookup(reqID uint64, date, now time.Time, res *epg.LookupResult) {
+	if a.player.epgReqID != reqID {
+		return
+	}
+	a.player.epgLoading = false
+	a.player.epgCancel = nil
+	a.player.epgResult = res
+	ex := a.playerExtra()
+	ex.epgFetchedDay = ""
+	if date.IsZero() {
+		ex.liveEPGResult = res
+		ex.epgLiveDay = now.Local().Format(time.DateOnly)
+	} else {
+		ex.epgFetchedDay = date.Format(time.DateOnly)
+	}
+	// Keep the calendar accessible even if the next DIYP day is empty.
+	ex.epgRouteUsedDIYP = ex.epgRouteUsedDIYP || res.UsedDIYP
+	a.syncDesktopNowPlaying()
 }
 
 // buildPlayerEPGSources resolves the active channel's EPG sources exactly as a
@@ -7349,6 +7377,25 @@ func (a *app) queuePlayerSeek(pos time.Duration) {
 	a.player.appliedResume = true
 }
 
+func (a *app) fusionAudioPosition(videoPos time.Duration) time.Duration {
+	if engine := a.player.fusionEngine; engine != nil {
+		return engine.TargetAudioPosition(videoPos)
+	}
+	offsetMs := a.player.audioOffsetM
+	if a.settings.homePodMode {
+		offsetMs -= player.HomePodAudioDelayCompensationMs
+	}
+	return max(0, videoPos-time.Duration(offsetMs)*time.Millisecond)
+}
+
+func (a *app) liveASRPlaybackOffsets(videoPos time.Duration, finite bool) (audioStart, captionOffset time.Duration) {
+	audioStart = videoPos
+	if finite && a.player.fusionAudioVideo != nil {
+		audioStart = a.fusionAudioPosition(videoPos)
+	}
+	return audioStart, videoPos - audioStart
+}
+
 func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 	if dur > 0 {
 		seek.duration = dur
@@ -7362,21 +7409,15 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		a.player.seekPos = 0
 	}
 	if a.hasCurrentAttachedVideo() {
+		// The system decoder may ignore a seek until its item is ready.
+		if !a.player.video.Ready() {
+			return
+		}
 		seek.from = a.player.video.Position()
 		a.player.videoStartPos = seek.target
 		a.player.video.Seek(seek.target)
 		if a.player.fusionAudioVideo != nil {
-			var audioTarget time.Duration
-			if engine := a.player.fusionEngine; engine != nil {
-				audioTarget = engine.TargetAudioPosition(seek.target)
-			} else {
-				offsetMs := a.player.audioOffsetM
-				if a.settings.homePodMode {
-					offsetMs -= player.HomePodAudioDelayCompensationMs
-				}
-				audioTarget = max(0, seek.target-time.Duration(offsetMs)*time.Millisecond)
-			}
-			a.player.fusionAudioVideo.Seek(audioTarget)
+			a.player.fusionAudioVideo.Seek(a.fusionAudioPosition(seek.target))
 		}
 		seek.needsApply = false
 	} else if surf := a.activeNativeSurface(); surf != nil {
@@ -7401,6 +7442,20 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 
 func (a *app) seekPlayerTo(pos, dur time.Duration) {
 	a.seekPlayer(pos, dur, true)
+}
+
+func (a *app) resumeSavedPlayback(pos, dur time.Duration, ready bool) time.Duration {
+	if a.player.appliedResume || a.player.resumeSec <= 2 || !ready {
+		return pos
+	}
+	if a.player.resumeSec >= dur.Seconds()-5 {
+		a.player.appliedResume = true
+		return pos
+	}
+	resumePos := time.Duration(a.player.resumeSec * float64(time.Second))
+	a.seekPlayerTo(resumePos, dur)
+	a.player.statusHint = a.trPlayer("已从上次位置继续播放 (") + formatMediaDuration(resumePos) + ")"
+	return resumePos
 }
 
 func (a *app) seekPlayer(pos, dur time.Duration, local bool) {
@@ -8073,16 +8128,8 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 	if a.isCurrentDLNAReceivedMedia() {
 		a.reportDLNAReceivedPosition(pos, a.effectivePlayerDuration())
 	}
-	if liveDur > 0 {
-		if !a.player.appliedResume && a.player.resumeSec > 2 && a.activePlayerReady() {
-			if a.player.resumeSec < liveDur.Seconds()-5 {
-				resumePos := time.Duration(a.player.resumeSec * float64(time.Second))
-				a.seekPlayerTo(resumePos, liveDur)
-				a.player.statusHint = a.trPlayer("已从上次位置继续播放 (") + formatMediaDuration(resumePos) + ")"
-			} else {
-				a.player.appliedResume = true
-			}
-		}
+	if dur := a.effectivePlayerDuration(); dur > 0 {
+		pos = a.resumeSavedPlayback(pos, dur, a.activePlayerReady())
 		if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && a.player.subSession != nil && a.player.subASRCancel != nil && !a.player.subSessionFinite {
 			if a.player.playing {
 				a.startCurrentLiveSubtitleSession(pos)
@@ -8200,8 +8247,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	active := c.WindowActive()
 	pointerInside := over && active
 	pointerWasInside := ex.lastPointerWasInside
-	pointerMoved := pointerInside && (!ex.lastPointerOver || px != ex.lastPointerX || py != ex.lastPointerY)
-	ex.lastPointerOver = over
+	pointerMoved := pointerInside && (!pointerWasInside || px != ex.lastPointerX || py != ex.lastPointerY)
 	ex.lastPointerWasInside = pointerInside
 	ex.lastPointerX, ex.lastPointerY = px, py
 	if pointerInside {
@@ -8532,6 +8578,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		if audio := a.player.fusionAudioVideo; audio != nil {
 			audioErr = audio.Err()
 		}
+		if audioErr == nil {
+			audioErr = a.player.fusionAudioRelaySess.ExitErr()
+		}
 		vErr, exitErr := vp.Err(), a.player.relaySess.ExitErr()
 		liveEnded := vp.Ended() && a.player.lookback == nil && !a.player.isLocalFile &&
 			a.player.relaySess != nil &&
@@ -8607,6 +8656,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				if liveDur > 0 {
 					a.player.knownDuration = liveDur
 				}
+				if seek := a.player.pendingSeek; seek != nil && seek.needsApply && vp.Ready() {
+					a.applyPlayerSeek(seek, a.effectivePlayerDuration())
+					pos = a.currentPlayerPosition()
+				}
 				// Live playback stall watchdog: if a live stream stops advancing
 				// mid-playback (e.g. upstream hiccup or dropped CDN connection),
 				// automatically reconnect instead of staying frozen indefinitely.
@@ -8642,16 +8695,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 					driftMs, _ := a.player.fusionEngine.Step()
 					ex.fusionDriftMs = int(math.Round(driftMs))
 				}
-				if liveDur > 0 {
-					if !a.player.appliedResume && a.player.resumeSec > 2 && vp.Ready() {
-						if a.player.resumeSec < liveDur.Seconds()-5 {
-							pos = time.Duration(a.player.resumeSec * float64(time.Second))
-							a.seekPlayerTo(pos, liveDur)
-							a.player.statusHint = a.trPlayer("已从上次位置继续播放 (") + formatMediaDuration(pos) + ")"
-						} else {
-							a.player.appliedResume = true
-						}
-					}
+				if dur := a.effectivePlayerDuration(); dur > 0 {
+					pos = a.resumeSavedPlayback(pos, dur, vp.Ready())
 					if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && a.player.subSession != nil && a.player.subASRCancel != nil && !a.player.subSessionFinite {
 						if a.player.playing {
 							a.startCurrentLiveSubtitleSession(pos)
@@ -11016,25 +11061,6 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 		return ex.epgDays, ex.epgEffStops, ex.epgDayBuckets
 	}
 
-	dayList := make([]epgDayMeta, 0, 8)
-	seenDays := make(map[string]bool, 8)
-	for _, prog := range res.Programs {
-		if prog.Start.IsZero() {
-			continue
-		}
-		loc := prog.Start.Local()
-		dk := loc.Format("2006-01-02")
-		if seenDays[dk] {
-			continue
-		}
-		seenDays[dk] = true
-		wd := formatAPTVEPGWeekday(loc.Weekday(), tr)
-		if dk == todayKey {
-			wd = tr("今日")
-		}
-		dayList = append(dayList, epgDayMeta{key: dk, dayNum: loc.Format("02"), weekday: wd})
-	}
-
 	progs := res.Programs
 	effStops := make([]time.Time, len(progs))
 	var curGroupStart, nextGroupStart time.Time
@@ -11053,15 +11079,25 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 
 	// Bucket programme indices by local day once per guide so the render pass
 	// never formats every programme's date merely to filter the selected day.
-	buckets := make(map[string][]int, len(dayList))
+	dayList := make([]epgDayMeta, 0, 8)
+	buckets := make(map[string][]int, 8)
 	var undated []int
 	for i, prog := range progs {
 		if prog.Start.IsZero() {
 			undated = append(undated, i)
 			continue
 		}
-		dk := prog.Start.Local().Format("2006-01-02")
-		buckets[dk] = append(buckets[dk], i)
+		for day := range epg.ProgrammeCivilDays(prog.Start, effStops[i], time.Local) {
+			dk := day.Format(time.DateOnly)
+			if len(buckets[dk]) == 0 {
+				wd := formatAPTVEPGWeekday(day.Weekday(), tr)
+				if dk == todayKey {
+					wd = tr("今日")
+				}
+				dayList = append(dayList, epgDayMeta{key: dk, dayNum: day.Format("02"), weekday: wd})
+			}
+			buckets[dk] = append(buckets[dk], i)
+		}
 	}
 	if len(undated) > 0 {
 		for dk, idxs := range buckets {
@@ -11086,6 +11122,30 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 	ex.epgEffStops = effStops
 	ex.epgDayBuckets = buckets
 	return dayList, effStops, buckets
+}
+
+func (a *app) selectPlayerEPGDay(key, todayKey string, hasRows, diy bool) {
+	if !diy {
+		a.invalidatePendingEPG()
+		a.player.epgSelectedDay = key
+		return
+	}
+	day := playerEPGDayFromKey(key)
+	ex := a.playerExtra()
+	res := a.player.epgResult
+	switch {
+	case key == todayKey && key == ex.epgLiveDay && ex.liveEPGResult != nil && len(ex.liveEPGResult.Programs) > 0:
+		a.invalidatePendingEPG()
+		a.player.epgResult = ex.liveEPGResult
+		ex.epgFetchedDay = ""
+		a.setPlayerEPGSelectedDate(time.Time{})
+	case hasRows && (key == ex.epgFetchedDay || (res != nil && !res.UsedDIYP && ex.epgFetchedDay == "")):
+		a.invalidatePendingEPG()
+		a.setPlayerEPGSelectedDate(day)
+	default:
+		a.loadPlayerEPGForDateAsync(day, false)
+	}
+	a.player.epgSelectedDay = key
 }
 
 // mergeSortedEPGIndices merges two ascending programme-index slices into one.
@@ -11212,17 +11272,7 @@ func (a *app) renderPlayerEPGDays(c *ui.Context, tk *theme.Tokens, dayList []epg
 					ui.Text(c, dm.weekday).FontSize(11).TextColor(subColor).SingleLine()
 				})
 				if dayBtn.Clicked() {
-					a.player.epgSelectedDay = dm.key
-					if diy {
-						day := playerEPGDayFromKey(dm.key)
-						if len(dayBuckets[dm.key]) > 0 {
-							// The loaded guide already contains this day (e.g.
-							// multi-day XMLTV): filter in place without a fetch.
-							a.setPlayerEPGSelectedDate(day)
-						} else {
-							a.loadPlayerEPGForDateAsync(day, false)
-						}
-					}
+					a.selectPlayerEPGDay(dm.key, todayKey, len(dayBuckets[dm.key]) > 0, diy)
 				}
 			}
 		})

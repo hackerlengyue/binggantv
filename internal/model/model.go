@@ -57,6 +57,7 @@ func (t ConfigType) DisplayName() string {
 const (
 	KeyMediaMode        = "media-mode"
 	KeyMediaDurationSec = "media-duration-sec"
+	KeyMediaID          = "media-id"
 	KeyName             = "name"
 	KeyURL              = "url"
 	KeyTvgID            = "tvg-id"
@@ -110,6 +111,10 @@ func (ch Channel) Clone() Channel {
 func (ch Channel) IsMediaVOD() bool { return ch[KeyMediaMode] == "vod" }
 
 func (ch Channel) IsMediaLive() bool { return ch[KeyMediaMode] == "live" }
+
+// MediaID returns the optional, site-scoped playback identity, independent of
+// stream URL and quality. An empty result means callers should use their URL-based identity.
+func (ch Channel) MediaID() string { return strings.TrimSpace(ch[KeyMediaID]) }
 
 // MediaDuration returns a known VOD duration or zero when it is unavailable.
 func (ch Channel) MediaDuration() time.Duration {

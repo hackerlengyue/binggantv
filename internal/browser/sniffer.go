@@ -46,6 +46,7 @@ type SniffedStream struct {
 	AudioURL    string     `json:"audioURL,omitempty"`
 	Quality     string     `json:"quality,omitempty"`
 	SiteID      string     `json:"siteID,omitempty"`
+	MediaID     string     `json:"mediaID,omitempty"`
 	URL         string     `json:"url"`
 	Referer     string     `json:"referer,omitempty"`
 	UserAgent   string     `json:"userAgent,omitempty"`
@@ -56,6 +57,36 @@ type SniffedStream struct {
 	frame       string
 	frameEpoch  uint64
 	hint        bool
+	domTimeline bool
+	suppressed  bool
+	omitReferer bool
+	refPolicy   string
+	pageOrigin  string
+	frameOrigin string
+	chapter     bool
+}
+
+// PlaybackContext returns the saved Referer and revalidates the companion URL
+// independently of that header, which a document's referrer policy can omit.
+func (s SniffedStream) PlaybackContext() (referer, audio string) {
+	page := s.pageOrigin
+	if page == "" {
+		page = s.Referer
+	}
+	frame := s.frameOrigin
+	if frame == "" {
+		frame = s.Referer
+	}
+	if SniffTargetAllowed(page, s.URL) {
+		audio = SafeAudioURL(page, frame, s.AudioURL)
+		if audio == s.URL {
+			audio = ""
+		}
+	}
+	if !s.omitReferer {
+		referer = mediaRefererForTargets(s.Referer, s.refPolicy, s.URL, audio)
+	}
+	return referer, audio
 }
 
 // mediaMIMEFormat maps media response MIME types to the stream format they carry.
@@ -257,6 +288,12 @@ type StreamCollector struct {
 	streams []SniffedStream
 	keys    []string
 	index   map[string]int
+	blocked map[streamCaptureKey]struct{}
+}
+
+type streamCaptureKey struct {
+	url, frame string
+	epoch      uint64
 }
 
 // NewStreamCollector returns an empty collector.
@@ -306,13 +343,17 @@ func (c *StreamCollector) evictLowerPriority(incoming SniffedStream) bool {
 	if victim < 0 {
 		return false
 	}
+	c.removeStream(victim)
+	return true
+}
+
+func (c *StreamCollector) removeStream(victim int) {
 	delete(c.index, c.keys[victim])
 	c.streams = slices.Delete(c.streams, victim, victim+1)
 	c.keys = slices.Delete(c.keys, victim, victim+1)
 	for i := victim; i < len(c.keys); i++ {
 		c.index[c.keys[i]] = i
 	}
-	return true
 }
 
 // Add records s unless its URL is already collected. A duplicate that arrives as StreamPrimary
@@ -334,14 +375,20 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	s.URL = rawURL
 	// Context fields come from page scripts and iframe messages, so strip header/log
 	// injection bytes before they are stored or later replayed into HTTP requests.
-	s.Referer = mediaReferer(s.Referer)
+	var safeAudio string
+	s.Referer, safeAudio = s.PlaybackContext()
+	s.AudioURL = safeAudio
 	s.UserAgent = strings.TrimSpace(stripControlBytes(s.UserAgent))
 	s.PageTitle = strings.TrimSpace(stripControlBytes(s.PageTitle))
+	var companionKey string
+	if safeAudio != "" && (s.SiteID == "ixigua" || s.SiteID == "bilibili") {
+		companionKey = canonicalStreamKey(safeAudio)
+	}
 	// A repeated URL normally arrives in the same spelling as its dedup key.
 	// Match the stored URL too so a different spelling still goes through
 	// canonicalization before it can match an existing entry.
 	c.mu.Lock()
-	if idx, exists := c.index[rawURL]; exists && c.streams[idx].URL == rawURL {
+	if idx, exists := c.index[rawURL]; !s.suppressed && companionKey == "" && len(c.blocked) == 0 && exists && c.streams[idx].URL == rawURL {
 		changed := mergeSniffedStream(&c.streams[idx], s)
 		c.mu.Unlock()
 		return changed
@@ -355,16 +402,41 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	if c.index == nil {
 		c.index = make(map[string]int)
 	}
+	capture := streamCaptureKey{key, s.frame, s.frameEpoch}
+	if s.suppressed {
+		return c.blockStream(capture)
+	}
+	if _, blocked := c.blocked[capture]; blocked {
+		return false
+	}
+	removed := companionKey != "" && companionKey != key &&
+		c.blockStream(streamCaptureKey{companionKey, s.frame, s.frameEpoch})
 	if idx, exists := c.index[key]; exists {
-		return mergeSniffedStream(&c.streams[idx], s)
+		return mergeSniffedStream(&c.streams[idx], s) || removed
 	}
 	if len(c.streams) >= MaxStreamsPerTab && !c.evictLowerPriority(s) {
-		return false
+		return removed
 	}
 	c.index[key] = len(c.streams)
 	c.streams = append(c.streams, s)
 	c.keys = append(c.keys, key)
 	return true
+}
+
+// blockStream retires a known ad or companion URL for its owning route.
+func (c *StreamCollector) blockStream(key streamCaptureKey) bool {
+	if c.blocked == nil {
+		c.blocked = make(map[streamCaptureKey]struct{})
+	}
+	if len(c.blocked) < 512 {
+		c.blocked[key] = struct{}{}
+	}
+	if idx, exists := c.index[key.url]; exists &&
+		c.streams[idx].frame == key.frame && c.streams[idx].frameEpoch == key.epoch {
+		c.removeStream(idx)
+		return true
+	}
+	return false
 }
 
 // mergeSniffedStream keeps the best classification and the observation that owns the URL.
@@ -392,29 +464,47 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	if sameFrame && incoming.frameEpoch >= before.frameEpoch && !incoming.hint {
 		existing.hint = false
 	}
-	if incoming.Referer != "" && (before.Referer == "" || topPromotion || frameChange ||
-		newerEpoch || stronger && sameFrame && incoming.frameEpoch >= before.frameEpoch) {
-		existing.Referer = incoming.Referer
-	}
 	if topPromotion || frameChange || newerEpoch {
 		existing.MediaMode, existing.DurationSec = "", 0
-		existing.SiteID, existing.AudioURL, existing.Quality = "", "", ""
+		existing.SiteID, existing.MediaID, existing.AudioURL, existing.Quality = "", "", "", ""
+		existing.domTimeline, existing.chapter = false, false
+		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
+		existing.refPolicy = incoming.refPolicy
+		existing.frameOrigin = incoming.frameOrigin
 	}
 	if sameFrame || topPromotion || frameChange {
+		if incoming.omitReferer {
+			existing.Referer, existing.omitReferer = "", true
+		} else if !existing.omitReferer && incoming.Referer != "" && incoming.Referer != existing.Referer &&
+			(existing.Referer == "" || refererIsOrigin(incoming.Referer) || stronger && !refererIsOrigin(existing.Referer)) {
+			existing.Referer = incoming.Referer
+			existing.refPolicy = incoming.refPolicy
+		}
 		if incoming.SiteID != "" {
 			existing.SiteID = incoming.SiteID
 		}
 		if incoming.AudioURL != "" {
 			existing.AudioURL = incoming.AudioURL
 		}
+		if incoming.MediaID != "" {
+			existing.MediaID = incoming.MediaID
+		}
 		if incoming.Quality != "" {
 			existing.Quality = incoming.Quality
 		}
-		if incoming.MediaMode != "" {
+		if incoming.chapter {
+			existing.chapter = true
+			if existing.domTimeline {
+				existing.DurationSec, existing.domTimeline = 0, false
+			}
+		}
+		acceptTimeline := !incoming.domTimeline || !existing.chapter && (existing.DurationSec == 0 || existing.domTimeline)
+		if incoming.MediaMode != "" && acceptTimeline {
 			existing.MediaMode = incoming.MediaMode
 		}
-		if incoming.DurationSec > 0 {
+		if incoming.DurationSec > 0 && acceptTimeline {
 			existing.DurationSec = incoming.DurationSec
+			existing.domTimeline = incoming.domTimeline
 		}
 		if existing.MediaMode == "live" {
 			existing.DurationSec = 0
@@ -461,6 +551,7 @@ func (c *StreamCollector) Clear() {
 	c.streams = nil
 	c.keys = nil
 	c.index = make(map[string]int)
+	c.blocked = nil
 }
 
 // RetireFrameEpochs drops captures from iframe routes that have since changed.
@@ -470,6 +561,11 @@ func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for key := range c.blocked {
+		if key.frame != "" && epochs[key.frame] > key.epoch {
+			delete(c.blocked, key)
+		}
+	}
 	before := len(c.streams)
 	keptStreams := c.streams[:0]
 	keptKeys := c.keys[:0]
@@ -725,6 +821,9 @@ type sniffedItem struct {
 	DurationSec float64 `json:"durationSec,omitempty"`
 	AudioURL    string  `json:"audioURL,omitempty"`
 	Quality     string  `json:"quality,omitempty"`
+	MediaID     string  `json:"mediaID,omitempty"`
+	DOMTimeline bool    `json:"domTimeline,omitempty"`
+	RefPolicy   string  `json:"refPolicy,omitempty"`
 
 	URL         string            `json:"url"`
 	Mime        string            `json:"mime"`
@@ -897,6 +996,48 @@ func mediaReferer(raw string) string {
 	}
 	u.User, u.Fragment, u.RawFragment = nil, "", ""
 	return u.String()
+}
+
+func mediaRefererForTargets(raw, policy string, targets ...string) string {
+	ref := mediaReferer(raw)
+	origin, valid := webOrigin(ref)
+	if !valid || policy == "no-referrer" {
+		return ""
+	}
+	crossOrigin, downgrade := false, false
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		targetOrigin, ok := webOrigin(target)
+		if !ok {
+			return ""
+		}
+		crossOrigin = crossOrigin || targetOrigin != origin
+		downgrade = downgrade || strings.HasPrefix(origin, "https://") && strings.HasPrefix(targetOrigin, "http://")
+	}
+	switch policy {
+	case "same-origin":
+		if crossOrigin {
+			return ""
+		}
+	case "origin", "origin-when-cross-origin", "unsafe-url":
+		// These policies allow an origin on downgrade.
+	default:
+		if downgrade {
+			return ""
+		}
+	}
+	if crossOrigin || policy == "origin" || policy == "strict-origin" {
+		return origin + "/"
+	}
+	beforeQuery, _, _ := strings.Cut(ref, "?")
+	return beforeQuery
+}
+
+func refererIsOrigin(referer string) bool {
+	origin, valid := webOrigin(referer)
+	return valid && referer == origin+"/"
 }
 
 // SameOrigin reports whether two web addresses share scheme, host and port. It is the guard that
@@ -1158,6 +1299,7 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 	pageTitle = strings.TrimSpace(stripControlBytes(pageTitle))
 	userAgent = strings.TrimSpace(stripControlBytes(userAgent))
 	base, baseErr := url.Parse(pageURL)
+	pageOrigin, _ := webOrigin(pageURL)
 	now := time.Now()
 	seen := make(map[string]int, len(drain.items))
 	for _, item := range drain.items {
@@ -1180,6 +1322,7 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 		format, kind, ok := ClassifyStreamURL(rawURL, item.mime())
 		rule, mode := siteForPage(itemBase)
 		var siteID string
+		suppressed := item.Source == "site.suppressed"
 		if rule != nil {
 			siteID = rule.ID
 			target, err := url.Parse(rawURL)
@@ -1190,7 +1333,15 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 				format, kind, ok = ClassifyStreamURL(rawURL, "video/mp4")
 			}
 		}
-		if !ok {
+		if suppressed {
+			if siteID != "bilibili" && siteID != "ixigua" && siteID != "douyin" {
+				continue
+			}
+			target, err := url.Parse(rawURL)
+			if err != nil || !rule.mediaHost(target.Hostname()) {
+				continue
+			}
+		} else if !ok {
 			continue
 		}
 		// A public page must not be able to steer playback at the viewer's own machine or LAN.
@@ -1226,14 +1377,18 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 		if len(quality) > 64 {
 			quality = ""
 		}
+		mediaID := siteMediaID(siteID, item.MediaID)
+		safeReferer := mediaRefererForTargets(referer, item.RefPolicy, rawURL, audio)
+		frameOrigin, _ := webOrigin(referer)
 		stream := SniffedStream{
 			MediaMode:   mode,
 			DurationSec: duration,
 			SiteID:      siteID,
+			MediaID:     mediaID,
 			AudioURL:    audio,
 			Quality:     quality,
 			URL:         rawURL,
-			Referer:     mediaReferer(referer),
+			Referer:     safeReferer,
 			UserAgent:   userAgent,
 			PageTitle:   pageTitle,
 			Format:      format,
@@ -1242,6 +1397,17 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 			frame:       item.Frame,
 			frameEpoch:  item.Epoch,
 			hint:        hint,
+			domTimeline: item.DOMTimeline,
+			suppressed:  suppressed,
+			omitReferer: safeReferer == "",
+			refPolicy:   item.RefPolicy,
+			pageOrigin:  pageOrigin,
+			frameOrigin: frameOrigin,
+			chapter:     item.Source == "site.chapter" && siteID == "cctv",
+		}
+		if suppressed {
+			out = append(out, stream)
+			continue
 		}
 		key := normalizeStreamKey(rawURL)
 		if idx, dup := seen[key]; dup {
@@ -1252,6 +1418,23 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 		out = append(out, stream)
 	}
 	return out
+}
+
+func siteMediaID(site, raw string) string {
+	if site == "tencent-video" {
+		site = "tencent"
+	}
+	id, found := strings.CutPrefix(raw, site+":")
+	if site == "" || !found || id == "" || len(raw) > 192 {
+		return ""
+	}
+	for _, c := range id {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '_' || c == '-' || c == ':' || c == '=') {
+			return ""
+		}
+	}
+	return raw
 }
 
 // itemContext resolves the Referer and URL base for one capture. The Referer and the base a
@@ -1648,27 +1831,46 @@ const snifferPreloadScript = `(function () {
     // announce duration after a DASH pair has already been acknowledged.
     function enrich(entry, prior) {
       if (!prior) { return; }
+      if (entry.source === "site.suppressed" || prior.source === "site.suppressed") {
+        entry.source = "site.suppressed";
+        return;
+      }
+      var chapter = entry.source === "site.chapter" || prior.source === "site.chapter";
       var oldRank = evidence(prior.url, prior.mime, prior.source);
       var newRank = evidence(entry.url, entry.mime, entry.source);
-      if (prior.source === "site.dash" || entry.source !== "site.dash" &&
+      if (prior.source === "site.dash" || prior.source === "site.chapter" ||
+          entry.source !== "site.dash" && entry.source !== "site.chapter" &&
           (oldRank > newRank || oldRank === newRank && (prior.mime || !entry.mime))) {
         entry.source = prior.source;
         entry.mime = prior.mime;
       }
       if (!entry.audioURL) { entry.audioURL = prior.audioURL; }
       if (!entry.quality) { entry.quality = prior.quality; }
-      if (!entry.mediaMode) { entry.mediaMode = prior.mediaMode; }
-      if (!entry.durationSec && entry.mediaMode !== "live") { entry.durationSec = prior.durationSec; }
+      if (!entry.mediaID) { entry.mediaID = prior.mediaID; }
+      if (!entry.refPolicy || prior.refPolicy === "no-referrer") { entry.refPolicy = prior.refPolicy; }
+      if (!entry.mediaMode || entry.domTimeline && prior.durationSec && !prior.domTimeline ||
+          !entry.durationSec && entry.mediaMode !== "live") {
+        entry.mediaMode = prior.mediaMode || entry.mediaMode;
+        entry.durationSec = prior.durationSec;
+        entry.domTimeline = prior.domTimeline;
+      }
+      if (chapter && entry.domTimeline) {
+        entry.mediaMode = "vod";
+        entry.durationSec = undefined;
+        entry.domTimeline = undefined;
+      }
     }
 
     function changedEntry(entry, prior) {
       return !prior || entry.mime !== prior.mime || entry.source !== prior.source ||
         entry.mediaMode !== prior.mediaMode || entry.durationSec !== prior.durationSec ||
-        entry.audioURL !== prior.audioURL || entry.quality !== prior.quality;
+        entry.audioURL !== prior.audioURL || entry.quality !== prior.quality ||
+        entry.mediaID !== prior.mediaID || entry.domTimeline !== prior.domTimeline || entry.refPolicy !== prior.refPolicy;
     }
 
     function entryPriority(item) {
-      if (item.source === "site.dash") { return 3; }
+      if (item.source === "site.suppressed") { return 4; }
+      if (item.source === "site.dash" || item.source === "site.chapter") { return 3; }
       return item.source === "media.hint" ? 1 :
         max(urlPriority(item.url), mimePriority(item.mime, item.url));
     }
@@ -1774,7 +1976,7 @@ const snifferPreloadScript = `(function () {
     }
 
     function shouldEmit(item) {
-      if (!isOwn(item) || !currentFrame(item) || !isMediaCandidate(item.url, item.mime)) { return false; }
+      if (!isOwn(item) || !currentFrame(item) || item.source !== "site.suppressed" && !isMediaCandidate(item.url, item.mime)) { return false; }
       var prev = emittedMedia[captureKey(item)];
       return changedEntry(item, prev);
     }
@@ -1983,6 +2185,7 @@ const snifferPreloadScript = `(function () {
       if (key === routeKey) { return; }
       routeKey = key;
       epoch++;
+      routeExcluded.clear();
       routePerfStart = perfNow();
       resetCaptures();
       frames = create(null);
@@ -2047,22 +2250,25 @@ const snifferPreloadScript = `(function () {
           frame: typeof item.frame === "string" ? item.frame : "",
           mediaMode: item.mediaMode === "live" || item.mediaMode === "vod" ? item.mediaMode : undefined,
           durationSec: isFiniteNumber(item.durationSec) && item.durationSec > 0 ? item.durationSec : undefined,
+          domTimeline: item.domTimeline === true ? true : undefined,
+          mediaID: typeof item.mediaID === "string" && item.mediaID.length <= 192 ? item.mediaID : undefined,
+          refPolicy: referrerPolicy(item.refPolicy),
           audioURL: typeof item.audioURL === "string" && item.audioURL.length <= MAX_URL_LEN ? item.audioURL : undefined,
           quality: typeof item.quality === "string" ? stringSlice(item.quality, 0, 32) : undefined,
           at: item.at
         };
         var key = captureKey(entry);
         var previous = mediaHistory[mediaHistoryMap[key]] || emittedMedia[key];
-        if (previous && (isMediaCandidate(value, entry.mime) || isMediaCandidate(value, previous.mime))) {
+        if (previous && (entry.source === "site.suppressed" || previous.source === "site.suppressed" ||
+            isMediaCandidate(value, entry.mime) || isMediaCandidate(value, previous.mime))) {
           enrich(entry, previous);
         }
         freeze(entry);
         weakAdd(ownEntries, entry);
-        if (isStaticAssetURL(value) && !isMediaCandidate(value, entry.mime)) { return; }
-        if (isMediaCandidate(value, entry.mime)) {
+        if (entry.source === "site.suppressed" || isMediaCandidate(value, entry.mime)) {
           storeEntry(mediaHistory, mediaHistoryMap, MAX_MEDIA_HISTORY, entry);
           if (!shouldEmit(entry)) { return; }
-        }
+        } else if (isStaticAssetURL(value)) { return; }
         storeEntry(captures, seenMap, MAX_ITEMS, entry);
       } catch (e) {}
     }
@@ -2091,22 +2297,42 @@ const snifferPreloadScript = `(function () {
     var rules = {{SITE_RULES}};
     {{SITE_EXTRACTORS}}
 
-    function report(url, mime, source, startedAt, metadata) {
+    function referrerPolicy(policy) {
+      return typeof policy === "string" &&
+        /^(no-referrer|no-referrer-when-downgrade|origin|origin-when-cross-origin|same-origin|strict-origin|strict-origin-when-cross-origin|unsafe-url)$/.test(policy) ? policy : undefined;
+    }
+
+    function documentReferrerPolicy() {
+      var policy = referrerPolicy(document.referrerPolicy);
+      if (policy) { return policy; }
+      if (typeof document.querySelector !== "function") { return; }
+      var meta = document.querySelector('meta[name="referrer" i]');
+      return meta && referrerPolicy(stringLower(stringTrim(meta.content || "")));
+    }
+
+    function report(url, mime, source, startedAt, metadata, policy) {
       updateRoute();
       var resolved = absoluteURL(url);
       if (!resolved) { return; }
+      if (source !== "site.suppressed" && routeExcluded.has(resolved)) { return; }
       if ((!mime || mimePriority(mime, resolved) === 0 && stringIndex(mime, "octet-stream") >= 0) && !looksLikeMediaURL(resolved)) { mime = siteMediaMime(resolved); }
-      if (!metadata && blobTimeline && isMediaCandidate(resolved, mime)) { metadata = currentBlobTimeline(); }
+      var timeline = metadata && metadata.mediaMode ? metadata : null;
+      if (!timeline && source !== "media.hint" && source !== "site.chapter" &&
+          source !== "site.suppressed" && isMediaCandidate(resolved, mime)) { timeline = currentBlobTimeline(); }
+      var docPolicy = documentReferrerPolicy();
       var item = {
         __proto__: null,
-        mediaMode: metadata && metadata.mediaMode, durationSec: metadata && metadata.durationSec,
+        mediaMode: timeline && timeline.mediaMode, durationSec: timeline && timeline.durationSec,
+        domTimeline: timeline && timeline.domTimeline,
         audioURL: metadata && metadata.audioURL, quality: metadata && metadata.quality,
+        mediaID: metadata && metadata.mediaID,
+        refPolicy: docPolicy === "no-referrer" ? docPolicy : referrerPolicy(policy) || docPolicy,
         url: resolved, mime: mime, source: source, href: frameHref(),
         epoch: epoch, top: topFrame, frame: topFrame ? "" : batchPrefix,
         at: startedAt === undefined ? captureTime() : startedAt
       };
       remember(item);
-      if (sendToTop && isMediaCandidate(resolved, mime)) { postToTop(item); }
+      if (sendToTop && (source === "site.suppressed" || isMediaCandidate(resolved, mime))) { postToTop(item); }
     }
 
     try {
@@ -2142,6 +2368,9 @@ const snifferPreloadScript = `(function () {
             source: hasOwn(item, "source") ? item.source : "",
             mediaMode: hasOwn(item, "mediaMode") ? item.mediaMode : "",
             durationSec: hasOwn(item, "durationSec") ? item.durationSec : 0,
+            domTimeline: hasOwn(item, "domTimeline") && item.domTimeline === true,
+            mediaID: hasOwn(item, "mediaID") ? item.mediaID : undefined,
+            refPolicy: hasOwn(item, "refPolicy") ? item.refPolicy : undefined,
             audioURL: hasOwn(item, "audioURL") ? item.audioURL : undefined,
             quality: hasOwn(item, "quality") ? item.quality : undefined,
             href: href, epoch: item.epoch, frame: frameID, at: item.at, top: false
@@ -2167,15 +2396,17 @@ const snifferPreloadScript = `(function () {
       if (typeof originalFetch === "function") {
         window.fetch = function (input) {
           var requestURL = "";
+          var policy;
           updateRoute();
           var generation = captureGeneration;
           var startedAt = captureTime();
           try {
             var target = typeof input === "string" ? input : (input && (input.url || input.href));
+            policy = arguments[1] && arguments[1].referrerPolicy || input && input.referrerPolicy;
             if (target) {
               requestURL = absoluteURL(target);
               if (looksLikeMediaURL(requestURL)) {
-                report(requestURL, "", "fetch");
+                report(requestURL, "", "fetch", undefined, null, policy);
               }
             }
           } catch (e) {}
@@ -2197,7 +2428,7 @@ const snifferPreloadScript = `(function () {
                     }
                   } catch (e1) {}
                   if (finalURL) {
-                    report(finalURL, contentType, "fetch.response", startedAt);
+                    report(finalURL, contentType, "fetch.response", startedAt, null, policy);
                     inspectFetch(response, finalURL, generation);
                   }
                 } catch (e2) {}
@@ -2274,10 +2505,10 @@ const snifferPreloadScript = `(function () {
         String(node.parentElement.tagName || "").toLowerCase() === "video");
       var resolved = absoluteURL(value);
       // A player can leave the previous video's source in the DOM during an SPA
-      // transition. Rediscover it only after a new assignment or media event.
+      // transition. A late event for the same source does not establish ownership.
       var prior = mediaSources.get(node);
-      if (prior && prior.url === resolved && !fresh &&
-          (prior.epoch !== epoch || (!manual && prior.generation !== captureGeneration))) { return; }
+      if (prior && prior.url === resolved &&
+          (prior.epoch !== epoch || (!fresh && !manual && prior.generation !== captureGeneration))) { return; }
       mediaSources.set(node, { url: resolved, epoch: epoch, generation: captureGeneration });
       if (inVideo && (!mime || /^(application|binary)\/octet-stream\b/i.test(mime.trim())) &&
           !mimePriority(mime, resolved) && /^https?:\/\//i.test(resolved) &&
@@ -2288,13 +2519,13 @@ const snifferPreloadScript = `(function () {
       if (inVideo && verified) {
         var video = tag === "video" ? node : node.parentElement;
         if (blobVideo === video && blobSource !== video.currentSrc) { blobTimeline = null; }
-        if (video.currentSrc === resolved) { timeline = videoTimeline(video); }
+        if (video.currentSrc === resolved && video.readyState >= 1) { timeline = videoTimeline(video); }
         if (stringIndex(resolved, "blob:") === 0) {
           applyBlobTimeline(video, timeline);
           return;
         }
       }
-      report(resolved, mime, verified ? "media.active" : "media.hint", undefined, timeline);
+      report(resolved, mime, verified ? "media.active" : "media.hint", undefined, timeline, node.referrerPolicy);
     }
 
     function hookSourceSetter(proto) {
@@ -2344,6 +2575,7 @@ const snifferPreloadScript = `(function () {
         if (!node || node.nodeType !== 1) { return; }
         if (!isMediaTag(node)) { return; }
         var assigned = node.src || (typeof node.getAttribute === "function" ? node.getAttribute("src") : "");
+        if (eventType && assigned && node.currentSrc && absoluteURL(assigned) !== node.currentSrc) { return; }
         var verified = eventType === "loadedmetadata" || eventType === "playing" ||
           (node.readyState >= 1 && node.currentSrc && (!assigned || absoluteURL(assigned) === node.currentSrc));
         var src = eventType || verified ? node.currentSrc || assigned : assigned || node.currentSrc;

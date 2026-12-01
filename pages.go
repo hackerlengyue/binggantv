@@ -139,9 +139,10 @@ type pagesExtraState struct {
 	probeNetSig string
 	probeKeys   map[pagesProbeKey]string
 
-	homeProjKey pagesHomeProjectionKey
-	homeProj    pagesChannelProjection
-	homeProjOK  bool
+	homeProjKey     pagesHomeProjectionKey
+	homeScrollScope pagesHomeScrollScope
+	homeProj        pagesChannelProjection
+	homeProjOK      bool
 
 	favProjKey pagesFavProjectionKey
 	favProj    pagesChannelProjection
@@ -166,9 +167,9 @@ type pagesExtraState struct {
 	// searchHydrating holds the config IDs one background reader is loading right now, so a
 	// 60fps render pass never spawns a second reader for a config already on its way.
 	searchHydrating map[string]bool
-	// searchHydrateFailedUntil backs off a config whose SQLite read failed, so a broken
+	// searchHydrateFailures backs off a config whose SQLite read failed, so a broken
 	// config is retried every searchHydrateBackoff instead of on every render frame.
-	searchHydrateFailedUntil map[string]time.Time
+	searchHydrateFailures map[string]searchHydrateFailure
 
 	// marqueeClickSuppress swallows the click a card reports right after a drag-box
 	// selection, so a drag never also toggles the channel it started on.
@@ -361,6 +362,12 @@ type pagesHomeProjectionKey struct {
 	query    string
 	channels int
 	banned   int
+}
+
+type pagesHomeScrollScope struct {
+	configID string
+	filter   string
+	query    string
 }
 
 type pagesFavProjectionKey struct {
@@ -629,17 +636,23 @@ func (e *pagesExtraState) finishIPv6Probe(url string) {
 // read per backoff window instead of one per render frame.
 const searchHydrateBackoff = 15 * time.Second
 
+type searchHydrateFailure struct {
+	target  configChannelLoad
+	retryAt time.Time
+}
+
 // beginSearchHydrate claims the background hydration of cfgID for this app. It reports false
 // when a reader for that config is already in flight or when the previous read failed less
 // than searchHydrateBackoff ago, so neither the UI thread nor a second worker can start a
 // duplicate or a retry storm. The caller must call finishSearchHydrate when the read settles.
-func (e *pagesExtraState) beginSearchHydrate(cfgID string) bool {
+func (e *pagesExtraState) beginSearchHydrate(target configChannelLoad) bool {
 	e.searchHydrateMu.Lock()
 	defer e.searchHydrateMu.Unlock()
+	cfgID := target.id
 	if e.searchHydrating[cfgID] {
 		return false
 	}
-	if until, failed := e.searchHydrateFailedUntil[cfgID]; failed && time.Now().Before(until) {
+	if failure := e.searchHydrateFailures[cfgID]; failure.target == target && time.Now().Before(failure.retryAt) {
 		return false
 	}
 	if e.searchHydrating == nil {
@@ -651,35 +664,47 @@ func (e *pagesExtraState) beginSearchHydrate(cfgID string) bool {
 
 // finishSearchHydrate releases the claim taken by beginSearchHydrate and, on failure, arms the
 // backoff window that keeps the config from being retried on the next render frame.
-func (e *pagesExtraState) finishSearchHydrate(cfgID string, err error) {
+func (e *pagesExtraState) finishSearchHydrate(target configChannelLoad, err error) {
 	e.searchHydrateMu.Lock()
 	defer e.searchHydrateMu.Unlock()
+	cfgID := target.id
 	delete(e.searchHydrating, cfgID)
 	if err != nil {
-		if e.searchHydrateFailedUntil == nil {
-			e.searchHydrateFailedUntil = make(map[string]time.Time)
+		if e.searchHydrateFailures == nil {
+			e.searchHydrateFailures = make(map[string]searchHydrateFailure)
 		}
-		e.searchHydrateFailedUntil[cfgID] = time.Now().Add(searchHydrateBackoff)
+		e.searchHydrateFailures[cfgID] = searchHydrateFailure{target: target, retryAt: time.Now().Add(searchHydrateBackoff)}
 		return
 	}
-	delete(e.searchHydrateFailedUntil, cfgID)
+	delete(e.searchHydrateFailures, cfgID)
 }
 
-// searchHydratingCount reports how many configs the current search scope is still loading, so
-// the search page can show a non-blocking hint instead of an empty result set.
-func (e *pagesExtraState) searchHydratingCount() int {
+func (a *app) searchHydrationStatus(cfgs []*model.Config) (loading, failed int) {
+	e := a.pagesExtra()
 	e.searchHydrateMu.Lock()
 	defer e.searchHydrateMu.Unlock()
-	return len(e.searchHydrating)
+	for _, cfg := range cfgs {
+		if !a.searchConfigPending(cfg) {
+			continue
+		}
+		if e.searchHydrating[cfg.ID] {
+			loading++
+		} else if e.searchHydrateFailures[cfg.ID].target == a.captureConfigChannelLoad(cfg) {
+			failed++
+		}
+	}
+	return loading, failed
 }
 
-// searchHydrateBackingOff reports whether cfgID's last hydrated read failed and its backoff
-// window has not elapsed yet.
-func (e *pagesExtraState) searchHydrateBackingOff(cfgID string) bool {
+func (a *app) retrySearchHydration(cfgs []*model.Config) {
+	e := a.pagesExtra()
+	pending := a.pendingSearchConfigs(cfgs)
 	e.searchHydrateMu.Lock()
-	defer e.searchHydrateMu.Unlock()
-	until, failed := e.searchHydrateFailedUntil[cfgID]
-	return failed && time.Now().Before(until)
+	for _, cfg := range pending {
+		delete(e.searchHydrateFailures, cfg.ID)
+	}
+	e.searchHydrateMu.Unlock()
+	a.ensureSearchScopeChannels(pending)
 }
 
 // consumeMarqueeClickSuppress reports whether a drag-box selection armed the click
@@ -946,7 +971,7 @@ func (a *app) materializeSelectedIDs(items []model.Channel, isFavList bool) []st
 // config generation, the category filter or the search text changes.
 func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection {
 	extra := a.pagesExtra()
-	query := strings.TrimSpace(a.searchQuery)
+	query := strings.ToLower(strings.TrimSpace(a.searchQuery))
 	key := pagesHomeProjectionKey{
 		config:   cfg,
 		cfgRev:   cfg.Rev,
@@ -962,7 +987,6 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 	items := cfg.Channels
 	if key.filter != "" || key.query != "" || key.banned != 0 {
 		banned := groupSet(cfg.BanCategoryList)
-		query = strings.ToLower(query)
 		var lowered []pagesLoweredChannel
 		if query != "" {
 			lowered = a.loweredChannelsForConfig(cfg)
@@ -1063,17 +1087,19 @@ func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 	return a.searchProjection(q, false)
 }
 
+func (a *app) searchScopeConfigs() (string, []*model.Config) {
+	if a.pagesExtra().searchScope == pagesSearchScopeCurrent && a.activeConfigID != "" {
+		if cfg := a.findConfigByID(a.activeConfigID); cfg != nil {
+			return cfg.ID, []*model.Config{cfg}
+		}
+		return a.activeConfigID, nil
+	}
+	return "", a.configs
+}
+
 func (a *app) searchProjection(q string, async bool) *pagesSearchProjection {
 	extra := a.pagesExtra()
-	scopeCfg := ""
-	cfgs := a.configs
-	if extra.searchScope == pagesSearchScopeCurrent && a.activeConfigID != "" {
-		scopeCfg = a.activeConfigID
-		cfgs = nil
-		if cfg := a.findConfigByID(scopeCfg); cfg != nil {
-			cfgs = []*model.Config{cfg}
-		}
-	}
+	scopeCfg, cfgs := a.searchScopeConfigs()
 	// A lazily listed inactive config has no channels in memory, and a config the user just
 	// switched to may not be hydrated yet either. Prepare every config this search scope will
 	// scan before building (or reusing) the projection, or their channels silently contribute
@@ -1132,7 +1158,7 @@ func (a *app) searchProjection(q string, async bool) *pagesSearchProjection {
 		if ctx.Err() != nil {
 			return
 		}
-		a.dispatchSearchHydration(func() {
+		a.dispatchConfigLoad(func() {
 			if ctx.Err() != nil {
 				return
 			}
@@ -1234,10 +1260,11 @@ func (a *app) ensureSearchScopeChannels(cfgs []*model.Config) {
 		// per frame.
 		extra := a.pagesExtra()
 		for _, cfg := range scope {
-			if !extra.beginSearchHydrate(cfg.ID) {
+			target := a.captureConfigChannelLoad(cfg)
+			if !extra.beginSearchHydrate(target) {
 				continue
 			}
-			extra.finishSearchHydrate(cfg.ID, a.ensureConfigChannelsLoadedErr(cfg.ID))
+			extra.finishSearchHydrate(target, a.ensureConfigChannelsLoadedErr(cfg.ID))
 		}
 		return
 	}
@@ -1249,20 +1276,16 @@ func (a *app) ensureSearchScopeChannels(cfgs []*model.Config) {
 func (a *app) pendingSearchConfigs(cfgs []*model.Config) []*model.Config {
 	var pending []*model.Config
 	for _, cfg := range cfgs {
-		if cfg == nil || cfg.Archive {
-			continue
+		if a.searchConfigPending(cfg) {
+			pending = append(pending, cfg)
 		}
-		// ensureConfigChannelsLoadedErr reads only while the config is not marked loaded; a
-		// config whose channels are already in memory needs nothing either. ChannelCount is
-		// deliberately not consulted: a row written before the channel_count column existed
-		// carries 0 there while its channels_json is not empty, and reading it once (it is
-		// then marked loaded) keeps those channels searchable.
-		if a.channelsLoaded[cfg.ID] || len(cfg.Channels) > 0 {
-			continue
-		}
-		pending = append(pending, cfg)
 	}
 	return pending
+}
+
+func (a *app) searchConfigPending(cfg *model.Config) bool {
+	// Legacy rows can have channel JSON despite a zero summary channel count.
+	return cfg != nil && !cfg.Archive && !a.channelsLoaded[cfg.ID] && len(cfg.Channels) == 0
 }
 
 // startSearchHydration loads pending configs from SQLite on one background goroutine and
@@ -1271,15 +1294,11 @@ func (a *app) pendingSearchConfigs(cfgs []*model.Config) []*model.Config {
 // while its read was in flight is dropped instead of being overwritten with stale channels.
 func (a *app) startSearchHydration(pending []*model.Config) {
 	extra := a.pagesExtra()
-	type hydrationJob struct {
-		cfg *model.Config
-		id  string
-		rev int64
-	}
-	jobs := make([]hydrationJob, 0, len(pending))
+	jobs := make([]configChannelLoad, 0, len(pending))
 	for _, cfg := range pending {
-		if extra.beginSearchHydrate(cfg.ID) {
-			jobs = append(jobs, hydrationJob{cfg: cfg, id: cfg.ID, rev: cfg.Rev})
+		target := a.captureConfigChannelLoad(cfg)
+		if extra.beginSearchHydrate(target) {
+			jobs = append(jobs, target)
 		}
 	}
 	if len(jobs) == 0 {
@@ -1290,40 +1309,39 @@ func (a *app) startSearchHydration(pending []*model.Config) {
 	go func() {
 		for _, job := range jobs {
 			if a.isShuttingDown() || ctx.Err() != nil {
-				extra.finishSearchHydrate(job.id, nil)
+				extra.finishSearchHydrate(job, nil)
 				continue
 			}
 			fresh, err := st.GetConfig(job.id)
 			if a.isShuttingDown() || ctx.Err() != nil {
-				extra.finishSearchHydrate(job.id, nil)
+				extra.finishSearchHydrate(job, nil)
 				continue
 			}
 			if err == nil && (fresh.ID != job.id || fresh.Archive || fresh.Rev < job.rev) {
 				err = fmt.Errorf("unexpected SQLite snapshot for config %q", job.id)
 			}
-			if err != nil {
-				extra.finishSearchHydrate(job.id, err)
-				// Repaint so the page can drop its loading hint; the backoff keeps the next
-				// frame from retrying this read.
-				a.dispatchSearchHydration(func() {})
-				continue
+			if err == nil {
+				fresh.NormalizeDefaults()
 			}
-			fresh.NormalizeDefaults()
-			if !a.dispatchSearchHydration(func() {
-				defer extra.finishSearchHydrate(job.id, nil)
-				if ctx.Err() == nil && a.findConfigByID(job.id) == job.cfg {
-					a.installSearchHydratedConfig(job.id, job.rev, fresh)
+			if !a.dispatchConfigLoad(func() {
+				if ctx.Err() != nil || a.store != st || !a.configChannelLoadCurrent(job) || !a.searchConfigPending(job.config) {
+					extra.finishSearchHydrate(job, nil)
+					return
+				}
+				extra.finishSearchHydrate(job, err)
+				if err == nil {
+					a.installConfigChannels(job.id, job.rev, fresh)
 				}
 			}) {
-				extra.finishSearchHydrate(job.id, nil)
+				extra.finishSearchHydrate(job, nil)
 			}
 		}
 	}()
 }
 
-// dispatchSearchHydration queues a completion only while a UI dispatcher is available.
+// dispatchConfigLoad queues a completion only while a UI dispatcher is available.
 // The general dispatcher can run inline after the UI hooks are detached.
-func (a *app) dispatchSearchHydration(fn func()) bool {
+func (a *app) dispatchConfigLoad(fn func()) bool {
 	if a.isShuttingDown() {
 		return false
 	}
@@ -1341,15 +1359,15 @@ func (a *app) dispatchSearchHydration(fn func()) bool {
 	return false
 }
 
-// installSearchHydratedConfig adopts one background-read config on the UI thread. It refuses a
+// installConfigChannels adopts one background-read config on the UI thread. It refuses a
 // result whose config was deleted, archived or edited (its persisted generation moved on) while
 // the read was in flight, so a stale snapshot never replaces newer channels.
-func (a *app) installSearchHydratedConfig(id string, rev int64, fresh *model.Config) {
+func (a *app) installConfigChannels(id string, rev int64, fresh *model.Config) {
 	if fresh == nil || fresh.ID != id || fresh.Archive || a.isShuttingDown() {
 		return
 	}
 	cfg := a.findConfigByID(id)
-	if cfg == nil || cfg.Archive || cfg.Rev != rev || fresh.Rev < rev || a.channelsLoaded[id] || len(cfg.Channels) > 0 {
+	if cfg == nil || cfg.Archive || cfg.Rev != rev || fresh.Rev < rev || a.channelsLoaded[id] {
 		return
 	}
 	if fresh.Rev == rev {
@@ -1899,6 +1917,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	extra.probeNetSig = a.pagesProbeNetSignature()
 
 	if cfg == nil {
+		a.resetHomeGridScroll(pagesHomeScrollScope{})
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, a.locText("请先添加并应用一个配置")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Margin(4, 0, 0, 0).Children(func() {
@@ -1930,6 +1949,24 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	if _, ok := a.toolbarFilterStatsFor(cfg).groupLabels[a.selectedFilter]; a.selectedFilter != "" && !ok {
 		a.selectedFilter = ""
 	}
+	q := strings.ToLower(strings.TrimSpace(a.searchQuery))
+	a.resetHomeGridScroll(pagesHomeScrollScope{configID: cfg.ID, filter: a.selectedFilter, query: q})
+
+	if a.hasDispatcher() && a.store != nil && !a.channelsLoaded[cfg.ID] {
+		a.renderEmptyCentered(c, func() {
+			if load := a.activeChannelLoad; load != nil && load.err != nil {
+				ui.Text(c, a.locText("读取配置内容失败：")+cfg.DisplayTitle()).FontSize(14.5).TextColor(tk.TextHeading)
+				action.Button(c.Key("retry-active-config-load"), a.locText("重试"), action.ButtonProps{Size: theme.Small}).OnClick(func() {
+					a.activeChannelLoad = nil
+					a.activeConfig()
+				})
+			} else {
+				feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
+				ui.Text(c, a.locText("加载中...")).FontSize(12).TextColor(tk.TextDescription)
+			}
+		})
+		return
+	}
 
 	// Optional Recently Played horizontal bar (configured under 通用 -> 标签栏).
 	if a.settings.showRecently {
@@ -1950,7 +1987,6 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 
 	homeProj := a.homeChannelsProjection(cfg)
 	items := homeProj.items
-	q := strings.TrimSpace(strings.ToLower(a.searchQuery))
 
 	// A pending 删除选中 waits here for its explicit confirmation, so one stray click never
 	// deletes a batch. The IDs, count and config were captured when the dialog opened.
@@ -2086,7 +2122,6 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 				a.setNotice(err.Error(), true)
 			} else {
 				a.batchMoveModalOpen = false
-				a.clearBatchSelection()
 			}
 		}
 		ui.Column(c).Width(batchMoveW).Gap(12).Children(func() {
@@ -2152,6 +2187,17 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 
 	a.renderChannelsWithMarquee(c, cfg.ID, homeProj, "home", &a.homeGridState, &a.homeListGridState, &a.homeSimpleGridState, &a.homeSelectedID, false,
 		isConfigWritable(cfg) && strings.TrimSpace(a.searchQuery) == "" && a.selectedFilter == "")
+}
+
+func (a *app) resetHomeGridScroll(scope pagesHomeScrollScope) {
+	extra := a.pagesExtra()
+	if extra.homeScrollScope == scope {
+		return
+	}
+	extra.homeScrollScope = scope
+	a.homeGridState.ScrollTo(0, ui.Start)
+	a.homeListGridState.ScrollTo(0, ui.Start)
+	a.homeSimpleGridState.ScrollTo(0, ui.Start)
 }
 
 func (a *app) renderFavoritesPage(c *ui.Context) {
@@ -3812,12 +3858,28 @@ func (a *app) refreshLocalConfigAssets(cfg *model.Config) {
 	if cfg == nil || cfg.Archive {
 		return
 	}
+	if a.loadConfigChannelsAsync([]*model.Config{cfg}, func(current bool, err error) {
+		if !current {
+			return
+		}
+		if err != nil {
+			a.setNoticeFor(winScopeMain, a.locText("刷新失败：读取配置失败：")+err.Error(), true)
+			return
+		}
+		a.refreshLoadedLocalConfigAssets(cfg)
+	}) {
+		return
+	}
 	// A config listed from the store holds a metadata-only summary: hydrate it, or the
 	// channel loop below sees none and reports an empty config that is not empty.
 	if err := a.ensureConfigChannelsLoadedErr(cfg.ID); err != nil {
 		a.setNoticeFor(winScopeMain, a.locText("刷新失败：读取配置失败：")+err.Error(), true)
 		return
 	}
+	a.refreshLoadedLocalConfigAssets(cfg)
+}
+
+func (a *app) refreshLoadedLocalConfigAssets(cfg *model.Config) {
 	a.previewPaused = false
 	hasChannels := len(cfg.Channels) > 0
 	wantPreviews := hasChannels && !cfg.NoPreview && a.settings.showPreview
@@ -3961,13 +4023,19 @@ func (a *app) renderSearchPage(c *ui.Context) {
 	// Configs this scope scans may still be loading their channels on a background reader. The
 	// page keeps working and shows what it already knows with a muted hint, so a cold start
 	// never reads as "no such channel" while the rest of the playlists are on their way.
-	hydrating := extra.searchHydratingCount()
+	_, cfgs := a.searchScopeConfigs()
+	hydrating, failed := a.searchHydrationStatus(cfgs)
 	if proj.totalHits == 0 {
 		a.renderEmptyCentered(c, func() {
 			if !proj.valid {
 				feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
 			} else if hydrating > 0 {
 				a.renderSearchHydratingHint(c, tk, hydrating)
+			} else if failed > 0 {
+				ui.Text(c, tr("读取配置失败")+" · "+fmt.Sprintf(tr("共 %d 项配置"), failed)).
+					FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
+				action.Button(c.Key("retry-search-config-loads"), tr("重试"), action.ButtonProps{Size: theme.Small}).
+					OnClick(func() { a.retrySearchHydration(cfgs) })
 			} else {
 				ui.Text(c, fmt.Sprintf(tr("未找到「%s」"), strings.TrimSpace(a.globalSearchQuery))).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
 			}
@@ -4129,7 +4197,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 
 // renderSearchHydratingHint shows the muted one-liner that says the current 聚合搜索 scope is
 // still reading configs from SQLite. It never blocks input or hides results already known: the
-// finished hydration repaints the page through installSearchHydratedConfig. The label is a
+// finished hydration repaints the page through installConfigChannels. The label is a
 // dictionary key every locale already carries, and each config is listed as it arrives.
 func (a *app) renderSearchHydratingHint(c *ui.Context, tk *theme.Tokens, count int) {
 	ui.Row(c.Key("search-hydrating-hint")).AlignItems(ui.Center).Gap(6).Children(func() {

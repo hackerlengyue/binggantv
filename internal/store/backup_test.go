@@ -1,7 +1,9 @@
 package store
 
 import (
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,6 +15,94 @@ import (
 	"binggantv/internal/model"
 	"binggantv/internal/source"
 )
+
+func TestBackupRoundTripPreservesWindowsLocalLogo(t *testing.T) {
+	const logo = `C:\Users\viewer\logos\News.png`
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	cfg := &model.Config{ID: "windows-logo", Title: "Local", Type: model.ConfigTypeLocal, Channels: []model.Channel{
+		{model.KeyName: "News", model.KeyURL: "https://example.test/news", model.KeyTvgLogo: logo},
+	}}
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dst.GetConfig(cfg.ID)
+	if err != nil || len(got.Channels) != 1 || got.Channels[0][model.KeyTvgLogo] != logo {
+		t.Fatalf("restored config = %+v, err = %v", got, err)
+	}
+	for _, bad := range []struct {
+		raw        string
+		allowLocal bool
+	}{
+		{logo, false},
+		{`C:\logos\..\private\news.png`, true},
+		{`https://example.test\news.png`, true},
+	} {
+		if err := validateBackupChannelLogo(bad.raw, bad.allowLocal); err == nil {
+			t.Errorf("accepted invalid logo %q (allowLocal=%t)", bad.raw, bad.allowLocal)
+		}
+	}
+}
+
+func TestExportBackupRejectsSharedChannelBudgetOverflow(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &model.Config{ID: "large", Title: "Large", Type: model.ConfigTypeLocal}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	const ch = `{"url":"https://example.test/live"}`
+	raw := "[" + strings.Repeat(ch+",", maxBackupTotalChannels-3) + ch + "]"
+	if _, err := st.db.Exec("UPDATE configs SET channels_json = ? WHERE id = ?", raw, cfg.ID); err != nil {
+		t.Fatal(err)
+	}
+	lastPlay := model.Channel{
+		model.KeyURL: "https://example.test/last", model.KeySubChannels: "[" + ch + "]",
+	}
+	if err := st.UpdateConfigLastPlay(cfg.ID, lastPlay); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := st.ExportBackup(); err != nil || len(data) == 0 {
+		t.Fatalf("export at channel limit: %d bytes, %v", len(data), err)
+	}
+	if _, err := st.ToggleFavorite(model.Channel{model.KeyURL: "https://example.test/favorite"}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := st.ExportBackup(); len(data) != 0 || err == nil || !strings.Contains(err.Error(), "备份频道数量超过上限") {
+		t.Fatalf("export past channel limit: %d bytes, %v", len(data), err)
+	}
+}
+
+func TestBackupSizeWriterEnforcesRestoreLimit(t *testing.T) {
+	dst := &backupSizeWriter{dst: io.Discard, n: MaxBackupBytes - 1}
+	if n, err := dst.Write([]byte("x")); n != 1 || err != nil {
+		t.Fatalf("write reaching limit = %d, %v", n, err)
+	}
+	if n, err := dst.Write([]byte("x")); n != 0 || !errors.Is(err, ErrBackupTooLarge) {
+		t.Fatalf("write past limit = %d, %v", n, err)
+	}
+	if err := jsonv2.MarshalWrite(dst, "backup"); !errors.Is(err, ErrBackupTooLarge) {
+		t.Fatalf("backup encoder did not propagate the size limit: %v", err)
+	}
+}
 
 func TestBackupRoundTripPreservesRelativePlaylistGuide(t *testing.T) {
 	cfg, err := source.ImportLocalBytes("News playlist", []byte(`#EXTM3U x-tvg-url="guides/news.xml"

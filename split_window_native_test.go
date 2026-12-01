@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -13,6 +14,118 @@ import (
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 )
+
+func TestSplitDASHVODRelayOptions(t *testing.T) {
+	a := newTestAppWithStore(t)
+	ch := model.Channel{
+		model.KeyURL:         "https://example.test/watch",
+		model.KeyFusionVideo: "https://cdn.example.test/video.m4s",
+		model.KeyFusionAudio: "https://cdn.example.test/audio.m4s",
+		model.KeyAudioDelay:  "400",
+		model.KeyVideoDelay:  "50",
+		model.KeyMediaMode:   "vod",
+	}
+	opts, err := a.splitSlotStreamOptions(nil, ch, ch.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.URL != ch[model.KeyFusionVideo] || opts.FusionAudioURL != ch[model.KeyFusionAudio] ||
+		opts.FusionAudioOffsetMs != 350 || !opts.IsFinite {
+		t.Fatalf("unexpected split relay options: %+v", opts)
+	}
+}
+
+func TestSplitNativeWakeResumesVODAndReconnectsLive(t *testing.T) {
+	for _, mode := range []string{"vod", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			fake := newFakeNativePlayerSurface("test-native")
+			installSplitNativeConstructor(t, func() (nativePlayerSurface, error) { return fake, nil })
+			ch := splitNativeTestChannel(mode, 1)
+			ch[model.KeyMediaMode] = mode
+			a.assignSplitSlotChannel(0, "", ch)
+			s, _ := a.lookupSplitState()
+			slot := &s.slots[0]
+			oldID := slot.startID
+			a.applySplitNativeSnapshot(oldID, s.windowGen, fake, player.BackendSnapshot{State: "playing", PositionSec: 38.5})
+
+			if !a.pauseSplitSlotsForSuspend() || !slot.powerPaused {
+				t.Fatal("suspend did not pause tile")
+			}
+			// Network loss can reset the sleep-time snapshot before wake.
+			a.applySplitNativeSnapshot(oldID, s.windowGen, fake, player.BackendSnapshot{State: "failed"})
+			a.resumeSplitSlotsAfterSuspend()
+			if slot.startID == oldID || slot.powerPaused {
+				t.Fatalf("wake did not start a new attempt: %+v", slot)
+			}
+			a.applySplitNativeSnapshot(slot.startID, s.windowGen, fake, player.BackendSnapshot{State: "loading"})
+			if fake.seekPos != 0 {
+				t.Fatal("seek sent before the decoder was ready")
+			}
+			want := time.Duration(0)
+			if mode == "vod" {
+				want = 38*time.Second + 500*time.Millisecond
+			}
+			if slot.wakePosition != want {
+				t.Fatalf("wake position = %v, want %v", slot.wakePosition, want)
+			}
+			a.applySplitNativeSnapshot(slot.startID, s.windowGen, fake, player.BackendSnapshot{State: "ready"})
+			if fake.seekPos != want.Seconds() || slot.wakePosition != 0 {
+				t.Fatalf("sent seek=%v, pending=%v, want seek %v and no pending seek", fake.seekPos, slot.wakePosition, want)
+			}
+		})
+	}
+}
+
+func TestSplitRelayWakeResumesVODWithoutDecoderDuration(t *testing.T) {
+	a := newTestAppWithStore(t)
+	t.Cleanup(a.closeSplitRuntime)
+	ch := splitNativeTestChannel("DASH VOD", 1)
+	ch[model.KeyMediaMode] = "vod"
+	s := a.splitState()
+	slot := &s.slots[0]
+	slot.channel = &ch
+	slot.startID = nextSplitStartID()
+	old, err := ui.NewVideoPlayer(&zeroDurationVODDecoder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(old.Close)
+	old.Seek(38 * time.Second)
+	slot.vp = old
+	slot.relaySess = &player.Session{}
+	if !a.pauseSplitSlotsForSuspend() {
+		t.Fatal("suspend did not pause the relay tile")
+	}
+
+	var seeked time.Duration
+	a.testOpenVideoURL = func(string) (*ui.VideoPlayer, error) {
+		return ui.NewVideoPlayer(&recordingSplitWakeDecoder{seeked: &seeked})
+	}
+	previous := splitSlotPlaybackFn
+	t.Cleanup(func() { splitSlotPlaybackFn = previous })
+	splitSlotPlaybackFn = func(a *app, idx int, _ model.Channel) {
+		a.finishSplitStartup(s.slots[idx].startID, s.windowGen, &player.Session{}, nil)
+	}
+	a.resumeSplitSlotsAfterSuspend()
+	ui.NewTester(func(c *ui.Context) {
+		applyAPTVTheme(c, true, "")
+		a.renderSplitSlotTile(c, s, 0)
+	}, 480, 320)
+	if slot.vp == old || seeked != 38*time.Second || slot.wakePosition != 0 {
+		t.Fatalf("wake seek = %v, pending = %v", seeked, slot.wakePosition)
+	}
+}
+
+type recordingSplitWakeDecoder struct {
+	zeroDurationVODDecoder
+	seeked *time.Duration
+}
+
+func (d *recordingSplitWakeDecoder) Seek(pos time.Duration) (time.Duration, error) {
+	*d.seeked = pos
+	return d.zeroDurationVODDecoder.Seek(pos)
+}
 
 // splitNativeTestApp builds an app whose split window is allowed to use the
 // in-process native engine: the headless video-open guard is lifted and auto

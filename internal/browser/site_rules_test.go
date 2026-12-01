@@ -70,11 +70,34 @@ func TestCollectorTimelineUpgrade(t *testing.T) {
 	}
 }
 
+func TestCollectorRetainsAPIDurationAndExcludesConfirmedCompanion(t *testing.T) {
+	c := NewStreamCollector()
+	const page = "https://www.ixigua.com/42"
+	capture := func(payload string) {
+		for _, stream := range ParseSniffedJSON(payload, page, "", "") {
+			c.Add(stream)
+		}
+	}
+	const audioOnly = `[{"url":"https://cdn.toutiaovod.com/audio.mp4"}]`
+	capture(audioOnly)
+	capture(`[{"url":"https://cdn.toutiaovod.com/video.mp4","source":"site.dash","durationSec":70,
+		"audioURL":"https://cdn.toutiaovod.com/audio.mp4","mediaID":"ixigua:42"}]`)
+	capture(audioOnly)
+	capture(`[{"url":"https://cdn.toutiaovod.com/video.mp4","source":"media.active","domTimeline":true,
+		"durationSec":45,"refPolicy":"no-referrer"}]`)
+	capture(`[{"url":"https://cdn.toutiaovod.com/video.mp4","source":"resource"}]`)
+	rows := c.List()
+	if len(rows) != 1 || rows[0].DurationSec != 70 || rows[0].MediaID != "ixigua:42" ||
+		rows[0].Referer != "" || rows[0].AudioURL != "https://cdn.toutiaovod.com/audio.mp4" {
+		t.Fatalf("collector lost API attribution or referrer policy: %+v", rows)
+	}
+}
+
 type preloadFixture struct {
 	name, page, setup, exercise string
 	url, mode                   string
 	sec                         float64
-	audio, quality              string
+	audio, quality, mediaID     string
 }
 
 func TestSitePreloadToCollector(t *testing.T) {
@@ -83,20 +106,21 @@ func TestSitePreloadToCollector(t *testing.T) {
 	drain := writeTemp(t, "drain.js", b.DrainScript(false, "", ""))
 	harness := writeTemp(t, "fixture.cjs", siteFixtureHarness)
 	cases := []preloadFixture{
-		{name: "bilibili-dash", page: "https://m.bilibili.com/video/BV1", setup: `ctx.__playinfo__={data:{dash:{duration:132.5,video:[{baseUrl:"https://upos-a.bilivideo.com/v.m4s",height:1080}],audio:[{base_url:"https://upos-a.bilivideo.com/a.m4s"}]}}}`, url: "https://upos-a.bilivideo.com/v.m4s", mode: "vod", sec: 132.5, audio: "https://upos-a.bilivideo.com/a.m4s", quality: "1080P"},
+		{name: "bilibili-dash", page: "https://m.bilibili.com/video/BV1", setup: `ctx.__playinfo__={data:{bvid:"BV1",cid:101,dash:{duration:132.5,video:[{baseUrl:"https://upos-a.bilivideo.com/v.m4s",height:1080}],audio:[{base_url:"https://upos-a.bilivideo.com/a.m4s"}]}}}`, url: "https://upos-a.bilivideo.com/v.m4s", mode: "vod", sec: 132.5, audio: "https://upos-a.bilivideo.com/a.m4s", quality: "1080P", mediaID: "bilibili:BV1:101"},
 		{name: "bilibili-durl", page: "https://www.bilibili.com/bangumi/play/ep1", exercise: `xhr("https://api.bilibili.com/pgc/player/web/playurl",{result:{timelength:101250,durl:[{url:"https://v.bilivideo.cn/v.flv"}]}})`, url: "https://v.bilivideo.cn/v.flv", mode: "vod", sec: 101.25},
 		{name: "bilibili-live", page: "https://live.bilibili.com/1", setup: `ctx.__NEPTUNE_IS_MY_WAIFU__={playurl_info:{playurl:{stream:[{format:[{codec:[{base_url:"/live.m3u8",url_info:[{host:"https://a.bilivideo.cn",extra:"?token=1"}]}]}]}]}}}`, url: "https://a.bilivideo.cn/live.m3u8?token=1", mode: "live"},
-		{name: "tencent-video", page: "https://v.qq.com/x/cover/id", exercise: `await api("https://vd.l.qq.com/proxyhttp",{vinfo:"{}"});await api("https://v.qq.com/proxyhttp",{vinfo:JSON.stringify({vl:{vi:[{td:"60",fn:"film.mp4",fvkey:"abc",ul:{ui:[{url:"https://apdcdn.tc.qq.com/"}]}}]}})})`, url: "https://apdcdn.tc.qq.com/film.mp4?vkey=abc", mode: "vod", sec: 60},
+		{name: "tencent-video", page: "https://v.qq.com/x/cover/id", exercise: `await api("https://vd.l.qq.com/proxyhttp",{vinfo:"{}"});await api("https://v.qq.com/proxyhttp",{vinfo:JSON.stringify({vl:{vi:[{td:"60",vid:"q1",fn:"film.mp4",fvkey:"abc",ul:{ui:[{url:"https://apdcdn.tc.qq.com/"}]}}]}})})`, url: "https://apdcdn.tc.qq.com/film.mp4?vkey=abc", mode: "vod", sec: 60, mediaID: "tencent:q1"},
 		{name: "tencent-live", page: "https://v.qq.com/live/p1", exercise: `resource("https://vlive.tc.qq.com/live.m3u8")`, url: "https://vlive.tc.qq.com/live.m3u8", mode: "live"},
-		{name: "iqiyi", page: "https://www.iqiyi.com/v_1", exercise: `xhr("https://cache.video.iqiyi.com/dash",{data:{program:{video:[{duration:99,m3u8Url:"https://stream.qy.net/v.m3u8"}]}}})`, url: "https://stream.qy.net/v.m3u8", mode: "vod", sec: 99},
-		{name: "youku", page: "https://v.youku.com/v_show/id_X.html", exercise: `xhr("https://ups.youku.com/ups/get.json",{data:{video:{seconds:70},stream:[{m3u8_url:"https://pl-ali.youku.com/a.m3u8"}]}})`, url: "https://pl-ali.youku.com/a.m3u8", mode: "vod", sec: 70},
-		{name: "mgtv", page: "https://www.mgtv.com/b/1/2", exercise: `await api("https://pcweb.api.mgtv.com/player/video",{data:{info:{duration:81},stream:[{url:"https://cdn.mgtv.com/a.m3u8"}]}})`, url: "https://cdn.mgtv.com/a.m3u8", mode: "vod", sec: 81},
+		{name: "iqiyi", page: "https://www.iqiyi.com/v_1", exercise: `xhr("https://cache.video.iqiyi.com/dash?tvid=77",{data:{program:{video:[{duration:99,m3u8Url:"https://stream.qy.net/v.m3u8"}]}}})`, url: "https://stream.qy.net/v.m3u8", mode: "vod", sec: 99, mediaID: "iqiyi:77"},
+		{name: "youku", page: "https://v.youku.com/v_show/id_X.html", exercise: `xhr("https://ups.youku.com/ups/get.json",{data:{video:{seconds:70},stream:[{m3u8_url:"https://pl-ali.youku.com/a.m3u8"}]}})`, url: "https://pl-ali.youku.com/a.m3u8", mode: "vod", sec: 70, mediaID: "youku:X"},
+		{name: "mgtv", page: "https://www.mgtv.com/b/1/2", exercise: `await api("https://pcweb.api.mgtv.com/player/video",{data:{info:{duration:81},stream:[{url:"https://cdn.mgtv.com/a.m3u8"}]}})`, url: "https://cdn.mgtv.com/a.m3u8", mode: "vod", sec: 81, mediaID: "mgtv:2"},
 		{name: "cctv-live", page: "https://tv.cctv.com/live/cctv1/", exercise: `await api("https://vdn.live.cntv.cn/api2/liveHtml5.do",{hls_url:{hls6:"https://a.myalicdn.com/cctv1.m3u8"}})`, url: "https://a.myalicdn.com/cctv1.m3u8", mode: "live"},
-		{name: "cctv-vod", page: "https://tv.cctv.com/2026/01/01/123", exercise: `xhr("https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do",{video:{total:"92",chapters:[{url:"https://a.cntv.cn/film.mp4"}]}})`, url: "https://a.cntv.cn/film.mp4", mode: "vod", sec: 92},
-		{name: "ixigua", page: "https://www.ixigua.com/123", setup: `ctx._SSR_HYDRATED_DATA={videoResource:{video_duration:19,dynamic_video:{dynamic_video_list:[{main_url:btoa("https://v.toutiaovod.com/v?mime_type=video_mp4")}],dynamic_audio_list:[{main_url:btoa("https://v.toutiaovod.com/audio")}]}}}`, url: "https://v.toutiaovod.com/v?mime_type=video_mp4", audio: "https://v.toutiaovod.com/audio", mode: "vod", sec: 19},
+		{name: "cctv-vod", page: "https://tv.cctv.com/2026/01/01/123", exercise: `xhr("https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=guid1",{video:{total:"92",chapters:[{url:"https://a.cntv.cn/film.mp4",duration:42}]}})`, url: "https://a.cntv.cn/film.mp4", mode: "vod", sec: 42, quality: "#1", mediaID: "cctv:guid1:chapter:1"},
+		{name: "ixigua", page: "https://www.ixigua.com/123", setup: `ctx._SSR_HYDRATED_DATA={videoResource:{video_duration:19,dynamic_video:{dynamic_video_list:[{main_url:btoa("https://v.toutiaovod.com/v?mime_type=video_mp4")}],dynamic_audio_list:[{main_url:btoa("https://v.toutiaovod.com/audio")}]}}}`, url: "https://v.toutiaovod.com/v?mime_type=video_mp4", audio: "https://v.toutiaovod.com/audio", mode: "vod", sec: 19, mediaID: "ixigua:123"},
 		{name: "douyin", page: "https://www.douyin.com/video/1", exercise: `video("https://v.zjcdn.com/video/tos/id?mime_type=video_mp4",12.25)`, url: "https://v.zjcdn.com/video/tos/id?mime_type=video_mp4", mode: "vod", sec: 12.25},
+		{name: "douyin-api", page: "https://www.douyin.com/video/1", exercise: `xhr("https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=1",{aweme_detail:{aweme_id:"1",video:{duration:12250,play_addr:{url_list:["https://v.zjcdn.com/clip.mp4?sign=new"]}}}})`, url: "https://v.zjcdn.com/clip.mp4?sign=new", mode: "vod", sec: 12.25, mediaID: "douyin:1"},
 		{name: "douyin-live", page: "https://live.douyin.com/1", exercise: `video("https://pull-flv.douyincdn.com/live.flv",300)`, url: "https://pull-flv.douyincdn.com/live.flv", mode: "live"},
-		{name: "xiaohongshu", page: "https://www.xiaohongshu.com/explore/id", setup: `ctx.__INITIAL_STATE__={note:{noteDetailMap:{id:{note:{video:{media:{video:{duration:13400},stream:{h264:[{masterUrl:"https://sns-video-a.xhscdn.com/v",qualityType:"HD"}]}}}}}}}}`, url: "https://sns-video-a.xhscdn.com/v", mode: "vod", sec: 13.4, quality: "HD"},
+		{name: "xiaohongshu", page: "https://www.xiaohongshu.com/explore/id", setup: `ctx.__INITIAL_STATE__={note:{noteDetailMap:{id:{note:{video:{media:{video:{duration:13400},stream:{h264:[{masterUrl:"https://sns-video-a.xhscdn.com/v",qualityType:"HD"}]}}}}}}}}`, url: "https://sns-video-a.xhscdn.com/v", mode: "vod", sec: 13.4, quality: "HD", mediaID: "xiaohongshu:id"},
 		{name: "generic-mse", page: "https://example.org/watch", exercise: `resource("https://cdn.example/a.m3u8"); capture(); video("blob:https://example.org/id",62.25)`, url: "https://cdn.example/a.m3u8", mode: "vod", sec: 62.25},
 		{name: "generic-unknown", page: "https://example.org/watch", exercise: `resource("https://cdn.example/a.m3u8")`, url: "https://cdn.example/a.m3u8"},
 		{name: "generic-live", page: "https://example.org/watch", exercise: `video("https://cdn.example/camera.m3u8",Infinity)`, url: "https://cdn.example/camera.m3u8", mode: "live"},
@@ -107,7 +131,7 @@ func TestSitePreloadToCollector(t *testing.T) {
 		{name: "stale-fetch", page: "https://www.iqiyi.com/v_1", exercise: `const pending=api("https://cache.video.iqiyi.com/dash",{m3u8Url:"https://v.qy.net/stale.m3u8"});ctx.location.href="https://www.iqiyi.com/v_2";await pending;`},
 		{name: "douyin-opaque", page: "https://www.douyin.com/video/1", exercise: `resource("https://v1.zjcdn.com/video/tos/signed-id")`, url: "https://v1.zjcdn.com/video/tos/signed-id", mode: "vod"},
 		{name: "generic-late-duration", page: "https://example.org/watch", exercise: `resource("https://cdn.example/v.mp4");capture();video("https://cdn.example/v.mp4",44.75)`, url: "https://cdn.example/v.mp4", mode: "vod", sec: 44.75},
-		{name: "xhs-backup", page: "https://www.xiaohongshu.com/discovery/item/abc", setup: `ctx.__INITIAL_STATE__={note:{noteDetailMap:{abc:{video:{duration:5220,backupUrls:["https://sns-video-a.xhscdn.com/backup"]}},other:{masterUrl:"https://sns-video-a.xhscdn.com/wrong"}}}}`, url: "https://sns-video-a.xhscdn.com/backup", mode: "vod", sec: 5.22},
+		{name: "xhs-backup", page: "https://www.xiaohongshu.com/discovery/item/abc", setup: `ctx.__INITIAL_STATE__={note:{noteDetailMap:{abc:{video:{duration:5220,backupUrls:["https://sns-video-a.xhscdn.com/backup"]}},other:{masterUrl:"https://sns-video-a.xhscdn.com/wrong"}}}}`, url: "https://sns-video-a.xhscdn.com/backup", mode: "vod", sec: 5.22, mediaID: "xiaohongshu:abc"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,15 +153,175 @@ func TestSitePreloadToCollector(t *testing.T) {
 				t.Fatalf("streams %+v, payload %s", rows, out)
 			}
 			r := rows[0]
-			if r.URL != tc.url || r.MediaMode != tc.mode || r.DurationSec != tc.sec || r.AudioURL != tc.audio || r.Quality != tc.quality || r.Kind != StreamPrimary {
+			if r.URL != tc.url || r.MediaMode != tc.mode || r.DurationSec != tc.sec || r.AudioURL != tc.audio || r.Quality != tc.quality || r.MediaID != tc.mediaID || r.Kind != StreamPrimary {
 				t.Fatalf("stream %+v, payload %s", r, out)
 			}
 		})
 	}
 }
 
+func TestSitePreloadRouteAndMetadataRegressions(t *testing.T) {
+	b := NewSnifferBridge()
+	preload := writeTemp(t, "preload.js", b.PreloadScript())
+	drain := writeTemp(t, "drain.js", b.DrainScript(false, "", ""))
+	harness := writeTemp(t, "fixture.cjs", siteFixtureHarness)
+	cases := []struct{ name, page, setup, exercise string }{
+		{"bilibili-spa", "https://www.bilibili.com/video/BVA", `
+			ctx.__playinfo__={data:{dash:{duration:21,video:[{baseUrl:"https://a.bilivideo.com/a.m4s"}],audio:[{baseUrl:"https://a.bilivideo.com/audio-a.m4s"}]}}};
+		`, `
+			assert.equal(capture()[0].durationSec,21);
+			const staleDash=ctx.__playinfo__.data.dash;
+			ctx.location.href="https://www.bilibili.com/video/BVB";
+			assert.deepEqual(capture(),[]);
+			ctx.__playinfo__.data={dash:staleDash};
+			assert.deepEqual(capture(),[]);
+			ctx.__playinfo__.data={bvid:"BVA",cid:"1",dash:{video:[{baseUrl:"https://a.bilivideo.com/stale.m4s"}]}};
+			assert.deepEqual(capture(),[]);
+			ctx.__playinfo__.data={bvid:"BVB",cid:"2",dash:{duration:55,
+				video:[{baseUrl:"https://other.example/rejected.m4s",backupUrl:["https://a.bilivideo.com/b.m4s"]}],
+				audio:[{base_url:"invalid",backup_url:["https://other.example/rejected.m4s","https://a.bilivideo.com/audio-b.m4s"]}]}};
+			const [row]=capture();
+			assert.equal(row.url,"https://a.bilivideo.com/b.m4s");
+			assert.equal(row.audioURL,"https://a.bilivideo.com/audio-b.m4s");
+			assert.equal(row.durationSec,55);
+			assert.equal(row.mediaID,"bilibili:BVB:2");
+			ctx.__playinfo__.data={bvid:"BVB",cid:"2",dash:{duration:55,video:[{baseUrl:"https://a.bilivideo.com/b.m4s?sign=next"}]}};
+			assert.equal(capture()[0].mediaID,"bilibili:BVB:2");
+		`},
+		{"ixigua-spa", "https://www.ixigua.com/111", `
+			ctx._SSR_HYDRATED_DATA={videoResource:{video_duration:11,dynamic_video:{dynamic_video_list:[{main_url:"https://a.toutiaovod.com/a"}]}}};
+		`, `
+			assert.equal(capture()[0].mediaID,"ixigua:111");
+			ctx.location.href="https://www.ixigua.com/222";
+			assert.deepEqual(capture(),[]);
+			ctx._SSR_HYDRATED_DATA.videoResource={item_id:"222",video_duration:22,dynamic_video:{
+				dynamic_video_list:[{main_url:"https://a.toutiaovod.com/b"}],
+				dynamic_audio_list:[{main_url:"https://a.toutiaovod.com/audio"}]}};
+			resource("https://a.toutiaovod.com/audio");
+			const [row]=capture();
+			assert.equal(row.url,"https://a.toutiaovod.com/b");
+			assert.equal(row.audioURL,"https://a.toutiaovod.com/audio");
+			assert.equal(row.durationSec,22);
+			assert.equal(row.mediaID,"ixigua:222");
+		`},
+		{"dom-timeline", "https://www.douyin.com/video/1", "", `
+			const stale=video("blob:https://www.douyin.com/old",10);
+			ctx.location.href="https://www.douyin.com/video/2";
+			assert.deepEqual(capture(),[]);
+			for(const type of ["playing","loadedmetadata","durationchange"]){handlers[type]({type,target:stale});}
+			const first="https://v.zjcdn.com/first.mp4", second="https://v.zjcdn.com/second.mp4";
+			resource(first);
+			const [guess]=capture();
+			assert.equal(guess.durationSec,undefined);
+			xhr("https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=2",{aweme_detail:{
+				aweme_id:"2",video:{duration:54000,play_addr:{url_list:[first]}}}});
+			assert.equal(capture()[0].durationSec,54);
+			stale.src=first;
+			handlers.loadedmetadata({type:"loadedmetadata",target:stale});
+			assert.deepEqual(capture(),[]);
+			stale.currentSrc=first;
+			stale.duration=99;
+			handlers.loadedmetadata({type:"loadedmetadata",target:stale});
+			assert.ok(capture().every(row=>row.durationSec===54));
+			stale.src=stale.currentSrc="blob:https://www.douyin.com/new";
+			stale.duration=42;
+			stale.readyState=0;
+			resource(second);
+			assert.equal(capture()[0].durationSec,undefined);
+			stale.readyState=1;
+			handlers.loadedmetadata({type:"loadedmetadata",target:stale});
+			const [backfill]=capture();
+			assert.equal(backfill.url,second);
+			assert.equal(backfill.durationSec,42);
+		`},
+		{"xiaohongshu-feed", "https://www.xiaohongshu.com/explore/current", "", `
+			const url="https://www.xiaohongshu.com/api/sns/web/v1/feed";
+			const other={id:"other",note_card:{video:{masterUrl:"https://sns-video-a.xhscdn.com/wrong"}}};
+			const current={id:"current",note_card:{video:{masterUrl:"https://sns-video-a.xhscdn.com/right"}}};
+			xhr(url,{data:{items:[other]}});
+			assert.deepEqual(capture(),[]);
+			xhr(url,{data:{items:[other,current]}});
+			assert.deepEqual(capture().map(row=>row.mediaID),["xiaohongshu:current"]);
+			current.note_card.video.masterUrl+="?sign=next";
+			await api(url,{data:{items:[current,other]}});
+			assert.deepEqual(capture().map(row=>row.url),[current.note_card.video.masterUrl]);
+		`},
+		{"cctv-chapters", "https://tv.cctv.com/2026/01/01/123", "", `
+			const url="https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid=guid123";
+			const video={total:90,chapters:[{url:"https://a.cntv.cn/1.mp4",duration:45},{url:"https://a.cntv.cn/2.mp4"}]};
+			xhr(url,{video});
+			assert.deepEqual(capture().map(row=>[row.quality,row.durationSec,row.mediaID]),
+				[["#1",45,"cctv:guid123:chapter:1"],["#2",undefined,"cctv:guid123:chapter:2"]]);
+			video.chapters[0].url="https://a.cntv.cn/immerse.mp4";
+			const hls_url="https://a.cntv.cn/full.m3u8";
+			xhr(url,{video,hls_url});
+			assert.deepEqual(capture().map(row=>[row.url,row.durationSec,row.mediaID]),
+				[[hls_url,90,"cctv:guid123"]]);
+		`},
+		{"document-referrer", "https://example.org/watch/private?token=secret#fragment", "", `
+			ctx.document.querySelector=selector=>selector.includes("referrer")?{content:"no-referrer"}:null;
+			resource("https://cdn.example/film.mp4");
+			assert.equal(capture()[0].refPolicy,"no-referrer");
+		`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := exec.Command(mustNode(t), harness, preload, drain, tc.page, tc.setup, tc.exercise, b.Secret(), b.PropertyName()).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+		})
+	}
+}
+
+func TestSitePreloadRemovesPreviouslyCapturedAudioAndAds(t *testing.T) {
+	b := NewSnifferBridge()
+	preload := writeTemp(t, "preload.js", b.PreloadScript())
+	drain := writeTemp(t, "drain.js", b.DrainScript(false, "", ""))
+	harness := writeTemp(t, "fixture.cjs", siteFixtureHarness)
+	cases := []struct{ name, page, exercise, wantURL string }{
+		{"audio", "https://www.ixigua.com/222", `
+			const audio="https://a.toutiaovod.com/audio";
+			resource(audio);
+			assert.equal(capture()[0].url,audio);
+			xhr("https://www.ixigua.com/api/public/videov2/play",{item_id:"222",videoResource:{
+				dynamic_video_list:[{main_url:"https://a.toutiaovod.com/film"}],dynamic_audio_list:[{main_url:audio}]}});
+			capture();
+			resource(audio);
+		`, "https://a.toutiaovod.com/film"},
+		{"advertisement", "https://www.douyin.com/video/2", `
+			const ad="https://v.douyinvod.com/video/tos/opaque-ad";
+			resource(ad);
+			assert.equal(capture()[0].url,ad);
+			xhr("https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=2",{
+				aweme_detail:{aweme_id:"9",is_ads:true,video:{play_addr:{url_list:[ad]}}}});
+			capture();
+			resource(ad);
+			xhr("https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=2",{
+				aweme_detail:{aweme_id:"2",video:{play_addr:{url_list:["https://v.douyinvod.com/film.mp4"]}}}});
+		`, "https://v.douyinvod.com/film.mp4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := exec.Command(mustNode(t), harness, preload, drain, tc.page, "", tc.exercise, b.Secret(), b.PropertyName()).CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			collector := NewStreamCollector()
+			for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+				for _, row := range ParseSniffedJSON(line, tc.page, "", "") {
+					collector.Add(row)
+				}
+			}
+			if rows := collector.List(); len(rows) != 1 || rows[0].URL != tc.wantURL {
+				t.Fatalf("collector retained unwanted media: %+v, payload %s", rows, out)
+			}
+		})
+	}
+}
+
 const siteFixtureHarness = `
-const fs=require("node:fs"), vm=require("node:vm");
+const fs=require("node:fs"), vm=require("node:vm"), assert=require("node:assert/strict");
 const [preload,drain,page,setup,exercise,secret,property]=process.argv.slice(2);
 const resources=[],nodes=[],handlers={};
 let body;
@@ -155,9 +339,9 @@ eval(setup);
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(preload,"utf8"),ctx);
 function resource(url){resources.push({name:url,startTime:1});}
-function video(url,duration){const node={tagName:"video",nodeType:1,currentSrc:url,src:url,duration,readyState:1};nodes.push(node);handlers.loadedmetadata({type:"loadedmetadata",target:node});}
+function video(url,duration){const node={tagName:"video",nodeType:1,currentSrc:url,src:url,duration,readyState:1};nodes.push(node);handlers.loadedmetadata({type:"loadedmetadata",target:node});return node;}
 function xhr(url,data){const x=new ctx.XMLHttpRequest();x.open("GET",url);x.responseURL=url;x.responseText=JSON.stringify(data);x.readyState=4;x.fn();}
-async function api(url,data){body=data;await ctx.fetch(url);await new Promise(resolve=>setTimeout(resolve,15));}
-function capture(){const result=vm.runInContext(fs.readFileSync(drain,"utf8"),ctx);console.log(result);const id=JSON.parse(result).at(-1)?.__kankanBatch;if(id)ctx[property](secret,"ack",id);}
+async function api(url,data){body=data;await ctx.fetch(url);await new Promise(setImmediate);}
+function capture(){const result=vm.runInContext(fs.readFileSync(drain,"utf8"),ctx);console.log(result);const rows=JSON.parse(result);const id=rows.at(-1)?.__kankanBatch;if(id)ctx[property](secret,"ack",id);return rows.filter(row=>row.url);}
 (async()=>{await eval("(async()=>{"+exercise+"})()");capture();})().catch(e=>{console.error(e);process.exitCode=1;});
 `

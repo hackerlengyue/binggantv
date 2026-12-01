@@ -320,6 +320,8 @@ type splitSlot struct {
 	// powerPaused marks a tile the system-sleep handler paused; wake reconnects
 	// it (a live tile resumed after sleep is minutes behind or dead).
 	powerPaused bool
+	// A finite tile retains its seek target until its new decoder is ready.
+	wakePosition time.Duration
 }
 
 type splitLiveProgress struct {
@@ -960,7 +962,15 @@ func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) {
 	// verdict — the wake handler reconnects it on a fresh attempt.
 	if slot.startID != 0 && !slot.loading && slot.errMsg == "" && !slot.powerPaused &&
 		slot.vp != nil && slot.relaySess != nil {
-		a.handleSplitRelayTerminal(idx, slot, false)
+		if !a.handleSplitRelayTerminal(idx, slot, false) && slot.wakePosition > 0 {
+			if slot.vp.Ready() {
+				position := slot.wakePosition
+				slot.wakePosition = 0
+				slot.vp.Seek(position)
+			} else {
+				c.After(splitLivePollInterval)
+			}
+		}
 	}
 	id := strconv.Itoa(idx)
 
@@ -1563,7 +1573,9 @@ func (a *app) startSlotPlayback(idx int) {
 	slot := &s.slots[idx]
 	// Restarting the same tile keeps its native surface warm: the pipeline is
 	// stopped in place and the next channel reopens the same engine.
+	wakePosition := slot.wakePosition
 	detachSplitSlotPlayback(slot)
+	slot.wakePosition = wakePosition
 	a.startDetachedSplitSlotPlayback(s, idx)
 }
 
@@ -1867,8 +1879,14 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 	}
 	if snap.State == "failed" {
 		a.handleSplitNativeSnapshotFailure(cur, owner, surf, snap)
-	} else if snap.DurationSec <= 0 &&
-		(snap.State == "ended" || (!cur.pollHealth && nativeLiveStatePlaying(snap.State))) {
+		return
+	}
+	if nativeSnapshotReady(snap) && slot.wakePosition > 0 {
+		position := slot.wakePosition
+		slot.wakePosition = 0
+		surf.Seek(position.Seconds())
+	}
+	if !splitSlotFinite(slot) && (snap.State == "ended" || (!cur.pollHealth && nativeLiveStatePlaying(snap.State))) {
 		cur.nextHealthCheck = time.Time{}
 	}
 }
@@ -1978,6 +1996,7 @@ func detachSplitSlotPlayback(slot *splitSlot) {
 	slot.liveProgress = splitLiveProgress{}
 	slot.relayEnded = false
 	slot.powerPaused = false
+	slot.wakePosition = 0
 	// The subscription closes before Stop so a snapshot emitted by the engine
 	// while it tears down can never reach the tile that no longer owns it.
 	if slot.nativeUnsub != nil {
@@ -2067,11 +2086,15 @@ func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgI
 // splitSlotStreamOptions resolves the tile's HTTP identity and builds relay
 // options using the main player's transport and engine settings.
 func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL string) (player.StreamOptions, error) {
+	playURL, fusionAudioURL, fusion := fusionCastStreamURLs(ch)
+	if !fusion || playURL == "" {
+		playURL = rawURL
+	}
 	cfgID := ""
 	if cfg != nil {
 		cfgID = cfg.ID
 	}
-	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, rawURL)
+	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, playURL)
 	if refused {
 		return player.StreamOptions{}, errSplitLocalOrigin
 	}
@@ -2088,8 +2111,14 @@ func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL
 	if a.settings.homePodMode {
 		audioDelay = -player.HomePodAudioDelayCompensationMs
 	}
+	var fusionOffset int
+	if fusionAudioURL != "" {
+		fusionOffset = a.fusionCastAudioOffsetMs(ch)
+	}
 	return player.StreamOptions{
-		URL:                   rawURL,
+		URL:                   playURL,
+		FusionAudioURL:        fusionAudioURL,
+		FusionAudioOffsetMs:   fusionOffset,
 		Headers:               hdrs,
 		UserAgent:             ua,
 		Referer:               ref,
@@ -2105,7 +2134,7 @@ func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL
 		DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
 		RTSPRedirect:          a.settings.rtspRedirect,
 		RTSPOverTCP:           a.settings.rtspOverTCP,
-		IsFinite:              false,
+		IsFinite:              allowLocal || ch.IsMediaVOD(),
 		ForceTransmux:         a.splitEnginePlan(false),
 		SecondOpen:            a.settings.secondOpen,
 		MiniBufferTimeSec:     max(1, int(a.settings.miniBufferTime)),
@@ -2200,6 +2229,9 @@ func splitSlotRawURL(slot *splitSlot) string {
 	rawURL := strings.TrimSpace(slot.streamURL)
 	if rawURL == "" && slot.channel != nil {
 		rawURL = strings.TrimSpace(slot.channel.URL())
+		if rawURL == "" && isSplitFusionChannel(*slot.channel) {
+			rawURL = strings.TrimSpace((*slot.channel)[model.KeyFusionVideo])
+		}
 	}
 	return rawURL
 }
@@ -2356,7 +2388,7 @@ func (a *app) reapSplitSlotRuntimeFailures(s *splitWindowState, now time.Time, r
 		switch {
 		case slot.nativeSurf != nil:
 			snap := slot.nativeSnap
-			if snap.DurationSec > 0 {
+			if splitSlotFinite(slot) {
 				slot.liveProgress = splitLiveProgress{}
 				continue
 			}
@@ -2373,7 +2405,7 @@ func (a *app) reapSplitSlotRuntimeFailures(s *splitWindowState, now time.Time, r
 			// An FFmpeg live session can advertise a positive duration once it
 			// writes ENDLIST. Let the decoder drain those segments before reloading.
 			keepPolling = true
-			if vp.Duration() > 0 && !sess.LiveEOFAfterEndList() {
+			if splitSlotFinite(slot) && !sess.LiveEOFAfterEndList() {
 				slot.liveProgress = splitLiveProgress{}
 				continue
 			}
@@ -2421,7 +2453,7 @@ func (a *app) handleSplitRelayTerminal(idx int, slot *splitSlot, pollDue bool) b
 		a.failSplitRelaySlot(idx, slot, i18n.T(a.settings.language, "增强引擎异常退出：")+err.Error())
 		return true
 	}
-	if ended && (vp.Duration() <= 0 || slot.relaySess.LiveEOFAfterEndList()) {
+	if ended && (!splitSlotFinite(slot) || slot.relaySess.LiveEOFAfterEndList()) {
 		a.reconnectSplitLiveSlot(idx, slot, "直播流已中断 (EOF)")
 		return true
 	}
@@ -2771,6 +2803,12 @@ func (a *app) splitSlotsActivelyPlaying() bool {
 	return false
 }
 
+func splitSlotFinite(slot *splitSlot) bool {
+	return (slot.channel != nil && (*slot.channel).IsMediaVOD()) ||
+		(slot.vp != nil && slot.vp.Duration() > 0) ||
+		(slot.nativeSurf != nil && slot.nativeSnap.DurationSec > 0)
+}
+
 // pauseSplitSlotsForSuspend marks playing and connecting tiles for a reconnect
 // on wake. It reports whether any tile was marked.
 func (a *app) pauseSplitSlotsForSuspend() bool {
@@ -2783,7 +2821,7 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 		slot := &s.slots[i]
 		connecting := slot.loading && slot.cancel != nil
 		liveEnded := slot.channel != nil && slot.errMsg == "" && slot.nativeSurf != nil &&
-			slot.nativeSnap.DurationSec <= 0 && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended")
+			!splitSlotFinite(slot) && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended")
 		if slot.powerPaused || (!connecting && !splitSlotActivelyPlaying(slot) && !liveEnded) {
 			continue
 		}
@@ -2799,9 +2837,16 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 			continue
 		}
 		if slot.vp != nil {
+			if splitSlotFinite(slot) && !slot.relaySess.LiveEOFAfterEndList() && slot.wakePosition == 0 {
+				slot.wakePosition = max(0, slot.vp.Position())
+			}
 			slot.vp.Pause()
 		}
 		if slot.nativeSurf != nil {
+			if splitSlotFinite(slot) && slot.wakePosition == 0 {
+				pos := nativeLiveSanitizePosition(slot.nativeSnap.PositionSec, 0)
+				slot.wakePosition = max(0, time.Duration(pos*float64(time.Second)))
+			}
 			slot.nativeSurf.Pause()
 		}
 	}
@@ -2823,9 +2868,8 @@ func (a *app) splitHasPowerPausedSlots() bool {
 	return false
 }
 
-// resumeSplitSlotsAfterSuspend reconnects the tiles paused for sleep. Split
-// tiles are live streams: resuming the stale pipeline would show minutes-old
-// video or a dead connection, so each restarts on a fresh attempt.
+// resumeSplitSlotsAfterSuspend opens a fresh pipeline for each paused tile.
+// Live tiles reconnect at the live edge; finite tiles seek when ready.
 func (a *app) resumeSplitSlotsAfterSuspend() {
 	s, ok := a.lookupSplitState()
 	if !ok {

@@ -31,7 +31,7 @@ import (
 const (
 	currentBackupVersion = 1
 
-	// MaxBackupBytes bounds both the on-disk read and the store's input.
+	// MaxBackupBytes bounds the serialized backup on export and restore.
 	MaxBackupBytes   = 128 << 20
 	maxBackupRecords = 100_000
 	maxBackupConfigs = 4096
@@ -256,17 +256,29 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 		PlaybackProgress:   playbackProgress,
 		BrowserBookmarks:   bookmarks,
 	}
+	budget := &backupChannelBudget{}
+	for _, fav := range favorites {
+		if err := budget.chargeChannel(fav.Channel, 0); err != nil {
+			return nil, err
+		}
+	}
+	for _, rec := range recentlyPlayed {
+		if err := budget.chargeChannel(rec.Channel, 0); err != nil {
+			return nil, err
+		}
+	}
 	// The config section is emitted directly from the snapshot, one row at a time.
 	var buf bytes.Buffer
 	var rawSize int64
 	if err := tx.QueryRow(`SELECT coalesce(sum(octet_length(channels_json)),0) FROM configs`).Scan(&rawSize); err != nil {
 		return nil, err
 	}
-	buf.Grow(int(min(rawSize*2, MaxBackupBytes)))
+	buf.Grow(int(min(rawSize, 8<<20)))
 	configs := jsonv2.MarshalToFunc(func(enc *jsontext.Encoder, _ []*model.Config) error {
-		return writeBackupConfigs(tx, enc)
+		return writeBackupConfigs(tx, enc, budget)
 	})
-	err = jsonv2.MarshalWrite(&buf, payload.forJSON(), stdjson.DefaultOptionsV1(), jsontext.WithIndent("  "), jsonv2.WithMarshalers(configs))
+	dst := &backupSizeWriter{dst: &buf}
+	err = jsonv2.MarshalWrite(dst, payload.forJSON(), stdjson.DefaultOptionsV1(), jsontext.WithIndent("  "), jsonv2.WithMarshalers(configs))
 	if err != nil {
 		return nil, fmt.Errorf("marshal backup payload: %w", err)
 	}
@@ -274,6 +286,20 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+type backupSizeWriter struct {
+	dst io.Writer
+	n   int
+}
+
+func (w *backupSizeWriter) Write(p []byte) (int, error) {
+	if len(p) > MaxBackupBytes-w.n {
+		return 0, ErrBackupTooLarge
+	}
+	n, err := w.dst.Write(p)
+	w.n += n
+	return n, err
 }
 
 type preparedFavorite struct {
@@ -304,7 +330,7 @@ type preparedBackup struct {
 	bookmarks        []model.BrowserBookmark
 }
 
-// backupChannelBudget tracks decoded channel data during validation, before opening the restore transaction.
+// backupChannelBudget tracks the same decoded channel footprint on export and restore.
 type backupChannelBudget struct {
 	count int
 	bytes int
@@ -320,6 +346,13 @@ func (b *backupChannelBudget) charge(bytesPerRecord int) error {
 		return fmt.Errorf("备份频道数据超过上限（最大 %d MiB）", maxBackupChannelPayloadBytes>>20)
 	}
 	return nil
+}
+
+func (b *backupChannelBudget) chargeChannel(ch model.Channel, depth int) error {
+	if err := b.charge(channelSnapshotBytes(ch)); err != nil {
+		return err
+	}
+	return walkBackupRoutes(ch[model.KeySubChannels], depth, b.chargeChannel)
 }
 
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
@@ -2088,7 +2121,13 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 			return err
 		}
 	}
-	routes := strings.TrimSpace(ch[model.KeySubChannels])
+	return walkBackupRoutes(ch[model.KeySubChannels], depth, func(route model.Channel, depth int) error {
+		return validateBackupChannel(route, allowLocal, budget, depth)
+	})
+}
+
+func walkBackupRoutes(raw string, depth int, visit func(model.Channel, int) error) error {
+	routes := strings.TrimSpace(raw)
 	if routes == "" {
 		return nil
 	}
@@ -2109,7 +2148,7 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 		if err != nil {
 			return err
 		}
-		if err := validateBackupChannel(route, allowLocal, budget, depth+1); err != nil {
+		if err := visit(route, depth+1); err != nil {
 			return err
 		}
 	}
@@ -2125,10 +2164,12 @@ func channelSnapshotBytes(ch model.Channel) int {
 	n := 2 // enclosing braces
 	for k, v := range ch {
 		// "key":"value",  — quoting and the separating colon/comma, plus a per-member margin.
-		n += len(k) + len(v) + 8
+		n += backupChannelFieldBytes(k, v)
 	}
 	return n
 }
+
+func backupChannelFieldBytes(key, value string) int { return len(key) + len(value) + 8 }
 
 // forbiddenCatchupSourcePrefixes are scheme-ish prefixes a catchup template may never carry: the
 // expanded URL is handed to the player, where file: reads a local path and subfile:/concat: are
@@ -2227,14 +2268,14 @@ func validateBackupChannelLogo(raw string, allowLocal bool) error {
 	if logo == "" {
 		return nil
 	}
-	if strings.ContainsRune(logo, '\\') {
-		return fmt.Errorf("频道 %s 的地址无效", key)
-	}
 	// A local config may point at local artwork, exactly as its channels point at local media.
 	// That check runs first so a config whose own source is local is not blocked by the generic
 	// scheme ban below.
 	if allowLocal && isBackupLocalMediaURL(logo) {
 		return nil
+	}
+	if strings.ContainsRune(logo, '\\') {
+		return fmt.Errorf("频道 %s 的地址无效", key)
 	}
 	if hasForbiddenURLScheme(logo) {
 		return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
@@ -2353,7 +2394,7 @@ func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
 	return route, nil
 }
 
-func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder) error {
+func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder, budget *backupChannelBudget) error {
 	const query = `
 SELECT
 	id, title, config_type, remote_url, username, password, epg_url,
@@ -2379,7 +2420,7 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 		if err != nil {
 			return err
 		}
-		if err := writeBackupConfig(enc, cfg, raw); err != nil {
+		if err := writeBackupConfig(enc, cfg, raw, budget); err != nil {
 			return fmt.Errorf("export config %s: %w", cfg.ID, err)
 		}
 	}
@@ -2391,11 +2432,16 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 
 // Stream each channel while checking the stored []map[string]string shape. Only
 // the small config metadata passes through a separate encoder.
-func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte) error {
+func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget) error {
+	if len(cfg.LastPlay) > 0 {
+		if err := budget.chargeChannel(cfg.LastPlay, 0); err != nil {
+			return err
+		}
+	}
 	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 		return err
 	}
-	count, err := writeStoredChannels(enc, raw)
+	count, err := writeStoredChannels(enc, raw, budget)
 	if err != nil {
 		return err
 	}
@@ -2431,7 +2477,7 @@ func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte) err
 
 // The enclosing config omits an empty channels field. A nonempty list
 // contains channel objects with string values (or historical null maps).
-func writeStoredChannels(enc *jsontext.Encoder, raw []byte) (int, error) {
+func writeStoredChannels(enc *jsontext.Encoder, raw []byte, budget *backupChannelBudget) (int, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return 0, nil
@@ -2454,6 +2500,8 @@ func writeStoredChannels(enc *jsontext.Encoder, raw []byte) (int, error) {
 		}
 	}
 	count := 0
+	var field, routes string
+	var recordBytes int
 	for dec.StackDepth() > 0 {
 		depth := dec.StackDepth()
 		t, err := dec.ReadToken()
@@ -2465,12 +2513,33 @@ func writeStoredChannels(enc *jsontext.Encoder, raw []byte) (int, error) {
 				return 0, errors.New("expected channel object")
 			}
 			count++
+			recordBytes, routes = 2, ""
 		}
 		if depth == 2 && t.Kind() != jsontext.KindEndObject && t.Kind() != jsontext.KindString {
 			if t.Kind() != jsontext.KindNull {
 				return 0, errors.New("expected channel string")
 			}
 			t = jsontext.String("") // decoding a JSON null into a Go string gives its zero value
+		}
+		if depth == 2 && t.Kind() == jsontext.KindString {
+			_, position := dec.StackIndex(2)
+			if position%2 == 1 {
+				field = t.String()
+			} else {
+				value := t.String()
+				recordBytes += backupChannelFieldBytes(field, value)
+				if field == model.KeySubChannels {
+					routes = value
+				}
+			}
+		}
+		if (depth == 2 && t.Kind() == jsontext.KindEndObject) || (depth == 1 && t.Kind() == jsontext.KindNull) {
+			if err := budget.charge(recordBytes); err != nil {
+				return 0, err
+			}
+			if err := walkBackupRoutes(routes, 0, budget.chargeChannel); err != nil {
+				return 0, err
+			}
 		}
 		if nonempty {
 			if err := enc.WriteToken(t); err != nil {

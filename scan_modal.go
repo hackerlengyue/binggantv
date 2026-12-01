@@ -394,25 +394,13 @@ func (a *app) startScanTool() {
 	if rawUA == "" {
 		rawUA = strings.TrimSpace(a.settings.customUserAgent)
 	}
-	ua := ""
-	if rawUA != "" {
-		resolved := a.resolveUA(rawUA)
-		if scanUA != "" || resolved != defaultPlatformUserAgent() {
-			ua = resolved
-		}
+	if scanUA == "" && rawUA == defaultPlatformUserAgent() {
+		rawUA = ""
 	}
 	if scanUA != "" {
 		for k := range hdrs {
 			if strings.EqualFold(k, "User-Agent") {
 				delete(hdrs, k)
-			}
-		}
-	} else {
-		for k, v := range hdrs {
-			if strings.EqualFold(k, "User-Agent") {
-				if resolved := strings.TrimSpace(a.resolveUA(v)); resolved != "" {
-					hdrs[k] = resolved
-				}
 			}
 		}
 	}
@@ -448,7 +436,7 @@ func (a *app) startScanTool() {
 		Concurrency:        conc,
 		Timeout:            timeout,
 		MaxCandidates:      defaultScanMaxCandidates,
-		UserAgent:          ua,
+		UserAgent:          rawUA,
 		Headers:            hdrs,
 		ProxyURL:           scanProxyURL,
 		DisableSystemProxy: !a.settings.useSystemHTTPProxy,

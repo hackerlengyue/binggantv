@@ -216,8 +216,8 @@ func TestDIYPCacheUsesRequestedTimeZone(t *testing.T) {
 			t.Fatalf("offset %d: current = %+v, programmes = %+v", offset, result.Current, result.Programs)
 		}
 	}
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("made %d requests, want one per zone", got)
+	if got := requests.Load(); got != 4 {
+		t.Fatalf("made %d requests, want today and yesterday per zone", got)
 	}
 }
 
@@ -243,6 +243,33 @@ func TestDIYPLookupFindsOvernightProgrammeAcrossSkippedCivilDay(t *testing.T) {
 	got := mgr.Lookup(t.Context(), server.Client(), model.Channel{model.KeyName: "News"}, specs, now)
 	if got.Current == nil || got.Current.Title != "Overnight" || got.Next == nil || got.Next.Title != "Morning" {
 		t.Fatalf("expected Overnight followed by Morning, got %+v", got)
+	}
+}
+
+func TestDIYPLookupKeepsOvernightProgrammeAfterItAired(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("date") {
+		case "2026-01-01":
+			fmt.Fprint(w, `{"epg_data":[{"start":"15:00","end":"16:00","title":"Yesterday"},{"start":"23:00","end":"01:00","title":"Overnight"}]}`)
+		case "2026-01-02":
+			fmt.Fprint(w, `{"epg_data":[{"start":"01:00","end":"12:00","title":"Morning"}]}`)
+		default:
+			http.Error(w, "unexpected date", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	mgr := NewManager("", time.Hour)
+	specs := []SourceSpec{{URL: server.URL, Kind: formatDIYP}}
+	ch := model.Channel{model.KeyName: "News"}
+	now := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	got := mgr.Lookup(t.Context(), server.Client(), ch, specs, now)
+	if !got.UsedDIYP || len(got.Programs) != 2 || got.Programs[0].Title != "Overnight" ||
+		got.Current == nil || got.Current.Title != "Morning" {
+		t.Fatalf("today's guide should retain only yesterday's overlapping programme: %+v", got)
+	}
+	got = mgr.LookupForDate(t.Context(), server.Client(), ch, specs, now, now.AddDate(0, 0, -1))
+	if !got.UsedDIYP || len(got.Programs) != 2 || got.Programs[0].Title != "Yesterday" || got.Programs[1].Title != "Overnight" {
+		t.Fatalf("backfill should include all of yesterday: %+v", got)
 	}
 }
 
@@ -471,9 +498,9 @@ func TestLookupDIYPDetection(t *testing.T) {
 		name, path, kind string
 		wantRequests     int32
 	}{
-		{"extensionless", "/guide", "", 3},
-		{"explicit", "/guide.xml", "diyp", 3},
-		{"XML returning JSON", "/guide.xml", "", 4},
+		{"extensionless", "/guide", "", 4},
+		{"explicit", "/guide.xml", "diyp", 4},
+		{"XML returning JSON", "/guide.xml", "", 5},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var requests atomic.Int32

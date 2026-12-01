@@ -43,7 +43,7 @@
   {
     "id":"douyin", "pages":["www.douyin.com","douyin.com","live.douyin.com"], "vod":["/"], "liveHosts":["live.douyin.com"],
     "media":["douyinvod.com","zjcdn.com","ibytedtos.com","amemv.com","douyincdn.com"],
-    "directHosts":["douyinvod.com"], "directPaths":["/video/tos/"],
+    "directHosts":["douyinvod.com"], "directPaths":["/video/tos/"], "adFlags":["is_ads","isAds","is_ad","isAd"],
     "api":[["douyin.com","/aweme/v1/web/aweme/detail/"],["live.douyin.com","/webcast/room/web/enter/"]]
   },
   {

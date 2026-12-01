@@ -188,6 +188,7 @@ type browserWindowState struct {
 	bookmarkLoadSeq    uint64
 	bookmarksLoaded    bool
 	bookmarkLoading    bool
+	bookmarkWriting    bool
 	bookmarkErr        string
 	statusMsg          string
 	statusErr          bool
@@ -1145,14 +1146,15 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 			}
 		}
 		epochChanged := sameDocument && page.Epoch > previous.Epoch
-		if sameRoute && epochChanged {
+		documentChanged := previous.Document != "" && page.Document != "" && !sameDocument
+		if sameRoute && (epochChanged || documentChanged) {
 			browserClearCollectedStreamsLocked(tab)
 		}
 		if previous.Document != page.Document || epochChanged {
 			tab.snifferAckID = ""
 		}
-		// URL updates clear the collector on a route change. The epoch check above also catches
-		// a same-document round trip that returned to the same route between polls.
+		// URL updates clear the collector on a route change. Document and epoch
+		// changes also retire captures if the address stayed the same.
 		st.updateBrowserPageURLLocked(tab, page.Href)
 		tab.snifferPage = page
 	}
@@ -2589,6 +2591,10 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 	tr := i18n.Translator(a.settings.language)
 	db := a.store
 	st.mu.Lock()
+	if st.closed || st.bookmarkWriting {
+		st.mu.Unlock()
+		return
+	}
 	st.bookmarkLoadSeq++
 	seq := st.bookmarkLoadSeq
 	if db == nil {
@@ -2718,46 +2724,67 @@ func (a *app) browserToggleBookmark(st *browserWindowState, tab *browserTab) {
 		return
 	}
 	st.mu.Lock()
-	canToggle := st.bookmarksLoaded && !st.bookmarkLoading
+	canToggle := st.bookmarksLoaded && !st.bookmarkLoading && !st.bookmarkWriting
 	st.mu.Unlock()
 	if !canToggle {
 		return
 	}
-	if _, ok := a.browserBookmarkFor(st, tab.url); ok {
-		if err := a.store.RemoveBrowserBookmarkByURL(tab.url); err != nil {
-			st.setStatus(tr("删除书签失败：")+err.Error(), true)
-			return
-		}
-		a.refreshBrowserBookmarks(st)
-		st.setStatus(tr("书签已删除"), false)
+	target := tab.url
+	if _, ok := a.browserBookmarkFor(st, target); ok {
+		a.runBrowserBookmarkMutation(st, "删除书签失败：", "书签已删除", func(db *store.Store) error {
+			return db.RemoveBrowserBookmarkByURL(target)
+		})
 		return
 	}
-	if _, err := a.store.UpsertBrowserBookmark(model.BrowserBookmark{
-		Title: strings.TrimSpace(tab.title),
-		URL:   tab.url,
-	}); err != nil {
-		if errors.Is(err, store.ErrBookmarkLimitReached) {
-			st.setStatus(i18n.T(a.settings.language, err.Error()), true)
-		} else {
-			st.setStatus(tr("保存书签失败：")+err.Error(), true)
-		}
-		return
-	}
-	a.refreshBrowserBookmarks(st)
-	st.setStatus(tr("书签已保存"), false)
+	bm := model.BrowserBookmark{Title: strings.TrimSpace(tab.title), URL: target}
+	a.runBrowserBookmarkMutation(st, "保存书签失败：", "书签已保存", func(db *store.Store) error {
+		_, err := db.UpsertBrowserBookmark(bm)
+		return err
+	})
 }
 
 // browserRemoveBookmark deletes one saved bookmark.
 func (a *app) browserRemoveBookmark(st *browserWindowState, bm model.BrowserBookmark) {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	if a.store != nil {
-		if err := a.store.RemoveBrowserBookmark(bm.RecordID); err != nil {
-			st.setStatus(tr("删除书签失败：")+err.Error(), true)
-			return
-		}
+	id := bm.RecordID
+	a.runBrowserBookmarkMutation(st, "删除书签失败：", "书签已删除", func(db *store.Store) error {
+		return db.RemoveBrowserBookmark(id)
+	})
+}
+
+func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, success string, mutate func(*store.Store) error) {
+	tr := i18n.Translator(a.settings.language)
+	if a.store == nil {
+		st.setStatus(tr("本地存储不可用"), true)
+		return
 	}
-	a.refreshBrowserBookmarks(st)
-	st.setStatus(tr("书签已删除"), false)
+	st.mu.Lock()
+	if st.closed || st.bookmarkWriting || st.bookmarkLoading {
+		st.mu.Unlock()
+		return
+	}
+	st.bookmarkWriting = true
+	st.mu.Unlock()
+	a.runStoreMutation(func(db *store.Store) func() {
+		err := mutate(db)
+		return func() {
+			st.mu.Lock()
+			st.bookmarkWriting = false
+			closed := st.closed
+			st.mu.Unlock()
+			if closed {
+				return
+			}
+			switch {
+			case errors.Is(err, store.ErrBookmarkLimitReached):
+				st.setStatus(tr(err.Error()), true)
+			case err != nil:
+				st.setStatus(tr(failure)+err.Error(), true)
+			default:
+				a.refreshBrowserBookmarks(st)
+				st.setStatus(tr(success), false)
+			}
+		}
+	})
 }
 
 // Sniffed streams → player and configs.
@@ -2769,12 +2796,18 @@ func (a *app) browserChannelFromStream(stream browser.SniffedStream) model.Chann
 }
 
 func browserChannelForStream(stream browser.SniffedStream, tr func(string) string) model.Channel {
+	referer, audio := stream.PlaybackContext()
 	ch := model.Channel{
 		model.KeyName:          browserStreamName(stream, tr),
 		model.KeyURL:           stream.URL,
 		model.KeyGroupTitle:    tr("嗅探浏览器"),
-		model.KeyHTTPReferrer:  strings.TrimSpace(stream.Referer),
 		model.KeyHTTPUserAgent: strings.TrimSpace(stream.UserAgent),
+	}
+	if referer != "" {
+		ch[model.KeyHTTPReferrer] = referer
+	}
+	if stream.MediaID != "" {
+		ch[model.KeyMediaID] = stream.MediaID
 	}
 	switch stream.MediaMode {
 	case "vod", "live":
@@ -2786,8 +2819,7 @@ func browserChannelForStream(stream browser.SniffedStream, tr func(string) strin
 			delete(ch, model.KeyMediaDurationSec)
 		}
 	}
-	if audio := browser.SafeAudioURL(stream.Referer, stream.Referer, stream.AudioURL); audio != "" && audio != stream.URL &&
-		browser.SniffTargetAllowed(stream.Referer, stream.URL) {
+	if audio != "" {
 		ch[model.KeyIsFusion], ch[model.KeyFusionVideo], ch[model.KeyFusionAudio] = "1", stream.URL, audio
 	}
 	ch.EnsureKey()
@@ -3383,7 +3415,7 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 	backDisabled := !hasLiveView || !tab.canGoBack
 	forwardDisabled := !hasLiveView || !tab.canGoForward
 	bookmarkCount := len(st.bookmarks)
-	bookmarkBusy := !st.bookmarksLoaded || st.bookmarkLoading
+	bookmarkBusy := !st.bookmarksLoaded || st.bookmarkLoading || st.bookmarkWriting
 	tabZoom := browserTabZoomLocked(tab)
 	muted := tab.muted
 	sniffCount := tab.snifferBadgeCount()

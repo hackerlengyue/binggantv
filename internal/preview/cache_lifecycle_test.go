@@ -98,6 +98,51 @@ type latencyTransportFunc func(*http.Request) (*http.Response, error)
 
 func (f latencyTransportFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func TestRefreshLatencyBypassesFreshCacheAndCoalescesInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mgr := NewManager("", "", 1, time.Second)
+		defer mgr.CancelAll()
+		const key = "key"
+		const stream = "http://127.0.0.1/live"
+		mgr.mu.Lock()
+		mgr.storeLatencyLocked(key, LatencyEntry{ProbedAt: time.Now()})
+		mgr.mu.Unlock()
+
+		release := make(chan struct{})
+		var requests int
+		client := &http.Client{Transport: latencyTransportFunc(func(*http.Request) (*http.Response, error) {
+			requests++
+			<-release
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("media"))}, nil
+		})}
+		defer func() {
+			if release != nil {
+				close(release)
+				synctest.Wait()
+			}
+		}()
+		var cached, measured []LatencyEntry
+		mgr.RequestLatency(t.Context(), client, key, stream, "", nil, func(entry LatencyEntry) { cached = append(cached, entry) })
+		if len(cached) != 1 || cached[0].Reachable {
+			t.Fatalf("automatic probe did not use the seeded result: %+v", cached)
+		}
+		onDone := func(entry LatencyEntry) { measured = append(measured, entry) }
+		mgr.RefreshLatency(t.Context(), client, key, stream, "", nil, onDone)
+		mgr.RefreshLatency(t.Context(), client, key, stream, "", nil, onDone)
+		synctest.Wait()
+		if requests != 1 || len(measured) != 0 {
+			t.Errorf("refresh started %d requests and reported %d results while blocked", requests, len(measured))
+		}
+		close(release)
+		synctest.Wait()
+		release = nil
+		entry, ok := mgr.GetLatency(key)
+		if !ok || !entry.Reachable || len(measured) != 1 || measured[0] != entry {
+			t.Errorf("refreshed cache = %+v, %v; measured %v", entry, ok, measured)
+		}
+	})
+}
+
 func TestInvalidatedLatencyCannotReplaceFreshProbe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mgr := NewManager("", "", 1, time.Second)

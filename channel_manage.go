@@ -2578,6 +2578,7 @@ func (a *app) clearImportedLogoCache() {
 // so a language change or a reset while the picker is up cannot race with it.
 type channelLogoImportScope struct {
 	gen      uint64
+	logoRev  uint64
 	formOpen bool
 	cfgID    string
 	tab      int
@@ -2595,8 +2596,10 @@ type channelLogoImportScope struct {
 // captureChannelLogoImport records the scope of an import on the UI thread, before the blocking
 // file picker runs on its own goroutine.
 func (a *app) captureChannelLogoImport() channelLogoImportScope {
+	a.chFormLogoRev++
 	return channelLogoImportScope{
 		gen:             a.channelModalGen,
+		logoRev:         a.chFormLogoRev,
 		formOpen:        a.channelModalOpen,
 		cfgID:           a.channelModalCfgID,
 		tab:             a.channelModalTab,
@@ -2660,6 +2663,9 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 	a.dispatch(func() {
 		if cleanup != nil {
 			defer cleanup()
+		}
+		if a.chFormLogoRev != scope.logoRev {
+			return
 		}
 		// The picker blocks the window, not the app: the form may have been closed, reopened for
 		// another channel, or had its name edited while it was up. Only the exact form that
@@ -2881,7 +2887,11 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	}
 	if needLatency {
 		if client, err := a.httpClientForChannel(cfg, ch); err == nil {
-			a.previewMgr.RequestLatency(a.baseContext(), client, key, ch.URL(), ua, hdrs, func(_ preview.LatencyEntry) {
+			request := a.previewMgr.RequestLatency
+			if forceLatency {
+				request = a.previewMgr.RefreshLatency
+			}
+			request(a.baseContext(), client, key, ch.URL(), ua, hdrs, func(_ preview.LatencyEntry) {
 				a.dispatchTo(winScopeMain, func() {})
 			})
 		}
@@ -2939,137 +2949,75 @@ func (a *app) deleteChannelFromConfig(cfgID, entryID string) error {
 }
 
 // batchDeleteChannelsFromConfig atomically removes all matching entryIDs from a writable config.
-// The Player, Main and Settings windows list the config's channels, so they are asked to repaint.
 func (a *app) batchDeleteChannelsFromConfig(cfgID string, entryIDs map[string]bool) error {
-	if len(entryIDs) == 0 {
-		return nil
-	}
-	cur := a.findConfigByID(cfgID)
-	if cur == nil {
-		return errors.New("目标配置不存在")
-	}
-	if !isConfigWritable(cur) {
-		return errors.New("仅本地配置和空白配置支持删除频道")
-	}
-	const maxAttempts = 4
-	for range maxAttempts {
-		cp := cloneConfig(cur)
+	return a.applyChannelBatchMutation(cfgID, entryIDs, "仅本地配置和空白配置支持删除频道", func(cp *model.Config) int {
 		before := len(cp.Channels)
 		cp.Channels = slices.DeleteFunc(cp.Channels, func(ch model.Channel) bool {
 			return entryIDs[ch.EntryID()]
 		})
-		removed := before - len(cp.Channels)
-		if removed == 0 {
-			return nil
-		}
-		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
-		cp.NormalizeDefaults()
-
-		if a.store == nil {
-			cp.Selected = cur.Selected
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
-			a.invalidateOtherWindows()
-			return nil
-		}
-		prep, err := store.PrepareConfigSaveNormalized(cp)
-		if err != nil {
-			return err
-		}
-		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
-		if err == nil {
-			cp.Selected = cur.Selected
-			cp.Rev = newRev
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
-			a.invalidateOtherWindows()
-			return nil
-		}
-		if !errors.Is(err, store.ErrConfigConflict) {
-			return err
-		}
-		fresh, getErr := a.store.GetConfig(cur.ID)
-		if getErr != nil {
-			return getErr
-		}
-		fresh.NormalizeDefaults()
-		fresh.Selected = cur.Selected
-		*cur = *fresh
-		a.bumpConfigRev(cur.ID)
-	}
-	return store.ErrConfigConflict
+		return before - len(cp.Channels)
+	}, func(removed int) {
+		a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
+	})
 }
 
 // batchMoveChannelsGroup atomically moves selected channels to targetGroup via SQLite CAS.
-// The moved channels change category on every window that lists them, so they are asked to repaint.
 func (a *app) batchMoveChannelsGroup(cfgID string, entryIDs map[string]bool, targetGroup string) error {
 	targetGroup = strings.TrimSpace(targetGroup)
 	if targetGroup == "" {
 		targetGroup = model.DefaultUncategorizedGroup
 	}
-	if len(entryIDs) == 0 {
-		return nil
-	}
-	cur := a.findConfigByID(cfgID)
-	if cur == nil {
-		return errors.New("目标配置不存在")
-	}
-	if !isConfigWritable(cur) {
-		return errors.New("仅本地配置和空白配置支持批量移动分组")
-	}
-	const maxAttempts = 4
-	for range maxAttempts {
-		cp := cloneConfig(cur)
+	selectionRev := a.batchSelectionRev
+	return a.applyChannelBatchMutation(cfgID, entryIDs, "仅本地配置和空白配置支持批量移动分组", func(cp *model.Config) int {
 		moved := 0
-		for i := range cp.Channels {
-			if entryIDs[cp.Channels[i].EntryID()] {
-				cp.Channels[i][model.KeyGroupTitle] = targetGroup
+		for _, ch := range cp.Channels {
+			if entryIDs[ch.EntryID()] {
+				ch[model.KeyGroupTitle] = targetGroup
 				moved++
 			}
 		}
-		if moved == 0 {
-			return nil
+		return moved
+	}, func(moved int) {
+		if a.activeConfigID == cfgID && a.batchSelectionRev == selectionRev {
+			a.clearBatchSelection()
+		}
+		a.setNotice(fmt.Sprintf(a.locText("已将 %d 个频道移动到「%s」"), moved, targetGroup), false)
+	})
+}
+
+func (a *app) applyChannelBatchMutation(cfgID string, entryIDs map[string]bool, unsupported string, change func(*model.Config) int, done func(int)) error {
+	if len(entryIDs) == 0 {
+		return nil
+	}
+	cfg := a.findConfigByID(cfgID)
+	if cfg == nil {
+		return errors.New("目标配置不存在")
+	}
+	if !isConfigWritable(cfg) {
+		return errors.New(unsupported)
+	}
+	count := 0
+	mutate := func(cp *model.Config) error {
+		count = change(cp)
+		if count == 0 {
+			return errChannelsUnchanged
 		}
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
 		cp.NormalizeDefaults()
-
-		if a.store == nil {
-			cp.Selected = cur.Selected
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf(a.locText("已将 %d 个频道移动到「%s」"), moved, targetGroup), false)
-			a.invalidateOtherWindows()
-			return nil
-		}
-		prep, err := store.PrepareConfigSaveNormalized(cp)
-		if err != nil {
-			return err
-		}
-		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
-		if err == nil {
-			cp.Selected = cur.Selected
-			cp.Rev = newRev
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.setNotice(fmt.Sprintf(a.locText("已将 %d 个频道移动到「%s」"), moved, targetGroup), false)
-			a.invalidateOtherWindows()
-			return nil
-		}
-		if !errors.Is(err, store.ErrConfigConflict) {
-			return err
-		}
-		fresh, getErr := a.store.GetConfig(cur.ID)
-		if getErr != nil {
-			return getErr
-		}
-		fresh.NormalizeDefaults()
-		fresh.Selected = cur.Selected
-		*cur = *fresh
-		a.bumpConfigRev(cur.ID)
+		return nil
 	}
-	return store.ErrConfigConflict
+	if a.store != nil && a.hasDispatcher() {
+		a.mutateStoredChannels(cfgID, mutate, func(*model.Config) { done(count) })
+		return nil
+	}
+	err := a.commitConfigMutationCAS(cfg, mutate)
+	if errors.Is(err, errChannelsUnchanged) {
+		return nil
+	}
+	if err == nil {
+		done(count)
+	}
+	return err
 }
 
 // channelMoveTarget returns the index in cfg.Channels of the channel listed directly above
@@ -3536,7 +3484,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 	if a.store != nil && a.hasDispatcher() {
 		a.mutateStoredChannels(cfgID, func(cfg *model.Config) error {
 			if !moveListedChannels(cfg) {
-				return errChannelOrderUnchanged
+				return errChannelsUnchanged
 			}
 			return nil
 		}, func(*model.Config) {})
@@ -4255,7 +4203,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 	a.invalidateOtherWindows()
 }
 
-var errChannelOrderUnchanged = errors.New("unchanged channel order")
+var errChannelsUnchanged = errors.New("channels unchanged")
 
 // mutateStoredChannels reads a complete private row on the worker for each
 // CAS attempt. A newer committed revision always wins during publication.
@@ -4287,7 +4235,7 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 			}
 		}
 		return func() {
-			if errors.Is(err, errChannelOrderUnchanged) {
+			if errors.Is(err, errChannelsUnchanged) {
 				return
 			}
 			if err != nil {
