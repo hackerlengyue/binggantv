@@ -1123,9 +1123,16 @@ func (a *app) fusionCastAudioOffsetMsForConfig(cfgID string, ch model.Channel) i
 }
 
 func (a *app) savedFusionAudioOffsetMs(key, legacy string, fallback int) int {
-	if a.store == nil {
+	fallback = clampFusionAudioOffsetMs(fallback)
+	if a.store == nil || a.isShuttingDown() || !a.storeRestoreMu.TryRLock() {
 		return fallback
 	}
+	defer a.storeRestoreMu.RUnlock()
+	// Shutdown drains tracked store work before closing SQLite, including reads.
+	if !a.beginStoreWrite() {
+		return fallback
+	}
+	defer a.endStoreWrite()
 	for i, lookup := range [2]string{key, legacy} {
 		if lookup == "" || (i == 1 && lookup == key) {
 			continue
@@ -3873,6 +3880,7 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 		// Playing entry and drops the display wake lock.
 		if a.player.playing && (prev.State == "playing" || snap.PiPActive || prev.PiPActive) {
 			a.player.playing = false
+			a.setReceivedTransportState("PAUSED_PLAYBACK")
 			a.saveActivePlaybackProgress()
 			if a.captionCaptureFollowsTransport() {
 				a.stopLiveASRCapture(false)
@@ -3881,6 +3889,7 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 	case "playing":
 		if !a.player.playing && (prev.State == "paused" || pausedBeforeBuffering) {
 			a.player.playing = true
+			a.setReceivedTransportState("PLAYING")
 			a.claimMainPlayerAudio()
 			if a.captionCaptureFollowsTransport() {
 				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
@@ -5913,20 +5922,9 @@ func (a *app) syncActiveRouteFusionOffset() {
 	if ch == nil {
 		ch = a.player.channel
 	}
-	a.player.audioOffsetM = channelDefaultFusionAudioOffsetMs(ch)
-	if a.store != nil {
-		if key := a.activeRouteFusionCalibrationKey(ch); key != "" {
-			if cal, ok, err := a.store.GetFusionCalibration(key); err == nil && ok {
-				a.player.audioOffsetM = clampFusionAudioOffsetMs(cal.AudioDelayMs)
-				return
-			}
-			if legacy := a.activeRouteFusionCalibrationLegacyKey(ch); legacy != "" && legacy != key {
-				if cal, ok, err := a.store.GetFusionCalibration(legacy); err == nil && ok {
-					a.player.audioOffsetM = clampFusionAudioOffsetMs(cal.AudioDelayMs)
-				}
-			}
-		}
-	}
+	a.player.audioOffsetM = a.savedFusionAudioOffsetMs(
+		a.activeRouteFusionCalibrationKey(ch), a.activeRouteFusionCalibrationLegacyKey(ch), channelDefaultFusionAudioOffsetMs(ch),
+	)
 }
 
 func (a *app) saveFusionCalibrationOffset() {
@@ -10556,6 +10554,7 @@ func subtitleTrackMenuLabels(lang i18n.Lang, tracks []player.TrackItem, fallback
 
 func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, body func()) {
 	_ = applyAPTVTheme(c, true, "")
+	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
