@@ -31,6 +31,8 @@ import (
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/encoding/ianaindex"
 	"golang.org/x/text/encoding/simplifiedchinese"
 
 	"binggantv/internal/parser/m3u"
@@ -470,20 +472,28 @@ func decodeCaptionBytes(raw []byte, charset string) string {
 	case bytes.HasPrefix(raw, []byte("\xef\xbb\xbf")):
 		return string(raw[3:])
 	}
-	// A server's explicit charset resolves byte sequences that are legible
-	// in both Windows-1252 and GBK.
+	// An explicit legacy charset takes precedence over encoding guesses.
+	label := strings.ToLower(strings.TrimSpace(charset))
 	var declared encoding.Encoding
-	switch strings.ToLower(charset) {
+	switch label {
+	case "", "utf-8", "utf8":
 	case "windows-1252", "cp1252":
 		declared = charmap.Windows1252
+	case "iso-8859-1":
+		declared = charmap.ISO8859_1
 	case "gbk", "gb2312", "cp936", "windows-936":
 		declared = simplifiedchinese.GBK
 	case "gb18030":
 		declared = simplifiedchinese.GB18030
+	default:
+		declared, _ = htmlindex.Get(label)
+		if declared == nil || declared == encoding.Replacement {
+			declared, _ = ianaindex.MIME.Encoding(label)
+		}
 	}
-	if declared != nil {
+	if declared != nil && declared != encoding.Replacement {
 		if decoded, err := declared.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
-			return string(decoded)
+			return strings.TrimPrefix(string(decoded), "\ufeff")
 		}
 	}
 	if order, ok := detectBOMlessCaptionUTF16(raw); ok {

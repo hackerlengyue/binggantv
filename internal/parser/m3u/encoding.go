@@ -8,8 +8,10 @@ import (
 
 	"github.com/wlynxg/chardet"
 	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/ianaindex"
 	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/korean"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/traditionalchinese"
 	"golang.org/x/text/encoding/unicode"
@@ -86,6 +88,7 @@ func decodeToUTF8Bytes(raw []byte) []byte {
 	}
 
 	var legacy encoding.Encoding
+	tryGBK := res.Confidence < 0.5 && strings.HasPrefix(cs, "WINDOWS-125")
 	switch {
 	case cs == "UTF-8" || cs == "UTF8":
 		return bytes.ToValidUTF8(raw, nil)
@@ -103,8 +106,26 @@ func decodeToUTF8Bytes(raw []byte) []byte {
 		legacy = simplifiedchinese.GB18030
 	case strings.HasPrefix(cs, "ISO-8859-"), strings.HasPrefix(cs, "WINDOWS-125"):
 		legacy, _ = ianaindex.MIME.Encoding(cs)
+	case cs == "CP932":
+		legacy = japanese.ShiftJIS
+	case cs == "CP949":
+		legacy = korean.EUCKR
+	default:
+		if cs != "" {
+			legacy, _ = htmlindex.Get(cs)
+			if legacy == nil || legacy == encoding.Replacement {
+				legacy, _ = ianaindex.MIME.Encoding(cs)
+			}
+			if legacy == encoding.Replacement {
+				legacy = nil
+			}
+			// Two GBK characters can register as low-confidence single-byte text.
+			tryGBK = res.Confidence < 0.7 && len(bytes.TrimFunc(raw, func(r rune) bool {
+				return r < utf8.RuneSelf
+			})) == 4
+		}
 	}
-	if legacy == nil || (res.Confidence < 0.5 && strings.HasPrefix(cs, "WINDOWS-125")) {
+	if legacy == nil || tryGBK {
 		if out := decodeLikelyGBK(raw); out != nil {
 			return out
 		}
