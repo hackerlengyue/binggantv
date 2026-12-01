@@ -33,10 +33,13 @@ func TestWave31LaneDTemplateBudget(t *testing.T) {
 		{"int product would overflow", "https://host/(1-" + strconv.Itoa(math.MaxInt) + ")", math.MaxInt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if n, err := CountCandidates(tc.template, tc.limit); n != 0 || !errors.Is(err, errExpandedByteLimit) {
+			n, err := CountCandidates(tc.template, tc.limit)
+			var exp *ExpansionError
+			if n != 0 || !errors.As(err, &exp) || exp.Kind != ExpansionByteLimit || exp.Limit != MaxExpandedBytes {
 				t.Fatalf("count = %d, error = %v, want byte budget error", n, err)
 			}
-			if got, err := ExpandTemplate(tc.template, tc.limit); got != nil || !errors.Is(err, errExpandedByteLimit) {
+			got, err := ExpandTemplate(tc.template, tc.limit)
+			if got != nil || !errors.As(err, &exp) || exp.Kind != ExpansionByteLimit || exp.Limit != MaxExpandedBytes {
 				t.Fatalf("expanded %d candidates, error = %v, want byte budget error", len(got), err)
 			}
 		})

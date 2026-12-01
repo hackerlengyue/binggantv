@@ -218,6 +218,8 @@ func scanTemplateErrorText(language string, err error) string {
 	switch exp.Kind {
 	case scan.ExpansionTooManyCandidates:
 		reason = fmt.Sprintf(i18n.T(language, "候选地址数量超过上限（%d）"), exp.Limit)
+	case scan.ExpansionByteLimit:
+		reason = fmt.Sprintf(i18n.T(language, "展开后的链接总长度超过上限（%d 字节）"), exp.Limit)
 	case scan.ExpansionDescendingRange:
 		reason = i18n.T(language, "扫描区间的起止顺序有误")
 	default:

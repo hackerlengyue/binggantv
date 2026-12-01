@@ -13,18 +13,17 @@ type ExpansionErrorKind string
 // MaxExpandedBytes limits the total URL buffer capacity reserved by one expansion.
 const MaxExpandedBytes = 8 << 20
 
-var errExpandedByteLimit = fmt.Errorf("expanded scan URLs exceed the byte budget of %d bytes", MaxExpandedBytes)
-
 const (
 	ExpansionEmptyTemplate                ExpansionErrorKind = "emptyTemplate"
 	ExpansionMissingRange                 ExpansionErrorKind = "missingRange"
 	ExpansionMalformedRange               ExpansionErrorKind = "malformedRange"
 	ExpansionDescendingRange              ExpansionErrorKind = "descendingRange"
+	ExpansionByteLimit                    ExpansionErrorKind = "byteLimit"
 	ExpansionTooManyCandidates            ExpansionErrorKind = "tooManyCandidates"
 	ExpansionInvalidMaximumCandidateCount ExpansionErrorKind = "invalidMaximumCandidateCount"
 )
 
-// ExpansionError describes an invalid template, range, or candidate limit.
+// ExpansionError describes a template validation or expansion limit failure.
 type ExpansionError struct {
 	Kind  ExpansionErrorKind
 	Range string
@@ -41,6 +40,8 @@ func (e *ExpansionError) Error() string {
 		return fmt.Sprintf("malformed scan range %q", e.Range)
 	case ExpansionDescendingRange:
 		return fmt.Sprintf("descending scan range %q", e.Range)
+	case ExpansionByteLimit:
+		return fmt.Sprintf("expanded scan URLs exceed the byte budget of %d bytes", e.Limit)
 	case ExpansionTooManyCandidates:
 		return fmt.Sprintf("scan URL template exceeds the limit of %d candidates", e.Limit)
 	case ExpansionInvalidMaximumCandidateCount:
@@ -157,7 +158,7 @@ func parseTemplate(template string, limit int) ([]templateRange, string, int, er
 		return nil, "", 0, &ExpansionError{Kind: ExpansionMissingRange}
 	}
 	if expandedURLCapacity(ranges, rest) > MaxExpandedBytes/count {
-		return nil, "", 0, errExpandedByteLimit
+		return nil, "", 0, &ExpansionError{Kind: ExpansionByteLimit, Limit: MaxExpandedBytes}
 	}
 	return ranges, rest, count, nil
 }

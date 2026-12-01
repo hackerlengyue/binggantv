@@ -765,7 +765,7 @@ check_portability() {
 	local bin="$1" deps
 	command -v otool >/dev/null 2>&1 || return 0
 	# Each slice has its own unindented header; only dependency lines are indented.
-	deps="$(otool -arch all -L "$bin" 2>/dev/null | awk '/^[[:space:]]/ {print $1}' | grep -Ev '^(/usr/lib/|/System/)' || true)"
+	deps="$(otool -arch all -L "$bin" 2>/dev/null | awk '/^[[:space:]]/ {print $1}' | grep -Ev '^(/usr/lib/|/System/)' | sort -u || true)"
 	[[ -n "$deps" ]] || return 0
 	if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
 		die "$(basename "$bin") is not portable because it links to non-system libraries:
