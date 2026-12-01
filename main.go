@@ -1973,13 +1973,9 @@ func asrModelLanguageForID(id string) string {
 // model advertises a known language, translation uses that language as the
 // source instead of auto-detection.
 func (a *app) translatorSourceLang() string {
-	name := strings.TrimSpace(a.settings.asrModelName)
-	if name == "" || name == "未选择" {
-		return "auto"
-	}
-	id := a.selectedASRModelID()
+	id := a.channelASRModel(a.player.channel)
 	if id == "" {
-		return "auto"
+		id = globalASRModelID(a.settings.asrModelName)
 	}
 	if lang := asrModelLanguageForID(id); lang != "" {
 		return lang

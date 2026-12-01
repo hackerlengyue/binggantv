@@ -3574,6 +3574,18 @@ func nativeSnapshotPlaybackStarted(snap player.BackendSnapshot) bool {
 		((snap.Width > 0 && snap.Height > 0) || nativeLiveSanitizePosition(snap.PositionSec, 0) > 0)
 }
 
+// A stream can report dimensions or readiness before its clock moves.
+// Preserve the one-pass playlist budget until playback actually advances.
+func (a *app) noteNativePlaybackProgress(prevPosition float64, snap player.BackendSnapshot) {
+	if !nativeSnapshotPlaybackStarted(snap) || a.playerSleepProtected() {
+		return
+	}
+	a.playerExtra().routeFailoverHops = 0
+	if nativeLiveSanitizePosition(snap.PositionSec, 0) > nativeLiveSanitizePosition(prevPosition, 0) {
+		a.player.autoNextHops = 0
+	}
+}
+
 // attachNativePlayer publishes one successfully opened native surface as the
 // live picture path and starts its telemetry subscription. a.player.video is
 // deliberately left nil: hasCurrentAttachedVideo keeps reporting false exactly
@@ -3627,9 +3639,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	a.player.nativeSnap = surf.Snapshot()
 	a.maybeProbeNativeHLS(ex)
 	noteNativeFirstFrame(ex, reqID, a.player.nativeSnap)
-	if nativeSnapshotPlaybackStarted(a.player.nativeSnap) && !a.playerSleepProtected() {
-		ex.routeFailoverHops = 0
-	}
+	a.noteNativePlaybackProgress(0, a.player.nativeSnap)
 	a.player.videoReqID = 0
 	a.player.videoAttachedURL = a.activePlayerURL()
 	a.player.activeProbeURL = probeTarget
@@ -3780,7 +3790,6 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 		a.applyPlayerSeek(seek, a.effectivePlayerDuration())
 	}
 	if snap.State == "ready" || snap.State == "playing" {
-		a.player.autoNextHops = 0
 		if a.player.connectLatencyMs == 0 && !a.player.loadStartedAt.IsZero() {
 			ms := time.Since(a.player.loadStartedAt).Milliseconds()
 			if ms < 1 {
@@ -3810,9 +3819,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	a.reapplyNativeSubtitleTrack(surf, prev, snap)
 	ex := a.playerExtra()
 	noteNativeFirstFrame(ex, reqID, snap)
-	if nativeSnapshotPlaybackStarted(snap) && !a.playerSleepProtected() {
-		ex.routeFailoverHops = 0
-	}
+	a.noteNativePlaybackProgress(prev.PositionSec, snap)
 	ex.nativeSpeedTracker.Sample(time.Now(), reqID, a.preferredNativeSpeedBytes(snap))
 	// Bitrate: prime from the probe's estimate, then smooth the engine's live
 	// estimate on its one-second cadence so the HUD 码率 does not jitter at
@@ -3911,12 +3918,19 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 // was lost and no captions appeared. The same applies when the track list
 // arrives one snapshot after readiness and after an engine handover.
 func (a *app) reapplyNativeSubtitleTrack(surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
-	if surf == nil || a.cueTranslationEnabled() || !a.activePlayerReady() || len(snap.SubtitleTracks) == 0 {
+	if surf == nil || len(snap.SubtitleTracks) == 0 {
+		return
+	}
+	if a.cueTranslationEnabled() {
+		// Go extraction can start as soon as the track list arrives, even while the engine buffers.
+		if snap.State != "failed" && snap.State != "ended" {
+			a.autoSelectNativeEmbeddedSubtitle(len(snap.SubtitleTracks))
+		}
 		return
 	}
 	// The Go overlay owns the captions in AI caption / bilingual mode and for a
 	// loaded sidecar file; selecting an engine track there would double them.
-	if a.player.subtitleMode != 1 || a.player.subCues != nil || a.player.subFromEmbedded {
+	if !a.activePlayerReady() || a.player.subtitleMode != 1 || a.player.subCues != nil || a.player.subFromEmbedded {
 		return
 	}
 	becameReady := !nativeSnapshotReady(prev)
@@ -3931,6 +3945,22 @@ func (a *app) reapplyNativeSubtitleTrack(surf nativePlayerSurface, prev, snap pl
 	// not a backend track id, and mergeBackendMetrics has already folded the
 	// snapshot's own list (in this order) into a.player.metrics.
 	applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(a.player.subTrackIdx))
+}
+
+// Native telemetry and ffprobe can discover tracks in either order. Starting
+// the extractor claims subFromEmbedded synchronously, even before its first cue.
+// A track change or new load releases that claim through stopPlayerSubtitles.
+func (a *app) autoSelectNativeEmbeddedSubtitle(trackCount int) {
+	if trackCount == 0 || a.player.subtitleMode != 1 || a.player.subCues != nil || a.player.subFromEmbedded {
+		return
+	}
+	if a.player.subTrackIdx < 0 || a.player.subTrackIdx >= trackCount {
+		a.player.subTrackIdx = 0
+	}
+	target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
+	if target != "" {
+		a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+	}
 }
 
 // checkNativeLiveStall runs the >12 s live-stall watchdog for one native
@@ -4036,18 +4066,19 @@ func (a *app) startNativePlayerProbe(reqID uint64, probeTarget, ua string, hdrs 
 			if resolutionCached && a.settings.showResolution {
 				a.invalidateWindowScope(winScopeMain)
 			}
-			if a.player.loadReqID != reqID || !a.player.nativeActive {
-				return
-			}
-			// Keep everything the live engine already reported (tracks, counters)
-			// while adding the probe's probed description.
-			a.player.metrics = mergeBackendMetrics(m, a.player.nativeSnap)
-			if a.player.subtitleMode == 1 && a.player.metrics != nil &&
-				len(a.player.metrics.SubtitleTracks) > 0 && len(a.player.subCues) == 0 {
-				a.extractEmbeddedSubtitlesAsync(probeTarget, ua, hdrs, proxyURL, a.player.subTrackIdx, reqID, a.player.subGen)
-			}
+			a.applyNativeProbeMetrics(reqID, m)
 		})
 	}()
+}
+
+func (a *app) applyNativeProbeMetrics(reqID uint64, m *player.StreamMetrics) {
+	if a.player.loadReqID != reqID || !a.player.nativeActive {
+		return
+	}
+	a.player.metrics = mergeBackendMetrics(m, a.player.nativeSnap)
+	if a.player.metrics != nil {
+		a.autoSelectNativeEmbeddedSubtitle(len(a.player.metrics.SubtitleTracks))
+	}
 }
 
 func (a *app) attachVideoPlayer(
@@ -4947,13 +4978,15 @@ func (a *app) selectedASRModelID() string {
 	if override := a.channelASRModel(a.player.channel); override != "" {
 		return override
 	}
-	name := strings.TrimSpace(a.settings.asrModelName)
-	switch name {
-	case "":
-		// Preserve legacy empty-struct default for unit tests that construct &app{} without defaultSettings().
+	if strings.TrimSpace(a.settings.asrModelName) == "" {
+		// Preserve the legacy recognition default for an uninitialized setting.
 		return "mandarin"
-	case "未选择":
-		return ""
+	}
+	return globalASRModelID(a.settings.asrModelName)
+}
+
+func globalASRModelID(name string) string {
+	switch strings.TrimSpace(name) {
 	case "中文流式":
 		return "mandarin"
 	case "英语流式":
@@ -8505,9 +8538,6 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 		a.player.knownDuration = liveDur
 	}
 	noteNativeFirstFrame(ex, a.player.loadReqID, a.player.nativeSnap)
-	if a.activePlayerReady() {
-		a.player.autoNextHops = 0
-	}
 	canRecover := a.player.playing && !a.playerSleepProtected()
 	// Defensive failure handling: applyNativeSnapshot already routes a fresh
 	// "failed" snapshot, but a load started while such a snapshot is still the
@@ -9117,10 +9147,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				}
 			}
 			if attached && vp != nil {
-				if vp.Ready() {
-					a.player.autoNextHops = 0
-					if canRecover && vp.Playing() && !vp.Buffering() {
-						ex.routeFailoverHops = 0
+				if vp.Ready() && canRecover && vp.Playing() && !vp.Buffering() {
+					ex.routeFailoverHops = 0
+					if vp.Position() > a.player.videoStartPos {
+						a.player.autoNextHops = 0
 					}
 				}
 				liveDur = vp.Duration()
