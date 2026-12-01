@@ -9,6 +9,7 @@ import (
 
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
+	"binggantv/internal/player"
 )
 
 type desktopNowPlaying interface {
@@ -717,6 +718,41 @@ func (s *desktopMediaPowerState) networkChanged(a *app, status mygo.NetworkStatu
 		a.player.loadErr != "" && a.isDesktopLivePlayback(a.effectivePlayerDuration()) {
 		a.reconnectDesktopPlayer(false)
 	}
+	if !a.isDesktopPowerSuspended() {
+		a.reconnectFailedSplitSlotsAfterNetworkRecovery()
+	}
+}
+
+func (a *app) reconnectFailedSplitSlotsAfterNetworkRecovery() {
+	s, ok := a.lookupSplitState()
+	if !ok {
+		return
+	}
+	for i := range s.slots {
+		slot := &s.slots[i]
+		if slot.channel == nil || slot.errMsg == "" || slot.loading || slot.powerPaused || splitSlotFinite(slot) ||
+			permanentSplitRecoveryFailure(slot.errMsg) {
+			continue
+		}
+		slot.liveReconnects = 0
+		a.startSlotPlayback(i)
+	}
+}
+
+func permanentSplitRecoveryFailure(message string) bool {
+	// Relay validation errors keep their original text inside the localized
+	// startup failure. The local-origin refusal itself is stored translated.
+	if player.PermanentPlaybackFailure(message) ||
+		strings.Contains(message, "不支持的流媒体协议或地址格式") ||
+		strings.Contains(message, "代理设置不支持非 HTTP/HTTPS 协议流（禁止回退直连）") {
+		return true
+	}
+	for _, lang := range i18n.SupportedLanguages() {
+		if message == i18n.TForLang(lang.Code, remoteLocalPlaybackError) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *app) shutdownDesktopMediaAndPower() {

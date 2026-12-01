@@ -378,7 +378,7 @@ func (m *windowManager) initDesktopOSIntegration() func() {
 	}
 	a := m.app
 
-	mygo.App.SetVersion(desktopAppVersion)
+	mygo.App.SetVersion(settingsAppVersion())
 
 	appProgressMu.Lock()
 	appProgressNextTok++
@@ -558,7 +558,7 @@ func (a *app) trimDesktopMemoryCaches() {
 func desktopAboutPanelOptions(lang string) mygo.AboutPanelOptions {
 	return mygo.AboutPanelOptions{
 		ApplicationName:    i18n.T(lang, desktopAppName),
-		ApplicationVersion: desktopAppVersion,
+		ApplicationVersion: settingsAppVersion(),
 		Copyright:          desktopAppCopyright,
 	}
 }

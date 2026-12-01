@@ -1776,8 +1776,23 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	a.dangerConfirmKind = ""
 	a.updateLogModalOpen = false
 	a.faqModalOpen = false
-	a.clearProxySheetState()
-	a.settingsSubSheet = ""
+	sheet := a.settingsSubSheet
+	if sheet != "" {
+		a.closeSettingsSubSheetState(sheet)
+	}
+	if sheet != "proxy" {
+		a.clearProxySheetState()
+	}
+	// Retire a translator test even when its sheet is no longer selected.
+	if sheet != "translator" {
+		a.subTestGen++
+		a.subTestBusy = false
+		a.subTestResult = ""
+		a.subTestErr = ""
+	}
+	if !a.asrDownloading {
+		a.asrDownloadMsg = ""
+	}
 }
 
 func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
@@ -2514,8 +2529,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	a := m.app
 	a.stopLANUploadServer()
 	if !hasCfgFormWin {
-		a.closeAddConfigModal()
-		a.editCfgModalOpen = false
+		m.clearConfigFormWindowTransientState()
 	}
 	a.closeAddChannelModal()
 	// Configs-page delete confirmation, plus the target captured when it opened.
@@ -2523,10 +2537,14 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	a.deleteConfirmTarget = configDeleteTarget{}
 	a.deleteConfirmCfgTitle = ""
 	a.editChModalOpen = false
+	a.bumpEditChannelModalGen()
+	a.clearModalWrites(modalWriteEditChannel)
+	a.clearFavoriteEditSnapshot()
 	a.detailChModalOpen = false
-	// Configs-page batch delete, plus the IDs captured when it opened.
+	// Configs-page batch delete, plus the targets captured when it opened.
 	a.configsBatchDeleteOpen = false
 	a.configsBatchDeleteIDs = nil
+	a.configsBatchDeleteTargets = nil
 	a.guideModalOpen = false
 	a.channelMenuOpenKey = ""
 	if !hasScanWin {
@@ -2534,7 +2552,11 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 		a.scanModalOpen = false
 	}
 	a.catModalOpen = false
+	a.catRenameOrig = ""
+	a.catRenameNew = ""
+	a.catModalError = ""
 	a.batchMoveModalOpen = false
+	a.batchMoveGroup = ""
 	// Channels / Favorites pending batch-delete confirmation, and the category
 	// manager's two-step inline delete confirmation.
 	extra := a.pagesExtra()
