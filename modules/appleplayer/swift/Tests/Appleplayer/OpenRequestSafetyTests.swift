@@ -41,7 +41,7 @@ struct OpenRequestSafetyTests {
         }
     }
 
-    @Test func openAppliesBoundedRateToEngineAndStartupOptions() throws {
+    @Test func openAndSetRateApplyTheSameBounds() throws {
         let view = ApplePlayerView(frame: .zero)
         defer { try? view.close() }
         for (input, expected): (Double, Float) in [
@@ -51,14 +51,34 @@ struct OpenRequestSafetyTests {
             try view.open(req: request(url: "/unused.mp4", rate: input))
             #expect(view.playerLayer?.player.playbackRate == expected)
             #expect(view.playerLayer?.options.startPlayRate == expected)
+
+            view.setRate(r: 2)
+            view.setRate(r: input)
+            #expect(view.playerLayer?.player.playbackRate == expected)
         }
     }
 
-    private func request(url: String, rate: Double = 1) -> OpenRequest {
+    @Test func openAndSetVolumeApplyTheSameBounds() throws {
+        let view = ApplePlayerView(frame: .zero)
+        defer { try? view.close() }
+        for (input, expected): (Double, Float) in [
+            (.nan, 1), (.infinity, 1), (-.infinity, 1), (0, 0), (-1, 0),
+            (.greatestFiniteMagnitude, 1), (0.375, 0.375),
+        ] {
+            try view.open(req: request(url: "/unused.mp4", volume: input))
+            #expect(view.playerLayer?.player.playbackVolume == expected)
+
+            view.setVolume(v: 0.5)
+            view.setVolume(v: input)
+            #expect(view.playerLayer?.player.playbackVolume == expected)
+        }
+    }
+
+    private func request(url: String, rate: Double = 1, volume: Double = 1) -> OpenRequest {
         OpenRequest(url: url, engine: "avplayer", userAgent: "", referer: "", preferredDPI: "",
                     timeoutSec: 0, forceAVSync: false, hardwareDecode: false, secondOpen: false,
                     miniBufferSec: 0.8, autoDeinterlace: false, deinterlaceDoubleRate: false,
                     rtspOverTCP: false, audioDelayMs: 0, qualityEnhance: false, frameInterp: false,
-                    aspectMode: 0, autoPlay: false, volume: 1, muted: false, rate: rate)
+                    aspectMode: 0, autoPlay: false, volume: volume, muted: false, rate: rate)
     }
 }

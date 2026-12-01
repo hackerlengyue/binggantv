@@ -32,6 +32,16 @@ func safeInt64(_ value: Double) -> Int64 {
     return Int64(exactly: truncated) ?? (truncated.sign == .minus ? .min : .max)
 }
 
+private func clampedRate(_ rate: Double) -> Double {
+    guard rate.isFinite, rate > 0 else { return 1.0 }
+    return max(0.25, min(4.0, rate))
+}
+
+private func clampedVolume(_ volume: Double) -> Double {
+    guard volume.isFinite else { return 1.0 }
+    return max(0.0, min(1.0, volume))
+}
+
 /// Telemetry counters can contain negative sentinels or exceed the snapshot's range.
 func addTelemetryCount<T: FixedWidthInteger>(_ total: T, _ count: T) -> T {
     let (sum, overflow) = total.addingReportingOverflow(max(0, count))
@@ -211,9 +221,9 @@ final class ApplePlayerView: NSView, Player {
         teardownLayer(resetState: false)
 
         currentRequest = req
-        desiredVolume = max(0, min(1, req.volume))
+        desiredVolume = clampedVolume(req.volume)
         desiredMuted = req.muted
-        desiredRate = req.rate.isFinite && req.rate > 0 ? max(0.25, min(4.0, req.rate)) : 1.0
+        desiredRate = clampedRate(req.rate)
         desiredPlaying = req.autoPlay
         aspectMode = req.aspectMode
         audioDelayMs = req.audioDelayMs
@@ -285,7 +295,7 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func setVolume(v: Double) {
-        desiredVolume = max(0, min(1, v))
+        desiredVolume = clampedVolume(v)
         if let player = playerLayer?.player {
             player.playbackVolume = Float(desiredVolume)
         }
@@ -299,7 +309,7 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func setRate(r: Double) {
-        desiredRate = max(0.25, min(4.0, r))
+        desiredRate = clampedRate(r)
         if let player = playerLayer?.player {
             player.playbackRate = Float(desiredRate)
         }
@@ -806,7 +816,7 @@ final class ApplePlayerView: NSView, Player {
     }
 
     /// AVKit completes a PiP start or stop asynchronously. Observe its window
-    /// state so paused playback reports the completed transition.
+    /// state to refresh display sleep prevention and report the completed transition.
     private func observePipState() {
         pipActiveCancellable?.cancel()
         pipActiveCancellable = nil
@@ -816,7 +826,9 @@ final class ApplePlayerView: NSView, Player {
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak controller] _ in
                 MainActor.assumeIsolated {
-                    guard let self, let controller, self.playerLayer?.player.pipController === controller else { return }
+                    guard let self, let controller, let layer = self.playerLayer,
+                          layer.player.pipController === controller else { return }
+                    layer.updateDisplaySleepAssertion()
                     self.emitSnapshot()
                 }
             }

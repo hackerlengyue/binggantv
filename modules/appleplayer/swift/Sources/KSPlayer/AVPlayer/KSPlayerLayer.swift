@@ -74,6 +74,11 @@ open class KSPlayerLayer: NSObject {
     public var isPipActive = false {
         didSet {
             guard isPipActive != oldValue else { return }
+            #if os(macOS)
+            runOnMainThread { [weak self] in
+                self?.updateDisplaySleepAssertion()
+            }
+            #endif
             if #available(tvOS 14.0, *) {
                 guard let pipController = player.pipController else {
                     return
@@ -367,8 +372,11 @@ open class KSPlayerLayer: NSObject {
     }
 
     @MainActor
-    private func updateDisplaySleepAssertion() {
-        let enabled = sleepPreventionRequested && (!playbackWindowHidden || isPictureInPictureActive)
+    package func updateDisplaySleepAssertion() {
+        let enabled = sleepPreventionRequested && (
+            !playbackWindowHidden || isPictureInPictureActive || isPipActive ||
+                player.pipController?.isPictureInPictureActive == true
+        )
         guard enabled != holdsSleepAssertion else { return }
         if enabled {
             holdsSleepAssertion = DisplaySleepAssertion.acquire()
