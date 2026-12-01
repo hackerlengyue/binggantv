@@ -1558,18 +1558,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 			} else if a.player.subtitleMode == 0 {
 				a.player.subtitleMode = 1
 				if a.player.sessionActive && a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0 {
-					idx := a.player.subTrackIdx
-					if idx < 0 || idx >= len(a.player.metrics.SubtitleTracks) {
-						idx = 0
-					}
-					a.player.subTrackIdx = idx
-					a.stopPlayerSubtitles()
-					playURL := a.activePlayerURL()
-					if lb := a.player.lookback; lb != nil && strings.TrimSpace(lb.CatchupURL) != "" {
-						playURL = lb.CatchupURL
-					}
-					target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(playURL, false)
-					a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, idx, a.player.loadReqID, a.player.subGen)
+					a.restartSettingsEmbeddedSubtitles()
 				}
 			}
 		}
@@ -1596,13 +1585,10 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		// Caption pipeline settings are read when a session starts: stop & re-arm the live
 		// pipeline so display mode / punctuation take effect immediately without tearing down
 		// a user's manually started session when only autoRealtimeSubtitle toggles.
-		if a.settings.subDisplayMode != prevSettings.subDisplayMode ||
-			a.settings.enableSubPunctuation != prevSettings.enableSubPunctuation {
-			a.stopLiveASRCapture(true)
-			a.player.subTransGen++
-			if a.player.sessionActive && a.player.subtitleMode >= 2 {
-				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
-			}
+		if (a.settings.subDisplayMode != prevSettings.subDisplayMode ||
+			a.settings.enableSubPunctuation != prevSettings.enableSubPunctuation) &&
+			a.player.sessionActive && a.player.subtitleMode >= 2 && a.player.subSession != nil && !a.hasImportedSubtitleCues() {
+			a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
 		}
 		if a.settings.recentlyMax != prevSettings.recentlyMax {
 			limit := max(1, int(a.settings.recentlyMax))
@@ -1690,10 +1676,21 @@ func (a *app) reloadRecentlyPlayedForLimit(limit int) {
 	}
 }
 
-// applySettingsSubtitleTranslationToggle mirrors the player menu's subtitle mode
-// changes. The Settings diff owns the translator refresh and preference write.
-func (a *app) applySettingsSubtitleTranslationToggle() {
-	imported := a.player.sessionActive && a.hasImportedSubtitleCues()
+func (a *app) restartSettingsEmbeddedSubtitles() {
+	if a.player.subTrackIdx < 0 || (a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0 &&
+		a.player.subTrackIdx >= len(a.player.metrics.SubtitleTracks)) {
+		a.player.subTrackIdx = 0
+	}
+	a.stopPlayerSubtitles()
+	playURL := a.activePlayerURL()
+	if lb := a.player.lookback; lb != nil && strings.TrimSpace(lb.CatchupURL) != "" {
+		playURL = lb.CatchupURL
+	}
+	target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(playURL, false)
+	a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+}
+
+func (a *app) updatePlayerSubtitleTranslationMode(imported bool) {
 	switch {
 	case !a.settings.enableSubTranslation && a.player.subtitleMode == 3:
 		a.player.subtitleMode = 2
@@ -1703,6 +1700,13 @@ func (a *app) applySettingsSubtitleTranslationToggle() {
 	case a.settings.enableSubTranslation && a.player.subtitleMode == 2:
 		a.player.subtitleMode = 3
 	}
+}
+
+// applySettingsSubtitleTranslationToggle mirrors the player menu's subtitle mode
+// changes. The Settings diff owns the translator refresh and preference write.
+func (a *app) applySettingsSubtitleTranslationToggle() {
+	imported := a.player.sessionActive && a.hasImportedSubtitleCues()
+	a.updatePlayerSubtitleTranslationMode(imported)
 	if !a.player.sessionActive || imported {
 		return
 	}
@@ -1712,13 +1716,7 @@ func (a *app) applySettingsSubtitleTranslationToggle() {
 		a.player.subTrackIdx >= 0 && a.player.subTrackIdx < len(a.player.metrics.SubtitleTracks) &&
 		(a.player.subCues == nil || a.player.subFromEmbedded) {
 		// Let the player reselect native rendering or the Go translation overlay.
-		a.stopPlayerSubtitles()
-		playURL := a.activePlayerURL()
-		if a.player.lookback != nil {
-			playURL = a.player.lookback.CatchupURL
-		}
-		target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(playURL, false)
-		a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+		a.restartSettingsEmbeddedSubtitles()
 	}
 }
 
@@ -2313,8 +2311,10 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 	a.clearBatchDeleteConfirm(extra)
 	extra.catDeleteConfirmName = ""
 
-	_, proxyExists := a.userProxyByID(a.proxyEditID)
-	if (a.settingsSubSheet == "proxy" && (replace || (a.proxyEditID != "" && !proxyExists))) ||
+	proxy, proxyExists := a.userProxyByID(a.proxyEditID)
+	before, editing := proxyEditorOriginals.Load(a)
+	staleProxy := a.proxyEditID != "" && (!proxyExists || (editing && before != proxy))
+	if (a.settingsSubSheet == "proxy" && (replace || staleProxy)) ||
 		strings.HasPrefix(a.settingsSubSheet, pendingProxyDeletePrefix) {
 		a.clearProxySheetState()
 		a.settingsSubSheet = ""
@@ -2369,9 +2369,27 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 		}
 	}
 	if a.detailChModalOpen {
-		if replace || (a.detailChCfgID == "" && !hasFavorite(itemSelectionID(a.detailCh, true))) ||
-			(a.detailChCfgID != "" && findEntryIndex(channels(a.detailChCfgID), a.detailCh.EntryID(), false) < 0) {
+		var restored model.Channel
+		if !replace {
+			if a.detailChCfgID == "" {
+				key := itemSelectionID(a.detailCh, true)
+				for _, fav := range a.favorites {
+					if fav.Key == key {
+						restored = fav.Channel
+						break
+					}
+				}
+			} else {
+				rows := channels(a.detailChCfgID)
+				if idx := findEntryIndex(rows, a.detailCh.EntryID(), false); idx >= 0 {
+					restored = rows[idx]
+				}
+			}
+		}
+		if restored == nil {
 			a.detailChModalOpen = false
+		} else {
+			a.detailCh = restored.Clone()
 		}
 	}
 
@@ -2426,6 +2444,9 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	prevHW := a.settings.hardwareDecode
 	prevEnhanceActive := a.player.qualityEnhance || a.player.frameInterp
 	prevAspect := a.settings.defaultAspect
+	prevSubMode := a.player.subtitleMode
+	hadLiveASR := a.player.subSession != nil
+	hadEmbedded := a.player.subFromEmbedded
 	prevSubSel := a.settings.subtitleSelection
 	prevAppearance := a.settings.appearance
 	if a.addModalOpen {
@@ -2542,6 +2563,19 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	}
 	a.playerExtra().volumePersistDirty = false
 	a.player.applyPreferences(a.settings)
+	if a.player.sessionActive && a.settings.subtitleSelection != "关闭" {
+		// Keep the player's selected source. Auto-realtime controls startup, so a
+		// manually started session also survives a merge with unchanged preferences.
+		switch {
+		case prevSubMode == 0 && prevSubSel == a.settings.subtitleSelection:
+			a.player.subtitleMode = 0
+		case prevSubMode >= 2 && (a.hasImportedSubtitleCues() || !prevSettings.autoRealtimeSubtitle || a.settings.autoRealtimeSubtitle):
+			a.player.subtitleMode = prevSubMode
+			if prevSettings.enableSubTranslation != a.settings.enableSubTranslation {
+				a.updatePlayerSubtitleTranslationMode(a.hasImportedSubtitleCues())
+			}
+		}
+	}
 	if surf := a.activeNativeSurface(); surf != nil {
 		if a.settings.defaultAspect != prevAspect {
 			surf.SetAspectMode(a.player.aspectIdx)
@@ -2566,6 +2600,12 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 			settingsHomePodRestart(a)
 		} else if decoderChanged {
 			a.restartPlayerPlayback()
+		} else if a.player.subtitleMode >= 2 && hadLiveASR && !a.hasImportedSubtitleCues() {
+			a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
+		} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() &&
+			(hadEmbedded || len(a.player.nativeSnap.SubtitleTracks) > 0 ||
+				(a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0)) {
+			a.restartSettingsEmbeddedSubtitles()
 		}
 	}
 	if a.player.volume != prevPlayerVol {
@@ -3762,6 +3802,21 @@ func (a *app) saveUserProxyForm() {
 			return
 		}
 		defer a.endStoreWrite()
+		// Import releases the store lock before its UI callback reloads userProxies.
+		// Compare the editor's original with the committed row under the same
+		// restore lock as the write, including in that interval.
+		if before, editing := proxyEditorOriginals.Load(a); editing {
+			rows, err := a.store.ListUserProxies()
+			if err != nil {
+				a.proxyFormErr = tr("保存代理失败：") + err.Error()
+				return
+			}
+			if !slices.Contains(rows, before.(model.UserProxy)) {
+				a.clearProxySheetState()
+				a.settingsSubSheet = ""
+				return
+			}
+		}
 		var (
 			saved   model.UserProxy
 			saveErr error
@@ -3797,14 +3852,7 @@ func (a *app) saveUserProxyForm() {
 	delete(a.proxyTesting, p.ID)
 	delete(a.proxyTestResults, p.ID)
 	delete(a.proxyTestErrors, p.ID)
-	a.proxyEditID = ""
-	a.proxyEditCanonical = false
-	a.proxyFormName = ""
-	a.proxyFormHost = ""
-	a.proxyFormPort = ""
-	a.proxyFormUser = ""
-	a.proxyFormPass = ""
-	a.proxyFormErr = ""
+	a.clearProxySheetState()
 	if a.settingsSubSheet == "proxy" {
 		a.settingsSubSheet = ""
 	}
@@ -4119,17 +4167,13 @@ func (a *app) testUserProxyAsync(p model.UserProxy) {
 	}()
 }
 
+// The original is independent of edits to the form and refreshes of userProxies.
+var proxyEditorOriginals sync.Map // map[*app]model.UserProxy, only while editing
+
 func (a *app) openNewProxySheet() {
 	a.resetConfirmOpen = false
-	a.proxyEditID = ""
-	a.proxyEditCanonical = false
-	a.proxyFormName = ""
+	a.clearProxySheetState()
 	a.proxyFormType = "HTTP"
-	a.proxyFormHost = ""
-	a.proxyFormPort = ""
-	a.proxyFormUser = ""
-	a.proxyFormPass = ""
-	a.proxyFormErr = ""
 	a.settingsCategoryID = "advanced"
 	a.settingsSubSheet = "proxy"
 }
@@ -4137,6 +4181,7 @@ func (a *app) openNewProxySheet() {
 // clearProxySheetState drops every credential and draft the Add / Edit proxy sheet holds,
 // so a passphrase typed for one proxy cannot resurface in the next sheet (Agy #2 P2-4).
 func (a *app) clearProxySheetState() {
+	proxyEditorOriginals.Delete(a)
 	a.proxyEditID = ""
 	a.proxyEditCanonical = false
 	a.proxyFormName = ""
@@ -4484,6 +4529,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 					Variant: action.Filled,
 					Size:    theme.Small,
 				}).Clicked() {
+					proxyEditorOriginals.Store(a, p)
 					a.proxyEditID = p.ID
 					a.proxyEditCanonical = true
 					a.proxyFormName = p.Name
