@@ -3217,9 +3217,15 @@ func (a *app) moveConfigOrder(id string, delta int) {
 	for i, c := range next {
 		ids[i] = c.ID
 	}
+	const errorPrefix = "保存配置排序失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return
+	}
+	defer finish()
 	if a.store != nil {
 		if err := a.store.ReorderConfigs(ids); err != nil {
-			a.setNotice(a.locText("保存配置排序失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return
 		}
 	}
@@ -3355,11 +3361,17 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	if len(cleanKeys) == 0 {
 		return nil
 	}
+	const errorPrefix = "批量删除收藏失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	var deleted int
 	if a.store != nil {
 		n, err := a.store.DeleteFavorites(cleanKeys)
 		if err != nil {
-			a.setNotice(a.locText("批量删除收藏失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
 		deleted = n
@@ -3423,9 +3435,15 @@ func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int)
 	for i := range next {
 		keys[i] = next[i].Key
 	}
+	const errorPrefix = "保存收藏排序失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return false
+	}
+	defer finish()
 	if a.store != nil {
 		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice(a.locText("保存收藏排序失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return false
 		}
 	}
@@ -3622,9 +3640,15 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 	for i, cfg := range next {
 		ids[i] = cfg.ID
 	}
+	const errorPrefix = "保存配置排序失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return false
+	}
+	defer finish()
 	if a.store != nil {
 		if err := a.store.ReorderConfigs(ids); err != nil {
-			a.setNotice(a.locText("保存配置排序失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return false
 		}
 	}
@@ -4292,10 +4316,16 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 // raw ErrConfigConflict. ErrConfigConflict is only returned when the row kept changing
 // through all maxAttempts tries.
 // A committed change reaches every window that shows the config, so they are asked to repaint.
+// Async channel edits use mutateStoredChannels, which already runs under the restore lock.
 func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.Config) error) error {
 	if cfg == nil {
 		return errors.New("目标配置不存在")
 	}
+	finish, err := a.beginUIStoreWrite("保存配置失败：")
+	if err != nil {
+		return err
+	}
+	defer finish()
 	// A config listed as a lazy summary carries no channels in memory. Cloning it would
 	// wipe the persisted playlist, and its summary rev still matches SQLite so the CAS
 	// conflict that would reload the full row never fires. Hydrate before the first

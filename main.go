@@ -2048,6 +2048,30 @@ func (a *app) beginStoreWrite() bool {
 	return true
 }
 
+// beginUIStoreWrite guards synchronous mutations without making the UI wait
+// for a restore. The caller defers the returned cleanup through publication.
+func (a *app) beginUIStoreWrite(busyPrefix string) (func(), error) {
+	if a.isShuttingDown() {
+		return nil, errors.New(a.locText("应用正在退出"))
+	}
+	if a.store == nil {
+		return func() {}, nil
+	}
+	if !a.storeRestoreMu.TryRLock() {
+		msg := a.locText(busyPrefix) + a.locText("正在导入...")
+		a.setNotice(msg, true)
+		return nil, errors.New(msg)
+	}
+	if !a.beginStoreWrite() {
+		a.storeRestoreMu.RUnlock()
+		return nil, errors.New(a.locText("应用正在退出"))
+	}
+	return func() {
+		a.storeRestoreMu.RUnlock()
+		a.endStoreWrite()
+	}, nil
+}
+
 // runStoreMutation tracks SQLite work for shutdown and serializes it against
 // backup restore. Only the store epoch that started the mutation may publish it.
 func (a *app) runStoreMutation(work func(*store.Store) func()) {
@@ -4853,28 +4877,17 @@ func (a *app) toggleFavorite(ch model.Channel) error {
 
 func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) error {
 	tr := i18n.Translator(a.settings.language)
-	if a.isShuttingDown() {
-		return errors.New(tr("应用正在退出"))
+	finish, err := a.beginUIStoreWrite("更新收藏失败：")
+	if err != nil {
+		return err
 	}
-	st := a.store
-	if st != nil {
-		if !a.storeRestoreMu.TryRLock() {
-			msg := tr("更新收藏失败：") + tr("正在导入...")
-			a.setNotice(msg, true)
-			return errors.New(msg)
-		}
-		defer a.storeRestoreMu.RUnlock()
-		if !a.beginStoreWrite() {
-			return errors.New(tr("应用正在退出"))
-		}
-		defer a.endStoreWrite()
-	}
+	defer finish()
 	// Snapshot source-config proxy/direct policy, auth headers, and Stalker/Xtream context
 	// onto BOTH primary channel and all alternate routes (Round 17 P1-1 & P2-12).
 	cp := source.SnapshotChannelWithSource(ch, cfg)
 	key := cp.RecomputeKey()
 	cp[model.KeyEntryID] = key
-	if st != nil {
+	if st := a.store; st != nil {
 		added, err := st.ToggleFavorite(cp)
 		if err != nil {
 			a.setNotice(tr("更新收藏失败：")+err.Error(), true)
@@ -4890,11 +4903,18 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 			a.favorites = slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })
 		}
 		a.rebuildFavoriteIndex()
+		prefix := tr("已取消收藏「")
 		if added {
-			a.setNotice(tr("已收藏「")+cp.Name()+"」", false)
-		} else {
-			a.setNotice(tr("已取消收藏「")+cp.Name()+"」", false)
+			prefix = tr("已收藏「")
 		}
+		// The German dictionary falls back to English for these two notices.
+		if i18n.ResolveLanguage(a.settings.language) == i18n.LangDe {
+			prefix = "Aus Favoriten entfernt «"
+			if added {
+				prefix = "Als Favorit gespeichert «"
+			}
+		}
+		a.setNotice(prefix+cp.Name()+playerClosingQuote(prefix), false)
 		a.invalidateOtherWindows()
 		return nil
 	}
@@ -5546,16 +5566,12 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 // refresh failed and a store is supplied, a summary-shaped base (empty Channels with a positive
 // ChannelCount) is re-read from SQLite first: a failed refresh must never serialize an empty
 // channel list over the saved one.
-func prepareRefreshedConfig(base *model.Config, prevChannels []model.Channel, refreshed *model.Config, refreshErr error, stores ...*store.Store) (*store.PreparedConfigSave, error) {
-	var st *store.Store
-	if len(stores) > 0 {
-		st = stores[0]
-	}
+func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refreshed *model.Config, refreshErr error) (*store.PreparedConfigSave, error) {
 	updated := shallowCloneConfig(base)
 	if refreshErr != nil {
 		updated.Invalid = true
 		if st != nil && updated.ID != "" && len(updated.Channels) == 0 && updated.ChannelCount > 0 {
-			fresh, err := st.GetConfig(updated.ID)
+			fresh, err := a.readRefreshConfigForEpoch(st, epoch, updated.ID)
 			if err != nil {
 				return nil, fmt.Errorf("读取配置失败：%w", err)
 			}
@@ -5568,7 +5584,7 @@ func prepareRefreshedConfig(base *model.Config, prevChannels []model.Channel, re
 	}
 
 	nextChannels := refreshed.Channels
-	model.ReconcileRefreshedEntryIDs(prevChannels, nextChannels)
+	model.ReconcileRefreshedEntryIDs(base.Channels, nextChannels)
 
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
@@ -5586,21 +5602,43 @@ func prepareRefreshedConfig(base *model.Config, prevChannels []model.Channel, re
 	return store.PrepareConfigSaveNormalized(updated)
 }
 
+func (a *app) savePreparedRefreshForEpoch(st *store.Store, epoch uint64, prepared *store.PreparedConfigSave, expectedRev int64, deps map[string]store.ExpectedDepState) (int64, error) {
+	a.storeRestoreMu.RLock()
+	defer a.storeRestoreMu.RUnlock()
+	if a.storeEpoch.Load() != epoch {
+		return 0, store.ErrConfigConflict
+	}
+	return st.SavePreparedConfigCASWithDeps(prepared, expectedRev, deps)
+}
+
+func (a *app) readRefreshConfigForEpoch(st *store.Store, epoch uint64, id string) (*model.Config, error) {
+	a.storeRestoreMu.RLock()
+	defer a.storeRestoreMu.RUnlock()
+	if a.storeEpoch.Load() != epoch {
+		return nil, store.ErrConfigConflict
+	}
+	return st.GetConfig(id)
+}
+
 // reloadConfigFromStoreAsync reloads a persisted Config off the UI thread and installs it
 // only if in-memory state is still behind the reloaded revision (and at least minRev).
 func (a *app) reloadConfigFromStoreAsync(id string, minRev int64) {
+	epoch := a.storeEpoch.Load()
 	st := a.store
 	current := a.findConfigByID(id)
 	if st == nil || current == nil {
 		return
 	}
 	go func() {
-		fresh, err := st.GetConfig(id)
+		fresh, err := a.readRefreshConfigForEpoch(st, epoch, id)
 		if err != nil {
 			return
 		}
 		fresh.NormalizeDefaults()
 		a.dispatch(func() {
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
 			cur := a.findConfigByID(id)
 			if cur != current || cur.Rev >= fresh.Rev || fresh.Rev < minRev {
 				return
@@ -5759,18 +5797,22 @@ func (a *app) setRefreshBusyMessage(message string) {
 
 // refreshConfigAsync refreshes the configuration presented by the current view.
 func (a *app) refreshConfigAsync(cfg *model.Config) {
-	a.refreshConfigInScopeAsync(cfg, configLoadForSelection)
+	a.refreshConfigForEpochAsync(cfg, configLoadForSelection, a.storeEpoch.Load())
 }
 
 func (a *app) refreshConfigInScopeAsync(cfg *model.Config, scope configChannelLoadScope) {
-	if !isConfigRefreshable(cfg) || a.busyMessage != "" {
+	a.refreshConfigForEpochAsync(cfg, scope, a.storeEpoch.Load())
+}
+
+func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelLoadScope, epoch uint64) {
+	if a.storeEpoch.Load() != epoch || !isConfigRefreshable(cfg) || a.busyMessage != "" {
 		return
 	}
 	if a.hasDispatcher() && a.store != nil {
 		targets := append([]*model.Config{cfg}, a.mergeConfigMembers(cfg)...)
 		if a.loadConfigChannelsAsync(targets, scope, func(current bool, err error) {
 			a.setRefreshBusyMessage("")
-			if !current {
+			if !current || a.storeEpoch.Load() != epoch {
 				return
 			}
 			if err != nil {
@@ -5778,7 +5820,7 @@ func (a *app) refreshConfigInScopeAsync(cfg *model.Config, scope configChannelLo
 				return
 			}
 			// A newer SQLite snapshot can name a different set of merge members.
-			a.refreshConfigInScopeAsync(cfg, scope)
+			a.refreshConfigForEpochAsync(cfg, scope, epoch)
 		}) {
 			a.setRefreshBusyMessage(a.locText("刷新中") + " · " + cfg.DisplayTitle())
 			return
@@ -5865,9 +5907,9 @@ func (a *app) refreshConfigInScopeAsync(cfg *model.Config, scope configChannelLo
 			if merr != nil {
 				out.failed = true
 			} else {
-				out.prepared, out.saveErr = prepareRefreshedConfig(mj.baseSnap, mj.baseSnap.Channels, mj.snapshot, nil, st)
+				out.prepared, out.saveErr = a.prepareRefreshedConfig(st, epoch, mj.baseSnap, mj.snapshot, nil)
 				if out.saveErr == nil && st != nil && out.prepared != nil {
-					out.newRev, out.saveErr = st.SavePreparedConfigCAS(out.prepared, mj.expectedDBRev)
+					out.newRev, out.saveErr = a.savePreparedRefreshForEpoch(st, epoch, out.prepared, mj.expectedDBRev, nil)
 					out.persisted = out.saveErr == nil
 				}
 			}
@@ -5906,17 +5948,17 @@ func (a *app) refreshConfigInScopeAsync(cfg *model.Config, scope configChannelLo
 			return
 		}
 		// Reconcile IDs, normalize, marshal JSON, and atomically commit to SQLite completely off the UI thread.
-		prepared, saveErr := prepareRefreshedConfig(baseSnap, baseSnap.Channels, cfgCopy, err, st)
+		prepared, saveErr := a.prepareRefreshedConfig(st, epoch, baseSnap, cfgCopy, err)
 		var newRev int64
 		persisted := false
 		if saveErr == nil && st != nil {
-			newRev, saveErr = st.SavePreparedConfigCASWithDeps(prepared, expectedDBRev, expectedDeps)
+			newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, expectedDBRev, expectedDeps)
 			persisted = saveErr == nil
 		}
 		finishWrite()
 		a.dispatch(func() {
 			a.setRefreshBusyMessage("")
-			if reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
+			if a.storeEpoch.Load() != epoch || reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
 			// Upstream member results land first so memory holds the same member
@@ -6306,6 +6348,7 @@ func (a *app) refreshConfigIDsAsync(ids []string, isAuto bool) {
 }
 
 func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string, isAuto bool) {
+	epoch := a.storeEpoch.Load()
 	if ctx == nil {
 		ctx = a.baseContext()
 	}
@@ -6396,7 +6439,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 
 	// Stage 2 builds and commits merge configs strictly against successfully persisted upstream configs.
 	runMergeStage := func(succeeded, failed, skipped int) {
-		if ctx.Err() != nil {
+		if a.storeEpoch.Load() != epoch || ctx.Err() != nil {
 			a.setRefreshBusyMessage("")
 			return
 		}
@@ -6474,11 +6517,11 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 					break
 				}
-				prepared, saveErr := prepareRefreshedConfig(job.baseSnap, job.baseSnap.Channels, job.snapshot, err, st)
+				prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
 				var newRev int64
 				persisted := false
 				if saveErr == nil && st != nil {
-					newRev, saveErr = st.SavePreparedConfigCASWithDeps(prepared, job.expectedDBRev, job.expectedDeps)
+					newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, job.expectedDeps)
 					persisted = saveErr == nil
 				}
 				results = append(results, outcome{
@@ -6493,7 +6536,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			finishWrite()
 			a.dispatch(func() {
 				a.setRefreshBusyMessage("")
-				if ctx.Err() != nil {
+				if a.storeEpoch.Load() != epoch || ctx.Err() != nil {
 					return
 				}
 				for _, r := range results {
@@ -6556,11 +6599,11 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				break
 			}
-			prepared, saveErr := prepareRefreshedConfig(job.baseSnap, job.baseSnap.Channels, job.snapshot, err, st)
+			prepared, saveErr := a.prepareRefreshedConfig(st, epoch, job.baseSnap, job.snapshot, err)
 			var newRev int64
 			persisted := false
 			if saveErr == nil && st != nil {
-				newRev, saveErr = st.SavePreparedConfigCASWithDeps(prepared, job.expectedDBRev, nil)
+				newRev, saveErr = a.savePreparedRefreshForEpoch(st, epoch, prepared, job.expectedDBRev, nil)
 				persisted = saveErr == nil
 			}
 			results = append(results, outcome{
@@ -6574,7 +6617,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		}
 		finishWrite()
 		a.dispatch(func() {
-			if ctx.Err() != nil {
+			if a.storeEpoch.Load() != epoch || ctx.Err() != nil {
 				a.setRefreshBusyMessage("")
 				return
 			}
