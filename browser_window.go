@@ -202,16 +202,17 @@ type browserWindowState struct {
 	addressHandle ui.Handle
 	addressFocus  string
 	// Inline find-in-page bar state (Cmd+F).
-	findOpen     bool
-	findQuery    string
-	findActive   int
-	findMatches  int
-	findSearched bool
-	findSeq      uint64
-	findHandle   ui.Handle
-	findTimer    *time.Timer
-	findEvalMu   sync.Mutex
-	findStops    map[*mygo.WebView]struct{}
+	findOpen         bool
+	findFocusPending bool
+	findQuery        string
+	findActive       int
+	findMatches      int
+	findSearched     bool
+	findSeq          uint64
+	findHandle       ui.Handle
+	findTimer        *time.Timer
+	findEvalMu       sync.Mutex
+	findStops        map[*mygo.WebView]struct{}
 	// findStopQueued collapses repeated stopBrowserFind calls into one waiter: closing the bar,
 	// switching tabs and navigating all queue a stop, and without it each close would park another
 	// goroutine on findEvalMu.
@@ -280,7 +281,7 @@ func (a *app) closeBrowserRuntime() {
 	st.mu.Lock()
 	st.bookmarkWriting = false
 	st.bookmarkLoading = false
-	st.clearBrowserFindLocked()
+	st.closeBrowserFindLocked()
 	tabs := st.tabs
 	views := make([]*mygo.WebView, 0, len(tabs))
 	for _, tab := range tabs {
@@ -1355,8 +1356,7 @@ func (a *app) browserActivateTab(st *browserWindowState, id string) {
 		if prev != nil {
 			prevWV = prev.webView
 		}
-		st.findOpen = false
-		st.clearBrowserFindLocked()
+		st.closeBrowserFindLocked()
 	}
 	st.mu.Unlock()
 	if changed {
@@ -1457,8 +1457,7 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 	closed.stopGen++
 	st.tabs = append(st.tabs[:idx:idx], st.tabs[idx+1:]...)
 	if wasActive {
-		st.findOpen = false
-		st.clearBrowserFindLocked()
+		st.closeBrowserFindLocked()
 		switch {
 		case len(st.tabs) == 0:
 			tab := newBrowserTab()
@@ -2235,8 +2234,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.lastNavAt = time.Time{}
 	tab.attachErr = ""
 	if st.activeTabLocked() == tab {
-		st.findOpen = false
-		st.clearBrowserFindLocked()
+		st.closeBrowserFindLocked()
 	}
 	st.mu.Unlock()
 	st.browserClearCollectedStreams(tab)
@@ -2484,7 +2482,7 @@ func (a *app) browserResetZoom(st *browserWindowState, tab *browserTab) float64 
 }
 
 // browserOpenFind opens find-in-page and restores highlights for a previous query.
-func (a *app) browserOpenFind(c *ui.Context, st *browserWindowState) {
+func (a *app) browserOpenFind(st *browserWindowState) {
 	st.mu.Lock()
 	tab := st.activeTabLocked()
 	if tab == nil || strings.TrimSpace(tab.url) == "" {
@@ -2493,10 +2491,8 @@ func (a *app) browserOpenFind(c *ui.Context, st *browserWindowState) {
 	}
 	restore := !st.findOpen && strings.TrimSpace(st.findQuery) != ""
 	st.findOpen = true
+	st.findFocusPending = true
 	st.mu.Unlock()
-	if c != nil {
-		st.findHandle.SelectAll(c)
-	}
 	if restore {
 		a.browserRunFind(st, mygo.FindOptions{})
 	}
@@ -2519,11 +2515,16 @@ func (st *browserWindowState) nextBrowserFindLocked() uint64 {
 	return st.findSeq
 }
 
+func (st *browserWindowState) closeBrowserFindLocked() {
+	st.findOpen = false
+	st.findFocusPending = false
+	st.clearBrowserFindLocked()
+}
+
 // browserCloseFind closes the bar and clears active highlights on the page.
 func (a *app) browserCloseFind(st *browserWindowState) {
 	st.mu.Lock()
-	st.findOpen = false
-	st.clearBrowserFindLocked()
+	st.closeBrowserFindLocked()
 	tab := st.activeTabLocked()
 	var wv *mygo.WebView
 	if tab != nil {
@@ -3364,8 +3365,18 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 	}
 	c.OnShortcut(ui.Cmd, ui.KeyBracketLeft, back)
 	c.OnShortcut(ui.Cmd, ui.KeyBracketRight, forward)
-	c.OnShortcut(ui.Alt, ui.KeyLeft, back)
-	c.OnShortcut(ui.Alt, ui.KeyRight, forward)
+	c.OnShortcut(ui.Alt, ui.KeyLeft, func() {
+		if c.FocusTakesText() {
+			return
+		}
+		back()
+	})
+	c.OnShortcut(ui.Alt, ui.KeyRight, func() {
+		if c.FocusTakesText() {
+			return
+		}
+		forward()
+	})
 	c.OnShortcut(0, ui.KeyBack, back)
 	c.OnShortcut(0, ui.KeyForward, forward)
 	c.OnShortcut(ui.Cmd, ui.KeyD, func() {
@@ -3413,7 +3424,7 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		a.browserStepTab(st, -1)
 	})
 	c.OnShortcut(ui.Cmd, ui.KeyF, func() {
-		a.browserOpenFind(c, st)
+		a.browserOpenFind(st)
 	})
 	stepFind := func(backward, openIfClosed bool) {
 		st.mu.Lock()
@@ -3423,7 +3434,7 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		if open && hasQuery {
 			a.browserRunFind(st, mygo.FindOptions{FindNext: true, Backward: backward})
 		} else if !open && openIfClosed {
-			a.browserOpenFind(c, st)
+			a.browserOpenFind(st)
 		}
 	}
 	c.OnShortcut(ui.Cmd, ui.KeyG, func() {
@@ -3709,6 +3720,13 @@ func (a *app) renderBrowserFindBar(c *ui.Context, st *browserWindowState, tab *b
 					Prefix:      lucide.Search(),
 				}).Label(tr("页面内查找")).FillWidth()
 				in.Bind(&st.findHandle)
+				st.mu.Lock()
+				focusPending := st.findFocusPending
+				st.findFocusPending = false
+				st.mu.Unlock()
+				if focusPending {
+					st.findHandle.SelectAll(c)
+				}
 				st.findHandle.OnShortcut(c, 0, ui.KeyEscape, func() {
 					a.browserCloseFind(st)
 				})
