@@ -3082,66 +3082,41 @@ func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
 	if delta == 0 || strings.TrimSpace(entryID) == "" {
 		return nil
 	}
-	cur := a.findConfigByID(cfgID)
-	if cur == nil {
+	cfg := a.findConfigByID(cfgID)
+	if cfg == nil {
 		return errors.New("目标配置不存在")
 	}
-	if !isConfigWritable(cur) {
-		return errors.New("仅本地配置和空白配置支持调整频道顺序")
+	const readOnly = "仅本地配置和空白配置支持调整频道顺序"
+	if !isConfigWritable(cfg) {
+		return errors.New(readOnly)
 	}
-	const maxAttempts = 4
-	for range maxAttempts {
-		cp := cloneConfig(cur)
-		idx := -1
-		for i, ch := range cp.Channels {
-			if ch.EntryID() == entryID {
-				idx = i
-				break
-			}
+	move := func(cp *model.Config) error {
+		if !isConfigWritable(cp) {
+			return errors.New(readOnly)
 		}
+		idx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == entryID })
 		target := channelMoveTarget(cp, idx, delta)
 		if target < 0 {
-			return nil
+			return errChannelsUnchanged
 		}
 		cp.Channels[idx], cp.Channels[target] = cp.Channels[target], cp.Channels[idx]
-		cp.NormalizeDefaults()
-
-		if a.store == nil {
-			cp.Selected = cur.Selected
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.invalidateOtherWindows()
-			return nil
-		}
-		prep, err := store.PrepareConfigSaveNormalized(cp)
-		if err != nil {
-			return err
-		}
-		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
-		if err == nil {
-			cp.Selected = cur.Selected
-			cp.Rev = newRev
-			*cur = *cp
-			a.bumpConfigRev(cur.ID)
-			a.invalidateOtherWindows()
-			return nil
-		}
-		if !errors.Is(err, store.ErrConfigConflict) {
-			return err
-		}
-		fresh, getErr := a.store.GetConfig(cur.ID)
-		if getErr != nil {
-			return getErr
-		}
-		fresh.NormalizeDefaults()
-		fresh.Selected = cur.Selected
-		*cur = *fresh
-		a.bumpConfigRev(cur.ID)
-		if !isConfigWritable(cur) {
-			return errors.New("仅本地配置和空白配置支持调整频道顺序")
-		}
+		return nil
 	}
-	return store.ErrConfigConflict
+	if a.store != nil && a.hasDispatcher() {
+		a.mutateStoredChannels(cfgID, move, nil, "调整频道顺序失败：")
+		return nil
+	}
+	err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		if err := move(cp); err != nil {
+			return err
+		}
+		cp.NormalizeDefaults()
+		return nil
+	})
+	if errors.Is(err, errChannelsUnchanged) {
+		return nil
+	}
+	return err
 }
 
 func (a *app) exportSelectedChannelsM3UAsync(cfg *model.Config, channels []model.Channel) {
@@ -4242,7 +4217,8 @@ var errChannelsUnchanged = errors.New("channels unchanged")
 
 // mutateStoredChannels reads a complete private row on the worker for each
 // CAS attempt. A newer committed revision always wins during publication.
-func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, done func(*model.Config)) {
+// Callers may supply a localized error notice prefix.
+func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, done func(*model.Config), errorPrefix ...string) {
 	a.runStoreMutation(func(st *store.Store) func() {
 		var cfg *model.Config
 		var err error
@@ -4274,7 +4250,11 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 				return
 			}
 			if err != nil {
-				a.setNotice(err.Error(), true)
+				msg := err.Error()
+				if len(errorPrefix) > 0 {
+					msg = a.locText(errorPrefix[0]) + msg
+				}
+				a.setNotice(msg, true)
 				return
 			}
 			cur := a.findConfigByID(id)
@@ -4287,7 +4267,9 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 				a.markConfigChannelsLoaded(id)
 				a.bumpConfigRev(id)
 			}
-			done(cur)
+			if done != nil {
+				done(cur)
+			}
 			a.invalidateOtherWindows()
 		}
 	})
@@ -4522,10 +4504,17 @@ func (a *app) addCategoryToConfig(cfg *model.Config, name string) error {
 	if cfg == nil {
 		return errors.New("目标配置不存在")
 	}
+	const readOnly = "仅本地配置和空白配置支持添加分类"
+	if !isConfigWritable(cfg) {
+		return errors.New(readOnly)
+	}
 	if err := validateNewCategoryName(name); err != nil {
 		return err
 	}
 	return a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		if !isConfigWritable(cp) {
+			return errors.New(readOnly)
+		}
 		// Re-validate on the reloaded row: a concurrent refresh may have added the same
 		// category between the caller's click and this write.
 		if categoryConfigHas(cp, name) {
@@ -4584,7 +4573,7 @@ func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string)
 	}); err != nil {
 		return err
 	}
-	if a.selectedFilter == oldName {
+	if a.activeConfigID == cfg.ID && a.selectedFilter == oldName {
 		a.selectedFilter = newName
 	}
 	return nil
@@ -4616,7 +4605,7 @@ func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
 	}); err != nil {
 		return err
 	}
-	if a.selectedFilter == cat {
+	if a.activeConfigID == cfg.ID && a.selectedFilter == cat {
 		a.selectedFilter = ""
 	}
 	return nil

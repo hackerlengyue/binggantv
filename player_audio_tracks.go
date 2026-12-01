@@ -92,15 +92,23 @@ func formatAudioSampleRate(hz int) string {
 	return strconv.FormatFloat(float64(hz)/1000, 'f', -1, 64) + "kHz"
 }
 
+// iso639BibliographicCodes maps ISO 639-2/B codes to their ISO 639-1 equivalents.
+var iso639BibliographicCodes = map[string]string{
+	"alb": "sq", "arm": "hy", "baq": "eu", "bur": "my", "chi": "zh",
+	"cze": "cs", "dut": "nl", "fre": "fr", "geo": "ka", "ger": "de",
+	"gre": "el", "ice": "is", "mac": "mk", "mao": "mi", "may": "ms",
+	"per": "fa", "rum": "ro", "slo": "sk", "tib": "bo", "wel": "cy",
+}
+
 // audioLanguageNames maps ISO 639-1/-2 language codes to the Chinese names
 // shown in the player menus.
 var audioLanguageNames = map[string]string{
-	"zh": "中文", "chi": "中文", "zho": "中文", "cmn": "中文", "yue": "粤语",
+	"zh": "中文", "zho": "中文", "cmn": "中文", "yue": "粤语",
 	"en": "英语", "eng": "英语",
 	"ja": "日语", "jpn": "日语",
 	"ko": "韩语", "kor": "韩语",
-	"fr": "法语", "fra": "法语", "fre": "法语",
-	"de": "德语", "deu": "德语", "ger": "德语",
+	"fr": "法语", "fra": "法语",
+	"de": "德语", "deu": "德语",
 	"es": "西班牙语", "spa": "西班牙语",
 	"ru": "俄语", "rus": "俄语",
 	"it": "意大利语", "ita": "意大利语",
@@ -110,24 +118,24 @@ var audioLanguageNames = map[string]string{
 	"th": "泰语", "tha": "泰语",
 	"vi": "越南语", "vie": "越南语",
 	"id": "印尼语", "ind": "印尼语",
-	"ms": "马来语", "msa": "马来语", "may": "马来语",
+	"ms": "马来语", "msa": "马来语",
 	"tr": "土耳其语", "tur": "土耳其语",
-	"nl": "荷兰语", "nld": "荷兰语", "dut": "荷兰语",
+	"nl": "荷兰语", "nld": "荷兰语",
 	"pl": "波兰语", "pol": "波兰语",
 	"sv": "瑞典语", "swe": "瑞典语",
 	"da": "丹麦语", "dan": "丹麦语",
 	"no": "挪威语", "nor": "挪威语", "nb": "挪威语", "nob": "挪威语",
 	"fi": "芬兰语", "fin": "芬兰语",
-	"el": "希腊语", "ell": "希腊语", "gre": "希腊语",
+	"el": "希腊语", "ell": "希腊语",
 	"he": "希伯来语", "heb": "希伯来语",
 	"uk": "乌克兰语", "ukr": "乌克兰语",
-	"cs": "捷克语", "ces": "捷克语", "cze": "捷克语",
+	"cs": "捷克语", "ces": "捷克语",
 	"hu": "匈牙利语", "hun": "匈牙利语",
-	"ro": "罗马尼亚语", "ron": "罗马尼亚语", "rum": "罗马尼亚语",
+	"ro": "罗马尼亚语", "ron": "罗马尼亚语",
 	"bg": "保加利亚语", "bul": "保加利亚语",
-	"fa": "波斯语", "fas": "波斯语", "per": "波斯语",
+	"fa": "波斯语", "fas": "波斯语",
 	"tl": "菲律宾语", "tgl": "菲律宾语", "fil": "菲律宾语",
-	"my": "缅甸语", "mya": "缅甸语", "bur": "缅甸语",
+	"my": "缅甸语", "mya": "缅甸语",
 	"km": "高棉语", "khm": "高棉语",
 	"lo": "老挝语", "lao": "老挝语",
 	"si": "僧伽罗语", "sin": "僧伽罗语",
@@ -135,13 +143,20 @@ var audioLanguageNames = map[string]string{
 	"te": "泰卢固语", "tel": "泰卢固语",
 	"bn": "孟加拉语", "ben": "孟加拉语",
 	"ur": "乌尔都语", "urd": "乌尔都语",
-	"hy": "亚美尼亚语", "hye": "亚美尼亚语", "arm": "亚美尼亚语",
-	"ka": "格鲁吉亚语", "kat": "格鲁吉亚语", "geo": "格鲁吉亚语",
+	"hy": "亚美尼亚语", "hye": "亚美尼亚语",
+	"ka": "格鲁吉亚语", "kat": "格鲁吉亚语",
 	"az": "阿塞拜疆语", "aze": "阿塞拜疆语",
 	"kk": "哈萨克语", "kaz": "哈萨克语",
 	"mn": "蒙古语", "mon": "蒙古语",
-	"bo": "藏语", "bod": "藏语", "tib": "藏语",
+	"bo": "藏语", "bod": "藏语",
 	"ug": "维吾尔语", "uig": "维吾尔语",
+	"sq": "阿尔巴尼亚语", "sqi": "阿尔巴尼亚语",
+	"eu": "巴斯克语", "eus": "巴斯克语",
+	"is": "冰岛语", "isl": "冰岛语",
+	"mk": "马其顿语", "mkd": "马其顿语",
+	"mi": "毛利语", "mri": "毛利语",
+	"sk": "斯洛伐克语", "slk": "斯洛伐克语",
+	"cy": "威尔士语", "cym": "威尔士语",
 }
 
 // Only known ISO codes and resolved UI locales enter this cache.
@@ -165,23 +180,29 @@ func audioLanguageDisplayName(code string, uiLang i18n.Lang) string {
 	case "und", "unknown", "mul", "zxx":
 		return ""
 	}
-	if name, ok := audioLanguageNames[base]; ok {
+	canon := base
+	if isoCode, ok := iso639BibliographicCodes[base]; ok {
+		canon = isoCode
+	}
+	if name, ok := audioLanguageNames[canon]; ok {
 		if uiLang == i18n.LangZhHans {
 			return name
 		}
 		key := struct {
 			locale i18n.Lang
 			code   string
-		}{uiLang, base}
+		}{uiLang, canon}
 		if cached, ok := localizedAudioNames.Load(key); ok {
 			return cached.(string)
 		}
-		if names := display.Languages(language.Make(string(uiLang))); names != nil {
-			if localized := names.Name(language.Make(base)); localized != "" {
-				name = localized
+		if tag, err := language.Parse(canon); err == nil && tag != language.Und {
+			if names := display.Languages(language.Make(string(uiLang))); names != nil {
+				if localized := names.Name(tag); localized != "" {
+					name = localized
+				}
 			}
 		}
-		key.code = strings.Clone(base)
+		key.code = strings.Clone(canon)
 		localizedAudioNames.Store(key, name)
 		return name
 	}
