@@ -333,10 +333,13 @@ private extension PixelBufferProtocol {
     }
 }
 
-extension BinaryInteger {
-    func alignment(value: Self) -> Self {
+extension FixedWidthInteger {
+    func alignment(value: Self) -> Self? {
+        guard self >= 0, value > 0 else { return nil }
         let remainder = self % value
-        return remainder == 0 ? self : self + value - remainder
+        guard remainder != 0 else { return self }
+        let (aligned, overflow) = addingReportingOverflow(value - remainder)
+        return overflow ? nil : aligned
     }
 }
 
@@ -365,7 +368,9 @@ class AudioSwresample: FrameChange {
             shutdown()
             return false
         }
-        let allocResult = swr_alloc_set_opts2(&swrContext, &descriptor.outChannel, descriptor.audioFormat.sampleFormat, descriptor.sampleRate, &descriptor.channel, descriptor.sampleFormat, descriptor.sampleRate, 0, nil)
+        let allocResult = swr_alloc_set_opts2(&swrContext,
+                                            &descriptor.outChannel, descriptor.audioFormat.sampleFormat, descriptor.outputSampleRate,
+                                            &descriptor.channel, descriptor.sampleFormat, descriptor.sourceSampleRate, 0, nil)
         guard allocResult >= 0, swrContext != nil else {
             shutdown()
             return false
@@ -440,8 +445,11 @@ class AudioSwresample: FrameChange {
 }
 
 public class AudioDescriptor: Equatable {
-//    static let defaultValue = AudioDescriptor()
-    public let sampleRate: Int32
+    private static let defaultSampleRate: Int32 = 48_000
+    // Keep the source rate available to FFmpeg and to track metadata.
+    public var sampleRate: Int32 { sourceSampleRate }
+    let sourceSampleRate: Int32
+    let outputSampleRate: Int32
     public private(set) var audioFormat: AVAudioFormat
     /// Owned deep copy of the source layout. Never struct-assigned: with
     /// `AV_CHANNEL_ORDER_CUSTOM` the union holds a heap `AVChannelCustom *map`
@@ -476,18 +484,16 @@ public class AudioDescriptor: Equatable {
         // `av_frame_unref` frees on the next line of the decode loop.
         self.channel = channel.ownedCopy()
         outChannel = channel.ownedCopy()
-        if sampleRate <= 0 {
-            self.sampleRate = 48000
-        } else {
-            self.sampleRate = sampleRate
-        }
+        sourceSampleRate = sampleRate > 0 ? sampleRate : Self.defaultSampleRate
+        // AVAudioSourceNode and NewTimePitch require a supported PCM rate.
+        outputSampleRate = (8_000 ... 384_000).contains(sourceSampleRate) ? sourceSampleRate : Self.defaultSampleRate
         self.sampleFormat = sampleFormat
         #if os(macOS)
         let channelCount = AVAudioChannelCount(2)
         #else
         let channelCount = KSOptions.outputNumberOfChannels(channelCount: AVAudioChannelCount(clamping: outChannel.safeChannelCount))
         #endif
-        audioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: self.sampleRate, outChannel: &outChannel, channelCount: channelCount)
+        audioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
     }
 
     deinit {
@@ -496,15 +502,12 @@ public class AudioDescriptor: Equatable {
     }
 
     public static func == (lhs: AudioDescriptor, rhs: AudioDescriptor) -> Bool {
-        lhs.sampleFormat == rhs.sampleFormat && lhs.sampleRate == rhs.sampleRate && lhs.channel == rhs.channel
+        lhs.sampleFormat == rhs.sampleFormat && lhs.sourceSampleRate == rhs.sourceSampleRate && lhs.channel == rhs.channel
     }
 
     public static func == (lhs: AudioDescriptor, rhs: AVFrame) -> Bool {
-        var sampleRate = rhs.sample_rate
-        if sampleRate <= 0 {
-            sampleRate = 48000
-        }
-        return lhs.sampleFormat == AVSampleFormat(rawValue: rhs.format) && lhs.sampleRate == sampleRate && lhs.channel == rhs.ch_layout
+        let sampleRate = rhs.sample_rate > 0 ? rhs.sample_rate : Self.defaultSampleRate
+        return lhs.sampleFormat == AVSampleFormat(rawValue: rhs.format) && lhs.sourceSampleRate == sampleRate && lhs.channel == rhs.ch_layout
     }
 
     static func audioFormat(sampleFormat: AVSampleFormat, sampleRate: Int32, outChannel: inout AVChannelLayout, channelCount: AVAudioChannelCount) -> AVAudioFormat {
@@ -575,7 +578,6 @@ public class AudioDescriptor: Equatable {
             layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Stereo)!
         }
         return AVAudioFormat(commonFormat: commonFormat, sampleRate: Double(sampleRate), interleaved: interleaved, channelLayout: layout)
-        //        AVAudioChannelLayout(layout: outChannel.layoutTag.channelLayout)
     }
 
     public func updateAudioFormat() {
@@ -584,6 +586,6 @@ public class AudioDescriptor: Equatable {
         #else
         let channelCount = KSOptions.outputNumberOfChannels(channelCount: AVAudioChannelCount(clamping: channel.safeChannelCount))
         #endif
-        audioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: sampleRate, outChannel: &outChannel, channelCount: channelCount)
+        audioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
     }
 }

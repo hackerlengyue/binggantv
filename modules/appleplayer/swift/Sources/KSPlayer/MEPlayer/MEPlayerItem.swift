@@ -488,24 +488,28 @@ extension MEPlayerItem {
             }
         }
 
+        let tracks = assetTracks
+        guard videoTrack != nil || audioTrack != nil else {
+            tracks.forEach { $0.detachStream() }
+            closeInput()
+            fail(NSError(errorCode: .videoTracksUnplayable))
+            return
+        }
+        recorderLock.withLock { recordingTracks = tracks }
         if let outputURL = options.outputURL {
             startRecord(url: outputURL)
         }
-        if videoTrack == nil, audioTrack == nil {
-            fail(NSError(errorCode: .videoTracksUnplayable))
-        } else {
-            condition.lock()
-            let wasClosed = (state == .closed)
-            if !wasClosed {
-                state = .opened
-            }
-            condition.unlock()
-            // The close operation waits for openThread, then detaches the
-            // published tracks before freeing their streams.
-            guard !wasClosed else { return }
-            delegate?.sourceDidOpened(self)
-            read()
+        condition.lock()
+        let wasClosed = (state == .closed)
+        if !wasClosed {
+            state = .opened
         }
+        condition.unlock()
+        // The close operation waits for openThread, then detaches the
+        // published tracks before freeing their streams.
+        guard !wasClosed else { return }
+        delegate?.sourceDidOpened(self)
+        read()
     }
 
     func startRecord(url: URL) {
@@ -732,7 +736,6 @@ extension MEPlayerItem {
         self.bestAudioForVideo = bestAudioForVideo
         allPlayerItemTracks = newPlayerItemTracks
         condition.unlock()
-        recorderLock.withLock { recordingTracks = assetTracks }
     }
 
     private func read() {

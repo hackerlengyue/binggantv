@@ -88,8 +88,9 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             description += ", \(audioDescriptor.channel.description)"
         }
         if mediaType == .video {
-            let size = naturalSize
-            description += ", \(Int(size.width))x\(Int(size.height))"
+            if let dimensions = Self.displayDimensions(for: naturalSize) {
+                description += ", \(dimensions)"
+            }
             description += String(format: ", %.2f fps", nominalFrameRate)
         }
         if bitRate > 0 {
@@ -183,17 +184,8 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         bitRate = codecpar.bit_rate
         // codec_tag byte order is LSB first CMFormatDescription.MediaSubType(rawValue: codecpar.codec_tag.bigEndian)
         let codecType = codecpar.codec_id.mediaSubType
-        var codecName = ""
-        if let descriptor = avcodec_descriptor_get(codecpar.codec_id) {
-            codecName += String(cString: descriptor.pointee.name)
-            if let profile = descriptor.pointee.profiles {
-                codecName += " (\(String(cString: profile.pointee.name)))"
-            }
-        } else {
-            codecName = ""
-        }
-        self.codecName = codecName
-        fieldOrder = FFmpegFieldOrder(rawValue: UInt8(codecpar.field_order.rawValue)) ?? .unknown
+        codecName = avcodec_descriptor_get(codecpar.codec_id).map { Self.codecName(for: $0.pointee) } ?? ""
+        fieldOrder = UInt8(exactly: codecpar.field_order.rawValue).flatMap(FFmpegFieldOrder.init(rawValue:)) ?? .unknown
         var formatDescriptionOut: CMFormatDescription?
         if codecpar.codec_type == AVMEDIA_TYPE_AUDIO {
             mediaType = .audio
@@ -342,6 +334,20 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         trackID = 0
         ownedCodecParameters = parameters
         allocation = nil
+    }
+
+    static func displayDimensions(for size: CGSize) -> String? {
+        guard size.width.isFinite, size.height.isFinite,
+              let width = Int(exactly: size.width.rounded()), let height = Int(exactly: size.height.rounded())
+        else { return nil }
+        return "\(width)x\(height)"
+    }
+
+    static func codecName(for descriptor: AVCodecDescriptor) -> String {
+        guard let name = descriptor.name else { return "" }
+        let codecName = String(cString: name)
+        guard let profileName = descriptor.profiles?.pointee.name else { return codecName }
+        return "\(codecName) (\(String(cString: profileName)))"
     }
 
     deinit {

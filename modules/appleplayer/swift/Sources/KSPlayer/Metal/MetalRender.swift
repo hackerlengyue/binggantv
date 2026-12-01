@@ -321,17 +321,57 @@ class MetalRender {
     }
 
     static func textures(formats: [MTLPixelFormat], widths: [Int], heights: [Int], buffers: [MTLBuffer?], lineSizes: [Int]) -> [MTLTexture] {
+        guard widths.count >= formats.count, heights.count >= formats.count,
+              buffers.count >= formats.count, lineSizes.count >= formats.count else { return [] }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false)
         return formats.indices.compactMap { i in
-            guard let buffer = buffers[i] else {
-                return nil
-            }
-            descriptor.pixelFormat = formats[i]
-            descriptor.width = widths[i]
-            descriptor.height = heights[i]
+            let format = formats[i]
+            let width = widths[i]
+            let height = heights[i]
+            let stride = lineSizes[i]
+            guard let buffer = buffers[i],
+                  buffer.device.supportsLinearTextureSize(width: width, height: height),
+                  let rowBytes = format.linearTextureRowBytes(width: width), stride >= rowBytes else { return nil }
+            let alignment = buffer.device.minimumLinearTextureAlignment(for: format)
+            guard alignment > 0, stride % alignment == 0, height <= buffer.length / stride else { return nil }
+            descriptor.pixelFormat = format
+            descriptor.width = width
+            descriptor.height = height
             descriptor.storageMode = buffer.storageMode
-            return buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: lineSizes[i])
+            return buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: stride)
         }
+    }
+}
+
+extension MTLPixelFormat {
+    func linearTextureRowBytes(width: Int) -> Int? {
+        guard width > 0 else { return nil }
+        let bytesPerPixel: Int
+        switch self {
+        case .rgba16Float: bytesPerPixel = 8
+        case .bgr10a2Unorm, .bgra8Unorm, .rg16Unorm: bytesPerPixel = 4
+        case .r16Unorm, .rg8Unorm: bytesPerPixel = 2
+        case .r8Unorm: bytesPerPixel = 1
+        default: return nil
+        }
+        let (rowBytes, overflow) = width.multipliedReportingOverflow(by: bytesPerPixel)
+        return overflow ? nil : rowBytes
+    }
+}
+
+extension MTLDevice {
+    func supportsLinearTextureSize(width: Int, height: Int) -> Bool {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, visionOS 26.0, *), supportsFamily(.apple10) {
+            return (1 ... 32_768).contains(width) && (1 ... 32_768).contains(height)
+        }
+        #endif
+        #if os(macOS)
+        let limit = 16_384
+        #else
+        let limit = supportsFamily(.apple3) ? 16_384 : 8_192
+        #endif
+        return (1 ... limit).contains(width) && (1 ... limit).contains(height)
     }
 }
 

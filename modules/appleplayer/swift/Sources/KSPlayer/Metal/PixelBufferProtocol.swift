@@ -238,49 +238,54 @@ class PixelBuffer: PixelBufferProtocol {
         widths = dimensions.map(\.width)
         heights = dimensions.map(\.height)
         formats = KSOptions.pixelFormat(planeCount: planeCount, bitDepth: bitDepth)
-        var buffers = [MTLBuffer?]()
-        buffers.reserveCapacity(formats.count)
+        var buffers = [MTLBuffer?](repeating: nil, count: formats.count)
         var lineSize = [Int](repeating: 0, count: formats.count)
         let bytes = Array(tuple: frame.data)
         let strides = Array(tuple: frame.linesize)
+        let sourceBuffers = Array(tuple: frame.buf).compactMap { $0?.pointee }
         // No Metal device means no textures to fill; every plane stays nil and
         // `textures()` returns an empty array, which the renderer skips.
         let metalDevice = MetalRender.device
         for i in formats.indices {
-            guard let metalDevice, i < widths.count, widths[i] > 0, heights[i] > 0 else {
-                buffers.append(nil)
-                continue
-            }
+            guard let metalDevice, width > 0, height > 0, i < widths.count, i < bytes.count, i < strides.count,
+                  metalDevice.supportsLinearTextureSize(width: widths[i], height: heights[i]),
+                  let activeTextureBytes = formats[i].linearTextureRowBytes(width: widths[i]) else { continue }
             let alignment = metalDevice.minimumLinearTextureAlignment(for: formats[i])
-            let bytesPerComponent = bitDepth > 8 ? 2 : 1
-            let bytesPerPixel = planeCount == 1 ? 4 : (planeCount == 2 && i == 1 ? 2 : 1) * bytesPerComponent
-            let activeTextureBytes = widths[i] * bytesPerPixel
-            let dstBytesPerRow = activeTextureBytes.alignment(value: alignment)
-            lineSize[i] = dstBytesPerRow
+            guard let dstBytesPerRow = activeTextureBytes.alignment(value: alignment), dstBytesPerRow > 0 else { continue }
+            let (bufferLength, bufferOverflow) = heights[i].multipliedReportingOverflow(by: dstBytesPerRow)
+            guard !bufferOverflow, bufferLength <= metalDevice.maxBufferLength else { continue }
             let rowBytes = Int(av_image_get_linesize(format, frame.width, Int32(i)))
             let srcStride = Int(strides[i])
-            let copyLength = min(rowBytes, abs(srcStride), dstBytesPerRow)
-            guard copyLength > 0, let source = bytes[i],
-                  heights[i] <= metalDevice.maxBufferLength / dstBytesPerRow,
-                  let buffer = metalDevice.makeBuffer(length: heights[i] * dstBytesPerRow)
-            else {
-                buffers.append(nil)
-                continue
+            let copyLength = min(rowBytes, abs(srcStride), activeTextureBytes)
+            let (lastSourceRowOffset, sourceOverflow) = (heights[i] - 1).multipliedReportingOverflow(by: srcStride)
+            guard copyLength > 0, !sourceOverflow, let source = bytes[i] else { continue }
+            // Refcounted video planes may share a backing buffer. Check both
+            // ends of the rows, including frames with a negative stride.
+            if !sourceBuffers.isEmpty {
+                let bytesBeforeStart = lastSourceRowOffset < 0 ? lastSourceRowOffset.magnitude : 0
+                let bytesAfterStart = UInt(max(0, lastSourceRowOffset))
+                guard sourceBuffers.contains(where: { backing in
+                    guard let base = backing.data, backing.size >= copyLength else { return false }
+                    let (sourceOffset, offsetOverflow) = UInt(bitPattern: source).subtractingReportingOverflow(UInt(bitPattern: base))
+                    let (sourceEnd, endOverflow) = sourceOffset.addingReportingOverflow(bytesAfterStart)
+                    return !offsetOverflow && !endOverflow && sourceOffset >= bytesBeforeStart && sourceEnd <= UInt(backing.size - copyLength)
+                }) else { continue }
             }
+            guard let buffer = metalDevice.makeBuffer(length: bufferLength) else { continue }
             let contents = buffer.contents()
             if copyLength == dstBytesPerRow, srcStride == dstBytesPerRow {
-                contents.copyMemory(from: source, byteCount: heights[i] * dstBytesPerRow)
-                buffers.append(buffer)
-                continue
-            }
-            for row in 0 ..< heights[i] {
-                let dstRow = contents.advanced(by: row * dstBytesPerRow)
-                dstRow.copyMemory(from: source.advanced(by: row * srcStride), byteCount: copyLength)
-                if copyLength < activeTextureBytes {
-                    dstRow.advanced(by: copyLength).initializeMemory(as: UInt8.self, repeating: 0, count: activeTextureBytes - copyLength)
+                contents.copyMemory(from: source, byteCount: bufferLength)
+            } else {
+                for row in 0 ..< heights[i] {
+                    let dstRow = contents.advanced(by: row * dstBytesPerRow)
+                    dstRow.copyMemory(from: source.advanced(by: row * srcStride), byteCount: copyLength)
+                    if copyLength < activeTextureBytes {
+                        dstRow.advanced(by: copyLength).initializeMemory(as: UInt8.self, repeating: 0, count: activeTextureBytes - copyLength)
+                    }
                 }
             }
-            buffers.append(buffer)
+            buffers[i] = buffer
+            lineSize[i] = dstBytesPerRow
         }
         self.lineSize = lineSize
         self.buffers = buffers
@@ -306,7 +311,7 @@ class PixelBuffer: PixelBufferProtocol {
             image = CGImage.make(rgbData: buffer.contents().assumingMemoryBound(to: UInt8.self), linesize: Int(lineSize[0]), width: width, height: height)
         } else {
             let scale = VideoSwresample(isDovi: false)
-            image = scale.transfer(format: format, width: Int32(width), height: Int32(height), data: buffers.map { $0?.contents().assumingMemoryBound(to: UInt8.self) }, linesize: lineSize.map { Int32($0) }, fullRange: isFullRangeVideo)?.cgImage()
+            image = scale.transfer(format: format, width: Int32(width), height: Int32(height), data: buffers.map { $0?.contents().assumingMemoryBound(to: UInt8.self) }, linesize: lineSize.map { Int32(clamping: $0) }, fullRange: isFullRangeVideo)?.cgImage()
             scale.shutdown()
         }
         return image
