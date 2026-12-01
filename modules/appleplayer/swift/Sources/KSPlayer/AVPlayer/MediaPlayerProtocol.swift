@@ -294,7 +294,18 @@ public extension CMFormatDescription {
 
     var naturalSize: CGSize {
         let aspectRatio = aspectRatio
-        return CGSize(width: Int(dimensions.width), height: Int(CGFloat(dimensions.height) * aspectRatio.height / aspectRatio.width))
+        // `dimensions` is the encoded size read from the format description;
+        // AVFoundation reports 0/infinite dimensions for a still-loading or
+        // broken asset, and `Int(dimensions.height)` traps on the latter.
+        let width = Double(dimensions.width)
+        let height = Double(dimensions.height)
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else {
+            return .zero
+        }
+        let scaledHeight = height * Double(aspectRatio.height) / Double(aspectRatio.width)
+        guard scaledHeight.isFinite else { return .zero }
+        return CGSize(width: Int(exactly: width.rounded()) ?? 0,
+                      height: Int(exactly: scaledHeight.rounded()) ?? 0)
     }
 
     var aspectRatio: CGSize {

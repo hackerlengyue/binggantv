@@ -355,6 +355,39 @@ func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 	}
 }
 
+func TestRefreshAndFilePickerTranslationsAllLocales(t *testing.T) {
+	keys := []string{
+		"已刷新全部 %d 个配置",
+		"已跳过 %d 个已变更的配置",
+		"已刷新 %d 个配置，%d 个跳过",
+		"已刷新 %d 个配置，%d 个失败，%d 个跳过",
+		"已刷新 %d 个配置，%d 个失败",
+		"%d 个配置刷新失败，%d 个跳过",
+		"%d 个配置刷新失败",
+		"刷新中",
+		"正在刷新 %d 个配置...",
+		"正在自动刷新 %d 个配置...",
+		"选择直播源文件",
+		"直播源列表",
+		"选择本地视频文件",
+		"视频文件",
+		"打开文件对话框失败：",
+		"保存失败：",
+		"选择视频文件失败：",
+		"导入本地文件失败：",
+	}
+	for _, opt := range SupportedLanguages() {
+		t.Run(string(opt.Code), func(t *testing.T) {
+			for _, key := range keys {
+				value, ok := dictLookup(opt.Code, key)
+				if !ok || value == "" {
+					t.Errorf("missing locale entry for %q", key)
+				}
+			}
+		})
+	}
+}
+
 func TestAllLanguagesTranslateCoreUI(t *testing.T) {
 	langs := []Lang{LangZhHK, LangJa, LangDe, LangEs, LangPt, LangRu, LangAr, LangTh, LangTr, LangVi}
 	if len(coreKeys) < 180 {

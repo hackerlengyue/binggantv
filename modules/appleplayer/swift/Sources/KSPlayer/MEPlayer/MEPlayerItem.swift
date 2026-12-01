@@ -36,6 +36,9 @@ public final class MEPlayerItem: Sendable {
     /// Consecutive `av_read_frame` errors that have not been retried away yet.
     /// Demux thread only: reset on open, on seek, and on any successful read.
     private var consecutiveReadErrors = 0
+    /// Packets left before the demux thread re-snapshots `metadata`.
+    /// Demux thread only.
+    private var metadataRefreshBudget = 32
     /// Guarded by `condition`; computed once on the demux thread so the main
     /// thread never dereferences `formatCtx` while close frees it.
     private var cachedSeekable = false
@@ -57,6 +60,17 @@ public final class MEPlayerItem: Sendable {
     private var seekingCompletionHandler: ((Bool) -> Void)?
     private var seekRequestID: UInt64 = 0
     private var seekFlushPending = false
+    /// Snapshot of `formatCtx->metadata`, rebuilt on the demux thread. Reading
+    /// `formatCtx?.pointee.metadata` from `DynamicInfo` raced the demux thread
+    /// (which may rewrite it) and shutdown (which frees it).
+    private var metadataSnapshot = [String: String]()
+    /// Guards `metadataSnapshot`.
+    private var metadataLock = NSLock()
+    /// Video `trackID` -> best audio `trackID` for adaptively matched streams.
+    /// Computed once in `createCodec` on the open thread, because
+    /// `av_find_best_stream` walks the whole `AVFormatContext` and must never
+    /// run on the main thread while close can free it.
+    private var bestAudioForVideo = [Int32: Int32]()
     // 没有音频数据可以渲染
     private var isAudioStalled = true
     private var audioClock = KSClock()
@@ -68,7 +82,8 @@ public final class MEPlayerItem: Sendable {
     private var videoAudioTracks = [CapacityProtocol]()
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
-    private(set) var assetTracks = [FFmpegAssetTrack]()
+    private var _assetTracks = [FFmpegAssetTrack]()
+    var assetTracks: [FFmpegAssetTrack] { condition.withLock { _assetTracks } }
     private var assetTrackMap = [Int32: FFmpegAssetTrack]()
     private var videoAdaptation: VideoAdaptationState?
     private var videoDisplayCount = 0
@@ -111,16 +126,41 @@ public final class MEPlayerItem: Sendable {
 
     lazy var dynamicInfo = DynamicInfo { [weak self] in
         // metadata可能会实时变化。所以把它放在DynamicInfo里面
-        toDictionary(self?.formatCtx?.pointee.metadata)
+        // The demux thread snapshots formatCtx->metadata under metadataLock;
+        // reading the AVFormatContext directly from here raced both the demux
+        // thread and shutdown's avformat_close_input.
+        guard let self else { return [:] }
+        self.metadataLock.lock()
+        defer { self.metadataLock.unlock() }
+        return self.metadataSnapshot
     } bytesRead: { [weak self] in
         guard let self else { return 0 }
         self.bytesLock.lock()
         defer { self.bytesLock.unlock() }
         return max(self.ioBytesRead, self.packetBytesRead)
     } audioBitrate: { [weak self] in
-        Int(8 * (self?.audioTrack?.bitrate ?? 0))
+        MEPlayerItem.bitsPerSecond(self?.audioTrack?.bitrate ?? 0)
     } videoBitrate: { [weak self] in
-        Int(8 * (self?.videoTrack?.bitrate ?? 0))
+        MEPlayerItem.bitsPerSecond(self?.videoTrack?.bitrate ?? 0)
+    }
+
+    /// bitsPerSecond converts a bytes-per-second estimate to bits per second
+    /// without trapping. A non-finite/stale estimate used to reach `Int(_:)`,
+    /// which crashes on NaN/infinity.
+    private static func bitsPerSecond(_ bytesPerSecond: Double) -> Int {
+        let bits = 8 * bytesPerSecond
+        guard bits.isFinite else { return 0 }
+        let rounded = bits.rounded()
+        return Int(exactly: rounded) ?? (rounded < 0 ? .min : .max)
+    }
+
+    /// Rebuilds `metadataSnapshot` from the live context. Demux thread only:
+    /// it dereferences `formatCtx`, which the main thread must never touch.
+    private func refreshMetadataSnapshot() {
+        let snapshot = toDictionary(formatCtx?.pointee.metadata)
+        metadataLock.lock()
+        metadataSnapshot = snapshot
+        metadataLock.unlock()
     }
 
     private static var onceInitial: Void = {
@@ -305,6 +345,7 @@ extension MEPlayerItem {
         ioBytesRead = 0
         packetBytesRead = 0
         bytesLock.unlock()
+        assetTracks.forEach { $0.detachStream() }
         avformat_close_input(&self.formatCtx)
         guard !isClosed() else {
             return
@@ -405,6 +446,9 @@ extension MEPlayerItem {
         options.isLiveStream = (duration == 0)
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
+        // Snapshot the container metadata while still on the open thread, so
+        // DynamicInfo never has to dereference formatCtx.
+        refreshMetadataSnapshot()
         if formatCtx.pointee.nb_chapters > 0 {
             chapters.removeAll()
             for i in 0 ..< formatCtx.pointee.nb_chapters {
@@ -429,9 +473,7 @@ extension MEPlayerItem {
                 state = .failed
             }
             condition.unlock()
-            if wasClosed {
-                avformat_close_input(&self.formatCtx)
-            } else {
+            if !wasClosed {
                 delegate?.sourceDidFailed(error: nil)
                 setTimerFireDate(.distantFuture)
             }
@@ -442,10 +484,9 @@ extension MEPlayerItem {
                 state = .opened
             }
             condition.unlock()
-            guard !wasClosed else {
-                avformat_close_input(&self.formatCtx)
-                return
-            }
+            // The close operation waits for openThread, then detaches the
+            // published tracks before freeing their streams.
+            guard !wasClosed else { return }
             delegate?.sourceDidOpened()
             read()
         }
@@ -510,13 +551,13 @@ extension MEPlayerItem {
 
     private func createCodec(formatCtx: UnsafeMutablePointer<AVFormatContext>) {
         var newPlayerItemTracks = [PlayerItemTrackProtocol]()
-        assetTracks.removeAll()
         assetTrackMap.removeAll(keepingCapacity: true)
         videoAdaptation = nil
         videoTrack = nil
         audioTrack = nil
         videoAudioTracks.removeAll()
-        assetTracks = (0 ..< Int(formatCtx.pointee.nb_streams)).compactMap { i in
+        var bestAudioForVideo = [Int32: Int32]()
+        let assetTracks: [FFmpegAssetTrack] = (0 ..< Int(formatCtx.pointee.nb_streams)).compactMap { i in
             if let coreStream = formatCtx.pointee.streams[i] {
                 coreStream.pointee.discard = AVDISCARD_ALL
                 if let assetTrack = FFmpegAssetTrack(stream: coreStream) {
@@ -588,6 +629,17 @@ extension MEPlayerItem {
             wantedStreamNb = -1
         }
         let index = av_find_best_stream(formatCtx, AVMEDIA_TYPE_AUDIO, wantedStreamNb, videoIndex, nil, 0)
+        // Precompute the video -> best-audio mapping for every adaptable
+        // variant here, on the open thread. A mid-playback adaptation uses it
+        // instead of calling av_find_best_stream from the main thread.
+        if options.videoAdaptable, videoAdaptation != nil {
+            for video in assetTracks where video.mediaType == .video {
+                let best = av_find_best_stream(formatCtx, AVMEDIA_TYPE_AUDIO, -1, video.trackID, nil, 0)
+                if best >= 0 {
+                    bestAudioForVideo[video.trackID] = best
+                }
+            }
+        }
         if let first = audios.first(where: {
             index >= 0 ? $0.trackID == index : true
         }), first.codecpar.codec_id != AV_CODEC_ID_NONE {
@@ -604,6 +656,8 @@ extension MEPlayerItem {
             setAudioStalled(false)
         }
         condition.lock()
+        _assetTracks = assetTracks
+        self.bestAudioForVideo = bestAudioForVideo
         allPlayerItemTracks = newPlayerItemTracks
         condition.unlock()
     }
@@ -664,36 +718,28 @@ extension MEPlayerItem {
             guard currentState == .seeking || currentState == .reading else {
                 break
             }
+            for track in assetTrackMap.values {
+                track.applyStreamSelection()
+            }
             if currentState == .seeking {
-                let time = mainClock().time
-                var increase = Int64(seekToTime + startTime.seconds - time.seconds)
+                let clocks = readClocks()
+                let clockTime = mainClock().time.seconds
                 var seekFlags = options.seekFlags
-                let timeStamp: Int64
+                let byteSeek: (position: Int64, bitRate: Int64)?
                 if seekByBytes {
                     seekFlags |= AVSEEK_FLAG_BYTE
-                    if let bitRate = formatCtx?.pointee.bit_rate {
-                        increase = increase * bitRate / 8
-                    } else {
-                        increase *= 180_000
-                    }
-                    var position = Int64(-1)
-                    let clocks = readClocks()
-                    if position < 0 {
-                        position = clocks.video.position
-                    }
+                    var position = clocks.video.position
                     if position < 0 {
                         position = clocks.audio.position
                     }
-                    if position < 0 {
-                        position = avio_tell(formatCtx?.pointee.pb)
+                    if position < 0, let io = formatCtx?.pointee.pb {
+                        position = avio_tell(io)
                     }
-                    timeStamp = position + increase
+                    byteSeek = (position, formatCtx?.pointee.bit_rate ?? 0)
                 } else {
-                    increase *= Int64(AV_TIME_BASE)
-                    timeStamp = Int64(time.seconds) * Int64(AV_TIME_BASE) + increase
+                    byteSeek = nil
                 }
-                let seekMin = increase > 0 ? timeStamp - increase + 2 : Int64.min
-                let seekMax = increase < 0 ? timeStamp - increase - 2 : Int64.max
+                let (seekMin, timeStamp, seekMax) = demuxSeekParameters(to: seekToTime, start: startTime.seconds, clock: clockTime, byteSeek: byteSeek)
                 // can not seek to key frame
                 let seekStartTime = CACurrentMediaTime()
                 var result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
@@ -723,7 +769,8 @@ extension MEPlayerItem {
                 }
                 isSeek = true
                 tracksSnapshot().forEach { $0.seek(time: seekToTime) }
-                let soughtTime = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
+                let (_, timeTarget, _) = demuxSeekParameters(to: seekToTime, start: startTime.seconds, clock: clockTime, byteSeek: nil)
+                let soughtTime = CMTime(value: timeTarget, timescale: AV_TIME_BASE)
                 condition.lock()
                 let becameReading = state == .seeking && requestID == seekRequestID
                 let completionHandler = becameReading ? seekingCompletionHandler : nil
@@ -765,6 +812,14 @@ extension MEPlayerItem {
         guard readStillCurrent else { return readResult }
         if readResult >= 0 {
             consecutiveReadErrors = 0
+            // Live containers (HLS, DASH, IPTV) rewrite `metadata` while
+            // reading. Refresh the snapshot here, on the demux thread that owns
+            // formatCtx, every ~1 s of packets.
+            metadataRefreshBudget -= 1
+            if metadataRefreshBudget <= 0 {
+                metadataRefreshBudget = 32
+                refreshMetadataSnapshot()
+            }
             if let outputFormatCtx, let formatCtx {
                 let index = Int(corePacket.pointee.stream_index)
                 if let outputIndex = streamMapping[index],
@@ -966,6 +1021,15 @@ extension MEPlayerItem: MediaPlayback {
 //            self.formatCtx?.pointee.pb = nil
             self.formatCtx?.pointee.interrupt_callback.opaque = nil
             self.formatCtx?.pointee.interrupt_callback.callback = nil
+            // Drop every AVStream pointer *before* the context is freed: a
+            // main-thread isEnabled read or a late select(track:) would
+            // otherwise dereference freed memory.
+            self.assetTracks.forEach { track in
+                track.closedCaptionsTrack?.detachStream()
+                track.closedCaptionsTrack?.subtitle?.shutdown()
+                track.closedCaptionsTrack = nil
+                track.detachStream()
+            }
             avformat_close_input(&self.formatCtx)
             avformat_close_input(&self.outputFormatCtx)
             self.duration = 0
@@ -1001,6 +1065,10 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        guard time.isFinite else {
+            completion(false)
+            return
+        }
         resetVideoDisplayFPS()
         var shouldFlushTracks = false
         var shouldStartRead = false
@@ -1243,7 +1311,12 @@ extension MEPlayerItem: CodecCapacityDelegate {
         guard videoAdaptation != nil, let first = assetTracks.first(where: { $0.mediaType == .audio && $0.isEnabled }) else {
             return
         }
-        let index = av_find_best_stream(formatCtx, AVMEDIA_TYPE_AUDIO, -1, videoTrack.trackID, nil, 0)
+        // `bestAudioForVideo` is precomputed on the open thread. Calling
+        // av_find_best_stream here would walk formatCtx from the main thread
+        // while the close thread can free it.
+        guard let index = condition.withLock({ bestAudioForVideo[videoTrack.trackID] }) else {
+            return
+        }
         if index != first.trackID {
             first.isEnabled = false
             assetTracks.first { $0.mediaType == .audio && $0.trackID == index }?.isEnabled = true
@@ -1357,6 +1430,57 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
             return nil
         }
     }
+}
+
+// MARK: - Overflow-safe arithmetic helpers
+
+/// Maps a non-finite `TimeInterval` to 0. Timestamps built from corrupt packets
+/// reach `Double.infinity`/`nan`, and `nan - nan` silently poisons every later
+/// comparison before it finally traps in an `Int64(_:)` conversion.
+func safeSeconds(_ value: TimeInterval) -> TimeInterval {
+    value.isFinite ? value : 0
+}
+
+func demuxSeekParameters(to seconds: Double, start: Double, clock: Double, byteSeek: (position: Int64, bitRate: Int64)?) -> (min: Int64, target: Int64, max: Int64) {
+    let absoluteTime = safeSeconds(seconds) + safeSeconds(start)
+    let clock = safeSeconds(clock)
+    let base: Int64
+    let target: Int64
+    if let byteSeek {
+        base = max(0, byteSeek.position)
+        let bytesPerSecond = byteSeek.bitRate > 0 ? Double(byteSeek.bitRate) / 8 : 180_000
+        let offset = (absoluteTime - clock) * bytesPerSecond
+        target = clampToInt64(min(Double(Int64.max), max(0, Double(base) + offset)))
+    } else {
+        let scale = Double(AV_TIME_BASE)
+        base = clampToInt64(min(Double(Int64.max), max(Double(Int64.min), clock * scale)))
+        target = clampToInt64(min(Double(Int64.max), max(Double(Int64.min), absoluteTime * scale)))
+    }
+    let lower = target > base ? min(target, addClamped(base, 2)) : Int64.min
+    let upper = target < base ? max(target, addClamped(base, -2)) : Int64.max
+    return (lower, target, upper)
+}
+
+/// Converts seconds to an `Int64` count of seconds, clamping instead of
+/// trapping on non-finite or out-of-range input.
+func clampToInt64(_ value: Double) -> Int64 {
+    guard value.isFinite else { return 0 }
+    let truncated = value.rounded(.towardZero)
+    return Int64(exactly: truncated) ?? (truncated < 0 ? .min : .max)
+}
+
+/// `lhs * rhs` clamped to `Int64`, for seek offsets scaled by a bit rate.
+func multiplyClamped(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+    let (result, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+    guard overflow else { return result }
+    return (lhs < 0) == (rhs < 0) ? .max : .min
+}
+
+/// `lhs + rhs` clamped to `Int64`, for seek targets built from a file offset.
+func addClamped(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+    let (result, overflow) = lhs.addingReportingOverflow(rhs)
+    guard overflow else { return result }
+    return rhs > 0 ? .max : .min
 }
 
 extension AbstractAVIOContext {

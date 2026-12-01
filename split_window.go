@@ -144,6 +144,20 @@ func splitAspectIndex(aspect string) int {
 	}
 }
 
+// nativeAspectMatchesTile reports whether one decoded frame's aspect ratio matches the tile it
+// is drawn into, so the renderer may crop encoder macroblock padding instead of leaving hairline
+// bars around it (see player.NativeFrameAspectPaddingTolerance).
+//
+// The tile is the box the surface was asked to paint, never the window: a 16:9 split-screen
+// window holds ~4:3 tiles, so comparing a 16:9 frame against the window made every tile look
+// like a padded frame and Cover cropped 20-25% of the picture away.
+//
+// It lives here rather than beside the libmpv surface (player_backend_mpv.go, linux/windows
+// only) so the fit decision is unit-testable on every platform.
+func nativeAspectMatchesTile(tileW, tileH float32, frameW, frameH int) bool {
+	return player.NativeFrameAspectMatchesCanvas(float64(tileW), float64(tileH), float64(frameW), float64(frameH))
+}
+
 // splitGlassIcon draws one borderless overlay control with the light-on-dark treatment of
 // player_window.go's aptvGlassIcon, so every icon stays crisp over the video in both themes.
 func splitGlassIcon(c *ui.Context, svg *ui.SVG, label, tooltip string, active, danger bool) ui.Element {
@@ -2452,6 +2466,12 @@ func (slot *splitSlot) livePlaybackStalled(now time.Time, state string, position
 		*progress = splitLiveProgress{}
 		return false
 	}
+	// A backend that reports NaN or an infinity as its position (mpv does while
+	// an HLS demuxer has no timeline yet) must not become the anchor: every
+	// later comparison against NaN is false, so the tile would look stalled
+	// forever and reconnect every nativeLiveStallTimeout until it failed. The
+	// sanitizer falls back to the previous anchor, or 0 for a fresh window.
+	positionSec = nativeLiveSanitizePosition(positionSec, progress.positionSec)
 	if progress.lastProgressAt.IsZero() {
 		progress.positionSec = positionSec
 		progress.lastProgressAt = now

@@ -2,6 +2,25 @@ package i18n
 
 // dictDeRound61 covers the Round 61 audit additions in German.
 var dictDeRound61 = map[string]string{
+	"已刷新全部 %d 个配置":             "Alle Konfigurationen aktualisiert (%d)",
+	"已跳过 %d 个已变更的配置":           "Geänderte Konfigurationen übersprungen (%d)",
+	"已刷新 %d 个配置，%d 个跳过":        "Aktualisiert: %d, übersprungen: %d",
+	"已刷新 %d 个配置，%d 个失败，%d 个跳过": "Aktualisiert: %d, fehlgeschlagen: %d, übersprungen: %d",
+	"已刷新 %d 个配置，%d 个失败":        "Aktualisiert: %d, fehlgeschlagen: %d",
+	"%d 个配置刷新失败，%d 个跳过":        "Aktualisierung fehlgeschlagen: %d, übersprungen: %d",
+	"%d 个配置刷新失败":               "Aktualisierung fehlgeschlagen (%d Konfigurationen)",
+	"刷新中":                      "Wird aktualisiert",
+	"正在刷新 %d 个配置...":           "Konfigurationen werden aktualisiert (%d) …",
+	"正在自动刷新 %d 个配置...":         "Konfigurationen werden automatisch aktualisiert (%d) …",
+	"选择直播源文件":                  "Datei mit Live-Quellen auswählen",
+	"直播源列表":                    "Listen mit Live-Quellen",
+	"选择本地视频文件":                 "Lokale Videodatei auswählen",
+	"视频文件":                     "Videodateien",
+	"打开文件对话框失败：":               "Dateiauswahl konnte nicht geöffnet werden: ",
+	"保存失败：":                    "Speichern fehlgeschlagen: ",
+	"选择视频文件失败：":                "Videodatei konnte nicht ausgewählt werden: ",
+	"导入本地文件失败：":                "Lokale Datei konnte nicht importiert werden: ",
+
 	"用 PotPlayer 打开":  "In PotPlayer öffnen",
 	"用 mpv 打开":        "In mpv öffnen",
 	"使用 PotPlayer 打开": "In PotPlayer öffnen",
@@ -80,6 +99,14 @@ var dictDeRound61 = map[string]string{
 	"，正在切换系统引擎重试...":                       ", wechsle zur System-Engine für einen neuen Versuch...",
 	"当前引擎不支持画中画":                           "Die aktuelle Engine unterstützt kein Bild-in-Bild",
 	"饼干TV":                                 "Cookie TV",
+
+	// Round 70 BUG-176: Netzwerk-Statuslabels in den Einstellungen.
+	"检测中":            "Wird geprüft",
+	"仅 IPv4":         "Nur IPv4",
+	"仅 IPv6":         "Nur IPv6",
+	"IPv4 / IPv6 双栈": "IPv4-/IPv6-Dual-Stack",
+	"网络不可用":          "Netzwerk nicht verfügbar",
+	"等待网络连接":         "Warte auf Netzwerkverbindung",
 }
 
 func init() {

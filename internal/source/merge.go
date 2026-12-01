@@ -457,6 +457,11 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			existingSubs := rawCh.SubChannels()
 			delete(primary, model.KeySubChannels)
 			delete(primary, model.KeySubChannelsCount)
+			// A pre-materialization key (legacy Stalker channels carry one scoped to
+			// nothing but the name) must not survive: EnsureKey keeps any existing key,
+			// so the snapshot's portal/MAC-scoped identity would never be applied and the
+			// primary would disagree with its own alternate routes.
+			delete(primary, model.KeyChannelKey)
 			primary.EnsureKey()
 
 			entry := &mergedEntry{primary: primary}

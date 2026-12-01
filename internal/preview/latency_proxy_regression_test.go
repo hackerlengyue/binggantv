@@ -1,0 +1,188 @@
+package preview
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"testing"
+	"time"
+)
+
+// servePreviewSOCKSOneShot accepts SOCKS5 connections on listener, reports the
+// address each client asked it to reach, and refuses every request so no real
+// traffic leaves the host.
+func servePreviewSOCKSOneShot(listener net.Listener, dials chan<- string) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			var greeting [2]byte
+			if _, err := io.ReadFull(conn, greeting[:]); err != nil || greeting[0] != 0x05 {
+				return
+			}
+			methods := make([]byte, greeting[1])
+			if _, err := io.ReadFull(conn, methods); err != nil {
+				return
+			}
+			if _, err := conn.Write([]byte{0x05, 0x00}); err != nil {
+				return
+			}
+			var head [4]byte
+			if _, err := io.ReadFull(conn, head[:]); err != nil {
+				return
+			}
+			var target string
+			switch head[3] {
+			case 0x01:
+				var ip [4]byte
+				if _, err := io.ReadFull(conn, ip[:]); err != nil {
+					return
+				}
+				target = net.IP(ip[:]).String()
+			case 0x03:
+				var length [1]byte
+				if _, err := io.ReadFull(conn, length[:]); err != nil {
+					return
+				}
+				name := make([]byte, length[0])
+				if _, err := io.ReadFull(conn, name); err != nil {
+					return
+				}
+				target = string(name)
+			case 0x04:
+				var ip [16]byte
+				if _, err := io.ReadFull(conn, ip[:]); err != nil {
+					return
+				}
+				target = net.IP(ip[:]).String()
+			default:
+				return
+			}
+			var portBytes [2]byte
+			if _, err := io.ReadFull(conn, portBytes[:]); err != nil {
+				return
+			}
+			target = net.JoinHostPort(target, strconv.Itoa(int(portBytes[0])<<8|int(portBytes[1])))
+			dials <- target
+			// Refuse the connection so the probe terminates immediately.
+			_, _ = conn.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		}(conn)
+	}
+}
+
+// startPreviewSOCKSRecorder starts the fake SOCKS5 server on an ephemeral port
+// and returns its listener and the channel of requested targets.
+func startPreviewSOCKSRecorder(t *testing.T) (net.Listener, chan string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	dials := make(chan string, 8)
+	go servePreviewSOCKSOneShot(listener, dials)
+	return listener, dials
+}
+
+// TestProbeStreamLatencyDefaultsPortlessSOCKS5Proxy is the BUG-171 regression: a
+// portless socks5:// (or socks5h://) proxy URL is valid and means the SOCKS
+// default port 1080, so an RTSP/RTMP latency probe must dial it instead of
+// reporting the stream unreachable. The fake SOCKS server listens on 1080
+// itself, which is the only way to observe the port the probe chooses.
+func TestProbeStreamLatencyDefaultsPortlessSOCKS5Proxy(t *testing.T) {
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:1080")
+			if err != nil {
+				t.Skipf("cannot bind the SOCKS default port 1080: %v", err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			dials := make(chan string, 4)
+			go servePreviewSOCKSOneShot(listener, dials)
+
+			proxyURL, err := url.Parse(scheme + "://127.0.0.1")
+			if err != nil {
+				t.Fatalf("parse proxy URL: %v", err)
+			}
+			if proxyURL.Port() != "" {
+				t.Fatalf("test proxy URL must be portless, got %q", proxyURL.String())
+			}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+			entry := ProbeStreamLatency(t.Context(), client, "rtsp://example.test/live", "", nil)
+			if entry.Reachable {
+				t.Fatal("probe reported the stream reachable although the proxy refused the tunnel")
+			}
+			select {
+			case target := <-dials:
+				if host, _, err := net.SplitHostPort(target); err != nil || host != "example.test" {
+					t.Fatalf("SOCKS5 request target = %q, want the stream host", target)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatalf("the probe never reached the portless %s proxy on 127.0.0.1:1080", scheme)
+			}
+		})
+	}
+}
+
+// TestProbeStreamLatencyRejectsInvalidSOCKS5Port pins the validation half: an
+// explicitly out-of-range port must not be dialed.
+func TestProbeStreamLatencyRejectsInvalidSOCKS5Port(t *testing.T) {
+	for _, port := range []string{"0", "70000", "-1", "abc", "+1080"} {
+		t.Run(port, func(t *testing.T) {
+			// A custom resolver can return an explicit port that url.Parse
+			// would reject before ProbeStreamLatency receives it.
+			proxyURL := &url.URL{Scheme: "socks5h", Host: "127.0.0.1:" + port}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+			entry := ProbeStreamLatency(t.Context(), client, "rtsp://example.test/live", "", nil)
+			if entry.Reachable {
+				t.Fatalf("probe with proxy %q reported the stream reachable", proxyURL)
+			}
+		})
+	}
+}
+
+// TestProbeStreamLatencyKeepsExplicitSOCKS5Port proves an explicit port still
+// wins over the default.
+func TestProbeStreamLatencyKeepsExplicitSOCKS5Port(t *testing.T) {
+	listener, dials := startPreviewSOCKSRecorder(t)
+	proxyURL, err := url.Parse("socks5://" + listener.Addr().String())
+	if err != nil {
+		t.Fatalf("parse proxy URL: %v", err)
+	}
+	if proxyURL.Port() == "" {
+		t.Fatalf("test proxy URL must carry an explicit port, got %q", proxyURL.String())
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	_ = ProbeStreamLatency(t.Context(), client, "rtmp://example.test/live", "", nil)
+	select {
+	case target := <-dials:
+		if host, _, err := net.SplitHostPort(target); err != nil || host != "example.test" {
+			t.Fatalf("SOCKS5 request target = %q, want the stream host", target)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the probe never dialed the SOCKS5 proxy")
+	}
+}
+
+// TestProbeStreamLatencyRejectsMalformedHTTPProxyPort keeps the neighbouring
+// HTTP validation honest: a port outside 1..65535 must not be dialed.
+func TestProbeStreamLatencyRejectsMalformedHTTPProxyPort(t *testing.T) {
+	for _, proxy := range []string{"http://127.0.0.1:70000", "https://127.0.0.1:0"} {
+		t.Run(proxy, func(t *testing.T) {
+			proxyURL, err := url.Parse(proxy)
+			if err != nil {
+				t.Fatalf("parse proxy URL: %v", err)
+			}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+			if entry := ProbeStreamLatency(t.Context(), client, "rtsp://example.test/live", "", nil); entry.Reachable {
+				t.Fatalf("probe with proxy %q reported the stream reachable", proxy)
+			}
+		})
+	}
+}

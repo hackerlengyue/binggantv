@@ -120,6 +120,15 @@ type pagesExtraState struct {
 
 	// The row chosen on the Configs page, by config ID, kept across frames.
 	configsSelectedID string
+	// The active config ID the Configs page last mirrored into configsSelectedID. A
+	// change means the active config moved from outside the list (sidebar, deletion,
+	// deep link), so the row choice must follow it again (BUG-174).
+	configsSelectedActiveCfg string
+	// Probe keys a manual 刷新配置 asked to recapture. requestChannelProbeKeyed
+	// normally only re-captures stale thumbnails when cfg.AutoRefreshPreview is on;
+	// the refresh action must work regardless, so it records its keys here and the
+	// probe consumes them (BUG-173).
+	manualPreviewKeys map[string]struct{}
 
 	// The query the global search strip limits belong to.
 	globalSearchQuerySeen string
@@ -3319,10 +3328,30 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 			if selIdx < 0 && extra.configsSelectedID != "" {
 				extra.configsSelectedID = ""
 			}
-		} else if a.activeConfigID != "" {
-			// In normal mode the list selection mirrors the active config so a single click
-			// on any other config card switches to it immediately.
-			selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == a.activeConfigID && !cfg.Archive })
+		} else {
+			// Normal mode: the list selection mirrors the active config, so a single click on
+			// any other config card switches to it. Recomputing that every frame used to undo
+			// keyboard navigation: arrowing onto an archived row keeps it chosen on purpose
+			// (the row is shown, it just cannot be applied), and on the next frame the mirror
+			// snapped the highlight back to the active config, so Down could never get past an
+			// archived row sitting between two normal ones (BUG-174). The row choice therefore
+			// survives while it still names a visible row, and follows the active config again
+			// when that one moved from outside the list.
+			if extra.configsSelectedID != "" && extra.configsSelectedActiveCfg == a.activeConfigID {
+				selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool {
+					return cfg.ID == extra.configsSelectedID && cfg.Archive
+				})
+			}
+			if selIdx < 0 {
+				extra.configsSelectedID = ""
+				if a.activeConfigID != "" {
+					selIdx = slices.IndexFunc(visible, func(cfg *model.Config) bool { return cfg.ID == a.activeConfigID && !cfg.Archive })
+					if selIdx >= 0 {
+						extra.configsSelectedID = visible[selIdx].ID
+					}
+				}
+			}
+			extra.configsSelectedActiveCfg = a.activeConfigID
 		}
 		ls.Selected = &selIdx
 		ls.Reorder = func(from []int, to int) {
@@ -3601,18 +3630,122 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 	})
 }
 
-// refreshLocalConfigAssets refreshes thumbnails, latency probes, and active EPG
-// for local or blank configs that have no upstream playlist URL to re-fetch.
+// refreshLocalConfigAssets is the 刷新配置 action for local and blank configs, which have
+// no upstream playlist to re-fetch. It refreshes what the config can actually refresh:
+// its preview thumbnails and latency probes, plus the active EPG when it is the applied
+// config. Every step used to be a silent no-op (a lazily listed config carried no
+// channels, and thumbnail invalidation is gated on AutoRefreshPreview, off by default)
+// while the notice claimed success unconditionally (BUG-173).
 func (a *app) refreshLocalConfigAssets(cfg *model.Config) {
 	if cfg == nil || cfg.Archive {
 		return
 	}
+	// A config listed from the store holds a metadata-only summary: hydrate it, or the
+	// channel loop below sees none and reports an empty config that is not empty.
+	if err := a.ensureConfigChannelsLoadedErr(cfg.ID); err != nil {
+		a.setNoticeFor(winScopeMain, a.locText("刷新失败：读取配置失败：")+err.Error(), true)
+		return
+	}
 	a.previewPaused = false
-	a.invalidateConfigThumbnailsMaybeAsync(cfg)
+	hasChannels := len(cfg.Channels) > 0
+	wantPreviews := hasChannels && !cfg.NoPreview && a.settings.showPreview
+	wantLatency := hasChannels && !cfg.HideDelay && a.settings.showDelay
+	if wantPreviews || wantLatency {
+		a.forceChannelProbes(cfg, wantPreviews, wantLatency)
+	}
 	if cfg.ID == a.activeConfigID {
 		_ = a.refreshActiveEPGOnForeground()
 	}
-	a.setNoticeFor(winScopeMain, a.locText("已刷新频道预览图"), false)
+	switch {
+	case !hasChannels:
+		a.setNoticeFor(winScopeMain, a.locText("当前配置暂无频道"), false)
+	case cfg.NoPreview:
+		a.setNoticeFor(winScopeMain, a.locText("当前配置已关闭预览图"), false)
+	case a.settings.showPreview:
+		a.setNoticeFor(winScopeMain, a.locText("已刷新频道预览图"), false)
+	default:
+		a.setNoticeFor(winScopeMain, a.locText("已在设置中关闭预览图"), false)
+	}
+}
+
+// forceChannelProbes re-captures the previews and re-measures the latency of every
+// channel in cfg, bypassing the cfg.AutoRefreshPreview / previewPaused gates the
+// per-frame render path applies. Only cfg's own keys are invalidated (preserving
+// other configs' thumbnails and latencies); preview keys are handed to
+// requestChannelProbeKeyed through pagesExtra().manualPreviewKeys (BUG-173).
+func (a *app) forceChannelProbes(cfg *model.Config, wantPreviews, wantLatency bool) {
+	if cfg == nil || a.previewMgr == nil || (!wantPreviews && !wantLatency) {
+		return
+	}
+	if a.hasDispatcher() && a.store != nil && !a.store.IsInMemory() {
+		// channelProbeCacheKey resolves headers and proxies per channel: hashing a whole
+		// playlist of them on the UI thread would stall the frame that clicked refresh.
+		// Compute keys off-thread on appSnap, then dispatch back onto the live app `a`.
+		cfgSnap := shallowCloneConfig(cfg)
+		appSnap := a.snapshotProbeApp()
+		go func() {
+			a.forceChannelProbesKeyed(appSnap, cfgSnap, wantPreviews, wantLatency)
+		}()
+		return
+	}
+	a.forceChannelProbesKeyed(a, cfg, wantPreviews, wantLatency)
+}
+
+// snapshotProbeApp copies the settings and proxies channelProbeCacheKey reads, so an
+// off-thread key computation never touches the live app's maps.
+func (a *app) snapshotProbeApp() *app {
+	return &app{
+		settings:      a.settings,
+		userProxies:   slices.Clone(a.userProxies),
+		uaSession:     a.uaSession,
+		previewMgr:    a.previewMgr,
+		previewPaused: false,
+	}
+}
+
+// forceChannelProbesKeyed computes every probe key of cfg using keyCalc and
+// invalidates only cfg's own thumbnails/latencies, then arms manualPreviewKeys
+// on the live app `a`.
+func (a *app) forceChannelProbesKeyed(keyCalc *app, cfg *model.Config, wantPreviews, wantLatency bool) {
+	if keyCalc == nil || cfg == nil || keyCalc.previewMgr == nil || len(cfg.Channels) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(cfg.Channels))
+	for _, ch := range cfg.Channels {
+		if k := keyCalc.channelProbeCacheKey(cfg, ch); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	if wantPreviews {
+		keyCalc.previewMgr.InvalidateThumbnails(keys)
+	}
+	if wantLatency {
+		keyCalc.previewMgr.InvalidateLatencies(keys)
+	}
+	a.dispatchTo(winScopeMain, func() {
+		cur := a.findConfigByID(cfg.ID)
+		if cur == nil || cur.NoPreview != cfg.NoPreview || len(cur.Channels) != len(cfg.Channels) {
+			return
+		}
+		if wantPreviews {
+			extra := a.pagesExtra()
+			if extra.manualPreviewKeys == nil {
+				extra.manualPreviewKeys = make(map[string]struct{}, len(keys))
+			}
+			for _, k := range keys {
+				extra.manualPreviewKeys[k] = struct{}{}
+			}
+		}
+		if a.settings.showPreview || a.settings.showDelay {
+			// Force the card render to ask again this frame: without a repaint the
+			// invalidated thumbnails and latency badges would only come back the next
+			// time the page happens to draw.
+			a.invalidateOtherWindows()
+		}
+	})
 }
 
 // listPadTop leaves a small gap under the archived toggle row, instead of stacking its padding

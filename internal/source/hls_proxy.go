@@ -561,22 +561,90 @@ func HLSBlockingReloadClient(base *http.Client) *http.Client {
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	if tr := BaseHTTPTransport(transport); tr != nil &&
-		tr.ResponseHeaderTimeout > 0 && tr.ResponseHeaderTimeout < minimum {
-		clone := tr.Clone()
-		clone.ResponseHeaderTimeout = minimum
-		if _, retrying := transport.(*retryingRoundTripper); retrying {
-			// Keep the AFRetrier policy on the cloned connection setup.
-			client.Transport = &retryingRoundTripper{base: clone}
-		} else {
-			client.Transport = clone
-		}
+	if widened, changed := widenHLSResponseHeaderTimeout(transport, minimum); changed {
+		client.Transport = widened
 		return &client
 	}
 	if client.Timeout == base.Timeout {
 		return base
 	}
 	return &client
+}
+
+// widenHLSResponseHeaderTimeout returns transport with every reachable,
+// explicitly short *http.Transport.ResponseHeaderTimeout widened to minimum.
+// The wrapper stack is rebuilt around the widened transports instead of being
+// flattened: dropping a *restrictedDialTransport would silently reopen direct
+// connections to private addresses, and dropping an unknown wrapper would
+// discard whatever policy it implements. Wrapper fields other than the wrapped
+// transport are carried over unchanged, so a custom retry backoff or sleep hook
+// keeps working. It reports false when nothing needed widening or when an
+// opaque wrapper hides the connection setup, and the transport is then reused
+// as it is.
+func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Duration) (http.RoundTripper, bool) {
+	// widen clones one layer, recursing into the transports it wraps. A layer
+	// whose effective ResponseHeaderTimeout is already wide enough (or unset,
+	// meaning no timeout at all) is returned untouched.
+	var widen func(rt http.RoundTripper) (http.RoundTripper, bool)
+	widen = func(rt http.RoundTripper) (http.RoundTripper, bool) {
+		switch layer := rt.(type) {
+		case *http.Transport:
+			if layer == nil || layer.ResponseHeaderTimeout <= 0 || layer.ResponseHeaderTimeout >= minimum {
+				return rt, false
+			}
+			clone := layer.Clone()
+			clone.ResponseHeaderTimeout = minimum
+			return clone, true
+		case *retryingRoundTripper:
+			if layer == nil {
+				return rt, false
+			}
+			base, changed := widen(layer.Unwrap())
+			if !changed {
+				return rt, false
+			}
+			clone := *layer
+			clone.base = base
+			return &clone, true
+		case *restrictedDialTransport:
+			if layer == nil {
+				return rt, false
+			}
+			direct, directChanged := widen(layer.direct)
+			proxied, proxiedChanged := widen(layer.proxied)
+			if !directChanged && !proxiedChanged {
+				return rt, false
+			}
+			// The derived guard owns the widened sides. Borrowed sides keep
+			// their original owner's idle-connection lifecycle.
+			closers := make([]func(), 2, max(2, len(layer.closers)))
+			for i, side := range [...]struct {
+				transport http.RoundTripper
+				changed   bool
+			}{{direct, directChanged}, {proxied, proxiedChanged}} {
+				if closer, ok := side.transport.(interface{ CloseIdleConnections() }); side.changed && ok {
+					closers[i] = closer.CloseIdleConnections
+				}
+			}
+			// The first two original hooks belong to the direct and proxied
+			// sides respectively. Carry over any additional hooks.
+			if len(layer.closers) > 2 {
+				closers = append(closers, layer.closers[2:]...)
+			}
+			return &restrictedDialTransport{
+				policy:  layer.policy,
+				direct:  direct,
+				proxied: proxied,
+				closers: closers,
+			}, true
+		default:
+			// A foreign RoundTripper (a test double, a tracing wrapper, another
+			// package's guard) cannot be rebuilt without losing its behaviour, and
+			// its inner transport is not reachable from here.
+			return rt, false
+		}
+	}
+	return widen(transport)
 }
 
 // ExpandHLSPlaylistURIs substitutes variables in URI lines and quoted attributes.

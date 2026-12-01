@@ -2727,6 +2727,25 @@ func scrubChannelErrorCredentials(detail string) string {
 	return channelErrorSecret.ReplaceAllString(detail, "${1}${2}=***")
 }
 
+// consumeManualPreviewKey reports whether a manual 刷新配置 asked for this probe key to be
+// recaptured, and forgets the request so only one frame forces the capture. Callers ask
+// only once they know this frame can capture, so a card that cannot show a preview leaves
+// its key armed for a later frame that can.
+func (a *app) consumeManualPreviewKey(key string) bool {
+	if key == "" || a == nil {
+		return false
+	}
+	extra := a.pagesExtra()
+	if len(extra.manualPreviewKeys) == 0 {
+		return false
+	}
+	if _, ok := extra.manualPreviewKeys[key]; !ok {
+		return false
+	}
+	delete(extra.manualPreviewKeys, key)
+	return true
+}
+
 func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key string, allowPreview, forcePreview, showToast, forceLatency bool) {
 	if a.previewMgr == nil || ch.URL() == "" {
 		return
@@ -2736,6 +2755,17 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	}
 	needThumb := allowPreview && (a.settings.showPreview || forcePreview) && (cfg == nil || !cfg.NoPreview)
 	needRefresh := false
+	// A manual 刷新配置 invalidates thumbnails regardless of cfg.AutoRefreshPreview, which
+	// the automatic stale-preview refresh below is gated on. The refresh action records its
+	// keys instead, so this frame recaptures them and then forgets them (BUG-173). The key
+	// is only consumed when this call is actually able to capture, so a card that cannot
+	// render a preview leaves the flag for a later frame that can.
+	manualRefresh := needThumb && a.consumeManualPreviewKey(key)
+	if manualRefresh {
+		// Invalidation marks the cached frame stale while leaving it available to display.
+		// Bypass that cache hit to request a new capture.
+		forcePreview = true
+	}
 	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
 	if needThumb && !forcePreview {
 		if _, ok := a.previewMgr.GetMemoryThumbnail(key); ok {
@@ -5065,5 +5095,47 @@ func (a *app) handleDeepLink(rawURL string) {
 	if a.formEPGURL != "" || a.formUA != "" || a.formReferer != "" || a.formHeaders != "" {
 		a.formAdvancedOpen = true
 	}
+	// The link's own 更新与显示 prefill flags. Each Has* flag records that the link carried
+	// the parameter at all, so an explicit off value prefills off instead of leaving the
+	// form's default alone (BUG-165). dl.Proxy is deliberately not applied: a link handed
+	// over by another app would otherwise point this config's traffic at a proxy the user
+	// never chose, whose operator sees every request.
+	a.applyDeepLinkDisplayPrefill(dl)
 	a.setNotice(a.locText("已从深链预填配置表单"), false)
+}
+
+// deepLinkFormRefreshMins bounds mirror the 刷新间隔（分钟） field of the add-config form
+// (lobeNumberInputSized(min=30, max=1440, step=30)); a prefill outside them would leave the
+// field showing a value submit then drops.
+const (
+	deepLinkFormRefreshMinsMin = 30
+	deepLinkFormRefreshMinsMax = 1440
+)
+
+// applyDeepLinkDisplayPrefill copies the parsed auto-refresh, refresh-interval and display
+// switches of a deep link onto the add-config form it just opened.
+func (a *app) applyDeepLinkDisplayPrefill(dl *model.ConfigDeepLink) {
+	if dl == nil {
+		return
+	}
+	if dl.HasAutoRefresh {
+		a.formAutoRefresh = dl.AutoRefresh
+	}
+	if dl.RefreshInterval > 0 {
+		// The 刷新间隔（分钟） field is only rendered while 自动刷新配置 is on, and submit
+		// reads it then, so a value from a link that also turns auto-refresh on must land
+		// inside the field's own range (30–1440 step 30).
+		a.formRefreshMins = float64(min(max(dl.RefreshInterval, deepLinkFormRefreshMinsMin), deepLinkFormRefreshMinsMax))
+	}
+	if dl.HasDisablePreview {
+		a.formNoPreview = dl.DisablePreview
+	}
+	// A Stalker portal cannot serve preview frames, and applyFormOptionsToConfig forces
+	// NoPreview for it; the form must show the value it would save.
+	if dl.Type == model.ConfigTypeStalker {
+		a.formNoPreview = true
+	}
+	if dl.HasDisableDelay {
+		a.formHideDelay = dl.DisableDelay
+	}
 }

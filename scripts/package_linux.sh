@@ -23,8 +23,13 @@
 #
 # Environment:
 #   VERSION              override the version read from mygo.json
+#   APP_DISPLAY_NAME     override the display name from mygo.json
 #   ARCH                 amd64 | arm64 (default: amd64)
 #   OUTPUT_DIR           output directory (default: dist)
+#   BUNDLE_ID            override the bundle identifier from mygo.json
+#   URL_SCHEMES          override the MyGo URL schemes (comma separated)
+#   FILE_EXTENSIONS      override the MyGo file associations (comma separated)
+#   MYGO_LDFLAGS         extra -X flags appended to the build's ldflags
 #   BUNDLE_FFMPEG=1      copy ffmpeg and ffprobe into the package (from PATH)
 #   FFMPEG_BIN           explicit ffmpeg binary to bundle (implies bundling)
 #   FFPROBE_BIN          explicit ffprobe binary to bundle (implies bundling)
@@ -44,7 +49,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 APP_NAME="binggantv"
+APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-}"
 VERSION="${VERSION:-}"
+BUNDLE_ID="${BUNDLE_ID:-}"
+URL_SCHEMES="${URL_SCHEMES:-}"
+FILE_EXTENSIONS="${FILE_EXTENSIONS:-}"
 ARCH="${ARCH:-amd64}"
 DIST_DIR=""
 WORK_DIR=""
@@ -87,6 +96,27 @@ read_json_string() {
 	sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$ROOT/mygo.json" | head -n 1
 }
 
+# read_json_string_list reads the first top-level array of strings for a key
+# from mygo.json and prints its items comma separated, which is the form the
+# MyGo -X ldflags take. mygo.json is written with one array per line, which is
+# all this needs; a missing key prints nothing.
+read_json_string_list() {
+	local line
+	line="$(grep -m 1 "\"$1\"[[:space:]]*:[[:space:]]*\[" "$ROOT/mygo.json" 2>/dev/null || true)"
+	[[ -n "$line" ]] || return 0
+	printf '%s\n' "$line" | grep -o '"[^"]*"' | tail -n +2 | tr -d '"' | paste -sd, -
+}
+
+# read_all_ext_lists collects the "ext" array of every file association in
+# mygo.json, comma separated and in order, so the MyGo file-extension flag
+# covers the playlists and the video files alike.
+read_all_ext_lists() {
+	{ grep '"ext"[[:space:]]*:[[:space:]]*\[' "$ROOT/mygo.json" || true; } |
+		while IFS= read -r line; do
+			printf '%s\n' "$line" | grep -o '"[^"]*"' | tail -n +2 | tr -d '"'
+		done | paste -sd, -
+}
+
 load_manifest() {
 	[[ -f "$ROOT/mygo.json" ]] || die "mygo.json not found in $ROOT"
 	if [[ -z "$VERSION" ]]; then
@@ -94,6 +124,27 @@ load_manifest() {
 	fi
 	VERSION="${VERSION:-0.0.0}"
 	validate_version
+
+	# The MyGo -X flags below carry what the app reports about its own package
+	# on Linux, where the executable has no metadata of its own: without them
+	# deep links and "open with" do not know any scheme or file extension. They
+	# come from mygo.json so the fallback build agrees with `mygo build`.
+	if [[ -z "$APP_DISPLAY_NAME" ]]; then
+		APP_DISPLAY_NAME="$(read_json_string name)"
+	fi
+	APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-饼干TV}"
+	if [[ -z "$BUNDLE_ID" ]]; then
+		BUNDLE_ID="$(read_json_string identifier)"
+	fi
+	BUNDLE_ID="${BUNDLE_ID:-com.example.binggantv}"
+	if [[ -z "$URL_SCHEMES" ]]; then
+		URL_SCHEMES="$(read_json_string_list urlSchemes)"
+	fi
+	URL_SCHEMES="${URL_SCHEMES:-aptv,binggantv,kankan}"
+	if [[ -z "$FILE_EXTENSIONS" ]]; then
+		FILE_EXTENSIONS="$(read_all_ext_lists)"
+	fi
+	FILE_EXTENSIONS="${FILE_EXTENSIONS:-m3u,m3u8,txt,mp4,m4v,mkv,mov,ts,flv,webm,avi}"
 }
 
 # The version becomes part of artifact paths and the Debian control file.
@@ -246,7 +297,7 @@ Exec=binggantv %U
 Icon=binggantv
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/binggantv;
+MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/kankan;
 StartupWMClass=binggantv
 DESKTOP
 }
@@ -324,12 +375,49 @@ INSTALL
 	chmod 0755 "$path"
 }
 
+# build_tags and build_ldflags are what `mygo build` would pass. A plain
+# `go build` without them ships a development binary: without mygo_noinspector
+# it carries the native UI inspector (a debug socket), and without the package
+# -X flags it has no name, version, identifier, URL schemes or file
+# extensions, so deep links and "open with" stop working. Both are set here by
+# hand from mygo.json, since this path never reads it through mygo.
+build_tags() {
+	printf 'mygo_nodownload,mygo_noinspector\n'
+}
+
+# MYGO_LDFLAGS appends extra -X flags, as in package_macos.sh.
+build_ldflags() {
+	local ldflags="-s -w -X github.com/egoist/mygo.production=1"
+	local assignment
+	for assignment in "packageName=$APP_DISPLAY_NAME" "packageVersion=$VERSION" \
+		"packageIdentifier=$BUNDLE_ID" "packageURLSchemes=$URL_SCHEMES" \
+		"packageFileExtensions=$FILE_EXTENSIONS"; do
+		assignment="github.com/egoist/mygo.$assignment"
+		# cmd/go recognizes quotes at the start of an entire linker argument.
+		if [[ "$assignment" == *[$' \t\r\n']* ]]; then
+			if [[ "$assignment" != *"'"* ]]; then
+				assignment="'$assignment'"
+			elif [[ "$assignment" != *'"'* ]]; then
+				assignment="\"$assignment\""
+			else
+				die "cannot quote MyGo linker argument: $assignment"
+			fi
+		fi
+		ldflags="$ldflags -X $assignment"
+	done
+	ldflags="${ldflags}${MYGO_LDFLAGS:+ $MYGO_LDFLAGS}"
+	printf '%s\n' "$ldflags"
+}
+
 build_binary() {
 	local out="$1"
+	local tags ldflags
+	tags="$(build_tags)"
+	ldflags="$(build_ldflags)"
 	mkdir -p "$(dirname "$out")"
-	log "Building binggantv $VERSION (linux/$ARCH)"
+	log "Building binggantv $VERSION (linux/$ARCH, tags: $tags)"
 	CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build \
-		-trimpath -ldflags="-s -w" -o "$out" .
+		-trimpath -tags "$tags" -ldflags="$ldflags" -o "$out" .
 }
 
 stage_appdir() {
@@ -569,13 +657,20 @@ write_checksum() {
 	log "SHA256: $(cat "$file.sha256")"
 }
 
+shell_quote() {
+	local escaped_quote="'\''"
+	printf "'%s'" "${1//\'/$escaped_quote}"
+}
+
 print_plan() {
 	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
 	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
 	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
+	local ldflags
+	ldflags="$(build_ldflags)"
 
 	log "Dry run: $APP_NAME $VERSION (Linux $ARCH)"
-	log "Would build with: CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -ldflags=\"-s -w\" -o $WORK_DIR/binggantv ."
+	log "Would build with: CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH go build -trimpath -tags $(build_tags) -ldflags=$(shell_quote "$ldflags") -o $(shell_quote "$WORK_DIR/binggantv") ."
 	log "Would stage AppDir at: $APPDIR"
 	log "  usr/bin/binggantv"
 	if [[ -n "$FFMPEG_SRC" ]]; then
@@ -595,7 +690,7 @@ print_plan() {
 	else
 		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
 	fi
-	log "  binggantv.desktop (MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/binggantv;)"
+	log "  binggantv.desktop (MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/kankan;)"
 	log "  binggantv.png, .DirIcon, AppRun"
 	log "Would check the library closure of the AppDir with ldd (warnings only)"
 	log "Would always create: $tarball (with install.sh)"

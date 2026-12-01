@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/encoding/unicode"
 )
 
 // HybridScanner extracts XMLTV records from feeds with damaged XML structure.
@@ -57,6 +59,10 @@ func (s HybridScanner) Parse(r io.Reader) (*Guide, error) {
 	if isJSONPayload(data) {
 		return nil, errors.New("no XMLTV records recovered")
 	}
+	data, err = decodeHybridCharset(data)
+	if err != nil {
+		return nil, err
+	}
 	builder, err := s.scan(data)
 	if err != nil {
 		return nil, err
@@ -73,6 +79,112 @@ func scannerName(name, fallback string) string {
 		return fallback
 	}
 	return xmlLocalName(name)
+}
+
+// decodeHybridCharset transcodes a captured feed according to its XML
+// declaration. The tolerant scanner walks raw bytes, so without this step a
+// GBK, GB18030, Big5 or Windows-1252 XMLTV feed would have every non-ASCII rune
+// replaced by U+FFFD. The strict decoder never needs this: encoding/xml hands
+// non-UTF-8 input to xmltvCharsetReader itself.
+//
+// The decoded output is bounded by maxHybridScanBytes so a hostile declaration
+// cannot expand a captured feed past the size the scanner already agreed to
+// hold; that error is reported as the ordinary size-limit failure. A label this
+// package cannot decode leaves the feed as captured, so the scanner still
+// recovers the ASCII structure of a damaged declaration.
+func decodeHybridCharset(data []byte) ([]byte, error) {
+	if endian, ok := utf16ByteOrder(data); ok {
+		// A feed that reaches the scanner still UTF-16 encoded was never run
+		// through openEPGReader, which normally normalizes it.
+		decoder := unicode.UTF16(endian, unicode.UseBOM).NewDecoder()
+		return boundedHybridTranscode(decoder.Reader(bytes.NewReader(data)), data)
+	}
+	label := declaredXMLCharset(data)
+	if label == "" || isUTF8Charset(label) {
+		return data, nil
+	}
+	reader, err := xmltvCharsetReader(label, bytes.NewReader(data))
+	if err != nil {
+		return data, nil
+	}
+	return boundedHybridTranscode(reader, data)
+}
+
+// boundedHybridTranscode drains a charset decoder, reporting the size-limit
+// error when its output would pass maxHybridScanBytes and falling back to the
+// captured bytes when the decoder itself fails.
+func boundedHybridTranscode(reader io.Reader, original []byte) ([]byte, error) {
+	decoded, err := io.ReadAll(io.LimitReader(reader, maxHybridScanBytes+1))
+	if len(decoded) > maxHybridScanBytes {
+		return nil, errXMLTVResponseTooLarge
+	}
+	if err != nil {
+		return original, nil
+	}
+	return decoded, nil
+}
+
+// utf16ByteOrder reports whether data starts with a UTF-16 byte order mark or
+// with the '<' of an XML declaration in either UTF-16 byte order.
+func utf16ByteOrder(data []byte) (unicode.Endianness, bool) {
+	prefix := data[:min(4, len(data))]
+	switch {
+	case bytes.HasPrefix(prefix, []byte{0xfe, 0xff}), bytes.HasPrefix(prefix, []byte{0, '<'}):
+		return unicode.BigEndian, true
+	case bytes.HasPrefix(prefix, []byte{0xff, 0xfe}), bytes.HasPrefix(prefix, []byte{'<', 0}):
+		return unicode.LittleEndian, true
+	}
+	return unicode.BigEndian, false
+}
+
+// declaredXMLCharset extracts the encoding pseudo-attribute from a leading
+// <?xml ...?> declaration. It accepts both quoting styles and tolerates case
+// differences in the declaration and its pseudo-attributes.
+func declaredXMLCharset(data []byte) string {
+	const space = " \t\r\n"
+	trimmed := bytes.TrimLeft(data, space)
+	trimmed = bytes.TrimLeft(bytes.TrimPrefix(trimmed, []byte("\xef\xbb\xbf")), space)
+	rest, ok := bytes.CutPrefix(trimmed, []byte("<?"))
+	if !ok || len(rest) < 4 || !bytes.EqualFold(rest[:3], []byte("xml")) ||
+		!strings.ContainsRune(space, rune(rest[3])) {
+		return ""
+	}
+	decl, _, ok := bytes.Cut(rest[3:], []byte("?>"))
+	if !ok {
+		return ""
+	}
+	for decl = bytes.TrimLeft(decl, space); len(decl) > 0; decl = bytes.TrimLeft(decl, space) {
+		end := bytes.IndexAny(decl, space+"=")
+		if end <= 0 {
+			return ""
+		}
+		key := decl[:end]
+		rest, ok := bytes.CutPrefix(bytes.TrimLeft(decl[end:], space), []byte("="))
+		if !ok {
+			return ""
+		}
+		rest = bytes.TrimLeft(rest, space)
+		if len(rest) == 0 || (rest[0] != '"' && rest[0] != '\'') {
+			return ""
+		}
+		value, remainder, ok := bytes.Cut(rest[1:], rest[:1])
+		if !ok {
+			return ""
+		}
+		if bytes.EqualFold(key, []byte("encoding")) {
+			return strings.ToLower(string(bytes.Trim(value, space)))
+		}
+		decl = remainder
+	}
+	return ""
+}
+
+func isUTF8Charset(label string) bool {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "utf-8", "utf8", "us-ascii", "ascii":
+		return true
+	}
+	return false
 }
 
 type hybridRecord struct {

@@ -2,6 +2,25 @@ package i18n
 
 // dictPtRound61 covers the Round 61 audit additions in Portuguese.
 var dictPtRound61 = map[string]string{
+	"已刷新全部 %d 个配置":             "Todas as configurações foram atualizadas (%d)",
+	"已跳过 %d 个已变更的配置":           "Configurações alteradas ignoradas: %d",
+	"已刷新 %d 个配置，%d 个跳过":        "Configurações atualizadas: %d, ignoradas: %d",
+	"已刷新 %d 个配置，%d 个失败，%d 个跳过": "Configurações atualizadas: %d, com falha: %d, ignoradas: %d",
+	"已刷新 %d 个配置，%d 个失败":        "Configurações atualizadas: %d, com falha: %d",
+	"%d 个配置刷新失败，%d 个跳过":        "Falhas na atualização: %d, configurações ignoradas: %d",
+	"%d 个配置刷新失败":               "Falhas na atualização: %d",
+	"刷新中":                      "Atualizando",
+	"正在刷新 %d 个配置...":           "Atualizando configurações (%d)…",
+	"正在自动刷新 %d 个配置...":         "Atualizando configurações automaticamente (%d)…",
+	"选择直播源文件":                  "Selecionar arquivo de fontes ao vivo",
+	"直播源列表":                    "Listas de fontes ao vivo",
+	"选择本地视频文件":                 "Selecionar arquivo de vídeo local",
+	"视频文件":                     "Arquivos de vídeo",
+	"打开文件对话框失败：":               "Não foi possível abrir o seletor de arquivos: ",
+	"保存失败：":                    "Não foi possível salvar: ",
+	"选择视频文件失败：":                "Não foi possível selecionar o arquivo de vídeo: ",
+	"导入本地文件失败：":                "Não foi possível importar o arquivo local: ",
+
 	"用 PotPlayer 打开":  "Abrir no PotPlayer",
 	"用 mpv 打开":        "Abrir no mpv",
 	"使用 PotPlayer 打开": "Abrir no PotPlayer",
@@ -80,6 +99,14 @@ var dictPtRound61 = map[string]string{
 	"，正在切换系统引擎重试...":                       ", alternando para o motor do sistema para tentar novamente...",
 	"当前引擎不支持画中画":                           "O motor atual não oferece suporte a Picture-in-Picture",
 	"饼干TV":                                 "Cookie TV",
+
+	// Round 70 BUG-176: etiquetas do estado de rede nas Definições.
+	"检测中":            "A verificar",
+	"仅 IPv4":         "Apenas IPv4",
+	"仅 IPv6":         "Apenas IPv6",
+	"IPv4 / IPv6 双栈": "Dupla pilha IPv4 / IPv6",
+	"网络不可用":          "Rede indisponível",
+	"等待网络连接":         "A aguardar ligação de rede",
 }
 
 func init() {

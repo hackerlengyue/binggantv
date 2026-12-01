@@ -692,6 +692,10 @@ extension Date: RawRepresentable {
 }
 
 extension CGImage {
+    /// Upper bound for the composited image. Subtitle/overlay rects come from a
+    /// container or a bitmap cue, so an absurd one used to size the CGContext.
+    static let maxCombineDimension = 8192
+
     static func combine(images: [(CGRect, CGImage)]) -> CGImage? {
         if images.isEmpty {
             return nil
@@ -702,14 +706,30 @@ extension CGImage {
         var width = 0
         var height = 0
         for (rect, _) in images {
-            width = max(width, Int(rect.maxX))
-            height = max(height, Int(rect.maxY))
+            // CGRect can hold non-finite coordinates; `Int(rect.maxX)` traps on
+            // them (SIGTRAP: 2^63 is out of range). Reject the whole composite
+            // rather than silently cropping a cue to nothing.
+            guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.maxX.isFinite, rect.maxY.isFinite,
+                  rect.width.isFinite, rect.height.isFinite
+            else { return nil }
+            let maxX = rect.maxX.rounded(.up)
+            let maxY = rect.maxY.rounded(.up)
+            guard maxX > 0, maxY > 0,
+                  maxX <= CGFloat(maxCombineDimension), maxY <= CGFloat(maxCombineDimension)
+            else { return nil }
+            width = max(width, Int(maxX))
+            height = max(height, Int(maxY))
         }
+        guard width > 0, height > 0,
+              width <= maxCombineDimension, height <= maxCombineDimension
+        else { return nil }
         let bitsPerComponent = 8
-        // RGBA(的bytes) * bitsPerComponent *width
-        let bytesPerRow = 4 * 8 * bitsPerComponent * width
+        // `bytesPerRow: 0` lets Core Graphics pick the minimum aligned stride.
+        // The old `4 * 8 * 8 * width` asked for 256 bytes per row, i.e. 64x the
+        // framebuffer (530 MB-2.1 GB for a 1080p/4K subtitle canvas).
         return autoreleasepool {
-            let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: bitsPerComponent, bytesPerRow: bytesPerRow, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: bitsPerComponent, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             guard let context else {
                 return nil
             }

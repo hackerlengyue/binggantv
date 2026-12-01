@@ -98,12 +98,23 @@ class SubtitleDecode: DecodeProtocol {
 
     func doFlushCodec() {}
 
+    deinit {
+        // `FFmpegDecode.shutdown()` is not always reached (a subtitle track
+        // dropped without an explicit teardown leaked its codec context and
+        // the swscale scratch state); `shutdown()` is idempotent, so running
+        // it again from here is safe.
+        shutdown()
+    }
+
     func shutdown() {
         scale.shutdown()
-        if let codecContext {
-            avcodec_close(codecContext)
-            avcodec_free_context(&self.codecContext)
+        // avcodec_free_context also closes the codec; calling avcodec_close
+        // first then freeing left a second, already-freed context behind and
+        // made a repeated shutdown() unsafe.
+        if codecContext != nil {
+            avcodec_free_context(&codecContext)
         }
+        codecContext = nil
     }
 
     private func text(subtitle: AVSubtitle) -> [SubtitlePart] {

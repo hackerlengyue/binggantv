@@ -248,34 +248,56 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         return failures
     }
 
-    private var lastPacketBytes = 0
+    private var lastPacketBytes: Int64 = 0
     private var lastPacketSeconds = Double(-1)
-    var bitrate = Double(0)
+    /// Guards `_bitrate`, which is written on the decode thread for every
+    /// packet and read from the main-thread snapshot poll.
+    private let bitrateLock = NSLock()
+    private var _bitrate = Double(0)
+    /// Bytes per second measured by the rolling one-second window. 0 until the
+    /// first window closes, and never NaN/infinite: `doDecode` refuses
+    /// non-finite packet timestamps, which used to latch this at NaN forever
+    /// (NaN fails every comparison, so no later window ever reset it).
+    var bitrate: Double {
+        bitrateLock.withLock { _bitrate }
+    }
+
     fileprivate func doDecode(packet: Packet) {
         // Rolling one-second window over every packet. The old keyframe-gated
         // estimator only sampled between keyframes, so long-GOP live streams
         // reported 0 for seconds and then a full-GOP burst, and streams whose
         // first keyframes were more than a second apart never reported at all.
-        lastPacketBytes += Int(packet.size)
+        let packetBytes = Int64(max(0, packet.size))
+        lastPacketBytes = addClamped(lastPacketBytes, packetBytes)
         if packet.assetTrack.mediaType != .subtitle {
             let seconds = packet.seconds
-            let diff = seconds - lastPacketSeconds
-            if lastPacketSeconds < 0 || diff < -2.0 {
-                // First packet after open, or a real backwards jump (seek):
-                // restart the window. Ignore small negative deltas from HEVC/H.264
-                // B-frame PTS reordering so bitrate does not reset to 0 every GOP.
-                lastPacketBytes = Int(packet.size)
-                lastPacketSeconds = seconds
-                bitrate = 0
-            } else if diff >= 1 {
-                let sample = Double(lastPacketBytes) / diff
-                // EMA smooths B-frame and burst jitter across windows.
-                bitrate = bitrate > 0 ? bitrate * 0.7 + sample * 0.3 : sample
-                lastPacketBytes = 0
-                lastPacketSeconds = seconds
+            // A packet whose timestamp failed to convert is `nan`; computing
+            // `nan - lastPacketSeconds` then poisoned the window permanently.
+            if seconds.isFinite {
+                let diff = seconds - lastPacketSeconds
+                if lastPacketSeconds < 0 || diff < -2.0 {
+                    // First packet after open, or a real backwards jump (seek):
+                    // restart the window. Ignore small negative deltas from HEVC/H.264
+                    // B-frame PTS reordering so bitrate does not reset to 0 every GOP.
+                    lastPacketBytes = packetBytes
+                    lastPacketSeconds = seconds
+                    setBitrate(0)
+                } else if diff >= 1 {
+                    let sample = Double(lastPacketBytes) / diff
+                    // EMA smooths B-frame and burst jitter across windows.
+                    let previous = bitrate
+                    let smoothed = previous > 0 ? previous * 0.7 + sample * 0.3 : sample
+                    setBitrate(smoothed.isFinite && smoothed > 0 ? smoothed : 0)
+                    lastPacketBytes = 0
+                    lastPacketSeconds = seconds
+                }
             }
         }
         decodePacket(packet)
+    }
+
+    private func setBitrate(_ value: Double) {
+        bitrateLock.withLock { _bitrate = value }
     }
 
     // Called with decoderLock held, including synchronous retries of this packet.

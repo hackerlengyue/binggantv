@@ -221,7 +221,10 @@ extension KSMEPlayer: MEPlayerDelegate {
                 audioOutput.prepare(audioFormat: audioDescriptor.audioFormat)
             }
             if let controlTimebase = videoOutput?.displayLayer.controlTimebase, options.startPlayTime > 1 {
-                CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: Int64(options.startPlayTime), timescale: 1))
+                // startPlayTime comes from the caller; a non-finite value used
+                // to trap the Int64 conversion on the main thread.
+                let start = options.startPlayTime.isFinite ? options.startPlayTime.rounded() : 0
+                CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: clampToInt64(start), timescale: 1))
             }
             delegate?.readyToPlay(player: self)
         }
@@ -283,7 +286,10 @@ extension KSMEPlayer: MEPlayerDelegate {
                 } else if loadingState.progress.isNaN {
                     progress = 0
                 } else {
-                    progress = min(100, Int(loadingState.progress))
+                    // `Int(loadingState.progress)` traps outside Int's range; a
+                    // corrupt buffer estimate can exceed it.
+                    let clamped = min(100.0, max(0.0, loadingState.progress))
+                    progress = Int(exactly: clamped.rounded(.towardZero)) ?? 100
                 }
             }
             if playbackState == .playing {
@@ -370,6 +376,10 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        guard time.isFinite else {
+            completion(false)
+            return
+        }
         let time = max(time, 0)
         // Remember what to return to: a failed seek, or a seek issued while
         // paused, must not leave the engine stuck in `.seeking` (which also
@@ -402,7 +412,9 @@ extension KSMEPlayer: MediaPlayerProtocol {
                 runOnMainThread { [weak self] in
                     guard let self else { return }
                     if let controlTimebase = self.videoOutput?.displayLayer.controlTimebase {
-                        CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: Int64(self.currentPlaybackTime), timescale: 1))
+                        let position = self.currentPlaybackTime
+                        guard position.isFinite else { return }
+                        CMTimebaseSetTime(controlTimebase, time: CMTimeMake(value: clampToInt64(max(0, position)), timescale: 1))
                     }
                 }
             }

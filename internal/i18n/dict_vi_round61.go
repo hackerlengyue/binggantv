@@ -2,6 +2,25 @@ package i18n
 
 // dictViRound61 covers the Round 61 audit additions in Vietnamese.
 var dictViRound61 = map[string]string{
+	"已刷新全部 %d 个配置":             "Đã làm mới tất cả %d cấu hình",
+	"已跳过 %d 个已变更的配置":           "Đã bỏ qua %d cấu hình đã thay đổi",
+	"已刷新 %d 个配置，%d 个跳过":        "Đã làm mới %d cấu hình, bỏ qua %d",
+	"已刷新 %d 个配置，%d 个失败，%d 个跳过": "Đã làm mới %d cấu hình, %d thất bại, bỏ qua %d",
+	"已刷新 %d 个配置，%d 个失败":        "Đã làm mới %d cấu hình, %d thất bại",
+	"%d 个配置刷新失败，%d 个跳过":        "Không thể làm mới %d cấu hình, bỏ qua %d",
+	"%d 个配置刷新失败":               "Không thể làm mới %d cấu hình",
+	"刷新中":                      "Đang làm mới",
+	"正在刷新 %d 个配置...":           "Đang làm mới %d cấu hình…",
+	"正在自动刷新 %d 个配置...":         "Đang tự động làm mới %d cấu hình…",
+	"选择直播源文件":                  "Chọn tệp nguồn phát trực tiếp",
+	"直播源列表":                    "Danh sách nguồn phát trực tiếp",
+	"选择本地视频文件":                 "Chọn tệp video cục bộ",
+	"视频文件":                     "Tệp video",
+	"打开文件对话框失败：":               "Không thể mở hộp thoại chọn tệp: ",
+	"保存失败：":                    "Không thể lưu: ",
+	"选择视频文件失败：":                "Không thể chọn tệp video: ",
+	"导入本地文件失败：":                "Không thể nhập tệp cục bộ: ",
+
 	"用 PotPlayer 打开":  "Mở bằng PotPlayer",
 	"用 mpv 打开":        "Mở bằng mpv",
 	"使用 PotPlayer 打开": "Mở bằng PotPlayer",
@@ -80,6 +99,14 @@ var dictViRound61 = map[string]string{
 	"，正在切换系统引擎重试...":                       ", đang chuyển sang trình phát hệ thống để thử lại...",
 	"当前引擎不支持画中画":                           "Trình phát hiện tại không hỗ trợ Hình trong hình",
 	"饼干TV":                                 "Cookie TV",
+
+	// Round 70 BUG-176: nhãn trạng thái mạng trong Cài đặt.
+	"检测中":            "Đang kiểm tra",
+	"仅 IPv4":         "Chỉ IPv4",
+	"仅 IPv6":         "Chỉ IPv6",
+	"IPv4 / IPv6 双栈": "IPv4 / IPv6 song song",
+	"网络不可用":          "Mạng không khả dụng",
+	"等待网络连接":         "Đang chờ kết nối mạng",
 }
 
 func init() {

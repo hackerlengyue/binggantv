@@ -438,7 +438,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	header := socksBridgeResponseHeader{captured: new(bytes.Buffer)}
 	upReader := bufio.NewReader(io.TeeReader(limiterUp, &header))
 	_ = up.SetReadDeadline(time.Now().Add(b.upstreamTimeout))
-	resp, err = readProxyResponse(upReader, req, nil)
+	resp, err = readProxyResponse(upReader, req, nil, &header)
 	_ = up.SetReadDeadline(time.Time{})
 	if err != nil {
 		stopWatching()
@@ -456,11 +456,6 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		writeProxyBadGateway(client)
 		return
 	}
-	if err := header.restoreConnection(resp, upReader.Buffered()); err != nil {
-		stopWatching()
-		writeProxyBadGateway(client)
-		return
-	}
 	limiterUp.unlimited = true
 	resp.Close = true
 	proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
@@ -473,6 +468,8 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	_ = client.SetWriteDeadline(time.Time{})
 }
 
+// socksBridgeResponseHeader captures the raw upstream response head so the
+// bridge can recover what net/http discards while parsing it.
 type socksBridgeResponseHeader struct{ captured *bytes.Buffer }
 
 func (h *socksBridgeResponseHeader) Write(p []byte) (int, error) {
@@ -482,33 +479,26 @@ func (h *socksBridgeResponseHeader) Write(p []byte) (int, error) {
 	return h.captured.Write(p)
 }
 
-// restoreConnection recovers the nominations that net/http discards with a
-// Connection: close header. The captured bytes may include informational
-// responses and bytes still buffered by upReader beyond the final headers.
+// restoreConnection recovers the nominations net/http discards when it sees
+// Connection: close. Consume only the bytes http.ReadResponse used for this
+// head, leaving any buffered interim, final, or body bytes untouched.
 func (h *socksBridgeResponseHeader) restoreConnection(resp *http.Response, buffered int) error {
-	captured := h.captured
-	h.captured = nil
+	raw := h.captured.Next(h.captured.Len() - buffered)
 	if !resp.Close || len(resp.Header["Connection"]) != 0 {
 		return nil
 	}
-	consumed := captured.Len() - buffered
-	reader := bufio.NewReader(bytes.NewReader(captured.Bytes()[:consumed]))
-	head := textproto.NewReader(reader)
-	for {
-		if _, err := head.ReadLine(); err != nil {
-			return err
-		}
-		fields, err := head.ReadMIMEHeader()
-		if err != nil {
-			return err
-		}
-		if _, err := reader.Peek(1); errors.Is(err, io.EOF) {
-			if values := fields["Connection"]; len(values) != 0 {
-				resp.Header["Connection"] = values
-			}
-			return nil
-		}
+	head := textproto.NewReader(bufio.NewReader(bytes.NewReader(raw)))
+	if _, err := head.ReadLine(); err != nil {
+		return err
 	}
+	fields, err := head.ReadMIMEHeader()
+	if err != nil {
+		return err
+	}
+	if values := fields["Connection"]; len(values) != 0 {
+		resp.Header["Connection"] = values
+	}
+	return nil
 }
 
 func (b *SocksBridge) dialSOCKS5(ctx context.Context, targetAddr string) (net.Conn, error) {
@@ -571,7 +561,7 @@ func DialSOCKS5(
 	var methodResp [2]byte
 	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
 		_ = conn.Close()
-		return nil, errors.New("SOCKS 响应异常")
+		return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
 	}
 	if methodResp[0] != 0x05 {
 		_ = conn.Close()
@@ -601,7 +591,7 @@ func DialSOCKS5(
 		var authResp [2]byte
 		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
 			_ = conn.Close()
-			return nil, errors.New("SOCKS 响应异常")
+			return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
 		}
 		if authResp[1] != 0x00 {
 			_ = conn.Close()
@@ -658,7 +648,7 @@ func DialSOCKS5(
 	var hdr [4]byte
 	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 		_ = conn.Close()
-		return nil, errors.New("SOCKS 响应异常")
+		return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
 	}
 	if hdr[0] != 0x05 {
 		_ = conn.Close()
@@ -679,7 +669,7 @@ func DialSOCKS5(
 		var lb [1]byte
 		if _, err := io.ReadFull(conn, lb[:]); err != nil {
 			_ = conn.Close()
-			return nil, errors.New("SOCKS 响应异常")
+			return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
 		}
 		addrLen = int(lb[0])
 	default:
@@ -689,7 +679,7 @@ func DialSOCKS5(
 	discard := make([]byte, addrLen+2)
 	if _, err := io.ReadFull(conn, discard); err != nil {
 		_ = conn.Close()
-		return nil, errors.New("SOCKS 响应异常")
+		return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	stopWatch()
@@ -719,6 +709,26 @@ func socksReplyError(rep byte) error {
 	default:
 		return fmt.Errorf("SOCKS 连接失败（代码 %d）", rep)
 	}
+}
+
+// proxyConnectivityTimeout builds the timeout error of TestProxyConnectivity.
+// It keeps the localized message the UI shows while chaining
+// context.DeadlineExceeded, so a caller can still classify the failure with
+// errors.Is and render a timeout instead of a generic proxy error.
+func proxyConnectivityTimeout() error {
+	return fmt.Errorf("连接超时: %w", context.DeadlineExceeded)
+}
+
+// proxyConnectivityTimedOut reports whether err means the probe ran out of time.
+// The socket deadline is armed from the caller's context, so it fires just
+// before (or just after) the context timer does; either signal, or a deadline
+// error of their own, has to end up classified as a timeout.
+func proxyConnectivityTimedOut(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) ||
+		(errors.Is(err, net.ErrClosed) && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return true
+	}
+	return proxyBridgeIsTimeout(err)
 }
 
 // TestProxyConnectivity probes an HTTP or SOCKS5 proxy by tunneling CONNECT to targetAddr
@@ -756,8 +766,8 @@ func TestProxyConnectivity(
 	case "SOCKS5", "SOCKS5H":
 		conn, err := DialSOCKS5(ctx, nil, proxyAddr, username, password, targetAddr)
 		if err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return 0, errors.New("连接超时")
+			if proxyConnectivityTimedOut(ctx, err) {
+				return 0, proxyConnectivityTimeout()
 			}
 			return 0, err
 		}
@@ -767,8 +777,8 @@ func TestProxyConnectivity(
 		d := &net.Dialer{Timeout: 8 * time.Second}
 		rawConn, err := d.DialContext(ctx, "tcp", proxyAddr)
 		if err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return 0, errors.New("连接超时")
+			if proxyConnectivityTimedOut(ctx, err) {
+				return 0, proxyConnectivityTimeout()
 			}
 			return 0, fmt.Errorf("无法连接 %s 代理：%w", strings.ToUpper(strings.TrimSpace(proxyType)), err)
 		}
@@ -781,8 +791,8 @@ func TestProxyConnectivity(
 			})
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				_ = rawConn.Close()
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return 0, errors.New("连接超时")
+				if proxyConnectivityTimedOut(ctx, err) {
+					return 0, proxyConnectivityTimeout()
 				}
 				return 0, fmt.Errorf("HTTPS 代理 TLS 握手失败：%w", err)
 			}
@@ -802,6 +812,9 @@ func TestProxyConnectivity(
 		}
 		req.WriteString("Connection: close\r\n\r\n")
 		if _, err := io.WriteString(conn, req.String()); err != nil {
+			if proxyConnectivityTimedOut(ctx, err) {
+				return 0, proxyConnectivityTimeout()
+			}
 			return 0, fmt.Errorf("发送 CONNECT 请求失败：%w", err)
 		}
 		// Bound the status line so an adversarial proxy cannot make the tester buffer an
@@ -809,8 +822,8 @@ func TestProxyConnectivity(
 		br := bufio.NewReader(io.LimitReader(conn, 8<<10))
 		statusLine, err := br.ReadString('\n')
 		if err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return 0, errors.New("连接超时")
+			if proxyConnectivityTimedOut(ctx, err) {
+				return 0, proxyConnectivityTimeout()
 			}
 			return 0, fmt.Errorf("读取代理响应失败：%w", err)
 		}

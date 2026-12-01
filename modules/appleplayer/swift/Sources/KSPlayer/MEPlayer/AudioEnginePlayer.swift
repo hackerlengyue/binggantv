@@ -601,8 +601,7 @@ private final class AudioEngineRenderState {
         let readOffset = currentRenderReadOffset
         let latency = outputLatency
         os_unfair_lock_unlock(renderLock)
-        if let render, render.numberOfSamples > 0 {
-            let currentPreparePosition = render.timestamp + render.duration * Int64(readOffset) / Int64(render.numberOfSamples)
+        if let render, let currentPreparePosition = render.timestamp(afterReading: readOffset) {
             if currentPreparePosition > 0 {
                 var time = render.timebase.cmtime(for: currentPreparePosition)
                 if latency != 0 {

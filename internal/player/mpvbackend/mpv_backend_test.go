@@ -41,7 +41,7 @@ func TestBaseOptions(t *testing.T) {
 		"demuxer-max-back-bytes": "16MiB",
 		"network-timeout":        "10",
 		"sub-auto":               "no",
-		"sub-visibility":         "no", // the Go overlay owns subtitle rendering
+		"sub-visibility":         "no", // mpv starts hidden; SelectSubtitleTrack enables it
 	} {
 		if got := values[name]; got != want {
 			t.Errorf("baseOptions()[%q] = %q, want %q", name, got, want)
@@ -99,6 +99,8 @@ func TestMediaOptionsFullRequest(t *testing.T) {
 		"mute":                   "yes",
 		"speed":                  "1.500",
 		"pause":                  "yes",
+		"sid":                    "auto",
+		"sub-visibility":         "no",
 	}
 	for name, wantValue := range want {
 		if got := values[name]; got != wantValue {
@@ -130,6 +132,8 @@ func TestMediaOptionsDefaults(t *testing.T) {
 		"mute":                   "no",
 		"speed":                  "1.000",
 		"pause":                  "yes",
+		"sid":                    "auto",
+		"sub-visibility":         "no",
 	}
 	for name, wantValue := range want {
 		if got := values[name]; got != wantValue {
@@ -929,5 +933,60 @@ func TestByteEstimatorLiveCacheSpeed(t *testing.T) {
 	e.reset()
 	if got, want := e.observe(50, 100, 0, 0, 100<<20, 9e9, 1), int64(50<<20); got != want {
 		t.Fatalf("file-size model with cache speed = %d, want %d", got, want)
+	}
+}
+
+// TestMediaOptionsResetsSubtitleVisibility pins BUG-146 for the per-Open half.
+// sub-visibility survives loadfile, and mediaOptions is the only thing that
+// runs on every channel switch: without the reset a channel whose embedded
+// track Go had enabled would keep burning that track into the next channel's
+// picture, and into a sidecar/AI-caption channel where the Go overlay draws.
+func TestMediaOptionsResetsSubtitleVisibility(t *testing.T) {
+	requests := []player.BackendOpenRequest{
+		{},
+		{URL: "http://example.test/live.m3u8"},
+		{URL: "http://example.test/live.m3u8", AspectMode: 2, QualityEnhance: true, FrameInterp: true, SecondOpen: true},
+		{URL: "http://example.test/a.ts", AspectMode: 1, AutoPlay: true, HardwareDecode: true},
+	}
+	for _, req := range requests {
+		values := optionValues(t, mediaOptions(req))
+		if got := values["sub-visibility"]; got != "no" {
+			t.Errorf("mediaOptions(%q) sub-visibility = %q, want no", req.URL, got)
+		}
+		if got := values["sid"]; got != "auto" {
+			t.Errorf("mediaOptions(%q) sid = %q, want auto", req.URL, got)
+		}
+	}
+}
+
+// TestSubtitleTrackOptionsTogglesVisibility pins BUG-146 for the selection
+// half: mpv keeps sid selected but unpainted while sub-visibility is off, so
+// the embedded track the user picked was invisible on Linux and Windows.
+// A negative id (Off, or a sidecar file taking over) must hide mpv's renderer
+// again instead of leaving the previous track burning in.
+func TestSubtitleTrackOptionsTogglesVisibility(t *testing.T) {
+	tests := []struct {
+		trackID     int
+		wantSid     string
+		wantVisibly string
+	}{
+		{trackID: 1, wantSid: "1", wantVisibly: "yes"},
+		{trackID: 7, wantSid: "7", wantVisibly: "yes"},
+		{trackID: 0, wantSid: "auto", wantVisibly: "yes"}, // mpv's automatic pick is still a visible pick
+		{trackID: -1, wantSid: "no", wantVisibly: "no"},
+		{trackID: -5, wantSid: "no", wantVisibly: "no"},
+	}
+	for _, tc := range tests {
+		opts := subtitleTrackOptions(tc.trackID)
+		if len(opts) != 2 {
+			t.Fatalf("subtitleTrackOptions(%d) = %#v, want sid + sub-visibility", tc.trackID, opts)
+		}
+		values := optionValues(t, opts)
+		if got := values["sid"]; got != tc.wantSid {
+			t.Errorf("trackID %d: sid = %q, want %q", tc.trackID, got, tc.wantSid)
+		}
+		if got := values["sub-visibility"]; got != tc.wantVisibly {
+			t.Errorf("trackID %d: sub-visibility = %q, want %q", tc.trackID, got, tc.wantVisibly)
+		}
 	}
 }

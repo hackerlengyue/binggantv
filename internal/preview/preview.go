@@ -1342,6 +1342,22 @@ func (m *Manager) InvalidateThumbnails(keys []string) {
 	}
 }
 
+// InvalidateLatencies removes cached latency results for keys so subsequent
+// probes measure fresh latency without disturbing other configs' caches.
+func (m *Manager) InvalidateLatencies(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		delete(m.latencies, key)
+	}
+}
+
 // refreshDiskKeys rebuilds the in-memory mirror of the on-disk thumbnail cache
 // without holding m.mu. diskMu is held across both the directory scan and the
 // publication, so a thumbnail committed concurrently lands either before the
@@ -3408,9 +3424,21 @@ func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua str
 					}
 					switch pScheme {
 					case "socks5", "socks5h":
-						pPort := pu.Port()
-						if pPort == "" {
-							return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
+						// A portless socks5 URL is valid and means the SOCKS default port,
+						// exactly as netx.proxyTCPAddr defaults it for the bridges.
+						pPort := "1080"
+						// A custom proxy resolver can return a URL without using url.Parse.
+						// SplitHostPort keeps a malformed explicit port visible for validation.
+						ps := pu.Port()
+						if _, rawPort, splitErr := net.SplitHostPort(pu.Host); splitErr == nil {
+							ps = rawPort
+						}
+						if ps != "" {
+							n, nErr := strconv.ParseUint(ps, 10, 16)
+							if nErr != nil || n == 0 {
+								return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
+							}
+							pPort = strconv.FormatUint(n, 10)
 						}
 						conn, dErr := netx.DialSOCKS5(ctx, nil, net.JoinHostPort(pu.Hostname(), pPort), user, pass, hostPort)
 						if dErr != nil {

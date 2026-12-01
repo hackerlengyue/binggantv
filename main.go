@@ -3889,6 +3889,12 @@ func (a *app) refreshFavoritesAsync() {
 			}
 			a.favorites = favs
 			a.rebuildFavoriteIndex()
+			// The snapshot replaced every per-window favorites projection, and favoritesRev
+			// is what those projections and the memoized favorite lookups key on. Without
+			// the bump the pages kept painting the list read at the previous rev, so a
+			// refresh that brought in new favorites showed nothing (BUG-175).
+			a.favoritesRev++
+			a.invalidateOtherWindows()
 			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "收藏列表已刷新"), false)
 		})
 	}()
@@ -5357,7 +5363,10 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 	}
 	st := a.store
 
-	a.setRefreshBusyMessage("正在刷新「" + targetTitle + "」...")
+	// The toolbar busy label carries the config's own title, which no dictionary can hold:
+	// the localized status word is composed with it instead of hardcoding the zh-Hans
+	// sentence the toolbar used to show in every language (BUG-176).
+	a.setRefreshBusyMessage(a.locText("刷新中") + " · " + targetTitle)
 
 	if !a.beginStoreWrite() {
 		a.setRefreshBusyMessage("")
@@ -5484,22 +5493,26 @@ type batchRefreshJob struct {
 	client        *http.Client
 }
 
-func formatBatchRefreshSummary(succeeded, failed, skipped int) (string, bool) {
+// formatBatchRefreshSummary renders the final notice of a batch refresh. Every branch goes
+// through the dictionary: the summaries used to be hardcoded zh-Hans, so a user on any other
+// language got Chinese text for the headline result of the whole operation (BUG-176).
+func (a *app) formatBatchRefreshSummary(succeeded, failed, skipped int) (string, bool) {
+	t := a.locText
 	switch {
 	case failed == 0 && skipped == 0 && succeeded > 0:
-		return fmt.Sprintf("已刷新全部 %d 个配置", succeeded), false
+		return fmt.Sprintf(t("已刷新全部 %d 个配置"), succeeded), false
 	case succeeded == 0 && failed == 0 && skipped > 0:
-		return fmt.Sprintf("已跳过 %d 个已变更的配置", skipped), false
+		return fmt.Sprintf(t("已跳过 %d 个已变更的配置"), skipped), false
 	case failed == 0 && skipped > 0:
-		return fmt.Sprintf("已刷新 %d 个配置，%d 个跳过", succeeded, skipped), false
+		return fmt.Sprintf(t("已刷新 %d 个配置，%d 个跳过"), succeeded, skipped), false
 	case succeeded > 0 && failed > 0 && skipped > 0:
-		return fmt.Sprintf("已刷新 %d 个配置，%d 个失败，%d 个跳过", succeeded, failed, skipped), true
+		return fmt.Sprintf(t("已刷新 %d 个配置，%d 个失败，%d 个跳过"), succeeded, failed, skipped), true
 	case succeeded > 0 && failed > 0:
-		return fmt.Sprintf("已刷新 %d 个配置，%d 个失败", succeeded, failed), true
+		return fmt.Sprintf(t("已刷新 %d 个配置，%d 个失败"), succeeded, failed), true
 	case failed > 0 && skipped > 0:
-		return fmt.Sprintf("%d 个配置刷新失败，%d 个跳过", failed, skipped), true
+		return fmt.Sprintf(t("%d 个配置刷新失败，%d 个跳过"), failed, skipped), true
 	case failed > 0:
-		return fmt.Sprintf("%d 个配置刷新失败", failed), true
+		return fmt.Sprintf(t("%d 个配置刷新失败"), failed), true
 	default:
 		return "", false
 	}
@@ -5905,9 +5918,9 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	}
 	var client *http.Client
 	if isAuto {
-		a.setRefreshBusyMessage(fmt.Sprintf("正在自动刷新 %d 个配置...", totalJobs))
+		a.setRefreshBusyMessage(fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), totalJobs))
 	} else {
-		a.setRefreshBusyMessage(fmt.Sprintf("正在刷新 %d 个配置...", totalJobs))
+		a.setRefreshBusyMessage(fmt.Sprintf(a.locText("正在刷新 %d 个配置..."), totalJobs))
 	}
 	st := a.store
 
@@ -5947,7 +5960,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		if len(mergeJobs) == 0 {
 			a.setRefreshBusyMessage("")
 			if !isAuto || failed > 0 {
-				if msg, isErr := formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
+				if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
 					if isAuto {
 						a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
 					} else {
@@ -6025,7 +6038,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 					}
 				}
 				if !isAuto || failed > 0 {
-					if msg, isErr := formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
+					if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
 						if isAuto {
 							a.setBackgroundNoticeFor(winScopeMain, msg, isErr)
 						} else {
@@ -6157,12 +6170,16 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 		a.addModalBusy = true
 	}
 	seq := a.nextConfigSeq()
+	// The dialog runs on its own goroutine, so its localized title and filter names are
+	// resolved here, on the UI thread, before it starts (BUG-176).
+	dialogTitle := a.locText("选择直播源文件")
+	dialogFilterName := a.locText("直播源列表")
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent: win,
-			Title:  "选择直播源文件",
+			Title:  dialogTitle,
 			Filters: []mygo.FileFilter{
-				{Name: "直播源列表", Extensions: []string{"m3u", "m3u8", "txt"}},
+				{Name: dialogFilterName, Extensions: []string{"m3u", "m3u8", "txt"}},
 			},
 		})
 		if err != nil {
@@ -6170,7 +6187,7 @@ func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
 				if fromAddModal {
 					if a.addModalOpen && a.addModalGen == modalGen {
 						a.addModalBusy = false
-						a.formError = "打开文件对话框失败：" + err.Error()
+						a.formError = a.locText("打开文件对话框失败：") + err.Error()
 					}
 					return
 				}
@@ -6213,11 +6230,11 @@ func (a *app) applyLocalFileImportResult(fromAddModal bool, modalGen, winGen uin
 		}
 		a.addModalBusy = false
 		if importErr != nil {
-			a.formError = importErr.Error()
+			a.formError = a.locText("导入本地文件失败：") + importErr.Error()
 			return
 		}
 		if err := a.saveAndActivateConfig(cfg, false); err != nil {
-			a.formError = "保存失败：" + err.Error()
+			a.formError = a.locText("保存失败：") + err.Error()
 			return
 		}
 		a.closeAddConfigModal()
@@ -6247,7 +6264,7 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 		}
 		if importErr != nil {
 			a.addModalBusy = false
-			a.formError = importErr.Error()
+			a.formError = a.locText("导入本地文件失败：") + importErr.Error()
 			return
 		}
 		a.commitPreparedNewConfigAsync(prepared, func(saved *model.Config) {
@@ -6259,7 +6276,7 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 		}, func(err error) {
 			if a.addModalOpen && a.addModalGen == modalGen {
 				a.addModalBusy = false
-				a.formError = "保存失败：" + err.Error()
+				a.formError = a.locText("保存失败：") + err.Error()
 			}
 		})
 		return
@@ -6282,13 +6299,16 @@ func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, wi
 func (a *app) pickLocalVideoFileAsync() {
 	win := a.quickWindow()
 	qGen := a.currentQuickWinGen()
+	// Resolved on the UI thread before the dialog's goroutine starts (BUG-176).
+	dialogTitle := a.locText("选择本地视频文件")
+	dialogFilterName := a.locText("视频文件")
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:   win,
-			Title:    "选择本地视频文件",
+			Title:    dialogTitle,
 			Multiple: true,
 			Filters: []mygo.FileFilter{
-				{Name: "视频文件", Extensions: []string{"mp4", "m4v", "mkv", "mov", "ts", "flv", "webm", "avi"}},
+				{Name: dialogFilterName, Extensions: []string{"mp4", "m4v", "mkv", "mov", "ts", "flv", "webm", "avi"}},
 			},
 		})
 		if err != nil {

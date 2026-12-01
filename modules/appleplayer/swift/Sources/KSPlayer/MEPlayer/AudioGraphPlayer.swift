@@ -156,6 +156,9 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         if sourceNodeAudioFormat == audioFormat {
             return
         }
+        let resume = stopGraphIfRunning()
+        defer { if resume { play() } }
+        currentRender = nil
         sourceNodeAudioFormat = audioFormat
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
@@ -202,14 +205,30 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
     }
 
     public func flush() {
+        // Quiesce the graph before changing callback-owned state.
+        let resume = stopGraphIfRunning()
+        defer { if resume { play() } }
         currentRender = nil
         #if !os(macOS)
         outputLatency = AVAudioSession.sharedInstance().outputLatency
         #endif
     }
 
+    private func stopGraphIfRunning() -> Bool {
+        var running = DarwinBoolean(false)
+        AUGraphIsRunning(graph, &running)
+        if running.boolValue { pause() }
+        return running.boolValue
+    }
+
     deinit {
+        // Remove the post-render notify before the graph dies: it dereferences
+        // `self` unretained from the realtime thread, so a render tick that
+        // arrives after deallocation calls into freed memory.
         AUGraphStop(graph)
+        if let audioUnitForOutput {
+            AudioUnitRemoveRenderNotify(audioUnitForOutput, AudioGraphPlayer.renderNotifyProc, Unmanaged.passUnretained(self).toOpaque())
+        }
         AUGraphUninitialize(graph)
         AUGraphClose(graph)
         DisposeAUGraph(graph)
@@ -217,6 +236,16 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
 }
 
 extension AudioGraphPlayer {
+    private static let renderNotifyProc: AURenderCallback = { refCon, ioActionFlags, inTimeStamp, _, _, _ in
+        let `self` = Unmanaged<AudioGraphPlayer>.fromOpaque(refCon).takeUnretainedValue()
+        if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
+            autoreleasepool {
+                self.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
+            }
+        }
+        return noErr
+    }
+
     private func renderCallbackStruct() -> AURenderCallbackStruct {
         var inputCallbackStruct = AURenderCallbackStruct()
         inputCallbackStruct.inputProcRefCon = Unmanaged.passUnretained(self).toOpaque()
@@ -232,15 +261,7 @@ extension AudioGraphPlayer {
     }
 
     private func addRenderNotify(audioUnit: AudioUnit) {
-        AudioUnitAddRenderNotify(audioUnit, { refCon, ioActionFlags, inTimeStamp, _, _, _ in
-            let `self` = Unmanaged<AudioGraphPlayer>.fromOpaque(refCon).takeUnretainedValue()
-            autoreleasepool {
-                if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
-                    self.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
-                }
-            }
-            return noErr
-        }, Unmanaged.passUnretained(self).toOpaque())
+        AudioUnitAddRenderNotify(audioUnit, AudioGraphPlayer.renderNotifyProc, Unmanaged.passUnretained(self).toOpaque())
     }
 
     private func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
@@ -250,53 +271,58 @@ extension AudioGraphPlayer {
             if currentRender == nil {
                 currentRender = renderSource?.getAudioOutputRender()
             }
-            guard let currentRender else {
+            guard let render = currentRender else {
                 break
             }
-            let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
-            guard residueLinesize > 0 else {
-                self.currentRender = nil
+            let readOffset = currentRenderReadOffset
+            guard readOffset < render.numberOfSamples else {
+                currentRender = nil
                 continue
             }
-            if sourceNodeAudioFormat != currentRender.audioFormat {
+            let residueLinesize = render.numberOfSamples - readOffset
+            if sourceNodeAudioFormat != render.audioFormat {
                 runOnMainThread { [weak self] in
                     guard let self else {
                         return
                     }
-                    self.prepare(audioFormat: currentRender.audioFormat)
+                    self.prepare(audioFormat: render.audioFormat)
                 }
                 return
             }
             let framesToCopy = min(numberOfSamples, residueLinesize)
-            let bytesToCopy = Int(framesToCopy * sampleSize)
-            let offset = Int(currentRenderReadOffset * sampleSize)
-            for i in 0 ..< min(ioData.count, currentRender.data.count) {
-                if let source = currentRender.data[i], let destination = ioData[i].mData {
-                    (destination + ioDataWriteOffset).copyMemory(from: source + offset, byteCount: bytesToCopy)
+            let bytesToCopy = Int(framesToCopy) * Int(sampleSize)
+            let offset = Int(readOffset) * Int(sampleSize)
+            // Realtime thread: never write past the destination buffer.
+            for i in 0 ..< min(ioData.count, render.data.count) {
+                if let source = render.data[i], let destination = ioData[i].mData {
+                    let writable = Int(ioData[i].mDataByteSize) - ioDataWriteOffset
+                    let copyable = min(bytesToCopy, writable, render.dataSize - offset)
+                    guard copyable > 0 else { continue }
+                    (destination + ioDataWriteOffset).copyMemory(from: source + offset, byteCount: copyable)
                 }
             }
             numberOfSamples -= framesToCopy
             ioDataWriteOffset += bytesToCopy
-            currentRenderReadOffset += framesToCopy
+            currentRenderReadOffset = readOffset + framesToCopy
         }
-        let sizeCopied = (numberOfFrames - numberOfSamples) * sampleSize
+        let sizeCopied = ioDataWriteOffset
         for i in 0 ..< ioData.count {
-            let sizeLeft = Int(ioData[i].mDataByteSize - sizeCopied)
+            guard let destination = ioData[i].mData else { continue }
+            let sizeLeft = Int(ioData[i].mDataByteSize) - Int(sizeCopied)
             if sizeLeft > 0 {
-                memset(ioData[i].mData! + Int(sizeCopied), 0, sizeLeft)
+                memset(destination + Int(sizeCopied), 0, sizeLeft)
             }
         }
     }
 
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        if let currentRender {
-            let currentPreparePosition = currentRender.timestamp + currentRender.duration * Int64(currentRenderReadOffset) / Int64(currentRender.numberOfSamples)
+        if let render = currentRender, let currentPreparePosition = render.timestamp(afterReading: currentRenderReadOffset) {
             if currentPreparePosition > 0 {
-                var time = currentRender.timebase.cmtime(for: currentPreparePosition)
+                var time = render.timebase.cmtime(for: currentPreparePosition)
                 if outputLatency != 0 {
                     time = time - CMTime(seconds: outputLatency, preferredTimescale: time.timescale)
                 }
-                renderSource?.setAudio(time: time, position: currentRender.position)
+                renderSource?.setAudio(time: time, position: render.position)
             }
         }
     }

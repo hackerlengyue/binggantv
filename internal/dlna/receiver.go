@@ -39,6 +39,13 @@ const (
 	upnpControlNamespace  = "urn:schemas-upnp-org:control-1-0"
 	maxURILength          = 8192
 
+	// defaultReceiverFriendlyName names the receiver when Receiver.FriendlyName
+	// is unset, so a discovered device is never advertised under an empty name.
+	defaultReceiverFriendlyName = "饼干TV"
+	// receiverSSDPServer is the SERVER header the receiver advertises in its
+	// SSDP replies and NOTIFY announcements.
+	receiverSSDPServer = "UPnP/1.0 binggantv/1.0"
+
 	// defaultMaxUploadBytes caps a local media push when Receiver.MaxUploadBytes
 	// is unset. Senders stream the whole file in one request.
 	defaultMaxUploadBytes = int64(512 << 20)
@@ -257,7 +264,7 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	}
 	name := strings.TrimSpace(r.FriendlyName)
 	if name == "" {
-		name = "看看"
+		name = defaultReceiverFriendlyName
 	}
 	// Uploaded media lives in a private temp directory owned by this run, so
 	// every upload disappears when the receiver stops.
@@ -1122,8 +1129,8 @@ func (run *receiverRun) serveSSDP(socket ssdpListener) {
 			if supported != run.udn {
 				usn += "::" + supported
 			}
-			response := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=%d\r\nDATE: %s\r\nEXT:\r\nLOCATION: http://%s%s\r\nSERVER: UPnP/1.0 kankan/1.0\r\nST: %s\r\nUSN: %s\r\n\r\n",
-				int64(defaultSSDPMaxAge/time.Second), time.Now().UTC().Format(http.TimeFormat), address, descriptionPath, supported, usn)
+			response := fmt.Sprintf("HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=%d\r\nDATE: %s\r\nEXT:\r\nLOCATION: http://%s%s\r\nSERVER: %s\r\nST: %s\r\nUSN: %s\r\n\r\n",
+				int64(defaultSSDPMaxAge/time.Second), time.Now().UTC().Format(http.TimeFormat), address, descriptionPath, receiverSSDPServer, supported, usn)
 			_, _ = socket.conn.WriteToUDP([]byte(response), peer)
 		}
 	}
@@ -1149,7 +1156,7 @@ func (run *receiverRun) notifyPackets(ip net.IP, byebye bool) [][]byte {
 		if target != run.udn {
 			usn += "::" + target
 		}
-		packets = append(packets, BuildSSDPNotifyPacket(kind, target, usn, location, "UPnP/1.0 kankan/1.0", defaultSSDPMaxAge))
+		packets = append(packets, BuildSSDPNotifyPacket(kind, target, usn, location, receiverSSDPServer, defaultSSDPMaxAge))
 	}
 	return packets
 }

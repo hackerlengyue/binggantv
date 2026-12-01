@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/gzip"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/unicode"
@@ -135,13 +137,8 @@ func openEPGReader(r io.Reader) (*bufio.Reader, func(), error) {
 		closeReader()
 		return nil, nil, err
 	}
-	var endian unicode.Endianness
-	switch {
-	case bytes.HasPrefix(prefix, []byte{0xfe, 0xff}), bytes.HasPrefix(prefix, []byte{0, '<'}):
-		endian = unicode.BigEndian
-	case bytes.HasPrefix(prefix, []byte{0xff, 0xfe}), bytes.HasPrefix(prefix, []byte{'<', 0}):
-		endian = unicode.LittleEndian
-	default:
+	endian, ok := utf16ByteOrder(prefix)
+	if !ok {
 		return reader, closeReader, nil
 	}
 	decoder := unicode.UTF16(endian, unicode.UseBOM).NewDecoder()
@@ -154,15 +151,22 @@ func xmltvCharsetReader(label string, input io.Reader) (io.Reader, error) {
 		return simplifiedchinese.GBK.NewDecoder().Reader(input), nil
 	case "gb18030":
 		return simplifiedchinese.GB18030.NewDecoder().Reader(input), nil
+	case "iso-8859-1":
+		// HTML's label lookup maps ISO-8859-1 to Windows-1252.
+		return charmap.ISO8859_1.NewDecoder().Reader(input), nil
 	case "utf-16", "utf-16be", "utf-16le", "utf16":
 		// openEPGReader has already converted the complete stream.
 		return input, nil
 	default:
-		encoding, err := htmlindex.Get(label)
+		charset, err := htmlindex.Get(label)
 		if err != nil {
 			return nil, err
 		}
-		return encoding.NewDecoder().Reader(input), nil
+		// Some labels resolve to a decoder that discards the input.
+		if charset == encoding.Replacement {
+			return nil, fmt.Errorf("unsupported XMLTV charset %q", label)
+		}
+		return charset.NewDecoder().Reader(input), nil
 	}
 }
 
@@ -345,7 +349,11 @@ func finishLenientXMLTV(data []byte, started time.Time, strictErr error, strict 
 		}
 		return nil, errDIYPResponse
 	}
-	hybrid, hybridErr := (HybridScanner{}).scan(data)
+	hybridData, err := decodeHybridCharset(data)
+	if err != nil {
+		return nil, err
+	}
+	hybrid, hybridErr := (HybridScanner{}).scan(hybridData)
 	if hybridErr != nil {
 		return nil, hybridErr
 	}

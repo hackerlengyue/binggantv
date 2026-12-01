@@ -2,6 +2,7 @@ package netx
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -349,7 +350,12 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		interimWriter = client
 	}
 	_ = upstream.SetReadDeadline(time.Now().Add(b.upstreamTimeout))
-	resp, err := readProxyResponse(upstreamReader, req, interimWriter)
+	// Parse the upstream response instead of relaying raw bytes: the origin may answer with
+	// a Connection header whose nominated hop-by-hop headers must not reach the local client,
+	// and net/http deletes the "Connection: close" value while parsing the response. Capturing
+	// the raw head keeps those nominations available for proxyBridgeRemoveHopByHop below.
+	upstreamHeader := socksBridgeResponseHeader{captured: new(bytes.Buffer)}
+	resp, err := readProxyResponse(bufio.NewReader(io.TeeReader(upstreamReader, &upstreamHeader)), req, interimWriter, &upstreamHeader)
 	_ = upstream.SetReadDeadline(time.Time{})
 	if err != nil {
 		stopWatching()
@@ -451,7 +457,7 @@ func connectThroughProxy(upstream net.Conn, reader *bufio.Reader, target string,
 	if err := req.Write(upstream); err != nil {
 		return err
 	}
-	resp, err := readProxyResponse(reader, req, nil)
+	resp, err := readProxyResponse(reader, req, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -464,12 +470,20 @@ func connectThroughProxy(upstream net.Conn, reader *bufio.Reader, target string,
 }
 
 // readProxyResponse reads the final response, forwarding interim responses when there is a downstream writer.
-func readProxyResponse(reader *bufio.Reader, req *http.Request, interimWriter io.Writer) (*http.Response, error) {
+func readProxyResponse(reader *bufio.Reader, req *http.Request, interimWriter io.Writer, header *socksBridgeResponseHeader) (*http.Response, error) {
+	if header != nil {
+		defer func() { header.captured = nil }()
+	}
 	const maxInterimResponses = 16
 	for interim := 0; ; interim++ {
 		resp, err := http.ReadResponse(reader, req)
 		if err != nil {
 			return nil, err
+		}
+		if header != nil {
+			if err := header.restoreConnection(resp, reader.Buffered()); err != nil {
+				return nil, err
+			}
 		}
 		if resp.StatusCode < 100 || resp.StatusCode >= 200 || resp.StatusCode == http.StatusSwitchingProtocols {
 			return resp, nil
@@ -676,6 +690,7 @@ func proxyBridgeRelayTunnelWithDrain(client net.Conn, clientReader io.Reader, up
 	}
 }
 
+// proxyBridgeIsTimeout reports whether err is a network timeout.
 func proxyBridgeIsTimeout(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()

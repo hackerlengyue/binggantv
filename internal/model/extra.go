@@ -138,6 +138,13 @@ type ConfigDeepLink struct {
 	RefreshInterval int    // refresh interval in minutes (0 = leave the default)
 	DisablePreview  bool   // never fetch preview images for this config
 	DisableDelay    bool   // hide the delay badge for this config
+
+	// Has* record whether the matching query parameter was present at all, so a
+	// caller can tell an explicit `auto_refresh=0` (prefill the flag off) from an
+	// omitted parameter (leave the target config's own value alone). BUG-165.
+	HasAutoRefresh    bool
+	HasDisablePreview bool
+	HasDisableDelay   bool
 }
 
 // ParseDeepLink parses an aptv:// or kankan:// deep link URL into prefill parameters.
@@ -199,6 +206,11 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 		DisablePreview:  parseDeepLinkBool(firstQuery(q, "disable_preview", "disablePreview", "disable-preview", "no_preview", "noPreview")),
 		DisableDelay:    parseDeepLinkBool(firstQuery(q, "disable_delay", "disableDelay", "disable-delay", "hide_delay", "hideDelay")),
 	}
+	// Presence is tracked on the raw query keys, independently of what the value
+	// parses to, so `auto_refresh=` or `auto_refresh=0` still count as explicit.
+	dl.HasAutoRefresh = deepLinkQueryPresent(q, "auto_refresh", "autoRefresh", "auto-refresh")
+	dl.HasDisablePreview = deepLinkQueryPresent(q, "disable_preview", "disablePreview", "disable-preview", "no_preview", "noPreview")
+	dl.HasDisableDelay = deepLinkQueryPresent(q, "disable_delay", "disableDelay", "disable-delay", "hide_delay", "hideDelay")
 	typeParam := strings.ToLower(strings.TrimSpace(stripDeepLinkControls(q.Get("type"))))
 	// play keeps precedence over every add-shape action, exactly as before; blank is the only
 	// add shape that does not need a source URL.
@@ -274,6 +286,18 @@ func firstRawDeepLinkQuery(q url.Values, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+// deepLinkQueryPresent reports whether any of keys appears in the query, even with an
+// empty value. firstQuery drops blank values, and parseDeepLinkBool returns false
+// for both an explicit off value and an omitted flag.
+func deepLinkQueryPresent(q url.Values, keys ...string) bool {
+	for _, k := range keys {
+		if _, ok := q[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // deepLinkHeaderLimits bound the header block a deep link may prefill: a link arrives from

@@ -8,6 +8,7 @@ import (
 	"image"
 	"io"
 	"log"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -428,8 +429,15 @@ func (b *Backend) SelectAudioTrack(trackID int) {
 	b.setProp("aid", trackSelectorValue(trackID))
 }
 
+// SelectSubtitleTrack selects an embedded subtitle track and, with it, turns
+// mpv's own caption renderer on (or off). Both halves are needed: the backend
+// parks sub-visibility at "no" on every Open so the Go overlay can own sidecar
+// and AI-translated captions, while on Linux/Windows the embedded track is
+// rendered by mpv itself. Setting sid alone left the picture caption-free.
 func (b *Backend) SelectSubtitleTrack(trackID int) {
-	b.setProp("sid", trackSelectorValue(trackID))
+	for _, opt := range subtitleTrackOptions(trackID) {
+		b.setProp(opt.Name, opt.Value)
+	}
 }
 
 func (b *Backend) SetQualityEnhance(enabled bool) {
@@ -769,7 +777,7 @@ func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadStarted tim
 func (b *Backend) getFloat(names ...string) float64 {
 	for _, name := range names {
 		if raw, ok := b.getProp(name); ok {
-			if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && finiteFloat(v) {
 				return v
 			}
 		}
@@ -778,17 +786,31 @@ func (b *Backend) getFloat(names ...string) float64 {
 }
 
 func (b *Backend) getInt(names ...string) int {
+	const intLimit = 1 << (strconv.IntSize - 1)
 	for _, name := range names {
 		if raw, ok := b.getProp(name); ok {
-			if v, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
+			trimmed := strings.TrimSpace(raw)
+			if v, err := strconv.Atoi(trimmed); err == nil {
 				return v
 			}
-			if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
-				return int(v)
+			if v, err := strconv.ParseFloat(trimmed, 64); err == nil && finiteFloat(v) {
+				v = math.Trunc(v)
+				if v >= -intLimit && v < intLimit {
+					return int(v)
+				}
 			}
 		}
 	}
 	return 0
+}
+
+// finiteFloat rejects the readings strconv.ParseFloat happily accepts but mpv
+// numbers cannot mean: NaN and the infinities. A NaN position latched into a
+// stall tracker poisons every later comparison (all of them are false), which
+// turns the >12 s live-stall watchdog into an endless reconnect loop, and NaN
+// frame dimensions or bitrates would show up in the HUD.
+func finiteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func (b *Backend) getStringProp(names ...string) string {

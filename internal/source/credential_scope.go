@@ -650,7 +650,9 @@ func (rt *restrictedDialTransport) Unwrap() http.RoundTripper { return rt.proxie
 
 func (rt *restrictedDialTransport) CloseIdleConnections() {
 	for _, closeIdle := range rt.closers {
-		closeIdle()
+		if closeIdle != nil {
+			closeIdle()
+		}
 	}
 }
 

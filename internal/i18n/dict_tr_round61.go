@@ -2,6 +2,25 @@ package i18n
 
 // dictTrRound61 covers the Round 61 audit additions in Turkish.
 var dictTrRound61 = map[string]string{
+	"已刷新全部 %d 个配置":             "%d yapılandırmanın tamamı yenilendi",
+	"已跳过 %d 个已变更的配置":           "Değişen %d yapılandırma atlandı",
+	"已刷新 %d 个配置，%d 个跳过":        "%d yapılandırma yenilendi, %d yapılandırma atlandı",
+	"已刷新 %d 个配置，%d 个失败，%d 个跳过": "%d yapılandırma yenilendi, %d başarısız oldu, %d atlandı",
+	"已刷新 %d 个配置，%d 个失败":        "%d yapılandırma yenilendi, %d başarısız oldu",
+	"%d 个配置刷新失败，%d 个跳过":        "%d yapılandırma yenilenemedi, %d yapılandırma atlandı",
+	"%d 个配置刷新失败":               "%d yapılandırma yenilenemedi",
+	"刷新中":                      "Yenileniyor",
+	"正在刷新 %d 个配置...":           "%d yapılandırma yenileniyor…",
+	"正在自动刷新 %d 个配置...":         "%d yapılandırma otomatik olarak yenileniyor…",
+	"选择直播源文件":                  "Canlı yayın kaynağı dosyasını seç",
+	"直播源列表":                    "Canlı yayın kaynağı listeleri",
+	"选择本地视频文件":                 "Yerel video dosyası seç",
+	"视频文件":                     "Video dosyaları",
+	"打开文件对话框失败：":               "Dosya seçme penceresi açılamadı: ",
+	"保存失败：":                    "Kaydedilemedi: ",
+	"选择视频文件失败：":                "Video dosyası seçilemedi: ",
+	"导入本地文件失败：":                "Yerel dosya içe aktarılamadı: ",
+
 	"用 PotPlayer 打开":  "PotPlayer ile Aç",
 	"用 mpv 打开":        "mpv ile Aç",
 	"使用 PotPlayer 打开": "PotPlayer ile Aç",
@@ -80,6 +99,14 @@ var dictTrRound61 = map[string]string{
 	"，正在切换系统引擎重试...":                       ", yeniden denemek için sistem motoruna geçiliyor...",
 	"当前引擎不支持画中画":                           "Geçerli motor Resim İçinde Resim özelliğini desteklemiyor",
 	"饼干TV":                                 "Cookie TV",
+
+	// Round 70 BUG-176: Ayarlar → Ağ durumu etiketleri.
+	"检测中":            "Denetleniyor",
+	"仅 IPv4":         "Yalnızca IPv4",
+	"仅 IPv6":         "Yalnızca IPv6",
+	"IPv4 / IPv6 双栈": "IPv4 / IPv6 çift yığın",
+	"网络不可用":          "Ağ kullanılamıyor",
+	"等待网络连接":         "Ağ bağlantısı bekleniyor",
 }
 
 func init() {

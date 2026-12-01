@@ -750,8 +750,11 @@ func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers 
 		previous, previousURI := session.resources.queuedRelay()
 		// The renderer may already have advanced from the cast entry to the
 		// queued one. Confirm that before the queue entry is replaced so its
-		// relay is never closed while it is being played.
-		if err := c.settleQueuedRelay(ctx, session); err != nil {
+		// relay is never closed while it is being played. needsRetention reports
+		// whether the probe was inconclusive, i.e. whether the superseded relay
+		// has to be retained instead of closed with the queue entry.
+		needsRetention, err := c.settleQueuedRelay(ctx, session)
+		if err != nil {
 			detach()
 			handle.close()
 			return err
@@ -761,11 +764,13 @@ func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers 
 			handle.close()
 			return err
 		}
-		// When the renderer still cannot report its current track and the
-		// retention cap is already reached, the superseded queued relay could
-		// only be kept by evicting one that may be playing. Reject the preload
-		// before the renderer is told about it.
-		if err := c.checkPreloadCapacity(session, previous); err != nil {
+		// When the renderer could not report its current track and the retention
+		// cap is already reached, the superseded queued relay could only be kept
+		// by evicting one that may be playing. Reject the preload before the
+		// renderer is told about it. A conclusive probe either promoted the
+		// queued relay or found another track playing, so at this point no
+		// retained slot is needed.
+		if err := c.checkPreloadCapacity(session, previous, needsRetention); err != nil {
 			detach()
 			handle.close()
 			return err
@@ -784,15 +789,23 @@ func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers 
 			}
 			return context.Canceled
 		}
-		// The renderer can advance from the previously queued entry to the new
-		// one while SetNextAVTransportURI is in flight. Probe once more, after
-		// the call, before the superseded relay is released.
-		if err := c.settleReplacedQueuedRelay(ctx, session, previous, previousURI); err != nil {
-			// The superseded relay could not be retained without evicting one
-			// that may be playing. Leave it queued and abort the preload rather
-			// than closing a relay the renderer might still use.
-			handle.close()
-			return err
+		// Only retain the old entry once the renderer has accepted its
+		// replacement. Otherwise a rejected replacement would spend a slot
+		// while the old relay still backs the renderer's queued entry.
+		if needsRetention {
+			if err := session.resources.retainQueuedRelay(); err != nil {
+				handle.close()
+				return err
+			}
+		} else {
+			// The renderer may have advanced during SetNextAVTransportURI.
+			// Because SetNextAVTransportURI already succeeded and the pre-call
+			// probe confirmed previous was idle, an inconclusive post-call
+			// probe at retention cap must not close the newly accepted relay or
+			// leave the stale URI tracked; settleReplacedQueuedRelay retains
+			// previous best-effort when a slot is free and otherwise falls back
+			// to the pre-call verdict so replaceNextRelay tracks handle.
+			c.settleReplacedQueuedRelay(ctx, session, previous, previousURI)
 		}
 		session.resources.replaceNextRelay(handle, address)
 		if handle != nil && !c.sessionAlive(session) {
@@ -840,37 +853,32 @@ func (c *Controller) startQueuedRelay(ctx context.Context, rawURL string, header
 }
 
 // settleQueuedRelay compares the renderer's current track with the queued
-// SetNext URI. When it matches, the queued relay is promoted so it survives
-// the next SetNext; when the renderer cannot be probed, the queued relay is
-// retained until the session ends rather than risking a cut-off. A clean
-// report of any other URI proves the queued relay is not playing, so the
-// caller may close it when replacing the queue entry. When retaining would
-// exceed the cap, ErrPreloadQueueFull is returned without closing anything and
-// the caller must abandon the new preload.
-func (c *Controller) settleQueuedRelay(ctx context.Context, session *castSession) error {
+// SetNext URI. A matching URI promotes the relay to the playing entry. An
+// inconclusive probe tells the caller to retain the relay if SetNext succeeds.
+// A report of another URI leaves the queued relay for the post-call probe.
+func (c *Controller) settleQueuedRelay(ctx context.Context, session *castSession) (bool, error) {
 	handle, uri := session.resources.queuedRelay()
 	if handle == nil || uri == "" {
-		return nil
+		return false, nil
 	}
 	info, err := c.client.GetPositionInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
-	if err != nil {
-		if ctx.Err() == nil {
-			return session.resources.retainQueuedRelay()
-		}
-		return nil
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return true, ctxErr
+	}
+	if err != nil || positionProbeInconclusive(info.TrackURI) {
+		return true, nil
 	}
 	if strings.TrimSpace(info.TrackURI) == strings.TrimSpace(uri) {
 		session.resources.promoteQueuedRelay()
 	}
-	return nil
+	return false, nil
 }
 
 // checkPreloadCapacity rejects a new SetNext entry whose installation would
 // require retaining the superseded queued relay beyond the retention cap.
-// previous is the relay captured before the pre-call probe; it is still
-// queued exactly when the probe could not prove the renderer left it.
-func (c *Controller) checkPreloadCapacity(session *castSession, previous *relayHandle) error {
-	if previous == nil || session.resources.retainedCount() < maxRetainedRelays {
+// needsRetention is the pre-call probe's verdict from settleQueuedRelay.
+func (c *Controller) checkPreloadCapacity(session *castSession, previous *relayHandle, needsRetention bool) error {
+	if previous == nil || !needsRetention || session.resources.retainedCount() < maxRetainedRelays {
 		return nil
 	}
 	if current, _ := session.resources.queuedRelay(); current == previous {
@@ -885,31 +893,30 @@ func (c *Controller) checkPreloadCapacity(session *castSession, previous *relayH
 // pre-call probe alone can misjudge the superseded relay as idle. When the
 // renderer is now playing the previous entry its relay is promoted; when the
 // post-call probe is inconclusive — it failed, or reported no usable TrackURI
-// (empty or NOT_IMPLEMENTED) — the relay is retained instead of closed. A
-// clean report of any other URI leaves it to replaceNextRelay to release.
-// When retaining would exceed the cap, ErrPreloadQueueFull is returned and the
-// previous relay is left queued and open.
-func (c *Controller) settleReplacedQueuedRelay(ctx context.Context, session *castSession, previous *relayHandle, uri string) error {
+// (empty or NOT_IMPLEMENTED) — the relay is retained best-effort if a slot is
+// available. When the retention cap is already full, the caller still installs
+// the relay the renderer just accepted rather than closing it and leaving the
+// session tracking the superseded URI.
+func (c *Controller) settleReplacedQueuedRelay(ctx context.Context, session *castSession, previous *relayHandle, uri string) {
 	if previous == nil || uri == "" {
-		return nil
+		return
 	}
-	// A pre-call probe may already have promoted or retained this relay, in
-	// which case there is nothing left to settle.
+	// A pre-call probe may already have promoted this relay.
 	current, currentURI := session.resources.queuedRelay()
 	if current != previous || currentURI != uri {
-		return nil
+		return
 	}
 	info, err := c.client.GetPositionInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
 	if err != nil || positionProbeInconclusive(info.TrackURI) {
-		// Inconclusive: the renderer may still be playing the superseded entry,
-		// so keep its relay alive (bounded by maxRetainedRelays) rather than
-		// letting replaceNextRelay cut it off.
-		return session.resources.retainQueuedRelay()
+		// Inconclusive: retain the superseded relay when capacity allows; if
+		// the retention cap is full, honor the conclusive pre-call idle probe
+		// so the newly accepted relay stays open and tracked.
+		_ = session.resources.retainQueuedRelay()
+		return
 	}
 	if strings.TrimSpace(info.TrackURI) == strings.TrimSpace(uri) {
 		session.resources.promoteQueuedRelay()
 	}
-	return nil
 }
 
 // positionProbeInconclusive reports whether a GetPositionInfo reply cannot

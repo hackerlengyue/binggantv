@@ -7,8 +7,11 @@
 
 .DESCRIPTION
     The executable is built with CGO_ENABLED=0 for windows/<arch> and the
-    windowsgui subsystem. Bundled ffmpeg.exe/ffprobe.exe are placed in a bin\
-    directory next to binggantv.exe, following the app's bundled-binary lookup.
+    windowsgui subsystem, with the same build tags and MyGo -X ldflags that
+    `mygo build` passes (mygo_nodownload,mygo_noinspector, plus the package
+    name/version/identifier/URL schemes/file extensions read from mygo.json).
+    Bundled ffmpeg.exe/ffprobe.exe are placed in a bin\ directory next to
+    binggantv.exe, following the app's bundled-binary lookup.
 
     The unified Windows player loads libmpv at run time. When libmpv-2.dll is
     supplied it is copied next to binggantv.exe (where the loader looks first) and
@@ -148,17 +151,68 @@ function Get-PeMachine([string]$FilePath) {
 
 # --- Manifest -------------------------------------------------------------
 
+$manifestPath = Join-Path $Root 'mygo.json'
+if (-not (Test-Path -LiteralPath $manifestPath)) {
+    throw "mygo.json not found in $Root"
+}
+$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+
 if (-not $Version) {
-    $manifestPath = Join-Path $Root 'mygo.json'
-    if (-not (Test-Path -LiteralPath $manifestPath)) {
-        throw "mygo.json not found in $Root"
-    }
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     $Version = [string]$manifest.version
 }
 if (-not $Version) {
     throw 'Could not determine the app version; pass -Version.'
 }
+
+# These carry what the app reports about its own package: a plain go build has
+# no bundle metadata, so without the -X flags below it knows no URL scheme and
+# no file extension, and deep links and "open with" stop working. They are read
+# from mygo.json so this build agrees with `mygo build`.
+$DisplayName = if ($manifest.name) { [string]$manifest.name } else { '饼干TV' }
+$BundleId = if ($manifest.identifier) { [string]$manifest.identifier } else { 'com.example.binggantv' }
+$UrlSchemes = if ($manifest.urlSchemes) { @($manifest.urlSchemes) -join ',' } else { 'aptv,binggantv,kankan' }
+$fileExtensions = @()
+foreach ($association in @($manifest.fileAssociations)) {
+    if ($association -and $association.ext) { $fileExtensions += @($association.ext) }
+}
+$FileExtensions = if ($fileExtensions.Count -gt 0) { $fileExtensions -join ',' } else { 'm3u,m3u8,txt,mp4,m4v,mkv,mov,ts,flv,webm,avi' }
+
+# The build tags mirror `mygo build`, as package_macos.sh does on its fallback
+# path: mygo_nodownload takes the downloader out of a release binary and
+# mygo_noinspector drops the native UI inspector (a debug socket).
+$BuildTags = 'mygo_nodownload,mygo_noinspector'
+
+# cmd/go recognizes quotes at the start of an entire linker argument.
+function ConvertTo-GoLinkerArgument([string]$Argument) {
+    if ($Argument -notmatch '[ \t\r\n]') { return $Argument }
+    if (-not $Argument.Contains("'")) { return "'$Argument'" }
+    if (-not $Argument.Contains('"')) { return '"' + $Argument + '"' }
+    throw "Cannot quote MyGo linker argument: $Argument"
+}
+
+# Encode an argv element for the Windows native command line. Double backslashes
+# before a closing or literal quote, and escape any literal double quotes.
+function ConvertTo-WindowsCommandLineArgument([string]$Argument) {
+    $escaped = $Argument -replace '(\\+)\z', '$1$1' -replace '(\\*)"', '$1$1\"'
+    return '"' + $escaped + '"'
+}
+
+function New-GoBuildLdflags {
+    $flags = @('-s', '-w', '-H', 'windowsgui', '-X', 'github.com/egoist/mygo.production=1')
+    foreach ($assignment in @(
+            "packageName=$DisplayName",
+            "packageVersion=$Version",
+            "packageIdentifier=$BundleId",
+            "packageURLSchemes=$UrlSchemes",
+            "packageFileExtensions=$FileExtensions")) {
+        $flags += '-X'
+        $flags += ConvertTo-GoLinkerArgument "github.com/egoist/mygo.$assignment"
+    }
+    if ($env:MYGO_LDFLAGS) { $flags += $env:MYGO_LDFLAGS }
+    return $flags -join ' '
+}
+
+$Ldflags = New-GoBuildLdflags
 
 $numericVersion = ($Version -split '-')[0]
 if ($numericVersion -notmatch '^\d+(\.\d+){0,3}$') {
@@ -177,6 +231,9 @@ $BuildDir = Join-Path $Root "build\windows-$Arch"
 # never a loose copy of binggantv.exe that someone might ship by mistake.
 $StageDir = Join-Path $Root "build\package-windows-$Arch"
 $ExePath = Join-Path $BuildDir 'binggantv.exe'
+$GoBuildCommandLine = 'build -trimpath -tags {0} {1} -o {2} .' -f $BuildTags,
+    (ConvertTo-WindowsCommandLineArgument "-ldflags=$Ldflags"),
+    (ConvertTo-WindowsCommandLineArgument $ExePath)
 $WixDir = Join-Path $Root 'build\wix'
 $WxsPath = Join-Path $WixDir 'binggantv.wxs'
 $ZipPath = Join-Path $DistDir "binggantv-$Version-windows-$Arch.zip"
@@ -268,7 +325,7 @@ if ($hasLibmpv) {
 }
 
 if ($DryRun) {
-    Write-Host ("[dry-run] CGO_ENABLED=0 GOOS=windows GOARCH={0} go build -trimpath -ldflags=`"-s -w -H windowsgui`" -o {1} ." -f $Arch, $ExePath)
+    Write-Host "[dry-run] CGO_ENABLED=0 GOOS=windows GOARCH=$Arch go $GoBuildCommandLine"
     $stageExtras = @()
     if ($hasFFmpeg -or $hasFFprobe) { $stageExtras += 'bin\' }
     if ($hasLibmpv) { $stageExtras += 'libmpv-2.dll' }
@@ -302,13 +359,12 @@ $env:GOOS = 'windows'
 $env:GOARCH = $Arch
 try {
     Write-Step "Building $AppName for windows/$Arch"
-    Invoke-CommandStep 'go' @(
-        'build',
-        '-trimpath',
-        '-ldflags=-s -w -H windowsgui',
-        '-o', $ExePath,
-        '.'
-    )
+    # Pass the encoded command line directly so Windows PowerShell 5.1
+    # preserves the quotes cmd/go needs inside -ldflags.
+    $goProcess = Start-Process -FilePath 'go' -ArgumentList $GoBuildCommandLine -WorkingDirectory $Root -NoNewWindow -Wait -PassThru
+    if ($goProcess.ExitCode -ne 0) {
+        throw "go exited with code $($goProcess.ExitCode)"
+    }
 } finally {
     foreach ($key in $previousEnv.Keys) {
         if ($null -eq $previousEnv[$key]) {
@@ -491,25 +547,25 @@ __BUNDLED_GROUP__
         <RegistryKey Root="HKCU" Key="Software\Classes\.m3u">
           <RegistryValue Type="string" Value="binggantv.m3u" KeyPath="yes" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan.m3u">
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u">
           <RegistryValue Type="string" Value="IPTV Playlist" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan.m3u\DefaultIcon">
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u\DefaultIcon">
           <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan.m3u\shell\open\command">
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u\shell\open\command">
           <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\.m3u8">
           <RegistryValue Type="string" Value="binggantv.m3u8" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan.m3u8">
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u8">
           <RegistryValue Type="string" Value="IPTV Playlist" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan.m3u8\DefaultIcon">
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u8\DefaultIcon">
           <RegistryValue Type="string" Value="[INSTALLFOLDER]binggantv.exe,0" />
         </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan.m3u8\shell\open\command">
+        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv.m3u8\shell\open\command">
           <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
         </RegistryKey>
       </Component>

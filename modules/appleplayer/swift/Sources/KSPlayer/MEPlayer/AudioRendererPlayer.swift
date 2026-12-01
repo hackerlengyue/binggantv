@@ -90,6 +90,10 @@ public class AudioRendererPlayer: AudioOutput {
             }
             self.request()
         }
+        // play() runs on every resume. Registering a second observer without
+        // removing the first leaked one time observer per resume, and every
+        // later render tick was then delivered N times.
+        removePeriodicTimeObserver()
         periodicTimeObserver = synchronizer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.01), queue: .main) { [weak self] time in
             guard let self else {
                 return
@@ -101,10 +105,21 @@ public class AudioRendererPlayer: AudioOutput {
     public func pause() {
         synchronizer.rate = 0
         renderer.stopRequestingMediaData()
+        removePeriodicTimeObserver()
+    }
+
+    private func removePeriodicTimeObserver() {
         if let periodicTimeObserver {
             synchronizer.removeTimeObserver(periodicTimeObserver)
             self.periodicTimeObserver = nil
         }
+    }
+
+    deinit {
+        // The synchronizer delivers to a `[weak self]` block, but an observer
+        // left registered after deallocation still keeps its queue alive.
+        removePeriodicTimeObserver()
+        renderer.stopRequestingMediaData()
     }
 
     public func flush() {

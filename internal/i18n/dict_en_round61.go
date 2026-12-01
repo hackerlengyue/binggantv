@@ -77,4 +77,13 @@ var dictEnRound61 = map[string]string{
 	"，正在切换系统引擎重试...":                       ", switching to the system engine to retry...",
 	"当前引擎不支持画中画":                           "Picture-in-Picture is not supported by the current engine",
 	"饼干TV":                                 "Cookie TV",
+
+	// Round 70 BUG-176: Settings -> Network renders the detected stack label
+	// through tr() instead of netx.NetworkStatus.DisplayName's raw Chinese.
+	"检测中":            "Checking",
+	"仅 IPv4":         "IPv4 only",
+	"仅 IPv6":         "IPv6 only",
+	"IPv4 / IPv6 双栈": "IPv4 / IPv6 dual stack",
+	"网络不可用":          "Network unavailable",
+	"等待网络连接":         "Waiting for a network connection",
 }

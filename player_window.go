@@ -1617,14 +1617,18 @@ func (a *app) activePlayerAttached() bool {
 // can show frames.
 func (a *app) activePlayerReady() bool {
 	if a.hasNativePlayer() {
-		switch strings.ToLower(strings.TrimSpace(a.player.nativeSnap.State)) {
-		case "ready", "playing", "paused":
-			return true
-		}
-		return false
+		return nativeSnapshotReady(a.player.nativeSnap)
 	}
 	if a.hasCurrentAttachedVideo() {
 		return a.player.video.Ready()
+	}
+	return false
+}
+
+func nativeSnapshotReady(snap player.BackendSnapshot) bool {
+	switch strings.ToLower(strings.TrimSpace(snap.State)) {
+	case "ready", "playing", "paused":
+		return true
 	}
 	return false
 }
@@ -1834,12 +1838,14 @@ func (a *app) nativeAudioTrackID(idx int) int {
 }
 
 // nativeSubtitleTrackID maps the menu index of an embedded subtitle track to
-// the backend track id SelectSubtitleTrack expects.
+// the backend track id SelectSubtitleTrack expects. Callers must have a
+// non-empty native track list.
 func (a *app) nativeSubtitleTrackID(idx int) int {
-	if a.player.metrics != nil && idx >= 0 && idx < len(a.player.metrics.SubtitleTracks) {
-		return a.player.metrics.SubtitleTracks[idx].Index
+	tracks := a.player.nativeSnap.SubtitleTracks
+	if idx < 0 || idx >= len(tracks) {
+		idx = 0
 	}
-	return idx
+	return tracks[idx].ID
 }
 
 // playerAudioTrackLabel renders one audio track as the player menus show it.
@@ -3324,6 +3330,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	} else {
 		surf.Pause()
 	}
+	a.reapplyNativeSubtitleTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
 
 	switch {
 	case a.player.lookback != nil:
@@ -3418,7 +3425,24 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 			surf.SelectAudioTrack(id)
 		}
 	}
+	// The engine's own controls — the KSPlayer floating panel on macOS and
+	// AVKit's Picture-in-Picture transport in particular — pause and resume
+	// playback inside Swift and only report the new state through a snapshot.
+	// Without folding that into a.player.playing, the dock keeps showing the
+	// stale icon, togglePlayerPlayPause() flips the wrong way, live stall / EOF
+	// recovery (canRecover) and the 10 s progress checkpoint stop running, Now
+	// Playing lies and the display wake lock keeps the screen lit while the
+	// engine sits paused.
+	a.syncNativePlaybackIntent(surf, prev, snap)
 	a.player.loading = snap.State == "loading" || snap.State == "idle"
+	// A seek queued before the engine could decode (open-time resume, reconnect
+	// restart, DLNA position) is deferred by applyPlayerSeek and lands here, on
+	// the first snapshot the backend can honour it — "ready", "playing" or a
+	// paused-open "paused" all count, since activePlayerReady covers them.
+	// Applying it here is what keeps the load from restarting at 00:00.
+	if seek := a.player.pendingSeek; seek != nil && seek.needsApply && a.activePlayerReady() {
+		a.applyPlayerSeek(seek, a.effectivePlayerDuration())
+	}
 	if snap.State == "ready" || snap.State == "playing" {
 		a.player.autoNextHops = 0
 		if a.player.connectLatencyMs == 0 && !a.player.loadStartedAt.IsZero() {
@@ -3440,6 +3464,14 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 			}
 		}
 	}
+	// An embedded subtitle track cannot be selected until the engine decoded
+	// its first frame: Swift drops SelectSubtitleTrack behind isReadyToPlay, and
+	// ffprobe (which drives the automatic pick) frequently finishes first. The
+	// track list may also arrive a snapshot later than readiness, and an engine
+	// handover (KSPlayer → AVPlayer) rebuilds the backend on its default track.
+	// Re-apply the chosen embedded track on each of those transitions so a
+	// feature-length track is never silently lost.
+	a.reapplyNativeSubtitleTrack(surf, prev, snap)
 	ex := a.playerExtra()
 	noteNativeFirstFrame(ex, reqID, snap)
 	ex.nativeSpeedTracker.Sample(time.Now(), reqID, a.preferredNativeSpeedBytes(snap))
@@ -3474,6 +3506,74 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 		return
 	}
 	a.checkNativeLiveStall(reqID, snap, time.Now())
+}
+
+// syncNativePlaybackIntent folds a backend-reported transport change back into
+// a.player.playing. The macOS engines pause and resume from their own chrome
+// (KSPlayer's floating Picture-in-Picture panel, AVKit's PiP controls) inside
+// Swift, so the snapshot is the only evidence Go gets. Everything that keys off
+// the play intent — the dock icon, togglePlayerPlayPause(), canRecover in the
+// stall / EOF watchdogs, the 10 s progress checkpoint, Now Playing and the
+// display wake lock — would otherwise keep describing the pre-PiP state.
+//
+// Two cases must NOT be touched:
+//   - a load parked by system sleep (playerSleepProtected): wake owns that
+//     transport, and folding a sleep-induced pause into a.player.playing would
+//     tear down the wake reconnect contract;
+//   - an open that never played (AutoPlay: false), where the engine moves
+//     loading/idle → paused and no user intent changed.
+func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
+	if surf == nil || a.playerSleepProtected() || prev.State == snap.State {
+		return
+	}
+	switch snap.State {
+	case "paused":
+		// A mid-playback pause comes from the engine's own controls. On macOS
+		// those controls live in PiP, so an active PiP session qualifies even
+		// when the snapshot skipped straight past "playing" (floating panel
+		// shown while paused, then paused again after a short resume).
+		// The deferred syncDesktopPlaybackState publishes the paused Now
+		// Playing entry and drops the display wake lock.
+		if a.player.playing && (prev.State == "playing" || snap.PiPActive || prev.PiPActive) {
+			a.player.playing = false
+			a.saveActivePlaybackProgress()
+		}
+	case "playing":
+		if !a.player.playing && prev.State == "paused" {
+			a.player.playing = true
+			a.notePlayerInteraction()
+			a.claimMainPlayerAudio()
+		}
+	}
+}
+
+// reapplyNativeSubtitleTrack re-selects the user's embedded subtitle track when
+// the engine becomes able to honour the call. The automatic pick runs as soon as
+// ffprobe reports the track list, which usually beats the engine's first decoded
+// frame; Swift drops SelectSubtitleTrack behind isReadyToPlay, so the selection
+// was lost and no captions appeared. The same applies when the track list
+// arrives one snapshot after readiness and after an engine handover.
+func (a *app) reapplyNativeSubtitleTrack(surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
+	if surf == nil || a.cueTranslationEnabled() || !a.activePlayerReady() || len(snap.SubtitleTracks) == 0 {
+		return
+	}
+	// The Go overlay owns the captions in AI caption / bilingual mode and for a
+	// loaded sidecar file; selecting an engine track there would double them.
+	if a.player.subtitleMode != 1 || a.player.subCues != nil || a.player.subFromEmbedded {
+		return
+	}
+	becameReady := !nativeSnapshotReady(prev)
+	tracksArrived := len(prev.SubtitleTracks) == 0
+	engineHandover := !strings.EqualFold(strings.TrimSpace(prev.ActiveEngine), strings.TrimSpace(snap.ActiveEngine))
+	if !tracksArrived && !becameReady && !engineHandover {
+		return
+	}
+	// The menu index is an ordinal into the engine's own track list, so clamp it
+	// against the live snapshot and read the backend id straight off it. The
+	// snapshot is the only authority here: the probe's ffprobe stream index is
+	// not a backend track id, and mergeBackendMetrics has already folded the
+	// snapshot's own list (in this order) into a.player.metrics.
+	applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(a.player.subTrackIdx))
 }
 
 // checkNativeLiveStall runs the >12 s live-stall watchdog for one native
@@ -4240,7 +4340,9 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 	// translation that only the Go overlay can show.
 	if surf := a.activeNativeSurface(); surf != nil {
 		if !a.cueTranslationEnabled() {
-			applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(trackIdx))
+			if a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
+				applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(trackIdx))
+			}
 			return
 		}
 		applyLiveSubtitleTrack(surf, subtitleTrackOffID)
@@ -7112,8 +7214,20 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 	} else if surf := a.activeNativeSurface(); surf != nil {
 		seek.from = a.activePlayerPosition()
 		a.player.videoStartPos = seek.target
-		surf.Seek(seek.target.Seconds())
-		seek.needsApply = false
+		// A native engine silently drops a seek issued before it decoded its
+		// first frame: libmpv has no file loaded yet, and KSPlayer/AVPlayer
+		// guard select/seek on isReadyToPlay. Forwarding it anyway used to
+		// clear needsApply, so a resume or restart seek queued at open time was
+		// lost and playback started at 00:00 — while the pending seek kept
+		// currentPlayerPosition pinned, freezing the seekbar and the captions
+		// on a position the engine never reached. Keeping needsApply set defers
+		// the seek to the first ready snapshot (applyNativeSnapshot applies it
+		// there), and currentPlayerPosition keeps reporting the target in the
+		// meantime instead of the engine's stale playhead.
+		if a.activePlayerReady() {
+			surf.Seek(seek.target.Seconds())
+			seek.needsApply = false
+		}
 	}
 }
 

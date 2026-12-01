@@ -80,6 +80,11 @@ final class ApplePlayerView: NSView, Player {
     private var desiredVolume: Double = 1.0
     private var desiredMuted: Bool = false
     private var desiredRate: Double = 1.0
+    /// Whether playback should be running, independent of the transient engine
+    /// state. A deferred seek issued while the engine is still `"ready"`
+    /// (before the first frame) is a resume/restart, so the intent must outlive
+    /// `stateString`, which is momentarily neither "playing" nor "buffering".
+    private var desiredPlaying = false
     private var aspectMode: Int = 0
     private var audioDelayMs: Int = 0
     private var qualityEnhance: Bool = false
@@ -201,6 +206,7 @@ final class ApplePlayerView: NSView, Player {
         desiredVolume = max(0, min(1, req.volume))
         desiredMuted = req.muted
         desiredRate = req.rate > 0 ? req.rate : 1.0
+        desiredPlaying = req.autoPlay
         aspectMode = req.aspectMode
         audioDelayMs = req.audioDelayMs
         qualityEnhance = req.qualityEnhance
@@ -228,6 +234,7 @@ final class ApplePlayerView: NSView, Player {
 
     func play() {
         guard !closed, let layer = playerLayer else { return }
+        desiredPlaying = true
         startPolling()
         layer.play()
         applyPlaybackSettings()
@@ -239,6 +246,7 @@ final class ApplePlayerView: NSView, Player {
 
     func pause() {
         guard !closed, let layer = playerLayer else { return }
+        desiredPlaying = false
         layer.pause()
         stateString = "paused"
         emitSnapshot()
@@ -255,7 +263,10 @@ final class ApplePlayerView: NSView, Player {
     func seek(posSec: Double) {
         guard !closed, posSec.isFinite, let layer = playerLayer else { return }
         let target = max(0, posSec)
-        let shouldAutoPlay = (stateString == "playing" || stateString == "buffering")
+        // A seek issued while the engine sits in "ready" (a resume or restart
+        // requested before the first frame) must keep playing. Reading only the
+        // transient state auto-paused playback in exactly that window.
+        let shouldAutoPlay = desiredPlaying || stateString == "playing" || stateString == "buffering"
         layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self] _ in
             DispatchQueue.main.async {
                 self?.emitSnapshot()
@@ -383,6 +394,8 @@ final class ApplePlayerView: NSView, Player {
         player.contentMode = .scaleAspectFill
         let panel = PictureInPicturePanel(videoView: view, videoSize: size, screen: screen) { [weak self] in
             guard let self, let layer = self.playerLayer else { return }
+            // Route through play()/pause() so `desiredPlaying` follows what the
+            // user asked for from the PiP window too, not just the main HUD.
             if layer.player.isPlaying {
                 self.pause()
             } else {
@@ -928,6 +941,7 @@ final class ApplePlayerView: NSView, Player {
     }
 
     private func teardownLayer(resetState: Bool) {
+        desiredPlaying = false
         stopPolling()
         pipActiveCancellable?.cancel()
         pipActiveCancellable = nil
@@ -1143,7 +1157,11 @@ final class ApplePlayerView: NSView, Player {
                         codec = ff.codecName
                         if let desc = ff.audioDescriptor {
                             sr = Int(desc.sampleRate)
-                            ch = Int(desc.audioFormat.channelCount)
+                            // On macOS the output layout is always collapsed to
+                            // stereo, so `audioFormat.channelCount` reported 2ch
+                            // for every stream. Prefer the container's own count.
+                            let sourceChannels = ff.sourceChannelCount
+                            ch = sourceChannels > 0 ? sourceChannels : Int(desc.audioFormat.channelCount)
                             layout = channelLayoutLabel(channels: ch)
                         }
                     } else {
@@ -1450,14 +1468,21 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             applyPlaybackSettings()
         case .buffering:
             stateString = "buffering"
+            desiredPlaying = true
             bufferingProgress = Double(layer.bufferingProgress)
         case .bufferFinished:
             stateString = "playing"
+            // The engine is running again: keep the intent in sync even when
+            // playback was resumed by AVKit's own PiP controls rather than by
+            // our play().
+            desiredPlaying = true
             bufferingProgress = 100
         case .paused:
             stateString = "paused"
+            desiredPlaying = false
         case .playedToTheEnd:
             stateString = "ended"
+            desiredPlaying = false
         case .error:
             // player(layer:finish:) owns the failure snapshot: it carries the
             // described error and HTTP status. Emitting here would publish
@@ -1488,6 +1513,7 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
 
     func player(layer: KSPlayerLayer, finish error: Error?) {
         guard layer === playerLayer else { return }
+        desiredPlaying = false
         if let error {
             let described = describePlaybackError(error, player: layer.player)
             lastError = described.message

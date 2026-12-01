@@ -70,9 +70,13 @@ func baseOptions() []option {
 		// them would make most of the catalog unplayable.
 		{Name: "tls-verify", Value: "no"},
 		{Name: "sub-auto", Value: "no"},
-		// The Go overlay draws subtitles itself. Letting mpv also burn them
-		// into the software-rendered bitmap would stack a second copy under
-		// the overlay's, with different styling and timing.
+		// Start with mpv's own caption renderer off: the Go overlay draws
+		// sidecar and AI-translated captions, and burning a second copy into
+		// the software-rendered bitmap would stack two differently styled
+		// tracks. Embedded tracks are only re-enabled by
+		// SelectSubtitleTrack (see subtitleTrackOptions), which is exactly the
+		// path the owner of the picture — the Go overlay or mpv itself —
+		// chooses.
 		{Name: "sub-visibility", Value: "no"},
 	}
 }
@@ -99,6 +103,14 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "panscan", Value: secondsValue(asp.Panscan)},
 		{Name: "aid", Value: "auto"},
 		{Name: "sid", Value: "auto"},
+		// A new channel starts with mpv's own caption renderer hidden, even
+		// though mpv may auto-select an embedded track (sid=auto). Both the
+		// track choice and the visibility are properties that survive
+		// loadfile, so without this reset the previous channel's enabled
+		// subtitle would burn into the next channel's picture until Go
+		// re-selects a track. SelectSubtitleTrack turns visibility back on
+		// when an embedded track is really wanted.
+		{Name: "sub-visibility", Value: "no"},
 		{Name: "audio-delay", Value: secondsValue(audioDelaySeconds(req.AudioDelayMs))},
 		{Name: "volume", Value: strconv.FormatFloat(volumePercent(req.Volume), 'f', 1, 64)},
 		{Name: "mute", Value: yesNo(req.Muted)},
@@ -227,6 +239,21 @@ func trackSelectorValue(id int) string {
 		return "auto"
 	default:
 		return strconv.Itoa(id)
+	}
+}
+
+// subtitleTrackOptions is the property plan for one SelectSubtitleTrack call.
+// sid alone is not enough: baseOptions and mediaOptions both park mpv on
+// sub-visibility=no so the Go overlay can own sidecar and AI-translated
+// captions, and mpv keeps sid selected but unpainted while that is off. An
+// explicit track therefore has to switch the renderer on with the selection,
+// and turning subtitles off (a negative id: the Off menu entry or a sidecar
+// file replacing the embedded track) has to switch it off again, or the
+// previously selected track would keep burning in.
+func subtitleTrackOptions(trackID int) []option {
+	return []option{
+		{Name: "sid", Value: trackSelectorValue(trackID)},
+		{Name: "sub-visibility", Value: yesNo(trackID >= 0)},
 	}
 }
 

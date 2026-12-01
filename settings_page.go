@@ -472,6 +472,35 @@ func (a *app) asrDeleteRunning() bool {
 	return a.settingsJobRunning("asrDelete")
 }
 
+// applyDeletedASRModelSelection clears the saved ASR model when the deleted catalog
+// entry was the active one (BUG-172). The async delete publishes its result through
+// job.complete, which runs outside settingsWindowView's prevSettings diff, so the
+// side effects that diff normally performs - translator resync, live subtitle session
+// restart, settings persistence and the Player/Split repaint - must be repeated here.
+// Without them the deleted model stayed selected in kv_settings, kept its stale
+// translator config and left a live ASR session capturing with a model file that no
+// longer exists.
+func (a *app) applyDeletedASRModelSelection(dispName string) {
+	if a == nil || a.settings.asrModelName != dispName {
+		return
+	}
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	a.settings.asrModelName = "未选择"
+	// The per-language ASR model changes the translation source language.
+	a.syncSubtitleTranslator()
+	// Mirror the asrModelName branch of the settings diff: a running live subtitle
+	// pipeline must re-arm against the newly selected (here: no) model.
+	if a.player.sessionActive && (a.player.subSession != nil || a.player.subtitleMode >= 2) {
+		a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
+	}
+	if err := a.persistUIState(); err != nil {
+		a.setNoticeFor(winScopeSettings, tr("保存设置失败：")+err.Error(), true)
+	}
+	// The cleared model also changes what the Player subtitle menu and the Split
+	// window's subtitle drawer read, so repaint all three windows.
+	a.invalidateWindowScope(winScopeSettings | winScopePlayer | winScopeSplit)
+}
+
 // deleteASRModelAsync removes a downloaded local ASR model without blocking the UI
 // thread (BUG-038). DeleteASRModel walks the model directory and deletes hundreds of
 // megabytes of files, which used to run inside the confirm dialog's click frame. The
@@ -488,6 +517,8 @@ func (a *app) deleteASRModelAsync(mdl subtitle.ASRModelSpec, dispName string) {
 			a.asrDownloadMsg = tr("删除失败：") + err.Error()
 			a.setNotice(tr("删除 ASR 模型失败：")+err.Error(), true)
 		} else {
+			// The synchronous path runs inside settingsWindowView, so the prevSettings
+			// diff below performs the translator, session and persistence side effects.
 			if a.settings.asrModelName == dispName {
 				a.settings.asrModelName = "未选择"
 			}
@@ -518,9 +549,7 @@ func (a *app) deleteASRModelAsync(mdl subtitle.ASRModelSpec, dispName string) {
 				a.setNotice(failed+err.Error(), true)
 				return
 			}
-			if a.settings.asrModelName == dispName {
-				a.settings.asrModelName = "未选择"
-			}
+			a.applyDeletedASRModelSelection(dispName)
 			// A revision bump reaches every open Settings probe cache, so the catalog
 			// re-scans without waiting out settingsProbeTTL (Agy #2 P0-7).
 			asrCatalogRev.Add(1)
@@ -4010,7 +4039,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 
 	lobeSettingsGroup(c.Key("fs-net"), tr("网络"), func() {
 		lobeSettingsRow(c, tr("当前网络类型"), tr("检测当前设备的 IPv4 / IPv6 网络连通环境"), false, func() {
-			lobeTag(c, a.netStatus.DisplayName(), display.TagInfo, display.TagFilled)
+			lobeTag(c, tr(a.netStatus.DisplayName()), display.TagInfo, display.TagFilled)
 			if action.Button(c.Key("set-net-recheck"), tr("重新检测"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
@@ -4638,7 +4667,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 				ui.Text(c, tr("跨平台原生桌面 IPTV 播放器")).FontSize(12.5).TextColor(tk.TextSecondary)
 			})
 			ui.Row(c).Wrap().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Margin(2, 0, 0, 0).Children(func() {
-				lobeTag(c, "v0.1.0", display.TagInfo, display.TagFilled)
+				lobeTag(c, "v0.1.1", display.TagInfo, display.TagFilled)
 			})
 		})
 	})
@@ -4670,7 +4699,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 					ffmpegState = "available"
 				}
 				diag := fmt.Sprintf(
-					"饼干TV (Cookie TV / binggantv) v0.1.0\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
+					"饼干TV (Cookie TV / binggantv) v0.1.1\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
 					runtime.GOOS, runtime.GOARCH, runtime.Version(),
 					aboutEngineLabel(), a.settings.defaultPlayer,
 					ffmpegState, a.settings.language, a.settings.appearance,
@@ -4731,7 +4760,7 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 				})
 				layout.ScrollArea(c.Key("updatelog-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Gap(8).Padding(0, 2, 4, 2).Children(func() {
-						ui.Text(c, tr("饼干TV")+" 0.1.0").FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
+						ui.Text(c, tr("饼干TV")+" 0.1.1").FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
 						for _, line := range []string{
 							"• 全新原生桌面界面，支持 13 种语言",
 							"• AI 实时字幕：语音识别、翻译与标点恢复",

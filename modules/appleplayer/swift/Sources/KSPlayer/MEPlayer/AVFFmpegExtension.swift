@@ -449,6 +449,7 @@ extension AVBufferSrcParameters: Equatable {
 
 extension AVChannelLayout: Equatable {
     public static func == (lhs: AVChannelLayout, rhs: AVChannelLayout) -> Bool {
+        guard lhs.hasUsableChannelMap, rhs.hasUsableChannelMap else { return false }
         var lhs = lhs
         var rhs = rhs
         return av_channel_layout_compare(&lhs, &rhs) == 0
@@ -457,7 +458,44 @@ extension AVChannelLayout: Equatable {
 
 extension AVChannelLayout: CustomStringConvertible {
     static let defaultValue = AVChannelLayout(order: AV_CHANNEL_ORDER_NATIVE, nb_channels: 2, u: AVChannelLayout.__Unnamed_union_u(mask: swift_AV_CH_LAYOUT_STEREO), opaque: nil)
+
+    private var hasUsableChannelMap: Bool {
+        order != AV_CHANNEL_ORDER_CUSTOM || (nb_channels > 0 && u.map != nil)
+    }
+
+    /// ownedCopy deep-copies `self` into a layout the caller owns.
+    ///
+    /// Copying an `AVChannelLayout` by assignment is forbidden by libavutil: the
+    /// `u` union holds a heap-allocated `AVChannelCustom *map` when the order is
+    /// `AV_CHANNEL_ORDER_CUSTOM`, so a struct copy aliases memory that
+    /// `av_channel_layout_uninit` (or the `AVFrame` owning it) frees. Every
+    /// stored/returned copy must come from here instead of `self`.
+    func ownedCopy() -> AVChannelLayout {
+        guard hasUsableChannelMap else { return AVChannelLayout() }
+        var source = self
+        var copy = AVChannelLayout()
+        // av_channel_layout_copy uninitialises dst first and only allocates for
+        // CUSTOM; dispose of dst if the copy fails.
+        guard av_channel_layout_copy(&copy, &source) >= 0 else {
+            av_channel_layout_uninit(&copy)
+            return AVChannelLayout()
+        }
+        return copy
+    }
+
+    /// The number of channels, never negative. `nb_channels` comes from the
+    /// bitstream, and a negative value used to trap `UInt32(_:)` /
+    /// `AVAudioChannelCount(_:)` downstream.
+    var safeChannelCount: Int {
+        max(0, Int(nb_channels))
+    }
+
     var layoutTag: AudioChannelLayoutTag? {
+        // For AMBISONIC, the mask only describes the extra non-diegetic channels.
+        guard order == AV_CHANNEL_ORDER_NATIVE else {
+            KSLog("[audio] can not find AudioChannelLayoutTag FFmepg channelLayout: \(self) order: \(order) is not a mask layout")
+            return nil
+        }
         KSLog("[audio] FFmepg AVChannelLayout: \(self) order: \(order) mask: \(u.mask)")
         let tag = layoutMapTuple.first { _, mask in
             u.mask == mask
@@ -471,6 +509,10 @@ extension AVChannelLayout: CustomStringConvertible {
     }
 
     public var description: String {
+        // FFmpeg's describe helper walks the map for CUSTOM layouts.
+        guard hasUsableChannelMap else {
+            return "custom(\(nb_channels) channels, invalid map)"
+        }
         var channelLayout = self
         var str = [Int8](repeating: 0, count: 64)
         _ = av_channel_layout_describe(&channelLayout, &str, str.count)

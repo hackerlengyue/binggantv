@@ -17,12 +17,13 @@ class MEFilter {
     let timebase: Timebase
     private let isAudio: Bool
     private let options: KSOptions
+    /// `params.ch_layout` is an owned deep copy, released by
+    /// `uninitParams()`; struct-assigning an AVChannelLayout aliases its
+    /// CUSTOM map and either double-frees it or reads freed memory.
     private var params = AVBufferSrcParameters()
     private let nominalFrameRate: Float
     deinit {
-        graph?.pointee.opaque = nil
-        avfilter_graph_free(&graph)
-        av_buffer_unref(&params.hw_frames_ctx)
+        flush()
     }
 
     public init(timebase: Timebase, isAudio: Bool, nominalFrameRate: Float, options: KSOptions) {
@@ -30,6 +31,14 @@ class MEFilter {
         self.timebase = timebase
         self.isAudio = isAudio
         self.nominalFrameRate = nominalFrameRate
+    }
+
+    /// Releases the owned channel layout and every other reference held in
+    /// `params`. `params` is reset to a zeroed struct afterwards, so a second
+    /// call is a no-op rather than a double free.
+    private func uninitParams(_ parameters: inout AVBufferSrcParameters) {
+        av_buffer_unref(&parameters.hw_frames_ctx)
+        av_channel_layout_uninit(&parameters.ch_layout)
     }
 
     private func setup(filters: String, params: inout AVBufferSrcParameters) -> Bool {
@@ -58,7 +67,8 @@ class MEFilter {
         let buffer = avfilter_get_by_name(isAudio ? "abuffer" : "buffer")
         bufferSrcContext = avfilter_graph_alloc_filter(graph, buffer, "in")
         guard bufferSrcContext != nil else { return false }
-        av_buffersrc_parameters_set(bufferSrcContext, &params)
+        ret = av_buffersrc_parameters_set(bufferSrcContext, &params)
+        guard ret >= 0 else { return false }
         ret = avfilter_init_str(bufferSrcContext, nil)
         guard ret >= 0 else { return false }
         ret = avfilter_link(bufferSrcContext, 0, inputs.pointee.filter_ctx, UInt32(inputs.pointee.pad_idx))
@@ -120,7 +130,7 @@ class MEFilter {
         avfilter_graph_free(&graph)
         bufferSrcContext = nil
         bufferSinkContext = nil
-        av_buffer_unref(&params.hw_frames_ctx)
+        uninitParams(&params)
         params = AVBufferSrcParameters()
         filters = nil
     }
@@ -146,25 +156,20 @@ class MEFilter {
         // "unknown" rational, instead.
         newParams.frame_rate = nominalFrameRate > 0 ? av_d2q(Double(nominalFrameRate), 100_000) : AVRational(num: 0, den: 1)
         newParams.sample_rate = inputFrame.pointee.sample_rate
+        // Borrow the layout for the comparison and copy only before storing it.
         newParams.ch_layout = inputFrame.pointee.ch_layout
         if self.params != newParams || self.filters != filters {
+            newParams.ch_layout = inputFrame.pointee.ch_layout.ownedCopy()
             if let ctx = inputFrame.pointee.hw_frames_ctx {
                 newParams.hw_frames_ctx = av_buffer_ref(ctx)
             }
             if !setup(filters: filters, params: &newParams) {
-                av_buffer_unref(&newParams.hw_frames_ctx)
-                // The old graph was freed by setup(): forget its description so
-                // a later identical frame cannot skip setup and feed a
-                // half-built graph.
-                av_buffer_unref(&self.params.hw_frames_ctx)
-                self.params = AVBufferSrcParameters()
-                self.filters = nil
-                bufferSrcContext = nil
-                bufferSinkContext = nil
+                uninitParams(&newParams)
+                flush()
                 completionHandler(inputFrame, nil)
                 return
             }
-            av_buffer_unref(&self.params.hw_frames_ctx)
+            uninitParams(&self.params)
             self.params = newParams
             self.filters = filters
         }

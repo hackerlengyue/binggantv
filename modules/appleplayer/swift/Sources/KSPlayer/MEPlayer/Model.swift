@@ -245,6 +245,14 @@ public final class AudioFrame: MEFrame {
     public var size: Int32 = 0
     public var data: [UnsafeMutablePointer<UInt8>?]
     public var numberOfSamples: UInt32 = 0
+
+    func timestamp(afterReading samples: UInt32) -> Int64? {
+        guard numberOfSamples > 0, samples <= numberOfSamples else { return nil }
+        // The quotient fits in Int64 because samples <= numberOfSamples.
+        let scaled = duration.multipliedFullWidth(by: Int64(samples))
+        let offset = Int64(numberOfSamples).dividingFullWidth(scaled).quotient
+        return addClamped(timestamp, offset)
+    }
     public init(dataSize: Int, audioFormat: AVAudioFormat) {
         self.audioFormat = audioFormat
         sampleRate = audioFormat.sampleRate

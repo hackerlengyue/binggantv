@@ -76,15 +76,20 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 	// show hairline bars on every side. When the frame and the canvas agree
 	// within NativeFrameAspectPaddingTolerance, Cover crops the padding away
 	// (matching the macOS surface); otherwise the regular Contain framing stays.
-	if aspectIdx == 0 {
-		winW, winH := c.Size()
-		frameW, frameH := bmp.Size()
-		if player.NativeFrameAspectMatchesCanvas(float64(winW), float64(winH), float64(frameW), float64(frameH)) {
-			ui.Image(c.Key(key), bmp).Fill().Fit(ui.Cover)
-			return
-		}
-	}
-	ui.Image(c.Key(key), bmp).Fill().Fit(nativeAspectFit(aspectIdx))
+	//
+	// The canvas is the tile this surface was asked to paint, not the window:
+	// in split-screen a 16:9 window holds ~4:3 tiles, and comparing against the
+	// window size made every tile look like a padded frame, so Cover cropped
+	// 20-25% of the picture away.
+	ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
+		Draw(func(p *ui.Painter, tile ui.Rect) {
+			frameW, frameH := bmp.Size()
+			fit := nativeAspectFit(aspectIdx)
+			if nativeAspectMatchesTile(tile.W, tile.H, frameW, frameH) {
+				fit = ui.Cover
+			}
+			p.Image(bmp, tile, fit)
+		})
 }
 
 // CanPiP implements nativePlayerSurface: libmpv paints into a Go bitmap, which

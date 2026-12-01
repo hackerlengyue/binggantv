@@ -166,6 +166,14 @@ const (
 // adapters on macOS, Linux and Windows (matched case-insensitively).
 var primaryLANPrefixes = []string{"en", "eth", "wlan", "wi-fi", "wl"}
 
+// primaryLANNames lists interface name fragments used by physical LAN adapters
+// whose name does not start with a Latin prefix: a localized Windows adapter is
+// named "以太网" (Simplified Chinese) or "イーサネット" (Japanese) rather than
+// "Ethernet", so only a containment check recognizes it. Every match is still
+// rejected when the same name classifies as virtual, which keeps Hyper-V's
+// "vEthernet (...)" switches out of the primary rank.
+var primaryLANNames = []string{"ethernet", "以太网", "イーサネット"}
+
 // virtualLANPrefixes lists interface name prefixes used by VPN tunnels,
 // VM/container bridges and other adapters whose addresses are typically not
 // reachable from other devices on the household LAN.
@@ -174,15 +182,23 @@ var virtualLANPrefixes = []string{
 	"utun", "tun", "tap", "wg", "tailscale", "awdl", "llw",
 }
 
+// virtualLANNames lists name fragments that mark a virtual adapter even when a
+// vendor prefix or suffix precedes them. A Windows Hyper-V / WSL switch is named
+// "vEthernet (WSL)" or "vEthernet (Default Switch)", both of which contain a
+// primary LAN name and must not be preferred over the physical adapter.
+var virtualLANNames = []string{"hyper-v", "vethernet", "wsl", "zerotier", "hamachi", "radmin"}
+
 // selectLocalLANIPv4 picks the best IPv4 address to advertise on the LAN and
 // returns "127.0.0.1" when no candidate qualifies.
 //
 // Candidates on down, loopback or point-to-point interfaces are rejected
 // outright, as are addresses that are not unicast IPv4 (IPv6, IPv4 loopback,
 // link-local 169.254/16, multicast, unspecified and broadcast). Physical LAN
-// adapters with multicast and an RFC 1918 address win, followed by other
-// non-virtual private addresses, non-virtual public addresses, then virtual
-// addresses. Equal ranks keep the earliest candidate, i.e. the
+// adapters — including localized Windows names such as "以太网" — with multicast
+// and an RFC 1918 address win, followed by other non-virtual private addresses,
+// non-virtual public addresses, then virtual addresses. Virtual switches
+// (Hyper-V/WSL "vEthernet (...)", VPN and container bridges) never take the
+// physical rank. Equal ranks keep the earliest candidate, i.e. the
 // operating system's interface order.
 func selectLocalLANIPv4(candidates []lanCandidate) string {
 	best := ""
@@ -232,8 +248,12 @@ func lanCandidateIPv4(candidate lanCandidate) (netip.Addr, bool) {
 
 // lanCandidateRank maps a valid candidate to its preference rank.
 func lanCandidateRank(candidate lanCandidate, addr netip.Addr) int {
-	primary := hasAnyPrefix(candidate.Interface, primaryLANPrefixes)
-	virtual := hasAnyPrefix(candidate.Interface, virtualLANPrefixes)
+	virtual := hasAnyPrefix(candidate.Interface, virtualLANPrefixes) ||
+		hasAnySubstring(candidate.Interface, virtualLANNames)
+	// A virtual adapter never ranks as physical: Hyper-V's "vEthernet (WSL)"
+	// switch carries a primary LAN name inside it but is not the household NIC.
+	primary := !virtual && (hasAnyPrefix(candidate.Interface, primaryLANPrefixes) ||
+		hasAnySubstring(candidate.Interface, primaryLANNames))
 	multicast := candidate.Flags&net.FlagMulticast != 0
 	private := addr.IsPrivate()
 	switch {
@@ -258,6 +278,19 @@ func hasAnyPrefix(name string, prefixes []string) bool {
 	name = strings.ToLower(name)
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAnySubstring reports whether name contains one of the lowercase fragments,
+// ignoring case. It recognizes localized Windows adapter names such as "以太网"
+// and parenthesized virtual switches such as "vEthernet (WSL)".
+func hasAnySubstring(name string, fragments []string) bool {
+	name = strings.ToLower(name)
+	for _, fragment := range fragments {
+		if strings.Contains(name, fragment) {
 			return true
 		}
 	}

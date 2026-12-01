@@ -405,6 +405,9 @@ func TestNonFiniteSeekAndPausedSeek(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Open: %v", err)
 			}
+			// An immediate seek can land while the view still reports loading
+			// or ready. The request's autoplay intent must survive that window.
+			p.Seek(0.5)
 
 			waitFor(t, 8*time.Second, "playing state", func() bool {
 				s := p.Snapshot()

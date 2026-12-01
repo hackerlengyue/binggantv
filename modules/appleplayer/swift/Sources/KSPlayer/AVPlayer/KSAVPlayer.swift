@@ -784,9 +784,22 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         // 0 means "the container did not declare a rate": Go then keeps the
         // ffprobe rate instead of a fabricated 24 fps.
         nominalFrameRate = track.assetTrack?.nominalFrameRate ?? 0
-        bitRate = Int64(track.assetTrack?.estimatedDataRate ?? 0)
+        // `estimatedDataRate` is a Float that AVFoundation reports as infinity
+        // for an unbounded rendition, so it goes through the same clamp as
+        // every other engine-reported number.
+        bitRate = clampToInt64(Double(track.assetTrack?.estimatedDataRate ?? 0))
         if let transform = track.assetTrack?.preferredTransform {
-            rotation = Int16((atan2(transform.b, transform.a) * 180 / .pi).rounded())
+            // A degenerate preferredTransform (both b and a zero) makes
+            // atan2(0, 0) == 0, and AVFoundation reports non-finite values for a
+            // broken asset: `.rounded()` alone then trapped `Int16(_:)`.
+            let radians = atan2(Double(transform.b), Double(transform.a))
+            let degrees = radians * 180 / Double.pi
+            if degrees.isFinite {
+                let normalised = (Int(degrees.rounded()) % 360 + 360) % 360
+                rotation = Int16(clamping: normalised)
+            } else {
+                rotation = 0
+            }
         } else {
             rotation = 0
         }

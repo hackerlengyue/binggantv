@@ -40,6 +40,7 @@ public class ThumbnailController {
     }
 
     private func getPeeks(for url: URL, thumbWidth: Int32 = 240) throws -> [FFThumbnail] {
+        guard thumbWidth > 0, thumbnailCount > 0 else { return [] }
         let urlString: String
         if url.isFileURL {
             urlString = url.path
@@ -85,20 +86,31 @@ public class ThumbnailController {
         }
         let codecContext = try videoStream.pointee.codecpar.pointee.createContext(options: nil)
         defer {
-            avcodec_close(codecContext)
             var codecContext: UnsafeMutablePointer<AVCodecContext>? = codecContext
             avcodec_free_context(&codecContext)
         }
-        let thumbHeight = thumbWidth * codecContext.pointee.height / codecContext.pointee.width
+        let sourceWidth = codecContext.pointee.width
+        let sourceHeight = codecContext.pointee.height
+        guard let thumbHeight = Self.scaledHeight(width: thumbWidth, sourceWidth: sourceWidth, sourceHeight: sourceHeight) else { return thumbnails }
         let reScale = VideoSwresample(dstWidth: thumbWidth, dstHeight: thumbHeight, isDovi: false)
         defer { reScale.shutdown() }
 //        let duration = formatCtx.pointee.duration
         // 因为是针对视频流来进行seek。所以不能直接取formatCtx的duration
-        let duration = av_rescale_q(formatCtx.pointee.duration,
-                                    AVRational(num: 1, den: AV_TIME_BASE), videoStream.pointee.time_base)
-        let interval = duration / Int64(thumbnailCount)
-        var packet = AVPacket()
-        let timeBase = Timebase(videoStream.pointee.time_base)
+        let streamTimeBase = videoStream.pointee.time_base
+        guard formatCtx.pointee.duration > 0, streamTimeBase.num > 0, streamTimeBase.den > 0 else { return thumbnails }
+        let duration = av_rescale_q(formatCtx.pointee.duration, AVRational(num: 1, den: AV_TIME_BASE), streamTimeBase)
+        guard duration > 0 else { return thumbnails }
+        let interval = max(1, duration / Int64(thumbnailCount))
+        // Heap-allocate the packet: `av_read_frame` and `av_packet_unref` are
+        // only ABI-compatible with a packet obtained from av_packet_alloc().
+        // A stack `AVPacket()` left `buf`/side-data ownership undefined.
+        guard let allocatedPacket = av_packet_alloc() else {
+            throw NSError(description: "can not av_packet_alloc")
+        }
+        var packet: UnsafeMutablePointer<AVPacket>? = allocatedPacket
+        defer { av_packet_free(&packet) }
+        let packetHandle = allocatedPacket
+        let timeBase = Timebase(streamTimeBase)
         var frame = av_frame_alloc()
         defer {
             av_frame_free(&frame)
@@ -106,18 +118,20 @@ public class ThumbnailController {
         guard let frame else {
             throw NSError(description: "can not av_frame_alloc")
         }
+        // An absent start_time (Int64.min) used to poison every seek target.
+        let streamStart = videoStream.pointee.start_time == Int64.min ? 0 : videoStream.pointee.start_time
         for i in 0 ..< thumbnailCount {
-            let seek_pos = interval * Int64(i) + videoStream.pointee.start_time
+            let seek_pos = addClamped(streamStart, multiplyClamped(interval, Int64(i)))
             avcodec_flush_buffers(codecContext)
             result = av_seek_frame(formatCtx, Int32(videoStreamIndex), seek_pos, AVSEEK_FLAG_BACKWARD)
             guard result == 0 else {
                 return thumbnails
             }
             avcodec_flush_buffers(codecContext)
-            while av_read_frame(formatCtx, &packet) >= 0 {
-                defer { av_packet_unref(&packet) }
-                if packet.stream_index == Int32(videoStreamIndex) {
-                    if avcodec_send_packet(codecContext, &packet) < 0 {
+            while av_read_frame(formatCtx, packetHandle) >= 0 {
+                defer { av_packet_unref(packetHandle) }
+                if packetHandle.pointee.stream_index == Int32(videoStreamIndex) {
+                    if avcodec_send_packet(codecContext, packetHandle) < 0 {
                         break
                     }
                     let ret = avcodec_receive_frame(codecContext, frame)
@@ -142,5 +156,11 @@ public class ThumbnailController {
             }
         }
         return thumbnails
+    }
+
+    static func scaledHeight(width: Int32, sourceWidth: Int32, sourceHeight: Int32) -> Int32? {
+        guard width > 0, sourceWidth > 0, sourceHeight > 0 else { return nil }
+        let height = Int64(width) * Int64(sourceHeight) / Int64(sourceWidth)
+        return Int32(exactly: max(1, height))
     }
 }
