@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -31,6 +32,24 @@ func BenchmarkSQLitePlaylist10K(b *testing.B) {
 	if err := s.SavePreparedConfig(p); err != nil {
 		b.Fatal(err)
 	}
+	b.Run("Zap", func(b *testing.B) {
+		if _, err := s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := s.db.Exec("PRAGMA wal_autocheckpoint=0"); err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; b.Loop(); i++ {
+			if err := s.UpdateConfigLastPlay(cfg.ID, channels[(i%2)*(len(channels)-1)]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		info, err := os.Stat(path + "-wal")
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportMetric(float64(info.Size()-32)/float64(b.N), "WAL-B/op")
+	})
 	b.Run("GetConfig", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {

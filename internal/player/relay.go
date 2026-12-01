@@ -3733,7 +3733,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 				http.Error(w, sanitizedRelayError(err), http.StatusBadGateway)
 				return
 			}
-			raw = append(sniffed, rest...)
+			raw = rest
+			if len(sniffed) > 0 {
+				raw = append(sniffed, rest...)
+			}
 			if len(raw) > maxPlaylistBytes {
 				http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 				return

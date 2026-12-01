@@ -502,6 +502,43 @@ func (ch Channel) EnsureEntryID(fallback string) {
 	}
 }
 
+// AssignPlaylistEntryIDs sets stable unique IDs on newly parsed, exclusively
+// owned channel maps. Reserve existing explicit IDs before filling gaps, as
+// NormalizeDefaults does for potentially shared configs.
+func AssignPlaylistEntryIDs(channels []Channel) {
+	used := make(map[string]bool, len(channels))
+	for _, ch := range channels {
+		if id := strings.TrimSpace(ch[KeyEntryID]); id != "" {
+			used[id] = false
+		}
+	}
+	next := make(map[string]int)
+	for _, ch := range channels {
+		if ch == nil {
+			continue
+		}
+		id := strings.TrimSpace(ch[KeyEntryID])
+		if id == "" || used[id] {
+			id = allocateEntryID(ch.EntryIdentitySeed(), next, used)
+		}
+		used[id] = true
+		ch[KeyEntryID] = id
+	}
+}
+
+func allocateEntryID(base string, next map[string]int, used map[string]bool) string {
+	if _, reserved := used[base]; !reserved {
+		return base
+	}
+	for n := max(1, next[base]); ; n++ {
+		candidate := fmt.Sprintf("%s#%d", base, n)
+		if _, reserved := used[candidate]; !reserved {
+			next[base] = n + 1
+			return candidate
+		}
+	}
+}
+
 func newFreshEntryID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
@@ -882,24 +919,10 @@ func (c *Config) NormalizeDefaults() {
 			needsID = append(needsID, pendingEntryID{index: i, cloned: cloned})
 		}
 	}
-	nextSeq := make(map[string]int, len(needsID))
+	nextSeq := make(map[string]int)
 	for _, pending := range needsID {
 		ch := c.Channels[pending.index]
-		base := ch.EntryIdentitySeed()
-		n := nextSeq[base]
-		var candidate string
-		for {
-			if n == 0 {
-				candidate = base
-			} else {
-				candidate = fmt.Sprintf("%s#%d", base, n)
-			}
-			n++
-			if !usedIDs[candidate] {
-				break
-			}
-		}
-		nextSeq[base] = n
+		candidate := allocateEntryID(ch.EntryIdentitySeed(), nextSeq, usedIDs)
 		usedIDs[candidate] = true
 		if !pending.cloned {
 			ch = ch.Clone()

@@ -34,14 +34,14 @@ import (
 const configRevSeqKey = "__internal_config_rev_seq"
 
 // storeSchemaVersion is the PRAGMA user_version this build writes after its startup
-// migrations complete. Version 3 marks a database whose configs table has every column
-// (including the last_play_json and category_map_json playback/derived caches), whose lookup
+// migrations complete. Version 4 separates playback state and marks a database whose configs table has every column
+// (including the category_map_json derived cache), whose lookup
 // indexes exist, whose favorite and recently-played keys were canonicalized, and whose config
 // revision sequence was seeded, so a later Open can skip those passes entirely instead of
 // rescanning every favorite row and the configs table on each launch.
 // Bump it whenever init gains a migration, and make the new migration run for every stored
 // version below the new value.
-const storeSchemaVersion = 3
+const storeSchemaVersion = 4
 
 // Store persists configurations, favorites, and settings in pure-Go SQLite.
 type Store struct {
@@ -309,7 +309,6 @@ CREATE TABLE IF NOT EXISTS configs (
 	category_list_json TEXT NOT NULL DEFAULT '[]',
 	ban_category_list_json TEXT NOT NULL DEFAULT '[]',
 	category_map_json TEXT NOT NULL DEFAULT '',
-	last_play_json TEXT NOT NULL DEFAULT '',
 	selected_category TEXT NOT NULL DEFAULT '',
 	channel_count INTEGER NOT NULL DEFAULT 0,
 	seq INTEGER NOT NULL DEFAULT 0,
@@ -329,6 +328,13 @@ CREATE TABLE IF NOT EXISTS configs (
 	updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS config_last_play (
+	config_id TEXT PRIMARY KEY,
+	last_play_json TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS delete_config_last_play AFTER DELETE ON configs BEGIN
+	DELETE FROM config_last_play WHERE config_id = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS favorites (
 	key TEXT PRIMARY KEY,
 	channel_json TEXT NOT NULL,
@@ -473,7 +479,7 @@ func ensureConfigColumns(tx *sql.Tx) error {
 		{"category_list_json", `ALTER TABLE configs ADD COLUMN category_list_json TEXT NOT NULL DEFAULT '[]'`},
 		{"ban_category_list_json", `ALTER TABLE configs ADD COLUMN ban_category_list_json TEXT NOT NULL DEFAULT '[]'`},
 		{"category_map_json", `ALTER TABLE configs ADD COLUMN category_map_json TEXT NOT NULL DEFAULT ''`},
-		{"last_play_json", `ALTER TABLE configs ADD COLUMN last_play_json TEXT NOT NULL DEFAULT ''`},
+
 		{"selected_category", `ALTER TABLE configs ADD COLUMN selected_category TEXT NOT NULL DEFAULT ''`},
 		{"channel_count", `ALTER TABLE configs ADD COLUMN channel_count INTEGER NOT NULL DEFAULT 0`},
 		{"seq", `ALTER TABLE configs ADD COLUMN seq INTEGER NOT NULL DEFAULT 0`},
@@ -497,6 +503,16 @@ func ensureConfigColumns(tx *sql.Tx) error {
 		if _, err := tx.Exec(m.ddl); err != nil {
 			return fmt.Errorf("add configs.%s column: %w", m.name, err)
 		}
+	}
+	if existing["last_play_json"] {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO config_last_play SELECT id,last_play_json FROM configs;
+			ALTER TABLE configs DROP COLUMN last_play_json`); err != nil {
+			return fmt.Errorf("migrate config playback state: %w", err)
+		}
+	}
+	// Empty legacy configs also need a row so a later refresh preserves a cleared last play.
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO config_last_play SELECT id,'' FROM configs`); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1080,7 +1096,7 @@ func (s *Store) UpdateConfigLastPlay(configID string, ch model.Channel) error {
 		return errors.New("empty config id")
 	}
 	data := mustMarshalJSON(ch, "{}")
-	res, err := s.db.Exec(`UPDATE configs SET last_play_json = ? WHERE id = ?`, data, id)
+	res, err := s.db.Exec(`UPDATE config_last_play SET last_play_json = ? WHERE config_id = ?`, data, id)
 	if err != nil {
 		return fmt.Errorf("update config last play %s: %w", id, err)
 	}
@@ -1353,24 +1369,26 @@ func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) er
 			return fmt.Errorf("read config %s revision: %w", cfg.ID, err)
 		}
 	}
-	// last_play_json is written on INSERT but deliberately not on the ON CONFLICT update path:
-	// playback state belongs to UpdateConfigLastPlay, and a long-running source refresh that
-	// prepared its save from an older snapshot must not roll back the last played channel.
-	const qPreserveSelected = `
+	return writeConfigRow(ex, p, updateSelected, insertRev, false)
+}
+
+func writeConfigRow(ex sqlExecer, p *PreparedConfigSave, updateSelected bool, revision int64, restore bool) error {
+	cfg := p.Config
+	const upsertConfig = `
 INSERT INTO configs (
 	id, title, config_type, remote_url, username, password, epg_url,
 	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
+	proxy_id, category_map_json, selected, rev, created_at, updated_at
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?,
 	?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?, ?
+	?, ?, ?, ?, ?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	title=excluded.title,
 	config_type=excluded.config_type,
@@ -1401,80 +1419,35 @@ INSERT INTO configs (
 	exp_date=excluded.exp_date,
 	merge_source_ids_json=excluded.merge_source_ids_json,
 	proxy_id=excluded.proxy_id,
-	rev=configs.rev + 1,
+	selected=CASE WHEN ? THEN excluded.selected ELSE configs.selected END,
+	rev=CASE WHEN ? THEN excluded.rev ELSE configs.rev + 1 END,
 	updated_at=excluded.updated_at
 RETURNING rev;
 `
-	const qUpdateSelected = `
-INSERT INTO configs (
-	id, title, config_type, remote_url, username, password, epg_url,
-	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
-	channels_json, category_list_json, ban_category_list_json, selected_category,
-	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
-	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-) VALUES (
-	?, ?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?,
-	?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?, ?
-) ON CONFLICT(id) DO UPDATE SET
-	title=excluded.title,
-	config_type=excluded.config_type,
-	remote_url=excluded.remote_url,
-	username=excluded.username,
-	password=excluded.password,
-	epg_url=excluded.epg_url,
-	url_tvgs_json=excluded.url_tvgs_json,
-	catchup=excluded.catchup,
-	catchup_source=excluded.catchup_source,
-	headers_json=excluded.headers_json,
-	meta_data_json=excluded.meta_data_json,
-	extra_info=excluded.extra_info,
-	channels_json=excluded.channels_json,
-	category_list_json=excluded.category_list_json,
-	ban_category_list_json=excluded.ban_category_list_json,
-	category_map_json=excluded.category_map_json,
-	selected_category=excluded.selected_category,
-	channel_count=excluded.channel_count,
-	seq=excluded.seq,
-	refresh_interval=excluded.refresh_interval,
-	auto_refresh=excluded.auto_refresh,
-	auto_refresh_preview=excluded.auto_refresh_preview,
-	no_preview=excluded.no_preview,
-	hide_delay=excluded.hide_delay,
-	archive=excluded.archive,
-	invalid=excluded.invalid,
-	exp_date=excluded.exp_date,
-	merge_source_ids_json=excluded.merge_source_ids_json,
-	proxy_id=excluded.proxy_id,
-	selected=excluded.selected,
-	rev=configs.rev + 1,
-	updated_at=excluded.updated_at
-RETURNING rev;
-`
-	q := qPreserveSelected
-	if updateSelected {
-		q = qUpdateSelected
-	}
 	var newRev int64
-	err = ex.QueryRow(q,
+	err := ex.QueryRow(upsertConfig,
 		cfg.ID, cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
 		p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
 		p.channelsJSON, p.catsJSON, p.banCatsJSON, cfg.SelectedCategory,
 		cfg.ChannelCount, cfg.Seq, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
 		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
-		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, p.lastPlayJSON, p.categoryMapJSON,
-		boolToInt(cfg.Selected), insertRev,
-		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(),
+		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, p.categoryMapJSON,
+		boolToInt(cfg.Selected), revision,
+		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(), updateSelected, restore,
 	).Scan(&newRev)
 	if err != nil {
 		return fmt.Errorf("save config %s: %w", cfg.ID, err)
 	}
-	if err := bumpConfigRevSeqTx(ex, newRev); err != nil {
+	// Only an explicit restore replaces existing playback state. A prepared source
+	// refresh can carry a snapshot older than the most recent channel switch.
+	if _, err := ex.Exec(`INSERT INTO config_last_play VALUES (?,?) ON CONFLICT(config_id)
+		DO UPDATE SET last_play_json=excluded.last_play_json WHERE ?`, cfg.ID, p.lastPlayJSON, restore); err != nil {
 		return err
+	}
+	if !restore {
+		if err := bumpConfigRevSeqTx(ex, newRev); err != nil {
+			return err
+		}
 	}
 	cfg.Rev = newRev
 	return nil
@@ -1489,8 +1462,8 @@ SELECT
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-FROM configs
+	proxy_id, COALESCE(lp.last_play_json,''), category_map_json, selected, rev, created_at, updated_at
+FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
 WHERE TRIM(id) <> ''
 ORDER BY seq ASC, created_at ASC;
 `
@@ -1524,8 +1497,8 @@ SELECT
 	category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-FROM configs
+	proxy_id, COALESCE(lp.last_play_json,''), category_map_json, selected, rev, created_at, updated_at
+FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
 WHERE TRIM(id) <> ''
 ORDER BY seq ASC, created_at ASC;
 `
@@ -1555,8 +1528,8 @@ SELECT
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-FROM configs WHERE id = ?;
+	proxy_id, COALESCE(lp.last_play_json,''), category_map_json, selected, rev, created_at, updated_at
+FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id WHERE id = ?;
 `
 	row := s.db.QueryRow(q, id)
 	cfg, err := scanConfig(row)
@@ -1575,18 +1548,27 @@ func (s *Store) DeleteConfig(id string) error {
 // DeleteConfigAndReconcile atomically deletes a config and reconciles persisted selection
 // in a single transaction, returning the resulting active config ID (or "" if none usable).
 func (s *Store) DeleteConfigAndReconcile(id string) (string, error) {
+	return s.DeleteConfigsAndReconcile([]string{id})
+}
+
+// DeleteConfigsAndReconcile applies the selection fallback once, after the entire batch.
+func (s *Store) DeleteConfigsAndReconcile(ids []string) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
 
-	var wasSelected int
-	_ = tx.QueryRow(`SELECT selected FROM configs WHERE id = ?`, id).Scan(&wasSelected)
-	if _, err := tx.Exec(`DELETE FROM configs WHERE id = ?`, id); err != nil {
-		return "", err
+	deletedSelected := false
+	for _, id := range ids {
+		var selected int
+		err := tx.QueryRow(`DELETE FROM configs WHERE id=? RETURNING selected`, id).Scan(&selected)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		deletedSelected = deletedSelected || selected != 0
 	}
-	activeID, err := reconcileSelectionTx(tx, wasSelected != 0)
+	activeID, err := reconcileSelectionTx(tx, deletedSelected)
 	if err != nil {
 		return "", err
 	}
@@ -2318,12 +2300,12 @@ type rowScanner interface {
 // it directly. That removes the []byte(channelsJSON) copy and most of the per-string heap
 // allocations of a multi-megabyte channel list.
 func scanConfig(r rowScanner) (*model.Config, error) {
-	return scanConfigRow(r, false)
+	return scanConfigRow(r, nil)
 }
 
 // A backup must surface damaged columns. Interactive reads can still display
 // the usable parts of a config saved by an older release.
-func scanConfigRow(r rowScanner, forBackup bool) (*model.Config, error) {
+func scanConfigRow(r rowScanner, rawForBackup *[]byte) (*model.Config, error) {
 	var cfg model.Config
 	var cfgType string
 	var urlTvgsJSON, headersJSON, metaJSON, catsJSON, banCatsJSON, mergeIDsJSON string
@@ -2344,7 +2326,10 @@ func scanConfigRow(r rowScanner, forBackup bool) (*model.Config, error) {
 		return nil, err
 	}
 	cfg.Type = model.ConfigType(cfgType)
-	if len(bytes.TrimSpace(channelsRaw)) != 0 {
+	forBackup := rawForBackup != nil
+	if forBackup {
+		*rawForBackup = channelsRaw
+	} else if len(bytes.TrimSpace(channelsRaw)) != 0 {
 		if uErr := json.UnmarshalNoCopy(channelsRaw, &cfg.Channels); uErr != nil {
 			return nil, fmt.Errorf("decode config %s channels_json: %w", cfg.ID, uErr)
 		}

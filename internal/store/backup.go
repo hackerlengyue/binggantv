@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	stdjson "encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -211,10 +212,6 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	}
 	defer tx.Rollback()
 
-	configs, err := listConfigsQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export configs: %w", err)
-	}
 	favorites, err := listFavoritesQuery(tx)
 	if err != nil {
 		return nil, fmt.Errorf("export favorites: %w", err)
@@ -248,15 +245,10 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("export browser bookmarks: %w", err)
 	}
-	if err := tx.Rollback(); err != nil {
-		return nil, fmt.Errorf("close backup export snapshot: %w", err)
-	}
-
 	payload := BackupPayload{
 		Version:            currentBackupVersion,
 		ExportedAt:         time.Now().UTC(),
 		Settings:           settings,
-		Configs:            configs,
 		Favorites:          favorites,
 		UserProxies:        proxies,
 		FusionCalibrations: calibrations,
@@ -264,11 +256,24 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 		PlaybackProgress:   playbackProgress,
 		BrowserBookmarks:   bookmarks,
 	}
-	data, err = json.MarshalIndent(payload.forJSON(), "", "  ")
+	// The config section is emitted directly from the snapshot, one row at a time.
+	var buf bytes.Buffer
+	var rawSize int64
+	if err := tx.QueryRow(`SELECT coalesce(sum(octet_length(channels_json)),0) FROM configs`).Scan(&rawSize); err != nil {
+		return nil, err
+	}
+	buf.Grow(int(min(rawSize*2, MaxBackupBytes)))
+	configs := jsonv2.MarshalToFunc(func(enc *jsontext.Encoder, _ []*model.Config) error {
+		return writeBackupConfigs(tx, enc)
+	})
+	err = jsonv2.MarshalWrite(&buf, payload.forJSON(), stdjson.DefaultOptionsV1(), jsontext.WithIndent("  "), jsonv2.WithMarshalers(configs))
 	if err != nil {
 		return nil, fmt.Errorf("marshal backup payload: %w", err)
 	}
-	return data, nil
+	if err := tx.Rollback(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 type preparedFavorite struct {
@@ -643,7 +648,7 @@ func (p *preparedBackup) scrubDanglingProxyReferences(keep func(string) bool) {
 func scrubExistingBackupProxyReferences(tx *sql.Tx, keep func(string) bool, revSeq *int64) error {
 	const matchChannels = "(instr(channels_json, ?) > 0 OR instr(channels_json, ?) > 0)"
 	const matchLastPlay = "(instr(last_play_json, ?) > 0 OR instr(last_play_json, ?) > 0)"
-	ids, err := backupProxyCandidateKeys(tx, `SELECT id FROM configs AS c
+	ids, err := backupProxyCandidateKeys(tx, `SELECT id FROM configs AS c LEFT JOIN config_last_play lp ON lp.config_id=c.id
 		WHERE (proxy_id NOT IN ('', ?) AND NOT EXISTS (SELECT 1 FROM user_proxies WHERE id = c.proxy_id))
 		OR `+matchChannels+` OR `+matchLastPlay, directProxyChoice,
 		model.KeySourceProxyID, model.KeySubChannels, model.KeySourceProxyID, model.KeySubChannels)
@@ -652,7 +657,7 @@ func scrubExistingBackupProxyReferences(tx *sql.Tx, keep func(string) bool, revS
 	}
 	for _, id := range ids {
 		var proxyID, channelsJSON, lastPlayJSON string
-		if err := tx.QueryRow(`SELECT proxy_id, channels_json, last_play_json FROM configs WHERE id = ?`, id).
+		if err := tx.QueryRow(`SELECT proxy_id, channels_json, COALESCE(lp.last_play_json,'') FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id WHERE id = ?`, id).
 			Scan(&proxyID, &channelsJSON, &lastPlayJSON); err != nil {
 			return err
 		}
@@ -678,9 +683,14 @@ func scrubExistingBackupProxyReferences(tx *sql.Tx, keep func(string) bool, revS
 			return errors.New("config revision exhausted")
 		}
 		nextRev := *revSeq + 1
-		if _, err := tx.Exec(`UPDATE configs SET proxy_id = ?, channels_json = ?, last_play_json = ?, rev = ? WHERE id = ?`,
-			proxyID, channelsJSON, lastPlayJSON, nextRev, id); err != nil {
+		if _, err := tx.Exec(`UPDATE configs SET proxy_id = ?, channels_json = ?, rev = ? WHERE id = ?`,
+			proxyID, channelsJSON, nextRev, id); err != nil {
 			return err
+		}
+		if lastPlayChanged {
+			if _, err := tx.Exec(`UPDATE config_last_play SET last_play_json=? WHERE config_id=?`, lastPlayJSON, id); err != nil {
+				return err
+			}
 		}
 		*revSeq = nextRev
 	}
@@ -908,128 +918,7 @@ func reconcileBrowserBookmarksTx(tx *sql.Tx) error {
 }
 
 func execRestoreConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool, targetRev int64) error {
-	cfg := p.Config
-	const qPreserveSelected = `
-INSERT INTO configs (
-	id, title, config_type, remote_url, username, password, epg_url,
-	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
-	channels_json, category_list_json, ban_category_list_json, selected_category,
-	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
-	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-) VALUES (
-	?, ?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?,
-	?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?, ?
-) ON CONFLICT(id) DO UPDATE SET
-	title=excluded.title,
-	config_type=excluded.config_type,
-	remote_url=excluded.remote_url,
-	username=excluded.username,
-	password=excluded.password,
-	epg_url=excluded.epg_url,
-	url_tvgs_json=excluded.url_tvgs_json,
-	catchup=excluded.catchup,
-	catchup_source=excluded.catchup_source,
-	headers_json=excluded.headers_json,
-	meta_data_json=excluded.meta_data_json,
-	extra_info=excluded.extra_info,
-	channels_json=excluded.channels_json,
-	category_list_json=excluded.category_list_json,
-	ban_category_list_json=excluded.ban_category_list_json,
-	last_play_json=excluded.last_play_json,
-	category_map_json=excluded.category_map_json,
-	selected_category=excluded.selected_category,
-	channel_count=excluded.channel_count,
-	seq=excluded.seq,
-	refresh_interval=excluded.refresh_interval,
-	auto_refresh=excluded.auto_refresh,
-	auto_refresh_preview=excluded.auto_refresh_preview,
-	no_preview=excluded.no_preview,
-	hide_delay=excluded.hide_delay,
-	archive=excluded.archive,
-	invalid=excluded.invalid,
-	exp_date=excluded.exp_date,
-	merge_source_ids_json=excluded.merge_source_ids_json,
-	proxy_id=excluded.proxy_id,
-	rev=excluded.rev,
-	updated_at=excluded.updated_at
-RETURNING rev;
-`
-	const qUpdateSelected = `
-INSERT INTO configs (
-	id, title, config_type, remote_url, username, password, epg_url,
-	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
-	channels_json, category_list_json, ban_category_list_json, selected_category,
-	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
-	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-) VALUES (
-	?, ?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?,
-	?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?, ?
-) ON CONFLICT(id) DO UPDATE SET
-	title=excluded.title,
-	config_type=excluded.config_type,
-	remote_url=excluded.remote_url,
-	username=excluded.username,
-	password=excluded.password,
-	epg_url=excluded.epg_url,
-	url_tvgs_json=excluded.url_tvgs_json,
-	catchup=excluded.catchup,
-	catchup_source=excluded.catchup_source,
-	headers_json=excluded.headers_json,
-	meta_data_json=excluded.meta_data_json,
-	extra_info=excluded.extra_info,
-	channels_json=excluded.channels_json,
-	category_list_json=excluded.category_list_json,
-	ban_category_list_json=excluded.ban_category_list_json,
-	last_play_json=excluded.last_play_json,
-	category_map_json=excluded.category_map_json,
-	selected_category=excluded.selected_category,
-	channel_count=excluded.channel_count,
-	seq=excluded.seq,
-	refresh_interval=excluded.refresh_interval,
-	auto_refresh=excluded.auto_refresh,
-	auto_refresh_preview=excluded.auto_refresh_preview,
-	no_preview=excluded.no_preview,
-	hide_delay=excluded.hide_delay,
-	archive=excluded.archive,
-	invalid=excluded.invalid,
-	exp_date=excluded.exp_date,
-	merge_source_ids_json=excluded.merge_source_ids_json,
-	proxy_id=excluded.proxy_id,
-	selected=excluded.selected,
-	rev=excluded.rev,
-	updated_at=excluded.updated_at
-RETURNING rev;
-`
-	q := qPreserveSelected
-	if updateSelected {
-		q = qUpdateSelected
-	}
-	var newRev int64
-	err := ex.QueryRow(q,
-		cfg.ID, cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
-		p.urlTvgsJSON, cfg.Catchup, cfg.CatchupSource, p.headersJSON, p.metaJSON, cfg.ExtraInfo,
-		p.channelsJSON, p.catsJSON, p.banCatsJSON, cfg.SelectedCategory,
-		cfg.ChannelCount, cfg.Seq, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
-		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
-		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, p.lastPlayJSON, p.categoryMapJSON,
-		boolToInt(cfg.Selected), targetRev,
-		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(),
-	).Scan(&newRev)
-	if err != nil {
-		return fmt.Errorf("save config: %w", err)
-	}
-	cfg.Rev = newRev
-	return nil
+	return writeConfigRow(ex, p, updateSelected, targetRev, true)
 }
 
 func validateBackupJSON(raw []byte) error {
@@ -2464,7 +2353,7 @@ func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
 	return route, nil
 }
 
-func listConfigsQuery(q sqlQueryer) ([]*model.Config, error) {
+func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder) error {
 	const query = `
 SELECT
 	id, title, config_type, remote_url, username, password, epg_url,
@@ -2472,25 +2361,127 @@ SELECT
 	channels_json, category_list_json, ban_category_list_json, selected_category,
 	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, last_play_json, category_map_json, selected, rev, created_at, updated_at
-FROM configs
+	proxy_id, COALESCE(lp.last_play_json,''), category_map_json, selected, rev, created_at, updated_at
+FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
 ORDER BY seq ASC, created_at ASC, id ASC;
 `
 	rows, err := q.Query(query)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-
-	out := make([]*model.Config, 0)
-	for rows.Next() {
-		cfg, err := scanConfigRow(rows, true)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, cfg)
+	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
+		return err
 	}
-	return out, rows.Err()
+	for rows.Next() {
+		var raw []byte
+		cfg, err := scanConfigRow(rows, &raw)
+		if err != nil {
+			return err
+		}
+		if err := writeBackupConfig(enc, cfg, raw); err != nil {
+			return fmt.Errorf("export config %s: %w", cfg.ID, err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return enc.WriteToken(jsontext.EndArray)
+}
+
+// Stream each channel while checking the stored []map[string]string shape. Only
+// the small config metadata passes through a separate encoder.
+func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte) error {
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	count, err := writeStoredChannels(enc, raw)
+	if err != nil {
+		return err
+	}
+	if cfg.ChannelCount == 0 {
+		cfg.ChannelCount = count
+	}
+	meta, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(meta))
+	if _, err := dec.ReadToken(); err != nil {
+		return err
+	}
+	for dec.PeekKind() != jsontext.KindEndObject {
+		name, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		if err := enc.WriteToken(name); err != nil {
+			return err
+		}
+		value, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		if err := enc.WriteValue(value); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
+}
+
+// The enclosing config omits an empty channels field. A nonempty list
+// contains channel objects with string values (or historical null maps).
+func writeStoredChannels(enc *jsontext.Encoder, raw []byte) (int, error) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0, nil
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(raw))
+	token, err := dec.ReadToken()
+	if err != nil {
+		return 0, err
+	}
+	if token.Kind() != jsontext.KindBeginArray {
+		return 0, errors.New("expected channel array")
+	}
+	nonempty := dec.PeekKind() != jsontext.KindEndArray
+	if nonempty {
+		if err := enc.WriteToken(jsontext.String("channels")); err != nil {
+			return 0, err
+		}
+		if err := enc.WriteToken(jsontext.BeginArray); err != nil {
+			return 0, err
+		}
+	}
+	count := 0
+	for dec.StackDepth() > 0 {
+		depth := dec.StackDepth()
+		t, err := dec.ReadToken()
+		if err != nil {
+			return 0, err
+		}
+		if depth == 1 && t.Kind() != jsontext.KindEndArray {
+			if t.Kind() != jsontext.KindBeginObject && t.Kind() != jsontext.KindNull {
+				return 0, errors.New("expected channel object")
+			}
+			count++
+		}
+		if depth == 2 && t.Kind() != jsontext.KindEndObject && t.Kind() != jsontext.KindString {
+			if t.Kind() != jsontext.KindNull {
+				return 0, errors.New("expected channel string")
+			}
+			t = jsontext.String("") // decoding a JSON null into a Go string gives its zero value
+		}
+		if nonempty {
+			if err := enc.WriteToken(t); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != io.EOF {
+		return 0, errors.New("trailing channel data")
+	}
+	return count, nil
 }
 
 func listFavoritesQuery(q sqlQueryer) ([]model.Favorite, error) {

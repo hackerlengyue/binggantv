@@ -186,6 +186,7 @@ func loadMPV() (*mpvLib, error) {
 			return
 		}
 		bindOptionalLibFunc(&lib.waitEvent, handle, "mpv_wait_event")
+		bindOptionalLibFunc(&lib.observeProperty, handle, "mpv_observe_property")
 		bindOptionalLibFunc(&lib.commandRet, handle, "mpv_command_ret")
 		bindOptionalLibFunc(&lib.freeNodeContents, handle, "mpv_free_node_contents")
 		bindOptionalLibFunc(&lib.errorString, handle, "mpv_error_string")

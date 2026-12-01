@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -382,7 +383,7 @@ func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 	dicts := map[Lang]map[string]string{
 		LangEn:     dictEn,
 		LangZhHant: dictZhHant,
-		LangZhHK:   dictZhHK,
+		LangZhHK:   zhHKOverrides,
 		LangJa:     dictJa,
 		LangDe:     dictDe,
 		LangEs:     dictEs,
@@ -417,8 +418,13 @@ func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 	}
 
 	// zh-HK covers every zh-Hant phrase (with Hong Kong overrides).
-	if len(dictZhHK) < len(dictZhHant) {
-		t.Errorf("dictZhHK has %d keys, want at least %d", len(dictZhHK), len(dictZhHant))
+	for k, want := range dictZhHant {
+		if v, ok := zhHKOverrides[k]; ok {
+			want = v
+		}
+		if got := TForLang(LangZhHK, k); got != want {
+			t.Errorf("zh-HK %q = %q, want %q", k, got, want)
+		}
 	}
 
 	// Every core key must exist in English so non-English fallbacks are English.
@@ -741,7 +747,9 @@ func dictionaryForTest(lang Lang) map[string]string {
 	case LangZhHant:
 		return dictZhHant
 	case LangZhHK:
-		return dictZhHK
+		effective := maps.Clone(dictZhHant)
+		maps.Copy(effective, zhHKOverrides)
+		return effective
 	case LangJa:
 		return dictJa
 	case LangDe:

@@ -1595,19 +1595,19 @@ func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 	if rawURL == "" {
 		slot.loading = false
 		slot.errMsg = tr("播放地址为空")
-		releaseSplitSlotNativeSurface(slot)
+		a.releaseSplitSlotNativeSurface(slot)
 		return
 	}
 	if strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" {
 		slot.loading = false
 		slot.errMsg = tr("分屏暂不支持动态解析频道")
-		releaseSplitSlotNativeSurface(slot)
+		a.releaseSplitSlotNativeSurface(slot)
 		return
 	}
 	if splitSlotPlaybackFn != nil {
 		// The hook stands in for the real pipeline and may attach a relay-backed
 		// player, which a warm native surface would hide.
-		releaseSplitSlotNativeSurface(slot)
+		a.releaseSplitSlotNativeSurface(slot)
 		splitSlotPlaybackFn(a, idx, ch)
 		a.applySplitAudioFocus()
 		return
@@ -1621,7 +1621,7 @@ func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 	}
 	// The tile now takes the relay pipeline; a surface kept warm from its previous
 	// native stream cannot show the relay's picture, so close it first.
-	releaseSplitSlotNativeSurface(slot)
+	a.releaseSplitSlotNativeSurface(slot)
 	if a.relaySrv == nil || !a.hasDispatcher() {
 		slot.loading = false
 		slot.errMsg = tr("播放运行时未就绪")
@@ -1717,7 +1717,7 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 	if !a.splitSlotNativeEligible(slot, cfg, ch, rawURL) {
 		// The warm surface cannot play this relay-backed channel: close it so the
 		// relay's picture is what the tile renders.
-		releaseSplitSlotNativeSurface(slot)
+		a.releaseSplitSlotNativeSurface(slot)
 		return false
 	}
 	surf := slot.nativeSurf
@@ -1895,7 +1895,7 @@ func (a *app) handleSplitNativeSnapshotFailure(s *splitWindowState, idx int, sur
 			// A terminal engine error must not leave the dead surface
 			// rendering its frozen last frame over the error card (or
 			// holding its decoder): release it with the error.
-			releaseSplitSlotNativeSurface(slot)
+			a.releaseSplitSlotNativeSurface(slot)
 			a.syncDesktopDisplayAwake()
 		}
 		return
@@ -1903,7 +1903,7 @@ func (a *app) handleSplitNativeSnapshotFailure(s *splitWindowState, idx int, sur
 	// Mark the slot before restarting: startSlotPlayback consults the flag, so
 	// even a synchronous relay failure cannot reopen the native engine.
 	slot.nativeFallbackToRelay = true
-	releaseSplitSlotNativeSurface(slot)
+	a.releaseSplitSlotNativeSurface(slot)
 	a.startSlotPlayback(idx)
 }
 
@@ -1918,24 +1918,10 @@ func (a *app) splitNativeSnapshotError(snap player.BackendSnapshot) error {
 	return errors.New(msg)
 }
 
-// releaseSplitSlotNativeSurface detaches and closes one slot's in-process
-// surface. The update subscription closes first so no snapshot can land while
-// the engine stops; Stop followed by Close mirrors the single-player teardown.
-// The slot then holds no surface at all, which is what the closing paths need.
-func releaseSplitSlotNativeSurface(slot *splitSlot) {
-	if slot == nil {
-		return
+func (a *app) releaseSplitSlotNativeSurface(slot *splitSlot) {
+	if surf := detachSplitSlotNativeSurface(slot); surf != nil {
+		a.teardownSplitNativeSurfaces([]nativePlayerSurface{surf})
 	}
-	if slot.nativeUnsub != nil {
-		_ = slot.nativeUnsub.Close()
-		slot.nativeUnsub = nil
-	}
-	if slot.nativeSurf != nil {
-		slot.nativeSurf.Stop()
-		_ = slot.nativeSurf.Close()
-		slot.nativeSurf = nil
-	}
-	slot.nativeSnap = player.BackendSnapshot{}
 }
 
 // detachSplitSlotNativeSurface unsubscribes and detaches one slot's in-process
@@ -2050,7 +2036,7 @@ func (a *app) splitEnginePlan(triedAltEngine bool) bool {
 var errSplitLocalOrigin = errors.New(remoteLocalPlaybackError)
 
 func (a *app) refuseSplitLocalOrigin(slot *splitSlot) {
-	releaseSplitSlotNativeSurface(slot)
+	a.releaseSplitSlotNativeSurface(slot)
 	detachSplitSlotPlayback(slot)
 	slot.errMsg = i18n.T(a.settings.language, remoteLocalPlaybackError)
 }
@@ -2541,7 +2527,7 @@ func (a *app) stopSplitSlotResources(idx int) {
 	slot.startID = 0
 	slot.liveProgress = splitLiveProgress{}
 	slot.powerPaused = false
-	releaseSplitSlotNativeSurface(slot)
+	a.releaseSplitSlotNativeSurface(slot)
 	if slot.vp != nil {
 		slot.vp.Close()
 		slot.vp = nil

@@ -2513,37 +2513,56 @@ func customLogosDir() (string, error) {
 	return filepath.Join(base, "kankan", "logos"), nil
 }
 
-// applyCustomLogoFile validates path as a channel logo image, stores a copy as
-// <NormalizeLogoKey(channelName)>.png in the built-in logo folder and points chFormLogo at the
-// stored file, so the channel shows the logo at once. The copy is a decoded, downscaled PNG: a
-// huge, corrupt or non-image file is refused before the logo cache ever sees it, and a webp,
-// jpeg or non-PNG png becomes a PNG the logo resolver can decode.
-func (a *app) applyCustomLogoFile(path, channelName string) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return "", errors.New("未选择台标文件")
-	}
-	name := strings.TrimSpace(channelName)
-	if name == "" {
-		name = strings.TrimSpace(a.chFormName)
-	}
-	if name == "" {
-		return "", errors.New("请先填写频道名称，台标将按名称匹配")
-	}
+// prepareCustomLogo encodes the image on the picker worker. Staging on the
+// destination filesystem allows the still-current form to publish it atomically.
+func prepareCustomLogo(path, name string) (staged, dest string, cleanup func(), err error) {
 	dir, err := customLogosDir()
 	if err != nil {
-		return "", err
+		return
 	}
-	dest, err := preview.ImportChannelLogo(name, path, dir)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".import-")
 	if err != nil {
-		return "", err
+		return
 	}
-	a.chFormLogo = dest
+	cleanup = func() { _ = os.RemoveAll(tmp) }
+	staged, err = preview.ImportChannelLogo(name, path, tmp)
+	if err != nil {
+		cleanup()
+		return
+	}
+	dest = filepath.Join(dir, filepath.Base(staged))
+	return
+}
+
+func (a *app) publishCustomLogo(staged, dest string) error {
+	if err := os.Rename(staged, dest); err != nil {
+		return err
+	}
 	// The logo index and the per-name bitmap cache were built before the new file existed;
 	// results of decodes started against the old index must not paint over the reloaded one.
-	if a.logoResolver != nil {
-		a.logoResolver.Reload()
+	if resolver := a.logoResolver; resolver != nil {
+		if a.hasDispatcher() {
+			go func() {
+				resolver.Reload()
+				a.dispatch(func() {
+					if a.logoResolver == resolver {
+						a.clearImportedLogoCache()
+						a.invalidateOtherWindows()
+					}
+				})
+			}()
+		} else {
+			resolver.Reload()
+		}
 	}
+	a.clearImportedLogoCache()
+	return nil
+}
+
+func (a *app) clearImportedLogoCache() {
 	for _, bm := range a.logoBitmaps {
 		deleteLogoAdaptedBitmap(bm)
 	}
@@ -2551,7 +2570,6 @@ func (a *app) applyCustomLogoFile(path, channelName string) (string, error) {
 	extra := a.pagesExtra()
 	extra.logoLRU.reset()
 	extra.resetLogoDecodes()
-	return dest, nil
 }
 
 // channelLogoImportScope snapshots, on the UI thread, everything the asynchronous logo import
@@ -2634,7 +2652,15 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 	if len(paths) == 0 {
 		return
 	}
+	if scope.chName == "" {
+		a.dispatch(func() { a.setNotice(scope.noNameNotice, true) })
+		return
+	}
+	staged, dest, cleanup, applyErr := prepareCustomLogo(paths[0], scope.chName)
 	a.dispatch(func() {
+		if cleanup != nil {
+			defer cleanup()
+		}
 		// The picker blocks the window, not the app: the form may have been closed, reopened for
 		// another channel, or had its name edited while it was up. Only the exact form that
 		// started the import may take the logo, and the name captured then is the one it uses.
@@ -2642,11 +2668,9 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 			a.setNotice(scope.staleNotice, true)
 			return
 		}
-		if scope.chName == "" {
-			a.setNotice(scope.noNameNotice, true)
-			return
+		if applyErr == nil {
+			applyErr = a.publishCustomLogo(staged, dest)
 		}
-		dest, applyErr := a.applyCustomLogoFile(paths[0], scope.chName)
 		if applyErr != nil {
 			a.setNotice(scope.importErrPrefix+applyErr.Error(), true)
 			return
@@ -3454,10 +3478,10 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 	if len(listed) == 0 || len(from) == 0 || to < 0 || to > len(listed) {
 		return false
 	}
-	movedIDs := make([]string, 0, len(from))
+	movedIDs := make(map[string]bool, len(from))
 	for _, idx := range from {
 		if idx >= 0 && idx < len(listed) {
-			movedIDs = append(movedIDs, listed[idx].EntryID())
+			movedIDs[listed[idx].EntryID()] = true
 		}
 	}
 	if len(movedIDs) == 0 {
@@ -3477,27 +3501,21 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 	if cur == nil || !isConfigWritable(cur) {
 		return false
 	}
-	reloaded := false
-	invalidated := false
-	defer func() {
-		if reloaded && !invalidated {
-			a.invalidateOtherWindows()
-		}
-	}()
-	const maxAttempts = 4
-	for range maxAttempts {
-		cp := cloneConfig(cur)
+	moveListedChannels := func(cp *model.Config) bool {
 		fullFrom := make([]int, 0, len(movedIDs))
-		for _, id := range movedIDs {
-			if i := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == id }); i >= 0 {
+		anchorIdx := -1
+		for i, ch := range cp.Channels {
+			id := ch.EntryID()
+			if movedIDs[id] {
 				fullFrom = append(fullFrom, i)
+			}
+			if id == anchorID {
+				anchorIdx = i
 			}
 		}
 		if len(fullFrom) == 0 {
 			return false
 		}
-		slices.Sort(fullFrom)
-		anchorIdx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == anchorID })
 		if anchorIdx < 0 {
 			// If a concurrent change removed the visible drop anchor (even when dropping
 			// after the last visible item), abort cleanly rather than appending past hidden
@@ -3513,6 +3531,30 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return false
 		}
 		cp.Channels = next
+		return true
+	}
+	if a.store != nil && a.hasDispatcher() {
+		a.mutateStoredChannels(cfgID, func(cfg *model.Config) error {
+			if !moveListedChannels(cfg) {
+				return errChannelOrderUnchanged
+			}
+			return nil
+		}, func(*model.Config) {})
+		return true
+	}
+	reloaded := false
+	invalidated := false
+	defer func() {
+		if reloaded && !invalidated {
+			a.invalidateOtherWindows()
+		}
+	}()
+	const maxAttempts = 4
+	for range maxAttempts {
+		cp := shallowCloneConfig(cur)
+		if !moveListedChannels(cp) {
+			return false
+		}
 		cp.NormalizeDefaults()
 
 		if a.store == nil {
@@ -4211,6 +4253,61 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 		a.selectedFilter = ""
 	}
 	a.invalidateOtherWindows()
+}
+
+var errChannelOrderUnchanged = errors.New("unchanged channel order")
+
+// mutateStoredChannels reads a complete private row on the worker for each
+// CAS attempt. A newer committed revision always wins during publication.
+func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, done func(*model.Config)) {
+	a.runStoreMutation(func(st *store.Store) func() {
+		var cfg *model.Config
+		var err error
+		for range 4 {
+			cfg, err = st.GetConfig(id)
+			if err != nil {
+				break
+			}
+			if !isConfigWritable(cfg) {
+				err = errors.New("目标配置不可写")
+				break
+			}
+			cfg.NormalizeDefaults()
+			if err = mutate(cfg); err != nil {
+				break
+			}
+			var prep *store.PreparedConfigSave
+			prep, err = store.PrepareConfigSaveNormalized(cfg)
+			if err != nil {
+				break
+			}
+			cfg.Rev, err = st.SavePreparedConfigCAS(prep, cfg.Rev)
+			if !errors.Is(err, store.ErrConfigConflict) {
+				break
+			}
+		}
+		return func() {
+			if errors.Is(err, errChannelOrderUnchanged) {
+				return
+			}
+			if err != nil {
+				a.setNotice(err.Error(), true)
+				return
+			}
+			cur := a.findConfigByID(id)
+			if cur == nil {
+				return
+			}
+			if cur.Rev < cfg.Rev {
+				cfg.Selected, cfg.Seq = cur.Selected, cur.Seq
+				*cur = *cfg
+				a.markConfigChannelsLoaded(id)
+				a.bumpConfigRev(id)
+			}
+			done(cur)
+			a.invalidateOtherWindows()
+		}
+	})
 }
 
 // commitConfigMutationCAS applies mutate to a clone of cfg and persists the clone with a

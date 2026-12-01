@@ -70,6 +70,7 @@ public final class MEPlayerItem: @unchecked Sendable {
     private var videoAudioTracks = [CapacityProtocol]()
     private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
     private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
+    private var selectionGeneration: UInt64 = 0 // guarded by condition
     private var _assetTracks = [FFmpegAssetTrack]()
     var assetTracks: [FFmpegAssetTrack] { condition.withLock { _assetTracks } }
     private var assetTrackMap = [Int32: FFmpegAssetTrack]()
@@ -540,7 +541,10 @@ extension MEPlayerItem {
         let assetTracks: [FFmpegAssetTrack] = (0 ..< Int(formatCtx.pointee.nb_streams)).compactMap { i in
             if let coreStream = formatCtx.pointee.streams[i] {
                 coreStream.pointee.discard = AVDISCARD_ALL
-                if let assetTrack = FFmpegAssetTrack(stream: coreStream) {
+                if let assetTrack = FFmpegAssetTrack(stream: coreStream, selectionChanged: { [weak self] in
+                    guard let self else { return }
+                    self.condition.withLock { self.selectionGeneration &+= 1 }
+                }) {
                     if assetTrack.mediaType == .subtitle {
                         let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
                         assetTrack.subtitle = subtitle
@@ -686,6 +690,7 @@ extension MEPlayerItem {
         }
         guard !isClosed() else { return }
         tracksSnapshot().forEach { $0.decode() }
+        var appliedSelection: UInt64?
         while true {
             condition.lock()
             while state == .paused || (state == .seeking && seekFlushPending) {
@@ -694,12 +699,14 @@ extension MEPlayerItem {
             let currentState = state
             let seekToTime = seekTime
             let requestID = seekRequestID
+            let selection = selectionGeneration
             condition.unlock()
             guard currentState == .seeking || currentState == .reading else {
                 break
             }
-            for track in assetTrackMap.values {
-                track.applyStreamSelection()
+            if selection != appliedSelection {
+                for track in assetTrackMap.values { track.applyStreamSelection() }
+                appliedSelection = selection
             }
             if currentState == .seeking {
                 let clocks = readClocks()

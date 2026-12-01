@@ -243,6 +243,10 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 	}
+	if diagnostic := os.Getenv("KANKAN_SCAN_TEST_STDERR"); diagnostic != "" {
+		fmt.Fprintln(os.Stderr, diagnostic)
+		os.Exit(1)
+	}
 	fmt.Print(output)
 	os.Exit(0)
 }
@@ -308,7 +312,7 @@ func TestMediaProbe(t *testing.T) {
 		math.Abs(meta.FPS-30000.0/1001) > 0.0001 || meta.AudioLayout != "5.1" || meta.Latency <= 0 {
 		t.Fatalf("media probe = %+v, %v", meta, err)
 	}
-	base := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
+	base := []string{"-v", "warning", "-print_format", "json", "-show_entries", probeEntries}
 	wantHTTP := append(slices.Clone(base), "-user_agent", "ScanAgent", "-headers",
 		"Accept: */*\r\nAccept-Language: en-US\r\n", "-protocol_whitelist", probeProtocolWhitelist, "-i", "https://example.test/live")
 	if got := readArgs(); !slices.Equal(got, wantHTTP) {
@@ -675,6 +679,21 @@ func TestProbeHLSMarkerAtReadBoundary(t *testing.T) {
 		err := checkHTTPMedia(reader, "application/octet-stream")
 		if (err == nil) != tc.valid {
 			t.Errorf("split #EXTM3U%q classification = %v, want valid %v", tc.tail, err, tc.valid)
+		}
+	}
+}
+
+func TestProxyProbeRetryHTTPStatus(t *testing.T) {
+	binary := fakeFFprobe(t, "")
+	calls := recordProbeArgs(t)
+	for _, test := range []struct {
+		code  string
+		calls int
+	}{{"401", 1}, {"403", 1}, {"404", 1}, {"410", 1}, {"416", 2}} {
+		t.Setenv("KANKAN_SCAN_TEST_STDERR", "[http] HTTP error "+test.code+" response")
+		_, err := MediaProbe(t.Context(), binary, "http://example.test/playlist", "", nil, false)
+		if err == nil || len(calls()) != test.calls {
+			t.Fatalf("HTTP %s: want %d calls and a failure", test.code, test.calls)
 		}
 	}
 }

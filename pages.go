@@ -16,6 +16,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"
 	"github.com/lobehub/lobe-mygo/pkg/display"
+	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -146,9 +147,10 @@ type pagesExtraState struct {
 	favProj    pagesChannelProjection
 	favProjOK  bool
 
-	searchProj         pagesSearchProjection
-	searchMatchIndexes []int
-	configsProj        pagesConfigsProjection
+	searchProj    pagesSearchProjection
+	searchCancel  context.CancelFunc
+	searchCatalog []pagesSearchConfig
+	configsProj   pagesConfigsProjection
 
 	thumbLRU pagesBitmapLRU
 	logoLRU  pagesBitmapLRU
@@ -1058,6 +1060,10 @@ func (ch pagesLoweredChannel) matches(query string) bool {
 // globalSearchProjection returns the Aggregated Search page's per-config hits, rebuilt only when
 // a config changes, the query changes, or the 当前配置 / 所有配置 scope changes.
 func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
+	return a.searchProjection(q, false)
+}
+
+func (a *app) searchProjection(q string, async bool) *pagesSearchProjection {
 	extra := a.pagesExtra()
 	scopeCfg := ""
 	cfgs := a.configs
@@ -1073,7 +1079,7 @@ func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 	// scan before building (or reusing) the projection, or their channels silently contribute
 	// zero hits. A store-backed app hydrates off the UI thread; a headless one loads inline.
 	a.ensureSearchScopeChannels(cfgs)
-	catalog := extra.searchProj.configs
+	catalog := extra.searchCatalog
 	sameCatalog := len(catalog) == len(cfgs)
 	if sameCatalog {
 		for i, cfg := range cfgs {
@@ -1083,7 +1089,7 @@ func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 			}
 		}
 	}
-	if extra.searchProj.valid && sameCatalog && extra.searchProj.query == q && extra.searchProj.scopeCfg == scopeCfg {
+	if (extra.searchProj.valid || async && extra.searchCancel != nil) && sameCatalog && extra.searchProj.query == q && extra.searchProj.scopeCfg == scopeCfg {
 		return &extra.searchProj
 	}
 	if !sameCatalog {
@@ -1099,34 +1105,93 @@ func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 				archived: cfg.Archive, banned: slices.Clone(cfg.BanCategoryList),
 			}
 			if !cfg.Archive {
-				lowered := a.loweredChannelsForConfig(cfg)
-				banned := groupSet(snapshot.banned)
-				if len(banned) == 0 {
-					snapshot.items = slices.Clone(cfg.Channels)
-					snapshot.lowered = lowered
-				} else {
-					for i, ch := range cfg.Channels {
-						if !banned[ch.Group()] {
-							snapshot.items = append(snapshot.items, ch)
-							snapshot.lowered = append(snapshot.lowered, lowered[i])
-						}
-					}
-				}
+				// Published channel data is copy-on-write (see shallowCloneConfig).
+				snapshot.items = slices.Clip(cfg.Channels)
+
 			}
 			next[i] = snapshot
 		}
 		catalog = next
 	}
 
-	sp := pagesSearchProjection{valid: true, query: q, scopeCfg: scopeCfg, configs: catalog}
-	for _, snapshot := range catalog {
-		indexes := extra.searchMatchIndexes[:0]
+	extra.searchCatalog = catalog
+	if extra.searchCancel != nil {
+		extra.searchCancel()
+		extra.searchCancel = nil
+	}
+	if !async {
+		extra.searchProj = matchSearchCatalog(context.Background(), catalog, q, scopeCfg)
+		extra.searchCatalog = extra.searchProj.configs
+		return &extra.searchProj
+	}
+	ctx, cancel := context.WithCancel(a.baseContext())
+	extra.searchCancel = cancel
+	extra.searchProj = pagesSearchProjection{query: q, scopeCfg: scopeCfg}
+	go func() {
+		result := matchSearchCatalog(ctx, catalog, q, scopeCfg)
+		if ctx.Err() != nil {
+			return
+		}
+		a.dispatchSearchHydration(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			defer cancel()
+			extra.searchCancel = nil
+			// A config may have changed before a render has requested a new job.
+			current := a.configs
+			if scopeCfg != "" {
+				current = nil
+				if cfg := a.findConfigByID(scopeCfg); cfg != nil {
+					current = []*model.Config{cfg}
+				}
+			}
+			if len(current) != len(catalog) {
+				return
+			}
+			for i, cfg := range current {
+				if !catalog[i].matches(cfg, a.configRevs[cfg.ID]) {
+					return
+				}
+			}
+			extra.searchCatalog = result.configs
+			extra.searchProj = result
+		})
+	}()
+	return &extra.searchProj
+}
+
+func matchSearchCatalog(ctx context.Context, catalog []pagesSearchConfig, q, scopeCfg string) pagesSearchProjection {
+	var indexes []int
+	sp := pagesSearchProjection{valid: true, query: q, scopeCfg: scopeCfg, configs: slices.Clone(catalog)}
+	for group := range sp.configs {
+		snapshot := &sp.configs[group]
+		if len(snapshot.items) > 0 && snapshot.lowered == nil {
+			banned := groupSet(snapshot.banned)
+			items := make([]model.Channel, 0, len(snapshot.items))
+			lowered := make([]pagesLoweredChannel, 0, len(snapshot.items))
+			for i, ch := range snapshot.items {
+				if i%512 == 0 && ctx.Err() != nil {
+					return pagesSearchProjection{}
+				}
+				if len(banned) > 0 && banned[ch.Group()] {
+					continue
+				}
+				items = append(items, ch)
+				lowered = append(lowered, newPagesLoweredChannel(ch))
+			}
+			snapshot.items, snapshot.lowered = items, lowered
+		}
+		indexes = indexes[:0]
 		for i, item := range snapshot.lowered {
+			if i%512 == 0 && ctx.Err() != nil {
+				return pagesSearchProjection{}
+			}
 			if item.matches(q) {
 				indexes = append(indexes, i)
 			}
 		}
-		extra.searchMatchIndexes = indexes[:0]
+
 		if len(indexes) == 0 {
 			continue
 		}
@@ -1142,8 +1207,7 @@ func (a *app) globalSearchProjection(q string) *pagesSearchProjection {
 		sp.groups = append(sp.groups, pagesSearchGroup{cfg: snapshot.cfg, hits: hits})
 		sp.totalHits += len(hits)
 	}
-	extra.searchProj = sp
-	return &extra.searchProj
+	return sp
 }
 
 // ensureSearchScopeChannels hydrates every config the active 聚合搜索 scope scans: the
@@ -1901,6 +1965,24 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 					ids[id] = true
 				}
 				if target := a.findConfigByID(extra.batchDeleteCfgID); target != nil {
+					if a.store != nil && a.hasDispatcher() {
+						rev := a.batchSelectionRev
+						removed := 0
+						a.mutateStoredChannels(target.ID, func(cp *model.Config) error {
+							before := len(cp.Channels)
+							cp.Channels = slices.DeleteFunc(cp.Channels, func(ch model.Channel) bool { return ids[ch.EntryID()] })
+							removed = before - len(cp.Channels)
+							cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+							cp.NormalizeDefaults()
+							return nil
+						}, func(cfg *model.Config) {
+							if a.activeConfigID == cfg.ID && a.batchSelectionRev == rev {
+								a.clearBatchSelection()
+							}
+							a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
+						})
+						return
+					}
 					if err := a.batchDeleteChannelsFromConfig(target.ID, ids); err != nil {
 						a.setNotice(err.Error(), true)
 					} else {
@@ -3344,15 +3426,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 			tr("确认删除"),
 			func() {
 				idsToDelete := slices.Clone(a.configsBatchDeleteIDs)
-				for _, id := range idsToDelete {
-					if err := a.deleteConfig(id); err != nil {
-						continue
-					}
-					delete(a.configsEditSelected, id)
-				}
-				if len(a.configs) == 0 {
-					a.configsEditMode = false
-				}
+				a.deleteListedConfigs(idsToDelete)
 			})
 		if !a.configsBatchDeleteOpen {
 			a.configsBatchDeleteIDs = nil
@@ -3878,6 +3952,11 @@ func (a *app) renderSearchPage(c *ui.Context) {
 	}
 	q := extra.globalSearchQueryNorm
 	if q == "" {
+		if extra.searchCancel != nil {
+			extra.searchCancel()
+			extra.searchCancel = nil
+			extra.searchProj = pagesSearchProjection{}
+		}
 		a.renderEmptyCentered(c, func() {
 			ui.Icon(c, lucide.Search()).FontSize(34).TextColor(tk.TextQuaternary)
 			ui.Text(c, tr("请输入您想要搜索的频道名称")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
@@ -3886,14 +3965,16 @@ func (a *app) renderSearchPage(c *ui.Context) {
 		return
 	}
 
-	proj := a.globalSearchProjection(q)
+	proj := a.searchProjection(q, a.hasDispatcher())
 	// Configs this scope scans may still be loading their channels on a background reader. The
 	// page keeps working and shows what it already knows with a muted hint, so a cold start
 	// never reads as "no such channel" while the rest of the playlists are on their way.
 	hydrating := extra.searchHydratingCount()
 	if proj.totalHits == 0 {
 		a.renderEmptyCentered(c, func() {
-			if hydrating > 0 {
+			if !proj.valid {
+				feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
+			} else if hydrating > 0 {
 				a.renderSearchHydratingHint(c, tk, hydrating)
 			} else {
 				ui.Text(c, fmt.Sprintf(tr("未找到「%s」"), strings.TrimSpace(a.globalSearchQuery))).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
@@ -3902,34 +3983,143 @@ func (a *app) renderSearchPage(c *ui.Context) {
 		return
 	}
 
-	layout.ScrollArea(c.Key("search-results-scroll"), layout.ScrollAreaProps{}, func() {
-		ui.Column(c).FillWidth().Padding(16, 20, 24, 20).Gap(18).Children(func() {
-			ui.Text(c, fmt.Sprintf(tr("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
-				FontSize(12).TextColor(tk.TextDescription).SingleLine()
-			if hydrating > 0 {
-				a.renderSearchHydratingHint(c, tk, hydrating)
+	body := ui.Column(c.Key("search-results-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(16, 20, 0, 20).Gap(18)
+	state := ui.Local(body, "groups", func() ui.ListState { return ui.ListState{} })
+	body.Children(func() {
+		ui.Text(c, fmt.Sprintf(tr("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
+			FontSize(12).TextColor(tk.TextDescription).SingleLine()
+		if hydrating > 0 {
+			a.renderSearchHydratingHint(c, tk, hydrating)
+		}
+		ui.List(c.Key("groups"), state, len(proj.groups)).Grow(1).FillWidth().Gap(18).ItemKey(func(i int) any { return proj.groups[i].cfg.ID }).Rows(func(row ui.ListRow) {
+			g := proj.groups[row.Index]
+			cfg := g.cfg
+			hits := g.hits
+			showGroup := a.settings.showGroup && !cfg.HideGroup()
+			stripLimit := 20
+			if a.searchStripLimit != nil && a.searchStripLimit[cfg.ID] > stripLimit {
+				stripLimit = a.searchStripLimit[cfg.ID]
 			}
-			for _, g := range proj.groups {
-				cfg := g.cfg
-				hits := g.hits
-				showGroup := a.settings.showGroup && !cfg.HideGroup()
-				stripLimit := 20
-				if a.searchStripLimit != nil && a.searchStripLimit[cfg.ID] > stripLimit {
-					stripLimit = a.searchStripLimit[cfg.ID]
-				}
-				limit := min(len(hits), stripLimit)
-				remaining := len(hits) - limit
-				ui.Column(c.Key("sg-" + cfg.ID)).FillWidth().Gap(10).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Icon(c, configTypeIcon(cfg.Type)).FontSize(14).TextColor(tk.TextSecondary).Shrink(0)
-						ui.Text(c, cfg.DisplayTitle()).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-						ui.Text(c, fmt.Sprintf(tr("共 %d 个频道"), len(hits))).FontSize(12).TextColor(tk.TextDescription).SingleLine()
-						ui.Spacer(c)
-						if remaining > 0 {
-							if action.Button(c.Key("sg-expand-"+cfg.ID), fmt.Sprintf(tr("展开更多 (+%d)"), remaining), action.ButtonProps{
-								Variant: action.Text,
-								Size:    theme.Small,
-							}).Clicked() {
+			limit := min(len(hits), stripLimit)
+			remaining := len(hits) - limit
+			ui.Column(c.Key("sg-" + cfg.ID)).FillWidth().Gap(10).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Icon(c, configTypeIcon(cfg.Type)).FontSize(14).TextColor(tk.TextSecondary).Shrink(0)
+					ui.Text(c, cfg.DisplayTitle()).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+					ui.Text(c, fmt.Sprintf(tr("共 %d 个频道"), len(hits))).FontSize(12).TextColor(tk.TextDescription).SingleLine()
+					ui.Spacer(c)
+					if remaining > 0 {
+						if action.Button(c.Key("sg-expand-"+cfg.ID), fmt.Sprintf(tr("展开更多 (+%d)"), remaining), action.ButtonProps{
+							Variant: action.Text,
+							Size:    theme.Small,
+						}).Clicked() {
+							if a.searchStripLimit == nil {
+								a.searchStripLimit = make(map[string]int)
+							}
+							a.searchStripLimit[cfg.ID] = limit + 20
+						}
+					}
+				})
+
+				strip := ui.ScrollHorizontal(c.Key("sg-strip-" + cfg.ID)).FillWidth()
+				scroll := ui.Local(strip, "offset", func() ui.ScrollState { return ui.ScrollState{} })
+				strip.TrackScroll(scroll).Children(func() {
+					ui.Row(c).Gap(10).Padding(2, 0, 6, 0).Children(func() {
+						const pitch = 206
+						width := strip.Bounds().W
+						if width <= 0 {
+							width = c.Root().Bounds().W
+						}
+						first := min(limit, max(0, int(scroll.X/pitch)-1))
+						end := max(first, min(limit, int((scroll.X+width)/pitch)+3))
+						if first > 0 {
+							ui.Box(c.Key("before")).Width(float32(first*pitch - 10)).Shrink(0)
+						}
+						for i := first; i < end; i++ {
+							ch := hits[i]
+							eid := ch.EntryID()
+							isFav := a.isChannelFavorited(cfg, ch)
+							probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
+							card := ui.Column(c.Key("sr-" + cfg.ID + "-" + eid)).Width(196).Height(142).Gap(6).Shrink(0)
+							card.ContextMenu(func(m *ui.Menu) {
+								a.buildChannelMenu(m, cfg.ID, ch, hits, i, false)
+							})
+							card.Children(func() {
+								playBtn := ui.ButtonBase(c.Key("sr-play-" + cfg.ID + "-" + eid)).
+									FillWidth().Grow(1).Padding(0).Radius(10).Clip().
+									Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
+								switch {
+								case playBtn.Pressed():
+									playBtn.Border(1, tk.TextTertiary)
+								case playBtn.Hovered():
+									playBtn.Border(1, tk.Border)
+								default:
+									playBtn.Border(1, tk.BorderSecondary)
+								}
+								shownLogo := false
+								playBtn.Children(func() {
+									ui.Box(c).Fill().Children(func() {
+										shownLogo = a.renderChannelThumbnailKeyed(c, cfg, ch, probeKey)
+										switch {
+										case playBtn.Pressed():
+											ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.08))
+										case playBtn.Hovered():
+											ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.04))
+										}
+										a.renderCardTopRightBadgesKeyed(c, cfg, ch, probeKey)
+										if a.channelShowsIPv6Badge(ch) {
+											ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
+												Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+												ui.Text(c, "IPv6").FontSize(9.5).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+											})
+										}
+										if showGroup {
+											ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(92).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
+												Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+												ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+											})
+										}
+									})
+								})
+								if playBtn.Clicked() || playBtn.Shortcut(0, ui.KeyEnter) || playBtn.Shortcut(0, ui.KeySpace) {
+									a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
+								}
+								titleBtn := ui.ButtonBase(c.Key("sr-title-"+cfg.ID+"-"+eid)).
+									Row().FillWidth().Height(24).AlignItems(ui.Center).Justify(ui.Start).
+									Padding(0, 2).Gap(6).Shrink(0).Cursor(ui.CursorPointer)
+								titleBtn.Children(func() {
+									ui.Text(c, ch.Name()).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
+									if isFav {
+										ui.Icon(c, iconHeart).FontSize(11).TextColor(tk.Error).Shrink(0)
+									}
+									if !shownLogo {
+										a.renderChannelCardLogo(c, cfg, ch, tk)
+									}
+								})
+								if titleBtn.Clicked() || titleBtn.Shortcut(0, ui.KeyEnter) || titleBtn.Shortcut(0, ui.KeySpace) {
+									a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
+								}
+							})
+						}
+						if end < limit {
+							ui.Box(c.Key("after")).Width(float32((limit-end)*pitch - 10)).Shrink(0)
+						}
+						if remaining := len(hits) - limit; remaining > 0 {
+							moreBtn := ui.ButtonBase(c.Key("sr-more-page-"+cfg.ID)).
+								Column().Width(148).Height(142).Shrink(0).Center().Gap(6).Radius(tk.BorderRadius).
+								Background(tk.FillQuaternary).Border(1, tk.BorderSecondary).Cursor(ui.CursorPointer).
+								Label(fmt.Sprintf(tr("展开更多 (+%d)"), remaining))
+							switch {
+							case moreBtn.Pressed():
+								moreBtn.Background(tk.FillTertiary)
+							case moreBtn.Hovered():
+								moreBtn.Background(tk.FillSecondary)
+							}
+							moreBtn.Children(func() {
+								ui.Text(c, tr("展开更多")).FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
+								ui.Text(c, fmt.Sprintf(tr("剩余 %d 个频道"), remaining)).FontSize(11.5).TextColor(tk.TextDescription)
+							})
+							if moreBtn.Clicked() {
 								if a.searchStripLimit == nil {
 									a.searchStripLimit = make(map[string]int)
 								}
@@ -3937,103 +4127,10 @@ func (a *app) renderSearchPage(c *ui.Context) {
 							}
 						}
 					})
-
-					ui.ScrollHorizontal(c.Key("sg-strip-" + cfg.ID)).FillWidth().Children(func() {
-						ui.Row(c).Gap(10).Padding(2, 0, 6, 0).Children(func() {
-							for i := 0; i < limit; i++ {
-								ch := hits[i]
-								eid := ch.EntryID()
-								isFav := a.isChannelFavorited(cfg, ch)
-								probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
-								card := ui.Column(c.Key("sr-" + cfg.ID + "-" + eid)).Width(196).Height(142).Gap(6).Shrink(0)
-								card.ContextMenu(func(m *ui.Menu) {
-									a.buildChannelMenu(m, cfg.ID, ch, hits, i, false)
-								})
-								card.Children(func() {
-									playBtn := ui.ButtonBase(c.Key("sr-play-" + cfg.ID + "-" + eid)).
-										FillWidth().Grow(1).Padding(0).Radius(10).Clip().
-										Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
-									switch {
-									case playBtn.Pressed():
-										playBtn.Border(1, tk.TextTertiary)
-									case playBtn.Hovered():
-										playBtn.Border(1, tk.Border)
-									default:
-										playBtn.Border(1, tk.BorderSecondary)
-									}
-									shownLogo := false
-									playBtn.Children(func() {
-										ui.Box(c).Fill().Children(func() {
-											shownLogo = a.renderChannelThumbnailKeyed(c, cfg, ch, probeKey)
-											switch {
-											case playBtn.Pressed():
-												ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.08))
-											case playBtn.Hovered():
-												ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.04))
-											}
-											a.renderCardTopRightBadgesKeyed(c, cfg, ch, probeKey)
-											if a.channelShowsIPv6Badge(ch) {
-												ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
-													Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-													ui.Text(c, "IPv6").FontSize(9.5).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-												})
-											}
-											if showGroup {
-												ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(92).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
-													Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-													ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-												})
-											}
-										})
-									})
-									if playBtn.Clicked() || playBtn.Shortcut(0, ui.KeyEnter) || playBtn.Shortcut(0, ui.KeySpace) {
-										a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
-									}
-									titleBtn := ui.ButtonBase(c.Key("sr-title-"+cfg.ID+"-"+eid)).
-										Row().FillWidth().Height(24).AlignItems(ui.Center).Justify(ui.Start).
-										Padding(0, 2).Gap(6).Shrink(0).Cursor(ui.CursorPointer)
-									titleBtn.Children(func() {
-										ui.Text(c, ch.Name()).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
-										if isFav {
-											ui.Icon(c, iconHeart).FontSize(11).TextColor(tk.Error).Shrink(0)
-										}
-										if !shownLogo {
-											a.renderChannelCardLogo(c, cfg, ch, tk)
-										}
-									})
-									if titleBtn.Clicked() || titleBtn.Shortcut(0, ui.KeyEnter) || titleBtn.Shortcut(0, ui.KeySpace) {
-										a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
-									}
-								})
-							}
-							if remaining := len(hits) - limit; remaining > 0 {
-								moreBtn := ui.ButtonBase(c.Key("sr-more-page-"+cfg.ID)).
-									Column().Width(148).Height(142).Shrink(0).Center().Gap(6).Radius(tk.BorderRadius).
-									Background(tk.FillQuaternary).Border(1, tk.BorderSecondary).Cursor(ui.CursorPointer).
-									Label(fmt.Sprintf(tr("展开更多 (+%d)"), remaining))
-								switch {
-								case moreBtn.Pressed():
-									moreBtn.Background(tk.FillTertiary)
-								case moreBtn.Hovered():
-									moreBtn.Background(tk.FillSecondary)
-								}
-								moreBtn.Children(func() {
-									ui.Text(c, tr("展开更多")).FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
-									ui.Text(c, fmt.Sprintf(tr("剩余 %d 个频道"), remaining)).FontSize(11.5).TextColor(tk.TextDescription)
-								})
-								if moreBtn.Clicked() {
-									if a.searchStripLimit == nil {
-										a.searchStripLimit = make(map[string]int)
-									}
-									a.searchStripLimit[cfg.ID] = limit + 20
-								}
-							}
-						})
-					})
 				})
-			}
+			})
 		})
-	}).Grow(1).FillWidth()
+	})
 }
 
 // renderSearchHydratingHint shows the muted one-liner that says the current 聚合搜索 scope is

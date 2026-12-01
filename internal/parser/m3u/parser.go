@@ -671,7 +671,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	if len(res.Channels) == 0 {
 		return nil, &model.SourceError{Kind: model.ErrKindZeroChannels}
 	}
-	res.Categories = model.ExtractCategories(res.Channels)
+	finalizePlaylist(res)
 	return res, nil
 }
 
@@ -783,6 +783,11 @@ func buildM3UChannelMeta(
 	}
 
 	return ch
+}
+
+func finalizePlaylist(res *model.PlaylistResult) {
+	res.Categories = model.ExtractCategories(res.Channels)
+	model.AssignPlaylistEntryIDs(res.Channels)
 }
 
 func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.PlaylistResult, error) {
@@ -905,7 +910,7 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 	if len(res.Channels) == 0 {
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent}
 	}
-	res.Categories = model.ExtractCategories(res.Channels)
+	finalizePlaylist(res)
 	return res, nil
 }
 

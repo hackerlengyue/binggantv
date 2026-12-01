@@ -2814,15 +2814,31 @@ func (a *app) browserPlayStream(stream browser.SniffedStream) {
 }
 
 // browserWritableConfig returns a config the stream can be appended to: the active writable one,
-// else the first writable one, else a new blank config created and persisted.
-func (a *app) browserWritableConfig() (*model.Config, error) {
+// then the first visible writable config.
+func (a *app) browserWritableConfig() *model.Config {
 	if cfg := a.activeConfig(); cfg != nil && isConfigWritable(cfg) {
-		return cfg, nil
+		return cfg
 	}
 	for _, cfg := range a.configs {
 		if cfg != nil && !cfg.Archive && isConfigWritable(cfg) {
-			return cfg, nil
+			return cfg
 		}
+	}
+	return nil
+}
+
+func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	if !m3u.IsSupportedStreamURL(stream.URL) {
+		return errors.New(tr("该视频流地址无法作为频道播放"))
+	}
+	ch := a.browserChannelFromStream(stream)
+	if cfg := a.browserWritableConfig(); cfg != nil {
+		return a.addBrowserChannel(cfg, ch)
+	}
+	if a.browserCreatingConfig {
+		a.browserPendingAdds = append(a.browserPendingAdds, ch)
+		return nil
 	}
 	now := time.Now()
 	cfg := &model.Config{
@@ -2832,45 +2848,55 @@ func (a *app) browserWritableConfig() (*model.Config, error) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	cfg.NormalizeDefaults()
-	if a.store == nil {
-		a.setConfigs(append(a.configs, cfg))
-		return cfg, nil
+	if err := source.AddSingleChannel(cfg, ch); err != nil {
+		return err
 	}
+	cfg.NormalizeDefaults()
 	prep, err := store.PrepareConfigSaveNormalized(cfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := a.store.SavePreparedConfig(prep); err != nil {
-		return nil, err
+	if a.store != nil && !a.hasDispatcher() {
+		prep.AutoAssignSeq = true
+		if err := a.store.SavePreparedConfig(prep); err != nil {
+			return err
+		}
+		a.applyCommittedNewConfig(cfg, false)
+		a.setNotice(a.locText("已添加到配置「")+cfg.DisplayTitle()+"」", false)
+		return nil
 	}
-	saved, err := a.store.GetConfig(cfg.ID)
-	if err != nil {
-		return nil, err
-	}
-	saved.NormalizeDefaults()
-	a.setConfigs(append(a.configs, saved))
-	a.bumpConfigRev(saved.ID)
-	return saved, nil
+	a.browserCreatingConfig = true
+	a.commitPreparedNewConfigAsync(prep, func(saved *model.Config) {
+		pending := a.browserPendingAdds
+		a.browserCreatingConfig = false
+		a.browserPendingAdds = nil
+		a.setNotice(a.locText("已添加到配置「")+saved.DisplayTitle()+"」", false)
+		for _, ch := range pending {
+			if err := a.addBrowserChannel(saved, ch); err != nil {
+				a.setNotice(err.Error(), true)
+			}
+		}
+	}, func(err error) {
+		a.browserCreatingConfig = false
+		a.browserPendingAdds = nil
+		a.setNotice(err.Error(), true)
+	})
+	return nil
 }
 
-// browserAddStreamToConfig saves one sniffed stream into a writable config as a channel.
-func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	if !m3u.IsSupportedStreamURL(stream.URL) {
-		return errors.New(tr("该视频流地址无法作为频道播放"))
+func (a *app) addBrowserChannel(cfg *model.Config, ch model.Channel) error {
+	mutate := func(cp *model.Config) error { return source.AddSingleChannel(cp, ch) }
+	done := func(saved *model.Config) {
+		a.setNotice(a.locText("已添加到配置「")+saved.DisplayTitle()+"」", false)
 	}
-	cfg, err := a.browserWritableConfig()
-	if err != nil {
+	if a.store != nil && a.hasDispatcher() {
+		a.mutateStoredChannels(cfg.ID, mutate, done)
+		return nil
+	}
+	if err := a.commitConfigMutationCAS(cfg, mutate); err != nil {
 		return err
 	}
-	ch := a.browserChannelFromStream(stream)
-	if err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
-		return source.AddSingleChannel(cp, ch)
-	}); err != nil {
-		return err
-	}
-	a.setNotice(tr("已添加到配置「")+cfg.DisplayTitle()+"」", false)
+	done(cfg)
 	return nil
 }
 
@@ -3843,20 +3869,18 @@ func (a *app) renderBrowserBookmarksDrawer(c *ui.Context, st *browserWindowState
 		ui.Text(c, fmt.Sprintf(tr("已收藏 %d / 100"), len(bookmarks))).
 			FontSize(11).TextColor(tk.TextDescription).Padding(0, 14, 8, 14)
 		layout.Divider(c, layout.DividerProps{})
-		layout.ScrollArea(c.Key("bw-bookmarks-scroll"), layout.ScrollAreaProps{}, func() {
-			ui.Column(c).FillWidth().Padding(8, 10).Gap(2).Children(func() {
-				a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
-				if len(bookmarks) == 0 {
-					ui.Column(c).FillWidth().Padding(24, 8).Center().Children(func() {
-						ui.Text(c, tr("暂无书签")).FontSize(12.5).TextColor(tk.TextDescription)
-					})
-					return
-				}
-				for _, bm := range bookmarks {
-					a.renderBrowserBookmarkRow(c, st, bm, tk, tr)
-				}
-			})
-		}).FillWidth().Grow(1).Shrink(1).MinHeight(0)
+		box := ui.Column(c.Key("bw-bookmarks-body")).FillWidth().Grow(1).MinHeight(0).Padding(8, 10)
+		state := ui.Local(box, "rows", func() ui.ListState { return ui.ListState{} })
+		box.Children(func() {
+			a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
+			if len(bookmarks) == 0 {
+				ui.Column(c).FillWidth().Padding(24, 8).Center().Children(func() {
+					ui.Text(c, tr("暂无书签")).FontSize(12.5).TextColor(tk.TextDescription)
+				})
+				return
+			}
+			ui.List(c.Key("rows"), state, len(bookmarks)).FillWidth().Grow(1).Gap(2).ItemKey(func(i int) any { return bookmarks[i].RecordID }).Rows(func(row ui.ListRow) { a.renderBrowserBookmarkRow(c, st, bookmarks[row.Index], tk, tr) })
+		})
 	})
 }
 
@@ -4118,20 +4142,18 @@ func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, 
 				FontSize(11).TextColor(tk.TextDescription).Grow(1).SingleLine()
 		})
 		layout.Divider(c, layout.DividerProps{})
-		layout.ScrollArea(c.Key("bw-sniffer-scroll"), layout.ScrollAreaProps{}, func() {
-			ui.Column(c).FillWidth().Padding(8, 10).Gap(8).Children(func() {
-				if len(cards) == 0 {
-					ui.Column(c).FillWidth().Padding(24, 8).Center().Gap(6).Children(func() {
-						ui.Icon(c, lucide.Radar()).FontSize(22).TextColor(tk.TextQuaternary)
-						ui.Text(c, tr("暂无嗅探结果")).FontSize(12.5).TextColor(tk.TextDescription)
-					})
-					return
-				}
-				for i, card := range cards {
-					a.renderBrowserStreamCard(c, tab, i, card, tk, lang, tr)
-				}
-			})
-		}).FillWidth().Grow(1).Shrink(1).MinHeight(0)
+		box := ui.Column(c.Key("bw-cards-body")).FillWidth().Grow(1).MinHeight(0).Padding(8, 10)
+		state := ui.Local(box, "rows", func() ui.ListState { return ui.ListState{} })
+		box.Children(func() {
+			if len(cards) == 0 {
+				ui.Column(c).FillWidth().Padding(24, 8).Center().Gap(6).Children(func() {
+					ui.Icon(c, lucide.Radar()).FontSize(22).TextColor(tk.TextQuaternary)
+					ui.Text(c, tr("暂无嗅探结果")).FontSize(12.5).TextColor(tk.TextDescription)
+				})
+				return
+			}
+			ui.List(c.Key("rows"), state, len(cards)).FillWidth().Grow(1).Gap(8).ItemKey(func(i int) any { return cards[i].stream.URL }).Rows(func(row ui.ListRow) { a.renderBrowserStreamCard(c, tab, row.Index, cards[row.Index], tk, lang, tr) })
+		})
 	})
 }
 

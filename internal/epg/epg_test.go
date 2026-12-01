@@ -541,12 +541,15 @@ func TestCachePersistenceAndClear(t *testing.T) {
 	}
 	check(m, false, 2)
 
+	m.waitDiskWrites()
 	diskFile := filepath.Join(dir, guideCacheKey(sources[0]))
 	old := time.Now().Add(-2 * time.Hour)
 	if err := os.Chtimes(diskFile, old, old); err != nil {
 		t.Fatal(err)
 	}
-	check(NewManager(dir, time.Hour), false, 3)
+	m = NewManager(dir, time.Hour)
+	check(m, false, 3)
+	m.waitDiskWrites()
 }
 
 func TestConcurrentLookupSharesDownload(t *testing.T) {
@@ -558,6 +561,7 @@ func TestConcurrentLookupSharesDownload(t *testing.T) {
 	}))
 	defer server.Close()
 	m := NewManager(t.TempDir(), time.Hour)
+	t.Cleanup(m.waitDiskWrites)
 	specs := []SourceSpec{{URL: server.URL + "/guide.xml.gz"}}
 	ch := model.Channel{model.KeyTvgID: "station-5"}
 	start := make(chan struct{})
@@ -659,6 +663,7 @@ func TestClearCacheDuringDownload(t *testing.T) {
 	}()
 
 	m := NewManager(t.TempDir(), time.Hour)
+	t.Cleanup(m.waitDiskWrites)
 	specs := []SourceSpec{{URL: server.URL + "/guide.xml"}}
 	ch := model.Channel{model.KeyTvgID: "station-5"}
 	first := make(chan LookupResult, 1)

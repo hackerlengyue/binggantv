@@ -3,6 +3,7 @@ package preview
 import (
 	"bufio"
 	"bytes"
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,7 +24,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,7 +151,7 @@ const (
 	// stderrTruncationMarker separates the retained stderr prefix from the
 	// retained tail when FFmpeg produced more than maxStderrBytes.
 	stderrTruncationMarker = "\n--- stderr truncated ---\n"
-	// diskCacheReconcileEvery bounds how many thumbnail commits may pass
+	// diskCacheReconcileEvery is the minimum number of commits
 	// before reconciling the on-disk cache index against external changes.
 	diskCacheReconcileEvery = 32
 	// maxWarmupWorkers bounds concurrent disk→memory thumbnail promotions so a
@@ -758,12 +758,15 @@ type Manager struct {
 	// The eviction index contains regular managed files. Commits and
 	// evictions update it under diskMu, and periodic scans reconcile changes
 	// made by other processes.
-	diskEntries        map[string]diskThumbEntry
+	diskEntries        map[string]*diskThumbEntry
+	diskOrder          diskEvictionHeap
 	diskBytes          int64
 	diskSinceReconcile int
 }
 
 type diskThumbEntry struct {
+	name    string
+	index   int
 	size    int64
 	modTime time.Time
 }
@@ -837,7 +840,7 @@ func NewManager(cacheDir, ffmpegPath string, concurrency int, timeout time.Durat
 // immediately without spawning background disk I/O.
 func (m *Manager) startDiskIndex(freshCacheDir bool) {
 	if m.cacheDir == "" || freshCacheDir {
-		m.diskEntries = make(map[string]diskThumbEntry)
+		m.diskEntries = make(map[string]*diskThumbEntry)
 		m.diskKeysReady.Store(true)
 		close(m.diskIndexDone)
 		return
@@ -903,28 +906,43 @@ func (m *Manager) installDiskIndexLocked(merge bool) bool {
 			return false
 		}
 
-		entries := make(map[string]diskThumbEntry, len(names))
+		entries := make(map[string]*diskThumbEntry, len(names))
+		order := make(diskEvictionHeap, 0, len(names))
 		var totalBytes int64
 		for name := range names {
 			info, err := os.Lstat(filepath.Join(m.cacheDir, name))
 			if err == nil && info.Mode().IsRegular() {
-				entries[name] = diskThumbEntry{size: info.Size(), modTime: info.ModTime()}
+				entries[name] = &diskThumbEntry{name: name, index: len(order), size: info.Size(), modTime: info.ModTime()}
+				order = append(order, entries[name])
 				totalBytes += info.Size()
 			}
 		}
 
+		heap.Init(&order)
 		m.mu.Lock()
 		if m.gen != startGen || (m.runCtx != nil && m.runCtx.Err() != nil) {
 			m.mu.Unlock()
 			continue
 		}
-		if !merge || m.diskKeys == nil {
-			m.diskKeys = make(map[string]struct{}, len(names))
+		if names == nil {
+			names = make(map[string]struct{})
 		}
-		for name := range names {
-			m.diskKeys[name] = struct{}{}
+		if merge {
+			maps.Copy(names, m.diskKeys)
 		}
+		m.diskKeys = names
+		m.diskOrder = order
 		m.diskEntries, m.diskBytes, m.diskSinceReconcile = entries, totalBytes, 0
+		if merge {
+			files, bytes := m.maxDiskFiles, m.maxDiskBytes
+			m.mu.Unlock()
+			m.evictDiskCacheLocked("", files, bytes)
+			m.mu.Lock()
+			if m.gen != startGen || (m.runCtx != nil && m.runCtx.Err() != nil) {
+				m.mu.Unlock()
+				continue
+			}
+		}
 		m.diskKeysReady.Store(true)
 		m.mu.Unlock()
 		return true
@@ -1529,12 +1547,16 @@ func (m *Manager) noteDiskCommitLocked(path string, maxFiles int, maxBytes int64
 	name := filepath.Base(path)
 	needsSnapshot := m.diskEntries == nil
 	if m.diskEntries == nil {
-		m.diskEntries = make(map[string]diskThumbEntry)
+		m.diskEntries = make(map[string]*diskThumbEntry)
 	}
-	m.diskBytes -= m.diskEntries[name].size
+	if previous := m.diskEntries[name]; previous != nil {
+		heap.Remove(&m.diskOrder, previous.index)
+		m.diskBytes -= previous.size
+	}
 	info, err := os.Lstat(path)
 	if err == nil && info.Mode().IsRegular() {
-		m.diskEntries[name] = diskThumbEntry{size: info.Size(), modTime: info.ModTime()}
+		m.diskEntries[name] = &diskThumbEntry{name: name, size: info.Size(), modTime: info.ModTime()}
+		heap.Push(&m.diskOrder, m.diskEntries[name])
 		m.diskBytes += info.Size()
 	} else {
 		delete(m.diskEntries, name)
@@ -1547,7 +1569,7 @@ func (m *Manager) noteDiskCommitLocked(path string, maxFiles int, maxBytes int64
 	}
 
 	m.diskSinceReconcile++
-	if needsSnapshot || m.diskSinceReconcile >= diskCacheReconcileEvery {
+	if needsSnapshot || m.diskSinceReconcile >= max(diskCacheReconcileEvery, len(m.diskEntries)) {
 		m.diskSinceReconcile = 0
 		m.installDiskIndexLocked(false)
 	}
@@ -1579,23 +1601,13 @@ func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes i
 		return
 	}
 
-	candidates := make([]string, 0, len(m.diskEntries))
-	for name := range m.diskEntries {
-		if name != keepBase {
-			candidates = append(candidates, name)
-		}
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		left, right := candidates[i], candidates[j]
-		a, b := m.diskEntries[left].modTime, m.diskEntries[right].modTime
-		if !a.Equal(b) {
-			return a.Before(b)
-		}
-		return left < right
-	})
-	for _, name := range candidates {
-		if len(m.diskEntries) <= maxFiles && m.diskBytes <= maxBytes {
-			break
+	var skipped []*diskThumbEntry
+	for len(m.diskOrder) > 0 && (len(m.diskEntries) > maxFiles || m.diskBytes > maxBytes) {
+		entry := heap.Pop(&m.diskOrder).(*diskThumbEntry)
+		name := entry.name
+		if name == keepBase {
+			skipped = append(skipped, entry)
+			continue
 		}
 		path := filepath.Join(m.cacheDir, name)
 		// An external process may have replaced this entry since the scan.
@@ -1611,7 +1623,12 @@ func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes i
 			delete(m.diskKeys, name)
 			m.bumpThumbVerLocked(name)
 			m.mu.Unlock()
+		} else {
+			skipped = append(skipped, entry)
 		}
+	}
+	for _, entry := range skipped {
+		heap.Push(&m.diskOrder, entry)
 	}
 }
 
@@ -1656,15 +1673,15 @@ func (m *Manager) diskSnapshotLocked(name string) thumbDiskSnapshot {
 }
 
 // storeResolutionLocked records a resolution label while bounding the map by
-// entry count. On overflow the whole cache resets: these are short-lived UI
-// labels that repopulate from the next capture, and tracking per-entry LRU
-// order would cost more than the data is worth.
+// entry count. A new key at capacity displaces one label.
 func (m *Manager) storeResolutionLocked(key, label string) {
 	if m.resolutions == nil {
 		m.resolutions = make(map[string]string)
-	} else if len(m.resolutions) >= maxResolutionEntries {
-		clear(m.resolutions)
-		clear(m.streamMeta)
+	} else if _, exists := m.resolutions[key]; !exists && len(m.resolutions) >= maxResolutionEntries {
+		for k := range m.resolutions {
+			delete(m.resolutions, k)
+			break
+		}
 	}
 	m.resolutions[key] = label
 }
@@ -1674,11 +1691,6 @@ func (m *Manager) storeResolutionLocked(key, label string) {
 // value intact, and valid dimensions also refresh the resolution label. Caller
 // must hold m.mu.
 func (m *Manager) storeStreamMetaLocked(key string, meta StreamMeta) {
-	if m.streamMeta == nil {
-		m.streamMeta = make(map[string]StreamMeta)
-	} else if _, exists := m.streamMeta[key]; !exists && len(m.streamMeta) >= maxResolutionEntries {
-		clear(m.streamMeta)
-	}
 	current := m.streamMeta[key]
 	if meta.Width > 0 {
 		current.Width = meta.Width
@@ -1691,6 +1703,14 @@ func (m *Manager) storeStreamMetaLocked(key string, meta StreamMeta) {
 	}
 	if current.Width <= 0 && current.Height <= 0 && current.FPS <= 0 {
 		return
+	}
+	if m.streamMeta == nil {
+		m.streamMeta = make(map[string]StreamMeta)
+	} else if _, exists := m.streamMeta[key]; !exists && len(m.streamMeta) >= maxResolutionEntries {
+		for k := range m.streamMeta {
+			delete(m.streamMeta, k)
+			break
+		}
 	}
 	m.streamMeta[key] = current
 	if label := FormatResolutionLabel(current.Width, current.Height); label != "" {
@@ -1708,7 +1728,7 @@ func (m *Manager) bumpThumbVerLocked(name string) {
 	if m.thumbVer == nil {
 		m.thumbVer = make(map[string]uint64)
 	}
-	if len(m.thumbVer) >= maxThumbVersionEntries {
+	if _, exists := m.thumbVer[name]; !exists && len(m.thumbVer) >= maxThumbVersionEntries {
 		clear(m.thumbVer)
 		m.thumbVerEpoch++
 	}
@@ -1836,7 +1856,7 @@ func (m *Manager) finishDiskThumbLoad(key string, img image.Image, path string, 
 	}
 	if img == nil {
 		delete(m.diskKeys, thumbDiskName(key))
-		return nil, false
+		return nil, true // A completed warmup verified the miss.
 	}
 	// A successful disk load proves the file exists, so record it in the mirror
 	// even when the startup snapshot missed it (for example a file restored by
@@ -2082,10 +2102,13 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 		_, onDisk := m.diskKeys[name]
 		snapshot := m.diskSnapshotLocked(name)
 		m.mu.Unlock()
-		if indexReady && onDisk {
+		if !indexReady || onDisk {
 			req.Headers = maps.Clone(req.Headers) // the warmup can fall back to capture after return
 			scheduled := m.startDiskWarmupForGen(req.Key, snapshot.gen, func(img image.Image, ok bool) {
-				if ok {
+				if !ok {
+					return
+				} // Queued work was discarded or superseded.
+				if img != nil {
 					if onDone != nil {
 						onDone(ThumbnailResult{Key: req.Key, Image: img})
 					}
@@ -2108,18 +2131,13 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 				}
 				return
 			}
-			m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, onDone)
-			return
-		} else if !indexReady {
-			// Startup index not published yet: preserve the traditional
-			// synchronous cache probe for this brief window, so a disk-cached
-			// thumbnail still avoids a redundant capture.
-			if img, ok := m.GetThumbnail(req.Key); ok {
-				if onDone != nil {
-					onDone(ThumbnailResult{Key: req.Key, Image: img})
-				}
-				return
+			m.mu.Lock()
+			absent := m.diskKeyKnownAbsentLocked(req.Key)
+			m.mu.Unlock()
+			if absent {
+				m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, onDone)
 			}
+			return
 		}
 		m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, onDone)
 		return
@@ -2186,8 +2204,8 @@ func (m *Manager) RequestDiskWarmup(key string, onDone func()) bool {
 	if key == "" {
 		return false
 	}
-	return m.startDiskWarmup(key, func(_ image.Image, ok bool) {
-		if ok && onDone != nil {
+	return m.startDiskWarmup(key, func(img image.Image, ok bool) {
+		if ok && img != nil && onDone != nil {
 			onDone()
 		}
 	}, true)
@@ -2423,7 +2441,8 @@ func (m *Manager) runDiskWarmup(key string, gen uint64) {
 // refuses to read the disk or publish into the memory cache once the manager
 // generation has moved on, so a background promotion cannot resurrect
 // thumbnails that a cancel or clear just evicted. The caller passes the
-// generation captured when the promotion was requested.
+// generation captured when the promotion was requested. A true result with
+// a nil image is a verified miss; false means the lookup was inconclusive.
 func (m *Manager) loadDiskThumbIfGen(key string, gen uint64) (image.Image, bool) {
 	m.diskMu.RLock()
 	m.mu.Lock()
@@ -2442,7 +2461,7 @@ func (m *Manager) loadDiskThumbIfGen(key string, gen uint64) (image.Image, bool)
 	if m.diskKeyKnownAbsentLocked(key) {
 		m.mu.Unlock()
 		m.diskMu.RUnlock()
-		return nil, false
+		return nil, true
 	}
 	snap := m.diskSnapshotLocked(thumbDiskName(key))
 	m.mu.Unlock()
@@ -2450,6 +2469,9 @@ func (m *Manager) loadDiskThumbIfGen(key string, gen uint64) (image.Image, bool)
 	p := m.diskPath(key)
 	raw, fi, err := readBoundedRegularFileWithInfo(p, maxThumbFileBytes)
 	m.diskMu.RUnlock()
+	if err != nil && !os.IsNotExist(err) && !errors.Is(err, errFileTooLarge) && !errors.Is(err, errFileNotRegular) {
+		return nil, false
+	}
 	if err != nil || len(raw) == 0 {
 		return m.finishDiskThumbLoad(key, nil, p, time.Time{}, snap)
 	}
@@ -3665,6 +3687,7 @@ func (m *Manager) ClearCache() error {
 	}
 	// Reconcile on the next commit in case another process restores files
 	// after this clear and before the next capture.
+	m.diskOrder = nil
 	m.diskEntries, m.diskBytes, m.diskSinceReconcile = nil, 0, 0
 	m.mu.Lock()
 	m.gen++

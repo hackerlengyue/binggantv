@@ -33,6 +33,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     private let streamLock = NSLock()
     private var _stream: UnsafeMutablePointer<AVStream>?
     private var streamEnabled = false
+    private var selectionChanged: (() -> Void)?
 
     /// Forgets the `AVStream` before its `AVFormatContext` is freed. Called on
     /// the close thread for every asset track, so no later `isEnabled` access
@@ -98,9 +99,10 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         return description
     }
 
-    convenience init?(stream: UnsafeMutablePointer<AVStream>) {
+    convenience init?(stream: UnsafeMutablePointer<AVStream>, selectionChanged: @escaping () -> Void) {
         let codecpar = stream.pointee.codecpar.pointee
         self.init(codecpar: codecpar)
+        self.selectionChanged = selectionChanged
         streamLock.withLock { _stream = stream }
         let metadata = toDictionary(stream.pointee.metadata)
         if let value = metadata["variant_bitrate"] ?? metadata["BPS"], let bitRate = Int64(value) {
@@ -349,9 +351,13 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             // subtitle track (or a forced image subtitle) is read. Text
             // subtitles used to be forced to DEFAULT here, so deselecting them
             // kept every subtitle decoder running for nothing.
-            streamLock.withLock {
-                streamEnabled = _stream != nil && newValue
+            let changed = streamLock.withLock {
+                let enabled = _stream != nil && newValue
+                guard enabled != streamEnabled else { return false }
+                streamEnabled = enabled
+                return true
             }
+            if changed { selectionChanged?() }
         }
     }
 }

@@ -1,10 +1,5 @@
 package i18n
 
-// dictZhHK is built from the Traditional Chinese dictionary with Hong Kong
-// vocabulary applied, so every zh-Hant phrase is also available in zh-HK.
-var dictZhHK map[string]string
-
-// zhHKOverrides replaces Taiwan-centric wording with Hong Kong usage.
 var zhHKOverrides = map[string]string{
 	"正在切换投屏接收状态…":      "正在切換投屏接收狀態…",
 	"首次打开需要扫描模型目录，请稍候": "首次開啟時需要掃描模型目錄，請稍候",
@@ -121,15 +116,4 @@ var zhHKOverrides = map[string]string{
 	"允许同局域网设备向 饼干TV 投屏播放":                                   "允許同區域網絡裝置向 餅乾TV 投屏播放",
 	"检测当前设备的 IPv4 / IPv6 网络连通环境":                            "偵測目前裝置的 IPv4 / IPv6 網絡連線環境",
 	"打开频道时自动启动本地语音识别字幕":                                     "開啟頻道時自動啟動本地語音識別字幕",
-}
-
-func buildZhHK() map[string]string {
-	out := make(map[string]string, len(dictZhHant))
-	for k, v := range dictZhHant {
-		out[k] = v
-	}
-	for k, v := range zhHKOverrides {
-		out[k] = v
-	}
-	return out
 }

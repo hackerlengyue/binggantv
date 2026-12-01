@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"math"
 	"os"
@@ -673,20 +674,97 @@ func (m *windowManager) setupJumpList() {
 // recordRecentDocument registers an existing local file with the OS recent
 // documents list (macOS Dock/Open Recent, Windows JumpList Recent, Linux XBEL).
 func recordRecentDocument(path string) {
+	if clean := existingDocumentPath(path); clean != "" {
+		publishRecentDocument(clean)
+	}
+}
+
+func existingDocumentPath(path string) string {
 	if strings.TrimSpace(path) == "" {
-		return
+		return ""
 	}
 	clean := normalizeLocalVideoPath(path)
 	if clean == "" {
-		return
+		return ""
 	}
 	info, err := os.Stat(clean)
 	if err != nil || info.IsDir() {
-		return
+		return ""
 	}
 	if abs, err := filepath.Abs(clean); err == nil && abs != "" {
 		clean = abs
 	}
+	return clean
+}
+
+var fileMetadataSlots = make(chan struct{}, 4)
+
+// A blocked network share can occupy a slot until the OS returns. A superseded
+// request waiting for a slot exits without starting another filesystem call.
+func runFileMetadata(ctx context.Context, fn func()) {
+	go func() {
+		select {
+		case fileMetadataSlots <- struct{}{}:
+			defer func() { <-fileMetadataSlots }()
+		case <-ctx.Done():
+			return
+		}
+		if ctx.Err() == nil {
+			fn()
+		}
+	}()
+}
+
+func (m *windowManager) cancelDrop(scope windowScope) {
+	if cancel := m.dropCancel[scope]; cancel != nil {
+		cancel()
+		delete(m.dropCancel, scope)
+	}
+}
+
+func (m *windowManager) dropContext(scope windowScope) context.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.dropCancel == nil {
+		m.dropCancel = make(map[windowScope]context.CancelFunc)
+	}
+	m.cancelDrop(scope)
+	ctx, cancel := context.WithCancel(m.app.baseContext())
+	m.dropCancel[scope] = cancel
+	return ctx
+}
+
+func (a *app) recordRecentFiles(ctx context.Context, paths []string, scope windowScope) {
+	if len(paths) == 0 {
+		return
+	}
+	if !a.hasDispatcher() {
+		for _, p := range paths {
+			recordRecentDocument(p)
+		}
+		return
+	}
+	runFileMetadata(ctx, func() {
+		var valid []string
+		for _, p := range paths {
+			if ctx.Err() != nil {
+				return
+			}
+			if clean := existingDocumentPath(p); clean != "" {
+				valid = append(valid, clean)
+			}
+		}
+		a.dispatchTo(scope, func() {
+			if ctx.Err() == nil {
+				for _, p := range valid {
+					publishRecentDocument(p)
+				}
+			}
+		})
+	})
+}
+
+func publishRecentDocument(clean string) {
 	if nativeAddRecentDocument != nil {
 		nativeAddRecentDocument(clean)
 		return
@@ -759,8 +837,8 @@ func loadDroppedSubtitle(a *app, path string, reqID uint64) {
 		droppedSubtitleLoader(a, path, reqID)
 		return
 	}
-	a.player.sidecarImportSeq++
-	go a.loadSidecarSubtitleFile(path, reqID, a.player.sidecarImportSeq)
+	ctx, seq := a.beginSidecarImport()
+	go a.loadSidecarSubtitleFile(ctx, path, reqID, seq)
 }
 
 func openDroppedMainWindow(m *windowManager) {
@@ -777,6 +855,9 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
 		return
 	}
+	var recent []string
+	ctx := m.dropContext(winScopeMain)
+
 	if winGen == 0 {
 		winGen = m.app.currentMainWinGen()
 	}
@@ -784,11 +865,11 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 	for _, p := range e.Paths {
 		switch classifyDroppedFile(p) {
 		case droppedFilePlaylist:
-			recordRecentDocument(p)
+			recent = append(recent, p)
 			importDroppedPlaylist(m.app, p, winGen)
 		case droppedFileVideo:
 			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
-				recordRecentDocument(cleanPath)
+				recent = append(recent, cleanPath)
 				videos = append(videos, ch)
 			}
 		}
@@ -796,6 +877,7 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 	if len(videos) > 0 {
 		openDroppedLocalVideo(m.app, videos[0], videos, 0)
 	}
+	m.app.recordRecentFiles(ctx, recent, winScopeMain)
 }
 
 // handlePlayerWindowFileDrop routes files dropped onto the Player window:
@@ -805,6 +887,9 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
 		return
 	}
+	var recent []string
+	ctx := m.dropContext(winScopePlayer)
+
 	var (
 		videos    []model.Channel
 		subtitles []string
@@ -814,7 +899,7 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 		switch classifyDroppedFile(p) {
 		case droppedFileVideo:
 			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
-				recordRecentDocument(cleanPath)
+				recent = append(recent, cleanPath)
 				videos = append(videos, ch)
 			}
 		case droppedFileSubtitle:
@@ -834,10 +919,11 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 		openDroppedMainWindow(m)
 		winGen := m.app.currentMainWinGen()
 		for _, p := range playlists {
-			recordRecentDocument(p)
+			recent = append(recent, p)
 			importDroppedPlaylist(m.app, p, winGen)
 		}
 	}
+	m.app.recordRecentFiles(ctx, recent, winScopePlayer)
 }
 
 // handleQuickPlayWindowFileDrop routes local video files dropped onto the
@@ -846,17 +932,21 @@ func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
 	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
 		return
 	}
+	var recent []string
+	ctx := m.dropContext(winScopeQuick)
+
 	var videos []model.Channel
 	for _, p := range e.Paths {
 		if classifyDroppedFile(p) != droppedFileVideo {
 			continue
 		}
 		if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
-			recordRecentDocument(cleanPath)
+			recent = append(recent, cleanPath)
 			videos = append(videos, ch)
 		}
 	}
 	if len(videos) > 0 {
 		openDroppedLocalVideo(m.app, videos[0], videos, 0)
 	}
+	m.app.recordRecentFiles(ctx, recent, winScopeQuick)
 }

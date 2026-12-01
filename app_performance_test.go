@@ -215,7 +215,8 @@ func BenchmarkAppRound2PlaylistDrawer(b *testing.B) {
 func BenchmarkAppRound2EPGDrawer(b *testing.B) {
 	a := &app{}
 	a.settings.language = "English"
-	start := time.Now().Truncate(24 * time.Hour).Add(-time.Hour)
+	now := time.Now()
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	result := &epg.LookupResult{Programs: make([]epg.Programme, 96)}
 	for i := range result.Programs {
 		begin := start.Add(time.Duration(i) * 15 * time.Minute)

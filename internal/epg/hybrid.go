@@ -2,6 +2,7 @@ package epg
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"html"
 	"io"
@@ -194,6 +195,9 @@ type hybridRecord struct {
 }
 
 func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
+	return s.scanContext(context.Background(), data)
+}
+func (s HybridScanner) scanContext(ctx context.Context, data []byte) (*xmltvBuilder, error) {
 	channelOpen := scannerName(s.ChannelOpenTag, "channel")
 	channelClose := scannerName(s.ChannelCloseTag, channelOpen)
 	programmeOpen := scannerName(s.ProgrammeOpenTag, "programme")
@@ -266,6 +270,9 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 		content.WriteString(decoded[:min(len(decoded), room)])
 	}
 	for len(data) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		i := bytes.IndexByte(data, '<')
 		if i < 0 {
 			appendText(data, false)
@@ -338,7 +345,7 @@ func (s HybridScanner) scan(data []byte) (*xmltvBuilder, error) {
 			field, fieldClose, textLimit = "title", titleClose, maxProgrammeTitleBytes
 		case record.kind == programmeOpen && bytes.EqualFold(tag.name, []byte("desc")):
 			finishField()
-			field, fieldClose, textLimit = "desc", "desc", maxProgrammeDescBytes
+			field, fieldClose, textLimit = "desc", "desc", builder.descriptionLimit()
 		default:
 			continue
 		}

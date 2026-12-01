@@ -5461,14 +5461,9 @@ func (a *app) sameEditChannelLogoForm(scope editChannelLogoImportScope) bool {
 	return strings.TrimSpace(a.editChName) == scope.chName
 }
 
-// importEditChannelLogoFromFile opens the image picker and stores the chosen file as the edited
-// channel's logo. The shared import flow writes the Add form's logo state, so this saves and
-// restores chFormLogo around it and keeps the result in editChLogo. A picker that returns after
-// the modal was closed or reopened for another channel writes nothing.
+// importEditChannelLogoFromFile stages the image on the picker worker and
+// publishes it only while the edited channel and name still match.
 func (a *app) importEditChannelLogoFromFile(scope editChannelLogoImportScope) {
-	// A cleared Edit Channel name must never reach the shared importer: applyCustomLogoFile
-	// falls back to the Add Channel draft's name, which would store this logo under an
-	// unrelated channel. Refuse before opening the picker.
 	if strings.TrimSpace(scope.chName) == "" {
 		a.dispatch(func() {
 			a.setNotice(scope.noNameNotice, true)
@@ -5491,14 +5486,18 @@ func (a *app) importEditChannelLogoFromFile(scope editChannelLogoImportScope) {
 	if len(paths) == 0 {
 		return
 	}
+	staged, dest, cleanup, applyErr := prepareCustomLogo(paths[0], scope.chName)
 	a.dispatch(func() {
+		if cleanup != nil {
+			defer cleanup()
+		}
 		if !a.sameEditChannelLogoForm(scope) {
 			a.setNotice(scope.staleNotice, true)
 			return
 		}
-		prev := a.chFormLogo
-		dest, applyErr := a.applyCustomLogoFile(paths[0], scope.chName)
-		a.chFormLogo = prev
+		if applyErr == nil {
+			applyErr = a.publishCustomLogo(staged, dest)
+		}
 		if applyErr != nil {
 			a.setNotice(scope.importErrPrefix+applyErr.Error(), true)
 			return

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -469,7 +470,7 @@ func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *u
 	useProxyUpstream := isHTTP && source.HasCredentialHeaders(headers)
 	meta, err := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, useProxyUpstream, probeOpts.rtspOverTCP, probeOpts.fast)
 	var exitErr *exec.ExitError
-	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) {
+	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) && !errors.Is(err, errDefinitiveProbeHTTP) {
 		// A playlist can reject FFprobe's initial Range request even when its URL
 		// has no extension. The proxy retries that request without Range.
 		retryMeta, retryErr := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, true, probeOpts.rtspOverTCP, probeOpts.fast)
@@ -506,6 +507,8 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 	defer cleanupProxy()
 	cmd.Env = env
 	var output ffprobeOutput
+	var diagnostic probeDiagnostic
+	cmd.Stderr = &diagnostic
 	cmd.Stdout = &output
 	started := time.Now()
 	err := winproc.RunInKillOnCloseJob(cmd)
@@ -517,6 +520,9 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 		if ctx.Err() != nil {
 			return meta, ctx.Err()
 		}
+		if code := probeHTTPStatus.FindSubmatch(diagnostic); len(code) > 0 {
+			return meta, fmt.Errorf("running ffprobe: %w %s: %w", errDefinitiveProbeHTTP, code[1], err)
+		}
 		return meta, fmt.Errorf("running ffprobe: %w", err)
 	}
 	return parseMediaMetadata(meta, output.data.Bytes())
@@ -525,7 +531,7 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 // mediaProbeArgs builds the FFprobe command line. Scan runs request a small demuxer
 // probe window so a stalled live stream cannot occupy a worker for the whole timeout.
 func mediaProbeArgs(scheme, inputTarget string, httpArgs []string, rtspOverTCP, fast bool) []string {
-	args := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
+	args := []string{"-v", "warning", "-print_format", "json", "-show_entries", probeEntries}
 	if fast {
 		args = append(args, "-probesize", "512k", "-analyzeduration", "1000000")
 	}
@@ -569,6 +575,21 @@ func mediaHTTPArgs(userAgent string, headers map[string]string) ([]string, error
 		return nil, fmt.Errorf("encoding media probe headers: %w", err)
 	}
 	return append(args, "-headers", lines.String()), nil
+}
+
+const probeEntries = "stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,channel_layout,channels:stream_disposition=attached_pic"
+
+var errDefinitiveProbeHTTP = errors.New("HTTP status")
+var probeHTTPStatus = regexp.MustCompile(`(?:HTTP error |Server returned )(401|403|404|410)\b`)
+
+// Retain only bounded diagnostics for retry classification. Raw stderr can
+// include a credentialed URL and must never be included in the reported error.
+type probeDiagnostic []byte
+
+func (d *probeDiagnostic) Write(p []byte) (int, error) {
+	const limit = 8192
+	*d = append(*d, p[:min(len(p), limit-len(*d))]...)
+	return len(p), nil
 }
 
 type ffprobeOutput struct {

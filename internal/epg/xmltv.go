@@ -3,6 +3,7 @@ package epg
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -56,8 +57,9 @@ const (
 	// retained strings, since gzip amplifies XML text roughly 500x. The
 	// description cap is generous because streaming large feeds must still carry
 	// their long descriptions through intact.
-	maxProgrammeTitleBytes = 4 << 10
-	maxProgrammeDescBytes  = 12 << 20
+	maxProgrammeTitleBytes   = 4 << 10
+	maxGuideDescriptionBytes = 32 << 20
+	maxProgrammeDescBytes    = 12 << 20
 	// maxProgrammeTextSkipBytes bounds both the total decoded character data
 	// per <title>/<desc> and the raw input for any token inside the field.
 	maxProgrammeTextSkipBytes = 18 << 20
@@ -103,7 +105,7 @@ func ParseXMLTV(r io.Reader) (*Guide, error) {
 		// fast path; a reader that cannot report it must use the replay buffer so a
 		// malformed feed on a pipe still gets its lenient pass.
 		if startPos, err := rs.Seek(0, io.SeekCurrent); err == nil {
-			return parseXMLTVSeekable(rs, startPos, maxXMLTVBytes, started)
+			return parseXMLTVSeekable(context.Background(), rs, startPos, maxXMLTVBytes, started)
 		}
 	}
 	reader, closeReader, err := openEPGReader(r)
@@ -174,8 +176,8 @@ func xmltvCharsetReader(label string, input io.Reader) (io.Reader, error) {
 // malformed or empty guide is rewound and rescanned by the tolerant scanner.
 // startPos is the reader's position before the feed, so the rewind is exact for
 // readers that start at a non-zero offset.
-func parseXMLTVSeekable(rs io.ReadSeeker, startPos, limit int64, started time.Time) (*Guide, error) {
-	builder, strictErr, err := strictXMLTVPass(rs, limit)
+func parseXMLTVSeekable(ctx context.Context, rs io.ReadSeeker, startPos, limit int64, started time.Time) (*Guide, error) {
+	builder, strictErr, err := strictXMLTVPass(ctx, rs, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -192,13 +194,27 @@ func parseXMLTVSeekable(rs io.ReadSeeker, startPos, limit int64, started time.Ti
 		}
 		return builder.finish(started), nil
 	}
-	return parseXMLTVLenient(rs, limit, started, strictErr, builder)
+	return parseXMLTVLenient(ctx, rs, limit, started, strictErr, builder)
+}
+
+// Check after decompression so even a small, highly compressed feed yields
+// the shared parse slot promptly when the last waiter leaves.
+type cancelReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r cancelReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }
 
 // strictXMLTVPass streams the feed through the strict decoder under the size
 // limit. It returns the builder, the decoder's error, or an error that must
 // abort parsing entirely (read failure or oversized feed).
-func strictXMLTVPass(r io.Reader, limit int64) (*xmltvBuilder, error, error) {
+func strictXMLTVPass(ctx context.Context, r io.Reader, limit int64) (*xmltvBuilder, error, error) {
 	if limit < 0 {
 		return nil, nil, errXMLTVResponseTooLarge
 	}
@@ -206,7 +222,7 @@ func strictXMLTVPass(r io.Reader, limit int64) (*xmltvBuilder, error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	limited := &io.LimitedReader{R: reader, N: limit + 1}
+	limited := &io.LimitedReader{R: cancelReader{ctx, reader}, N: limit + 1}
 	tracked := &xmltvReader{Reader: limited}
 	builder, strictErr := decodeXMLTV(tracked)
 	closeReader()
@@ -223,7 +239,7 @@ func strictXMLTVPass(r io.Reader, limit int64) (*xmltvBuilder, error, error) {
 // strict pass failed or recovered no programmes. The rescan works from one
 // contiguous buffer, so the replayed payload is capped at maxLenientXMLTVBytes
 // rather than the full streaming limit.
-func parseXMLTVLenient(r io.Reader, limit int64, started time.Time, strictErr error, strict *xmltvBuilder) (*Guide, error) {
+func parseXMLTVLenient(ctx context.Context, r io.Reader, limit int64, started time.Time, strictErr error, strict *xmltvBuilder) (*Guide, error) {
 	if limit > maxLenientXMLTVBytes {
 		limit = maxLenientXMLTVBytes
 	}
@@ -232,7 +248,7 @@ func parseXMLTVLenient(r io.Reader, limit int64, started time.Time, strictErr er
 		return nil, err
 	}
 	defer closeReader()
-	limited := &io.LimitedReader{R: reader, N: limit + 1}
+	limited := &io.LimitedReader{R: cancelReader{ctx, reader}, N: limit + 1}
 	tracked := &xmltvReader{Reader: limited}
 	data, err := io.ReadAll(tracked)
 	if tracked.err != nil {
@@ -244,7 +260,7 @@ func parseXMLTVLenient(r io.Reader, limit int64, started time.Time, strictErr er
 	if limited.N == 0 {
 		return nil, lenientCaptureError(strictErr)
 	}
-	return finishLenientXMLTV(data, started, strictErr, strict)
+	return finishLenientXMLTVContext(ctx, data, started, strictErr, strict)
 }
 
 // lenientCaptureError distinguishes a malformed feed that cannot be rescanned
@@ -340,6 +356,9 @@ func readLenientCapture(r io.Reader) ([]byte, error) {
 // tolerant scanner, preserving the strict builder when it succeeded but held no
 // programmes.
 func finishLenientXMLTV(data []byte, started time.Time, strictErr error, strict *xmltvBuilder) (*Guide, error) {
+	return finishLenientXMLTVContext(context.Background(), data, started, strictErr, strict)
+}
+func finishLenientXMLTVContext(ctx context.Context, data []byte, started time.Time, strictErr error, strict *xmltvBuilder) (*Guide, error) {
 	if trimmed := jsonWithoutBOM(data); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 		if isJSONPayload(trimmed) {
 			return nil, errDIYPResponse
@@ -353,7 +372,7 @@ func finishLenientXMLTV(data []byte, started time.Time, strictErr error, strict 
 	if err != nil {
 		return nil, err
 	}
-	hybrid, hybridErr := (HybridScanner{}).scan(hybridData)
+	hybrid, hybridErr := (HybridScanner{}).scanContext(ctx, hybridData)
 	if hybridErr != nil {
 		return nil, hybridErr
 	}
@@ -575,7 +594,7 @@ func decodeXMLTV(r io.Reader) (*xmltvBuilder, error) {
 					return nil, err
 				}
 			case "programme":
-				start, stop, channelID, title, desc, err := dec.programme(&token)
+				start, stop, channelID, title, desc, err := dec.programme(&token, builder.descriptionLimit())
 				if err != nil {
 					return nil, err
 				}
@@ -638,7 +657,7 @@ func (dec *xmltvDecoder) channel(start *xml.StartElement, builder *xmltvBuilder)
 
 // programme consumes one <programme> element and returns its timing attributes
 // plus the first non-empty trimmed <title> and <desc> texts.
-func (dec *xmltvDecoder) programme(start *xml.StartElement) (startRaw, stopRaw, channelID, title, desc string, err error) {
+func (dec *xmltvDecoder) programme(start *xml.StartElement, descLimit int) (startRaw, stopRaw, channelID, title, desc string, err error) {
 	for _, attr := range start.Attr {
 		switch attr.Name.Local {
 		case "start":
@@ -649,7 +668,7 @@ func (dec *xmltvDecoder) programme(start *xml.StartElement) (startRaw, stopRaw, 
 			channelID = attr.Value
 		}
 	}
-	titleLimit, descLimit := maxProgrammeTitleBytes, maxProgrammeDescBytes
+	titleLimit := maxProgrammeTitleBytes
 	for {
 		token, err := dec.dec.Token()
 		if err != nil {
@@ -833,6 +852,7 @@ func xmltvAttr(start *xml.StartElement, name string) string {
 type xmltvBuilder struct {
 	guide            Guide
 	channels         map[string]int
+	descriptionBytes int
 	programmeCount   int
 	aliasCount       int
 	channelTextBytes int64
@@ -920,6 +940,10 @@ func (b *xmltvBuilder) addChannel(id string, names []string) error {
 	return nil
 }
 
+func (b *xmltvBuilder) descriptionLimit() int {
+	return min(maxProgrammeDescBytes, maxGuideDescriptionBytes-b.descriptionBytes)
+}
+
 func (b *xmltvBuilder) addProgramme(startRaw, stopRaw, channelID, title, desc string) error {
 	if b.channelErr != nil {
 		return b.channelErr
@@ -942,6 +966,14 @@ func (b *xmltvBuilder) addProgramme(startRaw, stopRaw, channelID, title, desc st
 	if b.programmeCount >= maxParsedProgrammes {
 		return errTooManyProgrammes
 	}
+	if limit := b.descriptionLimit(); len(desc) > limit {
+		end := limit
+		for end > 0 && !utf8.RuneStart(desc[end]) {
+			end--
+		}
+		desc = strings.Clone(desc[:end])
+	}
+	b.descriptionBytes += len(desc)
 	b.programmeCount++
 	b.guide.ProgramsByChannel[channelID] = append(b.guide.ProgramsByChannel[channelID], Programme{
 		StartRaw: startRaw, StopRaw: stopRaw, Start: start, Stop: stop, ChannelID: channelID,
@@ -960,6 +992,7 @@ func (b *xmltvBuilder) finish(started time.Time) *Guide {
 			}
 		}
 	}
+	b.guide.descriptionBytes = b.descriptionBytes
 	b.guide.LoadedAt = time.Now()
 	b.guide.LoadDuration = b.guide.LoadedAt.Sub(started)
 	return &b.guide

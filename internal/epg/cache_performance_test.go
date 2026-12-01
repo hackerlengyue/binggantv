@@ -1,7 +1,9 @@
 package epg
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +59,7 @@ func TestColdXMLTVDownloadsLeaveParseSlotsFreeUntilIndexing(t *testing.T) {
 	defer server.Close()
 
 	mgr := NewManager(t.TempDir(), time.Hour)
+	t.Cleanup(mgr.waitDiskWrites)
 	diskSpec := SourceSpec{URL: server.URL + "/on-disk.xml"}
 	if err := os.WriteFile(filepath.Join(mgr.cacheDir, guideCacheKey(diskSpec)), []byte(round58Guide("Disk feed")), 0o600); err != nil {
 		t.Fatal(err)
@@ -175,6 +178,7 @@ func TestGuideCacheUsesEffectiveLanguageHeader(t *testing.T) {
 	}))
 	defer server.Close()
 	mgr := NewManager(t.TempDir(), time.Hour)
+	t.Cleanup(mgr.waitDiskWrites)
 	for _, lang := range []struct{ first, last string }{{"en", "fr"}, {"fr", "en"}} {
 		spec := SourceSpec{URL: server.URL, Headers: map[string]string{"Accept-Language": lang.first, "accept-language": lang.last}}
 		entry, _, err := mgr.loadGuide(t.Context(), server.Client(), spec)
@@ -225,10 +229,68 @@ func TestDiskGuideRecoversEmptyAndFutureDatedFiles(t *testing.T) {
 			if rows := entry.guide.ProgramsByChannel["c1"]; cached || len(rows) != 1 || rows[0].Title != "Fresh" {
 				t.Fatalf("recovered guide = %v, cached = %v", rows, cached)
 			}
+			m.waitDiskWrites()
 			entry, cached, err = NewManager(m.cacheDir, time.Hour).loadGuide(t.Context(), server.Client(), spec)
 			if err != nil || !cached || entry.guide.ProgramsByChannel["c1"][0].Title != "Fresh" {
 				t.Fatalf("reopened guide: cached = %v, err = %v", cached, err)
 			}
 		})
+	}
+}
+
+type cancelAfterRead struct {
+	*bytes.Reader
+	cancel context.CancelFunc
+}
+
+func (r cancelAfterRead) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.cancel()
+	return n, err
+}
+
+func TestXMLTVStopsReadingCanceledParse(t *testing.T) {
+	raw := bytes.NewReader([]byte("<tv>" + strings.Repeat(`<programme channel="one" start="20260101120000 +0000"><title>Midday</title></programme>`, 10000) + "</tv>"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := parseXMLTVSeekable(ctx, cancelAfterRead{raw, cancel}, 0, maxXMLTVBytes, time.Now())
+	if !errors.Is(err, context.Canceled) || raw.Len() < int(raw.Size()/2) {
+		t.Fatalf("parse err %v, remaining %d/%d", err, raw.Len(), raw.Size())
+	}
+}
+
+func TestGuideDescriptionBudgetPreservesProgrammes(t *testing.T) {
+	b := newXMLTVBuilder()
+	b.descriptionBytes = maxGuideDescriptionBytes - 4
+	for i := range 2 {
+		if err := b.addProgramme("20260101120000 +0000", "", "one", "Title", "a节目"); err != nil {
+			t.Fatal(err)
+		}
+		p := b.guide.ProgramsByChannel["one"][i]
+		if p.Title != "Title" || i == 0 && p.Desc != "a节" || i == 1 && p.Desc != "" {
+			t.Fatalf("programme %d: %+v", i, p)
+		}
+	}
+	if b.descriptionBytes != maxGuideDescriptionBytes {
+		t.Fatal(b.descriptionBytes)
+	}
+}
+
+func TestLookupReturnsBeforeDiskPublish(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, round56Guide("New")) }))
+	defer server.Close()
+	m := NewManager(t.TempDir(), time.Hour)
+	spec := SourceSpec{URL: server.URL, ForceRefresh: true}
+	m.diskMu.Lock()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	entry, _, err := m.loadGuide(ctx, server.Client(), spec)
+	cancel()
+	m.diskMu.Unlock()
+	m.waitDiskWrites()
+	if err != nil || entry == nil {
+		t.Fatalf("lookup waiting for disk: %v", err)
+	}
+	if n, _ := m.CacheStats(); n != 1 {
+		t.Fatalf("published %d guides", n)
 	}
 }

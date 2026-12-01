@@ -44,6 +44,7 @@ type Guide struct {
 	LoadedAt          time.Time
 	LoadDuration      time.Duration
 	FromCache         bool
+	descriptionBytes  int // retained by the parsed programme descriptions
 }
 
 // AttemptResult describes a source considered during a lookup.
@@ -323,14 +324,19 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		attempt.Duration = time.Since(started)
 		var shiftedAcrossZero bool
 		if err == nil {
-			if offset, ok := parseTVGShift(ch[model.KeyTvgShift]); ok && offset != 0 {
-				// lookupSource returns schedules owned by this lookup.
-				shiftedAcrossZero = shiftProgrammes(programs, offset)
-			}
+			offset, _ := parseTVGShift(ch[model.KeyTvgShift])
 			if day.explicit {
-				programs = programmesOnDay(programs, day.date)
+				programs = programmesOnDayShifted(programs, day.date, offset)
 				if len(programs) == 0 {
 					err = errors.New("请求日期没有节目")
+				}
+			} else {
+				// XMLTV matches borrow the immutable index. Only return owned slices.
+				if !attempt.IsDIYP {
+					programs = slices.Clone(programs)
+				}
+				if offset != 0 {
+					shiftedAcrossZero = shiftProgrammes(programs, offset)
 				}
 			}
 		}
@@ -401,7 +407,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 		if len(programs) == 0 {
 			return nil, errors.New("no matching XMLTV programmes")
 		}
-		return slices.Clone(programs), nil
+		return programs, nil
 	case formatDIYP:
 		if strings.TrimSpace(spec.Kind) == "" && !spec.ForceRefresh {
 			// An extensionless endpoint may serve XMLTV. Answer from a warm
@@ -414,7 +420,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 				if len(matched) == 0 {
 					return nil, errors.New("no matching XMLTV programmes")
 				}
-				return slices.Clone(matched), nil
+				return matched, nil
 			}
 		}
 		programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt)
@@ -427,7 +433,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 				if len(matched) == 0 {
 					return nil, errors.New("no matching XMLTV programmes")
 				}
-				return slices.Clone(matched), nil
+				return matched, nil
 			}
 			if errors.Is(err, errXMLTVResponse) {
 				attempt.FromCache = cached
@@ -613,8 +619,12 @@ func (m *Manager) currentCacheGen() uint64 {
 // civil day beginning at day. An open-ended programme runs up to the next
 // distinct start, if present.
 func programmesOnDay(programs []Programme, day time.Time) []Programme {
-	start, end := day, addCivilDays(day, 1)
-	out := make([]Programme, 0, len(programs))
+	return programmesOnDayShifted(programs, day, 0)
+}
+
+func programmesOnDayShifted(programs []Programme, day time.Time, offset time.Duration) []Programme {
+	start, end := day.Add(-offset), addCivilDays(day, 1).Add(-offset)
+	out := make([]Programme, 0, min(len(programs), 24))
 	for i, p := range programs {
 		if p.Start.IsZero() || !p.Start.Before(end) {
 			continue
@@ -625,6 +635,12 @@ func programmesOnDay(programs []Programme, day time.Time) []Programme {
 		}
 		if p.Stop.IsZero() && !stop.IsZero() && !stop.Before(end) {
 			p.Stop = stop
+		}
+		if offset != 0 {
+			p.Start = p.Start.Add(offset)
+			if !p.Stop.IsZero() {
+				p.Stop = p.Stop.Add(offset)
+			}
 		}
 		out = append(out, p)
 	}

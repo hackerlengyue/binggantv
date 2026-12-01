@@ -2105,7 +2105,7 @@ func (a *app) applyDangerToggle(kind string) {
 // preferences underneath a running session, so the old pipeline must not keep feeding
 // captions with stale options (Codex #2 P0-5).
 func (a *app) resetSubtitlePipelines() {
-	a.player.sidecarImportSeq++
+	a.cancelSidecarImport()
 	a.stopLiveASRCapture(true)
 	a.player.subTransGen++
 	if a.player.subEmbedCancel != nil {
@@ -3565,15 +3565,30 @@ func (a *app) deleteUserProxy(id string) {
 	if a.settingsSubSheet == pendingProxyDeletePrefix+id {
 		a.settingsSubSheet = ""
 	}
-	var updatedRevs map[string]int64
-	if a.store != nil {
-		revs, err := a.store.DeleteUserProxyWithRevs(id)
-		if err != nil {
-			a.setNotice(i18n.T(a.settings.language, "删除代理失败：")+err.Error(), true)
-			return
-		}
-		updatedRevs = revs
+	if a.store == nil {
+		a.applyDeletedProxy(id, nil, nil)
+		return
 	}
+	a.runStoreMutation(func(st *store.Store) func() {
+		revs, err := st.DeleteUserProxyWithRevs(id)
+		loaded := make(map[string]*model.Config, len(revs))
+		for key := range revs {
+			if cfg, e := st.GetConfig(key); e == nil {
+				cfg.NormalizeDefaults()
+				loaded[key] = cfg
+			}
+		}
+		return func() {
+			if err != nil {
+				a.setNotice(a.locText("删除代理失败：")+err.Error(), true)
+				return
+			}
+			a.applyDeletedProxy(id, revs, loaded)
+		}
+	})
+}
+
+func (a *app) applyDeletedProxy(id string, updatedRevs map[string]int64, loaded map[string]*model.Config) {
 	a.userProxies = slices.DeleteFunc(a.userProxies, func(p model.UserProxy) bool { return p.ID == id })
 	for _, cfg := range a.configs {
 		changed := false
@@ -3581,7 +3596,7 @@ func (a *app) deleteUserProxy(id string) {
 			cfg.ProxyID = ""
 			changed = true
 		}
-		if len(cfg.Channels) > 0 {
+		if a.store == nil && len(cfg.Channels) > 0 {
 			var nextChs []model.Channel
 			for i, ch := range cfg.Channels {
 				cp := ch.Clone()
@@ -3598,11 +3613,10 @@ func (a *app) deleteUserProxy(id string) {
 				cfg.Channels = nextChs
 			}
 		}
-		if newRev, ok := updatedRevs[cfg.ID]; ok {
+		if newRev, ok := updatedRevs[cfg.ID]; ok && cfg.Rev <= newRev {
 			if a.store != nil {
 				// Reload full row from SQLite so any concurrently committed refresh channels match newRev (Round 16 P2-1).
-				if fresh, getErr := a.store.GetConfig(cfg.ID); getErr == nil {
-					fresh.NormalizeDefaults()
+				if fresh := loaded[cfg.ID]; fresh != nil {
 					fresh.Selected = cfg.Selected
 					fresh.Seq = cfg.Seq
 					*cfg = *fresh

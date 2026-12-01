@@ -132,10 +132,11 @@ func nativeSubtitleTrackLabel(trk player.BackendTrack) string {
 // nativeSubtitleBridge caches timing information on the UI thread. Cues are
 // sorted by start time. Translation updates only change their Translated field.
 type nativeSubtitleBridge struct {
-	idx    *subtitle.LiveCueIndex
-	first  *subtitle.Cue
-	length int
-	maxEnd []time.Duration // latest end among cues through each index
+	idx       *subtitle.LiveCueIndex
+	sortedIdx *subtitle.SortedCueIndex
+	first     *subtitle.Cue
+	length    int
+	maxEnd    []time.Duration // latest end among cues through each index
 }
 
 // ActiveCue reports the most recently started active cue and the next instant
@@ -212,6 +213,19 @@ func nativeSubtitleOffsetTime(pos time.Duration, offsetMs int64) time.Duration {
 	return sum
 }
 
+// SortedCueAt returns the latest active cue at pos using a cached prefix-max-end
+// index so dialogue gaps do not scan the preceding track.
+func (b *nativeSubtitleBridge) SortedCueAt(cues []subtitle.Cue, pos time.Duration) *subtitle.Cue {
+	b.bindCues(cues)
+	if len(cues) == 0 {
+		return nil
+	}
+	if b.sortedIdx == nil {
+		b.sortedIdx = subtitle.NewSortedCueIndex(cues)
+	}
+	return b.sortedIdx.At(pos)
+}
+
 // Extraction appends in-order batches in place or replaces the slice on merge.
 func (b *nativeSubtitleBridge) bindCues(cues []subtitle.Cue) {
 	var first *subtitle.Cue
@@ -222,7 +236,7 @@ func (b *nativeSubtitleBridge) bindCues(cues []subtitle.Cue) {
 		if b.first != first || len(cues) < b.length {
 			b.maxEnd = b.maxEnd[:0]
 		}
-		b.first, b.length, b.idx = first, len(cues), nil
+		b.first, b.length, b.idx, b.sortedIdx = first, len(cues), nil, nil
 	}
 }
 
@@ -368,5 +382,13 @@ func (a *app) applyEmbeddedCueBatch(reqID, subGen uint64, batch []subtitle.Cue) 
 		return
 	}
 	a.player.subCues = mergeSortedCues(a.player.subCues, batch)
+	const liveCueLimit = 1024
+	rolling := !a.isCurrentMediaFinite(0)
+	if lb := a.player.lookback; lb != nil {
+		rolling = !lb.IsFinite(time.Now())
+	}
+	if len(a.player.subCues) > liveCueLimit && rolling {
+		a.player.subCues = slices.Delete(a.player.subCues, 0, len(a.player.subCues)-liveCueLimit)
+	}
 	a.player.subStatus = fmt.Sprintf(a.trPlayer("已载入内嵌字幕（%d 条）"), len(a.player.subCues))
 }

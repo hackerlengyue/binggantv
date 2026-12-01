@@ -104,6 +104,7 @@ func loadMPVDLL(candidates []string) (*mpvLib, error) {
 			continue
 		}
 		if lib.waitEvent != nil {
+			_ = bindMPVDLLFunc(dll, &lib.observeProperty, "mpv_observe_property")
 			_ = bindMPVDLLFunc(dll, &lib.commandRet, "mpv_command_ret")
 			_ = bindMPVDLLFunc(dll, &lib.freeNodeContents, "mpv_free_node_contents")
 			_ = bindMPVDLLFunc(dll, &lib.errorString, "mpv_error_string")

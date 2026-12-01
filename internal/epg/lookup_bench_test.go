@@ -140,3 +140,22 @@ func BenchmarkEPGCacheKey(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkDay10K(b *testing.B) {
+	day := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	progs := make([]Programme, 10000)
+	for i := range progs {
+		start := day.Add(time.Duration(i-5000) * time.Hour)
+		progs[i] = Programme{Start: start, Stop: start.Add(time.Hour)}
+	}
+	spec := SourceSpec{URL: "https://example.com/guide.xml"}
+	guide := &Guide{LoadedAt: time.Now(), ProgramsByChannel: map[string][]Programme{"one": progs}}
+	m := NewManager("", time.Hour)
+	m.entries[guideCacheKey(spec)] = indexGuide(guide)
+	ch := model.Channel{model.KeyTvgID: "one"}
+	for b.Loop() {
+		if got := m.LookupForDate(b.Context(), nil, ch, []SourceSpec{spec}, day, day); len(got.Programs) != 24 {
+			b.Fatal(len(got.Programs))
+		}
+	}
+}

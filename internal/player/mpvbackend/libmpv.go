@@ -34,7 +34,8 @@ type mpvLib struct {
 	renderContextFree       func(ctx uintptr)
 	renderSetUpdateCallback func(ctx, callback, userdata uintptr)
 
-	waitEvent func(ctx uintptr, timeout float64) unsafe.Pointer
+	observeProperty func(ctx uintptr, userdata uint64, name *byte, format int32) int32
+	waitEvent       func(ctx uintptr, timeout float64) unsafe.Pointer
 
 	// Older libmpv releases do not return a playlist entry ID for loadfile.
 	commandRet       func(handle uintptr, args **byte, result *mpvNode) int32
@@ -133,6 +134,22 @@ func (b *Backend) configureEvents() {
 	if b.lib.waitEvent != nil && b.lib.commandRet != nil && b.lib.freeNodeContents != nil {
 		b.loadFileWithEntryID = b.lib.loadMPVPlaylistEntry
 	}
+	b.metadata.unobserved = allMetadata
+	if b.lib.waitEvent == nil || b.lib.observeProperty == nil {
+		return
+	}
+	b.metadata.unobserved = 0
+	for _, property := range []string{"video-params", "width", "height", "video-codec", "audio-codec", "audio-codec-name", "audio-params", "audio-channels", "hwdec-current", "track-list"} {
+		group := uint64(staticMetadata)
+		if property == "track-list" {
+			group = trackMetadata
+		}
+		// MPV_FORMAT_NONE requests change notifications without copying a node tree.
+		if b.lib.observeProperty(b.handle, group, &cString(property)[0], 0) < 0 {
+			b.metadata.unobserved |= group
+		}
+	}
+
 }
 
 // drainEvents consumes the mpv event queue without blocking. It runs on the
@@ -159,6 +176,10 @@ func (b *Backend) drainEvents() bool {
 		switch event.eventID {
 		case mpvEventIDNone:
 			return false
+		case mpvEventIDPropertyChange:
+			b.metadata.dirty |= event.replyUserdata & allMetadata
+		case mpvEventIDQueueOverflow, mpvEventIDFileLoaded:
+			b.metadata.dirty = allMetadata
 		case mpvEventIDEndFile:
 			if event.data == nil || len(b.activePlaylistEntries) == 0 {
 				continue

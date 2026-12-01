@@ -2,6 +2,7 @@ package epg
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -42,8 +43,9 @@ const (
 
 	// maxMemoryGuides and maxMemoryProgrammes cap the in-memory guide cache.
 	// Disk entries are never evicted by these limits.
-	maxMemoryGuides     = 4
-	maxMemoryProgrammes = 400_000
+	maxMemoryGuides           = 4
+	maxMemoryProgrammes       = 400_000
+	maxMemoryDescriptionBytes = 64 << 20
 
 	// maxDiskCacheBytes and maxDiskCacheAge bound the disk cache so guides for
 	// URLs, headers and proxy routes that are no longer used cannot accumulate
@@ -88,6 +90,7 @@ type Manager struct {
 	ttl           time.Duration
 	mu            sync.Mutex
 	diskMu        sync.RWMutex
+	pendingDisk   map[string]chan struct{} // latest scheduled publication per key, guarded by mu
 	entries       map[string]*guideEntry
 	flights       map[string]*guideFlight
 	forcedFlights map[string]*guideFlight
@@ -151,9 +154,10 @@ type guideFlight struct {
 }
 
 // guideWarm coalesces concurrent disk warmups for one cache key: the first
-// caller parses the cached guide and the others wait for its result instead of
+// caller starts the shared parse and the others wait for its result instead of
 // each building another in-memory copy. Results are published by closing done.
 type guideWarm struct {
+	cancel  context.CancelFunc
 	done    chan struct{}
 	waiters int
 	entry   *guideEntry
@@ -359,6 +363,7 @@ func NewManager(cacheDir string, ttl time.Duration) *Manager {
 		entries: make(map[string]*guideEntry), flights: make(map[string]*guideFlight),
 		forcedFlights: make(map[string]*guideFlight),
 		keyGen:        make(map[string]uint64),
+		pendingDisk:   make(map[string]chan struct{}),
 		warmups:       make(map[string]*guideWarm),
 		diyp:          make(map[diypScheduleKey]*diypEntry), maxDIYPBytes: maxDIYPCacheBytes,
 		warmSem:     make(chan struct{}, maxConcurrentWarmParses),
@@ -440,35 +445,44 @@ func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string)
 		return nil, false
 	}
 	m.mu.Lock()
-	if warm := m.warmups[key]; warm != nil {
-		warm.waiters++
-		m.mu.Unlock()
-		select {
-		case <-warm.done:
-			// Joining another lookup's warmup must not bypass this caller's proxy
-			// policy: the owner validated the recorded hops against its own policy,
-			// which may be more permissive than this caller's.
-			if warm.entry == nil || !warmHopsAllowed(spec, warm.entry.nativeHops) || !cacheRouteValid(spec) {
-				return nil, false
-			}
-			return warm.entry, true
-		case <-ctx.Done():
+	warm := m.warmups[key]
+	if warm == nil {
+		parseCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		warm = &guideWarm{done: make(chan struct{}), cancel: cancel}
+		m.warmups[key] = warm
+		go m.runWarm(parseCtx, spec, key, warm, m.gen.Load(), m.keyGen[key], m.keyGenEpoch)
+	}
+	warm.waiters++
+	m.mu.Unlock()
+	select {
+	case <-warm.done:
+		if warm.entry == nil || !warmHopsAllowed(spec, warm.entry.nativeHops) || !cacheRouteValid(spec) {
 			return nil, false
 		}
+		return warm.entry, true
+	case <-ctx.Done():
+		m.mu.Lock()
+		warm.waiters--
+		if warm.waiters == 0 {
+			if m.warmups[key] == warm {
+				delete(m.warmups, key)
+			}
+			warm.cancel()
+		}
+		m.mu.Unlock()
+		return nil, false
 	}
-	gen := m.gen.Load()
-	keyGen, keyGenEpoch := m.keyGen[key], m.keyGenEpoch
-	warm := &guideWarm{done: make(chan struct{}), waiters: 1}
-	m.warmups[key] = warm
-	m.mu.Unlock()
+}
 
+func (m *Manager) runWarm(ctx context.Context, spec SourceSpec, key string, warm *guideWarm, gen, keyGen, keyGenEpoch uint64) {
+	defer warm.cancel()
 	var loaded *guideEntry
 	if m.acquireParseSlot(ctx) == nil {
 		guide, hops := m.readDisk(ctx, spec, key)
 		if m.warmDiskHook != nil {
 			m.warmDiskHook()
 		}
-		if guide != nil {
+		if guide != nil && ctx.Err() == nil {
 			// The semaphore slot stays held through index construction: building
 			// the index allocates a full copy of the guide's lookup tables, so
 			// distinct guides must not do it concurrently beyond the same cap as
@@ -513,7 +527,6 @@ func (m *Manager) warmFromDisk(ctx context.Context, spec SourceSpec, key string)
 
 	warm.entry = loaded
 	close(warm.done)
-	return loaded, loaded != nil
 }
 
 // acquireParseSlot reserves a shared XMLTV parse slot. The caller releases it
@@ -902,7 +915,15 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 		flight.cached = true
 		hops = entry.nativeHops
 	} else {
-		entry, pending, flight.err = m.loadNetworkGuide(ctx, client, spec)
+		// Keep the slot until the closed spool is published or removed. Slow
+		// disk writes then cannot queue unbounded files behind diskMu.
+		select {
+		case m.downloadSem <- struct{}{}:
+			defer func() { <-m.downloadSem }()
+			entry, pending, flight.err = m.loadNetworkGuide(ctx, client, spec)
+		case <-ctx.Done():
+			flight.err = ctx.Err()
+		}
 		if pending != "" {
 			defer removeCacheFile(pending)
 		}
@@ -919,21 +940,15 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 		entry.nativeHops = hops
 	}
 
-	// Serialize memory publication with the disk replacement (or removal).
-	// A disk warmup that starts after keyGen advances must see the new file.
-	updateDisk := fetched && m.cacheDir != ""
-	if updateDisk {
-		m.diskMu.Lock()
-	}
+	var diskDone chan struct{}
 	flights := m.guideFlights(spec.ForceRefresh)
-	var publish bool
 	m.mu.Lock()
 	// A clear or cancellation may have invalidated this flight while it was loading.
 	if flights[key] == flight {
 		delete(flights, key)
 		// The epoch check catches a keyGen map reset: counters restart at zero,
 		// so a pre-reset flight could otherwise match a newer counter value.
-		publish = fetched && flight.keyGenEpoch == m.keyGenEpoch && flight.keyGen == m.keyGen[key]
+		publish := fetched && flight.keyGenEpoch == m.keyGenEpoch && flight.keyGen == m.keyGen[key]
 		if publish {
 			now := time.Now()
 			for expiredKey, entry := range m.entries {
@@ -944,6 +959,10 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 			flight.entry.lastUsed = now
 			m.entries[key] = flight.entry
 			m.enforceMemoryCapLocked(key)
+			if m.cacheDir != "" {
+				diskDone = make(chan struct{})
+				m.pendingDisk[key] = diskDone
+			}
 			m.bumpKeyGenLocked(key)
 			// A forced refresh can supersede a concurrent normal load that
 			// finished first. Keep its counter current only if it was valid
@@ -955,41 +974,53 @@ func (m *Manager) runLoad(ctx context.Context, client *http.Client, spec SourceS
 		}
 	}
 	m.mu.Unlock()
-	if updateDisk {
-		if publish {
-			if pending == "" {
-				_ = m.removeCacheFilesLocked(key)
-			} else {
-				m.publishCacheFilesLocked(key, pending, spec.URL, hops)
-			}
-		}
-		m.diskMu.Unlock()
-	}
 	close(flight.done)
+	if diskDone == nil {
+		return
+	}
+	m.diskMu.Lock()
+	defer m.diskMu.Unlock()
+	m.mu.Lock()
+	current := m.pendingDisk[key] == diskDone
+	m.mu.Unlock()
+	if current {
+		staged := m.stageGuideCacheFile(pending)
+		if staged == "" {
+			_ = m.removeCacheFilesLocked(key)
+		} else {
+			m.publishCacheFilesLocked(key, staged, spec.URL, hops)
+			_ = removeCacheFile(staged)
+		}
+	}
+	m.mu.Lock()
+	if m.pendingDisk[key] == diskDone {
+		delete(m.pendingDisk, key)
+	}
+	close(diskDone)
+	m.mu.Unlock()
 }
 
 // loadNetworkGuide stages the download before taking a slot for parsing and indexing.
 func (m *Manager) loadNetworkGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*guideEntry, string, error) {
-	select {
-	case m.downloadSem <- struct{}{}:
-		defer func() { <-m.downloadSem }()
-	case <-ctx.Done():
-		return nil, "", ctx.Err()
-	}
 	started := time.Now()
 	file, err := downloadGuide(ctx, client, spec)
 	if err != nil {
 		return nil, "", err
 	}
-	defer removeCacheFile(file.Name())
-	defer file.Close()
+	keepFile := false
+	defer func() {
+		file.Close()
+		if !keepFile {
+			_ = removeCacheFile(file.Name())
+		}
+	}()
 
 	if err := m.acquireParseSlot(ctx); err != nil {
 		return nil, "", err
 	}
 	entry, err := func() (*guideEntry, error) {
 		defer func() { <-m.warmSem }()
-		guide, err := readGuideResponse(file, started)
+		guide, err := readGuideResponse(ctx, file, started)
 		if guide == nil {
 			return nil, err
 		}
@@ -1006,7 +1037,14 @@ func (m *Manager) loadNetworkGuide(ctx context.Context, client *http.Client, spe
 	if err != nil || entry == nil {
 		return entry, "", err
 	}
-	return entry, m.stageGuideCacheFile(file, spec), nil
+	if m.cacheDir != "" {
+		info, err := file.Stat()
+		if err == nil && (m.maxDiskBytes <= 0 || info.Size() <= m.maxDiskBytes-int64(len(RedactURL(spec.URL)))-hopsSidecarBytes(spec)) {
+			keepFile = true
+			return entry, file.Name(), nil
+		}
+	}
+	return entry, "", nil
 }
 
 // enforceMemoryCapLocked evicts the least recently used in-memory guides past
@@ -1016,11 +1054,12 @@ func (m *Manager) enforceMemoryCapLocked(keep string) {
 	if len(m.entries) == 0 {
 		return
 	}
-	total := 0
+	total, descriptions := 0, 0
 	for _, entry := range m.entries {
 		total += entry.programmes
+		descriptions += entry.guide.descriptionBytes
 	}
-	for len(m.entries) > maxMemoryGuides || total > maxMemoryProgrammes {
+	for len(m.entries) > maxMemoryGuides || total > maxMemoryProgrammes || descriptions > maxMemoryDescriptionBytes {
 		victim := ""
 		var oldest time.Time
 		for key, entry := range m.entries {
@@ -1035,6 +1074,7 @@ func (m *Manager) enforceMemoryCapLocked(keep string) {
 			return
 		}
 		total -= m.entries[victim].programmes
+		descriptions -= m.entries[victim].guide.descriptionBytes
 		delete(m.entries, victim)
 	}
 }
@@ -1069,6 +1109,14 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 	// paired hop sidecar so a concurrent disk commit on this Manager cannot
 	// tear (guide, hops), while XMLTV parsing proceeds unlocked.
 	m.diskMu.RLock()
+	m.mu.Lock()
+	pending := m.pendingDisk[key] != nil
+	m.mu.Unlock()
+	if pending {
+		m.diskMu.RUnlock()
+		return nil, nil
+	}
+
 	info, err := os.Lstat(name)
 	if err != nil || !freshGuideFile(info, time.Now(), ttl) {
 		m.diskMu.RUnlock()
@@ -1127,7 +1175,7 @@ func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*G
 
 	// A plain-XML *os.File implements io.ReadSeeker, so ParseXMLTV streams it
 	// without a replay copy and only rewinds for a malformed guide.
-	guide, err := ParseXMLTV(file)
+	guide, err := parseXMLTVSeekable(ctx, file, 0, maxXMLTVBytes, time.Now())
 	if err != nil {
 		return nil, nil
 	}
@@ -1390,7 +1438,9 @@ func (m *Manager) pruneDiskCacheLocked(keepKey string) {
 	// reclaimed once their file is gone, including when a scanner holds a sidecar.
 	evict := func(guide diskGuide) int64 {
 		m.mu.Lock()
-		m.deleteEntryLocked(guide.key)
+		if m.pendingDisk[guide.key] == nil {
+			m.deleteEntryLocked(guide.key)
+		}
 		m.mu.Unlock()
 		if err := removeCacheFile(filepath.Join(m.cacheDir, guide.key)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0
@@ -1503,26 +1553,31 @@ func downloadGuide(ctx context.Context, client *http.Client, spec SourceSpec) (*
 	return file, nil
 }
 
-func (m *Manager) stageGuideCacheFile(file *os.File, spec SourceSpec) string {
-	reserve := int64(len(RedactURL(spec.URL))) + hopsSidecarBytes(spec)
-	info, err := file.Stat()
-	if err != nil || (m.maxDiskBytes > 0 && info.Size() > m.maxDiskBytes-reserve) {
+// Move the closed private download into the cache directory. A copy is
+// necessary only when the scratch and cache directories cannot share a rename.
+func (m *Manager) stageGuideCacheFile(path string) string {
+	if path == "" || os.MkdirAll(m.cacheDir, 0700) != nil {
 		return ""
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	name := filepath.Join(m.cacheDir, cacheTempPrefix+rand.Text())
+	if os.Rename(path, name) == nil {
+		return name
+	}
+	src, err := os.Open(path)
+	if err != nil {
 		return ""
 	}
-	pending := m.newCacheFile(reserve)
-	if pending == nil {
+	defer src.Close()
+	dst, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
 		return ""
 	}
-	_, copyErr := io.Copy(struct{ io.Writer }{pending}, file)
-	closeErr := pending.Close()
-	if copyErr != nil || closeErr != nil || pending.failed {
-		_ = removeCacheFile(pending.Name())
-		return ""
+	_, err = io.Copy(dst, src)
+	if errors.Join(err, dst.Close()) == nil {
+		return name
 	}
-	return pending.Name()
+	_ = removeCacheFile(name)
+	return ""
 }
 
 // hopsSidecarBytes projects the size of the hop sidecar a commit for spec will
@@ -1545,7 +1600,7 @@ func hopsSidecarBytes(spec SourceSpec) int64 {
 	return int64(len(data))
 }
 
-func readGuideResponse(body io.Reader, started time.Time) (*Guide, error) {
+func readGuideResponse(ctx context.Context, body io.Reader, started time.Time) (*Guide, error) {
 	var seekable io.ReadSeeker
 	var startPos int64
 	if rs, ok := body.(io.ReadSeeker); ok {
@@ -1553,7 +1608,7 @@ func readGuideResponse(body io.Reader, started time.Time) (*Guide, error) {
 			seekable, startPos = rs, pos
 		}
 	}
-	reader, closeReader, err := openEPGReader(body)
+	reader, closeReader, err := openEPGReader(cancelReader{ctx, body})
 	if err != nil {
 		return nil, err
 	}
@@ -1578,54 +1633,9 @@ func readGuideResponse(body io.Reader, started time.Time) (*Guide, error) {
 		if _, err := seekable.Seek(startPos, io.SeekStart); err != nil {
 			return nil, err
 		}
-		return parseXMLTVSeekable(seekable, startPos, maxXMLTVBytes, started)
+		return parseXMLTVSeekable(ctx, seekable, startPos, maxXMLTVBytes, started)
 	}
 	return parseXMLTVWithLimit(reader, maxXMLTVBytes-skipped, started)
-}
-
-// A cache write failure or an over-budget write leaves the response readable by
-// the parser. limit caps how many bytes may reach the scratch file; once the
-// next write would exceed it the file is abandoned (and removed as soon as the
-// platform allows) and the guide stays in memory only. A negative limit is
-// unlimited.
-type cacheFile struct {
-	*os.File
-	failed  bool
-	written int64
-	limit   int64
-}
-
-func (f *cacheFile) Write(p []byte) (int, error) {
-	if !f.failed {
-		if f.limit >= 0 && f.written+int64(len(p)) > f.limit {
-			f.failed = true
-			// The staging caller closes and removes the abandoned file.
-			return len(p), nil
-		}
-		f.written += int64(len(p))
-		_, err := f.File.Write(p)
-		f.failed = err != nil
-	}
-	return len(p), nil
-}
-
-// newCacheFile creates a scratch file for an incoming guide, capping writes so
-// an oversized guide can never exceed the disk byte budget on its own: the cap
-// is the budget minus reserve bytes of sidecars the caller will publish with
-// it. A nonpositive budget disables the cap.
-func (m *Manager) newCacheFile(reserve int64) *cacheFile {
-	if m.cacheDir == "" || os.MkdirAll(m.cacheDir, 0o700) != nil {
-		return nil
-	}
-	file, err := os.CreateTemp(m.cacheDir, cacheTempPrefix+"*")
-	if err != nil {
-		return nil
-	}
-	limit := int64(-1)
-	if m.maxDiskBytes > 0 {
-		limit = max(0, m.maxDiskBytes-reserve)
-	}
-	return &cacheFile{File: file, limit: limit}
 }
 
 // readEPGSidecar reads one guide sidecar (.hops or .url). Sidecar names live in
@@ -1823,6 +1833,7 @@ func (m *Manager) runMutationHook() {
 // that were already in flight for it. Disk files are reclaimed separately
 // under diskMu, outside m.mu.
 func (m *Manager) deleteEntryLocked(key string) {
+	delete(m.pendingDisk, key)
 	delete(m.entries, key)
 	// Dropping the flight keeps its result out of the cache while its waiters
 	// still finish, instead of failing them with context.Canceled.
@@ -1922,8 +1933,23 @@ func (m *Manager) removeCacheFilesLocked(key string) error {
 	return errors.Join(failures...)
 }
 
+// waitDiskWrites waits for publications scheduled by completed lookups. Disk
+// inventory callers can then see their results without delaying playback.
+func (m *Manager) waitDiskWrites() {
+	m.mu.Lock()
+	pending := make([]chan struct{}, 0, len(m.pendingDisk))
+	for _, done := range m.pendingDisk {
+		pending = append(pending, done)
+	}
+	m.mu.Unlock()
+	for _, done := range pending {
+		<-done
+	}
+}
+
 // CacheStats reports the number and size of committed disk cache files.
 func (m *Manager) CacheStats() (files int, bytes int64) {
+	m.waitDiskWrites()
 	if m.cacheDir == "" {
 		return 0, 0
 	}
@@ -1950,6 +1976,7 @@ func (m *Manager) ClearCache() error {
 	defer m.diskMu.Unlock()
 	m.mu.Lock()
 	clear(m.entries)
+	clear(m.pendingDisk)
 	clear(m.flights)
 	clear(m.forcedFlights)
 	// Detach in-flight disk warmups so a lookup that starts after this clear

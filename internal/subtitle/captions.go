@@ -338,19 +338,37 @@ func formatASSText(text string, scratch []byte) (string, []byte) {
 	}
 	scratch = scratch[:0]
 	remaining := text
+	drawing := false
 	for {
 		plain, override, found := strings.Cut(remaining, "{")
 		if !found {
 			break
 		}
-		_, rest, closed := strings.Cut(override, "}")
+		tags, rest, closed := strings.Cut(override, "}")
 		if !closed {
 			break
 		}
-		scratch = append(scratch, plain...)
+		if !drawing {
+			scratch = append(scratch, plain...)
+		}
+		_, tags, _ = strings.Cut(tags, `\`)
+		for tag := range strings.SplitSeq(tags, `\`) {
+			if level, ok := strings.CutPrefix(tag, "p"); ok {
+				level = strings.TrimSpace(level)
+				n := 0
+				for n < len(level) && level[n] >= '0' && level[n] <= '9' {
+					n++
+				}
+				if n > 0 {
+					drawing = strings.Trim(level[:n], "0") != ""
+				}
+			}
+		}
 		remaining = rest
 	}
-	scratch = append(scratch, remaining...)
+	if !drawing {
+		scratch = append(scratch, remaining...)
+	}
 	read, written := 0, 0
 	for {
 		next := bytes.IndexByte(scratch[read:], '\\')
@@ -895,6 +913,37 @@ func CueAtSorted(cues []Cue, pos time.Duration) *Cue {
 	return cueAtSorted(cues, pos)
 }
 
+// SortedCueIndex accelerates repeated playback lookups on a start-sorted track.
+// It retains the original cues so later text translations remain visible.
+// Rebuild it whenever the slice or its start/end timings change.
+type SortedCueIndex struct {
+	cues   []Cue
+	maxEnd []time.Duration
+}
+
+func NewSortedCueIndex(cues []Cue) *SortedCueIndex {
+	idx := &SortedCueIndex{cues: cues, maxEnd: make([]time.Duration, len(cues))}
+	for i, c := range cues {
+		idx.maxEnd[i] = c.End
+		if i > 0 {
+			idx.maxEnd[i] = max(idx.maxEnd[i-1], c.End)
+		}
+	}
+	return idx
+}
+
+// At returns the same cue as CueAtSorted. A gap costs one binary search.
+func (idx *SortedCueIndex) At(pos time.Duration) *Cue {
+	if idx == nil {
+		return nil
+	}
+	hi := sort.Search(len(idx.cues), func(i int) bool { return idx.cues[i].Start > pos })
+	if hi == 0 || idx.maxEnd[hi-1] <= pos {
+		return nil
+	}
+	return latestActiveCue(idx.cues[:hi], pos)
+}
+
 func cuesSortedByStart(cues []Cue) bool {
 	for i := 1; i < len(cues); i++ {
 		if cues[i].Start < cues[i-1].Start {
@@ -920,7 +969,11 @@ func cueAtLinear(cues []Cue, pos time.Duration) *Cue {
 // Within that start time it chooses the first active cue in input order.
 func cueAtSorted(cues []Cue, pos time.Duration) *Cue {
 	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > pos })
-	for i := hi - 1; i >= 0; i-- {
+	return latestActiveCue(cues[:hi], pos)
+}
+
+func latestActiveCue(cues []Cue, pos time.Duration) *Cue {
+	for i := len(cues) - 1; i >= 0; i-- {
 		if pos >= cues[i].End {
 			continue
 		}

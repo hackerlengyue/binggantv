@@ -704,7 +704,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		`SELECT id, proxy_id,
 		        CASE WHEN `+matchChannels+` THEN channels_json ELSE '' END,
 		        CASE WHEN `+matchLastPlay+` THEN last_play_json ELSE '' END
-		 FROM configs
+		 FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
 		 WHERE proxy_id = ?2 OR `+matchChannels+` OR `+matchLastPlay, needle, id,
 	)
 	if err != nil {
@@ -773,38 +773,18 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			continue
 		}
 		var newRev int64
-		switch {
-		case it.channelsJSON == "" && !lastPlayChanged:
-			// The row matched only through proxy_id (or its channel list is already empty),
-			// so clearing the binding must not rewrite — and must never blank — channels_json.
-			if err := tx.QueryRow(
-				`UPDATE configs SET proxy_id = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-				nextProxyID, it.cfgID,
-			).Scan(&newRev); err != nil {
+		if lastPlayChanged {
+			if _, err := tx.Exec(`UPDATE config_last_play SET last_play_json=? WHERE config_id=?`, nextLastPlayJSON, it.cfgID); err != nil {
 				return nil, err
 			}
-		case it.channelsJSON == "":
-			// Matched through last_play_json: leave channels_json untouched.
-			if err := tx.QueryRow(
-				`UPDATE configs SET proxy_id = ?, last_play_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-				nextProxyID, nextLastPlayJSON, it.cfgID,
-			).Scan(&newRev); err != nil {
-				return nil, err
-			}
-		case !lastPlayChanged:
-			if err := tx.QueryRow(
-				`UPDATE configs SET proxy_id = ?, channels_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-				nextProxyID, nextChannelsJSON, it.cfgID,
-			).Scan(&newRev); err != nil {
-				return nil, err
-			}
-		default:
-			if err := tx.QueryRow(
-				`UPDATE configs SET proxy_id = ?, channels_json = ?, last_play_json = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-				nextProxyID, nextChannelsJSON, nextLastPlayJSON, it.cfgID,
-			).Scan(&newRev); err != nil {
-				return nil, err
-			}
+		}
+		if it.channelsJSON == "" {
+			err = tx.QueryRow(`UPDATE configs SET proxy_id=?,rev=rev+1 WHERE id=? RETURNING rev`, nextProxyID, it.cfgID).Scan(&newRev)
+		} else {
+			err = tx.QueryRow(`UPDATE configs SET proxy_id=?,channels_json=?,rev=rev+1 WHERE id=? RETURNING rev`, nextProxyID, nextChannelsJSON, it.cfgID).Scan(&newRev)
+		}
+		if err != nil {
+			return nil, err
 		}
 		updatedRevs[it.cfgID] = newRev
 	}

@@ -660,8 +660,11 @@ func normalizeCaptionText(text string) string {
 // between two CJK characters, before CJK punctuation, and after CJK
 // punctuation. Latin word spacing is preserved.
 func tidyCJKPunctuation(text string) string {
+	if !strings.Contains(text, " ") {
+		return text
+	}
 	runes := []rune(text)
-	out := make([]rune, 0, len(runes))
+	out := runes[:0]
 	for i, r := range runes {
 		if r != ' ' {
 			out = append(out, r)

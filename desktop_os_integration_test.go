@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -268,6 +269,18 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	wm.mainWinGen = 7
 	wm.mu.Unlock()
 
+	dispatches := make(chan func(), 4)
+	wm.setDispatchRunner(func(fn func()) { dispatches <- fn })
+	publishRecents := func() {
+		t.Helper()
+		select {
+		case fn := <-dispatches:
+			fn()
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing recent-document completion")
+		}
+	}
+
 	// 1. Main window: playlists import + recent, videos play + recent, unknown ignored.
 	reset()
 	wm.handleMainWindowFileDrop(&mygo.FileDropEvent{
@@ -279,6 +292,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	if len(videoCalls) != 1 || videoCalls[0].ch.Name() != "movie.mkv" || videoCalls[0].idx != 0 || len(videoCalls[0].playlist) != 1 {
 		t.Fatalf("main drop videoCalls = %+v", videoCalls)
 	}
+	publishRecents()
 	if !reflect.DeepEqual(recentDocs, []string{playlistPath, videoPath}) {
 		t.Fatalf("main drop recentDocs = %v, want [%s %s]", recentDocs, playlistPath, videoPath)
 	}
@@ -295,6 +309,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	if len(subCalls) != 1 || subCalls[0].path != subPath || subCalls[0].reqID != beforeReq+1 {
 		t.Fatalf("player drop subCalls = %+v, want path=%s reqID=%d", subCalls, subPath, beforeReq+1)
 	}
+	publishRecents()
 	if !reflect.DeepEqual(recentDocs, []string{videoPath, video2Path}) {
 		t.Fatalf("player drop recentDocs = %v", recentDocs)
 	}
@@ -310,6 +325,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	if len(playlistCalls) != 1 || playlistCalls[0].path != txtPlaylistPath || playlistCalls[0].winGen != 8 {
 		t.Fatalf("player playlist drop calls = %+v, want gen=8", playlistCalls)
 	}
+	publishRecents()
 	if !reflect.DeepEqual(recentDocs, []string{txtPlaylistPath}) {
 		t.Fatalf("player playlist drop recentDocs = %v", recentDocs)
 	}
@@ -325,6 +341,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	if len(playlistCalls) != 0 || len(subCalls) != 0 {
 		t.Fatalf("quickplay drop should ignore non-video files, got playlists=%v subs=%v", playlistCalls, subCalls)
 	}
+	publishRecents()
 	if !reflect.DeepEqual(recentDocs, []string{video2Path}) {
 		t.Fatalf("quickplay drop recentDocs = %v", recentDocs)
 	}

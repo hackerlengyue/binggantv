@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -593,7 +594,7 @@ func TestFailedMigrationLeavesLegacySchemaAndKeysIntact(t *testing.T) {
 	}
 	defer st.Close()
 	if _, err := st.db.Exec(`PRAGMA user_version=0;
-		ALTER TABLE configs DROP COLUMN last_play_json;
+		ALTER TABLE configs DROP COLUMN category_map_json;
 		INSERT INTO favorites VALUES ('old', '{"name":"News","url":"https://example.com/news"}', 0, 0);
 		CREATE TRIGGER stop_migration BEFORE INSERT ON kv_settings BEGIN SELECT RAISE(ABORT, 'test migration failure'); END;`); err != nil {
 		t.Fatal(err)
@@ -602,7 +603,7 @@ func TestFailedMigrationLeavesLegacySchemaAndKeysIntact(t *testing.T) {
 		t.Fatal("expected injected migration failure")
 	}
 	var cols, keys int
-	if err := st.db.QueryRow(`SELECT (SELECT COUNT(*) FROM pragma_table_info('configs') WHERE name='last_play_json'),
+	if err := st.db.QueryRow(`SELECT (SELECT COUNT(*) FROM pragma_table_info('configs') WHERE name='category_map_json'),
 		(SELECT COUNT(*) FROM favorites WHERE key='old')`).Scan(&cols, &keys); err != nil {
 		t.Fatal(err)
 	}
@@ -661,5 +662,83 @@ func TestCheckedConfigEditComparesJSONValues(t *testing.T) {
 		if _, err := st.UpdateConfigMetadataChecked(&next, fresh); !errors.Is(err, ErrConfigConflict) {
 			t.Errorf("changed %s: got %v", change.column, err)
 		}
+	}
+}
+
+func TestLastPlayMigrationAndZapWAL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "playlist.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	channels := make([]model.Channel, 10000)
+	for i := range channels {
+		channels[i] = model.Channel{model.KeyURL: fmt.Sprintf("https://stream.example/channel/%d", i)}
+	}
+	cfg := &model.Config{ID: "huge", Channels: channels}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`PRAGMA user_version=3; DROP TABLE config_last_play;
+	ALTER TABLE configs ADD COLUMN last_play_json TEXT NOT NULL DEFAULT '';
+	UPDATE configs SET last_play_json='{"url":"https://old.example"}'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.init(); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := st.GetConfig(cfg.ID)
+	if err != nil || snap.LastPlay.URL() != "https://old.example" || snap.Rev != cfg.Rev {
+		t.Fatalf("invalid migrated playback state: %v", err)
+	}
+	if _, err := st.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateConfigLastPlay(cfg.ID, channels[0]); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := info.Size(); n <= 32 || n > 16<<10 {
+		t.Fatalf("one zap wrote %d WAL bytes", n)
+	}
+}
+
+func TestDeleteConfigsAndReconcileAtomic(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, id := range []string{"a", "b", "c"} {
+		if err := st.SaveConfig(&model.Config{ID: id, Channels: []model.Channel{{model.KeyURL: "https://example.com/" + id}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SelectConfig("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`CREATE TRIGGER fail_batch BEFORE DELETE ON configs WHEN OLD.id='b' BEGIN SELECT RAISE(ABORT,'stop');END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DeleteConfigsAndReconcile([]string{"a", "b"}); err == nil {
+		t.Fatal("partial batch succeeded")
+	}
+	if id, err := st.SelectedConfigID(); err != nil || id != "a" {
+		t.Fatalf("rollback selected %q, %v", id, err)
+	}
+	if _, err := st.db.Exec("DROP TRIGGER fail_batch"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.DeleteConfigsAndReconcile([]string{"a", "a", "absent", "b"})
+	if err != nil || id != "c" {
+		t.Fatalf("selection %q, %v", id, err)
+	}
+	var remaining int
+	if err := st.db.QueryRow("SELECT count(*) FROM config_last_play").Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("playback rows %d, %v", remaining, err)
 	}
 }

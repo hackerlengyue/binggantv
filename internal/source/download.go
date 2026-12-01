@@ -50,7 +50,7 @@ func DoWithBodyIdle(client *http.Client, req *http.Request, idle time.Duration) 
 		cancel(context.DeadlineExceeded)
 	}
 	if err == nil && ctx.Err() == nil {
-		resp.Body = &idleResponseBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, idle: idle}
+		resp.Body = &idleResponseBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, idle: idle, timer: timer}
 		return resp, nil
 	}
 	if resp != nil && resp.Body != nil {
@@ -68,15 +68,16 @@ type idleResponseBody struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	idle   time.Duration
+	timer  *time.Timer
 }
 
 func (b *idleResponseBody) Read(p []byte) (int, error) {
 	if cause := context.Cause(b.ctx); cause != nil {
 		return 0, cause
 	}
-	timer := time.AfterFunc(b.idle, func() { b.cancel(context.DeadlineExceeded) })
+	b.timer.Reset(b.idle)
 	n, err := b.ReadCloser.Read(p)
-	if !timer.Stop() {
+	if !b.timer.Stop() {
 		b.cancel(context.DeadlineExceeded)
 	}
 	if cause := context.Cause(b.ctx); cause != nil {

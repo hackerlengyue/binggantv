@@ -489,21 +489,26 @@ func (a *app) startScanTool() {
 	go func() {
 		var lastDispatch time.Time
 		var lastTotal int
-		results, phase, runErr := scan.Run(ctx, cfg, func(p scan.Progress) {
-			lastTotal = p.Total
-			now := time.Now()
-			isImportant := p.Phase != scan.PhaseRunning || (p.Latest != nil && p.Latest.Reachable) || now.Sub(lastDispatch) >= 80*time.Millisecond
-			if !isImportant {
+		var batchMu sync.Mutex
+		var hits []scan.Result
+		var latest scan.Progress
+		var queued bool
+		var timer *time.Timer
+		var finished bool
+		flush := func() {
+			batchMu.Lock()
+			if finished {
+				batchMu.Unlock()
 				return
 			}
-			lastDispatch = now
-			snap := p
-			var latestCopy *scan.Result
-			if p.Latest != nil {
-				cp := *p.Latest
-				latestCopy = &cp
-			}
+			lastDispatch = time.Now()
+			batchMu.Unlock()
 			a.dispatchTo(progressScope, func() {
+				batchMu.Lock()
+				snap, batch := latest, hits
+				hits = nil
+				queued = false
+				batchMu.Unlock()
 				scanStateMu.Lock()
 				if a.scanGen != myGen || !a.scanRunning {
 					scanStateMu.Unlock()
@@ -513,10 +518,8 @@ func (a *app) startScanTool() {
 				a.scanTotal = snap.Total
 				a.scanCompleted = snap.Completed
 				a.scanFound = snap.Found
-				if latestCopy != nil && latestCopy.Reachable {
-					// O(1) dedup + amortized append: publishing N hits no longer copies
-					// the whole result slice once per hit.
-					a.appendScanReachLocked(*latestCopy)
+				for _, hit := range batch {
+					a.appendScanReachLocked(hit)
 				}
 				scanStateMu.Unlock()
 				if snap.Total > 0 {
@@ -525,7 +528,29 @@ func (a *app) startScanTool() {
 					a.setWindowProgress(winScopeScan, 0, mygo.ProgressIndeterminate)
 				}
 			})
+		}
+		results, phase, runErr := scan.Run(ctx, cfg, func(p scan.Progress) {
+			lastTotal = p.Total
+			batchMu.Lock()
+			defer batchMu.Unlock()
+			if p.Latest != nil && p.Latest.Reachable {
+				hits = append(hits, *p.Latest)
+			}
+			p.Latest = nil
+			latest = p
+			if queued {
+				return
+			}
+			queued = true
+			timer = time.AfterFunc(max(0, 80*time.Millisecond-time.Since(lastDispatch)), flush)
 		})
+		batchMu.Lock()
+		finished = true
+		if timer != nil {
+			timer.Stop()
+		}
+		batchMu.Unlock()
+
 		cancel()
 
 		reachable := make([]scan.Result, 0, len(results))
@@ -551,6 +576,7 @@ func (a *app) startScanTool() {
 			a.scanCompleted = len(results)
 			a.scanFound = len(reachable)
 			a.resetScanSeenLocked()
+			a.scanResults = reachable
 			if runErr != nil {
 				var exp *scan.ExpansionError
 				if errors.As(runErr, &exp) {
@@ -562,7 +588,6 @@ func (a *app) startScanTool() {
 				a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
 				return
 			}
-			a.scanResults = reachable
 			if phase == scan.PhaseCancelled {
 				notice = fmt.Sprintf(cancelledNotice, len(reachable))
 			} else {

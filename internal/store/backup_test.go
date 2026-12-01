@@ -1300,7 +1300,7 @@ func TestFavoriteRestoreVisibleAcrossOpenHandles(t *testing.T) {
 
 func TestExportRejectsDamagedChannelSnapshots(t *testing.T) {
 	for _, tc := range []struct{ table, column string }{
-		{"configs", "headers_json"}, {"configs", "last_play_json"}, {"favorites", "channel_json"}, {"recently_play", "channel_json"},
+		{"configs", "headers_json"}, {"config_last_play", "last_play_json"}, {"favorites", "channel_json"}, {"recently_play", "channel_json"},
 	} {
 		t.Run(tc.table+"/"+tc.column, func(t *testing.T) {
 			st, err := Open(":memory:")

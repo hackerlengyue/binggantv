@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"math"
 	"runtime"
@@ -357,6 +358,7 @@ func configFormTitleKeyForApp(a *app, explicitTitle string) string {
 }
 
 type windowManager struct {
+	dropCancel            map[windowScope]context.CancelFunc
 	mu                    sync.Mutex
 	mainWin               *mygo.Window
 	playerWin             *mygo.Window
@@ -1405,6 +1407,7 @@ func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 		m.mu.Lock()
 		if m.quickWin == win {
 			m.quickWin = nil
+			m.cancelDrop(winScopeQuick)
 			m.quickWinGen++
 		}
 		m.mu.Unlock()
@@ -2169,6 +2172,7 @@ func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
 	prevPinned := m.playerMiniPrevPinned
 	if closedPlayer {
 		m.playerWin = nil
+		m.cancelDrop(winScopePlayer)
 		m.playerMiniHasBounds = false
 		m.playerMiniPrevPinned = false
 		m.pendingMiniAfterFullScreenExit = false
@@ -2454,6 +2458,7 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		closedMain := m.mainWin == win
 		if closedMain {
 			m.mainWin = nil
+			m.cancelDrop(winScopeMain)
 			m.mainWinGen++
 		}
 		m.mu.Unlock()

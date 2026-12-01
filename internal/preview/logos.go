@@ -42,6 +42,7 @@ type logoEntry struct {
 // LogoResolver resolves built-in channel logo PNGs by normalized channel name (APTV Ch. 13.5).
 // Supports both normal dark-friendly assets (`CCTV1.png`) and light-mode variants (`CCTV1-light.png`).
 type LogoResolver struct {
+	scanMu   sync.Mutex // orders rebuilds without blocking readers of the published index
 	decodeMu sync.Mutex // serializes cold decodes of the same asset
 	mu       sync.RWMutex
 	normal   map[string]logoEntry // normalized key -> entry
@@ -122,16 +123,19 @@ func (r *LogoResolver) IsIndexed() bool {
 // until the scan completes, so a lazy resolver never observes a partially built (empty) index and
 // reports a false miss. Use Reload to pick up logo files added after the first scan.
 func (r *LogoResolver) Index() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.indexed.Load() {
 		return
 	}
-	r.scanLocked()
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+	if !r.indexed.Load() {
+		r.rebuild(false)
+	}
 }
 
-// scanLocked rebuilds the normal/light filename indexes from r.dirs. Caller must hold r.mu.
-func (r *LogoResolver) scanLocked() {
+// rebuild prepares new maps while renderers continue using the previous index.
+// The caller serializes publications with scanMu.
+func (r *LogoResolver) rebuild(reload bool) {
 	normMap := make(map[string]logoEntry, 512)
 	lightMap := make(map[string]logoEntry, 128)
 	hashedMap := make(map[string]logoEntry, 8)
@@ -176,6 +180,17 @@ func (r *LogoResolver) scanLocked() {
 			}
 		}
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if reload {
+		r.gen++
+		clear(r.decoded)
+		r.decodedBytes = 0
+		if r.lru != nil {
+			r.lru.Init()
+		}
+		clear(r.lruIndex)
+	}
 	r.normal = normMap
 	r.light = lightMap
 	r.hashed = hashedMap
@@ -187,16 +202,9 @@ func (r *LogoResolver) scanLocked() {
 // also bumps the resolver generation, which invalidates any decode that already
 // read a now-replaced logo file and has not published its result yet.
 func (r *LogoResolver) Reload() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.gen++
-	clear(r.decoded)
-	r.decodedBytes = 0
-	if r.lru != nil {
-		r.lru.Init()
-	}
-	r.lruIndex = make(map[string]*list.Element)
-	r.scanLocked()
+	r.scanMu.Lock()
+	defer r.scanMu.Unlock()
+	r.rebuild(true)
 }
 
 // Count returns total indexed built-in logo assets.
@@ -255,8 +263,6 @@ func (r *LogoResolver) resolvePathLocked(key string, lightTheme bool) string {
 // when it is already in memory. It never calls Index() itself, never performs
 // os.Stat/os.Open/image.Decode, and answers immediately before the index is
 // published, so a UI pass may call it for every visible card every frame.
-// (A caller that runs Index concurrently still serializes on the resolver lock
-// for the duration of that one scan.)
 //
 // Returns hit=true with the cached image; otherwise it returns the indexed
 // asset path (or "" when nothing matches) so the caller can dispatch

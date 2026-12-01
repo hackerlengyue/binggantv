@@ -1244,10 +1244,10 @@ func NewLiveASRSession(config LiveASRConfig, onLine func(LiveSubtitleLine)) *Liv
 // ID. Only final captions are translated and added to context. A provider
 // failure still emits the original line and returns the translation error.
 func (s *LiveASRSession) FeedCaption(ctx context.Context, text string, final bool) error {
-	return s.feedCaption(ctx, LiveSubtitleLine{Original: text, Final: final, Timestamp: time.Now()})
+	return s.feedCaption(ctx, LiveSubtitleLine{Original: text, Final: final, Timestamp: time.Now()}, nil)
 }
 
-func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine) error {
+func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine, jobs chan<- captionTranslation) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1305,27 +1305,18 @@ func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine)
 	line.ID = id
 	line.Original = text
 	var translationErr error
+	var queued captionTranslation
 	if line.Final {
 		if s.config.Translator != nil {
-			beforeVer := s.config.Translator.ConfigVersion()
-			translated, tErr := s.config.Translator.Translate(ctx, text, s.history, s.config.Media)
-			afterVer := s.config.Translator.ConfigVersion()
-			if afterVer != beforeVer && ctx.Err() == nil {
-				// Provider or target language changed while translation was in flight:
-				// discard the stale result and re-translate once against the new config.
-				beforeVer = afterVer
-				translated, tErr = s.config.Translator.Translate(ctx, text, s.history, s.config.Media)
-				afterVer = s.config.Translator.ConfigVersion()
-				if afterVer != beforeVer {
-					translated = ""
-					tErr = nil
+			if jobs == nil {
+				translationErr = s.translateCaption(ctx, &line, s.history)
+			} else {
+				// The queue holds optional translations only. Every original
+				// reaches the callback below, including under queue pressure.
+				if len(jobs) < cap(jobs) {
+					queued = captionTranslation{line: line, history: slices.Clone(s.history)}
 				}
 			}
-			line.Translated = translated
-			if line.Translated != "" {
-				line.TranslationGen = afterVer
-			}
-			translationErr = tErr
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1347,7 +1338,74 @@ func (s *LiveASRSession) feedCaption(ctx context.Context, line LiveSubtitleLine)
 	if s.onLine != nil {
 		s.onLine(line)
 	}
+	if queued.line.ID != 0 {
+		// The submission gate admits one producer. Capacity checked above
+		// remains available while the original is delivered.
+		jobs <- queued
+	}
 	return translationErr
+}
+
+type captionTranslation struct {
+	line    LiveSubtitleLine
+	history []string
+}
+
+func (s *LiveASRSession) translateCaption(ctx context.Context, line *LiveSubtitleLine, history []string) error {
+	t := s.config.Translator
+	// Retry once if settings changed during the provider call.
+	for range 2 {
+		version := t.ConfigVersion()
+		translated, err := t.Translate(ctx, line.Original, history, s.config.Media)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if t.ConfigVersion() != version {
+			continue
+		}
+		if translated != "" {
+			line.Translated = translated
+			line.TranslationGen = version
+		}
+		return err
+	}
+	return nil
+}
+
+// One worker per audio capture. The submission gate serializes callbacks so a
+// translated update cannot overtake its own original. Provider I/O never owns it.
+func (s *LiveASRSession) translateCaptions(ctx context.Context, jobs <-chan captionTranslation) {
+	for job := range jobs {
+		if ctx.Err() != nil {
+			return
+		}
+		err := s.translateCaption(ctx, &job.line, job.history)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			if s.config.OnTranslationError != nil {
+				s.config.OnTranslationError(err)
+			}
+			continue
+		}
+		if job.line.Translated == "" || s.onLine == nil {
+			continue
+		}
+		s.publishTranslation(ctx, job.line)
+	}
+}
+
+func (s *LiveASRSession) publishTranslation(ctx context.Context, line LiveSubtitleLine) {
+	select {
+	case s.gate <- struct{}{}:
+		defer func() { <-s.gate }()
+	case <-ctx.Done():
+		return
+	}
+	if ctx.Err() == nil && line.TranslationGen == s.config.Translator.ConfigVersion() {
+		s.onLine(line)
+	}
 }
 
 type localASR struct {
@@ -3034,6 +3092,29 @@ func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.
 		}
 	}
 
+	// Give translation its own cancellation lifetime so a clean audio EOF can
+	// drain completed captions, while cancellation stops pending provider I/O.
+	var translations chan captionTranslation
+	var translationDone chan error
+	translationCtx, cancelTranslations := context.WithCancel(ctx)
+	defer cancelTranslations()
+	if s.config.Translator != nil {
+		translations = make(chan captionTranslation, 8)
+		translationDone = make(chan error, 1)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					cancelWorker()
+					abortCapture()
+					translationDone <- fmt.Errorf("translation worker panic: %v", r)
+				} else {
+					translationDone <- nil
+				}
+			}()
+			s.translateCaptions(translationCtx, translations)
+		}()
+	}
+
 	// failChunk records one skipped chunk and reports whether the session must
 	// stop. A single bad chunk (a transient recognizer crash or a full disk
 	// for one write) must not end a live session; only a run of them does.
@@ -3100,7 +3181,7 @@ func (s *LiveASRSession) decodeAudio(ctx context.Context, cancelCapture context.
 				}
 				consecutiveFailures = 0
 				line := LiveSubtitleLine{Original: text, Final: true, Timestamp: ch.at, MediaStart: ch.start, MediaEnd: ch.end}
-				if err := s.feedCaption(workerCtx, line); err != nil {
+				if err := s.feedCaption(workerCtx, line, translations); err != nil {
 					if workerCtx.Err() != nil {
 						workerErrCh <- workerCtx.Err()
 						return
@@ -3183,6 +3264,15 @@ capture:
 	}
 	close(chunks)
 	workerErr := <-workerErrCh
+	if translations != nil {
+		if readLoopErr != nil || workerErr != nil {
+			cancelTranslations()
+		}
+		close(translations)
+		if err := <-translationDone; err != nil {
+			return err
+		}
+	}
 	if workerFailed.Load() && workerErr != nil {
 		return workerErr
 	}

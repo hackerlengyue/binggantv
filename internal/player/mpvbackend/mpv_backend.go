@@ -66,6 +66,7 @@ type Backend struct {
 	// lastStatsAt is the previous stats poll's timestamp, used to integrate
 	// cache-speed over the real interval on live streams.
 	lastStatsAt time.Time
+	metadata    metadataCache
 	// propFailures records the property names whose set failure was already
 	// logged, so a property mpv rejects on every tick logs once.
 	propFailures map[string]bool
@@ -950,7 +951,13 @@ func (b *Backend) pollStats() {
 	snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
 	var fwBytes, fileSize, cacheSpeed float64
 	if sawBusy && !flags.IdleActive && lastErr == "" {
-		snap = b.readPlaybackStats(req.HardwareDecode)
+		snap = b.metadata.read(loadStarted, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
+		snap.PositionSec = b.getFloat("time-pos", "playback-time")
+		snap.DurationSec = b.getFloat("duration")
+		snap.BufferingProgress = b.getFloat("cache-buffering-state")
+		snap.FPS = b.getFloat("estimated-vf-fps", "container-fps")
+		snap.BitrateBps = totalBitrateBps(b.getFloat("video-bitrate"), b.getFloat("audio-bitrate"))
+		snap.DroppedFrames = b.getInt("frame-drop-count", "decoder-frame-drop-count")
 		fwBytes = b.getFloat("demuxer-cache-state/fw-bytes")
 		fileSize = b.getFloat("file-size")
 		cacheSpeed = b.getFloat("cache-speed")
@@ -998,7 +1005,7 @@ func (b *Backend) pollStats() {
 	b.emitSnapshot()
 }
 
-func (b *Backend) readPlaybackStats(hardwareDecode bool) player.BackendSnapshot {
+func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot {
 	// The display size (dw/dh) already includes the pixel aspect ratio, so an
 	// anamorphic 720x576 PAR 64:45 SD stream reports 1024x576; a quarter-turn
 	// rotation is applied as an axis swap so the rendered bitmap is upright.
@@ -1008,26 +1015,16 @@ func (b *Backend) readPlaybackStats(hardwareDecode bool) player.BackendSnapshot 
 		b.getInt("width"), b.getInt("height"),
 		b.getInt("video-params/rotate"),
 	)
-	position := b.getFloat("time-pos", "playback-time")
-	duration := b.getFloat("duration")
-	videoBitrate := b.getFloat("video-bitrate")
-	audioBitrate := b.getFloat("audio-bitrate")
 	snap := player.BackendSnapshot{
-		ActiveEngine:      player.EngineMPV,
-		PositionSec:       position,
-		DurationSec:       duration,
-		BufferingProgress: b.getFloat("cache-buffering-state"),
-		Width:             videoW,
-		Height:            videoH,
-		FPS:               b.getFloat("estimated-vf-fps", "container-fps"),
-		BitrateBps:        totalBitrateBps(videoBitrate, audioBitrate),
-		DroppedFrames:     b.getInt("frame-drop-count", "decoder-frame-drop-count"),
-		VideoCodec:        b.getStringProp("video-codec"),
-		AudioCodec:        b.getStringProp("audio-codec-name", "audio-codec"),
-		AudioChannels:     b.getInt("audio-params/channel-count"),
-		AudioSampleRate:   b.getInt("audio-params/samplerate"),
-		AudioLayout:       b.getStringProp("audio-params/hr-channels", "audio-channels"),
-		HardwareDecode:    hardwareDecode,
+		ActiveEngine:    player.EngineMPV,
+		Width:           videoW,
+		Height:          videoH,
+		VideoCodec:      b.getStringProp("video-codec"),
+		AudioCodec:      b.getStringProp("audio-codec-name", "audio-codec"),
+		AudioChannels:   b.getInt("audio-params/channel-count"),
+		AudioSampleRate: b.getInt("audio-params/samplerate"),
+		AudioLayout:     b.getStringProp("audio-params/hr-channels", "audio-channels"),
+		HardwareDecode:  hardwareDecode,
 	}
 	if hwdec := b.getStringProp("hwdec-current"); hwdec != "" {
 		snap.HardwareDecode = hwdec != "no"
@@ -1039,9 +1036,6 @@ func (b *Backend) readPlaybackStats(hardwareDecode bool) player.BackendSnapshot 
 			snap.VideoCodec,
 			b.getStringProp("video-params/pixelformat"),
 		))
-	}
-	if raw, ok := b.getProp("track-list"); ok && raw != "" {
-		snap.AudioTracks, snap.SubtitleTracks = parseTrackList(raw)
 	}
 
 	return snap

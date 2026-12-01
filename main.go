@@ -1191,6 +1191,7 @@ type playerUIState struct {
 	subLiveLines     []subtitle.LiveSubtitleLine
 	subStatus        string
 	sidecarImportSeq uint64
+	sidecarCancel    context.CancelFunc
 	subEmbedCancel   context.CancelFunc
 	subASRCancel     context.CancelFunc
 	subSession       *subtitle.LiveASRSession
@@ -1200,11 +1201,13 @@ type playerUIState struct {
 }
 
 type app struct {
-	store                *store.Store
-	storeWriteMu         sync.Mutex
-	storeWriteClosed     bool
-	storeWriteWG         sync.WaitGroup
-	testBeforeStoreWrite func()
+	browserCreatingConfig bool
+	browserPendingAdds    []model.Channel
+	store                 *store.Store
+	storeWriteMu          sync.Mutex
+	storeWriteClosed      bool
+	storeWriteWG          sync.WaitGroup
+	testBeforeStoreWrite  func()
 	// shutdownStoreWriteTimeout overrides shutdownStoreWriteWait for tests; zero
 	// means the package default.
 	shutdownStoreWriteTimeout time.Duration
@@ -2026,6 +2029,27 @@ func (a *app) beginStoreWrite() bool {
 	}
 	a.storeWriteWG.Add(1)
 	return true
+}
+
+// runStoreMutation keeps SQLite work inside the shutdown write barrier and
+// publishes its completion on the UI dispatcher.
+func (a *app) runStoreMutation(work func(*store.Store) func()) {
+	st := a.store
+	if !a.beginStoreWrite() {
+		return
+	}
+	run := func() {
+		var complete func()
+		func() { defer a.endStoreWrite(); complete = work(st) }()
+		if complete != nil && !a.isShuttingDown() {
+			a.dispatch(complete)
+		}
+	}
+	if a.hasDispatcher() {
+		go run()
+	} else {
+		run()
+	}
 }
 
 func (a *app) endStoreWrite() {
@@ -4248,6 +4272,87 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 	cfg.ID = cp.ID
 	cfg.Rev = cp.Rev
 	return nil
+}
+
+// deleteListedConfigs snapshots the confirmed IDs. A later selection change
+// owns the UI even if its callback arrives before this transaction's result.
+func (a *app) deleteListedConfigs(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	if a.store == nil {
+		for _, id := range ids {
+			_ = a.deleteConfig(id)
+		}
+		return
+	}
+	epoch := a.selectionEpoch
+	removed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		removed[id] = true
+	}
+	a.runStoreMutation(func(st *store.Store) func() {
+		var nextID string
+		var err error
+		if batch, ok := any(st).(interface {
+			DeleteConfigsAndReconcile([]string) (string, error)
+		}); ok {
+			nextID, err = batch.DeleteConfigsAndReconcile(ids)
+		} else {
+			// A single-row store cannot commit a multi-row request atomically.
+			if len(ids) == 1 {
+				nextID, err = st.DeleteConfigAndReconcile(ids[0])
+			} else {
+				err = errors.New("当前数据库版本不支持批量删除配置")
+			}
+
+		}
+		var next *model.Config
+		if err == nil && nextID != "" {
+			next, _ = st.GetConfig(nextID)
+			if next != nil {
+				next.NormalizeDefaults()
+			}
+		}
+		return func() {
+			if err != nil {
+				a.setNotice(a.locText("删除配置失败：")+err.Error(), true)
+				return
+			}
+			prev := a.activeConfigID
+			a.setConfigs(slices.DeleteFunc(a.configs, func(cfg *model.Config) bool { return removed[cfg.ID] }))
+			for _, id := range ids {
+				delete(a.channelsLoaded, id)
+				delete(a.configsEditSelected, id)
+				a.bumpConfigRev(id)
+				a.closeEditConfigForDeletedConfig(id)
+			}
+			if epoch == a.selectionEpoch || removed[prev] {
+				a.selectionEpoch++
+				a.activeConfigID = nextID
+				if cur := a.findConfigByID(nextID); cur != nil && next != nil && cur.Rev <= next.Rev {
+					next.Seq = cur.Seq
+					*cur = *next
+					a.markConfigChannelsLoaded(nextID)
+					a.bumpConfigRev(nextID)
+				}
+				for _, cfg := range a.configs {
+					cfg.Selected = cfg.ID == nextID
+				}
+			}
+			if prev != a.activeConfigID {
+				a.previewPaused = false
+				a.selectedFilter = ""
+				a.homeSelectedID = ""
+			}
+			if len(a.configs) == 0 {
+				a.configsEditMode = false
+				clear(a.configsEditSelected)
+			}
+			a.setNotice(a.locText("已删除配置"), false)
+			a.invalidateOtherWindows()
+		}
+	})
 }
 
 func (a *app) deleteConfig(id string) error {
@@ -7843,7 +7948,7 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 	switch classifyDroppedFile(path) {
 	case droppedFilePlaylist:
 		a.noteLaunchIntent()
-		recordRecentDocument(path)
+		a.recordRecentFiles(a.baseContext(), []string{path}, winScopeMain)
 		openMainWindow()
 		importDroppedPlaylist(a, path, a.currentMainWinGen())
 	case droppedFileVideo:
@@ -7852,7 +7957,7 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 			return false
 		}
 		a.noteLaunchIntent()
-		recordRecentDocument(cleanPath)
+		a.recordRecentFiles(a.baseContext(), []string{cleanPath}, winScopePlayer)
 		openDroppedLocalVideo(a, ch, []model.Channel{ch}, 0)
 	default:
 		return false

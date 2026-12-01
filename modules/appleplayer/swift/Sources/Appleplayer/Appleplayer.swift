@@ -107,6 +107,10 @@ final class ApplePlayerView: NSView, Player {
     /// observedBitrateEMA smooths AVPlayer's observedBitrate when the engine
     /// has not indicated a rendition bitrate yet.
     private var observedBitrateEMA: Double = 0
+    private weak var accessLogItem: AVPlayerItem?
+    private var completedEvents = 0
+    private var completedBytes: Int64 = 0
+    private var completedDrops = 0
     private var airPlayPicker: AVRoutePickerView?
     private var pipPanel: PictureInPicturePanel?
     /// Observes AVKit's PiP window while the snapshot timer is paused.
@@ -1128,11 +1132,21 @@ final class ApplePlayerView: NSView, Player {
                 fps = nominal
             }
             droppedFrames = Int(info.droppedVideoFrameCount)
-        } else if let events = avPlayer?.player.currentItem?.accessLog()?.events, let logEvent = events.last {
-            for event in events {
-                bytesRead = addTelemetryCount(bytesRead, event.numberOfBytesTransferred)
-                droppedFrames = addTelemetryCount(droppedFrames, event.numberOfDroppedVideoFrames)
+        } else if let item = avPlayer?.player.currentItem, let events = item.accessLog()?.events, let logEvent = events.last {
+            if item !== accessLogItem || completedEvents >= events.count {
+                accessLogItem = item
+                completedEvents = 0
+                completedBytes = 0
+                completedDrops = 0
             }
+            while completedEvents < events.count - 1 {
+                let event = events[completedEvents]
+                completedBytes = addTelemetryCount(completedBytes, event.numberOfBytesTransferred)
+                completedDrops = addTelemetryCount(completedDrops, event.numberOfDroppedVideoFrames)
+                completedEvents += 1
+            }
+            bytesRead = addTelemetryCount(completedBytes, logEvent.numberOfBytesTransferred)
+            droppedFrames = addTelemetryCount(completedDrops, logEvent.numberOfDroppedVideoFrames)
             // indicatedBitrate is the encoder's own number for the rendition
             // the player picked; observedBitrate is a noisy short-term
             // average, so it is only an EMA-smoothed fallback when AVFoundation

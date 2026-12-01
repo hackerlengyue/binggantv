@@ -2,6 +2,7 @@ package netx
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"net/url"
@@ -189,7 +190,12 @@ func (d *IPv6Detector) resolveIPv6(ctx context.Context, host string, flight *ipv
 
 	d.mu.Lock()
 	if !flight.retry {
-		d.storeResultLocked(host, flight.hasIPv6)
+		ttl := d.ttl
+		var dnsErr *net.DNSError
+		if err != nil && !flight.hasIPv6 && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
+			ttl = min(ttl, 15*time.Second)
+		}
+		d.storeResultLocked(host, flight.hasIPv6, ttl)
 	}
 	delete(d.flights, host)
 	close(flight.done)
@@ -237,10 +243,10 @@ func (d *IPv6Detector) cachedValueLocked(host string) (bool, bool) {
 
 // storeResultLocked inserts an answer, first purging expired entries and then,
 // when still at capacity, evicting the entry closest to expiry.
-func (d *IPv6Detector) storeResultLocked(host string, hasIPv6 bool) {
+func (d *IPv6Detector) storeResultLocked(host string, hasIPv6 bool, ttl time.Duration) {
 	now := d.now()
 	d.evictLocked(now)
-	d.cache[host] = ipv6CacheEntry{hasIPv6: hasIPv6, expires: now.Add(d.ttl)}
+	d.cache[host] = ipv6CacheEntry{hasIPv6: hasIPv6, expires: now.Add(ttl)}
 }
 
 // evictLocked drops expired entries and shrinks the cache below maxEntries so

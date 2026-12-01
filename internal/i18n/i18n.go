@@ -471,7 +471,7 @@ func dictLookup(lang Lang, key string) (string, bool) {
 	case LangZhHant:
 		return lookup(dictZhHant)
 	case LangZhHK:
-		if v, ok := lookup(dictZhHK); ok {
+		if v, ok := lookup(zhHKOverrides); ok {
 			return v, true
 		}
 		return lookup(dictZhHant)

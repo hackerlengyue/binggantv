@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestIPv6ConcurrentMissesShareLookupAndCancelIndependently(t *testing.T) {
@@ -68,4 +69,26 @@ func TestIPv6ConcurrentMissesShareLookupAndCancelIndependently(t *testing.T) {
 			t.Fatalf("cached answer = (%v, %v), resolver calls = %d", has, known, calls.Load())
 		}
 	})
+}
+
+func TestIPv6TransientFailureExpiresEarly(t *testing.T) {
+	d := NewIPv6Detector()
+	now := time.Now()
+	d.now = func() time.Time { return now }
+	calls := 0
+	d.lookupIPFn = func(context.Context, string) ([]netip.Addr, error) {
+		calls++
+		if calls == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return []netip.Addr{netip.MustParseAddr("2001:db8::1")}, nil
+	}
+	const raw = "http://example.test/live"
+	if d.HasIPv6(t.Context(), raw) || d.HasIPv6(t.Context(), raw) || calls != 1 {
+		t.Fatal("timeout should be cached briefly")
+	}
+	now = now.Add(time.Minute)
+	if !d.HasIPv6(t.Context(), raw) || calls != 2 {
+		t.Fatal("timeout suppressed retry")
+	}
 }

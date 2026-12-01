@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -127,6 +129,7 @@ type Controller struct {
 
 	// The command gate orders SOAP calls and protects the active session.
 	// Holding it across teardown keeps a stale Stop from interrupting a new cast.
+	lastContact time.Time // last successful user command, guarded by gate
 	gateOnce    sync.Once
 	gate        chan struct{}
 	active      *castSession
@@ -1275,7 +1278,11 @@ func (c *Controller) runSessionCommand(ctx context.Context, command func(context
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return command(ctx, current)
+	err := command(ctx, current)
+	if err == nil {
+		c.lastContact = time.Now()
+	}
+	return err
 }
 
 // castMonitor snapshots the session the external-stop monitor watches. Fields
@@ -1313,60 +1320,79 @@ func (c *Controller) startMonitorLocked() {
 // AVTransport, Stopped for OpenHome) retire the session locally so relays,
 // device claims and caller sleep locks do not outlive a cast the renderer
 // stopped on its own. A transient stop report followed by playback, a SOAP
-// error or a busy command gate never tears the session down.
+// fault or a busy command gate never tears the session down. Sustained network
+// failures back off and eventually retire a renderer that stays unreachable.
 func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	delay := interval
 	stoppedStreak := 0
+	var unreachableSince time.Time
 	for {
 		select {
 		case <-monitor.commandsCtx.Done():
 			return
-		case <-ticker.C:
-		}
-		if monitor.commandsCtx.Err() != nil {
-			return
+		case <-timer.C:
 		}
 		if !c.tryLockCommands() {
-			// A user command is in flight; skip this tick without
-			// changing the stop streak.
+			timer.Reset(delay)
 			continue
 		}
-		state, clean := c.pollTransportStateLocked(monitor)
-		if !clean {
+		state, err := c.pollTransportStateLocked(monitor)
+		if monitor.commandsCtx.Err() != nil {
 			c.unlockCommands()
-			// The renderer failed to answer or the session was superseded
-			// mid-poll: an error report is not a stop report.
-			stoppedStreak = 0
-			continue
+			return
 		}
-		if isRendererStoppedState(state) {
-			stoppedStreak++
-			if stoppedStreak >= 2 {
-				// Keep the command gate held across the c.mu teardown transition
-				// so a concurrent Play/Pause/Seek cannot race between poll and retire.
-				retired, onExternalStop := c.retireExternalStopLocked(monitor)
-				c.unlockCommands()
-				if retired {
-					// Close the local relay before the best-effort OpenHome
-					// cleanup: the entry removal talks to a renderer that may be
-					// unreachable, and the relay must not stay alive for the
-					// whole cleanup timeout. Dropping the cast-owned playlist
-					// entry afterwards keeps an external stop from leaving the
-					// renderer's playlist pointing at a relay that is gone.
-					monitor.session.closeRelay()
-					c.deleteOpenHomeEntry(monitor.requestID, monitor.session.device, monitor.session.openHomeEntry())
-					if onExternalStop != nil {
-						onExternalStop(monitor.requestID)
-					}
+
+		disconnected := false
+		if err != nil {
+			stoppedStreak = 0
+			delay = min(delay*2, max(interval, 30*time.Second))
+			if rendererTransportFailure(err) {
+				now := time.Now()
+				if unreachableSince.IsZero() || c.lastContact.After(unreachableSince) {
+					unreachableSince = now
 				}
-				return
+				disconnected = now.Sub(unreachableSince) >= 90*time.Second
+			} else {
+				// A SOAP fault (including unsupported GetTransportInfo) or an HTTP
+				// response proves reachability. It cannot retire a playing session.
+				unreachableSince = time.Time{}
 			}
 		} else {
-			stoppedStreak = 0
+			delay = interval
+			unreachableSince = time.Time{}
+			if isRendererStoppedState(state) {
+				stoppedStreak++
+			} else {
+				stoppedStreak = 0
+			}
+		}
+		if disconnected || stoppedStreak >= 2 {
+			retired, onExternalStop := c.retireExternalStopLocked(monitor)
+			c.unlockCommands()
+			if retired {
+				monitor.session.closeRelay()
+				if !disconnected {
+					c.deleteOpenHomeEntry(monitor.requestID, monitor.device, monitor.session.openHomeEntry())
+				}
+				if onExternalStop != nil {
+					onExternalStop(monitor.requestID)
+				}
+			}
+			return
 		}
 		c.unlockCommands()
+		timer.Reset(delay)
 	}
+}
+
+// rendererTransportFailure distinguishes a lost connection from a responsive
+// renderer that rejects a SOAP action or returns malformed metadata.
+func rendererTransportFailure(err error) bool {
+	var op *net.OpError
+	var dns *net.DNSError
+	return errors.As(err, &op) || errors.As(err, &dns) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // pollTransportStateLocked performs one transport-state poll while holding the
@@ -1375,24 +1401,17 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 // GetTransportInfo. The caller must hold c.gate and remains responsible for
 // releasing it. The poll is capped below the default interval so a hung
 // renderer cannot pin the gate for a full command timeout on every tick.
-func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (state string, clean bool) {
+func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (string, error) {
 	if monitor.commandsCtx.Err() != nil {
-		return "", false
+		return "", monitor.commandsCtx.Err()
 	}
 	ctx, cancel := context.WithTimeout(monitor.commandsCtx, monitorPollTimeout)
 	defer cancel()
 	if monitor.device.usesOpenHomePlaylist() {
-		value, err := c.client.OpenHomeTransportState(ctx, monitor.device.OpenHomePlaylistControlURL)
-		if err != nil {
-			return "", false
-		}
-		return value, true
+		return c.client.OpenHomeTransportState(ctx, monitor.device.OpenHomePlaylistControlURL)
 	}
 	info, err := c.client.GetTransportInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService())
-	if err != nil {
-		return "", false
-	}
-	return info.CurrentTransportState, true
+	return info.CurrentTransportState, err
 }
 
 // tryLockCommands acquires the command gate without blocking so the monitor
