@@ -570,6 +570,7 @@ extension KSAVPlayer {
             if hadLooper {
                 player.removeAllItems()
             }
+            player.actionAtItemEnd = .pause
             player.replaceCurrentItem(with: playerItem)
         }
     }
@@ -713,7 +714,6 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             self.player.automaticallyWaitsToMinimizeStalling = self.options.forceAVSync
             self.options.openTime = CACurrentMediaTime()
             self.replaceCurrentItem(playerItem: playerItem)
-            self.player.actionAtItemEnd = .pause
             self.player.volume = self.playbackVolume
         }
     }

@@ -52,6 +52,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             _stream?.pointee.discard = streamEnabled ? AVDISCARD_DEFAULT : AVDISCARD_ALL
         }
     }
+    // Playback clock origin, inherited by generated closed-caption tracks.
     var startTime = CMTime.zero
     private let ownedCodecParameters: UnsafeMutablePointer<AVCodecParameters>
     var codecpar: UnsafePointer<AVCodecParameters> { UnsafePointer(ownedCodecParameters) }
@@ -102,7 +103,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         return description
     }
 
-    convenience init?(stream: UnsafeMutablePointer<AVStream>, selectionChanged: @escaping () -> Void) {
+    convenience init?(stream: UnsafeMutablePointer<AVStream>, containerStartTime: CMTime = .zero, selectionChanged: @escaping () -> Void) {
         guard let source = stream.pointee.codecpar else { return nil }
         self.init(copying: source)
         let codecpar = self.codecpar.pointee
@@ -118,9 +119,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         if timebase.num <= 0 || timebase.den <= 0 {
             timebase = Timebase(num: 1, den: 1000)
         }
-        if stream.pointee.start_time != Int64.min {
-            startTime = timebase.cmtime(for: stream.pointee.start_time)
-        }
+        startTime = containerStartTime
         self.timebase = timebase
         avgFrameRate = Timebase(stream.pointee.avg_frame_rate)
         realFrameRate = Timebase(stream.pointee.r_frame_rate)

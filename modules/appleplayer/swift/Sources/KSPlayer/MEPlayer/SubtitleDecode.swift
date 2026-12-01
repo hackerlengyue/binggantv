@@ -6,6 +6,7 @@
 //
 
 import CoreGraphics
+import CoreMedia
 import Foundation
 import Libavformat
 #if canImport(UIKit)
@@ -22,10 +23,10 @@ class SubtitleDecode: DecodeProtocol {
 
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private let scale = VideoSwresample(dstFormat: AV_PIX_FMT_ARGB, isDovi: false)
-    private var startTime = TimeInterval(0)
+    private let containerStartTime: CMTime
     private let assParse = AssParse()
     required init(assetTrack: FFmpegAssetTrack, options: KSOptions) {
-        startTime = assetTrack.startTime.seconds
+        containerStartTime = assetTrack.startTime
         do {
             codecContext = try assetTrack.createContext(options: options)
             // `subtitle_header` is a raw FFmpeg buffer of `subtitle_header_size`
@@ -66,10 +67,8 @@ class SubtitleDecode: DecodeProtocol {
             return
         }
         let timestamp = packet.timestamp
-        var start = packet.assetTrack.timebase.cmtime(for: timestamp).seconds + TimeInterval(subtitle.start_display_time) / 1000.0
-        if start >= startTime {
-            start -= startTime
-        }
+        let start = (packet.timebase.cmtime(for: timestamp) - containerStartTime).seconds
+            + TimeInterval(subtitle.start_display_time) / 1000.0
         var duration = 0.0
         if subtitle.end_display_time != UInt32.max, subtitle.end_display_time >= subtitle.start_display_time {
             duration = TimeInterval(subtitle.end_display_time - subtitle.start_display_time) / 1000.0

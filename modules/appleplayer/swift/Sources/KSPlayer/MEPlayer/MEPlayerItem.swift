@@ -659,7 +659,7 @@ extension MEPlayerItem {
         let assetTracks: [FFmpegAssetTrack] = (0 ..< Int(formatCtx.pointee.nb_streams)).compactMap { i in
             if let coreStream = formatCtx.pointee.streams[i] {
                 coreStream.pointee.discard = AVDISCARD_ALL
-                if let assetTrack = FFmpegAssetTrack(stream: coreStream, selectionChanged: { [weak self] in
+                if let assetTrack = FFmpegAssetTrack(stream: coreStream, containerStartTime: startTime, selectionChanged: { [weak self] in
                     guard let self else { return }
                     self.condition.withLock { self.selectionGeneration &+= 1 }
                 }) {

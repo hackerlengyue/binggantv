@@ -17,6 +17,8 @@ public final class AudioUnitPlayer: AudioOutput {
         var readOffset: UInt32 = 0
         var format: AVAudioFormat?
         var sampleSize: UInt32 = 0
+        var volume: Float = 1
+        var pendingClock: (frame: AudioFrame, offset: UInt32)?
         var isMuted = false
         var outputLatency: TimeInterval = 0
         var generation: UInt64 = 0
@@ -51,7 +53,10 @@ public final class AudioUnitPlayer: AudioOutput {
     }
 
     public var playbackRate: Float = 1
-    public var volume: Float = 1
+    public var volume: Float {
+        get { renderState.withLock { $0.volume } }
+        set { renderState.withLock { $0.volume = min(1, max(0, newValue)) } }
+    }
     public var isMuted: Bool {
         get { renderState.withLock { $0.isMuted } }
         set { renderState.withLock { $0.isMuted = newValue } }
@@ -108,7 +113,7 @@ public final class AudioUnitPlayer: AudioOutput {
             }
             isInitialized = false
         }
-        resetRender()
+        resetRender(preservingFrameWithFormat: audioFormat)
         renderState.withLock { state in
             state.format = nil
             state.sampleSize = 0
@@ -174,11 +179,14 @@ public final class AudioUnitPlayer: AudioOutput {
         return true
     }
 
-    private func resetRender() {
+    private func resetRender(preservingFrameWithFormat format: AVAudioFormat? = nil) {
         let previousFrame = renderState.withLock { state in
             let previousFrame = state.frame
-            state.frame = nil
-            state.readOffset = 0
+            if format == nil || previousFrame?.audioFormat != format {
+                state.frame = nil
+                state.readOffset = 0
+            }
+            state.pendingClock = nil
             state.generation &+= 1
             state.pendingFormatChange = false
             return previousFrame
@@ -247,6 +255,7 @@ extension AudioUnitPlayer {
         var render = renderState.withLock { $0 }
         var ioDataWriteOffset: UInt64 = 0
         var samplesLeft = numberOfFrames
+        var pendingClock: (frame: AudioFrame, offset: UInt32)?
         var newFormat: AVAudioFormat?
         while samplesLeft > 0 {
             if render.frame == nil {
@@ -274,9 +283,12 @@ extension AudioUnitPlayer {
                 let output = destination + Int(ioDataWriteOffset)
                 let writable = Int(min(bytesToCopy, capacity - ioDataWriteOffset))
                 var copied = 0
-                if !render.isMuted, readable > 0, i < frame.data.count, let source = frame.data[i] {
+                if !render.isMuted, render.volume > 0, readable > 0, i < frame.data.count, let source = frame.data[i] {
                     copied = min(writable, Int(readable))
                     output.copyMemory(from: source + Int(offset), byteCount: copied)
+                    if render.volume != 1 {
+                        Self.applyGain(render.volume, to: output, byteCount: copied, format: frame.commonFormat)
+                    }
                 }
                 if copied < writable {
                     memset(output + copied, 0, writable - copied)
@@ -285,6 +297,7 @@ extension AudioUnitPlayer {
             samplesLeft -= framesToCopy
             ioDataWriteOffset += bytesToCopy
             render.readOffset += framesToCopy
+            pendingClock = (frame, render.readOffset)
         }
         for i in ioData.indices {
             let capacity = UInt64(ioData[i].mDataByteSize)
@@ -296,8 +309,9 @@ extension AudioUnitPlayer {
         let frame = render.frame
         let readOffset = render.readOffset
         let hasNewFormat = newFormat != nil
-        let shouldPrepare = renderState.withLock { state in
+        let shouldPrepare = renderState.withLock { [pendingClock] state in
             guard state.generation == generation else { return false }
+            state.pendingClock = pendingClock
             state.frame = frame
             state.readOffset = readOffset
             guard hasNewFormat, !state.pendingFormatChange else { return false }
@@ -311,11 +325,33 @@ extension AudioUnitPlayer {
         }
     }
 
-    private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        let (frame, offset, latency, source) = renderState.withLock {
-            ($0.frame, $0.readOffset, $0.outputLatency, $0.source)
+    private static func applyGain(_ gain: Float, to output: UnsafeMutableRawPointer, byteCount: Int, format: AVAudioCommonFormat) {
+        func scale<T>(_ type: T.Type, by transform: (T) -> T) {
+            let samples = output.assumingMemoryBound(to: type)
+            let count = byteCount / MemoryLayout<T>.stride
+            for index in 0 ..< count {
+                samples[index] = transform(samples[index])
+            }
+            let completeBytes = count * MemoryLayout<T>.stride
+            if completeBytes < byteCount {
+                memset(output + completeBytes, 0, byteCount - completeBytes)
+            }
         }
-        if let frame, offset > 0, let position = frame.timestamp(afterReading: offset), position > 0 {
+        switch format {
+        case .pcmFormatFloat32: scale(Float.self) { $0 * gain }
+        case .pcmFormatFloat64: scale(Double.self) { $0 * Double(gain) }
+        case .pcmFormatInt16: scale(Int16.self) { Int16(Float($0) * gain) }
+        case .pcmFormatInt32: scale(Int32.self) { Int32(Double($0) * Double(gain)) }
+        default: memset(output, 0, byteCount)
+        }
+    }
+
+    func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
+        let (clock, latency, source) = renderState.withLock { state in
+            defer { state.pendingClock = nil }
+            return (state.pendingClock, state.outputLatency, state.source)
+        }
+        if let (frame, offset) = clock, let position = frame.timestamp(afterReading: offset), position > 0 {
             var time = frame.timebase.cmtime(for: position)
             if latency != 0 {
                 time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
