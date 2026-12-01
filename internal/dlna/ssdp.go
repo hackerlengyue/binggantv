@@ -1233,8 +1233,8 @@ var legacyDLNAIPv4 = regexp.MustCompile(`^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0
 
 var dlnaAWSIPv6IMDS = netip.MustParseAddr("fd00:ec2::254")
 
-// dlnaHostAllowed permits native LAN addresses while applying the shared media
-// host guard to other destinations, including IPv6 transition addresses.
+// dlnaHostAllowed permits native LAN addresses and mDNS names while applying
+// the shared media host guard to other destinations, including IPv6 transition addresses.
 func dlnaHostAllowed(host string, allowLoopback bool) bool {
 	host = source.NormalizeMediaHost(host)
 	if host == "" {
@@ -1252,6 +1252,9 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 			return allowLoopback
 		}
 		return ip.IsPrivate() || !source.IsRestrictedMediaHost(ip.String())
+	}
+	if host == "local" || strings.HasSuffix(host, ".local") {
+		return true
 	}
 	// A native resolver may interpret these spellings as IP literals.
 	return !legacyDLNAIPv4.MatchString(host) && !source.IsRestrictedMediaHost(host)

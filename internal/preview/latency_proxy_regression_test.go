@@ -1,15 +1,30 @@
 package preview
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"sync"
 	"testing"
 	"time"
 )
+
+const previewProxyFixtureIP = "203.0.113.42"
+
+func probeWithFixtureDNS(t *testing.T, client *http.Client, rawURL string) LatencyEntry {
+	t.Helper()
+	lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		if network != "ip" || host != "example.test" {
+			t.Fatalf("lookup(%q, %q), want the fixture stream hostname", network, host)
+		}
+		return []netip.Addr{netip.MustParseAddr(previewProxyFixtureIP)}, nil
+	}
+	return probeStreamLatency(t.Context(), client, rawURL, "", nil, lookup, unexpectedLatencyProbeDial(t))
+}
 
 // servePreviewSOCKSOneShot accepts SOCKS5 connections on listener, reports the
 // address each client asked it to reach, and refuses every request so no real
@@ -124,14 +139,14 @@ func TestProbeStreamLatencyDefaultsPortlessSOCKS5Proxy(t *testing.T) {
 				t.Fatalf("test proxy URL must be portless, got %q", proxyURL.String())
 			}
 			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
-			entry := ProbeStreamLatency(t.Context(), client, "rtsp://example.test/live", "", nil)
+			entry := probeWithFixtureDNS(t, client, "rtsp://example.test/live")
 			if entry.Reachable {
 				t.Fatal("probe reported the stream reachable although the proxy refused the tunnel")
 			}
 			select {
 			case target := <-dials:
-				if host, _, err := net.SplitHostPort(target); err != nil || host != "example.test" {
-					t.Fatalf("SOCKS5 request target = %q, want the stream host", target)
+				if target != previewProxyFixtureIP+":554" {
+					t.Fatalf("SOCKS5 request target = %q, want the validated IP on port 554", target)
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatalf("the probe never reached the portless %s proxy on 127.0.0.1:1080", scheme)
@@ -149,7 +164,7 @@ func TestProbeStreamLatencyRejectsInvalidSOCKS5Port(t *testing.T) {
 			// would reject before ProbeStreamLatency receives it.
 			proxyURL := &url.URL{Scheme: "socks5h", Host: "127.0.0.1:" + port}
 			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
-			entry := ProbeStreamLatency(t.Context(), client, "rtsp://example.test/live", "", nil)
+			entry := probeWithFixtureDNS(t, client, "rtsp://example.test/live")
 			if entry.Reachable {
 				t.Fatalf("probe with proxy %q reported the stream reachable", proxyURL)
 			}
@@ -169,11 +184,11 @@ func TestProbeStreamLatencyKeepsExplicitSOCKS5Port(t *testing.T) {
 		t.Fatalf("test proxy URL must carry an explicit port, got %q", proxyURL.String())
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
-	_ = ProbeStreamLatency(t.Context(), client, "rtmp://example.test/live", "", nil)
+	_ = probeWithFixtureDNS(t, client, "rtmp://example.test/live")
 	select {
 	case target := <-dials:
-		if host, _, err := net.SplitHostPort(target); err != nil || host != "example.test" {
-			t.Fatalf("SOCKS5 request target = %q, want the stream host", target)
+		if target != previewProxyFixtureIP+":1935" {
+			t.Fatalf("SOCKS5 request target = %q, want the validated IP on port 1935", target)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the probe never dialed the SOCKS5 proxy")
@@ -183,16 +198,18 @@ func TestProbeStreamLatencyKeepsExplicitSOCKS5Port(t *testing.T) {
 // TestProbeStreamLatencyRejectsMalformedHTTPProxyPort keeps the neighbouring
 // HTTP validation honest: a port outside 1..65535 must not be dialed.
 func TestProbeStreamLatencyRejectsMalformedHTTPProxyPort(t *testing.T) {
-	for _, proxy := range []string{"http://127.0.0.1:70000", "https://127.0.0.1:0"} {
-		t.Run(proxy, func(t *testing.T) {
-			proxyURL, err := url.Parse(proxy)
-			if err != nil {
-				t.Fatalf("parse proxy URL: %v", err)
-			}
-			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
-			if entry := ProbeStreamLatency(t.Context(), client, "rtsp://example.test/live", "", nil); entry.Reachable {
-				t.Fatalf("probe with proxy %q reported the stream reachable", proxy)
-			}
-		})
+	for _, scheme := range []string{"http", "https"} {
+		for _, port := range []string{"70000", "0", "abc", "+80", ""} {
+			t.Run(scheme+"/"+port, func(t *testing.T) {
+				proxyURL := &url.URL{Scheme: scheme, Host: "127.0.0.1:" + port}
+				if port, ok := latencyProbePort(proxyURL, 80); ok {
+					t.Fatalf("malformed proxy address %q selected port %d", proxyURL, port)
+				}
+				client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+				if entry := probeWithFixtureDNS(t, client, "rtsp://example.test/live"); entry.Reachable {
+					t.Fatalf("probe with proxy %q reported the stream reachable", proxyURL)
+				}
+			})
+		}
 	}
 }

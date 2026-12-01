@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -3553,7 +3554,6 @@ func latencyProbePublicClient(client *http.Client, origin *url.URL) (*http.Clien
 	return guarded, guarded.CloseIdleConnections
 }
 
-// ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
 // probeBaseTransport returns the *http.Transport behind rt, following Unwrap()
 // links so a client whose transport is wrapped in retry/same-origin layers can
 // still have its proxy resolver consulted for non-HTTP probes.
@@ -3571,21 +3571,37 @@ func probeBaseTransport(rt http.RoundTripper) *http.Transport {
 	return nil
 }
 
+// ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
 func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua string, headers map[string]string) LatencyEntry {
+	return probeStreamLatency(ctx, client, rawURL, ua, headers, net.DefaultResolver.LookupNetIP, (&net.Dialer{}).DialContext)
+}
+
+func probeStreamLatency(
+	ctx context.Context,
+	client *http.Client,
+	rawURL, ua string,
+	headers map[string]string,
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) LatencyEntry {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if isLocalMediaInput(rawURL) {
+	if strings.ContainsRune(rawURL, '\\') || isLocalMediaInput(rawURL) {
 		return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || u.Host == "" {
 		return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
 	}
+	host := source.NormalizeMediaHost(u.Hostname())
+	if host == "" {
+		return LatencyEntry{ProbedAt: time.Now()}
+	}
 	scheme := strings.ToLower(u.Scheme)
-	start := time.Now()
 	switch scheme {
 	case "http", "https":
+		start := time.Now()
 		client, cleanup := latencyProbePublicClient(client, u)
 		defer cleanup()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -3611,98 +3627,141 @@ func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua str
 		}
 		return LatencyEntry{DelayMs: ms, Reachable: reachable, ProbedAt: time.Now()}
 	case "rtsp", "rtsps", "rtmp", "rtmps":
-		hostPort := u.Host
-		if _, _, err := net.SplitHostPort(hostPort); err != nil {
-			defPort := "554"
-			switch scheme {
-			case "rtsps":
-				defPort = "322"
-			case "rtmp":
-				defPort = "1935"
-			case "rtmps":
-				defPort = "443"
-			}
-			hostPort = net.JoinHostPort(u.Hostname(), defPort)
+		if elapsed, ok := probeStreamTCPLatency(ctx, client, u, host, scheme, lookupIP, dial); ok {
+			return LatencyEntry{DelayMs: max(1, int(elapsed.Milliseconds())), Reachable: true, ProbedAt: time.Now()}
 		}
+	}
+	return LatencyEntry{ProbedAt: time.Now()}
+}
+
+func probeStreamTCPLatency(
+	ctx context.Context,
+	client *http.Client,
+	u *url.URL,
+	host, scheme string,
+	lookupIP func(context.Context, string, string) ([]netip.Addr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) (time.Duration, bool) {
+	start := time.Now()
+	dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	defaultPort := 554
+	switch scheme {
+	case "rtsps":
+		defaultPort = 322
+	case "rtmp":
+		defaultPort = 1935
+	case "rtmps":
+		defaultPort = 443
+	}
+	port, ok := latencyProbePort(u, defaultPort)
+	if !ok {
+		return 0, false
+	}
+	portString := strconv.Itoa(port)
+	restricted := source.IsRestrictedMediaHost(host)
+	rawHost := u.Hostname()
+	lastRune, _ := utf8.DecodeLastRuneInString(rawHost)
+	if !strings.ContainsRune(host, ':') && strings.ContainsRune(".。．｡", lastRune) {
+		// Keep absolute DNS names independent of the local search list.
+		host += "."
+	}
+	targets := []string{net.JoinHostPort(host, portString)}
+	if !restricted {
+		addrs, err := lookupIP(dialCtx, "ip", host)
+		if err != nil || len(addrs) == 0 {
+			return 0, false
+		}
+		targets = make([]string, 0, len(addrs))
+		for _, ip := range addrs {
+			if !ip.IsValid() || source.IsRestrictedMediaAddr(ip) {
+				return 0, false
+			}
+			targets = append(targets, net.JoinHostPort(ip.Unmap().WithZone("").String(), portString))
+		}
+
 		if client != nil {
 			if tr := probeBaseTransport(client.Transport); tr != nil && tr.Proxy != nil {
-				// Resolve system/custom proxies using the actual non-HTTP scheme
-				// (mapping TLS-wrapped rtmps/rtsps to "https") so rtmps/rtsps honor HTTPS_PROXY/ALL_PROXY
-				// and rtsp/rtmp consult ALL_PROXY without spuriously matching HTTP_PROXY.
+				// Match proxy policy against the original hostname. CONNECT uses
+				// the validated IP literal to keep DNS resolution in this process.
 				proxyScheme := scheme
 				if scheme == "rtmps" || scheme == "rtsps" {
 					proxyScheme = "https"
 				}
-				pu, pErr := tr.Proxy(&http.Request{URL: &url.URL{Scheme: proxyScheme, Host: hostPort}})
-				if pErr != nil {
-					return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
+				req := &http.Request{URL: &url.URL{Scheme: proxyScheme, Host: net.JoinHostPort(rawHost, portString)}}
+				proxy, err := tr.Proxy(req.WithContext(ctx))
+				if err != nil {
+					return 0, false
 				}
-				if pu != nil {
-					pScheme := strings.ToLower(strings.TrimSpace(pu.Scheme))
-					user, pass := "", ""
-					if pu.User != nil {
-						user = pu.User.Username()
-						pass, _ = pu.User.Password()
-					}
-					switch pScheme {
-					case "socks5", "socks5h":
-						// A portless socks5 URL is valid and means the SOCKS default port,
-						// exactly as netx.proxyTCPAddr defaults it for the bridges.
-						pPort := "1080"
-						// A custom proxy resolver can return a URL without using url.Parse.
-						// SplitHostPort keeps a malformed explicit port visible for validation.
-						ps := pu.Port()
-						if _, rawPort, splitErr := net.SplitHostPort(pu.Host); splitErr == nil {
-							ps = rawPort
-						}
-						if ps != "" {
-							n, nErr := strconv.ParseUint(ps, 10, 16)
-							if nErr != nil || n == 0 {
-								return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-							}
-							pPort = strconv.FormatUint(n, 10)
-						}
-						conn, dErr := netx.DialSOCKS5(ctx, nil, net.JoinHostPort(pu.Hostname(), pPort), user, pass, hostPort)
-						if dErr != nil {
-							return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-						}
-						_ = conn.Close()
-						ms := max(1, int(time.Since(start).Milliseconds()))
-						return LatencyEntry{DelayMs: ms, Reachable: true, ProbedAt: time.Now()}
-					case "http", "https":
-						pPort := 80
-						if pScheme == "https" {
-							pPort = 443
-						}
-						if ps := pu.Port(); ps != "" {
-							n, nErr := strconv.Atoi(ps)
-							if nErr != nil || n <= 0 || n > 65535 {
-								return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-							}
-							pPort = n
-						}
-						dur, tErr := netx.TestProxyConnectivity(ctx, strings.ToUpper(pScheme), pu.Hostname(), pPort, user, pass, hostPort)
-						if tErr != nil {
-							return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-						}
-						return LatencyEntry{DelayMs: max(1, int(dur.Milliseconds())), Reachable: true, ProbedAt: time.Now()}
-					default:
-						return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-					}
+				if proxy != nil {
+					return probeStreamTCPProxy(ctx, proxy, targets)
 				}
 			}
 		}
-		d := &net.Dialer{Timeout: 3 * time.Second}
-		conn, err := d.DialContext(ctx, "tcp", hostPort)
-		if err != nil {
-			return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-		}
-		_ = conn.Close()
-		ms := max(1, int(time.Since(start).Milliseconds()))
-		return LatencyEntry{DelayMs: ms, Reachable: true, ProbedAt: time.Now()}
-	default:
-		return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
 	}
+
+	// Explicit LAN origins bypass the proxy. Public direct probes use the validated IPs above.
+	for _, target := range targets {
+		if dialCtx.Err() != nil {
+			break
+		}
+		conn, err := dial(dialCtx, "tcp", target)
+		if err == nil {
+			_ = conn.Close()
+			return time.Since(start), true
+		}
+	}
+	return 0, false
+}
+
+func probeStreamTCPProxy(ctx context.Context, proxy *url.URL, targets []string) (time.Duration, bool) {
+	scheme := strings.ToUpper(strings.TrimSpace(proxy.Scheme))
+	var defaultPort int
+	switch scheme {
+	case "SOCKS5", "SOCKS5H":
+		defaultPort = 1080
+	case "HTTP":
+		defaultPort = 80
+	case "HTTPS":
+		defaultPort = 443
+	default:
+		return 0, false
+	}
+	port, ok := latencyProbePort(proxy, defaultPort)
+	if !ok {
+		return 0, false
+	}
+	user, pass := "", ""
+	if proxy.User != nil {
+		user = proxy.User.Username()
+		pass, _ = proxy.User.Password()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		if elapsed, err := netx.TestProxyConnectivity(ctx, scheme, proxy.Hostname(), port, user, pass, target); err == nil {
+			return elapsed, true
+		}
+	}
+	return 0, false
+}
+
+func latencyProbePort(u *url.URL, defaultPort int) (int, bool) {
+	// A custom proxy resolver can construct a URL without url.Parse. Read the
+	// raw port as well, so a malformed explicit port cannot take the default.
+	if _, port, err := net.SplitHostPort(u.Host); err == nil {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return int(n), err == nil && n != 0
+	}
+	host := u.Hostname()
+	if host == "" {
+		return 0, false
+	}
+	return defaultPort, u.Host == "["+host+"]" || (u.Host == host && !strings.ContainsRune(host, ':'))
 }
 
 // CacheStats returns the number of cached thumbnail files and total disk bytes.

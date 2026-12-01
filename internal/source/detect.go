@@ -741,14 +741,20 @@ func isRestrictedMediaAddr(addr netip.Addr) bool {
 	return false
 }
 
-func isRestrictedMediaHost(host string) bool {
-	// Portal callers pass already-normalized hosts, where an empty name is
-	// an invalid destination. Raw malformed hosts do not qualify as LAN origins.
-	return host == "" || isRestrictedNormalizedMediaHost(NormalizeMediaHost(host))
+// IsRestrictedMediaAddr classifies an IP address for public media connections.
+func IsRestrictedMediaAddr(addr netip.Addr) bool {
+	return isRestrictedMediaAddr(addr)
 }
 
+func isRestrictedMediaHost(host string) bool {
+	return host == "" || IsRestrictedMediaHost(host)
+}
+
+// isRestrictedNormalizedMediaHost is the portal policy for destinations that
+// require a same-host Stalker link. Stalker handles .local hostnames separately
+// so a LAN portal can return streams on other mDNS hosts.
 func isRestrictedNormalizedMediaHost(name string) bool {
-	if isLoopbackName(name) {
+	if isLoopbackName(name) || name == "local" {
 		return true
 	}
 	if _, metadata := cloudMetadataHostNames[name]; metadata {
@@ -757,19 +763,25 @@ func isRestrictedNormalizedMediaHost(name string) bool {
 	return isRestrictedMediaAddr(parseHostIP(name))
 }
 
+func isRestrictedPublicMediaHost(name string) bool {
+	// A normalized IPv6 literal can have a zone whose name ends in .local.
+	return isRestrictedNormalizedMediaHost(name) ||
+		(strings.HasSuffix(name, ".local") && !strings.ContainsRune(name, ':'))
+}
+
 // isRestrictedMediaTarget reports whether host names or is a destination the media proxy
 // must never contact. It is the one rule behind both a playlist URI and a redirect target.
 func isRestrictedMediaTarget(host string) bool {
 	name := NormalizeMediaHost(host)
-	return name == "" || isRestrictedNormalizedMediaHost(name)
+	return name == "" || isRestrictedPublicMediaHost(name)
 }
 
 // IsRestrictedMediaHost classifies host without a DNS lookup. It covers loopback
-// names, cloud metadata hostnames, and restricted IP literals, including IPv6
-// transition addresses that embed an internal IPv4 address. Callers that block
-// unsafe destinations must also reject hosts that fail NormalizeMediaHost.
+// and mDNS names, cloud metadata hostnames, and restricted IP literals, including
+// IPv6 transition addresses that embed an internal IPv4 address. Callers that
+// block unsafe destinations must also reject hosts that fail NormalizeMediaHost.
 func IsRestrictedMediaHost(host string) bool {
-	return isRestrictedNormalizedMediaHost(NormalizeMediaHost(host))
+	return isRestrictedPublicMediaHost(NormalizeMediaHost(host))
 }
 
 // systemProxyDynamic resolves the proxy for req when "系统 HTTP 代理" is enabled:

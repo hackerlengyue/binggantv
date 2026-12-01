@@ -326,9 +326,17 @@ func addCivilDays(day time.Time, days int) time.Time {
 	return start
 }
 
-// ProgrammeCivilDays yields the local dates touched by [start, stop).
+const maxProgrammeCivilDays = 366
+
+// ProgrammeCivilDays yields up to 366 local dates touched by [start, stop).
 // A programme with no usable stop belongs to its start date only.
 func ProgrammeCivilDays(start, stop time.Time, loc *time.Location) iter.Seq[time.Time] {
+	if loc == nil {
+		loc = start.Location()
+		if loc == nil {
+			loc = time.UTC
+		}
+	}
 	return func(yield func(time.Time) bool) {
 		if start.IsZero() {
 			return
@@ -337,8 +345,9 @@ func ProgrammeCivilDays(start, stop time.Time, loc *time.Location) iter.Seq[time
 		if !yield(day) || !stop.After(start) {
 			return
 		}
-		for day = addCivilDays(day, 1); day.Before(stop); day = addCivilDays(day, 1) {
-			if !yield(day) {
+		for days := 1; days < maxProgrammeCivilDays; days++ {
+			day = addCivilDays(day, 1)
+			if !day.Before(stop) || !yield(day) {
 				return
 			}
 		}
