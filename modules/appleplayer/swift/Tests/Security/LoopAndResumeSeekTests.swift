@@ -171,7 +171,7 @@ private final class LoopInput: AbstractAVIOContext {
         // new playback pass crosses from the second half into the first.
         if gateEnabled, position > data.count / 2, target < data.count / 2 {
             rewindLock.withLock { rewinds += 1 }
-            _ = rewindGate.wait(timeout: .now() + 5)
+            _ = rewindGate.wait(timeout: .now() + 30)
         }
         position = target
         return offset

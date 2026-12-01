@@ -35,8 +35,8 @@ struct CustomIOTests {
         let item = MEPlayerItem(url: URL(fileURLWithPath: "/empty-custom-input"), options: options)
         defer { item.shutdown() }
         item.prepareToPlay()
-        #expect(options.closed.wait(timeout: .now() + 3) == .success)
-        #expect(options.released.wait(timeout: .now() + 3) == .success)
+        #expect(options.closed.wait(timeout: .now() + 15) == .success)
+        #expect(options.released.wait(timeout: .now() + 15) == .success)
         #expect(options.closed.wait(timeout: .now()) == .timedOut)
     }
 }

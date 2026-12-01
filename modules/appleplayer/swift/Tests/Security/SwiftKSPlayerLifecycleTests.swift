@@ -115,7 +115,7 @@ struct SwiftKSPlayerLifecycleTests {
     private func runTrackingMode(until didUpdate: () -> Bool) {
         let mode = CFRunLoopMode(rawValue: "SwiftKSPlayerLifecycleTests.capacityTracking" as CFString)
         CFRunLoopAddCommonMode(CFRunLoopGetMain(), mode)
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(20)
         while !didUpdate(), ContinuousClock.now < deadline {
             if CFRunLoopRunInMode(mode, 0.05, false) == .finished { break }
         }

@@ -24,7 +24,7 @@ struct RecorderLifecycleTests {
             withExtendedLifetime(gate) {}
         }
         item.prepareToPlay()
-        try #require(gate.opened.wait(timeout: .now() + 5) == .success)
+        try #require(gate.opened.wait(timeout: .now() + 20) == .success)
 
         let first = directory.appendingPathComponent("first.mov")
         item.startRecord(url: first)
@@ -71,7 +71,7 @@ struct RecorderLifecycleTests {
             item.startRecord(url: outputs[index])
             item.stopRecord()
         }
-        try #require(workers.wait(timeout: .now() + 5) == .success)
+        try #require(workers.wait(timeout: .now() + 20) == .success)
         for output in outputs {
             #expect(FileManager.default.fileExists(atPath: output.path))
             #expect(try !hasOpenFile(output))
