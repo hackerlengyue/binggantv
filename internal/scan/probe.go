@@ -104,8 +104,11 @@ func FormatDPI(_ int, height int) string {
 }
 
 func validateStreamURL(rawURL string, mode Mode) (*url.URL, error) {
+	if strings.ContainsRune(rawURL, '\\') {
+		return nil, errors.New("invalid scan URL: backslashes are not allowed")
+	}
 	streamURL, err := url.Parse(rawURL)
-	if err != nil || streamURL.Hostname() == "" {
+	if err != nil || source.NormalizeMediaHost(streamURL.Hostname()) == "" {
 		return nil, errors.New("invalid scan URL: expected an absolute URL with a host")
 	}
 	switch strings.ToLower(streamURL.Scheme) {
@@ -148,14 +151,17 @@ func probeClient(base *http.Client, initialRestricted bool) *http.Client {
 	}
 	cp := *client
 	origCheck := client.CheckRedirect
+	allow := func(u *url.URL) bool {
+		return u != nil && source.NormalizeMediaHost(u.Hostname()) != "" && !source.IsRestrictedMediaHost(u.Hostname())
+	}
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if !allow(req.URL) {
 			return errProbeRestrictedRedirect
 		}
 		if err := origCheck(req, via); err != nil {
 			return err
 		}
-		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if !allow(req.URL) {
 			return errProbeRestrictedRedirect
 		}
 		return nil

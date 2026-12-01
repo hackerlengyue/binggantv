@@ -3498,8 +3498,11 @@ var latencyProbeLocalClient = sync.OnceValue(func() *http.Client {
 func latencyProbeGuardRedirects(client *http.Client) *http.Client {
 	cp := *client
 	origCheck := client.CheckRedirect
+	allow := func(u *url.URL) bool {
+		return u != nil && source.NormalizeMediaHost(u.Hostname()) != "" && !source.IsRestrictedMediaHost(u.Hostname())
+	}
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if !allow(req.URL) {
 			return errLatencyProbeRestrictedRedirect
 		}
 		if origCheck != nil {
@@ -3507,7 +3510,7 @@ func latencyProbeGuardRedirects(client *http.Client) *http.Client {
 				return err
 			}
 		}
-		if req.URL != nil && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if !allow(req.URL) {
 			return errLatencyProbeRestrictedRedirect
 		}
 		return nil

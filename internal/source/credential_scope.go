@@ -28,21 +28,24 @@ import (
 // canonicalizing IPv4/IPv6 hex while preserving RFC 6874 IPv6 zone identifier case.
 func CanonicalOrigin(rawURL string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+	if err != nil || strings.HasSuffix(u.Host, ":") {
 		return ""
 	}
 	scheme := strings.ToLower(u.Scheme)
-	rawHost := u.Hostname()
-	var host string
-	if addr, err := netip.ParseAddr(rawHost); err == nil {
-		host = addr.String()
-	} else {
-		host = strings.ToLower(rawHost)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	host := NormalizeMediaHost(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
 	}
 	port := u.Port()
 	if port != "" {
 		p, err := strconv.Atoi(port)
-		if err != nil || p < 0 || p > 65535 {
+		if err != nil || p < 1 || p > 65535 {
 			return ""
 		}
 		port = strconv.Itoa(p)
@@ -123,12 +126,18 @@ func SameOriginClient(base *http.Client) *http.Client {
 	cp := *base
 	origCheck := base.CheckRedirect
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL == nil || NormalizeMediaHost(req.URL.Hostname()) == "" {
+			return errRestrictedMediaRedirect
+		}
 		if origCheck != nil {
 			if err := origCheck(req, via); err != nil {
 				return err
 			}
 		} else if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
+		}
+		if req.URL == nil || NormalizeMediaHost(req.URL.Hostname()) == "" {
+			return errRestrictedMediaRedirect
 		}
 		if len(via) > 0 {
 			startOrigin := CanonicalOrigin(via[0].URL.String())
@@ -562,11 +571,7 @@ func publicPlaylistURIDisallowed(absURL string) bool {
 	if err != nil || u == nil {
 		return true
 	}
-	host := u.Hostname()
-	if host == "" {
-		return true
-	}
-	return isRestrictedMediaHost(host)
+	return isRestrictedMediaTarget(u.Hostname())
 }
 
 // dialRestrictedMediaGuard verifies the entire DNS answer before dialing any address.
@@ -581,7 +586,7 @@ func dialRestrictedMediaGuard(
 		if err != nil {
 			return nil, err
 		}
-		if isRestrictedMediaHost(host) {
+		if isRestrictedMediaTarget(host) {
 			return nil, errRestrictedMediaDial
 		}
 		literal, err := netip.ParseAddr(host)
@@ -642,7 +647,7 @@ type restrictedDialTransport struct {
 type selectedMediaProxyKey struct{}
 
 func (rt *restrictedDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL == nil || isRestrictedMediaHost(req.URL.Hostname()) {
+	if req.URL == nil || isRestrictedMediaTarget(req.URL.Hostname()) {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
@@ -770,10 +775,13 @@ func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar, initi
 	if jar != nil {
 		cp.Jar = &hopScopedProxyJar{base: jar, leftOrigin: &leftOrigin}
 	}
-	initialRestricted := isRestrictedMediaHost(initial.Hostname())
+	initialRestricted := IsRestrictedMediaHost(initial.Hostname())
+	allowed := func(u *url.URL) bool {
+		return u != nil && (u.Scheme == "http" || u.Scheme == "https") && NormalizeMediaHost(u.Hostname()) != "" &&
+			(initialRestricted || !isRestrictedMediaHost(u.Hostname()))
+	}
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.Hostname() == "" ||
-			(!initialRestricted && isRestrictedMediaHost(req.URL.Hostname())) {
+		if !allowed(req.URL) {
 			return errRestrictedMediaRedirect
 		}
 		if origCheck != nil {
@@ -782,6 +790,9 @@ func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar, initi
 			}
 		} else if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
+		}
+		if !allowed(req.URL) {
+			return errRestrictedMediaRedirect
 		}
 		if len(via) > 0 {
 			startOrigin := CanonicalOrigin(via[0].URL.String())
@@ -949,7 +960,7 @@ func startSameOriginHTTPProxy(
 ) (localURL string, stop func(), err error) {
 	rawURL = strings.TrimSpace(rawURL)
 	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Hostname() == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
+	if err != nil || NormalizeMediaHost(parsed.Hostname()) == "" || (!strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https")) {
 		return "", nil, errors.New("invalid HTTP(S) URL for same-origin proxy")
 	}
 	if err := opts.ValidateHeaders(); err != nil {
@@ -1003,7 +1014,7 @@ func startSameOriginHTTPProxy(
 	// Ordinary media and blocking reloads use the same phase deadlines.
 	// Applying a reload minimum would widen a stricter transport deadline.
 	applyHLSSourceProxyHeaderDeadlines(baseClient, deadlines)
-	initialRestricted := isRestrictedMediaHost(parsed.Hostname())
+	initialRestricted := IsRestrictedMediaHost(parsed.Hostname())
 	if !initialRestricted {
 		baseClient = withRestrictedDialGuard(baseClient)
 	}
@@ -1074,7 +1085,7 @@ func startSameOriginHTTPProxy(
 		}
 		// Belt and braces for the playlist guard: nothing registered by a public origin may
 		// resolve to an internal destination, whichever path registered it.
-		if !initialRestricted && isRestrictedMediaHost(targetURL.Hostname()) {
+		if NormalizeMediaHost(targetURL.Hostname()) == "" || (!initialRestricted && isRestrictedMediaHost(targetURL.Hostname())) {
 			http.Error(w, "forbidden target", http.StatusForbidden)
 			return
 		}

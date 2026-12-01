@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -42,38 +40,7 @@ var (
 )
 
 func canonicalOrigin(rawURL string) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	rawHost := u.Hostname()
-	var host string
-	if addr, err := netip.ParseAddr(rawHost); err == nil {
-		// Canonicalize IPv4/IPv6 literals while preserving RFC 6874 zone ID case.
-		host = addr.String()
-	} else {
-		host = strings.ToLower(rawHost)
-	}
-	port := u.Port()
-	if port != "" {
-		p, err := strconv.Atoi(port)
-		if err != nil || p < 1 || p > 65535 {
-			return ""
-		}
-		port = strconv.Itoa(p)
-	} else {
-		switch scheme {
-		case "https":
-			port = "443"
-		case "http":
-			port = "80"
-		}
-	}
-	return scheme + "://" + net.JoinHostPort(host, port)
+	return source.CanonicalOrigin(rawURL)
 }
 
 func isCredentialHeader(name string) bool {
@@ -342,7 +309,7 @@ func wrapSameOriginRedirects(base *http.Client, initialURL *url.URL, guardRestri
 		if scheme != "http" && scheme != "https" {
 			return errors.New("unsupported EPG redirect scheme")
 		}
-		if guardRestricted && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if host := req.URL.Hostname(); source.NormalizeMediaHost(host) == "" || (guardRestricted && source.IsRestrictedMediaHost(host)) {
 			return errEPGRestrictedRedirect
 		}
 		if origCheck != nil {
@@ -357,7 +324,7 @@ func wrapSameOriginRedirects(base *http.Client, initialURL *url.URL, guardRestri
 		if scheme != "http" && scheme != "https" {
 			return errors.New("unsupported EPG redirect scheme")
 		}
-		if guardRestricted && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if host := req.URL.Hostname(); source.NormalizeMediaHost(host) == "" || (guardRestricted && source.IsRestrictedMediaHost(host)) {
 			return errEPGRestrictedRedirect
 		}
 		if len(via) > 0 {
@@ -387,8 +354,11 @@ func wrapSameOriginRedirects(base *http.Client, initialURL *url.URL, guardRestri
 }
 
 func parseEndpoint(endpoint string) (*url.URL, error) {
+	if strings.ContainsRune(endpoint, '\\') {
+		return nil, errors.New("invalid EPG HTTP URL")
+	}
 	u, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || source.NormalizeMediaHost(u.Hostname()) == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("invalid EPG HTTP URL")
 	}
 	if strings.HasSuffix(u.Host, ":") {

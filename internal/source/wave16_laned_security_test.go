@@ -15,10 +15,11 @@ func TestWave16MediaHostCanonicalization(t *testing.T) {
 			t.Errorf("loopback host %q was not recognized", host)
 		}
 	}
-	for _, host := range []string{"metadata。google。internal", "\ufffd.example"} {
-		if !IsRestrictedMediaHost(host) {
-			t.Errorf("restricted host %q was allowed", host)
-		}
+	if !IsRestrictedMediaHost("metadata。google。internal") {
+		t.Error("metadata hostname with Unicode separators was allowed")
+	}
+	if !isRestrictedMediaTarget("\ufffd.example") {
+		t.Error("media target policy allowed a malformed IDNA hostname")
 	}
 	if IsRestrictedMediaHost("bücher。example。") {
 		t.Error("public IDNA hostname was restricted")

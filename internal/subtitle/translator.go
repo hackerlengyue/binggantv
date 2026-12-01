@@ -9,10 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/idna"
 
 	"binggantv/internal/source"
 )
@@ -212,7 +215,7 @@ var translationHTTPClient = func() *http.Client {
 	tr.DialContext = translationDialer.DialContext
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: tr,
+		Transport: guardProviderMetadata(tr),
 		// Custom provider credentials must stay on the configured endpoint.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -244,6 +247,90 @@ var translationDialer = net.Dialer{
 		}
 		return nil
 	},
+}
+
+type providerMetadataGuardTransport struct {
+	base        http.RoundTripper
+	proxy       func(*http.Request) (*url.URL, error)
+	lookupNetIP func(context.Context, string, string) ([]netip.Addr, error)
+}
+
+type providerSelectedProxyKey struct{}
+
+// guardProviderMetadata snapshots the proxy decision so the route checked by
+// the guard is the same one the transport uses. base must own its transport.
+func guardProviderMetadata(base http.RoundTripper) *providerMetadataGuardTransport {
+	tr := source.BaseHTTPTransport(base)
+	guard := &providerMetadataGuardTransport{
+		base:        base,
+		proxy:       tr.Proxy,
+		lookupNetIP: net.DefaultResolver.LookupNetIP,
+	}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		proxy, _ := req.Context().Value(providerSelectedProxyKey{}).(*url.URL)
+		return proxy, nil
+	}
+	return guard
+}
+
+func (t *providerMetadataGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	reject := func(err error) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if req.URL == nil {
+		return reject(errProviderMetadataEndpoint)
+	}
+	rawHost := req.URL.Hostname()
+	host := source.NormalizeMediaHost(rawHost)
+	if host == "" {
+		return reject(errProviderMetadataEndpoint)
+	}
+	if _, err := parseEndpoint(req.URL.String()); err != nil {
+		return reject(errProviderMetadataEndpoint)
+	}
+	if t.proxy == nil {
+		return t.base.RoundTrip(req)
+	}
+	proxy, err := t.proxy(req)
+	if err != nil {
+		return reject(err)
+	}
+	if proxy == nil {
+		return t.base.RoundTrip(req)
+	}
+	if !providerLiteralIP(host).IsValid() {
+		// Keep any trailing DNS root dot so the lookup uses the exact name
+		// that the proxy receives, including for internationalized names.
+		lookupHost, err := idna.Lookup.ToASCII(rawHost)
+		if err != nil {
+			return reject(errProviderMetadataEndpoint)
+		}
+		ips, err := t.lookupNetIP(req.Context(), "ip", lookupHost)
+		if err != nil {
+			return reject(fmt.Errorf("resolve provider host before proxying: %w", err))
+		}
+		if len(ips) == 0 {
+			return reject(errProviderMetadataEndpoint)
+		}
+		for _, ip := range ips {
+			if !ip.IsValid() || isProviderMetadataAddr(ip) {
+				return reject(errProviderMetadataEndpoint)
+			}
+		}
+	}
+	ctx := context.WithValue(req.Context(), providerSelectedProxyKey{}, proxy)
+	return t.base.RoundTrip(req.WithContext(ctx))
+}
+
+func (t *providerMetadataGuardTransport) Unwrap() http.RoundTripper { return t.base }
+
+func (t *providerMetadataGuardTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // Translator is safe for concurrent use. Construct one with NewTranslator and
@@ -390,6 +477,7 @@ func newCustomProxyClient(config TranslatorConfig) (*http.Client, error) {
 	// transport with playback and source downloads.
 	client, _ = source.CloneClientWithProxy(client, source.BaseHTTPTransport(client.Transport).Proxy)
 	source.BaseHTTPTransport(client.Transport).DialContext = translationDialer.DialContext
+	client.Transport = guardProviderMetadata(client.Transport)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return client, nil
 }

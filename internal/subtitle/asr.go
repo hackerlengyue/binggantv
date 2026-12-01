@@ -2245,12 +2245,18 @@ func asrDownloadClient(client *http.Client) (func(*url.URL) *http.Client, func()
 	}
 	cp := *client
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL == nil || source.NormalizeMediaHost(req.URL.Hostname()) == "" {
+			return asrDownloadRestrictedError
+		}
 		if client.CheckRedirect != nil {
 			if err := client.CheckRedirect(req, via); err != nil {
 				return err
 			}
 		} else if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
+		}
+		if req.URL == nil || source.NormalizeMediaHost(req.URL.Hostname()) == "" {
+			return asrDownloadRestrictedError
 		}
 		if len(via) > 0 {
 			initialHost, nextHost := via[0].URL.Hostname(), req.URL.Hostname()
@@ -2291,8 +2297,11 @@ func asrDownloadLoopbackHost(host string) bool {
 
 // checkASRDownloadURL accepts public HTTPS origins and explicit loopback mirrors.
 func checkASRDownloadURL(rawURL string) error {
+	if strings.ContainsRune(rawURL, '\\') {
+		return errors.New("模型下载地址无效")
+	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Hostname() == "" {
+	if err != nil || source.NormalizeMediaHost(parsed.Hostname()) == "" {
 		return errors.New("模型下载地址无效")
 	}
 	host := parsed.Hostname()

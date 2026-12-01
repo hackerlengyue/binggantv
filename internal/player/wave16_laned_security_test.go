@@ -11,11 +11,14 @@ import (
 func TestWave16RelayHostCanonicalization(t *testing.T) {
 	for _, host := range []string{
 		"127。0。0。1", "localhost。", "ⓛⓞⓒⓐⓛⓗⓞⓢⓣ", "metadata。google。internal",
-		"\ufffd.example", "[::1%接口]",
+		"[::1%接口]",
 	} {
 		if !isRelayRestrictedHost(host) {
 			t.Errorf("restricted host %q was allowed", host)
 		}
+	}
+	if relayHostAllowed("\ufffd.example", true) {
+		t.Error("relay allowed a malformed IDNA hostname")
 	}
 	if isRelayRestrictedHost("bücher。example。") {
 		t.Error("public IDNA hostname was restricted")

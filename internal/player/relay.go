@@ -1221,7 +1221,7 @@ func validateRelayInput(rawURL, proxyURL string, allowLocalFile bool) error {
 		_, err := ResolveMediaInput(rawURL)
 		return err
 	}
-	if !m3u.IsSupportedStreamURL(rawURL) {
+	if !m3u.IsSupportedStreamURL(rawURL) || source.NormalizeMediaHost(relayURLHostname(rawURL)) == "" {
 		return errors.New("不支持的流媒体协议或地址格式")
 	}
 	if p := strings.TrimSpace(proxyURL); p != "" && !isHTTPRelayInput(rawURL) {
@@ -1379,7 +1379,7 @@ var errRelayRestrictedTarget = errors.New("relay 拒绝访问受限地址")
 // relayRedirectPermitted checks the target of a redirect returned by the client.
 func relayRedirectPermitted(resp *http.Response) bool {
 	u, err := resp.Location()
-	return err != nil || !isRelayRestrictedHost(u.Hostname())
+	return err != nil || relayHostAllowed(u.Hostname(), false)
 }
 
 // relayMetadataHostNames answer cloud instance-metadata APIs by name. They resolve
@@ -1411,23 +1411,26 @@ var (
 )
 
 // relayEmbeddedIPv4 returns the IPv4 endpoints carried by an IPv6 transition address.
-func relayEmbeddedIPv4(addr netip.Addr) [2]netip.Addr {
+func relayEmbeddedIPv4(addr netip.Addr) [3]netip.Addr {
+	var embedded [3]netip.Addr
 	if !addr.Is6() || addr.Is4In6() {
-		return [2]netip.Addr{}
+		return embedded
 	}
 	b := addr.As16()
 	switch {
 	case relayNAT64WellKnown.Contains(addr), relayIPv4Compatible.Contains(addr), relayIPv4Translated.Contains(addr):
-		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})}
+		embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 	case relaySixToFour.Contains(addr):
-		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
+		embedded[0] = netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
 	case relayTeredo.Contains(addr):
-		return [2]netip.Addr{
-			netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}),
-			netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}),
-		}
+		embedded[0] = netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
 	}
-	return [2]netip.Addr{}
+	// ISATAP's interface ID is independent of the routing prefix (RFC 5214).
+	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
+		embedded[2] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	}
+	return embedded
 }
 
 // isRelayRestrictedAddr reports whether addr is an internal destination: loopback,
@@ -1508,11 +1511,15 @@ func relayParseHostIP(host string) netip.Addr {
 // destination. It only judges the literal spelling: a name that resolves to an
 // internal address is caught after DNS by the dial guard.
 func isRelayRestrictedHost(host string) bool {
+	return isRelayRestrictedName(source.NormalizeMediaHost(host))
+}
+
+func relayHostAllowed(host string, allowRestricted bool) bool {
 	name := source.NormalizeMediaHost(host)
-	if name == "" {
-		// A supplied hostname that failed normalization is restricted.
-		return host != ""
-	}
+	return name != "" && (allowRestricted || !isRelayRestrictedName(name))
+}
+
+func isRelayRestrictedName(name string) bool {
 	// RFC 6761 reserves localhost and every name under it for the loopback
 	// interface.
 	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
@@ -1542,7 +1549,7 @@ func relayRestrictedDialGuard(
 		if err != nil {
 			return nil, err
 		}
-		if host == "" || isRelayRestrictedHost(host) {
+		if !relayHostAllowed(host, false) {
 			return nil, errRelayRestrictedTarget
 		}
 		literal, err := netip.ParseAddr(host)
@@ -1595,11 +1602,14 @@ type relayDialTransport struct {
 type relaySelectedProxyKey struct{}
 
 func (t *relayDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if isRelayRestrictedHost(req.URL.Hostname()) {
+	if req.URL == nil || !relayHostAllowed(req.URL.Hostname(), false) {
 		if req.Body != nil {
 			_ = req.Body.Close()
 		}
 		return nil, errRelayRestrictedTarget
+	}
+	if t.policy == nil {
+		return t.direct.RoundTrip(req)
 	}
 	proxy, err := t.policy(req)
 	if err != nil {
@@ -1619,30 +1629,37 @@ func (t *relayDialTransport) Unwrap() http.RoundTripper { return t.direct }
 
 func (t *relayDialTransport) CloseIdleConnections() {
 	t.direct.CloseIdleConnections()
-	t.proxied.CloseIdleConnections()
+	if t.proxied != nil {
+		t.proxied.CloseIdleConnections()
+	}
 }
 
 // guardRelayTransportToPublicDial protects direct connections for a public
 // initial origin. A configured proxy retains control of its own connections.
 func guardRelayTransportToPublicDial(client *http.Client, opts StreamOptions) {
 	host := relayURLHostname(opts.URL)
-	if client == nil || host == "" || isRelayRestrictedHost(host) {
+	if client == nil || isRelayRestrictedHost(host) {
 		return
 	}
 	direct := baseHTTPTransport(client.Transport)
+	if client.Transport == nil {
+		direct = http.DefaultTransport.(*http.Transport).Clone()
+	}
 	if direct == nil {
 		return
 	}
-	if policy := direct.Proxy; policy != nil {
-		proxied := direct
-		direct = proxied.Clone()
+	guard := &relayDialTransport{policy: direct.Proxy, direct: direct}
+	if guard.policy != nil {
+		guard.proxied = direct
+		direct = direct.Clone()
 		direct.Proxy = nil
-		proxied.Proxy = func(req *http.Request) (*url.URL, error) {
+		guard.direct = direct
+		guard.proxied.Proxy = func(req *http.Request) (*url.URL, error) {
 			proxy, _ := req.Context().Value(relaySelectedProxyKey{}).(*url.URL)
 			return proxy, nil
 		}
-		client.Transport = &relayDialTransport{policy: policy, direct: direct, proxied: proxied}
 	}
+	client.Transport = guard
 	baseDial := direct.DialContext
 	if baseDial == nil {
 		baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
@@ -1808,7 +1825,7 @@ func scopeRTSPRedirect(origURL, redir string, opts StreamOptions) relayRedirectS
 	if !target.IsAbs() {
 		target = orig.ResolveReference(target)
 	}
-	if !isRelayRestrictedHost(orig.Hostname()) && isRelayRestrictedHost(target.Hostname()) {
+	if host := target.Hostname(); host != "" && !relayHostAllowed(host, isRelayRestrictedHost(orig.Hostname())) {
 		return relayRedirectScope{Refused: true}
 	}
 	redir = target.String()
@@ -1919,13 +1936,16 @@ func wrapRelayScopedClient(base *http.Client, jar *originScopedCookieJar, reques
 		cp.Jar = hopJar
 	}
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL == nil || !relayHostAllowed(req.URL.Hostname(), allowRestrictedTargets) {
+			return errRelayRestrictedTarget
+		}
 		var redirectErr error
 		if origCheck != nil {
 			redirectErr = origCheck(req, via)
 		} else if len(via) >= 10 {
 			redirectErr = errors.New("stopped after 10 redirects")
 		}
-		if !allowRestrictedTargets && isRelayRestrictedHost(req.URL.Hostname()) {
+		if req.URL == nil || !relayHostAllowed(req.URL.Hostname(), allowRestrictedTargets) {
 			return errRelayRestrictedTarget
 		}
 		if redirectErr != nil {
@@ -2052,7 +2072,7 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 		if err != nil {
 			return nil, err
 		}
-		if !allowRestricted && isRelayRestrictedHost(req.URL.Hostname()) {
+		if !relayHostAllowed(req.URL.Hostname(), allowRestricted) {
 			return nil, errRelayRestrictedTarget
 		}
 		source.ForwardHLSDeliveryDirectives(req.URL, nil)
@@ -3595,7 +3615,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			return nil, err
 		}
-		if !allowRestricted && isRelayRestrictedHost(upReq.URL.Hostname()) {
+		if !relayHostAllowed(upReq.URL.Hostname(), allowRestricted) {
 			return nil, errRelayRestrictedTarget
 		}
 		client := sess.client
@@ -4167,7 +4187,7 @@ func checkPublicHLSAuthority(raw, previous string) (string, error) {
 		}
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.Opaque != "" || isRelayRestrictedHost(u.Hostname()) {
+	if err != nil || u.Opaque != "" || !relayHostAllowed(u.Hostname(), false) {
 		return "", source.ErrHLSDisallowedURI
 	}
 	if u.Scheme != "" {

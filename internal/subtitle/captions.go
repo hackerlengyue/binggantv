@@ -29,7 +29,6 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"golang.org/x/net/http/httpguts"
-	"golang.org/x/net/idna"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/simplifiedchinese"
@@ -722,12 +721,9 @@ func subtitleConnectionHeaders(headers map[string]string) map[string]struct{} {
 }
 
 func isRestrictedSubtitleHost(host string) bool {
-	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
-		host = ascii
-	}
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	return source.IsRestrictedMediaHost(host) || strings.HasSuffix(host, ".local") ||
-		!strings.ContainsAny(host, ".:")
+	host = source.NormalizeMediaHost(host)
+	return host != "" && (source.IsRestrictedMediaHost(host) || strings.HasSuffix(host, ".local") ||
+		!strings.ContainsAny(host, ".:"))
 }
 
 // subtitleOriginJar keeps net/http from reattaching a domain cookie after the
@@ -778,7 +774,7 @@ func subtitleURLGuardRedirects(client *http.Client) *http.Client {
 	origCheck := client.CheckRedirect
 	allowed := func(u *url.URL) bool {
 		return u != nil && (u.Scheme == "http" || u.Scheme == "https") &&
-			u.Hostname() != "" && !isRestrictedSubtitleHost(u.Hostname())
+			source.NormalizeMediaHost(u.Hostname()) != "" && !isRestrictedSubtitleHost(u.Hostname())
 	}
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if !allowed(req.URL) {
@@ -838,8 +834,11 @@ func subtitleURLClient(client *http.Client, endpoint *url.URL) (*http.Client, fu
 // when the source requires them; invalid names, hop-by-hop/framing headers and
 // invalid values are skipped.
 func FetchSubtitleFromURL(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) ([]Cue, error) {
+	if strings.ContainsRune(rawURL, '\\') {
+		return nil, errors.New("字幕地址必须是有效的 HTTP(S) URL")
+	}
 	endpoint, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
+	if err != nil || source.NormalizeMediaHost(endpoint.Hostname()) == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil {
 		return nil, errors.New("字幕地址必须是有效的 HTTP(S) URL")
 	}
 	if ctx == nil {

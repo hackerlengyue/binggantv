@@ -586,7 +586,7 @@ func resolveHLSMaster(resp *http.Response, entryURL string, mp *MasterPlaylist, 
 }
 
 func isHLSPreselectHTTPURL(u *url.URL) bool {
-	return (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+	return u != nil && (u.Scheme == "http" || u.Scheme == "https") && source.NormalizeMediaHost(u.Hostname()) != ""
 }
 
 func resolveHLSPreselectURI(base *url.URL, ref string, allowRestricted, sessionKey bool) (string, error) {

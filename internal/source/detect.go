@@ -581,7 +581,7 @@ func isLoopbackHost(host string) bool {
 }
 
 func isLoopbackName(name string) bool {
-	return name == "" || name == "localhost" || strings.HasSuffix(name, ".localhost")
+	return name == "localhost" || strings.HasSuffix(name, ".localhost")
 }
 
 func normalizeHostName(host string) string {
@@ -591,24 +591,36 @@ func normalizeHostName(host string) string {
 // NormalizeMediaHost canonicalizes a hostname for comparisons by media destination guards.
 // An invalid IDNA name becomes empty so callers can reject it.
 func NormalizeMediaHost(host string) string {
-	host = strings.TrimSpace(host)
-	if bracketed := strings.TrimSuffix(host, "."); strings.HasPrefix(bracketed, "[") && strings.HasSuffix(bracketed, "]") {
-		host = bracketed[1 : len(bracketed)-1]
+	if strings.IndexFunc(host, func(r rune) bool {
+		return r == '\\' || unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return ""
 	}
-	if strings.ContainsRune(host, ':') {
-		// A zone is an interface name, outside the scope of DNS IDNA processing.
-		if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
-			return strings.ToLower(host)
-		}
-	}
-	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
-		ascii, err := idna.Lookup.ToASCII(host)
-		if err != nil {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		if err != nil || !addr.Is6() {
 			return ""
 		}
-		host = ascii
+		return addr.String()
 	}
-	return strings.ToLower(strings.TrimSuffix(host, "."))
+	// A zone is an interface name, outside the scope of DNS IDNA processing.
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.String()
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil {
+		return ""
+	}
+	name := strings.TrimSuffix(ascii, ".")
+	if len(name) > 253 {
+		return ""
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return ""
+		}
+	}
+	return strings.ToLower(name)
 }
 
 // parseHostIP also recognizes legacy IPv4 spellings accepted by native resolvers.
@@ -685,23 +697,26 @@ var cloudMetadataHostNames = map[string]struct{}{
 }
 
 // embeddedMediaIPv4 returns the IPv4 endpoints carried by a transition address.
-func embeddedMediaIPv4(addr netip.Addr) [2]netip.Addr {
+func embeddedMediaIPv4(addr netip.Addr) [3]netip.Addr {
+	var embedded [3]netip.Addr
 	if !addr.Is6() || addr.Is4In6() {
-		return [2]netip.Addr{}
+		return embedded
 	}
 	b := addr.As16()
 	switch {
 	case nat64WellKnownNAT64.Contains(addr), ipv4Compatible.Contains(addr), ipv4Translated.Contains(addr):
-		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})}
+		embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 	case sixToFourNAT64.Contains(addr):
-		return [2]netip.Addr{netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})}
+		embedded[0] = netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
 	case teredoNAT64.Contains(addr):
-		return [2]netip.Addr{
-			netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]}),
-			netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]}),
-		}
+		embedded[0] = netip.AddrFrom4([4]byte{b[4], b[5], b[6], b[7]})
+		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
 	}
-	return [2]netip.Addr{}
+	// ISATAP's interface ID is independent of the routing prefix (RFC 5214).
+	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
+		embedded[2] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	}
+	return embedded
 }
 
 // isRestrictedMediaAddr reports whether addr reaches a host the media proxy must not
@@ -727,7 +742,12 @@ func isRestrictedMediaAddr(addr netip.Addr) bool {
 }
 
 func isRestrictedMediaHost(host string) bool {
-	name := normalizeHostName(host)
+	// Portal callers pass already-normalized hosts, where an empty name is
+	// an invalid destination. Raw malformed hosts do not qualify as LAN origins.
+	return host == "" || isRestrictedNormalizedMediaHost(NormalizeMediaHost(host))
+}
+
+func isRestrictedNormalizedMediaHost(name string) bool {
 	if isLoopbackName(name) {
 		return true
 	}
@@ -740,14 +760,16 @@ func isRestrictedMediaHost(host string) bool {
 // isRestrictedMediaTarget reports whether host names or is a destination the media proxy
 // must never contact. It is the one rule behind both a playlist URI and a redirect target.
 func isRestrictedMediaTarget(host string) bool {
-	return isRestrictedMediaHost(host)
+	name := NormalizeMediaHost(host)
+	return name == "" || isRestrictedNormalizedMediaHost(name)
 }
 
 // IsRestrictedMediaHost classifies host without a DNS lookup. It covers loopback
 // names, cloud metadata hostnames, and restricted IP literals, including IPv6
-// transition addresses that embed an internal IPv4 address.
+// transition addresses that embed an internal IPv4 address. Callers that block
+// unsafe destinations must also reject hosts that fail NormalizeMediaHost.
 func IsRestrictedMediaHost(host string) bool {
-	return isRestrictedMediaHost(host)
+	return isRestrictedNormalizedMediaHost(NormalizeMediaHost(host))
 }
 
 // systemProxyDynamic resolves the proxy for req when "系统 HTTP 代理" is enabled:
