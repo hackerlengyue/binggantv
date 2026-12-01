@@ -2143,6 +2143,8 @@ func (a *app) shutdown() {
 	if !a.markShuttingDown() {
 		return
 	}
+	a.activeChannelLoad = nil
+	a.startupAutoPlayWaiting = false
 	// Cancel the app-wide context first: in-flight background refreshes, HTTP
 	// fetches, EPG loads and scheduler goroutines keyed on a.baseContext() must
 	// start unwinding now instead of running while player, browser, DLNA and
@@ -3952,6 +3954,11 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 	if cfg == nil {
 		return fmt.Errorf("配置不存在：%s", id)
 	}
+	// Callers may fall back here when the async loader declines a job.
+	if a.isShuttingDown() || !a.beginStoreWrite() {
+		return errors.New(a.locText("应用正在退出"))
+	}
+	defer a.endStoreWrite()
 	fresh, err := a.store.GetConfig(id)
 	if err != nil {
 		return err
@@ -4017,18 +4024,19 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, scope configChann
 		needed = needed || read
 		jobs = append(jobs, readJob{target: a.captureConfigChannelLoad(cfg), needed: read})
 	}
-	if !needed {
+	if !needed || a.isShuttingDown() || !a.beginStoreWrite() {
 		return false
 	}
 	epoch, selected := a.selectionEpoch, a.activeConfigID
 	st, ctx, storeEpoch := a.store, a.baseContext(), a.storeEpoch.Load()
 	go func() {
+		defer a.endStoreWrite()
 		for i := range jobs {
 			job := &jobs[i]
 			if !job.needed || ctx.Err() != nil {
 				continue
 			}
-			job.fresh, job.err = st.GetConfig(job.target.id)
+			job.fresh, job.err = a.readConfigForEpoch(st, storeEpoch, job.target.id)
 			if job.err == nil {
 				if job.fresh.ID != job.target.id || job.fresh.Archive || job.fresh.Rev < job.target.rev {
 					job.err = store.ErrConfigConflict
@@ -4038,10 +4046,7 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, scope configChann
 			}
 		}
 		a.dispatchConfigLoad(func() {
-			if a.isShuttingDown() || ctx.Err() != nil {
-				return
-			}
-			if a.store != st || a.storeEpoch.Load() != storeEpoch ||
+			if a.isShuttingDown() || ctx.Err() != nil || a.store != st || a.storeEpoch.Load() != storeEpoch ||
 				(scope == configLoadForSelection && (a.selectionEpoch != epoch || a.activeConfigID != selected)) {
 				done(false, nil)
 				return
@@ -4131,19 +4136,38 @@ func (a *app) reloadFavoritesFromStore() error {
 }
 
 func (a *app) refreshFavoritesAsync() {
+	if a.isShuttingDown() {
+		return
+	}
 	if a.store == nil {
 		a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "收藏列表已刷新"), false)
 		return
 	}
-	st := a.store
+	st, epoch := a.store, a.storeEpoch.Load()
 	startRev := a.favoritesRev
 	if !a.beginStoreWrite() {
 		return
 	}
 	go func() {
-		favs, err := st.ListFavorites()
-		a.endStoreWrite()
+		var favs []model.Favorite
+		var err error
+		read := func() bool {
+			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() != epoch || a.isShuttingDown() {
+				return false
+			}
+			favs, err = st.ListFavorites()
+			return true
+		}
+		if !read() {
+			return
+		}
 		a.dispatch(func() {
+			if a.storeEpoch.Load() != epoch || a.isShuttingDown() {
+				return
+			}
 			if err != nil {
 				// Feedback belongs to the Main window that started the refresh;
 				// scoping prevents another focused window from stealing it (P1).
@@ -4249,7 +4273,7 @@ func (a *app) activeConfig() *model.Config {
 			if load == nil || load.target != target || load.epoch != epoch {
 				load = &activeConfigChannelLoad{target: target, epoch: epoch}
 				a.activeChannelLoad = load
-				a.loadConfigChannelsAsync([]*model.Config{cfg}, configLoadForSelection, func(current bool, err error) {
+				if !a.loadConfigChannelsAsync([]*model.Config{cfg}, configLoadForSelection, func(current bool, err error) {
 					if a.activeChannelLoad != load {
 						return
 					}
@@ -4265,7 +4289,10 @@ func (a *app) activeConfig() *model.Config {
 						}
 					}
 					a.invalidateOtherWindows()
-				})
+				}) {
+					a.activeChannelLoad = nil
+					a.startupAutoPlayWaiting = false
+				}
 			}
 		}
 	} else {
@@ -5608,7 +5635,7 @@ func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refres
 	if refreshErr != nil {
 		updated.Invalid = true
 		if st != nil && updated.ID != "" && len(updated.Channels) == 0 && updated.ChannelCount > 0 {
-			fresh, err := a.readRefreshConfigForEpoch(st, epoch, updated.ID)
+			fresh, err := a.readConfigForEpoch(st, epoch, updated.ID)
 			if err != nil {
 				return nil, fmt.Errorf("读取配置失败：%w", err)
 			}
@@ -5648,10 +5675,10 @@ func (a *app) savePreparedRefreshForEpoch(st *store.Store, epoch uint64, prepare
 	return st.SavePreparedConfigCASWithDeps(prepared, expectedRev, deps)
 }
 
-func (a *app) readRefreshConfigForEpoch(st *store.Store, epoch uint64, id string) (*model.Config, error) {
+func (a *app) readConfigForEpoch(st *store.Store, epoch uint64, id string) (*model.Config, error) {
 	a.storeRestoreMu.RLock()
 	defer a.storeRestoreMu.RUnlock()
-	if a.storeEpoch.Load() != epoch {
+	if a.storeEpoch.Load() != epoch || a.isShuttingDown() {
 		return nil, store.ErrConfigConflict
 	}
 	return st.GetConfig(id)
@@ -5663,17 +5690,18 @@ func (a *app) reloadConfigFromStoreAsync(id string, minRev int64) {
 	epoch := a.storeEpoch.Load()
 	st := a.store
 	current := a.findConfigByID(id)
-	if st == nil || current == nil {
+	if st == nil || current == nil || a.isShuttingDown() || !a.beginStoreWrite() {
 		return
 	}
 	go func() {
-		fresh, err := a.readRefreshConfigForEpoch(st, epoch, id)
+		defer a.endStoreWrite()
+		fresh, err := a.readConfigForEpoch(st, epoch, id)
 		if err != nil {
 			return
 		}
 		fresh.NormalizeDefaults()
 		a.dispatch(func() {
-			if a.storeEpoch.Load() != epoch {
+			if a.storeEpoch.Load() != epoch || a.isShuttingDown() {
 				return
 			}
 			cur := a.findConfigByID(id)
@@ -7439,6 +7467,10 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 	}
 	st, storeEpoch := a.store, a.storeEpoch.Load()
 	needsRead := st != nil && !a.channelsLoaded[target.id]
+	if needsRead && !a.beginStoreWrite() {
+		a.configM3UExports.Delete(target.id)
+		return
+	}
 	cp := shallowCloneConfig(cfg)
 	ctx := a.baseContext()
 	requests := a.exportRequestSnapshot()
@@ -7450,13 +7482,20 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 	go func() {
 		defer a.configM3UExports.Delete(target.id)
 		defer requests.closePooledProxyClients(true)
-		if ctx.Err() != nil {
-			return
-		}
 		if needsRead {
 			// Export can also target an archived config. Read a private snapshot for
 			// the export and check that the action still targets the same UI state.
-			fresh, err := st.GetConfig(target.id)
+			fresh, err := func() (*model.Config, error) {
+				// Only the SQLite read participates in the shutdown drain.
+				defer a.endStoreWrite()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return a.readConfigForEpoch(st, storeEpoch, target.id)
+			}()
+			if ctx.Err() != nil || a.isShuttingDown() || a.storeEpoch.Load() != storeEpoch {
+				return
+			}
 			if err == nil {
 				fresh.NormalizeDefaults()
 			}
@@ -7480,7 +7519,7 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 			cp = fresh
 			dialog.defaultName = sanitizeFilename(cp.DisplayTitle()) + ".m3u"
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || a.isShuttingDown() || (needsRead && a.storeEpoch.Load() != storeEpoch) {
 			return
 		}
 		outPath := a.saveM3UExportPath(win, dialog)
