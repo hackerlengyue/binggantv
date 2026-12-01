@@ -27,10 +27,17 @@ func (c *metadataCache) read(loadSeq uint64, now time.Time, static func() player
 		c.hasLoad = true
 		c.loadSeq = loadSeq
 		c.dirty = allMetadata
+		c.fallbackAt = time.Time{}
 	}
-	if c.unobserved != 0 && !now.Before(c.fallbackAt) {
+	fallbackDue := c.unobserved != 0 && !now.Before(c.fallbackAt)
+	if fallbackDue {
 		c.dirty |= c.unobserved
-		c.fallbackAt = now.Add(5 * time.Second)
+	}
+	// Startup reads can be empty while the decoder is still opening. Keep
+	// probing static fields without forcing an extra track-list parse.
+	retryStatic := c.unobserved&staticMetadata != 0 && !hasStaticMediaMetadata(c.snapshot)
+	if retryStatic {
+		c.dirty |= staticMetadata
 	}
 	if c.dirty&staticMetadata != 0 {
 		snap := static()
@@ -41,6 +48,13 @@ func (c *metadataCache) read(loadSeq uint64, now time.Time, static func() player
 		raw, _ := tracks()
 		c.snapshot.AudioTracks, c.snapshot.SubtitleTracks = parseTrackList(raw)
 	}
+	if fallbackDue || (retryStatic && hasStaticMediaMetadata(c.snapshot)) {
+		c.fallbackAt = now.Add(5 * time.Second)
+	}
 	c.dirty = 0
 	return c.snapshot
+}
+
+func hasStaticMediaMetadata(snap player.BackendSnapshot) bool {
+	return snap.Width != 0 || snap.AudioCodec != "" || snap.AudioSampleRate != 0
 }

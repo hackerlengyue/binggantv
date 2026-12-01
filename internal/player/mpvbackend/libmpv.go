@@ -191,6 +191,10 @@ func (b *Backend) drainEvents() bool {
 				continue
 			}
 			switch end.reason {
+			case mpvEndFileReasonEOF:
+				b.mu.Lock()
+				b.endedEOF = true
+				b.mu.Unlock()
 			case mpvEndFileReasonRedirect:
 				// A playlist can insert more entries into this same load.
 				if end.playlistInsertID > 0 && end.playlistInsertNumItems > 0 {

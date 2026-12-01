@@ -89,7 +89,10 @@ const (
 )
 
 // mpv_end_file_reason values (mpv/client.h).
-const mpvEndFileReasonError = 4
+const (
+	mpvEndFileReasonEOF   = 0
+	mpvEndFileReasonError = 4
+)
 
 // Compile-time layout assertions: both expressions are array lengths, so a
 // struct that is too small for the documented size fails the first one and a

@@ -45,8 +45,9 @@ type Backend struct {
 	apiMu  sync.RWMutex
 	closed bool
 
-	// openMu serializes Open and Stop with event handling. Events stay queued
-	// until loadfile has returned the new playlist entry ID.
+	// openMu serializes Open with controls and event handling. Events stay
+	// queued until loadfile returns the new playlist entry ID. When nested,
+	// acquire openMu before apiMu or mu, and apiMu before mu.
 	openMu                sync.Mutex
 	activePlaylistEntries []playlistEntryRange
 	loadFileWithEntryID   func(handle uintptr, url string) (id int64, rc int32)
@@ -62,6 +63,7 @@ type Backend struct {
 	loadSubmitted bool
 	sawBusy       bool
 	everStarted   bool
+	endedEOF      bool
 	stopped       bool
 	bytes         byteEstimator
 	// lastStatsAt is the previous stats poll's timestamp, used to integrate
@@ -134,6 +136,10 @@ func New() (*Backend, error) {
 	if err != nil {
 		return nil, err
 	}
+	return newBackend(lib)
+}
+
+func newBackend(lib *mpvLib) (*Backend, error) {
 	handle := createMPVContext(lib)
 	if handle == 0 {
 		return nil, errors.New("mpv_create failed")
@@ -173,7 +179,9 @@ func New() (*Backend, error) {
 		lib.terminateDestroy(handle)
 		return nil, err
 	}
-	go b.pollLoop()
+	pollReady := make(chan struct{})
+	go b.pollLoop(pollReady)
+	<-pollReady
 	go b.notifyLoop()
 	go b.notifyFrames()
 	return b, nil
@@ -329,6 +337,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	b.sawBusy = false
 	b.lastStatsAt = time.Time{}
 	b.everStarted = false
+	b.endedEOF = false
 	b.stopped = false
 	b.bytes.reset()
 	b.snapshot = player.BackendSnapshot{
@@ -372,8 +381,17 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	return nil
 }
 
-func (b *Backend) Play()  { b.setProp("pause", "no") }
-func (b *Backend) Pause() { b.setProp("pause", "yes") }
+func (b *Backend) Play() {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.setProp("pause", "no")
+}
+
+func (b *Backend) Pause() {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.setProp("pause", "yes")
+}
 
 func (b *Backend) Stop() {
 	b.openMu.Lock()
@@ -385,6 +403,7 @@ func (b *Backend) Stop() {
 	b.loadSubmitted = false
 	b.sawBusy = false
 	b.everStarted = false
+	b.endedEOF = false
 	b.lastError = ""
 	b.lastStatsAt = time.Time{}
 	b.bytes.reset()
@@ -404,18 +423,29 @@ func (b *Backend) Seek(posSec float64) {
 	if !ok {
 		return
 	}
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.mu.Lock()
+	b.endedEOF = false
+	b.mu.Unlock()
 	b.command("seek", strconv.FormatFloat(seconds, 'f', 3, 64), "absolute")
 }
 
 func (b *Backend) SetVolume(v float64) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.setProp("volume", strconv.FormatFloat(volumePercent(v), 'f', 1, 64))
 }
 
 func (b *Backend) SetMuted(m bool) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.setProp("mute", yesNo(m))
 }
 
 func (b *Backend) SetRate(r float64) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.setProp("speed", strconv.FormatFloat(rateValue(r), 'f', 3, 64))
 }
 
@@ -446,6 +476,8 @@ func (b *Backend) SetAudioDelayMs(ms int) {
 }
 
 func (b *Backend) SelectAudioTrack(trackID int) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
 	b.setProp("aid", trackSelectorValue(trackID))
 }
 
@@ -724,7 +756,7 @@ func (b *Backend) freeRenderContext() {
 
 // pollLoop owns every client API call that can block (property reads and the
 // event queue) on its own goroutine, never the render thread.
-func (b *Backend) pollLoop() {
+func (b *Backend) pollLoop(ready chan<- struct{}) {
 	defer close(b.doneCh)
 	statsTick := time.NewTicker(statsTickInterval)
 	defer statsTick.Stop()
@@ -733,7 +765,10 @@ func (b *Backend) pollLoop() {
 		eventWake = make(chan struct{}, 1)
 		unregister := registerMPVWakeup(b.lib.setWakeupCallback, b.handle, eventWake)
 		defer unregister()
+		// Registration does not replay wakeups for already queued events.
+		signalMPV(eventWake)
 	}
+	close(ready)
 
 	for {
 		select {
@@ -743,14 +778,18 @@ func (b *Backend) pollLoop() {
 			if b.drainEvents() {
 				signalMPV(eventWake)
 			}
-			// Sample on startup events before the next periodic stats update.
+			// Publish startup and terminal states between periodic stats updates.
 			b.mu.Lock()
-			refresh := b.loadSubmitted && (!b.everStarted || b.lastError != b.snapshot.Error)
+			refresh := b.loadSubmitted && (!b.everStarted || b.lastError != b.snapshot.Error ||
+				(b.endedEOF && b.snapshot.State != "ended"))
 			b.mu.Unlock()
 			if refresh {
 				b.pollStats()
 			}
 		case <-statsTick.C:
+			if b.drainEvents() {
+				signalMPV(eventWake)
+			}
 			b.pollStats()
 		}
 	}
@@ -972,13 +1011,23 @@ func (b *Backend) pollStats() {
 		flags.EverStarted = everStarted || snap.Width > 0 || snap.PositionSec > 0 ||
 			snap.AudioCodec != "" || snap.AudioSampleRate > 0
 	}
-	state, failure := playbackState(flags)
-
 	b.mu.Lock()
 	if b.loadSeq != loadSeq || b.stopped || !b.loadSubmitted {
 		b.mu.Unlock()
 		return
 	}
+	if b.endedEOF && flags.IdleActive {
+		if flags.EverStarted {
+			flags.EOF = true
+			// A stats poll can see idle before the EOF event is drained.
+			if b.lastError == loadFailureMessage {
+				b.lastError = ""
+			}
+		} else {
+			flags.SawBusy = true
+		}
+	}
+	state, failure := playbackState(flags)
 	sawBusyBeforePoll := b.sawBusy
 	b.sawBusy = flags.SawBusy
 	b.everStarted = flags.EverStarted

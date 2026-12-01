@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"io"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -17,10 +18,17 @@ import (
 // nativePlayerSurface. libmpv renders RGBA frames into a ui.Bitmap, so the
 // surface paints them with ui.Image under the MyGo HUD.
 type mpvNativeSurface struct {
-	backend       *mpvbackend.Backend
+	backend       mpvSurfaceBackend
+	aspectMu      sync.Mutex
 	lastAspectIdx int
 	aspectSet     bool
 	frameServices ui.Services
+}
+
+type mpvSurfaceBackend interface {
+	player.PlaybackBackend
+	Bitmap() *ui.Bitmap
+	SetFrameListener(func())
 }
 
 var _ nativePlayerSurface = (*mpvNativeSurface)(nil)
@@ -53,11 +61,13 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 		s.frameServices = services
 		s.backend.SetFrameListener(services.Invalidate)
 	}
+	s.aspectMu.Lock()
 	if !s.aspectSet || s.lastAspectIdx != aspectIdx {
+		s.backend.SetAspectMode(aspectIdx)
 		s.aspectSet = true
 		s.lastAspectIdx = aspectIdx
-		s.backend.SetAspectMode(aspectIdx)
 	}
+	s.aspectMu.Unlock()
 	bmp := s.backend.Bitmap()
 	if bmp == nil {
 		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000"))
@@ -119,7 +129,14 @@ func (s *mpvNativeSurface) Open(req player.BackendOpenRequest) error {
 	if s == nil || s.backend == nil {
 		return errors.ErrUnsupported
 	}
-	return s.backend.Open(req)
+	s.aspectMu.Lock()
+	defer s.aspectMu.Unlock()
+	if err := s.backend.Open(req); err != nil {
+		return err
+	}
+	s.aspectSet = true
+	s.lastAspectIdx = req.AspectMode
+	return nil
 }
 
 func (s *mpvNativeSurface) Play() {
@@ -175,9 +192,11 @@ func (s *mpvNativeSurface) SetAspectMode(mode int) {
 	if s == nil || s.backend == nil {
 		return
 	}
+	s.aspectMu.Lock()
+	defer s.aspectMu.Unlock()
+	s.backend.SetAspectMode(mode)
 	s.aspectSet = true
 	s.lastAspectIdx = mode
-	s.backend.SetAspectMode(mode)
 }
 
 func (s *mpvNativeSurface) SetAudioDelayMs(ms int) {
