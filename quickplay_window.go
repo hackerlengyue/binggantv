@@ -790,12 +790,13 @@ var quickPlayMetadataAddrs = []netip.Addr{
 	netip.MustParseAddr("fd00:ec2::254"),   // AWS IMDS over IPv6
 }
 
-var quickPlayTeredo = netip.MustParsePrefix("2001::/32")
-
 // quickPlayAutoSniffAllowed reports whether Quick Play may probe raw on its own initiative.
 // Automatic sniffing needs no user confirmation: the address is followed the moment it is pasted,
 // so known metadata names and restricted IP literals are refused before creating a request.
 func quickPlayAutoSniffAllowed(raw string) bool {
+	if strings.ContainsRune(raw, '\\') {
+		return false
+	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return false
@@ -805,7 +806,7 @@ func quickPlayAutoSniffAllowed(raw string) bool {
 	default:
 		return false
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	host := source.NormalizeMediaHost(u.Hostname())
 	if host == "" {
 		return false
 	}
@@ -824,9 +825,22 @@ func quickPlayAutoSniffDeniedAddr(addr netip.Addr) bool {
 	if quickPlayDeniedProbeAddr(addr) {
 		return true
 	}
-	// A transition address reaches an IPv4 host, so the IPv4 it names is what matters.
-	inner, ok := unwrapLogoEmbeddedIPv4(addr)
-	return ok && quickPlayDeniedProbeAddr(inner)
+	if logoLocalNAT64.Contains(addr) {
+		if addr == logoLocalNAT64.Addr() {
+			return true
+		}
+		for _, inner := range logoLocalNAT64IPv4s(addr) {
+			if quickPlayDeniedProbeAddr(inner) {
+				return true
+			}
+		}
+	}
+	for _, inner := range unwrapLogoEmbeddedIPv4s(addr) {
+		if quickPlayDeniedProbeAddr(inner) {
+			return true
+		}
+	}
+	return false
 }
 
 // quickPlayDeniedProbeAddr is the single destination test shared by a literal host and the IPv4
@@ -835,10 +849,8 @@ func quickPlayDeniedProbeAddr(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
-	// 0.0.0.0 and :: reach the local host on every platform; fe80::/10 and 169.254.0.0/16
-	// reach the local link, which is where the cloud metadata endpoints live. A multicast
-	// group is never a stream a user typed on purpose.
-	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || quickPlayTeredo.Contains(addr) {
+	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || teredoPrefix.Contains(addr) ||
+		(addr.Is4() && addr.As4()[0] == 0) || addr == ipv4LimitedBroadcast {
 		return true
 	}
 	for _, meta := range quickPlayMetadataAddrs {

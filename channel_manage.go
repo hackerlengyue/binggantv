@@ -403,63 +403,50 @@ var metadataHosts = map[string]bool{
 	"fd00:ec2::254":              true, // AWS IMDS over IPv6
 }
 
-// isLogoLocalNAT64 reports whether addr sits in 64:ff9b:1::/48, the local-use NAT64 prefix
-// (RFC 8215). Its packets enter this site's own translator rather than the public internet.
-func isLogoLocalNAT64(addr netip.Addr) bool {
-	if !addr.Is6() || addr.Is4In6() {
-		return false
-	}
-	b := addr.As16()
-	return b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b && b[4] == 0x00 && b[5] == 0x01
-}
+var (
+	logoNAT64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
+	logoLocalNAT64       = netip.MustParsePrefix("64:ff9b:1::/48")
+	logoIPv4Translated   = netip.MustParsePrefix("::ffff:0:0:0/96")
+	logoIPv4Compatible   = netip.MustParsePrefix("::/96")
+	logoSixToFour        = netip.MustParsePrefix("2002::/16")
+	teredoPrefix         = netip.MustParsePrefix("2001::/32")
+	ipv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
+)
 
-// unwrapLogoEmbeddedIPv4 extracts the IPv4 address from transition formats with a fixed layout.
-// Local-use NAT64 supports multiple layouts and is handled by classifyLogoLocalNAT64.
-func unwrapLogoEmbeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
+// unwrapLogoEmbeddedIPv4s extracts IPv4 addresses from transition formats with fixed layouts.
+func unwrapLogoEmbeddedIPv4s(addr netip.Addr) [3]netip.Addr {
+	var embedded [3]netip.Addr
 	if !addr.Is6() || addr.Is4In6() {
-		return netip.Addr{}, false
+		return embedded
 	}
 	b := addr.As16()
-	embedded := func(off int) (netip.Addr, bool) {
-		return netip.AddrFrom4([4]byte{b[off], b[off+1], b[off+2], b[off+3]}), true
-	}
 	switch {
-	case b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b:
-		// The well-known NAT64 prefix 64:ff9b::/96 carries IPv4 in the last 32 bits.
-		for _, v := range b[4:12] {
-			if v != 0 {
-				return netip.Addr{}, false
-			}
-		}
-		return embedded(12)
-	case b[0] == 0x20 && b[1] == 0x02:
-		// 6to4 2002::/16: 2002:V4V4:V4V4::/48 embeds the relayed IPv4 address in bytes 2..5.
-		return embedded(2)
-	case b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00:
-		// Teredo 2001:0000::/32: the mapped client IPv4 is stored XORed with 0xff.
-		return netip.AddrFrom4([4]byte{b[12] ^ 0xff, b[13] ^ 0xff, b[14] ^ 0xff, b[15] ^ 0xff}), true
+	case logoNAT64WellKnown.Contains(addr), logoIPv4Translated.Contains(addr),
+		logoIPv4Compatible.Contains(addr) && !addr.IsUnspecified() && !addr.IsLoopback():
+		embedded[0] = netip.AddrFrom4([4]byte(b[12:16]))
+	case logoSixToFour.Contains(addr):
+		embedded[0] = netip.AddrFrom4([4]byte(b[2:6]))
+	case teredoPrefix.Contains(addr):
+		// Teredo carries the server address and the bitwise-complemented client address.
+		embedded[0] = netip.AddrFrom4([4]byte(b[4:8]))
+		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
 	}
-	// Deprecated IPv4-compatible ::a.b.c.d, e.g. ::127.0.0.1 or ::169.254.169.254: an old IPv6
-	// stack reads the last 32 bits as the peer IPv4 address. :: and ::1 are excluded because their
-	// own tier already says "unspecified" and "this device", and decoding ::1 to 0.0.0.1 could
-	// launder a loopback literal into a public one.
-	if addr == netip.IPv6Unspecified() || addr.IsLoopback() {
-		return netip.Addr{}, false
+	// An ISATAP interface ID can coexist with another transition prefix.
+	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
+		embedded[2] = netip.AddrFrom4([4]byte(b[12:16]))
 	}
-	for _, v := range b[0:12] {
-		if v != 0 {
-			return netip.Addr{}, false
-		}
-	}
-	return embedded(12)
+	return embedded
 }
 
 // classifyLogoHost tiers a URL host name. Names without a known tier are
 // checked again once their addresses are available at dial time.
 func classifyLogoHost(host string) logoHostTier {
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	host = source.NormalizeMediaHost(host)
 	if host == "" {
 		return logoHostUnreachable
+	}
+	if addr := parseLogoIP(host); addr.IsValid() {
+		return classifyLogoAddr(addr)
 	}
 	if metadataHosts[host] {
 		return logoHostUnreachable
@@ -467,36 +454,43 @@ func classifyLogoHost(host string) logoHostTier {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return logoHostLoopback
 	}
-	addr := parseLogoIP(host)
-	if !addr.IsValid() {
-		return logoHostPublic
+	if host == "local" || strings.HasSuffix(host, ".local") {
+		return logoHostPrivate
 	}
-	return classifyLogoAddr(addr)
+	return logoHostPublic
 }
 
-// classifyLogoLocalNAT64 treats the RFC 8215 allocation as local. Without the translator's
-// configured prefix length, use the most restrictive tier among plausible RFC 6052 layouts.
-func classifyLogoLocalNAT64(addr netip.Addr) logoHostTier {
+// logoLocalNAT64IPv4s returns candidates for each RFC 6052 layout in the local-use prefix.
+func logoLocalNAT64IPv4s(addr netip.Addr) [4]netip.Addr {
+	var candidates [4]netip.Addr
 	b := addr.As16()
-	if [10]byte(b[6:]) == [10]byte{} {
-		return logoHostUnreachable
-	}
-	tier := logoHostPrivate
 	// RFC 6052 reserves byte 8 as zero for all supported prefix lengths.
 	if b[8] != 0 {
-		return tier
+		return candidates
 	}
-	for _, raw := range [][4]byte{
+	for i, raw := range [4][4]byte{
 		{b[6], b[7], b[9], b[10]},    // /48
 		{b[7], b[9], b[10], b[11]},   // /56
 		{b[9], b[10], b[11], b[12]},  // /64
 		{b[12], b[13], b[14], b[15]}, // /96
 	} {
-		ip := netip.AddrFrom4(raw)
-		// An empty candidate is common when a different layout carries the destination.
-		if !ip.IsUnspecified() {
-			tier = max(tier, classifyLogoIP(ip))
+		// An empty slice is common when a different layout carries the destination.
+		if raw != [4]byte{} {
+			candidates[i] = netip.AddrFrom4(raw)
 		}
+	}
+	return candidates
+}
+
+// classifyLogoLocalNAT64 treats the RFC 8215 allocation as local and uses the most
+// restrictive tier among plausible IPv4 destinations when the layout is unknown.
+func classifyLogoLocalNAT64(addr netip.Addr) logoHostTier {
+	if addr == logoLocalNAT64.Addr() {
+		return logoHostUnreachable
+	}
+	tier := logoHostPrivate
+	for _, ip := range logoLocalNAT64IPv4s(addr) {
+		tier = max(tier, classifyLogoIP(ip))
 	}
 	return tier
 }
@@ -504,11 +498,11 @@ func classifyLogoLocalNAT64(addr netip.Addr) logoHostTier {
 // classifyLogoAddr applies the same transition address policy at admission and after DNS lookup.
 func classifyLogoAddr(addr netip.Addr) logoHostTier {
 	addr = addr.Unmap().WithZone("")
-	if isLogoLocalNAT64(addr) {
-		return classifyLogoLocalNAT64(addr)
-	}
 	tier := classifyLogoIP(addr)
-	if inner, ok := unwrapLogoEmbeddedIPv4(addr); ok {
+	if logoLocalNAT64.Contains(addr) {
+		tier = max(tier, classifyLogoLocalNAT64(addr))
+	}
+	for _, inner := range unwrapLogoEmbeddedIPv4s(addr) {
 		tier = max(tier, classifyLogoIP(inner))
 	}
 	return tier
@@ -523,7 +517,8 @@ func classifyLogoIP(addr netip.Addr) logoHostTier {
 		return logoHostUnreachable
 	}
 	switch {
-	case addr.IsUnspecified(), addr.IsMulticast(), addr.IsLinkLocalUnicast(), addr.IsLinkLocalMulticast():
+	case addr.IsUnspecified(), addr.IsMulticast(), addr.IsLinkLocalUnicast(), addr.IsLinkLocalMulticast(),
+		addr.Is4() && addr.As4()[0] == 0, addr == ipv4LimitedBroadcast:
 		return logoHostUnreachable
 	case addr.IsLoopback():
 		return logoHostLoopback
@@ -611,6 +606,9 @@ func logoOriginTierFrom(evidence ...string) logoHostTier {
 		if raw == "" {
 			continue
 		}
+		if strings.ContainsRune(raw, '\\') {
+			return logoHostPublic
+		}
 		u, err := url.Parse(raw)
 		if err != nil || u.Hostname() == "" {
 			return logoHostPublic
@@ -634,16 +632,7 @@ func logoOriginTierFrom(evidence ...string) logoHostTier {
 // refused outright. This runs both before the request is queued and again inside the redirect
 // guard, so a public logo server cannot 302 the fetch into 127.0.0.1 or 169.254.169.254.
 func remoteLogoTargetAllowed(logoURL string, cfg *model.Config, ch model.Channel) bool {
-	u, err := url.Parse(strings.TrimSpace(logoURL))
-	if err != nil || u.Hostname() == "" {
-		return false
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-	default:
-		return false
-	}
-	return logoHostAllowed(classifyLogoHost(u.Hostname()), logoOriginTier(cfg, ch))
+	return logoFetchTargetAllowed(logoURL, logoOriginTier(cfg, ch))
 }
 
 // remoteLogoRedirectGuard re-runs the target tier check on every hop of a logo fetch, so a public
@@ -651,6 +640,9 @@ func remoteLogoTargetAllowed(logoURL string, cfg *model.Config, ch model.Channel
 func remoteLogoRedirectGuard(origin logoHostTier) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, _ []*http.Request) error {
 		if req == nil || req.URL == nil {
+			return errRemoteLogoBlocked
+		}
+		if req.Response != nil && strings.ContainsRune(req.Response.Header.Get("Location"), '\\') {
 			return errRemoteLogoBlocked
 		}
 		switch strings.ToLower(req.URL.Scheme) {
@@ -686,6 +678,9 @@ type remoteLogoFetchJob struct {
 
 // logoFetchTargetAllowed re-checks a fetch target against the tier its job was admitted with.
 func logoFetchTargetAllowed(logoURL string, origin logoHostTier) bool {
+	if strings.ContainsRune(logoURL, '\\') {
+		return false
+	}
 	u, err := url.Parse(strings.TrimSpace(logoURL))
 	if err != nil || u.Hostname() == "" {
 		return false

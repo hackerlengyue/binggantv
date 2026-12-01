@@ -5722,7 +5722,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 				}).OnClick(closeModal)
 				if action.Button(c.Key("edit-ch-save"), tr("保存修改"), action.ButtonProps{
 					Variant: action.Primary,
-				}).Disabled(saving || !videoValid || !audioValid).Clicked() {
+				}).Disabled(saving).Clicked() {
 					a.saveEditedChannel()
 				}
 			})

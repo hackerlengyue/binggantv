@@ -289,20 +289,18 @@ func TestWave22LaneBFavoriteFusionLocalURLs(t *testing.T) {
 			before := captureWave22LaneBCatalog(t, a)
 			view := ui.NewTester(a.renderEditChannelModal, 900, 680)
 			button, found := view.AccessByRole(ui.RoleButton, "Save Changes")
-			if !found || button.Disabled != (path != "unchanged") {
+			if !found || button.Disabled {
 				t.Fatalf("Save Changes: found=%v disabled=%v for %s", found, button.Disabled, path)
 			}
+			if err := view.Click("Save Changes"); err != nil {
+				t.Fatal(err)
+			}
 			if path != "unchanged" {
-				// The save handler also covers keyboard submission.
-				a.saveEditedChannel()
 				before.checkUnchanged(t, a)
 				if !a.editChModalOpen || a.editChError != "Enter valid video and audio stream URLs" {
 					t.Errorf("new local path was not rejected: open=%v error=%q", a.editChModalOpen, a.editChError)
 				}
 				return
-			}
-			if err := view.Click("Save Changes"); err != nil {
-				t.Fatal(err)
 			}
 			stored, err := st.ListFavorites()
 			if err != nil {
