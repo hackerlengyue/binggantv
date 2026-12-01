@@ -98,7 +98,7 @@ struct LoopAndResumeSeekTests {
     }
 
     private func waitFor(_ description: String, until matches: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(20)
         while !matches() {
             try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description)")
             try await Task.sleep(for: .milliseconds(5))

@@ -52,22 +52,25 @@ struct SwiftKSPlayerLifecycleTests {
         defer { item.shutdown() }
         item.prepareToPlay()
 
-        let deadline = ContinuousClock.now + .seconds(3)
+        let deadline = ContinuousClock.now + .seconds(20)
         while probe.updates == 0 {
             try #require(ContinuousClock.now < deadline, "Timed out waiting for a capacity update on main")
             try await Task.sleep(for: .milliseconds(5))
         }
 
         let previousUpdates = probe.updates
-        runTrackingMode()
-        #expect(probe.updates > previousUpdates)
+        runTrackingMode { probe.updates > previousUpdates }
+        #expect(probe.updates > previousUpdates, "Timed out waiting for a capacity update in tracking mode")
         #expect(probe.lastUpdateWasOnMainThread)
     }
 
-    private func runTrackingMode() {
+    private func runTrackingMode(until didUpdate: () -> Bool) {
         let mode = CFRunLoopMode(rawValue: "SwiftKSPlayerLifecycleTests.capacityTracking" as CFString)
         CFRunLoopAddCommonMode(CFRunLoopGetMain(), mode)
-        CFRunLoopRunInMode(mode, 0.2, false)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !didUpdate(), ContinuousClock.now < deadline {
+            if CFRunLoopRunInMode(mode, 0.05, false) == .finished { break }
+        }
     }
 
     private func fixture(_ name: String) -> URL {

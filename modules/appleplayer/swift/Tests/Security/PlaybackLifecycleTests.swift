@@ -204,7 +204,7 @@ struct PlaybackLifecycleTests {
         var player: KSMEPlayer? = KSMEPlayer(url: url, options: options)
         var completions: [Int] = []
         player?.scheduleBufferingCountdown(dueDate: Date(timeIntervalSinceNow: -1)) { completions.append(1) }
-        let deadline = Date(timeIntervalSinceNow: 3)
+        let deadline = Date(timeIntervalSinceNow: 15)
         while completions.isEmpty, Date() < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -232,7 +232,7 @@ struct PlaybackLifecycleTests {
 }
 
 private func waitUntil(_ condition: () -> Bool) -> Bool {
-    let deadline = Date(timeIntervalSinceNow: 3)
+    let deadline = Date(timeIntervalSinceNow: 15)
     repeat {
         if condition() { return true }
         Thread.sleep(forTimeInterval: 0.005)

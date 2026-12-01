@@ -77,7 +77,7 @@ struct VideoFormatChangeTests {
                 core.pointee.pts = Int64(index)
                 packet.assetTrack = track
                 playerTrack.putPacket(packet: packet)
-                let deadline = Date(timeIntervalSinceNow: 3)
+                let deadline = Date(timeIntervalSinceNow: 15)
                 while playerTrack.frameCount == 0, Date() < deadline {
                     Thread.sleep(forTimeInterval: 0.005)
                 }

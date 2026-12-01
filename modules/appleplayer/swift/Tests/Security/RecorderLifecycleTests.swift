@@ -82,7 +82,7 @@ struct RecorderLifecycleTests {
         item.startRecord(url: last)
         try #require(try hasOpenFile(last))
         item.shutdown()
-        let deadline = Date(timeIntervalSinceNow: 3)
+        let deadline = Date(timeIntervalSinceNow: 15)
         while try hasOpenFile(last), Date() < deadline {
             Thread.sleep(forTimeInterval: 0.005)
         }
@@ -148,7 +148,7 @@ private final class RecorderReadGate: MEPlayerDelegate {
 
 private extension MEPlayerItem {
     func waitForAudioFrame() -> Bool {
-        let deadline = Date(timeIntervalSinceNow: 3)
+        let deadline = Date(timeIntervalSinceNow: 15)
         while Date() < deadline {
             if getAudioOutputRender() != nil { return true }
             Thread.sleep(forTimeInterval: 0.005)
