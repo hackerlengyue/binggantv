@@ -3455,6 +3455,9 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		stepFind(true, true)
 	})
 	c.OnShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		st.mu.Lock()
 		findOpen := st.findOpen
 		st.mu.Unlock()
@@ -3616,6 +3619,9 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 				}).Label(tr("地址栏")).FillWidth()
 				in.Bind(&st.addressHandle).FocusBind(&st.addressFocus, tab.id)
 				st.addressHandle.OnShortcut(c, 0, ui.KeyEscape, func() {
+					if c.ShortcutRepeated() {
+						return
+					}
 					st.mu.Lock()
 					tab.addressInput = tab.url
 					st.mu.Unlock()
@@ -3733,6 +3739,9 @@ func (a *app) renderBrowserFindBar(c *ui.Context, st *browserWindowState, tab *b
 					st.findHandle.SelectAll(c)
 				}
 				st.findHandle.OnShortcut(c, 0, ui.KeyEscape, func() {
+					if c.ShortcutRepeated() {
+						return
+					}
 					a.browserCloseFind(st)
 				})
 				st.findHandle.OnShortcut(c, ui.Shift, ui.KeyEnter, func() {

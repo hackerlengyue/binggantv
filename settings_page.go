@@ -1331,7 +1331,12 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	// Escape first dismisses the topmost sheet or About modal, and only with
 	// nothing open closes the Settings window; confirmation dialogs above it own
 	// the key themselves (settingsHandleEscape stands down while one is armed).
-	c.OnWindowShortcut(0, ui.KeyEscape, a.settingsHandleEscape)
+	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.settingsHandleEscape()
+	})
 	tk := lobeTokens(c)
 	vibrant := c.Vibrancy() && a.settings.appearance == "跟随系统"
 	if vibrant {
