@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -2961,9 +2962,17 @@ func (a *app) setPersistedChannelAudioTrack(chKey string, idx int) {
 // persistChannelPreferenceMap writes one per-channel preference map to
 // kv_settings; failures are logged, never fatal (the choice stays in memory).
 func (a *app) persistChannelPreferenceMap(key string, value any) {
-	if a.store == nil {
+	if a.store == nil || a.isShuttingDown() {
 		return
 	}
+	if !a.storeRestoreMu.TryRLock() {
+		return
+	}
+	defer a.storeRestoreMu.RUnlock()
+	if !a.beginStoreWrite() {
+		return
+	}
+	defer a.endStoreWrite()
 	data, err := json.Marshal(value)
 	if err != nil {
 		log.Printf("kankan: 保存频道偏好失败: %v", err)
@@ -4270,22 +4279,28 @@ func (a *app) selectConfig(id string) error {
 }
 
 func (a *app) selectConfigWithPageSelection(id string, keepPageSelection bool) error {
+	const errorPrefix = "切换配置失败："
 	if id != "" {
 		cfg := a.findConfigByID(id)
 		if cfg == nil {
-			err := fmt.Errorf("配置不存在")
-			a.setNotice(i18n.T(a.settings.language, "切换配置失败：")+err.Error(), true)
+			err := errors.New(a.locText("配置不存在"))
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
 		if cfg.Archive {
-			err := fmt.Errorf("已归档的配置不能应用")
-			a.setNotice(i18n.T(a.settings.language, "切换配置失败：")+err.Error(), true)
+			err := errors.New(a.locText("已归档的配置不能应用"))
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
 	}
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	if a.store != nil {
 		if err := a.store.SelectConfig(id); err != nil {
-			a.setNotice(i18n.T(a.settings.language, "切换配置失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
 	}
@@ -4447,17 +4462,33 @@ func (a *app) nextConfigSeq() int {
 
 func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 	if cfg == nil {
-		return fmt.Errorf("配置为空")
+		return errors.New(a.locText("配置为空"))
+	}
+	if a.store != nil {
+		if a.isShuttingDown() {
+			return errors.New(a.locText("应用正在退出"))
+		}
+		if !a.storeRestoreMu.TryRLock() {
+			return errors.New(a.locText("正在导入..."))
+		}
+		defer a.storeRestoreMu.RUnlock()
+		if !a.beginStoreWrite() {
+			return errors.New(a.locText("应用正在退出"))
+		}
+		defer a.endStoreWrite()
 	}
 	cp := cloneConfig(cfg)
+	existing := a.findConfigByID(cp.ID)
 	// A config listed as a lazy summary carries no channels in memory; a
 	// metadata-only edit must not persist an empty channel set over SQLite.
 	if a.store != nil && cp.ID != "" && len(cp.Channels) == 0 && !a.channelsLoaded[cp.ID] {
-		if fresh, err := a.store.GetConfig(cp.ID); err == nil {
+		fresh, err := a.store.GetConfig(cp.ID)
+		if err == nil {
 			cp.Channels = fresh.Channels
+		} else if existing != nil || !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
 	}
-	existing := a.findConfigByID(cp.ID)
 	if cp.ID == "" {
 		cp.ID = store.NewID("cfg")
 		cp.Seq = a.nextConfigSeq()
@@ -4471,7 +4502,7 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 	}
 	if effectiveActivate {
 		if cp.Archive {
-			return fmt.Errorf("已归档的配置不能设为当前应用配置")
+			return errors.New(a.locText("已归档的配置不能设为当前应用配置"))
 		}
 		cp.Selected = true
 	} else {
@@ -4745,6 +4776,12 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 	if cfg == nil {
 		return nil
 	}
+	const errorPrefix = "更新归档状态失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return err
+	}
+	defer finish()
 	prevActive := a.activeConfigID
 	nextArchive := !cfg.Archive
 	title := cfg.DisplayTitle()
@@ -4752,7 +4789,7 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 	if a.store != nil {
 		activeID, rowRev, err := a.store.SetConfigArchiveAndReconcileWithRev(cfg.ID, nextArchive)
 		if err != nil {
-			a.setNotice(i18n.T(a.settings.language, "更新归档状态失败：")+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
 		if live := a.findConfigByID(cfg.ID); live != nil {
