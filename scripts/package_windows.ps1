@@ -417,23 +417,14 @@ if ($DryRun) {
 
 [void][System.IO.Directory]::CreateDirectory($BuildDir)
 
-$previousEnv = @{
-    CGO_ENABLED = $env:CGO_ENABLED
-    GOOS        = $env:GOOS
-    GOARCH      = $env:GOARCH
-}
-$env:CGO_ENABLED = '0'
-$env:GOOS = 'windows'
-$env:GOARCH = $Arch
-try {
-    Write-Step "Building $AppName for windows/$Arch"
+function Invoke-GoWithArguments([string]$Arguments) {
     # Pass the encoded command line directly so Windows PowerShell 5.1
-    # preserves the quotes cmd/go needs inside -ldflags.
+    # preserves quotes inside -ldflags and resource metadata.
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = (Get-Command go -CommandType Application | Select-Object -First 1).Source
     $startInfo.WorkingDirectory = $Root
     $startInfo.UseShellExecute = $false
-    $startInfo.Arguments = $GoBuildCommandLine
+    $startInfo.Arguments = $Arguments
     $goProcess = [System.Diagnostics.Process]::Start($startInfo)
     try {
         $goProcess.WaitForExit()
@@ -443,6 +434,32 @@ try {
     } finally {
         $goProcess.Dispose()
     }
+}
+
+$previousEnv = @{
+    CGO_ENABLED = $env:CGO_ENABLED
+    GOOS        = $env:GOOS
+    GOARCH      = $env:GOARCH
+}
+$resourcePath = Join-Path $Root "rsrc_windows_$Arch.syso"
+$resourceTemp = Join-Path $BuildDir "rsrc-$([guid]::NewGuid()).tmp"
+$linkedResource = $false
+try {
+    $env:CGO_ENABLED = '0'
+    Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
+    $generator = Join-Path $PSScriptRoot 'gen_winres_syso.go'
+    $icon = Join-Path $Root 'resources/icon.png'
+    $generatorArgs = @($generator, $resourceTemp, $Arch, $Version, $DisplayName, $BundleId, $icon) |
+        ForEach-Object { ConvertTo-WindowsCommandLineArgument $_ }
+    Invoke-GoWithArguments ('run ' + ($generatorArgs -join ' '))
+    # Move without replacing an existing object from another build.
+    [System.IO.File]::Move($resourceTemp, $resourcePath)
+    $linkedResource = $true
+
+    $env:GOOS = 'windows'
+    $env:GOARCH = $Arch
+    Write-Step "Building $AppName for windows/$Arch"
+    Invoke-GoWithArguments $GoBuildCommandLine
 } finally {
     foreach ($key in $previousEnv.Keys) {
         if ($null -eq $previousEnv[$key]) {
@@ -451,6 +468,8 @@ try {
             Set-Item -Path "Env:$key" -Value $previousEnv[$key]
         }
     }
+    if ($linkedResource) { [System.IO.File]::Delete($resourcePath) }
+    [System.IO.File]::Delete($resourceTemp)
 }
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
@@ -521,7 +540,6 @@ $guidExecutable = '{2C9A6E14-8D3F-4B7A-9E52-1F6B8C0D4A73}'
 $guidFFmpeg = '{4E8B1D62-3A75-4C9F-8B21-6D0E5F7A9C48}'
 $guidFFprobe = '{9A3F7C25-6B18-4D84-A7E3-2C5B8F1D6E90}'
 $guidShortcut = '{5D2E9B47-1C68-4A3F-8E75-B9D0A2F6C318}'
-$guidProtocols = '{6C3B8E51-4D27-4A9F-8B63-2E7D1C9A5F40}'
 $guidLibmpv = '{C71D4A08-2F63-4B95-8E40-9A6B3D5F1C27}'
 
 # Every component that installs a file under the user profile must key its
@@ -611,15 +629,28 @@ $associationComponents = foreach ($ext in $extensionNames.Keys) {
 "@
 }
 
-# The first scheme remains the component key path (aptv in mygo.json).
-$keyPath = ' KeyPath="yes"'
-$protocolKeys = foreach ($scheme in $manifestUrlSchemes) {
-    if ($scheme -notmatch '\A[a-z][a-z0-9+.-]*\z') {
+# Each scheme has its own registry key path and derived component GUID.
+$schemes = $manifestUrlSchemes | ForEach-Object { ([string]$_).ToLowerInvariant() } | Select-Object -Unique
+$protocolComponents = foreach ($scheme in $schemes) {
+    if ($scheme -cnotmatch '\A[a-z][a-z0-9+.-]*\z') {
         throw "Invalid URL scheme in mygo.json: $scheme"
     }
+    # Escape punctuation distinctly so e.g. a+b and a-b have different IDs.
+    $schemeId = $scheme -replace '\+', '_2b' -replace '\.', '_2e' -replace '-', '_2d'
+    if ($schemeId.Length -gt 60) {
+        # WiX identifiers are limited to 72 characters including the prefix.
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($scheme))
+            $schemeId = 'hash_' + [BitConverter]::ToString($hash).Replace('-', '').Substring(0, 48)
+        } finally {
+            $sha.Dispose()
+        }
+    }
     @"
+      <Component Id="UrlProtocol_$schemeId" Guid="*">
         <RegistryKey Root="HKCU" Key="Software\Classes\$scheme">
-          <RegistryValue Type="string" Value="URL:$scheme Protocol"$keyPath />
+          <RegistryValue Type="string" Value="URL:$scheme Protocol" KeyPath="yes" />
           <RegistryValue Name="URL Protocol" Type="string" Value="" />
         </RegistryKey>
         <RegistryKey Root="HKCU" Key="Software\Classes\$scheme\DefaultIcon">
@@ -628,14 +659,6 @@ $protocolKeys = foreach ($scheme in $manifestUrlSchemes) {
         <RegistryKey Root="HKCU" Key="Software\Classes\$scheme\shell\open\command">
           <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
         </RegistryKey>
-"@
-    $keyPath = ''
-}
-$protocolComponent = ''
-if ($protocolKeys) {
-    $protocolComponent = @"
-      <Component Id="UrlProtocols" Guid="$guidProtocols">
-$($protocolKeys -join [Environment]::NewLine)
       </Component>
 "@
 }
@@ -706,7 +729,7 @@ __BUNDLED_GROUP__
     <ComponentGroup Id="RegistryComponents" Directory="INSTALLFOLDER">
 __ASSOCIATION_COMPONENTS__
 
-__PROTOCOL_COMPONENT__
+__PROTOCOL_COMPONENTS__
     </ComponentGroup>
   </Fragment>
 </Wix>
@@ -717,7 +740,7 @@ $wxs = $wxs.Replace('__UPGRADE_CODE__', $upgradeCode)
 $wxs = $wxs.Replace('__GUID_EXECUTABLE__', $guidExecutable)
 $wxs = $wxs.Replace('__GUID_SHORTCUT__', $guidShortcut)
 $wxs = $wxs.Replace('__ASSOCIATION_COMPONENTS__', ($associationComponents -join [Environment]::NewLine))
-$wxs = $wxs.Replace('__PROTOCOL_COMPONENT__', $protocolComponent)
+$wxs = $wxs.Replace('__PROTOCOL_COMPONENTS__', ($protocolComponents -join [Environment]::NewLine))
 $wxs = $wxs.Replace('__DISPLAY_NAME__', $displayNameXml)
 $wxs = $wxs.Replace('__BUNDLED_GROUP__', $bundledGroup)
 $wxs = $wxs.Replace('__BUNDLED_REF__', $bundledRef)

@@ -15,8 +15,8 @@
 # looks for <exedir>/lib/libmpv.so.{2,1} before the system paths, so bundled
 # copies are staged in a lib directory next to the executable, with
 # libmpv.so.2 and libmpv.so.1 linked to the copy when readelf cannot name its
-# SONAME. After staging, ldd reports any library the package expects from the
-# build machine; it is a warning, never an error.
+# SONAME. After staging, ldd reports libraries required outside the bundle
+# and the base system.
 #
 # Usage:
 #   ./scripts/package_linux.sh [--dry-run]
@@ -34,6 +34,7 @@
 #   FFMPEG_BIN           explicit ffmpeg binary to bundle (implies bundling)
 #   FFPROBE_BIN          explicit ffprobe binary to bundle (implies bundling)
 #   REQUIRE_APPIMAGE=1  require appimagetool even if it is not on PATH
+#   REQUIRE_PORTABLE_BUNDLE=1  fail on unresolved or non-base shared libraries
 #   LIBMPV_SO            libmpv.so.N to bundle, e.g.
 #                        /usr/lib/x86_64-linux-gnu/libmpv.so.2
 #
@@ -449,9 +450,36 @@ build_binary() {
 		-trimpath -tags "$tags" -ldflags="$ldflags" -o "$out" .
 }
 
+write_metainfo_file() {
+	local dir="$1" id="${BUNDLE_ID:-com.example.binggantv}"
+	local name release_date LC_ALL=C
+	[[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "Invalid AppStream component ID: $id"
+	name="$(printf '%s' "$APP_DISPLAY_NAME" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+	release_date="$(date -u +%Y-%m-%d)"
+	mkdir -p "$dir"
+	cat >"$dir/$id.metainfo.xml" <<METAINFO
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>$id</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>$name</name>
+  <summary>IPTV player with live channels, program guides and casting</summary>
+  <description>
+    <p>Play live television from M3U and M3U8 playlists, organize channels, browse electronic program guides and cast streams to compatible devices.</p>
+  </description>
+  <launchable type="desktop-id">binggantv.desktop</launchable>
+  <provides><binary>binggantv</binary></provides>
+  <url type="homepage">https://github.com/hackerlengyue/binggantv</url>
+  <releases><release version="$VERSION" date="$release_date"/></releases>
+</component>
+METAINFO
+}
+
 stage_appdir() {
 	local binary="$1"
 	local icon="$ROOT/resources/icon.png"
+	local id="${BUNDLE_ID:-com.example.binggantv}"
 
 	rm -rf "$APPDIR"
 	mkdir -p "$APPDIR/usr/bin" \
@@ -495,53 +523,72 @@ stage_appdir() {
 		warn "resources/icon.png is missing; the AppImage will have no icon"
 	fi
 
-	write_desktop_file "$APPDIR/binggantv.desktop"
-	install -m 0644 "$APPDIR/binggantv.desktop" "$APPDIR/usr/share/applications/binggantv.desktop"
+	write_metainfo_file "$APPDIR/usr/share/metainfo"
+	# appimagetool derives its legacy metadata filename from the root desktop
+	# file. Keep the installed desktop ID used by the metainfo launchable.
+	write_desktop_file "$APPDIR/$id.desktop"
+	install -m 0644 "$APPDIR/$id.desktop" "$APPDIR/usr/share/applications/binggantv.desktop"
+	ln -s "$id.metainfo.xml" "$APPDIR/usr/share/metainfo/$id.appdata.xml"
 	write_apprun "$APPDIR/AppRun"
 }
 
-# check_bundle_closure warns about libraries the packaged binaries need but the
-# package neither bundles nor the system provides. Such a package installs and
-# runs on the build machine, where those libraries happen to exist, and fails
-# to load them on a clean system. It only warns: the same package is still
-# right for machines of the same distribution that have those libraries.
+# A library resolving under /usr/lib may have been installed by apt. Allow
+# only the loader and glibc libraries there, including multiarch directories.
+is_base_library() {
+	case "$1" in
+	/lib/* | /lib64/* | /usr/lib/* | /usr/lib64/*)
+		case "${1##*/}" in
+		ld-linux*.so.* | libc.so.6 | libm.so.6 | libpthread.so.0 | libdl.so.2 | librt.so.1 | libresolv.so.2 | libutil.so.1)
+			return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
 check_bundle_closure() {
 	local root="$1"
 	local libpath="$root/usr/lib:$root/usr/bin/bin"
-	local file line dep target missing=0
+	local file dynamic dependencies line target missing=0
 
-	command -v ldd >/dev/null 2>&1 || return 0
-	[[ -d "$root" ]] || return 0
+	if ! command -v readelf >/dev/null 2>&1 || ! command -v ldd >/dev/null 2>&1; then
+		[[ "${REQUIRE_PORTABLE_BUNDLE:-0}" != 1 ]] || die "Checking bundle portability requires readelf and ldd"
+		return 0
+	fi
 
 	while IFS= read -r -d '' file; do
+		# Skip non-ELF files and static binaries before invoking ldd.
+		dynamic="$(LC_ALL=C readelf -d "$file" 2>/dev/null)" || continue
+		[[ "$dynamic" == *"(NEEDED)"* ]] || continue
+		if ! dependencies="$(LC_ALL=C LD_LIBRARY_PATH="$libpath" ldd "$file" 2>&1)"; then
+			warn "Could not check dependencies of $(basename "$file"): $dependencies"
+			missing=$((missing + 1))
+			continue
+		fi
 		while IFS= read -r line; do
 			line="${line#"${line%%[![:space:]]*}"}" # ldd indents each line
 			case "$line" in
 			*"=> not found"*)
-				dep="${line%% *}"
-				warn "$(basename "$file") needs $dep, which is neither bundled nor installed on this machine"
+				warn "$(basename "$file") needs ${line%% *}, which is neither bundled nor installed on this machine"
 				missing=$((missing + 1))
+				continue
 				;;
-			*"=> "*)
-				target="${line#*=> }"
-				target="${target%% (*}"
-				case "$target" in
-				/lib/* | /lib64/* | /usr/lib/* | /usr/lib64/* | "$root"/*) ;;
-				*)
-					dep="${line%% *}"
-					warn "$(basename "$file") links to $dep outside the package ($target); it only runs where that library is installed"
-					missing=$((missing + 1))
-					;;
-				esac
-				;;
+			*"=> "*) target="${line#*=> }" ;;
+			/*) target="$line" ;;
+			*) continue ;;
 			esac
-		done < <(LD_LIBRARY_PATH="$libpath${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$file" 2>/dev/null)
+			target="${target%% (*}"
+			if [[ "$target" != "$root"/* ]] && ! is_base_library "$target"; then
+				warn "$(basename "$file") needs a non-base shared library outside the bundle: $target"
+				missing=$((missing + 1))
+			fi
+		done <<< "$dependencies"
 	done < <(find "$root" -type f -print0 2>/dev/null)
 
-	if ((missing == 1)); then
-		warn "1 library dependency is neither bundled nor part of the system"
-	elif ((missing > 1)); then
-		warn "$missing library dependencies are neither bundled nor part of the system"
+	if ((missing > 0)); then
+		local message="Bundle closure check found $missing unresolved or non-portable dependencies"
+		[[ "${REQUIRE_PORTABLE_BUNDLE:-0}" != 1 ]] || die "$message"
+		warn "$message"
 	fi
 }
 
@@ -642,6 +689,15 @@ WRAPPER
 			"$stage/usr/share/icons/hicolor/256x256/apps/binggantv.png"
 	fi
 	write_desktop_file "$stage/usr/share/applications/binggantv.desktop"
+	write_metainfo_file "$stage/usr/share/metainfo"
+
+	cat >"$stage/DEBIAN/postinst" <<'HOOK'
+#!/bin/sh
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+HOOK
+	cp "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"
+	chmod 0755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"
 
 	size="$(du -sk "$stage" | awk '{print $1}')"
 	# Debian requires a digit prefix and a nonempty revision after the last hyphen.
@@ -717,9 +773,9 @@ print_plan() {
 	else
 		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
 	fi
-	log "  binggantv.desktop (MimeType=$DESKTOP_MIME_TYPES)"
+	log "  $BUNDLE_ID.desktop (MimeType=$DESKTOP_MIME_TYPES)"
 	log "  binggantv.png, .DirIcon, AppRun"
-	log "Would check the library closure of the AppDir with ldd (warnings only)"
+	log "Would check the library closure of the AppDir (REQUIRE_PORTABLE_BUNDLE=${REQUIRE_PORTABLE_BUNDLE:-0})"
 	log "Would always create: $tarball (with install.sh)"
 	if command -v appimagetool >/dev/null 2>&1; then
 		log "Would create: $appimage (ARCH=$(appimage_arch), APPIMAGE_EXTRACT_AND_RUN=1)"

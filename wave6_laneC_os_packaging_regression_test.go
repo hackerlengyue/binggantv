@@ -492,6 +492,7 @@ function Write-Step([string]$Message) {}
 		Groups []struct {
 			Components []struct {
 				ID       string `xml:"Id,attr"`
+				GUID     string `xml:"Guid,attr"`
 				Shortcut struct {
 					Name string `xml:"Name,attr"`
 				} `xml:"Shortcut"`
@@ -515,7 +516,10 @@ function Write-Step([string]$Message) {}
 			if component.ID == "StartMenuShortcut" {
 				shortcut = component.Shortcut.Name
 			}
-			if component.ID == "UrlProtocols" {
+			if strings.HasPrefix(component.ID, "UrlProtocol_") {
+				if component.GUID != "*" || len(component.Keys) != 3 {
+					t.Errorf("unexpected protocol component: %+v", component)
+				}
 				for _, key := range component.Keys {
 					values[key.Key] = key.Values
 				}
@@ -525,12 +529,9 @@ function Write-Step([string]$Message) {}
 	if shortcut != name || len(values) != 6 {
 		t.Fatalf("shortcut = %q, protocol keys = %v", shortcut, values)
 	}
-	for i, scheme := range []string{"custom+tv", "local.player"} {
+	for _, scheme := range []string{"custom+tv", "local.player"} {
 		key := `Software\Classes\` + scheme
-		want := []registryValue{{Value: "URL:" + scheme + " Protocol"}, {Name: "URL Protocol"}}
-		if i == 0 {
-			want[0].KeyPath = "yes"
-		}
+		want := []registryValue{{Value: "URL:" + scheme + " Protocol", KeyPath: "yes"}, {Name: "URL Protocol"}}
 		if !slices.Equal(values[key], want) ||
 			!slices.Equal(values[key+`\DefaultIcon`], []registryValue{{Value: `"[#BingganTVExe]",0`}}) ||
 			!slices.Equal(values[key+`\shell\open\command`], []registryValue{{Value: `"[INSTALLFOLDER]binggantv.exe" "%1"`}}) {

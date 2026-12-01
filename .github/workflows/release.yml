@@ -12,9 +12,8 @@ on:
         type: string
       bundle_ffmpeg:
         description: >-
-          Bundle ffmpeg/ffprobe into the packages. Off by default: the
-          resulting packages must embed portable static builds, which the OS
-          package managers used below do not provide on every platform.
+          Bundle ffmpeg/ffprobe into the packages. Requires pinned portable
+          archives for both macOS architectures and Linux.
         required: false
         type: boolean
         default: false
@@ -118,8 +117,10 @@ jobs:
         include:
           - arch: arm64
             runner: macos-15
+            ffmpeg_vars: MACOS_FFMPEG_ARM64
           - arch: amd64
             runner: macos-15-intel
+            ffmpeg_vars: MACOS_FFMPEG_AMD64
     env:
       HAS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE != '' }}
     steps:
@@ -135,48 +136,111 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Install ffmpeg
+      - name: Fetch pinned portable ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
-        run: brew install ffmpeg
+        shell: bash
+        env:
+          FFMPEG_VARS: ${{ matrix.ffmpeg_vars }}
+          FFMPEG_URL: ${{ vars[format('{0}_URL', matrix.ffmpeg_vars)] }}
+          FFMPEG_SHA256: ${{ vars[format('{0}_SHA256', matrix.ffmpeg_vars)] }}
+        run: &fetch_portable_ffmpeg |
+          if [[ "$FFMPEG_URL" != https://* || ! "$FFMPEG_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+            echo "::error::Bundling ffmpeg requires ${FFMPEG_VARS}_URL (HTTPS) and ${FFMPEG_VARS}_SHA256 for a portable archive." >&2
+            exit 1
+          fi
+          dest="$(mktemp -d "$RUNNER_TEMP/ffmpeg.XXXXXX")"
+          archive="$dest/archive"
+          trap 'rm -f "$archive"' EXIT
+          curl --proto '=https' --proto-redir '=https' -fsSL -o "$archive" -- "$FFMPEG_URL"
+          if ! printf '%s  archive\n' "$FFMPEG_SHA256" | (cd "$dest" && shasum -a 256 -c); then
+            echo "::error::Portable ffmpeg archive SHA-256 verification failed." >&2
+            exit 1
+          fi
+
+          python3 - "$archive" "$dest" <<'PY'
+          import shutil, stat, sys, tarfile, zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive, dest = map(Path, sys.argv[1:])
+          names = {"ffmpeg", "ffprobe"}
+
+          def extract(members, open_member):
+              found = {}
+              for member, path in members:
+                  name = PurePosixPath(path).name
+                  if name in names:
+                      if name in found:
+                          sys.exit(f"::error::Multiple copies of {name} in the portable archive.")
+                      found[name] = member
+              if found.keys() != names:
+                  sys.exit("::error::The portable archive must contain ffmpeg and ffprobe.")
+              for name, member in found.items():
+                  path = dest / name
+                  with open_member(member) as source, path.open("xb") as output:
+                      shutil.copyfileobj(source, output)
+                  path.chmod(0o755)
+
+          if zipfile.is_zipfile(archive):
+              with zipfile.ZipFile(archive) as bundle:
+                  extract(((m, m.filename) for m in bundle.infolist()
+                           if not m.is_dir() and stat.S_IFMT(m.external_attr >> 16) in (0, stat.S_IFREG)), bundle.open)
+          else:
+              with tarfile.open(archive) as bundle:
+                  extract(((m, m.name) for m in bundle if m.isfile()), bundle.extractfile)
+          PY
+          printf 'FFMPEG_BIN=%s/ffmpeg\nFFPROBE_BIN=%s/ffprobe\n' "$dest" "$dest" >> "$GITHUB_ENV"
 
       - name: Test macOS and Swift security suites
         run: |
           swift test --package-path modules/appleplayer/swift
+          CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer
           CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
           CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin' .
 
       - name: Import signing certificate
         if: env.HAS_SIGNING_CERTIFICATE == 'true'
+        shell: bash
         env:
           KEYCHAIN_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: |
+          umask 077
+          keychain_list="$(security list-keychains -d user)"
+          existing_keychains=()
+          while IFS= read -r keychain; do
+            if [[ "$keychain" =~ ^[[:space:]]*\"(.*)\"[[:space:]]*$ ]]; then
+              existing_keychains+=("${BASH_REMATCH[1]}")
+            fi
+          done <<< "$keychain_list"
           echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security set-keychain-settings -lut 21600 build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security import "$RUNNER_TEMP/cert.p12" -k build.keychain \
             -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
           security set-key-partition-list -S apple-tool:,apple: -s \
             -k "$KEYCHAIN_PASSWORD" build.keychain
-          security list-keychains -d user -s build.keychain
+          security list-keychains -d user -s build.keychain "${existing_keychains[@]}"
 
       - name: Build package
         env:
           ARCH: ${{ matrix.arch }}
           REQUIRE_NATIVE_MODULE: "1"
+          REQUIRE_PORTABLE_BUNDLE: ${{ env.BUNDLE_FFMPEG }}
           CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
           NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: ./scripts/package_macos.sh
+
+      - name: Clean up signing certificate and keychain
+        if: always()
         run: |
-          if [ "$BUNDLE_FFMPEG" = "1" ]; then
-            export FFMPEG_BIN="$(command -v ffmpeg)"
-            export FFPROBE_BIN="$(command -v ffprobe)"
-          fi
-          ./scripts/package_macos.sh
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security delete-keychain build.keychain || true
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -208,11 +272,14 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Install ffmpeg
+      - name: Fetch pinned portable ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+        shell: bash
+        env:
+          FFMPEG_VARS: LINUX_FFMPEG_AMD64
+          FFMPEG_URL: ${{ vars.LINUX_FFMPEG_AMD64_URL }}
+          FFMPEG_SHA256: ${{ vars.LINUX_FFMPEG_AMD64_SHA256 }}
+        run: *fetch_portable_ffmpeg
 
       - name: Install appimagetool
         shell: bash
@@ -238,12 +305,8 @@ jobs:
       - name: Build package
         env:
           REQUIRE_APPIMAGE: "1"
-        run: |
-          if [ "$BUNDLE_FFMPEG" = "1" ]; then
-            export FFMPEG_BIN="$(command -v ffmpeg)"
-            export FFPROBE_BIN="$(command -v ffprobe)"
-          fi
-          ./scripts/package_linux.sh
+          REQUIRE_PORTABLE_BUNDLE: ${{ env.BUNDLE_FFMPEG }}
+        run: ./scripts/package_linux.sh
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7

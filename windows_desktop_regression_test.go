@@ -208,6 +208,19 @@ func TestWindowsPackagerBOMAndWiXManifestValid(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, path := range []string{filepath.Join("scripts", "gen_winres_syso.go"), filepath.Join("resources", "icon.png")} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	cmd := exec.Command(shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", script,
 		"-OutputDir", "dist [portable]", "-Version", "1.2.3-rc.1", "-FFmpegBin", "ffmpeg.exe", "-LibmpvDll", "libmpv-2.dll")
 	cmd.Dir = filepath.Dir(dir) // .NET and PowerShell have different current-directory rules.

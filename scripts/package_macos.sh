@@ -61,7 +61,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 APP_NAME="binggantv"
-APP_DISPLAY_NAME="饼干TV"
+APP_DISPLAY_NAME=""
 VERSION="${VERSION:-}"
 BUNDLE_ID=""
 ARCH="${ARCH:-}"
@@ -108,6 +108,12 @@ read_json_string() {
 
 load_manifest() {
 	[[ -f "$ROOT/mygo.json" ]] || die "mygo.json not found in $ROOT"
+	if [[ "$(uname -s)" == Darwin ]]; then
+		APP_DISPLAY_NAME="$(/usr/bin/plutil -extract name raw -expect string -o - "$ROOT/mygo.json" 2>/dev/null || true)"
+	else
+		APP_DISPLAY_NAME="$(read_json_string name)"
+	fi
+	APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-饼干TV}"
 	if [[ -z "$VERSION" ]]; then
 		VERSION="$(read_json_string version)"
 	fi
@@ -244,13 +250,15 @@ make_icon() {
 
 write_info_plist() {
 	local app="$1"
+	local display_name
+	display_name="$(printf '%s' "$APP_DISPLAY_NAME" | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
 	cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>${APP_DISPLAY_NAME}</string>
+	<string>$display_name</string>
 	<key>CFBundleExecutable</key>
 	<string>${APP_NAME}</string>
 	<key>CFBundleIconFile</key>
@@ -260,7 +268,7 @@ write_info_plist() {
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>${APP_DISPLAY_NAME}</string>
+	<string>$display_name</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -377,7 +385,17 @@ assemble_app() {
 	# it has no name, version, identifier, URL schemes or file extensions, so
 	# deep links and "open with" stop working. Both are set here by hand,
 	# from mygo.json, since this path never reads it through mygo.
-	ldflags="$ldflags -X github.com/egoist/mygo.packageName=$APP_DISPLAY_NAME"
+	local package_name="github.com/egoist/mygo.packageName=$APP_DISPLAY_NAME"
+	if [[ "$package_name" == *[$' \t\r\n']* ]]; then
+		if [[ "$package_name" != *"'"* ]]; then
+			package_name="'$package_name'"
+		elif [[ "$package_name" != *'"'* ]]; then
+			package_name="\"$package_name\""
+		else
+			die "cannot quote MyGo linker argument: $package_name"
+		fi
+	fi
+	ldflags="$ldflags -X $package_name"
 	ldflags="$ldflags -X github.com/egoist/mygo.packageVersion=$VERSION"
 	ldflags="$ldflags -X github.com/egoist/mygo.packageIdentifier=$BUNDLE_ID"
 	ldflags="$ldflags -X github.com/egoist/mygo.packageURLSchemes=aptv,binggantv,kankan"
@@ -715,6 +733,8 @@ apply_bundle_metadata() {
 
 	[[ -f "$plist" ]] || die "missing Info.plist in $app"
 
+	plutil -replace CFBundleDisplayName -string "$APP_DISPLAY_NAME" "$plist"
+	plutil -replace CFBundleName -string "$APP_DISPLAY_NAME" "$plist"
 	plist_set_string CFBundleIdentifier "$BUNDLE_ID" "$plist"
 	plist_set_string CFBundleShortVersionString "$VERSION" "$plist"
 	plist_set_string CFBundleVersion "$VERSION" "$plist"
