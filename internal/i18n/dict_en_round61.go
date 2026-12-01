@@ -86,4 +86,5 @@ var dictEnRound61 = map[string]string{
 	"IPv4 / IPv6 双栈": "IPv4 / IPv6 dual stack",
 	"网络不可用":          "Network unavailable",
 	"等待网络连接":         "Waiting for a network connection",
+	"请输入有效的 MAC 地址（如 00:1A:79:00:00:01）": "Enter a valid MAC address (for example, 00:1A:79:00:00:01)",
 }

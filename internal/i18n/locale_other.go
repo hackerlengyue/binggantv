@@ -22,26 +22,35 @@ func platformSystemLocale() string {
 			if err != nil {
 				continue
 			}
-			for _, line := range strings.Split(string(data), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.HasPrefix(line, "#") {
-					continue
-				}
-				k, v, ok := strings.Cut(line, "=")
-				if !ok {
-					continue
-				}
-				k = strings.TrimSpace(k)
-				if k != "LC_ALL" && k != "LC_MESSAGES" && k != "LANG" {
-					continue
-				}
-				v = strings.Trim(strings.TrimSpace(v), `"'`)
-				if v != "" {
-					unixLocaleVal = v
-					return
-				}
+			if locale := posixLocaleFromConfig(string(data)); locale != "" {
+				unixLocaleVal = locale
+				return
 			}
 		}
 	})
 	return unixLocaleVal
+}
+
+func posixLocaleFromConfig(data string) string {
+	values := make(map[string]string, 3)
+	for line := range strings.SplitSeq(data, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch key = strings.TrimSpace(key); key {
+		case "LC_ALL", "LC_MESSAGES", "LANG":
+			values[key] = strings.TrimSpace(strings.Trim(strings.TrimSpace(value), `"'`))
+		}
+	}
+	for _, key := range [...]string{"LC_ALL", "LC_MESSAGES", "LANG"} {
+		if value := values[key]; value != "" {
+			return value
+		}
+	}
+	return ""
 }

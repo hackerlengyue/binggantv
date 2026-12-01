@@ -71,7 +71,7 @@ jobs:
       - name: Test macOS and Swift suites
         run: |
           swift test --package-path modules/appleplayer/swift
-          CGO_ENABLED=0 go test -count=1 ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
+          CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
           CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin' .
 
       - name: Package macOS (${{ matrix.arch }})
@@ -127,6 +127,8 @@ jobs:
           echo "$tools" >> "$GITHUB_PATH"
 
       - name: Package Linux (amd64)
+        env:
+          REQUIRE_APPIMAGE: "1"
         run: ./scripts/package_linux.sh
 
       - uses: actions/upload-artifact@v7

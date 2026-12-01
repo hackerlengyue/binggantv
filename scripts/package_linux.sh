@@ -33,6 +33,7 @@
 #   BUNDLE_FFMPEG=1      copy ffmpeg and ffprobe into the package (from PATH)
 #   FFMPEG_BIN           explicit ffmpeg binary to bundle (implies bundling)
 #   FFPROBE_BIN          explicit ffprobe binary to bundle (implies bundling)
+#   REQUIRE_APPIMAGE=1  require appimagetool even if it is not on PATH
 #   LIBMPV_SO            libmpv.so.N to bundle, e.g.
 #                        /usr/lib/x86_64-linux-gnu/libmpv.so.2
 #
@@ -49,6 +50,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 APP_NAME="binggantv"
+DESKTOP_MIME_TYPES="video/mp4;video/x-m4v;video/x-matroska;video/quicktime;video/mp2t;video/x-flv;video/webm;video/x-msvideo;audio/x-mpegurl;audio/mpegurl;application/vnd.apple.mpegurl;application/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/kankan;"
 APP_DISPLAY_NAME="${APP_DISPLAY_NAME:-}"
 VERSION="${VERSION:-}"
 BUNDLE_ID="${BUNDLE_ID:-}"
@@ -297,7 +299,7 @@ Exec=binggantv %U
 Icon=binggantv
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/kankan;
+MimeType=$DESKTOP_MIME_TYPES
 StartupWMClass=binggantv
 DESKTOP
 }
@@ -339,16 +341,21 @@ mkdir -p "$libdir/bin" "$bindir" "$prefix/share/applications" \
 	"$prefix/share/icons/hicolor/256x256/apps"
 cp -f "$here/binggantv" "$libdir/binggantv"
 chmod 0755 "$libdir/binggantv"
-if [ -d "$here/bin" ]; then
-	cp -R "$here/bin/." "$libdir/bin/"
-	chmod 0755 "$libdir/bin/"* 2>/dev/null || true
-fi
+# Replace files owned by the package, including components omitted in this
+# edition. Preserve unrelated files in the installation directories.
+for component in ffmpeg ffprobe; do
+	rm -f "$libdir/bin/$component"
+	if [ -f "$here/bin/$component" ]; then
+		cp "$here/bin/$component" "$libdir/bin/$component"
+		chmod 0755 "$libdir/bin/$component"
+	fi
+done
 # The player loads <exedir>/lib/libmpv.so.* before the system copy.
+rm -f "$libdir/lib/libmpv.so" "$libdir/lib/"libmpv.so.[0-9]*
 if [ -d "$here/lib" ]; then
 	mkdir -p "$libdir/lib"
 	cp -R "$here/lib/." "$libdir/lib/"
 elif [ -d "$libdir/lib" ]; then
-	# Older installers created this directory even without a bundle.
 	rmdir "$libdir/lib" 2>/dev/null || true
 fi
 if [ -f "$here/binggantv.png" ]; then
@@ -564,18 +571,12 @@ create_tarball() {
 create_appimage() {
 	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
 
-	if ! command -v appimagetool >/dev/null 2>&1; then
-		warn "appimagetool is not installed; skipping the .AppImage (the .tar.gz is still produced)"
-		return 1
-	fi
-
 	log "Creating AppImage: $appimage"
 	if ! ARCH="$(appimage_arch)" APPIMAGE_EXTRACT_AND_RUN=1 VERSION="$VERSION" \
 		appimagetool "$APPDIR" "$appimage"; then
-		warn "appimagetool failed to build the .AppImage"
 		return 1
 	fi
-	printf '%s\n' "$appimage"
+	[[ -s "$appimage" ]]
 }
 
 # create_deb builds a Debian package when dpkg-deb is available (it is not on
@@ -705,13 +706,15 @@ print_plan() {
 	else
 		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
 	fi
-	log "  binggantv.desktop (MimeType=audio/x-mpegurl;x-scheme-handler/aptv;x-scheme-handler/binggantv;x-scheme-handler/kankan;)"
+	log "  binggantv.desktop (MimeType=$DESKTOP_MIME_TYPES)"
 	log "  binggantv.png, .DirIcon, AppRun"
 	log "Would check the library closure of the AppDir with ldd (warnings only)"
 	log "Would always create: $tarball (with install.sh)"
 	if command -v appimagetool >/dev/null 2>&1; then
 		log "Would create: $appimage (ARCH=$(appimage_arch), APPIMAGE_EXTRACT_AND_RUN=1)"
 		log "  and print the libfuse2 / --appimage-extract-and-run note"
+	elif [[ "${REQUIRE_APPIMAGE:-0}" == 1 ]]; then
+		log "appimagetool is required but unavailable: $appimage"
 	else
 		log "appimagetool is not installed; would skip: $appimage"
 	fi
@@ -757,24 +760,19 @@ main() {
 	create_tarball "$binary" "$VERSION" >/dev/null
 	artifacts+=("$tarball")
 
+	# Remove stale output before appimagetool runs so a successful exit
+	# without a new artifact cannot pass the output check.
+	rm -f "$appimage" "$appimage.sha256"
 	if command -v appimagetool >/dev/null 2>&1; then
-		# The AppImage is the most fragile artifact (it needs FUSE, a working
-		# appimagetool and mksquashfs); its failure must not cost the .deb and
-		# the tarball that were just built.
-		if create_appimage >/dev/null; then
-			artifacts+=("$appimage")
-			# AppImages mount through FUSE, which many distributions no longer
-			# install (libfuse2 is optional from Ubuntu 22.04 on): say how to run
-			# the download without it, rather than leaving one that refuses to
-			# start.
-			log "Note: the .AppImage needs libfuse2 to mount; without it, run it as"
-			log "  ./$(basename "$appimage") --appimage-extract-and-run"
-		else
-			warn "continuing without the .AppImage"
-			rm -f "$appimage" "$appimage.sha256"
+		if ! create_appimage; then
+			rm -f "$appimage"
+			die "appimagetool failed to produce $appimage"
 		fi
-	else
-		rm -f "$appimage" "$appimage.sha256"
+		artifacts+=("$appimage")
+		log "Note: the .AppImage needs libfuse2 to mount; without it, run it as"
+		log "  ./$(basename "$appimage") --appimage-extract-and-run"
+	elif [[ "${REQUIRE_APPIMAGE:-0}" == 1 ]]; then
+		die "appimagetool is required to produce $appimage"
 	fi
 
 	if command -v dpkg-deb >/dev/null 2>&1; then

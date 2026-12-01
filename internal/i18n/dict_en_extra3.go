@@ -110,10 +110,10 @@ var dictEnExtra3 = map[string]string{
 
 	"全部":         "All",
 	"导出扫源结果 M3U": "Export Scan Results M3U",
-	"已取消扫描，保留 %d 个可用频道": "Scan cancelled; kept %d usable channels",
+	"已取消扫描，保留 %d 个可用频道": "Scan cancelled · Reachable channels retained: %d",
 	"已导出扫源结果到 ":         "Scan results exported to ",
 	"已添加配置「%s」（%d 个频道）": "Added config “%s” (%d channels)",
-	"扫描完成，共发现 %d 个可用频道": "Scan complete: %d usable channels found",
+	"扫描完成，共发现 %d 个可用频道": "Scan complete · Reachable channels found: %d",
 	"扫源结果":           "Scan Results",
 	"扫源结果 (%s · %s)": "Scan Results (%s · %s)",
 	"扫源结果.m3u":       "scan-results.m3u",

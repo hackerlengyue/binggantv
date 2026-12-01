@@ -688,7 +688,7 @@ var dictEn = map[string]string{
 	"生成日历提醒失败：":              "Failed to create calendar reminder: ",
 	"打开系统日历失败：":              "Failed to open Calendar: ",
 	"重新加载中":                  "Reloading",
-	"已加载 · 成功 (%d 档 · %dms)": "Loaded · OK (%d programs · %dms)",
+	"已加载 · 成功 (%d 档 · %dms)": "Loaded successfully (programs: %d · %d ms)",
 	"失败：":                    "Failed: ",
 	"失败":                     "Failed",
 	"跳过":                     "Skipped",

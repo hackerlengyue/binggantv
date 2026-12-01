@@ -36,7 +36,7 @@ func TestFullScanModalEndToEnd(t *testing.T) {
 		switch r.URL.Path {
 		case "/ch1.m3u8", "/ch3.m3u8":
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4,\nseg1.ts\n"))
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg1.ts\n"))
 		default:
 			http.NotFound(w, r)
 		}

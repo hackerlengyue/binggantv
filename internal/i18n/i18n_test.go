@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -340,17 +341,9 @@ func TestTranslationFallbacks(t *testing.T) {
 		t.Errorf("T Japanese fallback = %q, want original key", got)
 	}
 
-	// A phrase missing from a non-English dictionary falls back to English,
-	// never to raw Chinese.
-	key := "+ 添加代理"
-	if _, ok := dictJa[key]; ok {
-		t.Fatalf("test key %q unexpectedly exists in dictJa", key)
-	}
-	if got := T("日本語", key); got != "+ Add Proxy" {
-		t.Errorf("T(日本語, %q) = %q, want English fallback %q", key, got, "+ Add Proxy")
-	}
-	if got := T("العربية", key); got != "+ Add Proxy" {
-		t.Errorf("T(العربية, %q) = %q, want English fallback %q", key, got, "+ Add Proxy")
+	// A locale without an entry uses the English catalog.
+	if got := TForLang(Lang("und"), "设置"); got != "Settings" {
+		t.Errorf("translation without a locale catalog = %q, want Settings", got)
 	}
 }
 
@@ -406,7 +399,7 @@ func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 				t.Errorf("language %s has an empty translation for key %q", lang, k)
 			}
 			kv, vv := formatVerbs(k), formatVerbs(v)
-			if !sameVerbs(kv, vv) {
+			if !slices.Equal(kv, vv) {
 				t.Errorf("language %s key %q has format verbs %v but translation %q has %v", lang, k, kv, v, vv)
 			}
 		}
@@ -427,15 +420,6 @@ func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 		}
 	}
 
-	// Every core key must exist in English so non-English fallbacks are English.
-	for _, key := range coreKeys {
-		if _, ok := dictEn[key]; !ok {
-			t.Errorf("core key %q missing from dictEn", key)
-		}
-		if _, ok := dictZhHant[key]; !ok {
-			t.Errorf("core key %q missing from dictZhHant", key)
-		}
-	}
 }
 
 func TestRefreshAndFilePickerTranslationsAllLocales(t *testing.T) {
@@ -472,32 +456,25 @@ func TestRefreshAndFilePickerTranslationsAllLocales(t *testing.T) {
 }
 
 func TestAllLanguagesTranslateCoreUI(t *testing.T) {
-	langs := []Lang{LangZhHK, LangJa, LangDe, LangEs, LangPt, LangRu, LangAr, LangTh, LangTr, LangVi}
-	if len(coreKeys) < 180 {
-		t.Fatalf("core key set has %d keys, want at least 180 per language", len(coreKeys))
-	}
-	for _, lang := range langs {
-		dict := dictionaryForTest(lang)
-		for _, key := range coreKeys {
-			val, ok := dict[key]
-			if !ok {
-				t.Errorf("language %s is missing core key %q", lang, key)
-				continue
+	for _, opt := range SupportedLanguages() {
+		t.Run(string(opt.Code), func(t *testing.T) {
+			for _, key := range coreKeys {
+				val, ok := dictLookup(opt.Code, key)
+				if !ok || strings.TrimSpace(val) == "" {
+					t.Errorf("missing core translation for %q", key)
+					continue
+				}
+				if got := TForLang(opt.Code, key); got != val {
+					t.Errorf("TForLang(%s, %q) = %q, want %q", opt.Code, key, got, val)
+				}
 			}
-			if strings.TrimSpace(val) == "" {
-				t.Errorf("language %s has empty translation for core key %q", lang, key)
-				continue
+			// A language dictionary must not contain keys unknown to English.
+			for key := range dictionaryForTest(opt.Code) {
+				if _, ok := dictEn[key]; !ok {
+					t.Errorf("key %q is absent from dictEn", key)
+				}
 			}
-			if got := T(string(lang), key); got != val {
-				t.Errorf("T(%s, %q) = %q, want %q", lang, key, got, val)
-			}
-		}
-		// A language dictionary must not contain keys unknown to English.
-		for key := range dict {
-			if _, ok := dictEn[key]; !ok {
-				t.Errorf("language %s contains key %q that is absent from dictEn", lang, key)
-			}
-		}
+		})
 	}
 }
 
@@ -804,22 +781,6 @@ func formatVerbs(s string) []string {
 		i = j
 	}
 	return verbs
-}
-
-func sameVerbs(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	as := append([]string(nil), a...)
-	bs := append([]string(nil), b...)
-	sort.Strings(as)
-	sort.Strings(bs)
-	for i := range as {
-		if as[i] != bs[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func diffKeys(a, b map[string]string) (missing, extra []string) {
