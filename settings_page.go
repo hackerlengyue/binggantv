@@ -5793,7 +5793,7 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 			})
 		}
 	})
-	if !dismissLocked && (m.Dismissed() || !open) {
+	if !dismissLocked && (dismissedByFreshInput(c, m, &open) || !open) {
 		a.closeSettingsSubSheetState(a.settingsSubSheet)
 	}
 }

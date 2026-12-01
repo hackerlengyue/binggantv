@@ -3337,9 +3337,15 @@ func layoutBrowserBody(c *ui.Context, content, drawers func()) {
 // new/close/switch tab, focus the address bar, reload, back/forward, zoom, find, and bookmarking.
 func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) {
 	c.OnShortcut(ui.Cmd, ui.KeyT, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		a.browserNewTabFocusAddress(st)
 	})
 	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if !a.closeActiveBrowserTab(st) {
 			a.closeBrowserWindow()
 		}
@@ -3351,12 +3357,21 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 	c.OnShortcut(ui.Alt, ui.KeyD, focusAddress)
 	c.OnShortcut(0, ui.KeyF6, focusAddress)
 	c.OnShortcut(ui.Cmd, ui.KeyR, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		a.browserReload(st, st.activeTab())
 	})
 	c.OnShortcut(0, ui.KeyF5, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		a.browserReloadPage(st, st.activeTab(), false)
 	})
 	reloadIgnoringCache := func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		a.browserReloadPage(st, st.activeTab(), true)
 	}
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyR, reloadIgnoringCache)
@@ -3385,11 +3400,17 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 	c.OnShortcut(0, ui.KeyBack, back)
 	c.OnShortcut(0, ui.KeyForward, forward)
 	c.OnShortcut(ui.Cmd, ui.KeyD, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if tab := st.activeTab(); tab != nil && strings.TrimSpace(tab.url) != "" {
 			a.browserToggleBookmark(st, tab)
 		}
 	})
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyS, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		st.setShowSniffer(!st.showSniffer)
 	})
 	// Zoom in / out / reset (per-tab, clamped 50%..200%).

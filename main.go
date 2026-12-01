@@ -7682,8 +7682,14 @@ func (a *app) view(c *ui.Context) {
 	}
 	applyRootBg()
 
-	c.OnShortcut(ui.Cmd, ui.KeyBackslash, a.toggleSidebarCollapsed)
-	c.OnShortcut(ui.Cmd|ui.Alt, ui.KeyS, a.toggleSidebarCollapsed)
+	toggleSidebar := func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.toggleSidebarCollapsed()
+	}
+	c.OnShortcut(ui.Cmd, ui.KeyBackslash, toggleSidebar)
+	c.OnShortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
 	c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettingsWindow)
 	c.OnShortcut(ui.Cmd, ui.KeyL, a.openQuickPlayWindow)
 
