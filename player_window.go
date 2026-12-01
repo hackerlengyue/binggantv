@@ -1032,9 +1032,13 @@ func (a *app) launchChannelInExternalWithTarget(cfgID string, policyCh model.Cha
 		chSnap := policyCh.Clone()
 		okNotice := playerExternalOpenNotice(a.settings.language, kind, chSnap.Name())
 		failFormat := i18n.T(a.settings.language, "唤起 %s 失败：%v")
+		epoch := a.storeEpoch.Load()
 		go func() {
 			err := launch(kind, target)
 			a.dispatchTo(winScopePlayer|winScopeMain, func() {
+				if a.storeEpoch.Load() != epoch {
+					return
+				}
 				if err != nil {
 					a.setNotice(fmt.Sprintf(failFormat, kind, err), true)
 					return
@@ -1160,7 +1164,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 	cfgForExternal := a.findConfigByID(cfgID)
 	stalkerCmdForExternal, _, _, _, _ := a.stalkerParamsForChannel(cfgForExternal, ch)
 	if a.settings.defaultPlayer == "IINA" && isSplitFusionChannel(ch) {
-		a.setInfoNotice("融合频道包含独立音视频流，已切换到内置播放器")
+		a.setInfoNotice(a.trPlayer("融合频道包含独立音视频流，已切换到内置播放器"))
 	} else if a.settings.defaultPlayer == "IINA" && strings.TrimSpace(ch[model.KeyForceBuiltinPlayer]) != "1" &&
 		a.hasDispatcher() && strings.TrimSpace(ch.URL()) != "" && stalkerCmdForExternal == "" {
 		cfg := cfgForExternal
@@ -1210,11 +1214,12 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 				media := *received
 				receivedSnap = &media
 			}
+			epoch := a.storeEpoch.Load()
 			go func() {
 				err := launch(player.ExternalIINA, target)
 				a.dispatchTo(winScopePlayer|winScopeMain, func() {
-					if a.player.loadReqID != spawnReqID || a.playerExtra().externalHandoffSeq != seq {
-						return // A newer channel click owns the player now.
+					if a.storeEpoch.Load() != epoch || a.player.loadReqID != spawnReqID || a.playerExtra().externalHandoffSeq != seq {
+						return
 					}
 					if err == nil {
 						if a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
@@ -2080,12 +2085,13 @@ func (a *app) currentPlaybackProgressID() (id, kind string) {
 
 func (a *app) pendingPlaybackProgress(id string) (model.PlaybackProgress, bool) {
 	playerProgressMu.Lock()
-	var pending model.PlaybackProgress
+	defer playerProgressMu.Unlock()
 	if writer := playerProgressWriters[a]; writer != nil {
-		pending = writer.pending[id]
+		if pending, ok := writer.pending[id]; ok && pending.epoch == a.storeEpoch.Load() {
+			return pending.progress, true
+		}
 	}
-	playerProgressMu.Unlock()
-	return pending, pending.ID != ""
+	return model.PlaybackProgress{}, false
 }
 
 func readPlaybackProgress(st *store.Store, id string, lb *player.LookBackSession) (model.PlaybackProgress, bool) {
@@ -2178,7 +2184,24 @@ var (
 )
 
 type playbackProgressWriter struct {
-	pending map[string]model.PlaybackProgress
+	pending map[string]playbackProgressWrite
+}
+
+type playbackProgressWrite struct {
+	progress model.PlaybackProgress
+	epoch    uint64
+}
+
+// A synchronous resume lookup can write when it migrates a legacy ID.
+func (a *app) tryBeginPlaybackProgressWrite() bool {
+	if a.isShuttingDown() || !a.storeRestoreMu.TryRLock() {
+		return false
+	}
+	if !a.beginStoreWrite() {
+		a.storeRestoreMu.RUnlock()
+		return false
+	}
+	return true
 }
 
 func writePlaybackProgress(st *store.Store, progress model.PlaybackProgress) {
@@ -2195,8 +2218,15 @@ func writePlaybackProgress(st *store.Store, progress model.PlaybackProgress) {
 
 func (a *app) persistPlaybackProgress(progress model.PlaybackProgress) {
 	st := a.store
+	epoch := a.storeEpoch.Load()
 	if !a.hasDispatcher() {
-		writePlaybackProgress(st, progress)
+		if a.tryBeginPlaybackProgressWrite() {
+			defer a.endStoreWrite()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() == epoch {
+				writePlaybackProgress(st, progress)
+			}
+		}
 		return
 	}
 	playerProgressMu.Lock()
@@ -2207,12 +2237,12 @@ func (a *app) persistPlaybackProgress(progress model.PlaybackProgress) {
 			return
 		}
 		writer = &playbackProgressWriter{
-			pending: make(map[string]model.PlaybackProgress),
+			pending: make(map[string]playbackProgressWrite),
 		}
 		playerProgressWriters[a] = writer
 		go a.drainPlaybackProgress(st, writer)
 	}
-	writer.pending[progress.ID] = progress
+	writer.pending[progress.ID] = playbackProgressWrite{progress: progress, epoch: epoch}
 	playerProgressMu.Unlock()
 }
 
@@ -2225,15 +2255,21 @@ func (a *app) drainPlaybackProgress(st *store.Store, writer *playbackProgressWri
 	pending := writer.pending
 	playerProgressMu.Lock()
 	for len(pending) != 0 {
-		var progress model.PlaybackProgress
-		for _, progress = range pending {
+		var entry playbackProgressWrite
+		for _, entry = range pending {
 			break
 		}
 		playerProgressMu.Unlock()
-		writePlaybackProgress(st, progress)
+		func() {
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.storeEpoch.Load() == entry.epoch {
+				writePlaybackProgress(st, entry.progress)
+			}
+		}()
 		playerProgressMu.Lock()
-		if pending[progress.ID] == progress {
-			delete(pending, progress.ID)
+		if pending[entry.progress.ID] == entry {
+			delete(pending, entry.progress.ID)
 		}
 	}
 	delete(playerProgressWriters, a)
@@ -2710,6 +2746,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	}
 
 	var lookupProgressID string
+	progressEpoch := a.storeEpoch.Load()
 	recordProgress := !a.player.isDLNAReceived && !a.player.skipPlaybackProgress && a.settings.recordPlaybackProgress && a.store != nil
 	if initial.finite || (restarting && (restartPos > 0 || wasAppliedResume)) {
 		a.player.appliedResume = true
@@ -2721,9 +2758,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			if saved, ok := a.pendingPlaybackProgress(progID); ok {
 				a.player.resumeSec = saved.PositionSec
 			} else if !a.hasDispatcher() || a.disableVideoOpen {
-				if saved, ok := readPlaybackProgress(a.store, progID, a.player.lookback); ok && saved.PositionSec > 2 {
-					a.player.resumeSec = saved.PositionSec
-				}
+				a.tryApplySavedPlaybackProgress(progID, progressEpoch)
 			} else {
 				lookupProgressID = progID
 			}
@@ -3016,6 +3051,11 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			// Legacy progress lookup may migrate the old ID in SQLite.
 			func() {
 				defer a.endStoreWrite()
+				a.storeRestoreMu.RLock()
+				defer a.storeRestoreMu.RUnlock()
+				if a.storeEpoch.Load() != progressEpoch || ctx.Err() != nil {
+					return
+				}
 				if saved, ok := readPlaybackProgress(st, lookupProgressID, lookback); ok {
 					pos = saved.PositionSec
 				}
@@ -3045,7 +3085,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				a.failPlayerRouteSetup("本地路径是文件夹，不是视频文件")
 				return
 			}
-			if pos > 2 {
+			if pos > 2 && a.storeEpoch.Load() == progressEpoch {
 				a.player.resumeSec = pos
 			}
 			start()
@@ -3057,6 +3097,20 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		go lookup()
 	}
 	return ""
+}
+
+func (a *app) tryApplySavedPlaybackProgress(id string, epoch uint64) {
+	if !a.tryBeginPlaybackProgressWrite() {
+		return
+	}
+	defer a.endStoreWrite()
+	defer a.storeRestoreMu.RUnlock()
+	if a.storeEpoch.Load() != epoch {
+		return
+	}
+	if saved, ok := readPlaybackProgress(a.store, id, a.player.lookback); ok && saved.PositionSec > 2 {
+		a.player.resumeSec = saved.PositionSec
+	}
 }
 
 // A load opened for paused preloading can try another engine or route while
@@ -5783,13 +5837,31 @@ func (a *app) addEPGProgrammeToCalendarAsync(channelName string, prog epg.Progra
 			return
 		}
 		a.dispatchTo(winScopePlayer, func() {
-			sep := "："
-			if i18n.ResolveLanguage(a.settings.language) == i18n.LangEn {
-				sep = ": "
-			}
-			a.setNotice(i18n.T(a.settings.language, "已在日历中打开提醒")+sep+prog.Title, false)
+			lang := a.settings.language
+			a.setNotice(i18n.T(lang, "已在日历中打开提醒")+calendarReminderSeparator(lang)+prog.Title, false)
 		})
 	}()
+}
+
+func calendarReminderSeparator(lang string) string {
+	// Korean can arrive as a system locale even though it has no dictionary.
+	locale := strings.TrimSpace(lang)
+	if locale == "" || locale == i18n.FollowSystem {
+		locale = i18n.RuntimeSystemLocale()
+	}
+	if i := strings.IndexAny(locale, "-_.@"); i >= 0 {
+		locale = locale[:i]
+	}
+	switch strings.ToLower(locale) {
+	case "ko", "korean", "한국어":
+		return ": "
+	}
+	switch i18n.ResolveLanguage(lang) {
+	case i18n.LangZhHans, i18n.LangZhHant, i18n.LangZhHK, i18n.LangJa:
+		return "："
+	default:
+		return ": "
+	}
 }
 
 func (a *app) activeRouteFusionCalibrationKey(ch model.Channel) string {
@@ -5870,6 +5942,11 @@ func (a *app) saveFusionCalibrationOffset() {
 	if key == "" {
 		return
 	}
+	finish, err := a.beginUIStoreWrite("保存失败：")
+	if err != nil {
+		return
+	}
+	defer finish()
 	// APTV Ch. 7.4 stores BOTH per-stream delays. The row is authoritative for
 	// the audio offset FusionSync applies; the video delay is the channel's own
 	// configured value, written so a backup round-trips the full A/V pair.
@@ -6179,7 +6256,8 @@ func dlnaRelayFunc(lanSrv *player.RelayServer, opts player.StreamOptions, requir
 }
 
 func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
-	if a.dlnaCtrl == nil || !a.hasDispatcher() {
+	ctrl := a.dlnaCtrl
+	if ctrl == nil || !a.hasDispatcher() {
 		return
 	}
 	rawURL := a.activePlayerURL()
@@ -6304,12 +6382,37 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	}
 
 	beforeCast := a.testBeforeDLNACast
+	stalkerErrPrefix := a.trPlayer("Stalker 解析投屏地址失败：")
 	go func() {
 		defer castCancel()
+		abortCast := func() bool {
+			if a.dlnaCastGen.Load() != castReqID {
+				return true
+			}
+			err := castCtx.Err()
+			if err == nil {
+				return false
+			}
+			a.dispatchTo(winScopePlayer, func() {
+				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
+					return
+				}
+				st := ctrl.Status()
+				a.player.dlnaStatus = st
+				a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
+				if !st.Enhanced || st.State != dlna.CastCasting {
+					a.releaseCastSleepLock()
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					a.setNotice(a.trPlayer("连接超时"), true)
+				}
+			})
+			return true
+		}
 		if beforeCast != nil {
 			beforeCast(castReqID)
 		}
-		if a.dlnaCastGen.Load() != castReqID || castCtx.Err() != nil {
+		if abortCast() {
 			return
 		}
 		effURL := rawURL
@@ -6326,16 +6429,19 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				sc.SeedSession(stalkerEndpoint, stalkerToken)
 			}
 			resolvedURL, cErr := sc.CreateLink(castCtx, stalkerCmd)
+			if abortCast() {
+				return
+			}
 			if cErr != nil {
-				cur := a.dlnaCtrl.Status()
-				cur.Error = a.trPlayer("Stalker 解析投屏地址失败：") + cErr.Error()
+				cur := ctrl.Status()
+				cur.Error = stalkerErrPrefix + cErr.Error()
 				a.dispatchTo(winScopePlayer, func() {
 					if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 						return
 					}
 					a.player.dlnaStatus = cur
 					if cur.State == dlna.CastCasting {
-						a.player.dlnaActiveCtrlID = a.dlnaCtrl.ActiveCastID()
+						a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
 					} else {
 						a.player.dlnaActiveCtrlID = 0
 					}
@@ -6356,14 +6462,17 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		requireRelay := (enhanced && relayOptions.ExplicitAudioTrack) ||
 			dlnaCastRelayRequired(requiresRelay(effURL, effHdrs, effRef), enhanced, hasCustomCastUA)
 		if !enhanced && requireRelay {
-			cur := a.dlnaCtrl.Status()
+			if abortCast() {
+				return
+			}
+			cur := ctrl.Status()
 			cur.Error = relayRequiredNotice
 			a.dispatchTo(winScopePlayer, func() {
 				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 					return
 				}
 				a.player.dlnaStatus = cur
-				a.player.dlnaActiveCtrlID = a.dlnaCtrl.ActiveCastID()
+				a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
 				a.setNotice(a.trPlayer(relayRequiredNotice), true)
 			})
 			return
@@ -6373,17 +6482,20 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		castRelayOptions.Headers = effHdrs
 		castRelayOptions.Referer = effRef
 		relayFn := dlnaRelayFunc(lanSrv, castRelayOptions, requireRelay)
-		if a.dlnaCastGen.Load() != castReqID || castCtx.Err() != nil {
+		if abortCast() {
 			return
 		}
-		err := a.dlnaCtrl.Cast(castCtx, dev, title, effURL, effHdrs, enhanced, relayFn)
-		st := a.dlnaCtrl.Status()
-		activeCtrlID := a.dlnaCtrl.ActiveCastID()
+		err := ctrl.Cast(castCtx, dev, title, effURL, effHdrs, enhanced, relayFn)
+		if err != nil && abortCast() {
+			return
+		}
+		st := ctrl.Status()
+		activeCtrlID := ctrl.ActiveCastID()
 		a.dispatchTo(winScopePlayer, func() {
 			if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 				return
 			}
-			liveSt := a.dlnaCtrl.Status()
+			liveSt := ctrl.Status()
 			if err == nil && liveSt.State == dlna.CastIdle {
 				st = liveSt
 				activeCtrlID = 0
