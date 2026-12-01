@@ -40,10 +40,11 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 	if *confirmation != a.quickPlayTab+1 {
 		*confirmation = 0
 	}
-	// Esc first stands the armed clear-history confirmation down; only with
-	// nothing armed does it close the window, so one key press can never both
-	// cancel a confirmation and throw the whole Quick Play window away.
+	// A fresh Escape disarms the clear-history confirmation or closes the window.
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if *confirmation != 0 {
 			*confirmation = 0
 			return
@@ -64,7 +65,9 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 	padL, padR := titleBarEdgeInsets(c, bar, true)
 	padL = max(max(padL, bar.Left)+8, 16)
 	padR = max(max(padR, bar.Right)+8, 16)
-	ui.Column(c.Key("qp-win-root")).Fill().Children(func() {
+	root := ui.Column(c.Key("qp-win-root")).Fill().TabStop(false).FocusRing(false)
+	rootHandle := ui.Local(root, "focus-handle", func() ui.Handle { return ui.Handle{} })
+	root.Bind(rootHandle).Children(func() {
 		ui.Row(c.Key("qp-win-titlebar")).FillWidth().Height(max(resolvedTitleBarHeight(bar), 42)).Shrink(0).
 			Background(tk.BgContainer).AlignItems(ui.Center).Padding(0, padR, 0, padL).
 			Gap(10).DragWindow().Children(func() {
@@ -80,7 +83,7 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 		layout.ScrollArea(c.Key("qp-win-scroll"), layout.ScrollAreaProps{}, func() {
 			ui.Column(c).FillWidth().Padding(14, 20, 20, 20).Gap(12).Children(func() {
 				if a.quickPlayTab == 0 {
-					a.renderQuickPlayNetworkTab(c)
+					a.renderQuickPlayNetworkTab(c, rootHandle)
 				} else {
 					a.renderQuickPlayLocalTab(c)
 				}
@@ -91,7 +94,7 @@ func (a *app) quickPlayWindowView(c *ui.Context) {
 	a.flushToasts(c)
 }
 
-func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
+func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	tk := lobeTokens(c)
 	probe := a.quickLinkProbeView()
@@ -218,7 +221,16 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 				Placeholder: tr("搜索播放历史"),
 				Variant:     field.InputOutlined,
 				Size:        theme.Middle,
-			}).Label(tr("搜索播放历史"))
+			}).Label(tr("搜索播放历史")).OnShortcut(0, ui.KeyEscape, func() {
+				if c.ShortcutRepeated() {
+					return
+				}
+				if a.quickPlayHistQuery != "" {
+					a.quickPlayHistQuery = ""
+				} else {
+					rootHandle.Focus(c)
+				}
+			})
 		})
 	})
 

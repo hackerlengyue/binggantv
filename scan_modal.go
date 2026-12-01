@@ -892,8 +892,11 @@ func (a *app) scanWindowView(c *ui.Context) {
 	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
-	// Esc stops a running scan; when the scanner is idle it closes the window.
+	// A fresh Escape stops a running scan or closes the idle window.
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if a.isScanSaving() {
 			return
 		}
