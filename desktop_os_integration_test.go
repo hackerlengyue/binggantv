@@ -276,14 +276,18 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 
 	dispatches := make(chan func(), 4)
 	wm.setDispatchRunner(func(fn func()) { dispatches <- fn })
-	publishRecents := func() {
+	drainDispatch := func(label string) {
 		t.Helper()
 		select {
 		case fn := <-dispatches:
 			fn()
 		case <-time.After(3 * time.Second):
-			t.Fatal("missing recent-document completion")
+			t.Fatalf("missing %s completion", label)
 		}
+	}
+	publishRecents := func() {
+		t.Helper()
+		drainDispatch("recent-document")
 	}
 
 	// 1. Main window: videos are recorded immediately; playlist recents wait for import.
@@ -291,6 +295,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	wm.handleMainWindowFileDrop(&mygo.FileDropEvent{
 		Paths: []string{playlistPath, videoPath, unknownPath},
 	}, 7)
+	drainDispatch("main drop routing")
 	if len(playlistCalls) != 1 || playlistCalls[0].path != playlistPath || playlistCalls[0].winGen != 7 {
 		t.Fatalf("main drop playlistCalls = %+v, want [{%s 7}]", playlistCalls, playlistPath)
 	}
@@ -308,6 +313,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{
 		Paths: []string{subPath, videoPath, video2Path},
 	})
+	drainDispatch("player drop routing")
 	if len(videoCalls) != 1 || len(videoCalls[0].playlist) != 2 || videoCalls[0].ch.Name() != "movie.mkv" {
 		t.Fatalf("player drop videoCalls = %+v", videoCalls)
 	}
@@ -324,6 +330,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	wm.handlePlayerWindowFileDrop(&mygo.FileDropEvent{
 		Paths: []string{txtPlaylistPath},
 	})
+	drainDispatch("player playlist drop routing")
 	if mainOpened != 1 {
 		t.Fatalf("player playlist drop mainOpened = %d, want 1", mainOpened)
 	}
@@ -339,6 +346,7 @@ func TestDesktopOSFileDropRouting(t *testing.T) {
 	wm.handleQuickPlayWindowFileDrop(&mygo.FileDropEvent{
 		Paths: []string{playlistPath, subPath, video2Path},
 	})
+	drainDispatch("quickplay drop routing")
 	if len(videoCalls) != 1 || videoCalls[0].ch.Name() != "clip.MP4" {
 		t.Fatalf("quickplay drop videoCalls = %+v", videoCalls)
 	}

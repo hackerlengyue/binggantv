@@ -5750,7 +5750,7 @@ func (a *app) handleCatchupPlaybackEnded() {
 			a.player.seekPos = 0
 			a.startPlayerPlayback()
 			if a.isLiveUI() && a.player.loadErr == "" {
-				a.loadPlayerEPGAsync()
+				a.loadPlayerEPGLookupAsync(time.Time{}, false)
 			}
 			return
 		}

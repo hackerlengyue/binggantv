@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -858,10 +859,22 @@ type droppedFile struct {
 }
 
 func uniqueDroppedFiles(paths []string) []droppedFile {
+	return filterDroppedFiles(context.Background(), paths, os.Stat)
+}
+
+func filterDroppedFiles(ctx context.Context, paths []string, stat func(string) (os.FileInfo, error)) []droppedFile {
 	seen := make(map[string]struct{}, len(paths))
 	var files []droppedFile
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		// Check before Clean, which can collapse the leading double slash.
+		sharePath := stripWindowsExtendedPrefix(path)
+		if strings.HasPrefix(sharePath, `\\`) || strings.HasPrefix(filepath.ToSlash(sharePath), "//") {
 			continue
 		}
 		path = filepath.Clean(path)
@@ -877,12 +890,34 @@ func uniqueDroppedFiles(paths []string) []droppedFile {
 			continue
 		}
 		seen[key] = struct{}{}
-		if info, err := os.Stat(path); err == nil && info.IsDir() {
+		if info, err := stat(path); err == nil && info.IsDir() {
 			continue
 		}
 		files = append(files, droppedFile{path: path, kind: kind})
 	}
 	return files
+}
+
+func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, route func(context.Context, []droppedFile)) {
+	ctx := m.dropContext(scope)
+	apply := func(files []droppedFile) {
+		if ctx.Err() == nil && !m.app.isShuttingDown() {
+			route(ctx, files)
+		}
+	}
+	if !m.app.hasDispatcher() {
+		apply(uniqueDroppedFiles(paths))
+		return
+	}
+
+	// The OS owns the event slice. Only the copied paths leave the UI thread.
+	paths = slices.Clone(paths)
+	runFileMetadata(ctx, func() {
+		files := filterDroppedFiles(ctx, paths, os.Stat)
+		if len(files) != 0 && ctx.Err() == nil {
+			m.app.dispatchTo(scope, func() { apply(files) })
+		}
+	})
 }
 
 func buildDroppedLocalVideoChannel(path string, language ...string) (model.Channel, string, bool) {
@@ -942,19 +977,23 @@ func openDroppedMainWindow(m *windowManager) {
 }
 
 // handleMainWindowFileDrop routes files dropped onto the Main window:
-// playlists are imported and local videos open immediately in the player.
+// playlists are imported and local videos open in the player.
 func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen uint64) {
-	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
+	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
 		return
 	}
-	var recent []string
-	ctx := m.dropContext(winScopeMain)
-
 	if winGen == 0 {
 		winGen = m.app.currentMainWinGen()
 	}
+	m.withDroppedFiles(winScopeMain, e.Paths, func(ctx context.Context, files []droppedFile) {
+		m.routeMainWindowDrop(ctx, files, winGen)
+	})
+}
+
+func (m *windowManager) routeMainWindowDrop(ctx context.Context, files []droppedFile, winGen uint64) {
+	var recent []string
 	var videos []model.Channel
-	for _, file := range uniqueDroppedFiles(e.Paths) {
+	for _, file := range files {
 		switch file.kind {
 		case droppedFilePlaylist:
 			importDroppedPlaylist(m.app, file.path, winGen)
@@ -972,21 +1011,26 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 }
 
 // handlePlayerWindowFileDrop routes files dropped onto the Player window:
-// videos play immediately, sidecar subtitles load into the active player, and
+// videos open in the player, sidecar subtitles load into the active player, and
 // playlists open the Main window and import asynchronously.
 func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
-	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
+	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
 		return
 	}
-	var recent []string
-	ctx := m.dropContext(winScopePlayer)
+	reqID := m.app.player.loadReqID
+	m.withDroppedFiles(winScopePlayer, e.Paths, func(ctx context.Context, files []droppedFile) {
+		m.routePlayerWindowDrop(ctx, files, reqID)
+	})
+}
 
+func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []droppedFile, reqID uint64) {
 	var (
+		recent    []string
 		videos    []model.Channel
 		subtitles []string
 		playlists []string
 	)
-	for _, file := range uniqueDroppedFiles(e.Paths) {
+	for _, file := range files {
 		switch file.kind {
 		case droppedFileVideo:
 			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
@@ -999,7 +1043,8 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 			playlists = append(playlists, file.path)
 		}
 	}
-	canLoadSubtitle := m.app.player.sessionActive && m.app.player.channel != nil
+	// A subtitle-only drop still belongs to the playback request it landed on.
+	canLoadSubtitle := m.app.player.loadReqID == reqID && m.app.player.sessionActive && m.app.player.channel != nil
 	if len(videos) > 0 {
 		oldReqID := m.app.player.loadReqID
 		openDroppedLocalVideo(m.app, videos[0], videos, 0)
@@ -1009,8 +1054,7 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 			m.app.player.channel != nil && m.app.player.channel.URL() == videos[0].URL()
 	}
 	if len(subtitles) > 0 && canLoadSubtitle {
-		reqID := m.app.player.loadReqID
-		loadDroppedSubtitle(m.app, subtitles[0], reqID)
+		loadDroppedSubtitle(m.app, subtitles[0], m.app.player.loadReqID)
 	}
 	if len(playlists) > 0 {
 		openDroppedMainWindow(m)
@@ -1025,14 +1069,16 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 // handleQuickPlayWindowFileDrop routes local video files dropped onto the
 // Quick Play window straight into the player.
 func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
-	if m == nil || m.app == nil || e == nil || len(e.Paths) == 0 {
+	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
 		return
 	}
-	var recent []string
-	ctx := m.dropContext(winScopeQuick)
+	m.withDroppedFiles(winScopeQuick, e.Paths, m.routeQuickPlayWindowDrop)
+}
 
+func (m *windowManager) routeQuickPlayWindowDrop(ctx context.Context, files []droppedFile) {
+	var recent []string
 	var videos []model.Channel
-	for _, file := range uniqueDroppedFiles(e.Paths) {
+	for _, file := range files {
 		if file.kind != droppedFileVideo {
 			continue
 		}
