@@ -995,8 +995,11 @@ func normalizeXtreamOutputExt(raw string) string {
 func xtreamCatchupZone(serverInfo ojson.Result) string {
 	timestamp, timestampErr := strconv.ParseInt(xtreamText(serverInfo.Get("timestamp_now")), 10, 64)
 	name := xtreamText(serverInfo.Get("timezone"))
-	if strings.EqualFold(name, "UTC") || strings.EqualFold(name, "GMT") {
-		return ":utc"
+	if offset, ok := parseXtreamFixedZone(name); ok {
+		if offset == 0 {
+			return "|+00:00"
+		}
+		return xtreamOffsetSuffix(offset)
 	}
 	if name != "" && name != "Local" {
 		if location, err := time.LoadLocation(name); err == nil {
@@ -1019,9 +1022,57 @@ func xtreamCatchupZone(serverInfo ojson.Result) string {
 	const maxPanelTimestamp = 253402300799 // Last second of year 9999.
 	if err == nil && timestamp >= -maxPanelTimestamp && timestamp <= maxPanelTimestamp &&
 		localAt >= -maxPanelTimestamp && localAt <= maxPanelTimestamp {
-		return xtreamOffsetSuffix(localAt - timestamp)
+		offset := localAt - timestamp
+		remainder := offset % 60
+		// The panel may read its local and Unix clocks on different seconds.
+		const maxClockJitter = 5
+		switch {
+		case remainder >= 60-maxClockJitter:
+			offset += 60 - remainder
+		case remainder <= -60+maxClockJitter:
+			offset -= 60 + remainder
+		case remainder >= -maxClockJitter && remainder <= maxClockJitter:
+			offset -= remainder
+		default:
+			return ""
+		}
+		return xtreamOffsetSuffix(offset)
 	}
 	return ""
+}
+
+func parseXtreamFixedZone(name string) (int64, bool) {
+	prefixed := len(name) >= 3 && (strings.EqualFold(name[:3], "UTC") || strings.EqualFold(name[:3], "GMT"))
+	if prefixed {
+		name = name[3:]
+		if name == "" {
+			return 0, true
+		}
+	}
+	if len(name) < 2 || (name[0] != '+' && name[0] != '-') {
+		return 0, false
+	}
+	hours, minutes, hasColon := strings.Cut(name[1:], ":")
+	if !prefixed && !hasColon {
+		if len(hours) != 4 {
+			return 0, false
+		}
+		hours, minutes = hours[:2], hours[2:]
+	}
+	if len(hours) == 0 || len(hours) > 2 || (!prefixed && len(hours) != 2) ||
+		(hasColon && len(minutes) != 2) || strings.Trim(hours+minutes, "0123456789") != "" {
+		return 0, false
+	}
+	h, _ := strconv.ParseInt(hours, 10, 64)
+	m, _ := strconv.ParseInt(minutes, 10, 64)
+	if m >= 60 || h > 14 || (h == 14 && m != 0) {
+		return 0, false
+	}
+	offset := h*3600 + m*60
+	if name[0] == '-' {
+		offset = -offset
+	}
+	return offset, true
 }
 
 func xtreamOffsetSuffix(offset int64) string {

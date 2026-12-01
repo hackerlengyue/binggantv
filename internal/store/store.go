@@ -1096,7 +1096,9 @@ func (s *Store) UpdateConfigLastPlay(configID string, ch model.Channel) error {
 		return errors.New("empty config id")
 	}
 	data := mustMarshalJSON(ch, "{}")
-	res, err := s.db.Exec(`UPDATE config_last_play SET last_play_json = ? WHERE config_id = ?`, data, id)
+	res, err := s.db.Exec(`INSERT INTO config_last_play (config_id, last_play_json)
+		SELECT id, ? FROM configs WHERE id = ?
+		ON CONFLICT(config_id) DO UPDATE SET last_play_json = excluded.last_play_json`, data, id)
 	if err != nil {
 		return fmt.Errorf("update config last play %s: %w", id, err)
 	}
@@ -1276,6 +1278,22 @@ func nextRankTx(tx *sql.Tx, table, tieOrder string) (int, error) {
 	return count, nil
 }
 
+func assignPreparedConfigSeqTx(tx *sql.Tx, p *PreparedConfigSave) error {
+	if !p.AutoAssignSeq {
+		return nil
+	}
+	var seq int
+	err := tx.QueryRow(`SELECT seq FROM configs WHERE id = ?`, p.Config.ID).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		seq, err = nextRankTx(tx, "configs", "created_at ASC, id ASC")
+	}
+	if err != nil {
+		return err
+	}
+	p.Config.Seq = seq
+	return nil
+}
+
 // SavePreparedConfig inserts or updates a pre-marshaled Config without changing the currently selected config.
 func (s *Store) SavePreparedConfig(p *PreparedConfigSave) error {
 	return s.SavePreparedConfigWithDeps(p, nil)
@@ -1299,18 +1317,8 @@ func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps m
 	if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
 		return err
 	}
-	if p.AutoAssignSeq {
-		var exists int
-		if err := tx.QueryRow(`SELECT COUNT(1) FROM configs WHERE id = ?`, p.Config.ID).Scan(&exists); err != nil {
-			return err
-		}
-		if exists == 0 {
-			nextSeq, err := nextRankTx(tx, "configs", "created_at ASC, id ASC")
-			if err != nil {
-				return err
-			}
-			p.Config.Seq = nextSeq
-		}
+	if err := assignPreparedConfigSeqTx(tx, p); err != nil {
+		return err
 	}
 	if err := execSaveConfig(tx, p, false); err != nil {
 		return err
@@ -1688,18 +1696,8 @@ func (s *Store) SavePreparedAndSelectConfigWithDeps(p *PreparedConfigSave, expec
 	if err := verifyExpectedDepsTx(tx, expectedDeps); err != nil {
 		return err
 	}
-	if p.AutoAssignSeq {
-		var exists int
-		if err := tx.QueryRow(`SELECT COUNT(1) FROM configs WHERE id = ?`, p.Config.ID).Scan(&exists); err != nil {
-			return err
-		}
-		if exists == 0 {
-			nextSeq, err := nextRankTx(tx, "configs", "created_at ASC, id ASC")
-			if err != nil {
-				return err
-			}
-			p.Config.Seq = nextSeq
-		}
+	if err := assignPreparedConfigSeqTx(tx, p); err != nil {
+		return err
 	}
 	if err := clearOtherConfigSelectionsTx(tx, p.Config.ID); err != nil {
 		return err

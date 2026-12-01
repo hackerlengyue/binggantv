@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -70,7 +71,9 @@ func RefreshConfig(ctx context.Context, client *http.Client, cfg *model.Config, 
 	}
 
 	if err != nil {
-		cfg.Invalid = true
+		if !errors.Is(err, context.Canceled) && ctx.Err() != context.Canceled {
+			cfg.Invalid = true
+		}
 		return err
 	}
 

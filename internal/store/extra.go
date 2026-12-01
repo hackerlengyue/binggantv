@@ -958,6 +958,9 @@ func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 // MigratePlaybackProgress moves a legacy checkpoint and removes duplicate legacy IDs
 // in the same transaction, preserving any checkpoint already saved under newID.
 func (s *Store) MigratePlaybackProgress(oldID, newID string, duplicateIDs ...string) error {
+	if strings.TrimSpace(newID) == "" {
+		return errors.New("empty new playback progress id")
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -966,8 +969,9 @@ func (s *Store) MigratePlaybackProgress(oldID, newID string, duplicateIDs ...str
 	if _, err := tx.Exec(`UPDATE OR IGNORE playback_progress SET id = ? WHERE id = ?`, newID, oldID); err != nil {
 		return err
 	}
+	// Checkpoint IDs are unique across kinds.
 	for _, id := range append([]string{oldID}, duplicateIDs...) {
-		if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ? AND id != ? AND kind = 'catchup'
+		if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ? AND id != ?
 			AND EXISTS (SELECT 1 FROM playback_progress WHERE id = ?)`, id, newID, newID); err != nil {
 			return err
 		}

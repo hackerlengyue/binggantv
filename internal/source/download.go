@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"binggantv/internal/model"
@@ -43,14 +44,18 @@ func doSourceRequest(client *http.Client, req *http.Request, catalog bool) (*htt
 // stalls. The transport can still apply its own, shorter header deadline.
 // The caller must close the returned body.
 func DoWithBodyIdle(client *http.Client, req *http.Request, idle time.Duration) (*http.Response, error) {
-	ctx, cancel := context.WithCancelCause(req.Context())
+	if idle <= 0 {
+		idle = HTTPDownloadIdleTimeout
+	}
+	parent := req.Context()
+	ctx, cancel := context.WithCancelCause(parent)
 	timer := time.AfterFunc(idle, func() { cancel(context.DeadlineExceeded) })
 	resp, err := client.Do(req.WithContext(ctx))
 	if !timer.Stop() {
 		cancel(context.DeadlineExceeded)
 	}
 	if err == nil && ctx.Err() == nil {
-		resp.Body = &idleResponseBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, idle: idle, timer: timer}
+		resp.Body = &idleResponseBody{ReadCloser: resp.Body, parent: parent, ctx: ctx, cancel: cancel, idle: idle, timer: timer}
 		return resp, nil
 	}
 	if resp != nil && resp.Body != nil {
@@ -65,20 +70,32 @@ func DoWithBodyIdle(client *http.Client, req *http.Request, idle time.Duration) 
 
 type idleResponseBody struct {
 	io.ReadCloser
+	parent context.Context
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	idle   time.Duration
+	mu     sync.Mutex // Serializes starting and stopping the idle timer with Close.
 	timer  *time.Timer
 }
 
 func (b *idleResponseBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
 	if cause := context.Cause(b.ctx); cause != nil {
+		b.mu.Unlock()
 		return 0, cause
 	}
 	b.timer.Reset(b.idle)
+	b.mu.Unlock()
+
 	n, err := b.ReadCloser.Read(p)
+
+	b.mu.Lock()
 	if !b.timer.Stop() {
 		b.cancel(context.DeadlineExceeded)
+	}
+	b.mu.Unlock()
+	if errors.Is(err, io.EOF) && b.parent.Err() == nil {
+		return n, io.EOF
 	}
 	if cause := context.Cause(b.ctx); cause != nil {
 		return n, cause
@@ -87,7 +104,10 @@ func (b *idleResponseBody) Read(p []byte) (int, error) {
 }
 
 func (b *idleResponseBody) Close() error {
+	b.mu.Lock()
 	b.cancel(nil)
+	b.timer.Stop()
+	b.mu.Unlock()
 	return b.ReadCloser.Close()
 }
 
