@@ -7415,7 +7415,7 @@ func (a *app) exportRequestSnapshot() *app {
 
 func (a *app) writeM3UExport(path string, content string, exported, skipped int, err error) {
 	if err == nil {
-		err = writeFileAtomic(path, []byte(content), 0o644)
+		err = writeFileAtomic(path, []byte(content), 0o600)
 	}
 	a.dispatch(func() {
 		switch {

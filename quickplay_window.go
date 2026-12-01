@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
@@ -887,6 +888,7 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	qGen := a.currentQuickWinGen()
 	probeSeq := a.nextQuickProbeSeq()
 	playReqID := a.player.loadReqID
+	handoffSeq := a.playerExtra().externalHandoffSeq
 	name := strings.TrimSpace(a.quickPlayName)
 	if name == "" {
 		name = i18n.T(a.settings.language, "快速播放")
@@ -947,11 +949,12 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			switch out.Kind {
 			case source.SniffOutcomePlaylist:
 				a.quickPlayError = ""
-				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: explicitHeaders})
+				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: explicitHeaders,
+					httpProxy: submittedRec.HTTPProxy, socks5Proxy: submittedRec.SOCKS5Proxy})
 			case source.SniffOutcomeSingleStream:
 				a.setQuickLinkProbe(modalLinkProbe{})
 				a.quickPlayError = ""
-				if a.player.loadReqID != playReqID {
+				if a.player.loadReqID != playReqID || a.playerExtra().externalHandoffSeq != handoffSeq {
 					return // A newer request, such as a dropped video, owns playback.
 				}
 				a.playQuickRecord(submittedRec)
@@ -961,6 +964,55 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			}
 		})
 	}()
+}
+
+// quickPlayProxyChoice maps the effective probe route to a subscription proxy ID.
+func (a *app) quickPlayProxyChoice(httpProxy, socks5Proxy string) (string, bool) {
+	kind, addr := "HTTP", strings.TrimSpace(httpProxy)
+	if s := strings.TrimSpace(socks5Proxy); s != "" {
+		kind, addr = "SOCKS5", s
+	}
+	if addr == "" {
+		return "", true
+	}
+	endpoint, err := source.ParseProxyURL(kind, addr)
+	if err != nil {
+		return "", false
+	}
+	key := quickPlayProxyEndpoint(endpoint)
+	for _, p := range a.userProxies {
+		named, err := source.ParseProxyURL(p.Type, p.URLString())
+		if err == nil && p.ID != "" && quickPlayProxyEndpoint(named) == key {
+			return p.ID, true
+		}
+	}
+	return "", false
+}
+
+func quickPlayProxyEndpoint(u *url.URL) string {
+	endpoint := *u
+	endpoint.Path = ""
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.String()
+	} else {
+		host = strings.ToLower(host)
+	}
+	port := u.Port()
+	switch endpoint.Scheme {
+	case "http":
+		if port == "" {
+			port = "80"
+		}
+	case "https":
+		if port == "" {
+			port = "443"
+		}
+	case "socks5h":
+		endpoint.Scheme = "socks5"
+	}
+	endpoint.Host = net.JoinHostPort(host, port)
+	return endpoint.String()
 }
 
 // importQuickPlayPlaylist opens the Add Subscription form prefilled with the address Quick
@@ -974,6 +1026,15 @@ func (a *app) importQuickPlayPlaylist(rawURL string) {
 		return
 	}
 	probe := a.quickLinkProbeSnapshot()
+	httpProxy, socks5Proxy := a.quickPlayHTTPProxy, a.quickPlaySOCKS5Proxy
+	if probe.url == rawURL && probe.kind == source.SniffOutcomePlaylist {
+		httpProxy, socks5Proxy = probe.httpProxy, probe.socks5Proxy
+	}
+	proxyID, ok := a.quickPlayProxyChoice(httpProxy, socks5Proxy)
+	if !ok {
+		a.quickPlayError = a.locText("请先在设置中添加与快速播放相同的代理，再导入订阅。")
+		return
+	}
 	headers := probe.headers
 	if probe.url != rawURL || headers == nil {
 		if !validCustomHeaderLines(a.quickPlayHeaders, false) {
@@ -983,10 +1044,11 @@ func (a *app) importQuickPlayPlaylist(rawURL string) {
 		headers = combineStandardHeaders(a.quickPlayUA, a.quickPlayReferer, a.quickPlayHeaders)
 	}
 	a.openAddConfigModal(0)
+	a.formProxyChoice = proxyID
 	a.formURL = rawURL
 	a.formUA, a.formReferer, a.formHeaders = splitStandardHeaders(headers)
 	a.formFetchWithHeaders = len(headers) != 0
-	a.formAdvancedOpen = a.formAdvancedOpen || a.formFetchWithHeaders
+	a.formAdvancedOpen = a.formAdvancedOpen || a.formFetchWithHeaders || proxyID != ""
 	a.quickPlayError = ""
 	if strings.TrimSpace(a.formTitle) == "" {
 		if det := source.DetectURL(rawURL); det.Title != "" {

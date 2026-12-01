@@ -877,7 +877,7 @@ func (a *app) exportScanResultsM3UAsync() {
 		if strings.TrimSpace(outPath) == "" {
 			return
 		}
-		writeErr := writeFileAtomic(outPath, []byte(content), 0o644)
+		writeErr := writeFileAtomic(outPath, []byte(content), 0o600)
 		complete = func() {
 			if writeErr != nil {
 				a.setNotice(exportErrPrefix+writeErr.Error(), true)

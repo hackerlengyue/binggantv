@@ -51,11 +51,12 @@ const proxyChoiceDirect = "__direct__"
 // in a headless build an un-dispatched callback runs inline on the worker goroutine, so
 // every access goes through the mutex.
 type modalLinkProbe struct {
-	checking bool
-	kind     source.SniffOutcomeKind
-	detail   string
-	url      string
-	headers  map[string]string
+	checking               bool
+	kind                   source.SniffOutcomeKind
+	detail                 string
+	url                    string
+	headers                map[string]string
+	httpProxy, socks5Proxy string // explicit Quick Play route used to recognize this playlist
 }
 
 type appLinkProbes struct {

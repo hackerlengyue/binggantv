@@ -169,6 +169,105 @@ function Get-PeMachine([string]$FilePath) {
     }
 }
 
+# Return a file offset only if the complete range is backed by bytes in the image.
+function Get-PeOffset([long]$Rva, [long]$Size, $Sections, [long]$HeadersSize, [long]$FileSize) {
+    if ($Rva + $Size -le $HeadersSize -and $Rva + $Size -le $FileSize) { return $Rva }
+    foreach ($section in $Sections) {
+        $delta = $Rva - $section.Rva
+        if ($delta -ge 0 -and $delta + $Size -le $section.RawSize) {
+            $offset = $section.RawOffset + $delta
+            if ($offset + $Size -le $FileSize) { return $offset }
+        }
+    }
+    throw "Unmapped PE import RVA $Rva"
+}
+
+# Machine and PE signature have already been verified by Get-PeMachine.
+function Get-PeImportNames([string]$FilePath) {
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        $reader = New-Object System.IO.BinaryReader($stream)
+        $stream.Position = 0x3c
+        [long]$pe = $reader.ReadUInt32()
+        $stream.Position = $pe + 6
+        $sectionCount = $reader.ReadUInt16()
+        # A minimal COFF-only fixture has no sections or optional header.
+        if ($sectionCount -eq 0 -and $stream.Length -lt $pe + 22) { return }
+        $stream.Position = $pe + 20
+        $optionalSize = $reader.ReadUInt16()
+        if ($optionalSize -eq 0 -and $sectionCount -eq 0) { return }
+        $optional = $pe + 24
+        $stream.Position = $optional
+        if ($reader.ReadUInt16() -ne 0x20b -or $optionalSize -lt 112) { throw 'Invalid PE32+ optional header' }
+        $stream.Position = $optional + 60
+        $headersSize = $reader.ReadUInt32()
+        $stream.Position = $optional + 108
+        if ($reader.ReadUInt32() -lt 2) { return }
+        if ($optionalSize -lt 128) { throw 'Truncated PE data directories' }
+        $stream.Position = $optional + 120
+        [long]$imports = $reader.ReadUInt32()
+        [long]$size = $reader.ReadUInt32()
+        if ($imports -eq 0 -and $size -eq 0) { return }
+        if ($imports -eq 0 -or $size -lt 20) { throw 'Invalid PE import directory' }
+        $sections = @(for ($i = 0; $i -lt $sectionCount; $i++) {
+            $stream.Position = $optional + $optionalSize + 40 * $i + 12
+            [pscustomobject]@{
+                Rva = [long]$reader.ReadUInt32()
+                RawSize = [long]$reader.ReadUInt32()
+                RawOffset = [long]$reader.ReadUInt32()
+            }
+        })
+        for ($i = 0L; $i + 20 -le $size; $i += 20) {
+            $stream.Position = Get-PeOffset ($imports + $i) 20 $sections $headersSize $stream.Length
+            $lookup = $reader.ReadUInt32()
+            $stamp = $reader.ReadUInt32()
+            $chain = $reader.ReadUInt32()
+            [long]$nameRva = $reader.ReadUInt32()
+            $thunks = $reader.ReadUInt32()
+            if ($nameRva -eq 0) {
+                if ($lookup -or $stamp -or $chain -or $thunks) { throw 'Missing PE import name' }
+                return
+            }
+            $name = New-Object System.Text.StringBuilder
+            for ($n = 0; $n -le 255; $n++) {
+                $stream.Position = Get-PeOffset ($nameRva + $n) 1 $sections $headersSize $stream.Length
+                $b = $reader.ReadByte()
+                if ($b -eq 0) { break }
+                if ($b -lt 32 -or $b -gt 126) { throw 'Invalid PE import name' }
+                [void]$name.Append([char]$b)
+            }
+            if ($n -eq 0 -or $n -gt 255) { throw 'Invalid PE import name length' }
+            $name.ToString()
+        }
+        throw 'Unterminated PE import directory'
+    } catch {
+        throw "Cannot inspect imports of ${FilePath}: $_"
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Assert-StaticFFmpegHelper([string]$FilePath) {
+    $systemDlls = @(
+        'kernel32', 'user32', 'gdi32', 'advapi32', 'ws2_32', 'wsock32', 'bcrypt', 'bcryptprimitives',
+        'crypt32', 'cryptbase', 'cryptui', 'ole32', 'oleaut32', 'shell32', 'shlwapi', 'shfolder',
+        'msvcrt', 'ucrtbase', 'ntdll', 'secur32', 'sechost', 'userenv', 'psapi', 'winmm',
+        'avicap32', 'avifil32', 'msvfw32', 'msacm32', 'mfplat', 'mfuuid', 'strmiids', 'vfw32',
+        'dxva2', 'd3d11', 'dxgi', 'opengl32', 'glu32', 'cfgmgr32', 'setupapi', 'rpcrt4',
+        'version', 'iphlpapi', 'netapi32', 'ncrypt', 'dbghelp', 'imagehlp', 'comctl32', 'comdlg32',
+        'imm32', 'dwmapi', 'uxtheme', 'powrprof', 'propsys', 'winhttp', 'wininet', 'normaliz',
+        'wldap32', 'dnsapi', 'kernelbase', 'avrt', 'd3d9', 'd3d12', 'd2d1', 'dwrite',
+        'mf', 'mfreadwrite', 'oleacc', 'shcore', 'combase', 'dsound', 'ksuser', 'evr',
+        'gdiplus', 'msimg32', 'usp10', 'windowscodecs', 'quartz', 'hid'
+    ) | ForEach-Object { "$_.dll" }
+    $systemDlls += 'winspool.drv'
+    foreach ($dll in (Get-PeImportNames $FilePath)) {
+        if ($systemDlls -notcontains $dll -and $dll -notmatch '^(api|ext)-ms-win-[a-z0-9-]+\.dll$') {
+            throw "$FilePath imports non-system DLL $dll. Supply a self-contained static build."
+        }
+    }
+}
+
 # --- Manifest -------------------------------------------------------------
 
 $manifestPath = Join-Path $Root 'mygo.json'
@@ -372,6 +471,10 @@ foreach ($binary in @($FFmpegBin, $FFprobeBin, $LibmpvDll)) {
     if ($machine -ne $expectedMachine) {
         throw ("Bundled binary is built for another architecture (Machine 0x{0:X4}, expected 0x{1:X4} for windows/{2}): {3}" -f $machine, $expectedMachine, $Arch, $binary)
     }
+}
+
+foreach ($helper in @($FFmpegBin, $FFprobeBin)) {
+    if ($helper) { Assert-StaticFFmpegHelper $helper }
 }
 
 Write-Step "$AppName $Version - windows/$Arch"

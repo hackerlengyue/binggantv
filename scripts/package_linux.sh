@@ -815,7 +815,7 @@ main() {
 	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
 	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
 	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
-	rm -f "$tarball" "$tarball.sha256" "$deb" "$deb.sha256"
+	rm -f "$tarball" "$tarball.sha256" "$deb" "$deb.sha256" "$appimage" "$appimage.sha256"
 
 	# Keep the staging root private without changing modes inside the packages.
 	(umask 077; mkdir -p "$WORK_DIR")
@@ -830,9 +830,6 @@ main() {
 	create_tarball "$binary" "$VERSION" >/dev/null
 	artifacts+=("$tarball")
 
-	# Remove stale output before appimagetool runs so a successful exit
-	# without a new artifact cannot pass the output check.
-	rm -f "$appimage" "$appimage.sha256"
 	if command -v appimagetool >/dev/null 2>&1; then
 		if create_appimage; then
 			artifacts+=("$appimage")
