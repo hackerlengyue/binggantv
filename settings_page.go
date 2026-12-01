@@ -339,9 +339,7 @@ func (a *app) startDLNAReceiverFromSettings() {
 		}
 		return time.Duration(a.dlnaDurNano.Load())
 	}
-	if recv.OnReceive == nil {
-		recv.OnReceive = a.dlnaReceiverOnReceive(myGen)
-	}
+	recv.OnReceive = a.dlnaReceiverOnReceive(myGen)
 
 	lang := a.settings.language
 	go func() {
@@ -475,8 +473,8 @@ func (a *app) asrDeleteRunning() bool {
 	return a.settingsJobRunning("asrDelete")
 }
 
-// applyDeletedASRModelSelection clears the saved ASR model when the deleted catalog
-// entry was the active one (BUG-172). The async delete publishes its result through
+// applyDeletedASRModelSelection clears the global ASR model when the deleted catalog
+// entry was selected in Settings (BUG-172). The async delete publishes its result through
 // job.complete, which runs outside settingsWindowView's prevSettings diff, so the
 // side effects that diff normally performs - translator resync, live subtitle session
 // restart, settings persistence and the Player/Split repaint - must be repeated here.
@@ -489,19 +487,50 @@ func (a *app) applyDeletedASRModelSelection(dispName string) {
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	a.settings.asrModelName = "未选择"
-	// The per-language ASR model changes the translation source language.
-	a.syncSubtitleTranslator()
-	// Mirror the asrModelName branch of the settings diff: a running live subtitle
-	// pipeline must re-arm against the newly selected (here: no) model.
-	if a.player.sessionActive && (a.player.subSession != nil || a.player.subtitleMode >= 2) {
-		a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
-	}
+	a.refreshDeletedASRModelSelection()
 	if err := a.persistUIState(); err != nil {
 		a.setNoticeFor(winScopeSettings, tr("保存设置失败：")+err.Error(), true)
 	}
-	// The cleared model also changes what the Player subtitle menu and the Split
-	// window's subtitle drawer read, so repaint all three windows.
+}
+
+func (a *app) refreshDeletedASRModelSelection() {
+	// The per-language ASR model changes the translation source language.
+	a.syncSubtitleTranslator()
+	a.playerExtra().subTransError = ""
+	if a.player.sessionActive && (a.player.subSession != nil || a.player.subtitleMode >= 2) {
+		a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
+	}
 	a.invalidateWindowScope(winScopeSettings | winScopePlayer | winScopeSplit)
+}
+
+func (a *app) reconcileDeletedASRModel(modelID, dispName string, async bool) {
+	activeChannelMatched := false
+	overridesRemoved := false
+	if modelID != "" {
+		activeChannelMatched = a.player.sessionActive && a.channelASRModel(a.player.channel) == modelID
+		for key, id := range a.channelASRModelMap {
+			if id == modelID {
+				delete(a.channelASRModelMap, key)
+				overridesRemoved = true
+			}
+		}
+		if overridesRemoved {
+			a.persistChannelPreferenceMap(kvKeyChannelASRModels, a.channelASRModelMap)
+		}
+	}
+	switch {
+	case a.settings.asrModelName == dispName:
+		if async {
+			a.applyDeletedASRModelSelection(dispName)
+		} else {
+			// The Settings diff refreshes the active session and persists the global selection.
+			a.settings.asrModelName = "未选择"
+		}
+	case activeChannelMatched:
+		a.refreshDeletedASRModelSelection()
+	case overridesRemoved:
+		a.invalidateWindowScope(winScopePlayer | winScopeSplit)
+	}
 }
 
 // deleteASRModelAsync removes a downloaded local ASR model without blocking the UI
@@ -520,16 +549,12 @@ func (a *app) deleteASRModelAsync(mdl subtitle.ASRModelSpec, dispName string) {
 			a.asrDownloadMsg = tr("删除失败：") + err.Error()
 			a.setNotice(tr("删除 ASR 模型失败：")+err.Error(), true)
 		} else {
-			// The synchronous path runs inside settingsWindowView, so the prevSettings
-			// diff below performs the translator, session and persistence side effects.
-			if a.settings.asrModelName == dispName {
-				a.settings.asrModelName = "未选择"
-			}
+			a.reconcileDeletedASRModel(mdl.ID, dispName, false)
 			// Reach every other open Settings window, not just this one (Agy #2 P0-7).
 			asrCatalogRev.Add(1)
 			a.asrDownloadMsg = tr("已删除模型：") + dispName
 			a.setNotice(fmt.Sprintf(tr("已删除语音识别模型「%s」"), dispName), false)
-			// Only the Settings window lists ASR models: repaint just it (Perf #11).
+			// Refresh the Settings catalog even when no saved selection matched.
 			a.invalidateWindowScope(winScopeSettings)
 		}
 		return
@@ -552,7 +577,7 @@ func (a *app) deleteASRModelAsync(mdl subtitle.ASRModelSpec, dispName string) {
 				a.setNotice(failed+err.Error(), true)
 				return
 			}
-			a.applyDeletedASRModelSelection(dispName)
+			a.reconcileDeletedASRModel(mdl.ID, dispName, true)
 			// A revision bump reaches every open Settings probe cache, so the catalog
 			// re-scans without waiting out settingsProbeTTL (Agy #2 P0-7).
 			asrCatalogRev.Add(1)
@@ -1543,10 +1568,6 @@ func (a *app) settingsWindowView(c *ui.Context) {
 				}
 			}
 		}
-		if a.settings.asrModelName != prevSettings.asrModelName &&
-			a.player.sessionActive && (a.player.subSession != nil || a.player.subtitleMode >= 2) {
-			a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
-		}
 		if a.settings.homePodMode != prevSettings.homePodMode {
 			if a.player.fusionEngine != nil {
 				a.player.fusionEngine.SetHomePodMode(a.settings.homePodMode)
@@ -1578,10 +1599,6 @@ func (a *app) settingsWindowView(c *ui.Context) {
 				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
 			}
 		}
-		if a.settings.enableSubTranslation != prevSettings.enableSubTranslation {
-			a.player.subTransGen++
-			a.setSubtitleTranslationEnabled(a.settings.enableSubTranslation, a.currentPlayerPosition())
-		}
 		if a.settings.recentlyMax != prevSettings.recentlyMax {
 			limit := max(1, int(a.settings.recentlyMax))
 			if a.settings.recentlyMax > prevSettings.recentlyMax && a.store != nil {
@@ -1603,6 +1620,13 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		}
 		if settingsAffectSubtitleTranslator(prevSettings, a.settings) {
 			a.syncSubtitleTranslator()
+			a.playerExtra().subTransError = ""
+		}
+		if a.settings.enableSubTranslation != prevSettings.enableSubTranslation {
+			a.applySettingsSubtitleTranslationToggle()
+		} else if a.settings.asrModelName != prevSettings.asrModelName &&
+			a.player.sessionActive && (a.player.subSession != nil || a.player.subtitleMode >= 2) {
+			a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
 		}
 		if settingsAffectManagedHTTPClient(prevSettings, a.settings) {
 			a.syncManagedHTTPClient()
@@ -1650,6 +1674,38 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	}
 
 	a.flushToasts(c)
+}
+
+// applySettingsSubtitleTranslationToggle mirrors the player menu's subtitle mode
+// changes. The Settings diff owns the translator refresh and preference write.
+func (a *app) applySettingsSubtitleTranslationToggle() {
+	imported := a.player.sessionActive && a.hasImportedSubtitleCues()
+	switch {
+	case !a.settings.enableSubTranslation && a.player.subtitleMode == 3:
+		a.player.subtitleMode = 2
+		if imported {
+			a.player.subtitleMode = 1
+		}
+	case a.settings.enableSubTranslation && a.player.subtitleMode == 2:
+		a.player.subtitleMode = 3
+	}
+	if !a.player.sessionActive || imported {
+		return
+	}
+	if a.player.subtitleMode >= 2 {
+		a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
+	} else if a.player.subtitleMode == 1 && a.activeNativeSurface() != nil && a.player.metrics != nil &&
+		a.player.subTrackIdx >= 0 && a.player.subTrackIdx < len(a.player.metrics.SubtitleTracks) &&
+		(a.player.subCues == nil || a.player.subFromEmbedded) {
+		// Let the player reselect native rendering or the Go translation overlay.
+		a.stopPlayerSubtitles()
+		playURL := a.activePlayerURL()
+		if a.player.lookback != nil {
+			playURL = a.player.lookback.CatchupURL
+		}
+		target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(playURL, false)
+		a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+	}
 }
 
 // settingsAffectSubtitleTranslator reports whether any subtitle/translator/ASR/proxy
@@ -1779,6 +1835,9 @@ func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed
 		return winScopeAll
 	}
 	var scope windowScope
+	if prev.asrModelName != cur.asrModelName {
+		scope |= winScopeSettings
+	}
 	if prevCollapsed != curCollapsed ||
 		prevSideW != curSideW ||
 		prev.defaultTab != cur.defaultTab ||
@@ -1832,13 +1891,8 @@ func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed
 		prev.rtspRedirect != cur.rtspRedirect ||
 		prev.rtspOverTCP != cur.rtspOverTCP ||
 		prev.optimizeMulticast != cur.optimizeMulticast ||
-		prev.asrModelName != cur.asrModelName ||
+		settingsAffectSubtitleTranslator(prev, cur) ||
 		prev.autoRealtimeSubtitle != cur.autoRealtimeSubtitle ||
-		prev.enableSubTranslation != cur.enableSubTranslation ||
-		prev.validateTranslation != cur.validateTranslation ||
-		prev.subTargetLang != cur.subTargetLang ||
-		prev.subTranslationMode != cur.subTranslationMode ||
-		prev.subProvider != cur.subProvider ||
 		prev.subMainFontSize != cur.subMainFontSize ||
 		prev.subOrigFontSize != cur.subOrigFontSize ||
 		prev.subOutlineWidth != cur.subOutlineWidth ||
