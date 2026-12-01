@@ -5131,7 +5131,7 @@ func deepLinkRequestHeaderValue(value string) string {
 
 func (a *app) rejectDeepLinkPlayURL() {
 	a.focusMainWindow()
-	a.setNotice(deepLinkPlayUnsupportedURLNotice, true)
+	a.setNotice(a.locText(deepLinkPlayUnsupportedURLNotice), true)
 	a.invalidateOtherWindows()
 }
 

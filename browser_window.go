@@ -3041,6 +3041,11 @@ func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
 		return err
 	}
 	if a.store != nil && !a.hasDispatcher() {
+		finish, err := a.beginUIStoreBarrier("")
+		if err != nil {
+			return err
+		}
+		defer finish()
 		prep.AutoAssignSeq = true
 		if err := a.store.SavePreparedConfig(prep); err != nil {
 			return err

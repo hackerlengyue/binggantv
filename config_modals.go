@@ -1499,6 +1499,12 @@ func (a *app) confirmPendingLANUpload() {
 	}
 	if !a.hasDispatcher() {
 		if a.store != nil {
+			finish, err := a.beginUIStoreBarrier("")
+			if err != nil {
+				onErr(err)
+				return
+			}
+			defer finish()
 			prepared.AutoAssignSeq = true
 			prepared.Config.Selected = false
 			if err := a.store.SavePreparedConfigWithDeps(prepared, nil); err != nil {
@@ -1597,22 +1603,24 @@ func (a *app) configDeleteTargetCurrent(target configDeleteTarget) bool {
 }
 
 func (a *app) confirmConfigDelete(target configDeleteTarget) error {
-	if !a.storeRestoreMu.TryRLock() {
-		return store.ErrConfigConflict
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
+		if err.Error() == a.locText("正在导入...") {
+			return store.ErrConfigConflict
+		}
+		a.setNotice(a.locText("删除配置失败：")+err.Error(), true)
+		return err
 	}
-	defer a.storeRestoreMu.RUnlock()
+	defer finish()
 	if !a.configDeleteTargetCurrent(target) {
 		return store.ErrConfigConflict
 	}
 	if a.store != nil {
-		if a.isShuttingDown() || !a.beginStoreWrite() {
-			err := errors.New(a.locText("应用正在退出"))
-			a.setNotice(a.locText("删除配置失败：")+err.Error(), true)
-			return err
-		}
-		defer a.endStoreWrite()
 		if rev, err := a.store.GetConfigRev(target.id); err != nil || rev != target.rev {
 			return store.ErrConfigConflict
+		}
+		if a.testBeforeStoreWrite != nil {
+			a.testBeforeStoreWrite()
 		}
 	}
 	return a.deleteConfig(target.id)
@@ -4082,22 +4090,20 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 			return
 		}
 	} else if a.store != nil {
-		if a.isShuttingDown() {
-			a.editCfgError = tr("应用正在退出")
+		finish, err := a.beginUIStoreBarrier("")
+		if err != nil {
+			if err.Error() == a.locText("应用正在退出") {
+				a.editCfgError = tr("应用正在退出")
+			} else {
+				a.editCfgError = tr("保存失败：") + err.Error()
+			}
 			return
 		}
-		if !a.storeRestoreMu.TryRLock() {
-			a.editCfgError = tr("保存失败：") + tr("正在导入...")
-			return
+		defer finish()
+		if a.testBeforeStoreWrite != nil {
+			a.testBeforeStoreWrite()
 		}
-		defer a.storeRestoreMu.RUnlock()
-		if !a.beginStoreWrite() {
-			a.editCfgError = tr("应用正在退出")
-			return
-		}
-		defer a.endStoreWrite()
 		var newRev int64
-		var err error
 		if origin, ok := a.editConfigOrigin(); ok {
 			newRev, err = a.store.UpdateConfigMetadataChecked(&meta, &origin)
 		} else {
