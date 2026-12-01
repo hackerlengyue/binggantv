@@ -232,7 +232,8 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				ch.EnsureKey()
 				a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, &media)
 				if !play {
-					a.setNotice(i18n.T(a.settings.language, "已接收投屏：「")+title+"」", false)
+					prefix := i18n.T(a.settings.language, "已接收投屏：「")
+					a.setNotice(prefix+title+playerClosingQuote(prefix), false)
 				}
 			case "Pause":
 				if a.player.sessionActive && a.player.dlnaMediaGen == media.MediaGen && a.isCurrentDLNAReceivedMedia() {
@@ -2119,13 +2120,28 @@ func (a *app) resetSubtitlePipelines() {
 }
 
 func (a *app) performResetSettings() {
+	if a.isShuttingDown() {
+		return
+	}
+	tr := i18n.Translator(a.settings.language)
+	if !a.storeRestoreMu.TryRLock() {
+		a.setNotice(tr("恢复默认设置失败：")+tr("正在导入..."), true)
+		return
+	}
+	defer a.storeRestoreMu.RUnlock()
+	if a.store != nil {
+		if !a.beginStoreWrite() {
+			return
+		}
+		defer a.endStoreWrite()
+	}
 	// Cancel any pending debounced UI-state write before deleting kvKeyUIState so a
 	// 300ms timer cannot re-write pre-reset preferences right after the delete.
 	a.cancelUIStatePersist()
 	if a.store != nil {
 		if err := a.store.DeleteSetting(kvKeyUIState); err != nil {
 			a.scheduleUIStatePersist()
-			a.setNotice(i18n.T(a.settings.language, "恢复默认设置失败：")+err.Error(), true)
+			a.setNotice(tr("恢复默认设置失败：")+err.Error(), true)
 			return
 		}
 	}

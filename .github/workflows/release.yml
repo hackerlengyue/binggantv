@@ -13,7 +13,7 @@ on:
       bundle_ffmpeg:
         description: >-
           Bundle ffmpeg/ffprobe into the packages. Requires pinned portable
-          archives for both macOS architectures and Linux.
+          archives for both macOS architectures, Linux, and Windows.
         required: false
         type: boolean
         default: false
@@ -343,20 +343,34 @@ jobs:
         if: env.BUNDLE_FFMPEG == '1'
         shell: pwsh
         env:
-          FFMPEG_WIN_SHA256: ${{ vars.FFMPEG_WIN_SHA256 }}
+          FFMPEG_URL: ${{ vars.WINDOWS_FFMPEG_AMD64_URL }}
+          FFMPEG_SHA256: ${{ vars.WINDOWS_FFMPEG_AMD64_SHA256 }}
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
-          $dest = Join-Path $env:RUNNER_TEMP 'ffmpeg'
-          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $archive
-          if ($env:FFMPEG_WIN_SHA256) {
+          $dest = Join-Path $env:RUNNER_TEMP "ffmpeg-$([guid]::NewGuid())"
+          $archive = "$dest.zip"
+          try {
+            [uri]$url = $null
+            if (-not [uri]::TryCreate($env:FFMPEG_URL, [UriKind]::Absolute, [ref]$url) -or
+                $url.Scheme -ne [uri]::UriSchemeHttps -or $env:FFMPEG_SHA256 -notmatch '\A[0-9a-fA-F]{64}\z') {
+              Write-Host '::error::Bundling ffmpeg requires WINDOWS_FFMPEG_AMD64_URL (HTTPS) and WINDOWS_FFMPEG_AMD64_SHA256 (64 hex digits) for a portable ZIP archive.'
+              throw 'Invalid Windows ffmpeg archive configuration'
+            }
+            curl.exe --proto '=https' --proto-redir '=https' --globoff -fsSL -o $archive -- $url.AbsoluteUri
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Windows ffmpeg archive download failed (curl exit code $LASTEXITCODE)."
+              throw 'ffmpeg archive download failed'
+            }
             $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-            if ($env:FFMPEG_WIN_SHA256 -notmatch '\A[0-9a-fA-F]{64}\z' -or $actual -ne $env:FFMPEG_WIN_SHA256) {
-              Remove-Item -LiteralPath $archive -Force
+            if ($actual -ne $env:FFMPEG_SHA256) {
+              Write-Host '::error::Windows ffmpeg archive SHA-256 verification failed.'
               throw 'ffmpeg archive SHA-256 verification failed'
             }
-            Write-Host 'ffmpeg archive checksum verified'
+            Expand-Archive -LiteralPath $archive -DestinationPath $dest
+          } finally {
+            if (Test-Path -LiteralPath $archive) {
+              Remove-Item -LiteralPath $archive -Force
+            }
           }
-          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
           $roots = @(Get-ChildItem -LiteralPath $dest -Directory -Filter 'ffmpeg-*-essentials_build')
           if ($roots.Count -ne 1) {
             throw 'Expected one ffmpeg-<version>-essentials_build directory in the archive'
@@ -392,8 +406,14 @@ jobs:
         shell: pwsh
         run: |
           $params = @{ Arch = 'amd64'; RequireMsi = $true }
-          if ($env:FFMPEG_BIN) { $params.FFmpegBin = $env:FFMPEG_BIN }
-          if ($env:FFPROBE_BIN) { $params.FFprobeBin = $env:FFPROBE_BIN }
+          if ($env:BUNDLE_FFMPEG -eq '1') {
+            if (-not $env:FFMPEG_BIN -or -not $env:FFPROBE_BIN) {
+              Write-Host '::error::Windows packaging requires both verified ffmpeg binaries when bundling is enabled.'
+              throw 'Verified ffmpeg or ffprobe path is missing'
+            }
+            $params.FFmpegBin = $env:FFMPEG_BIN
+            $params.FFprobeBin = $env:FFPROBE_BIN
+          }
           ./scripts/package_windows.ps1 @params
 
       - name: Upload artifacts

@@ -1836,7 +1836,19 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 			Variant: action.Text,
 			Size:    theme.Small,
 		}).Clicked() {
+			if a.isShuttingDown() {
+				return
+			}
+			if !a.storeRestoreMu.TryRLock() {
+				a.setNotice(a.locText("清空最近播放失败：")+a.locText("正在导入..."), true)
+				return
+			}
+			defer a.storeRestoreMu.RUnlock()
 			if a.store != nil {
+				if !a.beginStoreWrite() {
+					return
+				}
+				defer a.endStoreWrite()
 				if err := a.store.ClearRecentlyPlayed(); err != nil {
 					a.setNotice(a.locText("清空最近播放失败：")+err.Error(), true)
 					return
@@ -1844,6 +1856,7 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 			}
 			a.recentPlayed = nil
 			a.setNotice(a.locText("已清空最近播放记录"), false)
+			a.invalidateOtherWindows()
 		}
 	})
 	layout.Divider(c, layout.DividerProps{})
