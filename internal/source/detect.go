@@ -581,7 +581,8 @@ func isLoopbackHost(host string) bool {
 }
 
 func isLoopbackName(name string) bool {
-	return name == "localhost" || strings.HasSuffix(name, ".localhost")
+	// A scoped IPv6 literal can end in .localhost without being a DNS name.
+	return name == "localhost" || (strings.HasSuffix(name, ".localhost") && !strings.ContainsRune(name, ':'))
 }
 
 func normalizeHostName(host string) string {
@@ -756,13 +757,14 @@ func isRestrictedMediaHost(host string) bool {
 // require a same-host Stalker link. Stalker handles .local hostnames separately
 // so a LAN portal can return streams on other mDNS hosts.
 func isRestrictedNormalizedMediaHost(name string) bool {
+	if addr := parseHostIP(name); addr.IsValid() {
+		return isRestrictedMediaAddr(addr)
+	}
 	if isLoopbackName(name) || name == "local" {
 		return true
 	}
-	if _, metadata := cloudMetadataHostNames[name]; metadata {
-		return true
-	}
-	return isRestrictedMediaAddr(parseHostIP(name))
+	_, metadata := cloudMetadataHostNames[name]
+	return metadata
 }
 
 func isRestrictedPublicMediaHost(name string) bool {

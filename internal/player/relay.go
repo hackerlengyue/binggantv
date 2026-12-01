@@ -1522,25 +1522,21 @@ func relayHostAllowed(host string, allowRestricted bool) bool {
 }
 
 func isRelayRestrictedName(name string) bool {
+	// An IPv6 zone is an interface name and can contain a DNS suffix.
+	if addr := relayParseHostIP(name); addr.IsValid() {
+		return isRelayRestrictedAddr(addr)
+	}
 	// RFC 6761 reserves localhost and every name under it for the loopback
 	// interface.
 	if name == "localhost" || strings.HasSuffix(name, ".localhost") {
 		return true
 	}
-	// RFC 6762 reserves .local for mDNS. An IPv6 zone can also end in .local.
-	if name == "local" || (strings.HasSuffix(name, ".local") && !strings.ContainsRune(name, ':')) {
+	// RFC 6762 reserves .local for mDNS.
+	if name == "local" || strings.HasSuffix(name, ".local") {
 		return true
 	}
-	if _, ok := relayMetadataHostNames[name]; ok {
-		return true
-	}
-	addr := relayParseHostIP(name)
-	if !addr.IsValid() {
-		// A name with no numeric spelling has no literal address to judge; it is
-		// left to the resolver and the post-DNS dial guard.
-		return false
-	}
-	return isRelayRestrictedAddr(addr)
+	_, metadata := relayMetadataHostNames[name]
+	return metadata
 }
 
 // relayRestrictedDialGuard validates every DNS answer before dialing any of
