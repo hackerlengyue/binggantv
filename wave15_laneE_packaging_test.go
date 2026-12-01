@@ -62,6 +62,7 @@ func wave15Packager(t *testing.T, dir, platform, commands string) *exec.Cmd {
 
 func wave15WorkflowStep(t *testing.T, workflow, name string) string {
 	t.Helper()
+	workflow = strings.ReplaceAll(workflow, "\r\n", "\n")
 	_, step, ok := strings.Cut(workflow, "      - name: "+name+"\n")
 	if !ok {
 		t.Fatalf("missing workflow step %q", name)
@@ -72,6 +73,7 @@ func wave15WorkflowStep(t *testing.T, workflow, name string) string {
 
 func wave15WorkflowScript(t *testing.T, step string) string {
 	t.Helper()
+	step = strings.ReplaceAll(step, "\r\n", "\n")
 	_, run, ok := strings.Cut(step, "        run: ")
 	if !ok {
 		t.Fatal("missing workflow step script")
@@ -117,7 +119,7 @@ check_bundle_closure "$APPDIR"
 }
 
 func TestWave15LaneEA1PinnedFFmpeg(t *testing.T) {
-	workflow := string(wave15Read(t, ".github/workflows/release.yml"))
+	workflow := strings.ReplaceAll(string(wave15Read(t, ".github/workflows/release.yml")), "\r\n", "\n")
 	mac, linux, ok := strings.Cut(workflow, "\n  package-linux:")
 	if !ok {
 		t.Fatal("missing Linux release job")
