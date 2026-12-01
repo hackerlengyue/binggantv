@@ -30,6 +30,9 @@ var dictEsRound61 = map[string]string{
 	"用 IINA 打开":       "Abrir en IINA",
 	"使用 IINA 打开":      "Abrir en IINA",
 	"外部播放器":           "Reproductor externo",
+	"最小化":             "Minimizar",
+	"最大化":             "Maximizar",
+	"还原窗口":            "Restaurar ventana",
 	"关闭窗口":            "Cerrar ventana",
 	"帮助":              "Ayuda",
 

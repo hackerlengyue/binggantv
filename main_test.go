@@ -504,6 +504,19 @@ func TestAPTVExactEmptyStatesQuickPlaySettingsAndPlayer(t *testing.T) {
 	if !tt.HasText("配置中心") || !tt.HasText("共 0 项配置") || !tt.HasText("请点击右上角添加按钮添加配置") || !tt.HasText("查看配置同步教程") {
 		t.Fatalf("configs empty state mismatch, texts=%q", tt.Texts())
 	}
+	titleBounds, ok1 := tt.Find("请点击右上角添加按钮添加配置")
+	linkBounds, ok2 := tt.Find("查看配置同步教程")
+	if !ok1 || !ok2 {
+		t.Fatalf("missing configs empty state bounds: title=%t link=%t", ok1, ok2)
+	}
+	if addBounds, ok := tt.Find("添加配置"); ok && addBounds.Y >= titleBounds.Y {
+		t.Fatalf("configs empty state should not render redundant 添加配置 button beside tutorial link: add=%+v title=%+v", addBounds, titleBounds)
+	}
+	titleCenter := titleBounds.X + titleBounds.W/2
+	linkCenter := linkBounds.X + linkBounds.W/2
+	if math.Abs(float64(titleCenter-linkCenter)) > 2 {
+		t.Fatalf("查看配置同步教程 not centered under title: titleCenter=%.1f linkCenter=%.1f", titleCenter, linkCenter)
+	}
 
 	// 4. Global search empty state.
 	if err := tt.Click("搜索"); err != nil {

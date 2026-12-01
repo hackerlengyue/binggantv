@@ -1,0 +1,53 @@
+[
+  {
+    "id":"bilibili", "pages":["www.bilibili.com","bilibili.com","m.bilibili.com","live.bilibili.com","b23.tv"],
+    "vod":["/video/","/bangumi/play/","/list/","/cheese/play/"], "liveHosts":["live.bilibili.com"],
+    "media":["bilivideo.com","bilivideo.cn","akamaized.net","biliapi.net"],
+    "directHosts":["bilivideo.com","bilivideo.cn"], "directPrefixes":["upos-"], "directPaths":["/upgcxcode/"],
+    "api":[["api.bilibili.com","/x/player/playurl"],["api.bilibili.com","/x/player/wbi/playurl"],["api.bilibili.com","/pgc/player/web/playurl"],["api.bilibili.com","/pgc/player/web/v2/playurl"],["api.live.bilibili.com","/xlive/web-room/v2/index/getRoomPlayInfo"],["api.live.bilibili.com","/room/v1/Room/playUrl"]],
+    "globals":["__playinfo__","__NEPTUNE_IS_MY_WAIFU__"]
+  },
+  {
+    "id":"tencent-video", "pages":["v.qq.com"], "vod":["/x/cover/","/x/page/"], "live":["/live/"],
+    "media":["v.qq.com","video.qq.com","tc.qq.com","qqvideo.tc.qq.com","gtimg.com"],
+    "directHosts":["apdcdn.tc.qq.com"], "directPrefixes":["vlive."],
+    "api":[["vd.l.qq.com","/proxyhttp"],["v.qq.com","/proxyhttp"],["video.qq.com","/getvinfo"],["video.qq.com","/getinfo"],["video.qq.com","/proxyhttp"]],
+    "ads":["ad.qq.com","lives.l.qq.com","tmead.qq.com"], "adPaths":["tmead"]
+  },
+  {
+    "id":"iqiyi", "pages":["www.iqiyi.com","m.iqiyi.com","iqiyi.com"], "vod":["/v_","/w_","/a_"],
+    "media":["video.iqiyi.com","qy.net","71edge.com","iqiyipic.com"], "api":[["cache.video.iqiyi.com","/dash"]],
+    "ads":["cupid.iqiyi.com","msg.71.am","cupid.qiyi.com"]
+  },
+  {
+    "id":"youku", "pages":["v.youku.com","www.youku.com","youku.com"], "vod":["/v_show/"],
+    "media":["youku.com","ykimg.com","alicdn.com"], "directPrefixes":["valipl.","pl-ali."], "api":[["ups.youku.com","/ups/get.json"]],
+    "ads":["atm.youku.com","ad.youku.com"]
+  },
+  {
+    "id":"mgtv", "pages":["www.mgtv.com","mgtv.com"], "vod":["/b/","/l/"],
+    "media":["mgtv.com","hitv.com","hunantv.com"], "api":[["pcweb.api.mgtv.com","/player/video"],["pcweb.api.mgtv.com","/player/getSource"],["disp.titan.mgtv.com","/"]],
+    "ads":["da.mgtv.com"]
+  },
+  {
+    "id":"cctv", "pages":["tv.cctv.com","v.cctv.com","www.cctv.com","cctv.com"], "live":["/live/"], "vod":["/20"], "vodHosts":["v.cctv.com"],
+    "media":["cntv.cn","cctv.cn","cctv.com","myalicdn.com","lxdns.com","cctvpic.com"],
+    "api":[["vdn.live.cntv.cn","/api2/liveHtml5.do"],["vdn.apps.cntv.cn","/api/getHttpVideoInfo.do"]]
+  },
+  {
+    "id":"ixigua", "pages":["www.ixigua.com","ixigua.com"], "vod":["/"],
+    "media":["toutiaovod.com","ixigua.com","douyinvod.com","bytecdn.cn","pstatp.com"],
+    "directHosts":["toutiaovod.com","douyinvod.com"], "directPaths":["/video/tos/","/obj/tos/"],
+    "api":[["ixigua.com","/api/public/videov2/"],["ixigua.com","/video/urls/"]], "globals":["_SSR_HYDRATED_DATA"]
+  },
+  {
+    "id":"douyin", "pages":["www.douyin.com","douyin.com","live.douyin.com"], "vod":["/"], "liveHosts":["live.douyin.com"],
+    "media":["douyinvod.com","zjcdn.com","ibytedtos.com","amemv.com","douyincdn.com"],
+    "directHosts":["douyinvod.com"], "directPaths":["/video/tos/"],
+    "api":[["douyin.com","/aweme/v1/web/aweme/detail/"],["live.douyin.com","/webcast/room/web/enter/"]]
+  },
+  {
+    "id":"xiaohongshu", "pages":["www.xiaohongshu.com","xiaohongshu.com"], "vod":["/explore/","/discovery/item/"],
+    "media":["xhscdn.com"], "directPrefixes":["sns-video-"], "api":[["xiaohongshu.com","/api/sns/web/v1/feed"]], "globals":["__INITIAL_STATE__"]
+  }
+]

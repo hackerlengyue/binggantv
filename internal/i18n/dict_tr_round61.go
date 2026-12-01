@@ -30,6 +30,9 @@ var dictTrRound61 = map[string]string{
 	"用 IINA 打开":       "IINA ile Aç",
 	"使用 IINA 打开":      "IINA ile Aç",
 	"外部播放器":           "Harici Oynatıcı",
+	"最小化":             "Simge durumuna küçült",
+	"最大化":             "Ekranı kapla",
+	"还原窗口":            "Pencereyi geri yükle",
 	"关闭窗口":            "Pencereyi Kapat",
 	"帮助":              "Yardım",
 

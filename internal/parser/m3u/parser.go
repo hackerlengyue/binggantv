@@ -38,8 +38,10 @@ var knownChannelAttrKeys = map[string]struct{}{
 	model.KeyIsFusion:      {},
 	model.KeyFusionVideo:   {},
 	model.KeyFusionAudio:   {},
-	model.KeyVideoDelay:    {},
-	model.KeyAudioDelay:    {},
+	model.KeyVideoDelay:       {},
+	model.KeyAudioDelay:       {},
+	model.KeyMediaMode:        {},
+	model.KeyMediaDurationSec: {},
 }
 
 const (
@@ -376,6 +378,8 @@ var exportAttrOrder = []string{
 	model.KeyFusionAudio,
 	model.KeyVideoDelay,
 	model.KeyAudioDelay,
+	model.KeyMediaMode,
+	model.KeyMediaDurationSec,
 }
 
 // ParseBytes decodes arbitrary charset bytes and parses either M3U or TXT playlists.

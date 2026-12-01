@@ -121,7 +121,7 @@ func (s *appleNativeSurface) ShowAirPlay(win *mygo.Window, rect ui.Rect) bool {
 }
 
 // SetChromeHidden implements nativeChromeHider: smoothly hides/shows macOS
-// window traffic lights and the idle cursor alongside the player HUD.
+// window traffic lights alongside the player HUD.
 //
 // The player window calls this on every painted frame with the state it derived
 // that frame, and the Swift side is a main-thread FFI hop that restarts an

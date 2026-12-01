@@ -2,6 +2,7 @@ package i18n
 
 // dictZhHantExtra1 covers settings-page and configuration-modal UI strings.
 var dictZhHantExtra1 = map[string]string{
+	"点播":                 "隨選",
 	"+ 添加代理":             "+ 新增代理",
 	"%d 份 · %s":          "%d 份 · %s",
 	"%d 张 · %s":          "%d 張 · %s",

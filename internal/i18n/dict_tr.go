@@ -2,6 +2,7 @@ package i18n
 
 // dictTr holds Turkish translations for the core APTV UI.
 var dictTr = map[string]string{
+	"点播":      "İsteğe bağlı",
 	"频道":      "Kanallar",
 	"收藏":      "Favoriler",
 	"配置":      "Yapılandırmalar",

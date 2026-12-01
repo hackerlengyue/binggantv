@@ -504,9 +504,8 @@ final class ApplePlayerView: NSView, Player {
         if let win = window {
             applyChromeVisibility(to: win, hidden: hidden, animated: true)
         }
-        if hidden {
-            NSCursor.setHiddenUntilMouseMoves(true)
-        }
+        // The MyGo canvas owns the idle cursor. A window exit may trigger
+        // this fade while the pointer is already over another window.
     }
 
     private func applyChromeVisibility(to win: NSWindow, hidden: Bool, animated: Bool) {

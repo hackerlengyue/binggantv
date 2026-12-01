@@ -2776,6 +2776,20 @@ func browserChannelForStream(stream browser.SniffedStream, tr func(string) strin
 		model.KeyHTTPReferrer:  strings.TrimSpace(stream.Referer),
 		model.KeyHTTPUserAgent: strings.TrimSpace(stream.UserAgent),
 	}
+	switch stream.MediaMode {
+	case "vod", "live":
+		ch[model.KeyMediaMode] = stream.MediaMode
+	}
+	if ch.IsMediaVOD() && stream.DurationSec > 0 {
+		ch[model.KeyMediaDurationSec] = strconv.FormatFloat(stream.DurationSec, 'f', -1, 64)
+		if ch.MediaDuration() == 0 {
+			delete(ch, model.KeyMediaDurationSec)
+		}
+	}
+	if audio := browser.SafeAudioURL(stream.Referer, stream.Referer, stream.AudioURL); audio != "" && audio != stream.URL &&
+		browser.SniffTargetAllowed(stream.Referer, stream.URL) {
+		ch[model.KeyIsFusion], ch[model.KeyFusionVideo], ch[model.KeyFusionAudio] = "1", stream.URL, audio
+	}
 	ch.EnsureKey()
 	return ch
 }
@@ -3962,6 +3976,9 @@ func browserSnifferFilterOptions(tr func(string) string) []browserSnifferFilterO
 func browserStreamDisplayRank(s browser.SniffedStream) int {
 	switch s.Kind {
 	case browser.StreamPrimary:
+		if s.AudioURL != "" {
+			return 4
+		}
 		switch strings.ToLower(strings.TrimSpace(s.Format)) {
 		case "hls", "dash":
 			return 4
@@ -4180,9 +4197,21 @@ func (a *app) renderBrowserStreamCard(c *ui.Context, tab *browserTab, idx int, c
 	layout.Block(c.Key(card.key), layout.BlockProps{
 		Variant: layout.BlockOutlined,
 	}).FillWidth().Padding(10, 12).Gap(6).Radius(tk.BorderRadius).Border(1, tk.BorderSecondary).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
 			lobeTag(c, format, card.color, display.TagFilled)
 			lobeTag(c, kindLabel, kindColor, display.TagBorderless)
+			if stream.MediaMode == "vod" {
+				label := tr("点播")
+				if stream.DurationSec > 0 {
+					label += " · " + formatMediaDuration(time.Duration(stream.DurationSec*float64(time.Second)))
+				}
+				lobeTag(c, label, card.color, display.TagBorderless)
+			} else if stream.MediaMode == "live" {
+				lobeTag(c, tr("直播"), card.color, display.TagBorderless)
+			}
+			if stream.Quality != "" {
+				lobeTag(c, stream.Quality, card.color, display.TagBorderless)
+			}
 			ui.Text(c, card.time).FontSize(10).TextColor(tk.TextTertiary).
 				Grow(1).SingleLine()
 		})

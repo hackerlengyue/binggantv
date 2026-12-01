@@ -2,6 +2,7 @@ package i18n
 
 // dictAr holds Arabic translations for the core APTV UI.
 var dictAr = map[string]string{
+	"点播":      "حسب الطلب",
 	"频道":      "القنوات",
 	"收藏":      "المفضلة",
 	"配置":      "التكوينات",

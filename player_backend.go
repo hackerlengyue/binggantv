@@ -54,8 +54,7 @@ type nativePlayerSurface interface {
 }
 
 // nativeChromeHider is optionally implemented by macOS surfaces to fade out the
-// native window traffic-light buttons and idle cursor alongside the player HUD
-// (matching IINA / APTV fullscreen and windowed cinema feel).
+// native window traffic-light buttons alongside the player HUD.
 type nativeChromeHider interface {
 	SetChromeHidden(hidden bool)
 }

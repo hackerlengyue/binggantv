@@ -63,6 +63,7 @@ type playbackSeek struct {
 }
 
 const playerControlsIdleTimeout = 3 * time.Second
+const playerControlsExitDelay = 250 * time.Millisecond
 
 const (
 	relayLiveStallTimeout    = 10 * time.Second
@@ -116,25 +117,24 @@ type playerExtraState struct {
 	catchupEndedHandled        bool
 	catchupEndedReqID          uint64
 	catchupEndedVP             *ui.VideoPlayer
-	lastInteraction            time.Time
-	lastPointerValid           bool
+	chrome                     playerChromeState
 	lastPointerWasInside       bool
-	lastPointerX               float32
-	lastPointerY               float32
+	lastPointerOver            bool
+	lastPointerX, lastPointerY float32
+	keyWasDown                 bool
+	shortExitTimeout           bool
+	volumeDragging             bool
 	controlsHovered            bool
-	renderedControlsAutoHidden bool
+	hoverEligible              bool
 
 	// Phase 3 polish: smooth 180 ms HUD/dock fade and the transient gesture OSD
 	// shared by wheel volume, mute, speed and audio-delay changes.
 	controlsFade  playerControlsFadeState
 	gestureOSD    playerGestureOSD
 	wheelVolAccum playerWheelVolumeAccumulator
-	// openMenuActive records that a player menu is open this frame, so gestures
-	// do not fight the pointer while a popover owns it. playerView consumes it
-	// at the top of the next frame into menuOpenThisFrame, which keeps the
-	// auto-hide countdown from starting under the open menu.
-	openMenuActive    bool
-	menuOpenThisFrame bool
+	// A drawn menu builds on each pass until it is dismissed.
+	openMenuActive bool
+	relayChrome    relayWindowChrome
 
 	nativePictureRetained bool // Paused picture held while a replacement load starts.
 	nativeHLSProbe        *nativeHLSProbe
@@ -322,47 +322,72 @@ func (a *app) clearPlayerExtra() {
 	playerExtraMu.Unlock()
 }
 
+// On macOS the relay video has no ApplePlayerView attached to the window.
+type relayWindowChrome struct {
+	window     *mygo.Window
+	opacity    float32
+	fullscreen bool
+}
+
+var applyRelayWindowChrome func(*mygo.Window, float32) bool
+
+func (s *relayWindowChrome) sync(window *mygo.Window, opacity float32, fullscreen bool) {
+	target := relayWindowChrome{window: window, opacity: opacity, fullscreen: fullscreen}
+	if *s == target {
+		return
+	}
+	if window != nil && (window.IsDestroyed() || !applyRelayWindowChrome(window, opacity)) {
+		return
+	}
+	*s = target
+}
+
+// The UI clock owns the deadline. Input handlers may run between frames, so
+// they signal activity and the next build timestamps it on that same clock.
+type playerChromeState struct {
+	deadline    time.Time
+	interaction bool
+	hidden      bool
+	reqID       uint64
+	fullscreen  bool
+	native      bool
+}
+
+type playerChromeInput struct {
+	ready, held, hovered, manual, outside bool
+}
+
+// update returns the time to the next visibility transition. A zero deadline
+// means that auto-hide is suspended; releasing the last hold starts a full timeout.
+func (s *playerChromeState) update(now time.Time, input playerChromeInput) time.Duration {
+	interacted := s.interaction
+	s.interaction = false
+	switch {
+	case !input.ready || input.held:
+		s.deadline = time.Time{}
+		s.hidden = false
+	case input.manual:
+		s.deadline = time.Time{}
+		s.hidden = true
+	case input.hovered:
+		s.deadline = time.Time{}
+		s.hidden = false
+	default:
+		if s.deadline.IsZero() || interacted {
+			s.deadline = now.Add(playerControlsIdleTimeout)
+		}
+		if exit := now.Add(playerControlsExitDelay); input.outside && exit.Before(s.deadline) {
+			s.deadline = exit
+		}
+		remaining := s.deadline.Sub(now)
+		s.hidden = remaining <= 0
+		return max(remaining, 0)
+	}
+	return 0
+}
+
 func (a *app) notePlayerInteraction() {
-	ex := a.playerExtra()
-	ex.lastInteraction = time.Now()
-}
-
-// setPlayerLastInteractionForTest sets the per-app interaction timestamp in tests
-// so unit tests can simulate idle aging >= 3s deterministically without sleeping.
-func (a *app) setPlayerLastInteractionForTest(t time.Time) {
-	ex := a.playerExtra()
-	ex.lastInteraction = t
-}
-
-func (a *app) playerControlsAutoHidden() bool {
-	// The volume capsule (and the FusionSync calibration card) count as active
-	// interaction surfaces: auto-hiding the dock under the pointer would yank
-	// the control the user is aiming at out of the window (APTV Ch. 7.8).
-	// An open player menu and the subtitle-position adjustment mode keep the
-	// chrome up for the same reason. Mini mode deliberately does NOT opt out:
-	// its chrome auto-hides like any other window's once the user goes idle.
-	if !a.player.playing || a.player.loadErr != "" || a.player.drawerOpen || a.player.dlnaModalOpen ||
-		a.player.volumePopoverOpen {
-		return false
-	}
-	ex := a.playerExtra()
-	if ex.fusionCalOpen || ex.openMenuActive || ex.menuOpenThisFrame || ex.subAdjustMode {
-		return false
-	}
-	if ex.controlsHovered {
-		return false
-	}
-	if ex.lastInteraction.IsZero() {
-		return false
-	}
-	return time.Since(ex.lastInteraction) >= playerControlsIdleTimeout
-}
-
-func (a *app) playerControlsHidden() bool {
-	if !a.player.playing || a.player.loadErr != "" || a.player.drawerOpen || a.player.dlnaModalOpen {
-		return false
-	}
-	return a.player.controlsHidden || a.playerControlsAutoHidden()
+	a.playerExtra().chrome.interaction = true
 }
 
 // nativePlaybackEngineName names the built-in native playback backend shown in
@@ -1496,6 +1521,9 @@ func (a *app) isCurrentMediaFinite(dur time.Duration) bool {
 	if a.player.isLocalFile || a.player.lookback != nil {
 		return true
 	}
+	if ch := a.activeRouteChannel(); ch != nil && ch.IsMediaVOD() {
+		return true
+	}
 	if a.nativeHLSHidesDuration() {
 		return false
 	}
@@ -2409,6 +2437,10 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool) {
 	}
 	if restarting && restartDur > 0 {
 		a.player.knownDuration = restartDur
+	} else if a.player.lookback == nil && activeCh != nil {
+		if vodDur := activeCh.MediaDuration(); vodDur > 0 {
+			a.player.knownDuration = vodDur
+		}
 	}
 	if preserveCues {
 		a.player.subCues = cues
@@ -2521,9 +2553,6 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool) {
 		// latency captures before opening a live stream (e.g. 4K udpxy).
 		a.previewMgr.CancelAll()
 	}
-	if a.player.playing {
-		a.notePlayerInteraction()
-	}
 
 	var lookupProgressID string
 	recordProgress := !a.player.isDLNAReceived && !a.player.skipPlaybackProgress && a.settings.recordPlaybackProgress && a.store != nil
@@ -2551,6 +2580,8 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool) {
 	trHint := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.player.lookback != nil {
 		a.player.statusHint = trHint("正在加载回看：") + a.player.lookback.ProgramTitle
+	} else if activeCh != nil && activeCh.IsMediaVOD() {
+		a.player.statusHint = trHint("正在连接...")
 	} else {
 		a.player.statusHint = trHint("正在连接直播流...")
 	}
@@ -2579,7 +2610,10 @@ func (a *app) loadPlayerPlaybackAttempt(restarting, alreadyDetached bool) {
 	}
 	// LookBackSession.IsFinite is the single authority on bounded catchup windows:
 	// malformed windows (start == stop) and live-following sessions stay rolling.
-	isFinite := isFile || a.player.lookback.IsFinite(time.Now())
+	// Explicit browser-sniffed VOD channels also start as finite seekable media so
+	// both native playback (skipping live-HLS probing) and FFmpeg relay keep seeking.
+	isVOD := a.player.lookback == nil && activeCh != nil && activeCh.IsMediaVOD()
+	isFinite := isFile || isVOD || a.player.lookback.IsFinite(time.Now())
 	hwDecode := a.settings.hardwareDecode
 	rtspTCP := a.settings.rtspOverTCP
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
@@ -3164,7 +3198,7 @@ func nativeHLSProbeCandidate(rawURL string) bool {
 		return false
 	}
 	switch strings.ToLower(filepath.Ext(u.Path)) {
-	case ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav", ".ts", ".flv":
+	case ".mp4", ".m4v", ".m4s", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav", ".ts", ".flv":
 		return false
 	default:
 		return true
@@ -3409,7 +3443,6 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	surf.SetMuted(a.player.muted)
 	surf.SetRate(rate)
 	if a.player.playing {
-		a.notePlayerInteraction()
 		surf.Play()
 	} else {
 		surf.Pause()
@@ -3612,7 +3645,6 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 	case "playing":
 		if !a.player.playing && prev.State == "paused" {
 			a.player.playing = true
-			a.notePlayerInteraction()
 			a.claimMainPlayerAudio()
 			if a.captionCaptureFollowsTransport() {
 				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
@@ -3852,9 +3884,6 @@ func (a *app) attachVideoPlayer(
 		fe.SetOffsetMs(a.player.audioOffsetM)
 		fe.SetHomePodMode(a.settings.homePodMode)
 		a.player.fusionEngine = fe
-	}
-	if a.player.playing {
-		a.notePlayerInteraction()
 	}
 	if audioVP != nil && a.player.playing {
 		// APTV Ch. 7.4: a split-audio fusion channel starts both paths together.
@@ -8087,6 +8116,35 @@ func playerBarHeight(bar ui.TitleBar, fullScreen bool) float32 {
 	return resolvedTitleBarHeight(bar)
 }
 
+// The hidden-titlebar API fixes native button visibility at window creation.
+// On Windows and Linux the player draws the desktop's button layout inside
+// the fading titlebar, including the Windows snap-layout hit target.
+func playerCaptionButtons(c *ui.Context, buttons []string, win *mygo.Window, tr func(string) string) {
+	for _, button := range buttons {
+		var label string
+		var icon *ui.SVG
+		var action func()
+		switch button {
+		case "minimize":
+			label, icon, action = tr("最小化"), lucide.Minus(), win.Minimize
+		case "maximize":
+			label, icon, action = tr("最大化"), lucide.Square(), win.ToggleMaximize
+			if win.IsMaximized() {
+				label, icon = tr("还原窗口"), lucide.Copy()
+			}
+		case "close":
+			label, icon, action = tr("关闭窗口"), lucide.X(), win.Close
+		default:
+			continue
+		}
+		b := aptvGlassIcon(c.Key("pw-caption-"+button), icon, label, "", label, false)
+		if button == "maximize" {
+			b.MaximizeButton()
+		}
+		b.OnClick(action)
+	}
+}
+
 // observeRelayLivePosition reports a stall once the playhead has stopped
 // advancing for the timeout. Only sustained forward samples replenish retries.
 func (ex *playerExtraState) observeRelayLivePosition(now time.Time, reqID uint64, pos time.Duration) bool {
@@ -8122,13 +8180,11 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	ex := a.playerExtra()
-	// Consume the previous frame's menu evidence: a menu builder ran, so the
-	// chrome must stay up and the idle countdown must not expire beneath it.
-	ex.menuOpenThisFrame = ex.openMenuActive
+	// Draw player menus in the window so dismissal (including Escape) has
+	// a build lifecycle, even on platforms with asynchronous native menus.
+	c.SetMenuPresentation(ui.PopoverMenus)
+	menuWasOpen := ex.openMenuActive
 	ex.openMenuActive = false
-	if ex.menuOpenThisFrame {
-		a.notePlayerInteraction()
-	}
 	if ex.volumePersistDirty {
 		if time.Since(ex.volumePersistAt) >= playerVolumePersistDelay {
 			ex.volumePersistDirty = false
@@ -8140,23 +8196,29 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	}
 	rootEl := c.Root()
 	rootEl.Direction(lobeLangDirection(a.settings.language)).Background(tk.BgContainer)
-	pointerInside := false
-	if px, py, over := rootEl.PointerPosition(); over {
-		pointerInside = true
-		if !ex.lastPointerValid || px != ex.lastPointerX || py != ex.lastPointerY {
-			ex.lastPointerValid = true
-			ex.lastPointerX = px
-			ex.lastPointerY = py
-			a.notePlayerInteraction()
-		}
-	} else {
-		ex.lastPointerValid = false
-	}
+	px, py, over := rootEl.PointerPosition()
+	active := c.WindowActive()
+	pointerInside := over && active
 	pointerWasInside := ex.lastPointerWasInside
+	pointerMoved := pointerInside && (!ex.lastPointerOver || px != ex.lastPointerX || py != ex.lastPointerY)
+	ex.lastPointerOver = over
 	ex.lastPointerWasInside = pointerInside
-	if slices.ContainsFunc(c.KeysDown(), func(k ui.Key) bool { return k != ui.KeyH }) {
+	ex.lastPointerX, ex.lastPointerY = px, py
+	if pointerInside {
+		ex.shortExitTimeout = false
+	} else {
+		ex.shortExitTimeout = ex.shortExitTimeout || pointerWasInside
+		ex.controlsHovered = false
+		if !ex.volumeDragging && (pointerWasInside || !active) {
+			a.player.volumePopoverOpen = false
+		}
+	}
+	keyDown := active && slices.ContainsFunc(c.KeysDown(), func(k ui.Key) bool { return k != ui.KeyH })
+	if pointerMoved || keyDown && !ex.keyWasDown {
+		ex.shortExitTimeout = false
 		a.notePlayerInteraction()
 	}
+	ex.keyWasDown = keyDown
 
 	if !a.player.drawerOpen || a.player.drawerTab != 3 {
 		ex.filterFocused = false
@@ -8268,9 +8330,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		if adjustingSubtitle() || blockPlayerHotkeys() {
 			return
 		}
-		if a.player.controlsHidden || ex.renderedControlsAutoHidden || a.playerControlsAutoHidden() {
+		if a.player.controlsHidden || ex.chrome.hidden {
 			a.player.controlsHidden = false
-			ex.renderedControlsAutoHidden = false
+			ex.chrome.hidden = false
 			a.notePlayerInteraction()
 		} else {
 			a.player.controlsHidden = true
@@ -8641,25 +8703,27 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	var hudShownW float32
 	ui.Box(c.Key("player-root")).Fill().Clip().Background(ui.Hex("#000000")).ObserveInput(func(ev ui.InputEvent) {
 		switch ev.Kind {
-		case ui.InputKeyDown, ui.InputKeyUp:
+		case ui.InputKeyDown, ui.InputKeyUp, ui.InputText, ui.InputCommand:
 			if ev.Key == ui.KeyH {
 				return
 			}
+			ex.shortExitTimeout = false
 			a.notePlayerInteraction()
-		case ui.InputText, ui.InputCommand,
-			ui.InputPointerDown, ui.InputPointerUp, ui.InputScroll:
-			a.notePlayerInteraction()
+		case ui.InputPointerDown, ui.InputPointerUp:
+			if !ev.Canceled {
+				a.notePlayerInteraction()
+			}
 		}
 	}).HandleInput(func(ev ui.InputEvent) bool {
 		// Phase 3 wheel volume: scrolling over the picture nudges the volume in
 		// 5% steps and shows the transient OSD. ObserveInput never sees scroll
 		// (MyGo delivers it only to HandleInput), so the root takes it here and
 		// leaves every other event to the regular pipeline.
-		if ev.Kind != ui.InputScroll {
+		if ev.Kind != ui.InputScroll || ev.Momentum {
 			return false
 		}
 		a.notePlayerInteraction()
-		if ev.Momentum || !a.player.sessionActive || ex.fusionCalOpen || ex.subAdjustMode {
+		if !a.player.sessionActive || ex.fusionCalOpen || ex.subAdjustMode {
 			return false
 		}
 		if a.player.miniMode || a.player.drawerOpen || a.player.dlnaModalOpen || a.player.loadErr != "" {
@@ -8679,7 +8743,34 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		return true
 	}).Children(func() {
 		// Full-bleed cinema-black GPU Video Canvas filling edge-to-edge under a completely transparent floating titlebar.
-		hideChrome := a.playerControlsHidden()
+		ready := a.player.playing && !a.player.loading && a.player.loadErr == "" &&
+			a.activePlayerReady() && a.activePlayerPlaying() && !a.activePlayerBuffering() && !ex.fusionSyncHoldActive
+		newPresentation := ex.chrome.reqID != a.player.loadReqID || ex.chrome.fullscreen != a.player.fullScreen || ex.chrome.native != a.hasNativePlayer()
+		if newPresentation {
+			ex.chrome.reqID, ex.chrome.fullscreen, ex.chrome.native = a.player.loadReqID, a.player.fullScreen, a.hasNativePlayer()
+			ex.chrome.deadline = time.Time{}
+			ex.shortExitTimeout = false
+			ex.controlsHovered = false
+		}
+		if !pointerInside || !ready || newPresentation {
+			ex.hoverEligible = false
+		} else if pointerMoved {
+			ex.hoverEligible = true
+		}
+		holdsChrome := func(menu, draggingVolume bool) bool {
+			return a.player.drawerOpen || a.player.dlnaModalOpen || a.player.volumePopoverOpen ||
+				ex.fusionCalOpen || ex.subAdjustMode || menu || ex.seekDragging || draggingVolume
+		}
+		held := holdsChrome(menuWasOpen, ex.volumeDragging)
+		input := playerChromeInput{ready: ready, held: held, hovered: ex.controlsHovered,
+			manual: a.player.controlsHidden, outside: ex.shortExitTimeout}
+		if remaining := ex.chrome.update(c.Now(), input); remaining > 0 {
+			c.After(remaining)
+		}
+		hideChrome := ex.chrome.hidden
+		if hideChrome {
+			ex.hoverEligible = false
+		}
 		canvasEl := ui.Box(c.Key("pw-canvas")).Fill().Clip().Background(ui.Hex("#000000"))
 		if hideChrome {
 			// With the chrome gone the pointer over the picture is a viewing
@@ -8691,11 +8782,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		// right-click, including 在分屏中打开 and copy-stream-URL.
 		canvasEl.ContextMenu(func(m *ui.Menu) { a.buildPlayerCanvasMenu(c, m) })
 		canvasClicked := canvasEl.Clicked()
-		if canvasEl.Pressed() || canvasClicked {
+		if canvasClicked {
 			a.notePlayerInteraction()
 			a.player.volumePopoverOpen = false
-		}
-		if canvasClicked {
 			a.player.controlsHidden = false
 			if a.player.drawerOpen {
 				drawerW, drawerRight := playerDrawerGeometry(c, bar)
@@ -8716,24 +8805,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.togglePlayerFullScreen()
 		}
 		canvasEl.Children(func() {
-			// Evaluate auto-hide state before any chrome paints: the picture, the
-			// top scrim, the buffering capsule, the HUD, the dock and the top bar
-			// fade as one surface.
-			autoHidden := a.playerControlsAutoHidden()
-			ex.renderedControlsAutoHidden = autoHidden
-			if !autoHidden && !ex.controlsHovered && !ex.lastInteraction.IsZero() && a.player.playing && a.player.loadErr == "" &&
-				!a.player.drawerOpen && !a.player.dlnaModalOpen {
-				if rem := playerControlsIdleTimeout - time.Since(ex.lastInteraction); rem > 0 {
-					c.After(rem + 50*time.Millisecond)
-				}
-			}
-			// Phase 3: the HUD, dock and top bar fade over 180 ms instead of
-			// cutting. It runs only for a live UI with a picture attached; a
-			// headless render (tests, no window) snaps to the target so the very
-			// first hidden frame already omits the controls.
+			// Use the same frame clock for the idle deadline and the fade.
 			fade := float32(1)
 			paintControls := !hideChrome
-			if a.isLiveUI() && (a.player.video != nil || a.player.nativeSurf != nil) {
+			if a.activePlayerAttached() {
 				var animating bool
 				fade, animating = ex.controlsFade.Opacity(c.Now(), hideChrome)
 				if animating {
@@ -8743,16 +8818,15 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			} else {
 				ex.controlsFade = playerControlsFadeState{}
 			}
-			// A warm native surface kept across channel switches still owns hidden
-			// chrome; tell it to hide so no stale titlebar or native controls linger.
-			chromeSurf := a.activeNativeSurface()
-			if chromeSurf == nil {
-				chromeSurf = a.player.nativeSurf
+			pictureSurface := a.activeNativeSurface()
+			if pictureSurface == nil && ex.nativePictureRetained {
+				pictureSurface = a.player.nativeSurf
 			}
-			if chromeSurf != nil {
-				if ch, ok := chromeSurf.(nativeChromeHider); ok {
-					ch.SetChromeHidden(hideChrome && a.player.playing && a.player.loadErr == "" && !a.player.drawerOpen && !a.player.miniMode)
-				}
+			if ch, ok := pictureSurface.(nativeChromeHider); ok {
+				ex.relayChrome = relayWindowChrome{}
+				ch.SetChromeHidden(hideChrome)
+			} else if applyRelayWindowChrome != nil {
+				ex.relayChrome.sync(a.currentPlayerWindow(), fade, a.player.fullScreen)
 			}
 			// Shared centered cinema buffering indicator (used during initial
 			// connection, first-frame decode, and mid-playback rebuffering so there
@@ -8779,10 +8853,6 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 							TextColor(ui.RGBA(255, 255, 255, 0.44)).TextAlign(ui.Center).SingleLine()
 					}
 				})
-			}
-			pictureSurface := a.activeNativeSurface()
-			if pictureSurface == nil && ex.nativePictureRetained {
-				pictureSurface = a.player.nativeSurf
 			}
 			hasPicture := (vp != nil || pictureSurface != nil) && a.player.loadErr == ""
 			if hasPicture {
@@ -9306,14 +9376,23 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								FontSize(12.5).FontWeight(500).Font("monospace").TextColor(ui.Hex("#FFFFFF")).Shrink(0).SingleLine()
 						} else {
 							localPlay := a.player.isLocalFile
+							vodPlay := false
+							if !localPlay && a.player.lookback == nil {
+								if routeCh := a.activeRouteChannel(); routeCh != nil && routeCh.IsMediaVOD() {
+									vodPlay = true
+								}
+							}
+							nonLive := localPlay || vodPlay
 							badgeLbl := tr("直播")
 							if a.player.lookback != nil {
 								badgeLbl = tr("回看")
 							} else if localPlay {
 								badgeLbl = tr("本地播放")
+							} else if vodPlay {
+								badgeLbl = tr("点播")
 							}
 							ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
-								if !localPlay {
+								if !nonLive {
 									ui.Box(c).Size(7, 7).Radius(3.5).Background(aptvCoral)
 								}
 								ui.Text(c, badgeLbl).FontSize(12.5).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
@@ -9323,7 +9402,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 							// whenever EPG data arrives; Now/Next programme progress lives in the
 							// top-right channel info HUD card.
 							renderDockChannelStep()
-							if !localPlay {
+							if !nonLive {
 								// Whisper-thin live progress rail bridges the transport icons
 								// and LIVE tag so the center pill never reads as an empty slab.
 								ui.Box(c).Grow(1).MinWidth(16).Height(2).Radius(1).
@@ -9342,7 +9421,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 							} else {
 								ui.Spacer(c)
 							}
-							if !localPlay {
+							if !nonLive {
 								ui.Box(c).Padding(2, 7).Radius(999).Shrink(0).
 									Background(ui.RGBA(255, 255, 255, 0.09)).
 									Border(1, ui.RGBA(255, 255, 255, 0.10)).Children(func() {
@@ -9367,7 +9446,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								volIcon = lucide.Volume1()
 							}
 							volBtn := aptvGlassIcon(c.Key("pw-mute"), volIcon, tr("静音"), tr("音量"), tr("音量"), a.player.muted)
-							if volBtn.Hovered() {
+							if pointerInside && volBtn.Hovered() && (pointerMoved || ex.hoverEligible || a.player.volumePopoverOpen) {
 								volBtnHovered = true
 								if !a.player.miniMode {
 									a.player.volumePopoverOpen = true
@@ -9393,9 +9472,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									dockHovered = true
 								}
 								subBtn.Menu(func(m *ui.Menu) {
-									a.notePlayerInteraction()
 									a.player.volumePopoverOpen = false
-									a.playerExtra().openMenuActive = true
+									ex.openMenuActive = true
 									if m.Item(tr("关闭字幕")).Checked(a.player.subtitleMode == 0).Chosen() {
 										a.player.subtitleMode = 0
 										applyLiveSubtitleTrack(a.activeNativeSurface(), subtitleTrackOffID)
@@ -9512,9 +9590,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 										dockHovered = true
 									}
 									enhBtn.Menu(func(m *ui.Menu) {
-										a.notePlayerInteraction()
 										a.player.volumePopoverOpen = false
-										a.playerExtra().openMenuActive = true
+										ex.openMenuActive = true
 										// Probe capability up front: unsupported filters are disabled
 										// directly in the menu instead of letting the user check them
 										// and then rejecting them with a post-click error toast.
@@ -9577,9 +9654,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								dockHovered = true
 							}
 							gearBtn.Menu(func(m *ui.Menu) {
-								a.notePlayerInteraction()
 								a.player.volumePopoverOpen = false
-								a.playerExtra().openMenuActive = true
+								ex.openMenuActive = true
 								aspectLabel := playerAspectLabel(a.settings.language, aspectLabels[min(max(a.player.aspectIdx, 0), len(aspectLabels)-1)])
 								m.Submenu(tr("画面显示")+"："+aspectLabel, func(sm *ui.Menu) {
 									for i, lbl := range aspectLabels {
@@ -9679,7 +9755,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								if m.Item(tr("迷你小窗 / 画中画")).Checked(a.player.miniMode || a.player.nativeSnap.PiPActive).Chosen() {
 									a.togglePlayerPiP()
 								}
-								hudHidden := a.player.controlsHidden || ex.renderedControlsAutoHidden || a.playerControlsAutoHidden()
+								hudHidden := a.player.controlsHidden || ex.chrome.hidden
 								hudLbl := tr("隐藏控制栏 (H)")
 								if hudHidden {
 									hudLbl = tr("显示控制栏 (H)")
@@ -9687,7 +9763,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								if m.Item(hudLbl).Chosen() {
 									if hudHidden {
 										a.player.controlsHidden = false
-										ex.renderedControlsAutoHidden = false
+										ex.chrome.hidden = false
 										a.notePlayerInteraction()
 									} else {
 										a.player.controlsHidden = true
@@ -9708,10 +9784,19 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			// Completely transparent floating top titlebar over the full-bleed video canvas.
 			topBarEl := ui.Row(c.Key("pw-top-bar")).Absolute().Top(0).Left(0).Right(0).Height(max(barH, float32(30))).
 				AlignItems(ui.Center).Padding(2, bar.Right+14, 0, max(bar.Left+12, 16)).Gap(8).DragWindow()
-			topBarHovered = topBarEl.Hovered()
+			topBarHovered = paintControls && topBarEl.Hovered()
 			if paintControls || a.player.loadErr != "" || a.player.drawerOpen {
 				topBarEl.Opacity(fade)
 				topBarEl.Children(func() {
+					var buttons mygo.WindowButtons
+					var win *mygo.Window
+					if (runtime.GOOS == "windows" || runtime.GOOS == "linux") && !a.player.fullScreen && mygo.App.IsReady() {
+						win = a.currentPlayerWindow()
+						if win != nil {
+							buttons = mygo.Theme.WindowButtons()
+						}
+					}
+					playerCaptionButtons(c, buttons.Start, win, tr)
 					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Text(c, chName).FontSize(13.5).FontWeight(600).
 							TextColor(ui.Hex("#FFFFFF")).
@@ -9755,8 +9840,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									// macOS keeps both routes: the system AirPlay picker and
 									// the app's DLNA casting, from one cast button.
 									castEl.Menu(func(m *ui.Menu) {
-										a.notePlayerInteraction()
-										a.playerExtra().openMenuActive = true
+										ex.openMenuActive = true
 										if m.Item(tr("AirPlay 投屏")).Chosen() {
 											a.player.volumePopoverOpen = false
 											if !triggerPlayerAirPlayOrDLNA(airPlaySurf, a.currentPlayerWindow(), a.player.nativeAirPlayRect, nil) {
@@ -9803,6 +9887,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 						toolbarEl.Height(26).Radius(13).Padding(0, 4).Gap(1).Clip().KeepFocus().
 							Background(aptvCinemaGlassFill).Border(1, aptvCinemaGlassBorder)
 					})
+					playerCaptionButtons(c, buttons.End, win, tr)
 				})
 			}
 
@@ -9863,22 +9948,18 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			// suppress dismissal. A capsule opened programmatically while the
 			// pointer has never entered stays for its owner to close.
 			if a.player.volumePopoverOpen && !volBtnHovered && !volPopHovered && !volDragging &&
-				(pointerInside || pointerWasInside) {
+				(pointerInside || pointerWasInside || ex.shortExitTimeout) {
 				a.player.volumePopoverOpen = false
 			}
-			nowControlsHovered := topBarHovered || dockHovered || hudHovered
-			if nowControlsHovered && !ex.controlsHovered {
-				a.notePlayerInteraction()
+			// A control appearing underneath a stationary pointer (for example
+			// the channel HUD after first frame) is not a user hover gesture.
+			nowHovered := pointerInside && ready && (ex.hoverEligible || volDragging || ex.seekDragging) &&
+				(topBarHovered || dockHovered || hudHovered)
+			if nowHovered != ex.controlsHovered || held != holdsChrome(ex.openMenuActive, volDragging) {
+				ex.controlsHovered = nowHovered
+				c.After(0)
 			}
-			if ex.controlsHovered && !nowControlsHovered {
-				// Pointer left the controls chrome: re-arm the 3s auto-hide countdown.
-				a.notePlayerInteraction()
-				if a.player.playing && a.player.loadErr == "" &&
-					!a.player.drawerOpen && !a.player.dlnaModalOpen {
-					c.After(playerControlsIdleTimeout + 50*time.Millisecond)
-				}
-			}
-			ex.controlsHovered = nowControlsHovered
+			ex.volumeDragging = volDragging
 			// Non-blocking floating companion panel inside pw-canvas (below transparent top bar, above bottom controls).
 			if a.player.drawerOpen {
 				// A drawer and the volume capsule never share the screen.
@@ -10455,7 +10536,7 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 	}
 
 	winW, winH := c.Size()
-	controlsVisible := !a.playerControlsHidden()
+	controlsVisible := !ex.chrome.hidden
 	if len(paintControls) > 0 {
 		controlsVisible = paintControls[0]
 	}
@@ -11853,10 +11934,10 @@ func (a *app) playerChannelListVisible() []int {
 // (APTV Ch. 7.6). Every entry mirrors an existing control, so a mouse-only
 // session never needs the bottom dock.
 func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
+	ex := a.playerExtra()
 	tr := i18n.Translator(a.settings.language)
-	a.notePlayerInteraction()
 	a.player.volumePopoverOpen = false
-	a.playerExtra().openMenuActive = true
+	ex.openMenuActive = true
 
 	ts := a.playerTransportState(tr)
 	if m.Item(ts.label).Checked(ts.action == playerTransportPlayPause && a.player.playing).Chosen() {

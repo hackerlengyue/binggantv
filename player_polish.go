@@ -73,9 +73,9 @@ func polishEaseOutCubic(t float32) float32 {
 // between fully visible (1) and fully hidden (0).
 //
 // Embed it in playerExtraState and call Opacity once per frame with the frame's
-// timestamp and a.playerControlsHidden():
+// timestamp and the chrome state's visibility target:
 //
-//	opacity, animating := &ex.controlsFade.Opacity(c.Now(), hideControls)
+//	opacity, animating := ex.controlsFade.Opacity(c.Now(), hideControls)
 //	if animating {
 //	    c.After(playerPolishFrameInterval)
 //	}

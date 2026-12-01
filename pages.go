@@ -3435,22 +3435,14 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 
 	if len(a.configs) == 0 {
 		a.renderEmptyCentered(c, func() {
-			ui.Text(c, tr("请点击右上角添加按钮添加配置")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
-			ui.Row(c).AlignItems(ui.Center).Gap(8).Margin(4, 0, 0, 0).Children(func() {
-				if action.Button(c.Key("cfg-empty-add-config"), tr("添加配置"), action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).Clicked() {
-					a.openAddConfigModal(0)
-				}
-				if action.Button(c.Key("cfg-sync-tutorial"), tr("查看配置同步教程"), action.ButtonProps{
-					Variant: action.Text,
-					Size:    theme.Small,
-				}).TextColor(tk.Info).Clicked() {
-					a.guideModalTitle = tr("配置导入与同步教程")
-					a.guideModalOpen = true
-				}
-			})
+			ui.Text(c, tr("请点击右上角添加按钮添加配置")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading).TextAlign(ui.Center)
+			if action.Button(c.Key("cfg-sync-tutorial"), tr("查看配置同步教程"), action.ButtonProps{
+				Variant: action.Text,
+				Size:    theme.Small,
+			}).TextColor(tk.Info).Clicked() {
+				a.guideModalTitle = tr("配置导入与同步教程")
+				a.guideModalOpen = true
+			}
 		})
 		return
 	}

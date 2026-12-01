@@ -1927,16 +1927,18 @@ func (m *windowManager) closePlayerCompanionWindows() {
 
 func playerWindowOptions(title string, content mygo.Content) mygo.WindowOptions {
 	return mygo.WindowOptions{
-		Title:           title,
-		Width:           playerWindowWidth,
-		Height:          playerWindowHeight,
-		MinWidth:        playerWindowMinWidth,
-		MinHeight:       playerWindowMinHeight,
-		StateKey:        "player-window",
-		TitleBarStyle:   mygo.TitleBarHidden,
-		TitleBarHeight:  platformTitleBarHeight(),
-		BackgroundColor: "#000000",
-		Content:         content,
+		Title:             title,
+		Width:             playerWindowWidth,
+		Height:            playerWindowHeight,
+		MinWidth:          playerWindowMinWidth,
+		MinHeight:         playerWindowMinHeight,
+		StateKey:          "player-window",
+		HideWindowButtons: runtime.GOOS == "windows" || runtime.GOOS == "linux",
+		AutoHideMenuBar:   true,
+		TitleBarStyle:     mygo.TitleBarHidden,
+		TitleBarHeight:    platformTitleBarHeight(),
+		BackgroundColor:   "#000000",
+		Content:           content,
 	}
 }
 

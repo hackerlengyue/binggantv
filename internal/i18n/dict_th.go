@@ -2,6 +2,7 @@ package i18n
 
 // dictTh holds Thai translations for the core APTV UI.
 var dictTh = map[string]string{
+	"点播":      "วิดีโอตามสั่ง",
 	"频道":      "ช่อง",
 	"收藏":      "รายการโปรด",
 	"配置":      "คอนฟิก",

@@ -41,16 +41,21 @@ const (
 // SniffedStream is one media stream discovered while browsing, together with the request
 // context needed to play it back (many CDNs require the page as Referer or a specific UA).
 type SniffedStream struct {
-	URL        string     `json:"url"`
-	Referer    string     `json:"referer,omitempty"`
-	UserAgent  string     `json:"userAgent,omitempty"`
-	PageTitle  string     `json:"pageTitle,omitempty"`
-	Format     string     `json:"format"`
-	Kind       StreamKind `json:"kind"`
-	DetectedAt time.Time  `json:"detectedAt"`
-	frame      string
-	frameEpoch uint64
-	hint       bool
+	MediaMode   string     `json:"mediaMode,omitempty"`
+	DurationSec float64    `json:"durationSec,omitempty"`
+	AudioURL    string     `json:"audioURL,omitempty"`
+	Quality     string     `json:"quality,omitempty"`
+	SiteID      string     `json:"siteID,omitempty"`
+	URL         string     `json:"url"`
+	Referer     string     `json:"referer,omitempty"`
+	UserAgent   string     `json:"userAgent,omitempty"`
+	PageTitle   string     `json:"pageTitle,omitempty"`
+	Format      string     `json:"format"`
+	Kind        StreamKind `json:"kind"`
+	DetectedAt  time.Time  `json:"detectedAt"`
+	frame       string
+	frameEpoch  uint64
+	hint        bool
 }
 
 // mediaMIMEFormat maps media response MIME types to the stream format they carry.
@@ -189,11 +194,12 @@ func queryStreamFormat(query string, binary bool) string {
 				}
 			}
 		}
-		if binary {
-			key, _ = url.QueryUnescape(key)
-			switch strings.ToLower(key) {
-			case "format", "type", "mime":
-				hint := strings.ToLower(value)
+		key, _ = url.QueryUnescape(key)
+		key = strings.ToLower(key)
+		if key == "mime_type" || key == "content_type" || key == "format" || binary {
+			switch key {
+			case "format", "type", "mime", "mime_type", "content_type":
+				hint := strings.ReplaceAll(strings.ToLower(value), "video_", "video/")
 				if format := mediaMIMEFormat[hint]; format != "" {
 					return format
 				}
@@ -264,6 +270,9 @@ func NewStreamCollector() *StreamCollector {
 func streamPriority(s SniffedStream) int {
 	switch s.Kind {
 	case StreamPrimary:
+		if s.AudioURL != "" {
+			return 3
+		}
 		switch s.Format {
 		case "hls", "dash":
 			return 3
@@ -386,6 +395,30 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	if incoming.Referer != "" && (before.Referer == "" || topPromotion || frameChange ||
 		newerEpoch || stronger && sameFrame && incoming.frameEpoch >= before.frameEpoch) {
 		existing.Referer = incoming.Referer
+	}
+	if topPromotion || frameChange || newerEpoch {
+		existing.MediaMode, existing.DurationSec = "", 0
+		existing.SiteID, existing.AudioURL, existing.Quality = "", "", ""
+	}
+	if sameFrame || topPromotion || frameChange {
+		if incoming.SiteID != "" {
+			existing.SiteID = incoming.SiteID
+		}
+		if incoming.AudioURL != "" {
+			existing.AudioURL = incoming.AudioURL
+		}
+		if incoming.Quality != "" {
+			existing.Quality = incoming.Quality
+		}
+		if incoming.MediaMode != "" {
+			existing.MediaMode = incoming.MediaMode
+		}
+		if incoming.DurationSec > 0 {
+			existing.DurationSec = incoming.DurationSec
+		}
+		if existing.MediaMode == "live" {
+			existing.DurationSec = 0
+		}
 	}
 	if before.UserAgent == "" {
 		existing.UserAgent = incoming.UserAgent
@@ -556,6 +589,8 @@ func (b *SnifferBridge) PreloadScript() string {
 		return ""
 	}
 	return strings.NewReplacer(
+		"{{SITE_EXTRACTORS}}", siteExtractorsJS,
+		"{{SITE_RULES}}", siteRulesJSON,
 		snifferNonceMarker, rand.Text(),
 		snifferBridgeSecretMarker, b.secret,
 		snifferBridgeKeyMarker, b.PropertyName(),
@@ -686,6 +721,11 @@ func jsStringLiteral(s string) string {
 
 // sniffedItem is one raw entry from the preload's drain response.
 type sniffedItem struct {
+	MediaMode   string  `json:"mediaMode,omitempty"`
+	DurationSec float64 `json:"durationSec,omitempty"`
+	AudioURL    string  `json:"audioURL,omitempty"`
+	Quality     string  `json:"quality,omitempty"`
+
 	URL         string            `json:"url"`
 	Mime        string            `json:"mime"`
 	MimeType    string            `json:"mimeType"`
@@ -1138,6 +1178,18 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 			}
 		}
 		format, kind, ok := ClassifyStreamURL(rawURL, item.mime())
+		rule, mode := siteForPage(itemBase)
+		var siteID string
+		if rule != nil {
+			siteID = rule.ID
+			target, err := url.Parse(rawURL)
+			if err != nil || rule.exclude(target, item.mime()) {
+				continue
+			}
+			if !ok && opaqueResponseType(item.mime()) && rule.directMedia(target) {
+				format, kind, ok = ClassifyStreamURL(rawURL, "video/mp4")
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -1149,17 +1201,47 @@ func (drain SnifferDrain) Streams(pageURL, pageTitle, userAgent string) []Sniffe
 		if hint && kind == StreamPrimary {
 			kind = StreamBackup
 		}
+		audio := SafeAudioURL(pageURL, referer, item.AudioURL)
+		if audio == rawURL {
+			audio = ""
+		}
+		if kind != StreamAd && item.Source == "site.dash" && (siteID == "bilibili" || siteID == "ixigua") {
+			kind = StreamPrimary
+		}
+		duration := item.DurationSec
+		if !(duration > 0 && duration < time.Duration(1<<63-1).Seconds()) {
+			duration = 0
+		}
+		if mode == "" {
+			if item.MediaMode == "live" {
+				mode = "live"
+			} else if duration > 0 || item.MediaMode == "vod" {
+				mode = "vod"
+			}
+		}
+		if mode == "live" {
+			duration = 0
+		}
+		quality := strings.TrimSpace(stripControlBytes(item.Quality))
+		if len(quality) > 64 {
+			quality = ""
+		}
 		stream := SniffedStream{
-			URL:        rawURL,
-			Referer:    mediaReferer(referer),
-			UserAgent:  userAgent,
-			PageTitle:  pageTitle,
-			Format:     format,
-			Kind:       kind,
-			DetectedAt: now,
-			frame:      item.Frame,
-			frameEpoch: item.Epoch,
-			hint:       hint,
+			MediaMode:   mode,
+			DurationSec: duration,
+			SiteID:      siteID,
+			AudioURL:    audio,
+			Quality:     quality,
+			URL:         rawURL,
+			Referer:     mediaReferer(referer),
+			UserAgent:   userAgent,
+			PageTitle:   pageTitle,
+			Format:      format,
+			Kind:        kind,
+			DetectedAt:  now,
+			frame:       item.Frame,
+			frameEpoch:  item.Epoch,
+			hint:        hint,
 		}
 		key := normalizeStreamKey(rawURL)
 		if idx, dup := seen[key]; dup {
@@ -1277,6 +1359,7 @@ const snifferPreloadScript = `(function () {
     var nativeURL = URL;
     var urlProtocol = nativeGetter(nativeURL.prototype, "protocol");
     var urlOrigin = nativeGetter(nativeURL.prototype, "origin");
+    var urlHostname = nativeGetter(nativeURL.prototype, "hostname");
     var urlHref = nativeGetter(nativeURL.prototype, "href");
     var urlPathname = nativeGetter(nativeURL.prototype, "pathname");
     var urlSearch = nativeGetter(nativeURL.prototype, "search");
@@ -1487,9 +1570,9 @@ const snifferPreloadScript = `(function () {
         decoded = stringTrim(decoded);
         var priority = pathPriority(urlPath(decoded));
         if (priority) { return priority; }
-        if (!binary) { continue; }
         var key = stringLower(decodeQueryKey(stringSlice(pair, 0, separator)));
-        if (key === "format" || key === "type" || key === "mime") {
+        if (key === "format" || key === "content_type" || key === "mime_type" || binary && (key === "type" || key === "mime")) {
+          if (decoded === "video_mp4" || decoded === "video_webm") { return 2; }
           var typed = mimePriority(decoded);
           if (typed) { return typed; }
           var lower = stringLower(decoded);
@@ -1561,7 +1644,31 @@ const snifferPreloadScript = `(function () {
       return (source === "media.hint" ? 1 : 5) + priority;
     }
 
+    // Merge independently observed fields before deduplication. The DOM may
+    // announce duration after a DASH pair has already been acknowledged.
+    function enrich(entry, prior) {
+      if (!prior) { return; }
+      var oldRank = evidence(prior.url, prior.mime, prior.source);
+      var newRank = evidence(entry.url, entry.mime, entry.source);
+      if (prior.source === "site.dash" || entry.source !== "site.dash" &&
+          (oldRank > newRank || oldRank === newRank && (prior.mime || !entry.mime))) {
+        entry.source = prior.source;
+        entry.mime = prior.mime;
+      }
+      if (!entry.audioURL) { entry.audioURL = prior.audioURL; }
+      if (!entry.quality) { entry.quality = prior.quality; }
+      if (!entry.mediaMode) { entry.mediaMode = prior.mediaMode; }
+      if (!entry.durationSec && entry.mediaMode !== "live") { entry.durationSec = prior.durationSec; }
+    }
+
+    function changedEntry(entry, prior) {
+      return !prior || entry.mime !== prior.mime || entry.source !== prior.source ||
+        entry.mediaMode !== prior.mediaMode || entry.durationSec !== prior.durationSec ||
+        entry.audioURL !== prior.audioURL || entry.quality !== prior.quality;
+    }
+
     function entryPriority(item) {
+      if (item.source === "site.dash") { return 3; }
       return item.source === "media.hint" ? 1 :
         max(urlPriority(item.url), mimePriority(item.mime, item.url));
     }
@@ -1634,8 +1741,7 @@ const snifferPreloadScript = `(function () {
       var idx = index[key];
       var existing = items[idx];
       if (existing && existing.url === entry.url) {
-        if (evidence(entry.url, entry.mime, entry.source) > evidence(existing.url, existing.mime, existing.source) ||
-            (!existing.mime && entry.mime && entry.source === existing.source)) {
+        if (changedEntry(entry, existing)) {
           items[idx] = entry;
         }
         return;
@@ -1670,7 +1776,7 @@ const snifferPreloadScript = `(function () {
     function shouldEmit(item) {
       if (!isOwn(item) || !currentFrame(item) || !isMediaCandidate(item.url, item.mime)) { return false; }
       var prev = emittedMedia[captureKey(item)];
-      return prev === undefined || evidence(item.url, item.mime, item.source) > prev;
+      return changedEntry(item, prev);
     }
 
     function markEmitted(item) {
@@ -1681,7 +1787,7 @@ const snifferPreloadScript = `(function () {
         arrayPush(emittedURLs, key);
         if (emittedURLs.length > 512) { delete emittedMedia[arrayShift(emittedURLs)]; }
       }
-      emittedMedia[key] = max(prev || 0, evidence(item.url, item.mime, item.source));
+      emittedMedia[key] = item;
     }
 
     function utf8Size(encoded) {
@@ -1845,6 +1951,8 @@ const snifferPreloadScript = `(function () {
 
     function resetCaptures() {
       captureGeneration++;
+      blobTimeline = null;
+      blobVideo = null;
       resetEmitted();
       captures = privateList();
       seenMap = create(null);
@@ -1928,7 +2036,7 @@ const snifferPreloadScript = `(function () {
         value = absoluteURL(value);
         if (!value || value.length > MAX_URL_LEN || !streamScheme(value)) { return; }
 
-        var entry = freeze({
+        var entry = {
           __proto__: null,
           url: value,
           mime: typeof item.mime === "string" ? stringSlice(item.mime, 0, 512) : "",
@@ -1937,8 +2045,18 @@ const snifferPreloadScript = `(function () {
           epoch: isSafeInteger(item.epoch) && item.epoch >= 0 ? item.epoch : 0,
           top: item.top === true,
           frame: typeof item.frame === "string" ? item.frame : "",
+          mediaMode: item.mediaMode === "live" || item.mediaMode === "vod" ? item.mediaMode : undefined,
+          durationSec: isFiniteNumber(item.durationSec) && item.durationSec > 0 ? item.durationSec : undefined,
+          audioURL: typeof item.audioURL === "string" && item.audioURL.length <= MAX_URL_LEN ? item.audioURL : undefined,
+          quality: typeof item.quality === "string" ? stringSlice(item.quality, 0, 32) : undefined,
           at: item.at
-        });
+        };
+        var key = captureKey(entry);
+        var previous = mediaHistory[mediaHistoryMap[key]] || emittedMedia[key];
+        if (previous && (isMediaCandidate(value, entry.mime) || isMediaCandidate(value, previous.mime))) {
+          enrich(entry, previous);
+        }
+        freeze(entry);
         weakAdd(ownEntries, entry);
         if (isStaticAssetURL(value) && !isMediaCandidate(value, entry.mime)) { return; }
         if (isMediaCandidate(value, entry.mime)) {
@@ -1970,12 +2088,19 @@ const snifferPreloadScript = `(function () {
       return start ? out + stringSlice(value, start) : value;
     }
 
-    function report(url, mime, source, startedAt) {
+    var rules = {{SITE_RULES}};
+    {{SITE_EXTRACTORS}}
+
+    function report(url, mime, source, startedAt, metadata) {
       updateRoute();
       var resolved = absoluteURL(url);
       if (!resolved) { return; }
+      if ((!mime || mimePriority(mime, resolved) === 0 && stringIndex(mime, "octet-stream") >= 0) && !looksLikeMediaURL(resolved)) { mime = siteMediaMime(resolved); }
+      if (!metadata && blobTimeline && isMediaCandidate(resolved, mime)) { metadata = currentBlobTimeline(); }
       var item = {
         __proto__: null,
+        mediaMode: metadata && metadata.mediaMode, durationSec: metadata && metadata.durationSec,
+        audioURL: metadata && metadata.audioURL, quality: metadata && metadata.quality,
         url: resolved, mime: mime, source: source, href: frameHref(),
         epoch: epoch, top: topFrame, frame: topFrame ? "" : batchPrefix,
         at: startedAt === undefined ? captureTime() : startedAt
@@ -2015,6 +2140,10 @@ const snifferPreloadScript = `(function () {
             url: item.url,
             mime: hasOwn(item, "mime") ? item.mime : "",
             source: hasOwn(item, "source") ? item.source : "",
+            mediaMode: hasOwn(item, "mediaMode") ? item.mediaMode : "",
+            durationSec: hasOwn(item, "durationSec") ? item.durationSec : 0,
+            audioURL: hasOwn(item, "audioURL") ? item.audioURL : undefined,
+            quality: hasOwn(item, "quality") ? item.quality : undefined,
             href: href, epoch: item.epoch, frame: frameID, at: item.at, top: false
           });
         } catch (e) {}
@@ -2069,6 +2198,7 @@ const snifferPreloadScript = `(function () {
                   } catch (e1) {}
                   if (finalURL) {
                     report(finalURL, contentType, "fetch.response", startedAt);
+                    inspectFetch(response, finalURL, generation);
                   }
                 } catch (e2) {}
               }, function () {});
@@ -2101,6 +2231,10 @@ const snifferPreloadScript = `(function () {
                   try {
                     updateRoute();
                     var state = xhr.__kankanXhrState;
+                    if (state && state.generation === captureGeneration && xhr.readyState === 4 && !state.inspected) {
+                      state.inspected = true;
+                      try { inspectXHR(xhr, xhr.responseURL || state.url); } catch (e) {}
+                    }
                     if (!state || state.generation !== captureGeneration || state.reported || xhr.readyState < 2) { return; }
                     state.reported = true;
                     var finalURL = "";
@@ -2150,7 +2284,17 @@ const snifferPreloadScript = `(function () {
           !looksLikeMediaURL(resolved) && !isStaticAssetURL(resolved)) {
         mime = "video/mp4";
       }
-      report(resolved, mime, verified ? "media.active" : "media.hint");
+      var timeline = null;
+      if (inVideo && verified) {
+        var video = tag === "video" ? node : node.parentElement;
+        if (blobVideo === video && blobSource !== video.currentSrc) { blobTimeline = null; }
+        if (video.currentSrc === resolved) { timeline = videoTimeline(video); }
+        if (stringIndex(resolved, "blob:") === 0) {
+          applyBlobTimeline(video, timeline);
+          return;
+        }
+      }
+      report(resolved, mime, verified ? "media.active" : "media.hint", undefined, timeline);
     }
 
     function hookSourceSetter(proto) {
@@ -2261,6 +2405,7 @@ const snifferPreloadScript = `(function () {
     function onMediaEvent(ev) {
       if (ev && ev.isTrusted !== false && ev.target) {
         reportMediaElement(ev.target, ev.type || "loadstart", false);
+        scanSiteState(false);
       }
     }
 
@@ -2269,6 +2414,7 @@ const snifferPreloadScript = `(function () {
         root.addEventListener("loadstart", onMediaEvent, true);
         root.addEventListener("loadedmetadata", onMediaEvent, true);
         root.addEventListener("playing", onMediaEvent, true);
+        root.addEventListener("durationchange", onMediaEvent, true);
       }
       if (!observer || !root) { return false; }
       observer.observe(root, {
@@ -2335,6 +2481,7 @@ const snifferPreloadScript = `(function () {
       if (!entry || !entry.name) { return; }
       if (typeof entry.startTime === "number" && entry.startTime < since) { return; }
       var mime = entry.contentType || "";
+      if (!mime || stringIndex(mime, "octet-stream") >= 0) { mime = siteMediaMime(entry.name) || mime; }
       if (isMediaCandidate(entry.name, mime)) {
         var unverified = /^(video|audio)$/.test(entry.initiatorType) && !isMediaMime(mime);
         var startedAt = Number.isFinite(timeOrigin) && Number.isFinite(entry.startTime) ?
@@ -2360,10 +2507,11 @@ const snifferPreloadScript = `(function () {
     try {
       if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", function () {
-          if (captureGeneration === 0) { scanMedia(document, false); }
+          if (captureGeneration === 0) { scanMedia(document, false); scanSiteState(false); }
         }, false);
       } else {
         scanMedia(document);
+        scanSiteState(false);
       }
     } catch (e) {}
 
@@ -2374,6 +2522,7 @@ const snifferPreloadScript = `(function () {
         replayMediaHistory();
       }
       if (force || !observingDocument) { scanMedia(document, force); }
+      scanSiteState(force);
       var entries = resourceEntries();
       var start = force || entries.length < perfScanIdx ? 0 : perfScanIdx;
       for (var i = start; i < entries.length; i++) {

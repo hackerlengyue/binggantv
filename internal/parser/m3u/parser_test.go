@@ -525,3 +525,25 @@ func TestTXTRelativeURLWithCommasInQuery(t *testing.T) {
 		t.Errorf("bare relative URL = %v", ch)
 	}
 }
+
+func TestExportParseRoundTripMediaMetadata(t *testing.T) {
+	ch := model.Channel{
+		model.KeyName:             "B站视频",
+		model.KeyURL:              "https://example.com/vod/video.m4s",
+		model.KeyMediaMode:        "vod",
+		model.KeyMediaDurationSec: "312.5",
+	}
+	ch.EnsureKey()
+	exported := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{ch}})
+	parsed, err := ParseString(exported)
+	if err != nil {
+		t.Fatalf("ParseString exported: %v", err)
+	}
+	if len(parsed.Channels) != 1 {
+		t.Fatalf("got %d channels, want 1", len(parsed.Channels))
+	}
+	got := parsed.Channels[0]
+	if !got.IsMediaVOD() || got.MediaDuration() != 312500*1e6 {
+		t.Fatalf("round-trip media metadata lost: mode=%q dur=%q (%v)", got[model.KeyMediaMode], got[model.KeyMediaDurationSec], got.MediaDuration())
+	}
+}

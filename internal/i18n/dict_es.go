@@ -2,6 +2,7 @@ package i18n
 
 // dictEs holds Spanish translations for the core APTV UI.
 var dictEs = map[string]string{
+	"点播":      "Bajo demanda",
 	"频道":      "Canales",
 	"收藏":      "Favoritos",
 	"配置":      "Configuraciones",

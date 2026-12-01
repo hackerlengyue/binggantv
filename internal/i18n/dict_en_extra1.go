@@ -2,6 +2,7 @@ package i18n
 
 // dictEnExtra1 covers settings-page and configuration-modal UI strings.
 var dictEnExtra1 = map[string]string{
+	"点播":                 "On demand",
 	"+ 添加代理":             "+ Add Proxy",
 	"%d 份 · %s":          "%d items · %s",
 	"%d 张 · %s":          "%d images · %s",

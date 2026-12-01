@@ -30,6 +30,9 @@ var dictViRound61 = map[string]string{
 	"用 IINA 打开":       "Mở bằng IINA",
 	"使用 IINA 打开":      "Mở bằng IINA",
 	"外部播放器":           "Trình phát ngoài",
+	"最小化":             "Thu nhỏ",
+	"最大化":             "Phóng to",
+	"还原窗口":            "Khôi phục cửa sổ",
 	"关闭窗口":            "Đóng cửa sổ",
 	"帮助":              "Trợ giúp",
 

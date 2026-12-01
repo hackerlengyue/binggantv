@@ -2,6 +2,7 @@ package i18n
 
 // dictPt holds Portuguese translations for the core APTV UI.
 var dictPt = map[string]string{
+	"点播":      "Sob demanda",
 	"频道":      "Canais",
 	"收藏":      "Favoritos",
 	"配置":      "Configurações",

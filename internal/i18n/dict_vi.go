@@ -2,6 +2,7 @@ package i18n
 
 // dictVi holds Vietnamese translations for the core APTV UI.
 var dictVi = map[string]string{
+	"点播":      "Theo yêu cầu",
 	"频道":      "Kênh",
 	"收藏":      "Yêu thích",
 	"配置":      "Cấu hình",

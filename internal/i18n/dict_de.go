@@ -2,6 +2,7 @@ package i18n
 
 // dictDe holds German translations for the core APTV UI.
 var dictDe = map[string]string{
+	"点播":      "Auf Abruf",
 	"频道":      "Sender",
 	"收藏":      "Favoriten",
 	"配置":      "Konfiguration",

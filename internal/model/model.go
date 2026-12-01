@@ -55,6 +55,8 @@ func (t ConfigType) DisplayName() string {
 
 // Standard kebab-case channel dictionary keys (import/export zero-mapping).
 const (
+	KeyMediaMode        = "media-mode"
+	KeyMediaDurationSec = "media-duration-sec"
 	KeyName             = "name"
 	KeyURL              = "url"
 	KeyTvgID            = "tvg-id"
@@ -101,6 +103,24 @@ func (ch Channel) Clone() Channel {
 		cp[k] = v
 	}
 	return cp
+}
+
+// IsMediaVOD reports whether the source was identified as finite, including
+// videos whose duration has not yet been announced by the demuxer.
+func (ch Channel) IsMediaVOD() bool { return ch[KeyMediaMode] == "vod" }
+
+func (ch Channel) IsMediaLive() bool { return ch[KeyMediaMode] == "live" }
+
+// MediaDuration returns a known VOD duration or zero when it is unavailable.
+func (ch Channel) MediaDuration() time.Duration {
+	if !ch.IsMediaVOD() {
+		return 0
+	}
+	seconds, err := strconv.ParseFloat(ch[KeyMediaDurationSec], 64)
+	if err != nil || !(seconds > 0 && seconds < float64(time.Duration(1<<63-1))/float64(time.Second)) {
+		return 0
+	}
+	return time.Duration(seconds * float64(time.Second))
 }
 
 // Name returns the display title, falling back to tvg-name or "无标题".

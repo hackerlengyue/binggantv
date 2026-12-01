@@ -2,6 +2,7 @@ package i18n
 
 // dictRu holds Russian translations for the core APTV UI.
 var dictRu = map[string]string{
+	"点播":      "По запросу",
 	"频道":      "Каналы",
 	"收藏":      "Избранное",
 	"配置":      "Конфигурации",

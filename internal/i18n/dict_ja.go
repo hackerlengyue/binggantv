@@ -2,6 +2,7 @@ package i18n
 
 // dictJa holds Japanese translations for the core APTV UI.
 var dictJa = map[string]string{
+	"点播":      "オンデマンド",
 	"频道":      "チャンネル",
 	"收藏":      "お気に入り",
 	"配置":      "構成",

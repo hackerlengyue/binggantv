@@ -30,6 +30,9 @@ var dictPtRound61 = map[string]string{
 	"用 IINA 打开":       "Abrir no IINA",
 	"使用 IINA 打开":      "Abrir no IINA",
 	"外部播放器":           "Reprodutor externo",
+	"最小化":             "Minimizar",
+	"最大化":             "Maximizar",
+	"还原窗口":            "Restaurar janela",
 	"关闭窗口":            "Fechar janela",
 	"帮助":              "Ajuda",
 
