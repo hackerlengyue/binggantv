@@ -677,7 +677,7 @@ func (a *app) seedSplitSlotFromCurrentPlayer() {
 	a.setSplitSlotChannel(slot, a.player.configID, ch, a.player.activeRoute)
 	s.activeSlot = 0
 	if _, refused := a.splitSlotLocalOriginGate(a.findConfigByID(slot.configID), slot.routeChannel(), slot.configID, slot.streamURL); refused {
-		a.refuseSplitLocalOrigin(slot)
+		a.refuseSplitLocalOrigin(s, 0)
 	}
 }
 
@@ -1664,7 +1664,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	rawURL := splitSlotRawURL(slot)
 	cfg := a.findConfigByID(slot.configID)
 	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL); refused {
-		a.refuseSplitLocalOrigin(slot)
+		a.refuseSplitLocalOrigin(s, idx)
 		return ""
 	}
 	switch {
@@ -1676,7 +1676,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	opts, optsErr := a.splitSlotStreamOptionsForRoute(cfg, ch, rawURL, slot)
 	if optsErr != nil {
 		if errors.Is(optsErr, errSplitLocalOrigin) {
-			a.refuseSplitLocalOrigin(slot)
+			a.refuseSplitLocalOrigin(s, idx)
 			return ""
 		}
 		return tr("代理配置无效：") + optsErr.Error()
@@ -1703,12 +1703,11 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL) {
 		return ""
 	}
-	a.releaseSplitSlotNativeSurface(slot)
 	if a.relaySrv == nil || !a.hasDispatcher() {
-		slot.loading = false
-		slot.errMsg = tr("播放运行时未就绪")
+		a.finishSplitSlotRouteFailure(s, idx, tr("播放运行时未就绪"))
 		return ""
 	}
+	a.releaseSplitSlotNativeSurface(slot)
 	a.claimSplitSlotAudio(s, idx)
 	// The slot's own fallback state decides which APTV Ch. 7.1 engine this
 	// attempt uses; every other option still comes from the shared builder.
@@ -1772,22 +1771,18 @@ func (a *app) splitSlotNativeEligible(slot *splitSlot, cfg *model.Config, ch mod
 	return true
 }
 
-// tryStartSplitNativeSlot opens one slot on the platform's native player and
-// reports whether that engine took the tile. A surface kept warm by the tile's
-// previous stream is reused, so a channel change reloads the same engine
-// instead of tearing down and rebuilding the decode pipeline. On every failure
-// — no engine for the platform, an Open error, or an ineligible channel — the
-// failed surface is closed and the caller continues with the relay + ui/video
-// flow, so the fallback is invisible apart from the engine that ends up
-// playing.
+// tryStartSplitNativeSlot handles terminal origin refusals and attempts playback
+// on the platform's native player. A channel change reuses a warm surface when
+// possible. If the engine is unavailable, opening fails, or the channel is
+// ineligible, the caller continues with relay playback.
 func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.Config, ch model.Channel, rawURL string) bool {
 	if s == nil || idx < 0 || idx >= maxSplitSlots {
 		return false
 	}
 	slot := &s.slots[idx]
 	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL); refused {
-		a.refuseSplitLocalOrigin(slot)
-		return false
+		a.refuseSplitLocalOrigin(s, idx)
+		return true
 	}
 	if !a.splitSlotNativeEligible(slot, cfg, ch, rawURL) {
 		// The warm surface cannot play this relay-backed channel: close it so the
@@ -2136,10 +2131,11 @@ func (a *app) splitEnginePlan(triedAltEngine bool) bool {
 
 var errSplitLocalOrigin = errors.New(remoteLocalPlaybackError)
 
-func (a *app) refuseSplitLocalOrigin(slot *splitSlot) {
-	a.releaseSplitSlotNativeSurface(slot)
-	detachSplitSlotPlayback(slot)
-	slot.errMsg = i18n.T(a.settings.language, remoteLocalPlaybackError)
+func (a *app) refuseSplitLocalOrigin(s *splitWindowState, idx int) {
+	slot := &s.slots[idx]
+	slot.relayEnded = false
+	slot.wakePosition = 0
+	a.finishSplitSlotRouteFailure(s, idx, i18n.T(a.settings.language, remoteLocalPlaybackError))
 }
 
 // splitSlotLocalOriginGate checks every target before the tile hands it to an

@@ -932,9 +932,15 @@ func (a *app) renderScanModal(c *ui.Context) {
 	open := a.scanModalOpen
 	m := lobeModalKeyed(c, "modal-scan-tool", &open, func() {
 		ui.Column(c).Width(modalW).Height(modalH).Gap(8).Children(func() {
-			lobeModalHeader(c, i18n.T(a.settings.language, "扫源工具"), a.isScanSaving(), "scan-close", i18n.T(a.settings.language, "关闭"), func() {
-				a.stopScanTool()
-				a.scanModalOpen = false
+			saving := a.isScanSaving()
+			ui.Column(c).FillWidth().Gap(8).Shrink(0).Disabled(saving).Children(func() {
+				lobeModalHeader(c, i18n.T(a.settings.language, "扫源工具"), saving, "scan-close", i18n.T(a.settings.language, "关闭"), func() {
+					if a.isScanSaving() {
+						return
+					}
+					a.stopScanTool()
+					a.scanModalOpen = false
+				})
 			})
 			// The body is the flex remainder of the fixed-height panel: the results area
 			// shrinks before the footer, so the action bar keeps its space at 720x480 even

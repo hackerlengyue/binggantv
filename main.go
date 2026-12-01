@@ -2288,6 +2288,14 @@ func (a *app) handleMemoryPressure() {
 	// Live ASR holds rolling PCM + decoder state; release it before preview work
 	// so the memory spike from cancelling both never stacks.
 	a.stopLiveASRCapture(true)
+	a.player.subTransGen++
+	if a.player.subtitleMode >= 2 && !a.hasImportedSubtitleCues() {
+		if a.settings.subtitleSelection == "关闭" {
+			a.player.subtitleMode = 0
+		} else {
+			a.player.subtitleMode = 1
+		}
+	}
 	if a.previewMgr != nil {
 		a.previewMgr.HandleMemoryPressure()
 	}
