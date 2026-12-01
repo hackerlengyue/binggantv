@@ -126,6 +126,9 @@ struct PlaybackCorrectnessTests {
     @Test func avPlayerPreservesTheSecondContainerAudioTrack() async throws {
         let engine = KSAVPlayer(url: fixture("variants.mp4"), options: KSOptions())
         defer { engine.shutdown() }
+        // Disable OS-locale automatic selection so AVPlayer uses the container's
+        // default ("deu") on en_US CI runners too, exercising preservation of the 2nd track.
+        engine.player.appliesMediaSelectionCriteriaAutomatically = false
         engine.prepareToPlay()
         try await eventually { engine.isReadyToPlay }
         let tracks = engine.tracks(mediaType: .audio)

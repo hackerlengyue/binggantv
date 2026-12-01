@@ -71,6 +71,7 @@ jobs:
       - name: Test macOS and Swift suites
         run: |
           swift test --package-path modules/appleplayer/swift
+          CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer
           CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
           CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin' .
 
