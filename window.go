@@ -386,10 +386,15 @@ type windowManager struct {
 	playerMiniSavedBounds mygo.Rectangle
 	playerMiniHasBounds   bool
 	playerMiniPrevPinned  bool
+	// A maximized player is restored to its normal bounds while in Mini mode.
+	playerMiniWasMaximized bool
 	// pendingMiniAfterFullScreenExit defers the Mini-mode resize until macOS
 	// finished its asynchronous fullscreen-exit animation; sizing the window
 	// mid-animation lets the exit completion clobber the 480x270 bounds.
 	pendingMiniAfterFullScreenExit bool
+	// GTK reports unmaximize asynchronously. Wait until the window has
+	// returned to its normal state before reading or changing its bounds.
+	pendingMiniAfterUnmaximize bool
 	// playerFullScreenFromMini records that fullscreen was entered straight
 	// from Mini mode. The mini layout and pin state are cleared immediately so
 	// fullscreen never renders mini chrome; the pre-mini bounds stay saved and
@@ -414,6 +419,8 @@ type windowManager struct {
 
 	// scopeInvalidateObserver observes invalidation scopes in tests.
 	scopeInvalidateObserver func(windowScope)
+
+	playerMiniWindowOverride playerMiniWindow // headless tests
 }
 
 func (m *windowManager) isDispatchClosed() bool {
@@ -2052,12 +2059,22 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 			m.mu.Lock()
 			if m.playerWin == win {
 				m.pendingMiniAfterFullScreenExit = false
+				m.playerMiniWasMaximized = false
 			}
 			m.mu.Unlock()
 		}
 		m.handlePlayerLeaveFullScreen(win)
 		if closeDeadline != nil {
 			mygo.App.WhenReady(finishClose)
+		}
+	})
+	win.OnUnmaximize(func() {
+		m.mu.Lock()
+		pending := m.playerWin == win && m.pendingMiniAfterUnmaximize
+		m.mu.Unlock()
+		if pending {
+			// Let the native event that restored the window settle first.
+			mygo.App.WhenReady(func() { m.handlePlayerUnmaximize(win) })
 		}
 	})
 	// MyGo captures the StateKey bounds from OnClose onwards, so leaving Mini
@@ -2127,6 +2144,7 @@ func (m *windowManager) handlePlayerEnterFullScreen(win *mygo.Window) {
 	if !stale {
 		// Entering fullscreen cancels a deferred mini transition.
 		m.pendingMiniAfterFullScreenExit = false
+		m.pendingMiniAfterUnmaximize = false
 		wasMini = m.app.player.miniMode
 		if wasMini {
 			prevPinned = m.playerMiniPrevPinned
@@ -2145,8 +2163,8 @@ func (m *windowManager) handlePlayerEnterFullScreen(win *mygo.Window) {
 		// mirror the restored app pin state so a Pin toggle inside fullscreen
 		// starts from the truth. Outside m.mu: Windows delivers native window
 		// calls synchronously and those may re-enter this manager.
-		if win != nil && !win.IsDestroyed() && mygo.App.IsReady() {
-			win.SetAlwaysOnTop(prevPinned)
+		if w := m.miniModeWindow(win); w != nil {
+			w.SetAlwaysOnTop(prevPinned)
 		}
 	}
 	m.invalidateScope(winScopePlayer | winScopeMain)
@@ -2165,6 +2183,10 @@ func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 	// saved normal bounds while the window is still alive.
 	restoreFromMini := current && !mini && m.playerFullScreenFromMini
 	var savedBounds mygo.Rectangle
+	if current {
+		m.playerMiniWasMaximized = false
+		m.pendingMiniAfterUnmaximize = false
+	}
 	if restoreFromMini {
 		if m.playerMiniHasBounds {
 			savedBounds = m.playerMiniSavedBounds
@@ -2188,7 +2210,7 @@ func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 		if runtime.GOOS == "windows" && mygo.App.IsReady() && win != nil && !win.IsDestroyed() && win.IsFullScreen() {
 			win.SetFullScreen(false)
 		}
-		m.restorePlayerBoundsAfterFullScreen(win, savedBounds, m.app.player.pinned)
+		m.restorePlayerBoundsAfterFullScreen(win, savedBounds, m.app.player.pinned, false)
 	}
 }
 
@@ -2201,7 +2223,9 @@ func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
 		m.cancelDrop(winScopePlayer)
 		m.playerMiniHasBounds = false
 		m.playerMiniPrevPinned = false
+		m.playerMiniWasMaximized = false
 		m.pendingMiniAfterFullScreenExit = false
+		m.pendingMiniAfterUnmaximize = false
 		m.playerFullScreenFromMini = false
 	}
 	m.mu.Unlock()
@@ -2226,6 +2250,7 @@ func (m *windowManager) togglePlayerFullScreen() {
 	win := m.playerWin
 	// Toggling fullscreen abandons any deferred Mini-mode transition.
 	m.pendingMiniAfterFullScreenExit = false
+	m.pendingMiniAfterUnmaximize = false
 	m.mu.Unlock()
 	if win == nil || win.IsDestroyed() {
 		m.app.player.fullScreen = !m.app.player.fullScreen
@@ -2255,6 +2280,7 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 	restoreFromMini := false
 	var restoreBounds mygo.Rectangle
 	pinned := false
+	wasMaximized := false
 	if !stale {
 		m.app.player.fullScreen = false
 		applyMini = m.pendingMiniAfterFullScreenExit
@@ -2268,8 +2294,10 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 			// toggled while the window was fullscreen, and that choice must survive
 			// the return to the pre-mini geometry.
 			pinned = m.app.player.pinned
+			wasMaximized = m.playerMiniWasMaximized
 			m.playerFullScreenFromMini = false
 			m.playerMiniHasBounds = false
+			m.playerMiniWasMaximized = false
 		}
 	}
 	m.mu.Unlock()
@@ -2277,7 +2305,7 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 		return
 	}
 	if restoreFromMini {
-		m.restorePlayerBoundsAfterFullScreen(win, restoreBounds, pinned)
+		m.restorePlayerBoundsAfterFullScreen(win, restoreBounds, pinned, wasMaximized)
 	}
 	if applyMini {
 		m.applyPlayerMiniMode(win)
@@ -2291,33 +2319,67 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 // means the real SetMinimumSize/SetBounds/SetAlwaysOnTop calls.
 var playerWindowBoundsApplier func(w *mygo.Window, bounds mygo.Rectangle, pinned bool)
 
+type playerMiniWindow interface {
+	Bounds() mygo.Rectangle
+	IsFullScreen() bool
+	IsMaximized() bool
+	Unmaximize()
+	Maximize()
+	SetMinimumSize(int, int)
+	SetBounds(mygo.Rectangle)
+	SetSize(int, int)
+	SetAlwaysOnTop(bool)
+	Invalidate()
+}
+
+func (m *windowManager) miniModeWindow(win *mygo.Window) playerMiniWindow {
+	if win == nil || win.IsDestroyed() {
+		return nil
+	}
+	if m.playerMiniWindowOverride != nil {
+		return m.playerMiniWindowOverride
+	}
+	if !mygo.App.IsReady() {
+		return nil
+	}
+	return win
+}
+
 // restorePlayerBoundsAfterFullScreen returns a window that entered fullscreen
 // from Mini mode to its pre-mini geometry and pin state now that the
 // fullscreen exit animation finished.
-func (m *windowManager) restorePlayerBoundsAfterFullScreen(win *mygo.Window, bounds mygo.Rectangle, pinned bool) {
+func (m *windowManager) restorePlayerBoundsAfterFullScreen(win *mygo.Window, bounds mygo.Rectangle, pinned, wasMaximized bool) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
+	w := m.miniModeWindow(win)
 	if playerWindowBoundsApplier != nil {
 		playerWindowBoundsApplier(win, bounds, pinned)
+	} else if w != nil {
+		w.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
+		if bounds.Width > 0 && bounds.Height > 0 {
+			w.SetBounds(m.app.clampBoundsToWorkArea(bounds))
+		}
+		w.SetAlwaysOnTop(pinned)
+	}
+	if w == nil {
 		return
 	}
-	if !mygo.App.IsReady() {
-		return
+	if wasMaximized {
+		w.Maximize()
 	}
-	win.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
-	if bounds.Width > 0 && bounds.Height > 0 {
-		win.SetBounds(m.app.clampBoundsToWorkArea(bounds))
-	}
-	win.SetAlwaysOnTop(pinned)
-	win.Invalidate()
+	w.Invalidate()
 }
 
 func (m *windowManager) togglePlayerMiniMode() {
 	m.mu.Lock()
 	win := m.playerWin
 	pending := m.pendingMiniAfterFullScreenExit
+	unmaximizing := m.pendingMiniAfterUnmaximize
 	m.mu.Unlock()
+	if unmaximizing {
+		return
+	}
 
 	fullScreen := win != nil && !win.IsDestroyed() && win.IsFullScreen()
 	switch playerMiniToggleAction(m.app.player.miniMode, pending, fullScreen) {
@@ -2346,10 +2408,37 @@ func (m *windowManager) togglePlayerMiniMode() {
 // player to a compact always-on-top window sized for the stream aspect. Safe
 // with a nil or native-less window, where only the app state changes.
 func (m *windowManager) applyPlayerMiniMode(win *mygo.Window) {
+	w := m.miniModeWindow(win)
+	if w != nil && w.IsFullScreen() {
+		return
+	}
+	wasMaximized := w != nil && w.IsMaximized()
+	if wasMaximized {
+		m.mu.Lock()
+		m.pendingMiniAfterUnmaximize = true
+		m.mu.Unlock()
+		w.Unmaximize()
+		if w.IsMaximized() {
+			return // The OnUnmaximize callback will finish the transition.
+		}
+	}
+	m.finishPlayerMiniMode(w, wasMaximized)
+}
+
+func (m *windowManager) handlePlayerUnmaximize(win *mygo.Window) {
+	m.mu.Lock()
+	pending := m.playerWin == win && m.pendingMiniAfterUnmaximize
+	m.mu.Unlock()
+	if w := m.miniModeWindow(win); pending && w != nil && !w.IsFullScreen() && !w.IsMaximized() {
+		m.finishPlayerMiniMode(w, true)
+	}
+}
+
+func (m *windowManager) finishPlayerMiniMode(w playerMiniWindow, wasMaximized bool) {
 	var savedBounds mygo.Rectangle
 	hasBounds := false
-	if win != nil && !win.IsDestroyed() && !win.IsFullScreen() {
-		savedBounds = win.Bounds()
+	if w != nil {
+		savedBounds = w.Bounds()
 		hasBounds = savedBounds.Width > 0 && savedBounds.Height > 0
 	}
 	miniW, miniH := playerMiniDefaultWidth, playerMiniDefaultHeight
@@ -2358,6 +2447,7 @@ func (m *windowManager) applyPlayerMiniMode(win *mygo.Window) {
 	}
 	m.mu.Lock()
 	m.pendingMiniAfterFullScreenExit = false
+	m.pendingMiniAfterUnmaximize = false
 	m.playerMiniPrevPinned = m.app.player.pinned
 	// Fullscreen entered from Mini mode keeps the true pre-mini bounds. If the
 	// user asks for Mini again while leaving that fullscreen, the frame the
@@ -2366,22 +2456,25 @@ func (m *windowManager) applyPlayerMiniMode(win *mygo.Window) {
 		m.playerMiniSavedBounds = savedBounds
 		m.playerMiniHasBounds = hasBounds
 	}
+	if !m.playerFullScreenFromMini {
+		m.playerMiniWasMaximized = wasMaximized
+	}
 	m.playerFullScreenFromMini = false
 	m.mu.Unlock()
-	if win != nil && !win.IsDestroyed() {
-		win.SetMinimumSize(playerMiniMinWidth, playerMiniMinHeight)
+	if w != nil {
+		w.SetMinimumSize(playerMiniMinWidth, playerMiniMinHeight)
 		if hasBounds {
-			win.SetBounds(m.app.clampBoundsToWorkArea(mygo.Rectangle{
+			w.SetBounds(m.app.clampBoundsToWorkArea(mygo.Rectangle{
 				X:      savedBounds.X,
 				Y:      savedBounds.Y,
 				Width:  miniW,
 				Height: miniH,
 			}))
 		} else {
-			win.SetSize(miniW, miniH)
+			w.SetSize(miniW, miniH)
 		}
-		win.SetAlwaysOnTop(true)
-		win.Invalidate()
+		w.SetAlwaysOnTop(true)
+		w.Invalidate()
 	}
 	m.app.player.miniMode = true
 	m.app.player.pinned = true
@@ -2396,26 +2489,32 @@ func (m *windowManager) exitPlayerMiniMode(win *mygo.Window) {
 	saved := m.playerMiniSavedBounds
 	hasSaved := m.playerMiniHasBounds
 	prevPinned := m.playerMiniPrevPinned
+	wasMaximized := m.playerMiniWasMaximized
 	m.playerMiniHasBounds = false
+	m.playerMiniWasMaximized = false
 	m.pendingMiniAfterFullScreenExit = false
+	m.pendingMiniAfterUnmaximize = false
 	m.playerFullScreenFromMini = false
 	m.mu.Unlock()
 	m.app.player.miniMode = false
 	m.app.player.pinned = prevPinned
-	if win != nil && !win.IsDestroyed() {
-		win.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
+	if w := m.miniModeWindow(win); w != nil {
+		w.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
 		if hasSaved {
-			win.SetBounds(m.app.clampBoundsToWorkArea(saved))
-		} else if b := win.Bounds(); b.Width > 0 && b.Height > 0 {
+			w.SetBounds(m.app.clampBoundsToWorkArea(saved))
+		} else if b := w.Bounds(); b.Width > 0 && b.Height > 0 {
 			// No pre-mini bounds were captured: grow back to the open-time size
 			// in place, clamped so the larger window stays on screen.
 			b.Width, b.Height = playerWindowWidth, playerWindowHeight
-			win.SetBounds(m.app.clampBoundsToWorkArea(b))
+			w.SetBounds(m.app.clampBoundsToWorkArea(b))
 		} else {
-			win.SetSize(playerWindowWidth, playerWindowHeight)
+			w.SetSize(playerWindowWidth, playerWindowHeight)
 		}
-		win.SetAlwaysOnTop(prevPinned)
-		win.Invalidate()
+		w.SetAlwaysOnTop(prevPinned)
+		if wasMaximized {
+			w.Maximize()
+		}
+		w.Invalidate()
 	}
 }
 

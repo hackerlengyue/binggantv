@@ -270,6 +270,7 @@ var splitSlotPlaybackFn func(a *app, idx int, ch model.Channel)
 type splitSlot struct {
 	channel           *model.Channel
 	configID          string
+	trustedLocalFile  bool
 	title             string
 	streamURL         string
 	activeRoute       int
@@ -618,6 +619,7 @@ func (a *app) closeSplitRuntime() {
 			slot.cancel = nil
 		}
 		slot.channel = nil
+		slot.trustedLocalFile = false
 		slot.loading = false
 		slot.errMsg = ""
 		slot.powerPaused = false
@@ -675,8 +677,9 @@ func (a *app) seedSplitSlotFromCurrentPlayer() {
 	}
 	slot := &s.slots[0]
 	a.setSplitSlotChannel(slot, a.player.configID, ch, a.player.activeRoute)
+	slot.trustedLocalFile = a.player.trustedLocalFile && a.player.activeRoute == 0
 	s.activeSlot = 0
-	if _, refused := a.splitSlotLocalOriginGate(a.findConfigByID(slot.configID), slot.routeChannel(), slot.configID, slot.streamURL); refused {
+	if _, refused := a.splitSlotLocalOriginGate(a.findConfigByID(slot.configID), slot.routeChannel(), slot.configID, slot.streamURL, slot.isTrustedLocalRoute()); refused {
 		a.refuseSplitLocalOrigin(s, 0)
 	}
 }
@@ -1570,10 +1573,10 @@ func (a *app) filteredSplitPickerEntries(s *splitWindowState) []splitPickerEntry
 // and starts its independent playback. The tile's previous playback is detached warm, so a
 // channel change on a native tile reuses its engine instead of rebuilding it.
 func (a *app) assignSplitSlotChannel(idx int, cfgID string, ch model.Channel) {
-	a.assignSplitSlotChannelAtRoute(idx, cfgID, ch, 0)
+	a.assignSplitSlotChannelAtRoute(idx, cfgID, ch, 0, false)
 }
 
-func (a *app) assignSplitSlotChannelAtRoute(idx int, cfgID string, ch model.Channel, route int) {
+func (a *app) assignSplitSlotChannelAtRoute(idx int, cfgID string, ch model.Channel, route int, trustedLocal bool) {
 	if idx < 0 || idx >= maxSplitSlots || ch == nil {
 		return
 	}
@@ -1581,6 +1584,7 @@ func (a *app) assignSplitSlotChannelAtRoute(idx int, cfgID string, ch model.Chan
 	detachSplitSlotPlayback(&s.slots[idx])
 	slot := &s.slots[idx]
 	a.setSplitSlotChannel(slot, cfgID, ch, route)
+	slot.trustedLocalFile = trustedLocal
 	slot.claimAudioOnStart = true
 	s.pickerSlot = -1
 	s.pickerQuery = ""
@@ -1592,6 +1596,7 @@ func (a *app) setSplitSlotChannel(slot *splitSlot, cfgID string, ch model.Channe
 	cloned := ch.Clone()
 	slot.channel = &cloned
 	slot.configID = cfgID
+	slot.trustedLocalFile = false
 	slot.title = splitChannelTitle(a.settings.language, cloned)
 	slot.routes = append([]model.Channel{cloned}, cloned.SubChannels()...)
 	slot.activeRoute = min(max(route, 0), len(slot.routes)-1)
@@ -1600,6 +1605,10 @@ func (a *app) setSplitSlotChannel(slot *splitSlot, cfgID string, ch model.Channe
 	slot.triedAltEngine = false
 	slot.nativeFallbackToRelay = false
 	slot.liveReconnects = 0
+}
+
+func (slot *splitSlot) isTrustedLocalRoute() bool {
+	return slot != nil && slot.trustedLocalFile && slot.activeRoute == 0
 }
 
 func (slot *splitSlot) routeChannel() model.Channel {
@@ -1663,7 +1672,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	ch := slot.routeChannel()
 	rawURL := splitSlotRawURL(slot)
 	cfg := a.findConfigByID(slot.configID)
-	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL); refused {
+	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL, slot.isTrustedLocalRoute()); refused {
 		a.refuseSplitLocalOrigin(s, idx)
 		return ""
 	}
@@ -1780,7 +1789,7 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		return false
 	}
 	slot := &s.slots[idx]
-	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL); refused {
+	if _, refused := a.splitSlotLocalOriginGate(cfg, ch, slot.configID, rawURL, slot.isTrustedLocalRoute()); refused {
 		a.refuseSplitLocalOrigin(s, idx)
 		return true
 	}
@@ -2140,13 +2149,15 @@ func (a *app) refuseSplitLocalOrigin(s *splitWindowState, idx int) {
 
 // splitSlotLocalOriginGate checks every target before the tile hands it to an
 // engine. allowLocal reports whether any authorized target needs local access.
-func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgID, rawURL string) (allowLocal, refused bool) {
+func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgID, rawURL string, trustedLocal bool) (allowLocal, refused bool) {
 	check := func(u string) (local, ok bool) {
 		u = strings.TrimSpace(u)
 		if u == "" || isBuiltInNetworkStreamURL(u) {
 			return false, true
 		}
-		allowed := a.allowsLocalFileOrigin(cfgID, cfg, ch, u, false, "", localFileLaunchSplit, false)
+		// Picker provenance authorizes the selected file only.
+		trustedTarget := trustedLocal && u == strings.TrimSpace(ch.URL())
+		allowed := a.allowsLocalFileOrigin(cfgID, cfg, ch, u, false, "", localFileLaunchSplit, trustedTarget)
 		return allowed, allowed
 	}
 	allowLocal, ok := check(rawURL)
@@ -2181,7 +2192,7 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 	if slot != nil {
 		cfgID = slot.configID
 	}
-	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, playURL)
+	allowLocal, refused := a.splitSlotLocalOriginGate(cfg, ch, cfgID, playURL, slot.isTrustedLocalRoute())
 	if refused {
 		return player.StreamOptions{}, errSplitLocalOrigin
 	}
@@ -3185,6 +3196,7 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 		return
 	}
 	initial := splitSlotPlayerStartPoint(slot)
+	trustedLocal := slot.isTrustedLocalRoute()
 	a.stopSplitSlotResources(idx)
 	slot.loading = false
 	slot.errMsg = ""
@@ -3211,12 +3223,12 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 		playlistCfgIDs = append(playlistCfgIDs, s.slots[i].configID)
 	}
 	if initial == (playerStartPoint{}) {
-		a.openChannelInPlayerWithPlaylistConfigIDs(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx)
+		a.openPlayerChannelWithProvenance(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal)
 		return
 	}
 	a.noteLaunchIntent()
 	a.playerExtra().externalHandoffSeq++
-	a.openPlayerChannelBuiltin(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, false, initial)
+	a.openPlayerChannelBuiltin(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, initial)
 }
 
 // openChannelInSplit hands ch (from cfgID) to the split window from any other window: it fills
@@ -3242,7 +3254,10 @@ func (a *app) openChannelInSplitAtRoute(ch model.Channel, cfgID string, route in
 	if target < 0 {
 		target = s.activeSlot
 	}
-	a.assignSplitSlotChannelAtRoute(target, cfgID, ch, route)
+	trustedLocal := a.player.trustedLocalFile && a.player.channel != nil && route == 0 &&
+		a.player.activeRoute == 0 && cfgID == a.player.configID &&
+		ch.URL() == a.player.channel.URL() && ch.Key() == a.player.channel.Key()
+	a.assignSplitSlotChannelAtRoute(target, cfgID, ch, route, trustedLocal)
 	a.openSplitWindow()
 }
 

@@ -2995,17 +2995,14 @@ func (a *app) setPersistedChannelAudioTrack(chKey string, idx int) {
 // persistChannelPreferenceMap writes one per-channel preference map to
 // kv_settings; failures are logged, never fatal (the choice stays in memory).
 func (a *app) persistChannelPreferenceMap(key string, value any) {
-	if a.store == nil || a.isShuttingDown() {
+	if a.store == nil {
 		return
 	}
-	if !a.storeRestoreMu.TryRLock() {
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
 		return
 	}
-	defer a.storeRestoreMu.RUnlock()
-	if !a.beginStoreWrite() {
-		return
-	}
-	defer a.endStoreWrite()
+	defer finish()
 	data, err := json.Marshal(value)
 	if err != nil {
 		log.Printf("kankan: 保存频道偏好失败: %v", err)
