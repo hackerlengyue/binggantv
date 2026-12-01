@@ -557,9 +557,9 @@ final class AudioEngineRenderState {
     }
 
     func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) -> Bool {
-        var ioDataWriteOffset = 0
+        var ioDataWriteOffset: UInt64 = 0
         var numberOfSamples = numberOfFrames
-        var lastSampleSize = UInt32(MemoryLayout<Float>.size)
+        var didCopySamples = false
         while numberOfSamples > 0 {
             os_unfair_lock_lock(renderLock)
             guard !isShuttingDown else {
@@ -576,7 +576,7 @@ final class AudioEngineRenderState {
             let generation = renderGeneration
             let renderSource = render == nil ? source : nil
             os_unfair_lock_unlock(renderLock)
-            lastSampleSize = expectedSampleSize
+            guard expectedSampleSize > 0 else { break }
 
             if render == nil {
                 guard let next = renderSource?.getAudioOutputRender() else {
@@ -602,8 +602,7 @@ final class AudioEngineRenderState {
             guard let activeRender = render else {
                 break
             }
-            let residueLinesize = activeRender.numberOfSamples - readOffset
-            guard residueLinesize > 0 else {
+            guard readOffset < activeRender.numberOfSamples else {
                 os_unfair_lock_lock(renderLock)
                 if currentRender === activeRender {
                     currentRender = nil
@@ -629,12 +628,28 @@ final class AudioEngineRenderState {
                 }
                 break
             }
-            let framesToCopy = min(numberOfSamples, residueLinesize)
-            let bytesToCopy = Int(framesToCopy * expectedSampleSize)
-            let offset = Int(readOffset * expectedSampleSize)
-            for i in 0 ..< min(ioData.count, activeRender.data.count) {
-                if let source = activeRender.data[i], let destination = ioData[i].mData {
-                    (destination + ioDataWriteOffset).copyMemory(from: source + offset, byteCount: bytesToCopy)
+            let framesToCopy = min(numberOfSamples, activeRender.numberOfSamples - readOffset)
+            let bytesToCopy = UInt64(framesToCopy) * UInt64(expectedSampleSize)
+            let offset = UInt64(readOffset) * UInt64(expectedSampleSize)
+            let sourceSize = UInt64(activeRender.dataSize)
+            let readable = offset < sourceSize ? sourceSize - offset : 0
+            for i in ioData.indices {
+                let capacity = UInt64(ioData[i].mDataByteSize)
+                guard ioDataWriteOffset < capacity, let destination = ioData[i].mData else { continue }
+                let output = destination + Int(ioDataWriteOffset)
+                let writable = Int(min(bytesToCopy, capacity - ioDataWriteOffset))
+                var copied = 0
+                if i < activeRender.data.count, let source = activeRender.data[i] {
+                    // Copy whole samples. A truncated sample is silence.
+                    let available = min(writable, Int(readable))
+                    copied = available - available % Int(expectedSampleSize)
+                    if copied > 0 {
+                        output.copyMemory(from: source + Int(offset), byteCount: copied)
+                        didCopySamples = true
+                    }
+                }
+                if copied < writable {
+                    memset(output + copied, 0, writable - copied)
                 }
             }
             numberOfSamples -= framesToCopy
@@ -647,14 +662,12 @@ final class AudioEngineRenderState {
             }
             os_unfair_lock_unlock(renderLock)
         }
-        let sizeCopied = (numberOfFrames - numberOfSamples) * lastSampleSize
-        for i in 0 ..< ioData.count {
-            let sizeLeft = Int(ioData[i].mDataByteSize) - Int(sizeCopied)
-            if sizeLeft > 0, let destination = ioData[i].mData {
-                memset(destination + Int(sizeCopied), 0, sizeLeft)
-            }
+        for i in ioData.indices {
+            let capacity = UInt64(ioData[i].mDataByteSize)
+            guard ioDataWriteOffset < capacity, let destination = ioData[i].mData else { continue }
+            memset(destination + Int(ioDataWriteOffset), 0, Int(capacity - ioDataWriteOffset))
         }
-        return numberOfSamples < numberOfFrames
+        return didCopySamples
     }
 
     func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {

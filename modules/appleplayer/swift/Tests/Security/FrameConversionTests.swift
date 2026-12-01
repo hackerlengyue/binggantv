@@ -136,6 +136,26 @@ struct FrameConversionTests {
         }
     }
 
+    @Test func filterGraphUsesBoundedSourceFrameRate() throws {
+        let options = KSOptions()
+        options.videoFilters = ["fps=source_fps"]
+        for (fps, expected): (Float, Int32) in [
+            (.nan, 24), (.infinity, 24), (-.infinity, 24), (.greatestFiniteMagnitude, 240),
+            (.leastNonzeroMagnitude, 1), (0, 1), (-1, 1), (30, 30),
+        ] {
+            let filter = MEFilter(timebase: Timebase(num: 1, den: 1000), isAudio: false, nominalFrameRate: fps, options: options)
+            var outputTimebase: Timebase?
+            for pts: Int64 in [0, 1000] {
+                try withFrame(format: AV_PIX_FMT_YUV420P) { frame in
+                    frame.pointee.pts = pts
+                    filter.filter(inputFrame: frame) { _, timebase in outputTimebase = timebase }
+                }
+            }
+            #expect(outputTimebase?.num == 1)
+            #expect(outputTimebase?.den == expected)
+        }
+    }
+
     @Test func bypassingFilterReleasesQueuedFramesBeforeReactivation() throws {
         let options = KSOptions()
         options.videoFilters = ["fps=25"]

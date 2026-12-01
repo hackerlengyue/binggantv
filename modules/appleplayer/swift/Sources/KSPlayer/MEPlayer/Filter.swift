@@ -154,9 +154,7 @@ class MEFilter {
         newParams.width = inputFrame.pointee.width
         newParams.height = inputFrame.pointee.height
         newParams.sample_aspect_ratio = inputFrame.pointee.sample_aspect_ratio
-        // An undeclared frame rate (0) would make 1/0: hand FFmpeg 0/1, its
-        // "unknown" rational, instead.
-        newParams.frame_rate = nominalFrameRate > 0 ? av_d2q(Double(nominalFrameRate), 100_000) : AVRational(num: 0, den: 1)
+        newParams.frame_rate = av_d2q(Double(KSOptions.boundedVideoFrameRate(nominalFrameRate)), 100_000)
         newParams.sample_rate = inputFrame.pointee.sample_rate
         // Borrow both references for comparison and take ownership before setup.
         newParams.ch_layout = inputFrame.pointee.ch_layout

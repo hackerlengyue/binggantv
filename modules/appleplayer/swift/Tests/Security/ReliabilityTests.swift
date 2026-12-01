@@ -258,6 +258,63 @@ struct ReliabilityTests {
 }
 
 struct DecodeRenderRegressionTests {
+    @Test func audioRenderSilencesEmptyTruncatedAndMissingPlanesWithinDestinationBounds() throws {
+        let mono = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let stereo = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let sampleBytes = MemoryLayout<Float>.size
+
+        func render(_ frame: AudioFrame, leftCapacity: Int = 4) -> (left: [Float], right: [Float], copied: Bool) {
+            let state = AudioEngineRenderState()
+            var next: AudioFrame? = frame
+            let source = TestAudioRenderSource {
+                defer { next = nil }
+                return next
+            }
+            state.setFormat(frame.audioFormat)
+            state.renderSource = source
+            let buffers = AudioBufferList.allocate(maximumBuffers: 2)
+            defer { free(buffers.unsafeMutablePointer) }
+            var left = Array(repeating: Float(-1), count: 5)
+            var right = left
+            let copied = left.withUnsafeMutableBytes { leftBytes in
+                right.withUnsafeMutableBytes { rightBytes in
+                    buffers[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(leftCapacity * sampleBytes), mData: leftBytes.baseAddress)
+                    buffers[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(4 * sampleBytes), mData: rightBytes.baseAddress)
+                    return state.audioPlayerShouldInputData(ioData: buffers, numberOfFrames: 3)
+                }
+            }
+            withExtendedLifetime(source) {}
+            return (left, right, copied)
+        }
+
+        let empty = AudioFrame(dataSize: 0, audioFormat: stereo)
+        empty.numberOfSamples = 3
+        let silent = render(empty)
+        #expect(!silent.copied)
+        #expect(silent.left == [0, 0, 0, 0, -1])
+        #expect(silent.right == [0, 0, 0, 0, -1])
+
+        let singlePlane = AudioFrame(dataSize: 3 * sampleBytes, audioFormat: mono)
+        singlePlane.numberOfSamples = 3
+        singlePlane.data[0]?.withMemoryRebound(to: Float.self, capacity: 3) {
+            $0.initialize(repeating: 0.5, count: 3)
+        }
+        let shortDestination = render(singlePlane, leftCapacity: 2)
+        #expect(shortDestination.copied)
+        #expect(shortDestination.left == [0.5, 0.5, -1, -1, -1])
+        #expect(shortDestination.right == [0, 0, 0, 0, -1])
+
+        let truncated = AudioFrame(dataSize: sampleBytes + 1, audioFormat: stereo)
+        truncated.numberOfSamples = 3
+        truncated.data[0]?.withMemoryRebound(to: Float.self, capacity: 1) { $0.initialize(to: 0.25) }
+        truncated.data[0]?[sampleBytes] = 0xff
+        truncated.data[1]?.deallocate()
+        truncated.data[1] = nil
+        let shortSource = render(truncated)
+        #expect(shortSource.left == [0.25, 0, 0, 0, -1])
+        #expect(shortSource.right == [0, 0, 0, 0, -1])
+    }
+
     @Test func partialAudioQuantumPublishesLastCopiedSampleOnce() throws {
         let render = AudioEngineRenderState()
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))

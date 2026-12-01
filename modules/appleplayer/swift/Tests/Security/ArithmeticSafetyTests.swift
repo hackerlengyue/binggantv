@@ -10,6 +10,34 @@ import Testing
 /// stream. A trap kills the whole app, so the helpers and the boundaries they
 /// guard are tested directly.
 struct ArithmeticSafetyTests {
+    @Test func frameCountsAndClockSyncHandleInvalidAndExtremeFrameRates() {
+        let options = KSOptions()
+        let clock = KSClock()
+        let nextFrame = clock.getTime() + 1
+        let fallback = options.videoClockSync(main: clock, nextVideoTime: nextFrame, fps: 24, frameCount: 2).1
+        #expect(fallback == .remain)
+        func adaptation(at fps: Float, loadedCount: Int, isPlayable: Bool) -> (Int64, Int64)? {
+            let state = VideoAdaptationState(bitRates: [100, 200, 300], duration: 0, fps: fps,
+                                             bitRateStates: [.init(bitRate: 200, time: -Double.greatestFiniteMagnitude)],
+                                             isPlayable: isPlayable, loadedCount: loadedCount)
+            return options.adaptable(state: state)
+        }
+        for fps: Float in [.nan, .infinity, -.infinity, 0, -1] {
+            #expect(options.audioFrameMaxCount(fps: fps, channelCount: 2) == 2)
+            #expect(adaptation(at: fps, loadedCount: 100, isPlayable: true) == nil)
+            #expect(options.videoClockSync(main: clock, nextVideoTime: nextFrame, fps: Double(fps), frameCount: 2).1 == fallback)
+        }
+        #expect(options.audioFrameMaxCount(fps: 48, channelCount: 0) == 2)
+        #expect(options.audioFrameMaxCount(fps: 48, channelCount: -1) == 2)
+        #expect(options.audioFrameMaxCount(fps: .leastNonzeroMagnitude, channelCount: 1) == 2)
+        #expect(options.audioFrameMaxCount(fps: 48.5, channelCount: 2) == 24)
+        #expect(options.audioFrameMaxCount(fps: .greatestFiniteMagnitude, channelCount: .max) == .max)
+        #expect(adaptation(at: .greatestFiniteMagnitude, loadedCount: .max, isPlayable: false)?.1 == 100)
+        #expect(adaptation(at: .leastNonzeroMagnitude, loadedCount: 1, isPlayable: true)?.1 == 300)
+        #expect(options.videoClockSync(main: clock, nextVideoTime: nextFrame, fps: .greatestFiniteMagnitude, frameCount: 2).1 == .remain)
+        #expect(options.videoClockSync(main: clock, nextVideoTime: nextFrame, fps: .leastNonzeroMagnitude, frameCount: 2).1 == .next)
+    }
+
     // MARK: - safeSeconds
 
     @Test func safeSecondsZeroesNonFinite() {

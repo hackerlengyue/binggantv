@@ -226,6 +226,9 @@ open class KSPlayerLayer: NSObject {
     private var sleepPreventionRequested = false
     private var playbackWindowHidden = false
     private weak var playbackWindow: NSWindow?
+    @MainActor public var isPictureInPictureActive = false {
+        didSet { updateDisplaySleepAssertion() }
+    }
     #endif
     private var isWirelessRouteActive = false
     private var bufferedCount = 0
@@ -357,14 +360,15 @@ open class KSPlayerLayer: NSObject {
         updateDisplaySleepAssertion()
     }
 
-    @objc private func playbackWindowChanged(_ notification: Notification) {
+    @MainActor @objc private func playbackWindowChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === playbackWindow else { return }
         playbackWindowHidden = notification.name != NSWindow.didDeminiaturizeNotification
         updateDisplaySleepAssertion()
     }
 
+    @MainActor
     private func updateDisplaySleepAssertion() {
-        let enabled = sleepPreventionRequested && !playbackWindowHidden
+        let enabled = sleepPreventionRequested && (!playbackWindowHidden || isPictureInPictureActive)
         guard enabled != holdsSleepAssertion else { return }
         if enabled {
             holdsSleepAssertion = DisplaySleepAssertion.acquire()
@@ -522,6 +526,7 @@ extension KSPlayerLayer: MediaPlayerDelegate {
     }
 
     public func changeLoadState(player: some MediaPlayerProtocol) {
+        guard player === self.player else { return }
         guard player.playbackState != .seeking else { return }
         // A pause/play issued from the PiP window (KSMEPlayer) or by the
         // system controlling AVQueuePlayer changes the engine's playback state
@@ -577,11 +582,13 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         }
     }
 
-    public func changeBuffering(player _: some MediaPlayerProtocol, progress: Int) {
+    public func changeBuffering(player: some MediaPlayerProtocol, progress: Int) {
+        guard player === self.player else { return }
         bufferingProgress = progress
     }
 
-    public func playBack(player _: some MediaPlayerProtocol, loopCount: Int) {
+    public func playBack(player: some MediaPlayerProtocol, loopCount: Int) {
+        guard player === self.player else { return }
         self.loopCount = loopCount
     }
 

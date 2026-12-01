@@ -47,13 +47,13 @@ public func makePlayer() -> any Player {
 }
 
 private enum ApplePlayerBridgeError: LocalizedError {
-    case invalidURL(String)
+    case invalidURL
     case pipUnavailable
 
     var errorDescription: String? {
         switch self {
-        case .invalidURL(let raw):
-            return "invalid media URL: \(raw)"
+        case .invalidURL:
+            return "invalid media URL"
         case .pipUnavailable:
             return "Picture in Picture is not ready for the active stream"
         }
@@ -72,7 +72,7 @@ private final class PassThroughRoutePickerView: AVRoutePickerView {
 @MainActor
 final class ApplePlayerView: NSView, Player {
     private let videoHostView = NSView(frame: .zero)
-    private var playerLayer: KSPlayerLayer?
+    private(set) var playerLayer: KSPlayerLayer?
     private var currentOptions: KSOptions?
     private var currentRequest: OpenRequest?
 
@@ -112,7 +112,9 @@ final class ApplePlayerView: NSView, Player {
     private var completedBytes: Int64 = 0
     private var completedDrops = 0
     private var airPlayPicker: AVRoutePickerView?
-    private var pipPanel: PictureInPicturePanel?
+    private var pipPanel: PictureInPicturePanel? {
+        didSet { playerLayer?.isPictureInPictureActive = pipPanel != nil }
+    }
     /// Observes AVKit's PiP window while the snapshot timer is paused.
     private var pipActiveCancellable: AnyCancellable?
 
@@ -204,26 +206,14 @@ final class ApplePlayerView: NSView, Player {
 
     func `open`(req: OpenRequest) throws {
         guard !closed else { throw NativeError.closed }
-        let trimmed = req.url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw ApplePlayerBridgeError.invalidURL(req.url)
-        }
-        let resolvedURL: URL
-        if trimmed.contains("://") {
-            guard let parsed = URL(string: trimmed) else {
-                throw ApplePlayerBridgeError.invalidURL(req.url)
-            }
-            resolvedURL = parsed
-        } else {
-            resolvedURL = URL(fileURLWithPath: trimmed)
-        }
+        let resolvedURL = try Self.mediaURL(req.url)
 
         teardownLayer(resetState: false)
 
         currentRequest = req
         desiredVolume = max(0, min(1, req.volume))
         desiredMuted = req.muted
-        desiredRate = req.rate > 0 ? req.rate : 1.0
+        desiredRate = req.rate.isFinite && req.rate > 0 ? max(0.25, min(4.0, req.rate)) : 1.0
         desiredPlaying = req.autoPlay
         aspectMode = req.aspectMode
         audioDelayMs = req.audioDelayMs
@@ -612,6 +602,34 @@ final class ApplePlayerView: NSView, Player {
 
     // MARK: - Helpers
 
+    private static let streamingSchemes: Set<String> = [
+        "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp",
+        "srt", "mms", "mmsh", "mmst",
+    ]
+
+    private static func mediaURL(_ input: String) throws -> URL {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ApplePlayerBridgeError.invalidURL }
+        let hasScheme = trimmed.range(of: #"^[a-zA-Z][a-zA-Z0-9+.-]*:"#, options: .regularExpression) != nil
+        if !hasScheme, !trimmed.contains("://") {
+            return URL(fileURLWithPath: trimmed)
+        }
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else {
+            throw ApplePlayerBridgeError.invalidURL
+        }
+        if scheme == "file" {
+            let host = url.host?.lowercased() ?? ""
+            guard (host.isEmpty || host == "localhost"), url.path.hasPrefix("/") else {
+                throw ApplePlayerBridgeError.invalidURL
+            }
+        } else {
+            guard streamingSchemes.contains(scheme), trimmed.dropFirst(scheme.count).hasPrefix("://") else {
+                throw ApplePlayerBridgeError.invalidURL
+            }
+        }
+        return url
+    }
+
     private func buildOptions(req: OpenRequest, url: URL) -> KSOptions {
         let options = ApplePlaybackOptions(preferredDPI: req.preferredDPI)
         options.automaticWindowResize = false
@@ -640,7 +658,7 @@ final class ApplePlayerView: NSView, Player {
         // KSPlayer auto-pick an embedded subtitle or decode every text track.
         options.autoSelectEmbedSubtitle = false
         options.videoDelay = -Double(req.audioDelayMs) / 1000.0
-        options.startPlayRate = Float(req.rate > 0 ? req.rate : 1.0)
+        options.startPlayRate = Float(desiredRate)
         options.canStartPictureInPictureAutomaticallyFromInline = false
 
         let minBuf = req.miniBufferSec > 0 ? req.miniBufferSec : 0.8

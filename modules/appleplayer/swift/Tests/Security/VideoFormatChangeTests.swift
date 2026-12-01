@@ -6,6 +6,35 @@ import VideoToolbox
 @testable import KSPlayer
 
 struct VideoFormatChangeTests {
+    @Test func containerFrameRatesMustBePositiveAndAtMost240() throws {
+        let context = try #require(avformat_alloc_context())
+        defer { avformat_free_context(context) }
+        let stream = try #require(avformat_new_stream(context, nil))
+        stream.pointee.codecpar.pointee.codec_type = AVMEDIA_TYPE_VIDEO
+        stream.pointee.codecpar.pointee.codec_id = AV_CODEC_ID_H264
+        stream.pointee.codecpar.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        stream.pointee.time_base = AVRational(num: 1, den: 1000)
+        for (num, den, expected, measured): (Int32, Int32, Float, Bool) in [
+            (30_000, 1_001, 30_000 / 1_001, true),
+            (240, 1, 240, true),
+            (241, 1, 24, false),
+            (1, 0, 24, false),
+            (0, 0, 24, false),
+            (-1, 1, 24, false),
+        ] {
+            stream.pointee.avg_frame_rate = AVRational(num: num, den: den)
+            let track = try #require(FFmpegAssetTrack(stream: stream, selectionChanged: {}))
+            #expect(track.nominalFrameRate == expected)
+            #expect(track.hasMeasuredFrameRate == measured)
+        }
+        stream.pointee.time_base = AVRational(num: 1, den: .max)
+        stream.pointee.duration = 1
+        stream.pointee.nb_frames = .max
+        let track = try #require(FFmpegAssetTrack(stream: stream, selectionChanged: {}))
+        #expect(track.nominalFrameRate == 24)
+        #expect(!track.hasMeasuredFrameRate)
+    }
+
     @Test(.enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)))
     func h264InBandResolutionChange() throws {
         // Two single-frame x264 baseline streams, each with SPS/PPS and an IDR.
@@ -103,8 +132,10 @@ struct VideoFormatChangeTests {
 
 private final class FormatCaptureOptions: KSOptions {
     var currentFormat: CMFormatDescription?
+    var currentRefreshRate: Float?
     override func updateVideo(refreshRate: Float, isDovi: Bool, formatDescription: CMFormatDescription?) {
         currentFormat = formatDescription
+        currentRefreshRate = refreshRate
     }
 }
 
@@ -117,6 +148,27 @@ private final class VideoSource: OutputRenderSourceDelegate {
 }
 
 extension VideoFormatChangeTests {
+    @MainActor @Test func displayLinkUsesBoundedFrameRates() throws {
+        let options = FormatCaptureOptions()
+        let view = MetalPlayView(options: options)
+        defer { view.invalidate() }
+        let source = VideoSource()
+        view.renderSource = source
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &buffer) == noErr)
+        let pixelBuffer = try #require(buffer)
+        for (fps, expected): (Float, Float) in [
+            (.infinity, 24), (.nan, 24), (-.infinity, 24), (.greatestFiniteMagnitude, 240),
+            (.leastNonzeroMagnitude, 1), (0, 1), (-1, 1), (120, 120),
+        ] {
+            let frame = VideoVTBFrame(fps: fps, isDovi: false)
+            frame.corePixelBuffer = pixelBuffer
+            source.frame = frame
+            view.readNextFrame()
+            #expect(options.currentRefreshRate == expected)
+        }
+    }
+
     @MainActor @Test func hardwareFramesUseCurrentImageBufferColorAttachments() throws {
         let options = FormatCaptureOptions()
         let view = MetalPlayView(options: options)

@@ -16,8 +16,8 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public private(set) var languageCode: String?
     public var nominalFrameRate: Float = 0
     var sourceFrameRate: Float?
-    /// hasMeasuredFrameRate is false when the container declared no frame rate
-    /// (avg_frame_rate 0/0). nominalFrameRate then carries the 24 fps pacing
+    /// hasMeasuredFrameRate is false when the container has no usable frame rate.
+    /// nominalFrameRate then carries the 24 fps pacing
     /// guess the decoder needs, but telemetry reports 0 so the app can keep
     /// the ffprobe rate instead of showing a fabricated 24 fps.
     public private(set) var hasMeasuredFrameRate = false
@@ -130,18 +130,16 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             }
             nominalFrameRate = max(Float(codecpar.sample_rate / frameSize), 48)
         } else {
+            let rate: Double
             if stream.pointee.duration > 0, stream.pointee.nb_frames > 0, stream.pointee.nb_frames != stream.pointee.duration {
-                nominalFrameRate = Float(stream.pointee.nb_frames) * Float(timebase.den) / (Float(stream.pointee.duration) * Float(timebase.num))
-                hasMeasuredFrameRate = nominalFrameRate > 0
+                rate = Double(stream.pointee.nb_frames) * Double(timebase.den) / (Double(stream.pointee.duration) * Double(timebase.num))
             } else if avgFrameRate.den > 0, avgFrameRate.num > 0 {
-                nominalFrameRate = Float(avgFrameRate.num) / Float(avgFrameRate.den)
-                hasMeasuredFrameRate = nominalFrameRate > 0
+                rate = Double(avgFrameRate.num) / Double(avgFrameRate.den)
             } else {
-                // No frame rate in the container: keep the 24 fps pacing guess
-                // for the decoder clock, but remember it was not measured.
-                nominalFrameRate = 24
-                hasMeasuredFrameRate = false
+                rate = 0
             }
+            hasMeasuredFrameRate = rate.isFinite && rate > 0 && rate <= 240
+            nominalFrameRate = hasMeasuredFrameRate ? Float(rate) : 24
         }
 
         if let value = metadata["language"], value != "und" {

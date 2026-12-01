@@ -303,10 +303,16 @@ open class KSOptions {
     }
 
     open func adaptable(state: VideoAdaptationState?) -> (Int64, Int64)? {
-        guard let state, let last = state.bitRateStates.last, CACurrentMediaTime() - last.time > maxBufferDuration / 2, let index = state.bitRates.firstIndex(of: last.bitRate) else {
+        guard let state, state.fps.isFinite, state.fps > 0,
+              maxBufferDuration.isFinite, maxBufferDuration >= 0,
+              let last = state.bitRateStates.last, CACurrentMediaTime() - last.time > maxBufferDuration / 2,
+              let index = state.bitRates.firstIndex(of: last.bitRate)
+        else {
             return nil
         }
-        let isUp = state.loadedCount > Int(Double(state.fps) * maxBufferDuration / 2)
+        let targetCount = Double(state.fps) * (maxBufferDuration / 2)
+        let threshold = targetCount >= Double(Int.max) ? Int.max : Int(targetCount)
+        let isUp = state.loadedCount > threshold
         if isUp != state.isPlayable {
             return nil
         }
@@ -341,12 +347,13 @@ open class KSOptions {
     }
 
     open func audioFrameMaxCount(fps: Float, channelCount: Int) -> UInt8 {
-        let count = (Int(fps) * channelCount) >> 2
-        if count >= UInt8.max {
-            return UInt8.max
-        } else {
-            return UInt8(count)
-        }
+        guard fps.isFinite, fps > 0, channelCount > 0 else { return 2 }
+        let count = Double(fps.rounded(.towardZero)) * Double(channelCount) / 4
+        return UInt8(min(Double(UInt8.max), max(2, count)))
+    }
+
+    static func boundedVideoFrameRate(_ fps: Float) -> Float {
+        fps.isFinite ? min(240, max(1, fps)) : 24
     }
 
     /// customize dar
@@ -476,6 +483,7 @@ open class KSOptions {
     }
 
     open func videoClockSync(main: KSClock, nextVideoTime: TimeInterval, fps: Double, frameCount: Int) -> (Double, ClockProcessType) {
+        let fps = fps.isFinite && fps > 0 ? fps : 24
         let desire = main.getTime() - videoDelay
         let diff = nextVideoTime - desire
 //        print("[video] video diff \(diff) nextVideoTime \(nextVideoTime) main \(main.time.seconds)")

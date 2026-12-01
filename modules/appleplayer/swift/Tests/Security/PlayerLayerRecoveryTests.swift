@@ -124,6 +124,35 @@ struct PlayerLayerRecoveryTests {
         #expect(PlaybackHTTPError.statusCode(for: error) == status)
     }
 
+    @Test func stalePlayerCallbacksCannotChangeActivePlayback() throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let primary = try #require(layer.player as? RecordingPlayer)
+        layer.play()
+        primary.becomeReady()
+        layer.finish(player: primary, error: CocoaError(.fileReadCorruptFile))
+        let backup = try #require(layer.player as? BackupPlayer)
+        backup.becomeReady()
+        try #require(layer.state == .bufferFinished)
+        try #require(layer.holdsSleepAssertion)
+
+        layer.changeBuffering(player: backup, progress: 85)
+        layer.playBack(player: backup, loopCount: 3)
+        primary.pause()
+        layer.changeLoadState(player: primary)
+        layer.changeBuffering(player: primary, progress: 20)
+        layer.playBack(player: primary, loopCount: 4)
+        #expect(layer.state == .bufferFinished)
+        #expect(layer.holdsSleepAssertion)
+        #expect(layer.bufferingProgress == 85)
+        #expect(layer.loopCount == 3)
+
+        backup.pause()
+        layer.changeLoadState(player: backup)
+        #expect(layer.state == .paused)
+        #expect(!layer.holdsSleepAssertion)
+    }
+
     @Test(arguments: [408, 429, 503])
     func retryableHTTPFailureAllowsFallback(status: Int) {
         let layer = makeLayer(autoplay: true)
@@ -156,6 +185,24 @@ struct PlayerLayerRecoveryTests {
         layer.play()
         #expect(layer.holdsSleepAssertion)
         center.post(name: NSWindow.willCloseNotification, object: window)
+        #expect(!layer.holdsSleepAssertion)
+    }
+
+    @Test func pictureInPictureKeepsDisplayAwakeWhenPlaybackWindowIsMinimized() throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        layer.setPlaybackWindow(window)
+        layer.play()
+        try #require(layer.holdsSleepAssertion)
+        layer.isPictureInPictureActive = true
+        NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: window)
+        #expect(layer.holdsSleepAssertion)
+        layer.pause()
+        #expect(!layer.holdsSleepAssertion)
+        layer.play()
+        #expect(layer.holdsSleepAssertion)
+        layer.isPictureInPictureActive = false
         #expect(!layer.holdsSleepAssertion)
     }
 }

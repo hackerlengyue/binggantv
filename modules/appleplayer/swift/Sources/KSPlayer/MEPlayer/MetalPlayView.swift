@@ -193,7 +193,7 @@ extension MetalPlayView {
                 return
             }
             isDovi = frame.isDovi
-            fps = frame.fps
+            fps = KSOptions.boundedVideoFrameRate(frame.fps)
             let cmtime = frame.cmtime
             if let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
                 if displayView.isHidden {

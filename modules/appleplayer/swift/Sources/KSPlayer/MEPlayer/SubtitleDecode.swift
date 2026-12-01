@@ -54,7 +54,7 @@ class SubtitleDecode: DecodeProtocol {
             return
         }
         var subtitle = AVSubtitle()
-        defer { avsubtitle_free(&subtitle) }
+        defer { Self.freeSubtitle(&subtitle) }
         var gotsubtitle = Int32(0)
         let result = avcodec_decode_subtitle2(codecContext, &subtitle, &gotsubtitle, corePacket)
         guard result >= 0 else {
@@ -117,13 +117,29 @@ class SubtitleDecode: DecodeProtocol {
         codecContext = nil
     }
 
-    private func text(subtitle: AVSubtitle) -> [SubtitlePart] {
+    static func freeSubtitle(_ subtitle: inout AVSubtitle) {
+        // avsubtitle_free dereferences every rectangle. Keep all owned
+        // rectangles, including entries beyond the rendering limit.
+        var count = 0
+        if let rects = subtitle.rects {
+            for i in 0 ..< Int(subtitle.num_rects) {
+                guard let rect = rects[i] else { continue }
+                rects[count] = rect
+                count += 1
+            }
+        }
+        subtitle.num_rects = UInt32(count)
+        avsubtitle_free(&subtitle)
+    }
+
+    func text(subtitle: AVSubtitle) -> [SubtitlePart] {
+        guard let rects = subtitle.rects, subtitle.num_rects > 0 else { return [] }
         var parts = [SubtitlePart]()
         var images = [(CGRect, CGImage)]()
         var origin: CGPoint = .zero
         var attributedString: NSMutableAttributedString?
-        for i in 0 ..< Int(subtitle.num_rects) {
-            guard let rect = subtitle.rects[i]?.pointee else {
+        for i in 0 ..< min(Int(subtitle.num_rects), 256) {
+            guard let rect = rects[i]?.pointee else {
                 continue
             }
             if i == 0 {

@@ -42,7 +42,10 @@ extension UnsafeMutablePointer where Pointee == AVCodecContext {
 extension AVCodecContext {
     func parseASSEvents() -> Int {
         var subtitleASSEvents = 10
-        if subtitle_header_size > 0, let events = String(data: Data(bytes: subtitle_header, count: Int(subtitle_header_size)), encoding: .ascii), let eventsRange = events.range(of: "[Events]") {
+        if let subtitle_header, subtitle_header_size > 0, subtitle_header_size <= 1 << 20,
+           let events = String(data: Data(bytes: subtitle_header, count: Int(subtitle_header_size)), encoding: .ascii),
+           let eventsRange = events.range(of: "[Events]")
+        {
             var range = eventsRange.upperBound ..< events.endIndex
             if let eventsRange = events.range(of: "Format:", options: String.CompareOptions(rawValue: 0), range: range, locale: nil) {
                 range = eventsRange.upperBound ..< events.endIndex

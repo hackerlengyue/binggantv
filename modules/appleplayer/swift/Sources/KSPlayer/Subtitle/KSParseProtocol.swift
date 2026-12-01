@@ -159,6 +159,11 @@ public struct ASSStyle {
     let textPosition: TextPosition
 }
 
+private func assFontSize(_ size: Double) -> CGFloat? {
+    guard size.isFinite, size > 0 else { return nil }
+    return CGFloat(min(256, max(6, size)))
+}
+
 // swiftlint:disable cyclomatic_complexity
 extension String {
     func build(textPosition: inout TextPosition, attributed: [NSAttributedString.Key: Any]? = nil) -> NSAttributedString {
@@ -194,7 +199,7 @@ extension String {
             return NSAttributedString(string: self, attributes: attributes)
         }
         var fontName: String?
-        var fontSize: Float?
+        var fontSize: CGFloat?
         let subStyleArr = style.components(separatedBy: "\\")
         var shadow = attributes[.shadow] as? NSShadow
         for item in subStyleArr {
@@ -216,7 +221,7 @@ extension String {
                 if char == "n" {
                     fontName = scanner.scanUpToCharacters(from: .newlines)
                 } else if char == "s" {
-                    fontSize = scanner.scanFloat()
+                    fontSize = scanner.scanDouble().flatMap(assFontSize)
                 }
             case "i":
                 attributes[.obliqueness] = scanner.scanFloat()
@@ -254,10 +259,14 @@ extension String {
                 break
             }
         }
-        // Apply font attributes if available
-        if let fontName, let fontSize {
-            let font = UIFont(name: fontName, size: CGFloat(fontSize)) ?? UIFont.systemFont(ofSize: CGFloat(fontSize))
-            attributes[.font] = font
+        if let fontSize {
+            if let fontName {
+                attributes[.font] = UIFont(name: fontName, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
+            } else if let font = attributes[.font] as? UIFont {
+                attributes[.font] = UIFont(descriptor: font.fontDescriptor, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
+            } else {
+                attributes[.font] = UIFont.systemFont(ofSize: fontSize)
+            }
         }
         return NSAttributedString(string: self, attributes: attributes)
     }
@@ -266,10 +275,10 @@ extension String {
 public extension [String: String] {
     func parseASSStyle() -> ASSStyle {
         var attributes: [NSAttributedString.Key: Any] = [:]
-        if let fontName = self["Fontname"], let fontSize = self["Fontsize"].flatMap(Double.init) {
+        if let fontName = self["Fontname"], let fontSize = self["Fontsize"].flatMap(Double.init).flatMap(assFontSize) {
             var font = UIFont(name: fontName, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
-            if let degrees = self["Angle"].flatMap(Double.init), degrees != 0 {
-                let radians = CGFloat(degrees * .pi / 180.0)
+            if let degrees = self["Angle"].flatMap(Double.init), degrees.isFinite, degrees != 0 {
+                let radians = CGFloat(degrees.truncatingRemainder(dividingBy: 360) * (.pi / 180))
                 #if !canImport(UIKit)
                 let matrix = AffineTransform(rotationByRadians: radians)
                 #else

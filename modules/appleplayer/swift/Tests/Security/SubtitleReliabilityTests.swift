@@ -1,9 +1,88 @@
+import AppKit
 import Foundation
 import Libavformat
+import Libavutil
 import Testing
 @testable import KSPlayer
 
 struct SubtitleReliabilityTests {
+    @Test func subtitleRectanglesAndASSHeadersAreBounded() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+        let decoder = SubtitleDecode(assetTrack: track, options: KSOptions())
+        var subtitle = AVSubtitle()
+        subtitle.num_rects = 257
+        #expect(decoder.text(subtitle: subtitle).isEmpty)
+        SubtitleDecode.freeSubtitle(&subtitle)
+        #expect(subtitle.num_rects == 0)
+
+        var character = Array("a".utf8CString)
+        subtitle.num_rects = 257
+        character.withUnsafeMutableBufferPointer { bytes in
+            var rectangle = AVSubtitleRect()
+            rectangle.text = bytes.baseAddress
+            withUnsafeMutablePointer(to: &rectangle) { pointer in
+                var rects = Array<UnsafeMutablePointer<AVSubtitleRect>?>(repeating: pointer, count: 257)
+                rects.withUnsafeMutableBufferPointer { buffer in
+                    subtitle.rects = buffer.baseAddress
+                    #expect(decoder.text(subtitle: subtitle).first?.text?.string == String(repeating: "a", count: 256))
+                }
+            }
+        }
+
+        var ownedSubtitle = AVSubtitle()
+        let array = try #require(av_calloc(2, MemoryLayout<UnsafeMutablePointer<AVSubtitleRect>?>.stride))
+        ownedSubtitle.rects = array.bindMemory(to: UnsafeMutablePointer<AVSubtitleRect>?.self, capacity: 2)
+        ownedSubtitle.num_rects = 2
+        defer { SubtitleDecode.freeSubtitle(&ownedSubtitle) }
+        let rect = try #require(av_mallocz(MemoryLayout<AVSubtitleRect>.stride))
+        ownedSubtitle.rects[1] = rect.bindMemory(to: AVSubtitleRect.self, capacity: 1)
+        SubtitleDecode.freeSubtitle(&ownedSubtitle)
+        #expect(ownedSubtitle.rects == nil)
+
+        let limit = 1 << 20
+        var context = AVCodecContext()
+        context.subtitle_header_size = 32
+        #expect(context.parseASSEvents() == 10)
+        let header = Array("[Events]\nFormat: Layer, Start, End, Text\n".utf8)
+        var storage = header + Array(repeating: UInt8(32), count: limit + 1 - header.count)
+        storage.withUnsafeMutableBufferPointer { bytes in
+            context.subtitle_header = bytes.baseAddress
+            context.subtitle_header_size = 0
+            #expect(context.parseASSEvents() == 10)
+            context.subtitle_header_size = Int32(limit)
+            #expect(context.parseASSEvents() == 4)
+            context.subtitle_header_size = Int32(limit + 1)
+            #expect(context.parseASSEvents() == 10)
+        }
+    }
+
+    @Test func assFontSizesAndAnglesAreSafeForNativeFonts() throws {
+        let base = ["Fontname": "Helvetica", "Fontsize": "20"].parseASSStyle()
+        let baseFont = try #require(base.attrs[.font] as? NSFont)
+        for size in ["NaN", "Inf", "-Inf", "-100", "0"] {
+            #expect(["Fontname": "Helvetica", "Fontsize": size].parseASSStyle().attrs[.font] == nil)
+            var position = base.textPosition
+            let inline = "{\\fs\(size)}text".build(textPosition: &position, attributed: base.attrs)
+            #expect((inline.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == 20)
+        }
+        for (size, expected): (String, CGFloat) in [("1e9", 256), ("0.1", 6), ("18", 18)] {
+            let style = ["Fontname": "Helvetica", "Fontsize": size].parseASSStyle()
+            #expect((style.attrs[.font] as? NSFont)?.pointSize == expected)
+            var position = base.textPosition
+            let inline = "{\\fs\(size)}text".build(textPosition: &position, attributed: base.attrs)
+            #expect((inline.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == expected)
+        }
+        for angle in ["NaN", "Inf", "-Inf"] {
+            let style = ["Fontname": "Helvetica", "Fontsize": "20", "Angle": angle].parseASSStyle()
+            #expect((style.attrs[.font] as? NSFont)?.fontDescriptor == baseFont.fontDescriptor)
+        }
+        let rotated = ["Fontname": "Helvetica", "Fontsize": "20", "Angle": "9e307"].parseASSStyle()
+        #expect(rotated.attrs[.font] is NSFont)
+    }
+
     @Test func closedCaptionsFollowReorderedVideoAndOwnPaddedPacketData() throws {
         var parameters = AVCodecParameters()
         parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
