@@ -621,19 +621,19 @@ func (c *Controller) deleteOpenHomeEntry(requestID uint64, dev Device, entryID u
 }
 
 func (c *Controller) Play(ctx context.Context) error {
-	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
+	return c.runPlaybackCommand(ctx, func(ctx context.Context, dev Device) error {
 		return c.client.playDevice(ctx, dev)
 	})
 }
 
 func (c *Controller) Pause(ctx context.Context) error {
-	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
+	return c.runPlaybackCommand(ctx, func(ctx context.Context, dev Device) error {
 		return c.client.pauseDevice(ctx, dev)
 	})
 }
 
 func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
-	return c.runCommand(ctx, func(ctx context.Context, dev Device) error {
+	return c.runPlaybackCommand(ctx, func(ctx context.Context, dev Device) error {
 		if dev.usesOpenHomePlaylist() {
 			return c.client.openHomeSeekSecondAbsolute(ctx, dev.OpenHomePlaylistControlURL, d)
 		}
@@ -1269,6 +1269,24 @@ func (c *Controller) Close() {
 	if externalTeardownDone != nil {
 		<-externalTeardownDone
 	}
+}
+
+// runPlaybackCommand verifies the current OpenHome track under the session
+// command gate. The monitor handles teardown if the renderer has advanced.
+func (c *Controller) runPlaybackCommand(ctx context.Context, command func(context.Context, Device) error) error {
+	return c.runSessionCommand(ctx, func(ctx context.Context, session *castSession) error {
+		dev := session.device
+		if dev.usesOpenHomePlaylist() {
+			owned, err := c.client.ownsOpenHomeEntry(ctx, dev.OpenHomePlaylistControlURL, session.openHomeEntry())
+			if err != nil {
+				return err
+			}
+			if !owned {
+				return ErrNoActiveCast
+			}
+		}
+		return command(ctx, dev)
+	})
 }
 
 func (c *Controller) runCommand(ctx context.Context, command func(context.Context, Device) error) error {

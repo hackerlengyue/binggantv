@@ -150,16 +150,21 @@ func (c *Client) pauseDevice(ctx context.Context, device Device) error {
 	return c.PauseWithService(ctx, device.AVTransportURL, device.AVTransportService())
 }
 
+func (c *Client) ownsOpenHomeEntry(ctx context.Context, controlURL string, entryID uint64) (bool, error) {
+	if entryID == 0 {
+		return false, nil
+	}
+	currentID, err := c.openHomeID(ctx, controlURL)
+	return err == nil && currentID == entryID, err
+}
+
 // stopPlayback ends playback on a renderer. An OpenHome playlist may already
 // have advanced to a track that belongs to someone else.
 func (c *Client) stopPlayback(ctx context.Context, device Device, entryID uint64) error {
 	if device.usesOpenHomePlaylist() {
-		if entryID == 0 {
-			return nil
-		}
 		controlURL := device.OpenHomePlaylistControlURL
-		id, err := c.openHomeID(ctx, controlURL)
-		if err != nil || id != entryID {
+		owned, err := c.ownsOpenHomeEntry(ctx, controlURL, entryID)
+		if err != nil || !owned {
 			return err
 		}
 		return c.OpenHomeStop(ctx, controlURL)

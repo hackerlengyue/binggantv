@@ -122,7 +122,8 @@ var captionTags = regexp.MustCompile(`(?i)</?(?:b|i|u|s|font|c|v|lang|ruby|rt)(?
 
 // ParseSRT returns valid SubRip cues in start-time order.
 func ParseSRT(raw string) []Cue {
-	return parseArrowCues(captionLines(raw), false)
+	lines := captionLines(raw)
+	return parseArrowCues(lines.next, false)
 }
 
 // ParseWebVTT returns valid WebVTT cues in start-time order.
@@ -130,73 +131,110 @@ func ParseWebVTT(raw string) []Cue {
 	return parseWebVTTLines(captionLines(raw))
 }
 
-// parseWebVTTLines parses WebVTT from already split lines.
-func parseWebVTTLines(lines []string) []Cue {
-	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
-		lines = lines[1:]
-	}
-	if len(lines) > 0 && isVTTHeader(strings.TrimSpace(lines[0])) {
-		// A blank line separates the WebVTT header metadata from the body. A
-		// malformed stream without one keeps the first real cue-timing line;
-		// metadata that merely contains "-->" must not shadow that cue.
-		for len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
-			if _, _, ok := parseCueTimingLine(lines[0]); ok {
+func parseWebVTTLines(lines captionInput) []Cue {
+	for len(lines) > 0 {
+		before := lines
+		line, _ := lines.next()
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !isVTTHeader(line) {
+			lines = before
+			break
+		}
+		// A malformed header without a blank separator ends at the first
+		// real timing line. Metadata may itself contain an arrow.
+		for len(lines) > 0 {
+			before = lines
+			line, _ = lines.next()
+			if strings.TrimSpace(line) == "" {
 				break
 			}
-			lines = lines[1:]
+			if _, _, ok := parseCueTimingLine(line); ok {
+				lines = before
+				break
+			}
+		}
+		break
+	}
+	return parseArrowCues(lines.next, true)
+}
+
+// A copy of the cursor can inspect the format without consuming parser input.
+type captionInput string
+
+func captionLines(raw string) captionInput {
+	return captionInput(strings.TrimPrefix(raw, "\ufeff"))
+}
+
+func (lines *captionInput) next() (string, bool) {
+	raw := string(*lines)
+	if raw == "" {
+		return "", false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\n' || raw[i] == '\r' {
+			end := i + 1
+			if raw[i] == '\r' && end < len(raw) && raw[end] == '\n' {
+				end++
+			}
+			*lines = captionInput(raw[end:])
+			return raw[:i], true
 		}
 	}
-	return parseArrowCues(lines, true)
+	*lines = ""
+	return raw, true
 }
 
-func captionLines(raw string) []string {
-	raw = strings.TrimPrefix(raw, "\ufeff")
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	return strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n")
-}
-
-func parseArrowCues(lines []string, vtt bool) []Cue {
+func parseArrowCues(next func() (string, bool), vtt bool) []Cue {
 	var cues []Cue
-	for len(lines) > 0 {
-		if strings.TrimSpace(lines[0]) == "" {
-			lines = lines[1:]
+	for {
+		first, more := next()
+		if !more {
+			break
+		}
+		first = strings.TrimSpace(first)
+		if first == "" {
 			continue
 		}
-		end := 1
-		for end < len(lines) && strings.TrimSpace(lines[end]) != "" {
-			end++
-		}
-		block := lines[:end]
-		lines = lines[end:]
+		note := false
 		if vtt {
-			note, _, _ := strings.Cut(strings.TrimSpace(block[0]), " ")
-			note, _, _ = strings.Cut(note, "\t")
-			if note == "NOTE" {
+			kind, _, _ := strings.Cut(first, " ")
+			kind, _, _ = strings.Cut(kind, "\t")
+			note = kind == "NOTE"
+		}
+		start, stop, timed := parseCueTimingLine(first)
+		if !timed && !note {
+			// Both formats permit one identifier immediately before timing.
+			line, _ := next()
+			if strings.TrimSpace(line) == "" {
 				continue
 			}
+			start, stop, timed = parseCueTimingLine(line)
 		}
 
-		// Both formats permit a cue identifier on the line before timing. A line
-		// containing "-->" is only timing when both sides parse as timestamps, so
-		// header-style metadata cannot swallow the cue that follows it.
-		start, stop, ok := parseCueTimingLine(block[0])
-		if !ok {
-			block = block[1:]
-			if len(block) < 2 {
-				continue
+		var text strings.Builder
+		for {
+			line, more := next()
+			if !more || strings.TrimSpace(line) == "" {
+				break
 			}
-			start, stop, ok = parseCueTimingLine(block[0])
-			if !ok {
-				continue
+			if timed && !note {
+				if text.Len() > 0 {
+					text.WriteByte('\n')
+				}
+				text.WriteString(line)
 			}
-		} else if len(block) < 2 {
+		}
+		if text.Len() == 0 {
 			continue
 		}
-		text := strings.Join(block[1:], "\n")
-		if strings.Contains(text, "<") {
-			text = captionTags.ReplaceAllString(text, "")
+		body := text.String()
+		if strings.Contains(body, "<") {
+			body = captionTags.ReplaceAllString(body, "")
 		}
-		cues = appendCueAt(cues, start, stop, html.UnescapeString(text))
+		cues = appendCueAt(cues, start, stop, html.UnescapeString(body))
 	}
 	return sortCues(cues)
 }
@@ -238,14 +276,14 @@ func ParseASS(raw string) []Cue {
 	return parseASSLines(captionLines(raw))
 }
 
-// parseASSLines parses ASS/SSA from already split lines.
-func parseASSLines(lines []string) []Cue {
+func parseASSLines(lines captionInput) []Cue {
 	var cues []Cue
 	var scratch []byte
 	var values [maxASSFormatFields]string
 	inEvents := true // also accept a standalone events block
 	count, startIndex, endIndex, textIndex := 10, 1, 2, 9
-	for _, line := range lines {
+	for len(lines) > 0 {
+		line, _ := lines.next()
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			inEvents = strings.EqualFold(line, "[Events]")
@@ -647,7 +685,8 @@ func ParseAuto(raw string) []Cue {
 
 func parseCaptionText(raw string) []Cue {
 	lines := captionLines(raw)
-	for _, line := range lines {
+	for probe := lines; len(probe) > 0; {
+		line, _ := probe.next()
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -661,7 +700,8 @@ func parseCaptionText(raw string) []Cue {
 		}
 		break
 	}
-	if cues := parseArrowCues(lines, false); len(cues) > 0 {
+	srt := lines
+	if cues := parseArrowCues(srt.next, false); len(cues) > 0 {
 		return cues
 	}
 	return parseASSLines(lines)
@@ -1473,7 +1513,15 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL, inputTarget str
 		if len(block) == 0 {
 			return
 		}
-		parsed := parseArrowCues(block, true)
+		remaining := block
+		parsed := parseArrowCues(func() (string, bool) {
+			if len(remaining) == 0 {
+				return "", false
+			}
+			line := remaining[0]
+			remaining = remaining[1:]
+			return line, true
+		}, true)
 		block = block[:0]
 		// The 32 MiB cap guards one cue block, not the whole stream: a live
 		// subtitle track can legitimately run for days.

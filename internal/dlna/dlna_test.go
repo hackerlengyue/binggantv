@@ -827,13 +827,17 @@ func TestOpenHomeSeekAndStopRespectCastTrack(t *testing.T) {
 			if err := c.Cast(t.Context(), dev, "Radio", "http://example.test/radio.mp3", nil, false, nil); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.Seek(t.Context(), 65*time.Second+time.Millisecond); err != nil {
-				t.Error(err)
+			if err := c.Seek(t.Context(), 65*time.Second+time.Millisecond); (err != nil) != (current != "7") {
+				t.Errorf("seek %s: %v", current, err)
 			}
 			if err := c.Stop(t.Context()); (err != nil) != (current == "invalid") {
 				t.Fatalf("stop %s: %v", current, err)
 			}
-			want := []string{"Insert", "SeekId", "Play", "SeekSecondAbsolute", "Id"}
+			want := []string{"Insert", "SeekId", "Play", "Id"}
+			if current == "7" {
+				want = append(want, "SeekSecondAbsolute")
+			}
+			want = append(want, "Id")
 			if current == "7" {
 				want = append(want, "Stop")
 			}
