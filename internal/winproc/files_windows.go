@@ -17,7 +17,9 @@ func RetrySharingViolation(change func() error) error {
 	for attempt := 0; ; attempt++ {
 		err := change()
 		// A rename over an open destination can also report access denied.
-		if attempt == retries || (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
+		if attempt == retries ||
+			!(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+				errors.Is(err, windows.ERROR_DELETE_PENDING) || errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
 			return err
 		}
 		time.Sleep(retryDelay)

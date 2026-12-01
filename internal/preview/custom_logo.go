@@ -20,6 +20,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"binggantv/internal/store/fileops"
 	"binggantv/internal/winproc"
 )
 
@@ -275,31 +276,29 @@ func legacyLogoStemOK(key string) bool {
 }
 
 // windowsReservedDeviceStem reports whether key's first dot-separated component
-// is a Windows reserved device name: CON, PRN, AUX, NUL, COM1-COM9 or
-// LPT1-LPT9, case-insensitively. Windows resolves these names to devices in
-// every directory with or without an extension, so they must hash instead of
-// being used verbatim ("h~<sha256>.png" is a normal file).
+// case-insensitively matches a Windows device name. Hash these stems to keep
+// the filename usable on Windows, including when the stem has an extension.
 func windowsReservedDeviceStem(key string) bool {
 	base := key
 	if idx := strings.IndexByte(base, '.'); idx >= 0 {
 		base = base[:idx]
 	}
 	switch strings.ToLower(base) {
-	case "con", "prn", "aux", "nul":
+	case "con", "prn", "aux", "nul", "conin$", "conout$":
 		return true
 	}
 	if len(base) == 4 {
 		switch strings.ToLower(base[:3]) {
 		case "com", "lpt":
-			return base[3] >= '1' && base[3] <= '9'
+			return base[3] >= '0' && base[3] <= '9'
 		}
 	}
 	return false
 }
 
 // writeLogoFileAtomic commits data to destDir/base through a temporary file in
-// the same directory followed by os.Rename, so a crash mid-write never leaves a
-// truncated logo that the resolver would index. The file is created 0600.
+// the same directory. The file is created 0600 and published only after its
+// contents are fully written.
 func writeLogoFileAtomic(destDir, base string, data []byte) (string, error) {
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return "", fmt.Errorf("导入台标失败：创建目录出错：%w", err)
@@ -331,7 +330,7 @@ func writeLogoFileAtomic(destDir, base string, data []byte) (string, error) {
 		return "", fmt.Errorf("导入台标失败：关闭临时文件出错：%w", err)
 	}
 	dest := filepath.Join(destDir, base)
-	if err := winproc.RetrySharingViolation(func() error { return os.Rename(tmpName, dest) }); err != nil {
+	if err := fileops.Replace(tmpName, dest); err != nil {
 		return "", fmt.Errorf("导入台标失败：保存台标出错：%w", err)
 	}
 	committed = true

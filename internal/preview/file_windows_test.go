@@ -51,7 +51,12 @@ func TestWindowsLogoReaderSharesDeleteOnLongPath(t *testing.T) {
 }
 
 func TestWindowsLogoFileChangeRetriesSharingErrors(t *testing.T) {
-	for _, errno := range []error{windows.ERROR_SHARING_VIOLATION, windows.ERROR_ACCESS_DENIED} {
+	for _, errno := range []error{
+		windows.ERROR_SHARING_VIOLATION,
+		windows.ERROR_LOCK_VIOLATION,
+		windows.ERROR_DELETE_PENDING,
+		windows.ERROR_ACCESS_DENIED,
+	} {
 		attempts := 0
 		err := winproc.RetrySharingViolation(func() error {
 			attempts++
@@ -71,6 +76,29 @@ func TestWindowsLogoFileChangeRetriesSharingErrors(t *testing.T) {
 	})
 	if !errors.Is(err, os.ErrNotExist) || attempts != 1 {
 		t.Errorf("nontransient error: attempts=%d, err=%v", attempts, err)
+	}
+}
+
+func TestWindowsWriteLogoFileAtomicReplacesReadOnlyFile(t *testing.T) {
+	dir := t.TempDir()
+	const base = "channel.png"
+	path, err := writeLogoFileAtomic(dir, base, []byte("old logo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := writeLogoFileAtomic(dir, base, []byte("new logo")); err != nil || got != path {
+		t.Fatalf("replacing read-only logo: path = %q, want %q, err = %v", got, path, err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new logo" {
+		t.Fatalf("replacement contents = %q, err = %v", data, err)
+	}
+	if info, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm()&0o200 == 0 {
+		t.Fatalf("replacement mode = %v, want writable", info.Mode())
 	}
 }
 
