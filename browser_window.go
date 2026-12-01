@@ -696,6 +696,13 @@ var browserStopFindInPage = func(wv *mygo.WebView) {
 	wv.Page().StopFindInPage()
 }
 
+// browserFocusView returns keyboard focus to the live page.
+var browserFocusView = func(wv *mygo.WebView) {
+	if wv != nil && !wv.IsDestroyed() {
+		wv.Focus()
+	}
+}
+
 // browserUserAgentOf reads the page's user agent, which its sniffed streams carry, without
 // touching a view that is gone.
 func browserUserAgentOf(wv *mygo.WebView) string {
@@ -1490,9 +1497,7 @@ func (st *browserWindowState) blurBrowserAddress(c *ui.Context, tab *browserTab)
 	st.mu.Lock()
 	wv := tab.webView
 	st.mu.Unlock()
-	if wv != nil && !wv.IsDestroyed() {
-		wv.Focus()
-	}
+	browserFocusView(wv)
 }
 
 // browserNavigate turns one address-bar entry into a URL and loads it.
@@ -1602,39 +1607,37 @@ func browserLoadErrorDescription(language string, e *mygo.LoadError) string {
 	}
 	switch e.Code {
 	case 1:
-		return "The site's security certificate does not match its address"
+		return i18n.T(language, "网站的安全证书与其地址不匹配")
 	case 2:
-		return "The site's security certificate has expired"
+		return i18n.T(language, "网站的安全证书已过期")
 	case 3:
-		return "The client certificate is invalid"
+		return i18n.T(language, "客户端证书无效")
 	case 4:
-		return "The site's security certificate was revoked"
+		return i18n.T(language, "网站的安全证书已被吊销")
 	case 5:
-		return "The site's security certificate is invalid"
+		return i18n.T(language, "网站的安全证书无效")
 	case 6:
-		return "The server is unreachable"
+		return i18n.T(language, "无法访问服务器")
 	case 7:
 		return i18n.T(language, "连接超时")
 	case 8:
-		return "The server sent an invalid HTTP response"
-	case 9:
+		return i18n.T(language, "服务器返回了无效的 HTTP 响应")
+	case 9, 11:
 		return i18n.T(language, "网络连接已断开")
 	case 10:
-		return "The connection was reset by the server"
-	case 11:
-		return i18n.T(language, "网络连接已断开")
+		return i18n.T(language, "服务器重置了连接")
 	case 12:
-		return "Could not connect to the server"
+		return i18n.T(language, "无法连接到服务器")
 	case 13:
-		return "Could not resolve the site's address"
+		return i18n.T(language, "无法解析网站地址")
 	case 15:
-		return "The page could not be redirected"
+		return i18n.T(language, "无法重定向页面")
 	case 16:
-		return "An unexpected browser error occurred"
+		return i18n.T(language, "浏览器发生意外错误")
 	case 17:
-		return "The site requires you to sign in"
+		return i18n.T(language, "网站要求登录")
 	case 18:
-		return "The proxy server requires authentication"
+		return i18n.T(language, "代理服务器需要身份验证")
 	default:
 		return e.Description
 	}
@@ -2527,6 +2530,7 @@ func (a *app) browserCloseFind(st *browserWindowState) {
 	}
 	st.mu.Unlock()
 	st.stopBrowserFind(wv)
+	browserFocusView(wv)
 }
 
 // stopBrowserFind queues the highlight cleanup behind any evaluation in
@@ -2982,7 +2986,7 @@ func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
 			return err
 		}
 		a.applyCommittedNewConfig(cfg, false)
-		a.setNotice(a.locText("已添加到配置「")+cfg.DisplayTitle()+"」", false)
+		a.setNotice(i18n.Tf(a.settings.language, "已添加到配置「%s」", cfg.DisplayTitle()), false)
 		return nil
 	}
 	a.browserCreatingConfig = true
@@ -2990,7 +2994,7 @@ func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
 		pending := a.browserPendingAdds
 		a.browserCreatingConfig = false
 		a.browserPendingAdds = nil
-		a.setNotice(a.locText("已添加到配置「")+saved.DisplayTitle()+"」", false)
+		a.setNotice(i18n.Tf(a.settings.language, "已添加到配置「%s」", saved.DisplayTitle()), false)
 		for _, ch := range pending {
 			if err := a.addBrowserChannel(saved, ch); err != nil {
 				a.setNotice(err.Error(), true)
@@ -3007,7 +3011,7 @@ func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
 func (a *app) addBrowserChannel(cfg *model.Config, ch model.Channel) error {
 	mutate := func(cp *model.Config) error { return source.AddSingleChannel(cp, ch) }
 	done := func(saved *model.Config) {
-		a.setNotice(a.locText("已添加到配置「")+saved.DisplayTitle()+"」", false)
+		a.setNotice(i18n.Tf(a.settings.language, "已添加到配置「%s」", saved.DisplayTitle()), false)
 	}
 	if a.store != nil && a.hasDispatcher() {
 		a.mutateStoredChannels(cfg.ID, mutate, done)

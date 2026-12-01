@@ -52,8 +52,8 @@ func TestQuickPlayProbeHeadersHandoffAndDraft(t *testing.T) {
 		t.Fatal("subscription draft did not inherit the probe request")
 	}
 	handoff := combineStandardHeaders(a.formUA, a.formReferer, a.formHeaders)
-	if handoff["X-Global"] != "configured" || handoff["X-Override"] != "local" {
-		t.Fatalf("handoff headers=%v", handoff)
+	if handoff["X-Global"] != "" || handoff["X-Override"] != "local" {
+		t.Fatalf("handoff headers=%v (want only explicit Quick Play headers, not global X-Global)", handoff)
 	}
 }
 

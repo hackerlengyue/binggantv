@@ -150,14 +150,19 @@ func titleBarEdgeInsets(c *ui.Context, bar ui.TitleBar, isLeadingPane bool) (lef
 
 // lobeActionIcon renders a compact Lobe ActionIcon (28x28) suitable for window titlebars and toolbars.
 func lobeActionIcon(c *ui.Context, svg *ui.SVG, title string, active, disabled bool) bool {
-	btn := action.ActionIcon(c, svg, action.ActionIconProps{
+	base := ui.ButtonBase(c).Disabled(disabled)
+	btn := action.StyleActionIcon(c, base, svg, action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 28,
 		GlyphSize: 15,
 		Active:    active,
 		Title:     title,
-	}).Disabled(disabled)
-	return btn.Clicked()
+	})
+	if disabled {
+		btn.Cursor(ui.CursorDefault).Background(ui.Transparent).Border(1, ui.Transparent).
+			TextColor(lobeTokens(c).TextTertiary)
+	}
+	return !disabled && btn.Clicked()
 }
 
 // lobeActionToggle renders a compact Lobe ActionIcon toggle bound to *on, returning true on click.

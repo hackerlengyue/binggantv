@@ -798,13 +798,15 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	sniffer := a.playlistSnifferForChannelRequest(probeCh, raw, client)
 	ctx, cancel := context.WithCancel(a.baseContext())
 	registerQuickProbe(a, probeSeq, cancel)
-	ua, _, headers := a.resolveChannelHeaders(nil, probeCh)
-	headers["User-Agent"] = ua
+	// Keep the import draft independent of the defaults used by this request.
+	explicitHeaders := combineStandardHeaders(submittedRec.UA, submittedRec.Referer, submittedRec.Headers)
+	ua, _, probeHeaders := a.resolveChannelHeaders(nil, probeCh)
+	probeHeaders["User-Agent"] = ua
 	a.setQuickLinkProbe(modalLinkProbe{checking: true, url: raw})
 	go func() {
 		defer releaseQuickProbe(a, probeSeq)
 		defer cancel()
-		out := sniffer.Sniff(ctx, raw, headers, "")
+		out := sniffer.Sniff(ctx, raw, probeHeaders, "")
 		a.dispatchTo(winScopeQuick, func() {
 			if a.currentQuickWinGen() != qGen || a.currentQuickProbeSeq() != probeSeq {
 				// Window closed/cancelled or a newer Quick Play submission owns the UI.
@@ -825,7 +827,7 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			switch out.Kind {
 			case source.SniffOutcomePlaylist:
 				a.quickPlayError = ""
-				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: headers})
+				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: explicitHeaders})
 			case source.SniffOutcomeSingleStream:
 				a.setQuickLinkProbe(modalLinkProbe{})
 				a.quickPlayError = ""

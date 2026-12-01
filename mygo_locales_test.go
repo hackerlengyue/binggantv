@@ -28,6 +28,9 @@ func TestMyGoMenuCatalogOverrides(t *testing.T) {
 		StopSpeaking File Edit View Format Window Help Bold Italic Underline Strikethrough
 		AlignLeft Center AlignRight Speech ClearRecent
 	`)
+	widgetKeys := strings.Fields(`
+		undo redo cut copy paste delete selectAll search clear close find noResults more moreOptions
+	`)
 	for _, opt := range i18n.SupportedLanguages() {
 		locale := string(opt.Code)
 		switch opt.Code {
@@ -43,8 +46,9 @@ func TestMyGoMenuCatalogOverrides(t *testing.T) {
 			if err := json.Unmarshal(data, &messages); err != nil {
 				t.Fatal(err)
 			}
-			if len(messages) != len(roles) {
-				t.Errorf("menu catalog has %d entries, want %d", len(messages), len(roles))
+			wantCount := len(roles) + len(widgetKeys)
+			if len(messages) != wantCount {
+				t.Errorf("menu catalog has %d entries, want %d", len(messages), wantCount)
 			}
 			for _, role := range roles {
 				key := "menu" + role
@@ -57,6 +61,11 @@ func TestMyGoMenuCatalogOverrides(t *testing.T) {
 				got := lib.Format(locale, key, map[string]any{"app": "Cookie TV"})
 				if got != want {
 					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+			for _, key := range widgetKeys {
+				if strings.TrimSpace(messages["mygo."+key]) == "" {
+					t.Errorf("missing widget text for mygo.%s", key)
 				}
 			}
 		})

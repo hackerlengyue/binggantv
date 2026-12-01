@@ -999,7 +999,7 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 			playlists = append(playlists, file.path)
 		}
 	}
-	canLoadSubtitle := true
+	canLoadSubtitle := m.app.player.sessionActive && m.app.player.channel != nil
 	if len(videos) > 0 {
 		oldReqID := m.app.player.loadReqID
 		openDroppedLocalVideo(m.app, videos[0], videos, 0)

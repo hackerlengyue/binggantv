@@ -319,6 +319,12 @@ func playerWindowTitle(lang, title string) string {
 	if strings.TrimSpace(title) == "" {
 		return i18n.T(lang, "饼干TV 播放器")
 	}
+	for _, locale := range i18n.SupportedLanguages() {
+		suffix := " — " + i18n.TForLang(locale.Code, desktopAppName)
+		if name, ok := strings.CutSuffix(title, suffix); ok {
+			return name + " — " + i18n.T(lang, desktopAppName)
+		}
+	}
 	return title
 }
 
@@ -900,13 +906,9 @@ func (m *windowManager) retitleOpenWindows() {
 			applyWindowTitle(w.win, w.title)
 		}
 	}
-	if playerWin == nil {
-		return
+	if playerWin != nil {
+		applyWindowTitle(playerWin, playerWindowTitle(lang, playerChannelWindowTitle(m.app.player.channel)))
 	}
-	if playerChannelWindowTitle(m.app.player.channel) != "" {
-		return
-	}
-	applyWindowTitle(playerWin, playerWindowTitle(lang, ""))
 }
 
 // localizedWindowView wraps a window's view so its frame lays itself out in the
