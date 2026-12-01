@@ -36,6 +36,9 @@ func TestQuarantineRetriesWindowsSharingViolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertOwnerOnly(t, filepath.Dir(backup), true)
+	assertOwnerOnly(t, backup, false)
+	assertOwnerOnly(t, backup+"-wal", false)
 	if data, err := os.ReadFile(backup + "-wal"); err != nil || string(data) != "data" {
 		t.Fatalf("quarantined WAL = %q, %v", data, err)
 	}

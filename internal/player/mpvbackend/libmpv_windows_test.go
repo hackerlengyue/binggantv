@@ -62,12 +62,25 @@ func TestLibMPVWindowsInstallCandidates(t *testing.T) {
 	}
 }
 
+func TestLibMPVWindowsRejectsInvalidDiscoveryRoots(t *testing.T) {
+	for _, env := range libMPVOverrideEnv {
+		t.Setenv(env, "")
+	}
+	for _, root := range []string{`\\server\share`, `\\?\C:\app`, `\\.\C:\app`, `C:\one\..\two`} {
+		t.Setenv("ProgramFiles", root)
+		if got := libMPVDLLCandidates(root); len(got) != 0 {
+			t.Errorf("DLL candidates for root %q = %q, want none", root, got)
+		}
+	}
+}
+
 func TestLoadMPVDLLContinuesPastMissingExports(t *testing.T) {
 	dir, err := windows.GetSystemDirectory()
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidates := []string{"libmpv-2.dll", filepath.Join(dir, "kernel32.dll"), filepath.Join(dir, "ntdll.dll")}
+	traversal := dir + `\..\` + filepath.Base(dir) + `\kernel32.dll`
+	candidates := []string{"libmpv-2.dll", traversal, filepath.Join(dir, "kernel32.dll"), filepath.Join(dir, "ntdll.dll")}
 	lib, err := loadMPVDLL(candidates)
 	if lib != nil || !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("loadMPVDLL = %p, %v", lib, err)
@@ -76,6 +89,9 @@ func TestLoadMPVDLLContinuesPastMissingExports(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("loadMPVDLL error = %v, missing %q", err, want)
 		}
+	}
+	if got := strings.Count(err.Error(), "must be an absolute path"); got != 2 {
+		t.Errorf("loadMPVDLL rejected %d candidate paths by syntax, want 2: %v", got, err)
 	}
 }
 

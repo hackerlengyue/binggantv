@@ -278,8 +278,7 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	if baseURL, parseErr := url.Parse(base); parseErr == nil {
 		portalHost = baseURL.Hostname()
 	}
-	portalPublic := !isRestrictedPortalMediaHost(portalHost)
-	channels, usedCats, err := x.decodeLiveStreamsWithZone(streamsResp.Body, streamBase, outputExt, catMap, maxCatalogEntries, maxCatalogParsedBytes, catchupZone, portalPublic, portalHost)
+	channels, usedCats, err := x.decodeLiveStreamsWithZone(streamsResp.Body, streamBase, outputExt, catMap, maxCatalogEntries, maxCatalogParsedBytes, catchupZone, portalHost)
 	if err != nil {
 		return nil, err
 	}
@@ -451,33 +450,28 @@ func (x *XtreamClient) decodeLiveStreams(r io.Reader, streamBase, outputExt stri
 	if u, err := url.Parse(streamBase); err == nil {
 		portalHost = u.Hostname()
 	}
-	return x.decodeLiveStreamsWithZone(r, streamBase, outputExt, catMap, maxEntries, maxBytes, "", !isRestrictedPortalMediaHost(portalHost), portalHost)
+	return x.decodeLiveStreamsWithZone(r, streamBase, outputExt, catMap, maxEntries, maxBytes, "", portalHost)
 }
 
-// xtreamDirectSourcePivotsPortal reports whether a public portal advertises a direct_source on
-// a restricted host (cloud metadata, loopback, LAN) other than its own. Honoring such an entry
-// would let the panel steer this client's playback at internal addresses, so it is ignored in
-// favor of the stream_id-derived URL. Portals that are themselves restricted keep
-// panel-provided URLs: a loopback or LAN panel legitimately serves media from its own host.
-func xtreamDirectSourcePivotsPortal(portalPublic bool, portalHost, direct string) bool {
+// xtreamDirectSourcePivotsPortal rejects direct URLs on restricted hosts other
+// than the configured portal, while allowing LAN portals to serve their own media.
+func xtreamDirectSourcePivotsPortal(portalHost, direct string) bool {
 	if strings.Contains(direct, "\\") {
 		return true
-	}
-	if !portalPublic {
-		return false
 	}
 	u, err := url.Parse(direct)
 	if err != nil {
 		return true
 	}
 	host := u.Hostname()
-	return isRestrictedPortalMediaHost(host) && !sameHostName(host, portalHost)
+	return isRestrictedPortalMediaHost(host) &&
+		!sameHostName(normalizePortalMediaHost(host), normalizePortalMediaHost(portalHost)) &&
+		!sameLinkLocalMediaHost(host, portalHost)
 }
 
 // decodeLiveStreamsWithZone incrementally decodes a get_live_streams JSON array while enforcing
 // strict entry-count, cumulative parsed-byte, and clean closing-token / EOF bounds.
-// portalPublic reports whether the configured portal lives on a public host; portalHost is the
-// configured portal hostname, exempt from the direct_source guard (see below).
+// portalHost identifies the configured portal for the direct_source guard.
 func (x *XtreamClient) decodeLiveStreamsWithZone(
 	r io.Reader,
 	streamBase, outputExt string,
@@ -485,7 +479,6 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 	maxEntries int,
 	maxBytes int64,
 	catchupZone string,
-	portalPublic bool,
 	portalHost string,
 ) ([]model.Channel, map[string]struct{}, error) {
 	if maxEntries <= 0 {
@@ -558,7 +551,7 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		// Panels commonly report "N/A" (or an empty field) for direct_source; only a
 		// well-formed stream URL may replace the URL derived from stream_id.
 		playURL := ""
-		if m3u.IsSupportedStreamURL(direct) && !xtreamDirectSourcePivotsPortal(portalPublic, portalHost, direct) {
+		if m3u.IsSupportedStreamURL(direct) && !xtreamDirectSourcePivotsPortal(portalHost, direct) {
 			playURL = direct
 		} else if streamID != "" {
 			derived := livePrefix + url.PathEscape(streamID) + liveSuffix

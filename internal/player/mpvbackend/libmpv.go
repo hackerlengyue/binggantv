@@ -3,7 +3,9 @@
 package mpvbackend
 
 import (
+	"cmp"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -53,6 +55,7 @@ const (
 	mpvFormatInt64           = 4
 	mpvFormatNodeMap         = 8
 	mpvEndFileReasonRedirect = 5
+	maxActivePlaylistRanges  = 256
 )
 
 // mpvNodeList mirrors mpv_node_list from mpv/client.h.
@@ -152,6 +155,57 @@ func (b *Backend) configureEvents() {
 
 }
 
+func (r playlistEntryRange) contains(id int64) bool {
+	return id >= r.first && id-r.first < r.count
+}
+
+// redirectPlaylistEntry tracks the inserted entries and retires the redirected
+// entry. Ranges stay sorted and disjoint so adjacent IDs take one slot.
+func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) {
+	ranges := b.activePlaylistEntries
+	first, count := end.playlistInsertID, int64(end.playlistInsertNumItems)
+	if first > 0 && count > 0 && first <= math.MaxInt64-(count-1) {
+		ranges = append(ranges, playlistEntryRange{first: first, count: count})
+		slices.SortFunc(ranges, func(a, b playlistEntryRange) int { return cmp.Compare(a.first, b.first) })
+
+		merged := ranges[:1]
+		for _, next := range ranges[1:] {
+			prev := &merged[len(merged)-1]
+			offset := next.first - prev.first
+			if offset <= prev.count {
+				prev.count = max(prev.count, offset+next.count)
+			} else {
+				merged = append(merged, next)
+			}
+		}
+		ranges = merged
+	}
+
+	// The caller has already matched the redirected ID to this load.
+	i := slices.IndexFunc(ranges, func(r playlistEntryRange) bool { return r.contains(end.playlistEntryID) })
+	entry := &ranges[i]
+	offset := end.playlistEntryID - entry.first
+	switch {
+	case entry.count == 1:
+		ranges = slices.Delete(ranges, i, i+1)
+	case offset == 0:
+		entry.first++
+		entry.count--
+	case offset == entry.count-1:
+		entry.count--
+	default:
+		right := playlistEntryRange{first: end.playlistEntryID + 1, count: entry.count - offset - 1}
+		entry.count = offset
+		ranges = slices.Insert(ranges, i+1, right)
+	}
+	if excess := len(ranges) - maxActivePlaylistRanges; excess > 0 {
+		// mpv assigns new entries increasing IDs. Prefer newer ranges when
+		// a highly fragmented playlist exceeds the tracking limit.
+		ranges = slices.Delete(ranges, 0, excess)
+	}
+	b.activePlaylistEntries = ranges
+}
+
 // drainEvents consumes the mpv event queue without blocking. It runs on the
 // pollLoop goroutine (the only caller of mpv_wait_event), so event data
 // pointers are copied immediately, before the next wait call invalidates
@@ -186,7 +240,7 @@ func (b *Backend) drainEvents() bool {
 			}
 			end := (*mpvEventEndFile)(event.data)
 			if !slices.ContainsFunc(b.activePlaylistEntries, func(entries playlistEntryRange) bool {
-				return end.playlistEntryID >= entries.first && end.playlistEntryID-entries.first < entries.count
+				return entries.contains(end.playlistEntryID)
 			}) {
 				continue
 			}
@@ -196,13 +250,7 @@ func (b *Backend) drainEvents() bool {
 				b.endedEOF = true
 				b.mu.Unlock()
 			case mpvEndFileReasonRedirect:
-				// A playlist can insert more entries into this same load.
-				if end.playlistInsertID > 0 && end.playlistInsertNumItems > 0 {
-					b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{
-						first: end.playlistInsertID,
-						count: int64(end.playlistInsertNumItems),
-					})
-				}
+				b.redirectPlaylistEntry(end)
 			case mpvEndFileReasonError:
 				// END_FILE carries an entry ID and error code. Log messages
 				// carry no entry ID and are queued separately.

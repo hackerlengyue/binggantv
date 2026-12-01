@@ -556,6 +556,9 @@ func quarantineDatabase(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := privateDBDir(dir); err != nil {
+		return "", errors.Join(fmt.Errorf("secure quarantine directory: %w", err), os.Remove(dir))
+	}
 	backupPath := filepath.Join(dir, filepath.Base(path))
 	var moved []string
 	rollback := func(moveErr error) (string, error) {
@@ -2261,6 +2264,9 @@ func (s *Store) GetSetting(key string) (string, bool, error) {
 
 // SetSetting writes a key to kv_settings.
 func (s *Store) SetSetting(key, val string) error {
+	if key == configRevSeqKey {
+		return fmt.Errorf("cannot set reserved settings key %q", key)
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
 		key, val,
@@ -2276,6 +2282,9 @@ func (s *Store) SetSetting(key, val string) error {
 
 // DeleteSetting removes one key from kv_settings without touching other persisted keys.
 func (s *Store) DeleteSetting(key string) error {
+	if key == configRevSeqKey {
+		return fmt.Errorf("cannot delete reserved settings key %q", key)
+	}
 	_, err := s.db.Exec(`DELETE FROM kv_settings WHERE k = ?`, key)
 	return s.finishSensitiveWrite(err)
 }

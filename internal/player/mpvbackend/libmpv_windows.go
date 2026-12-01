@@ -12,13 +12,11 @@ import (
 
 	"github.com/ebitengine/purego"
 	"golang.org/x/sys/windows"
-
-	"binggantv/internal/winproc"
 )
 
 // isAdminInstallRoot validates the syntax of a Program Files discovery root.
 func isAdminInstallRoot(root string) bool {
-	return winproc.IsAbsoluteWindowsDrivePath(strings.TrimSpace(root))
+	return validWindowsLibMPVPath(strings.TrimSpace(root))
 }
 
 // ensureCLocaleNumeric is a no-op on Windows: the CRT does not install the
@@ -34,7 +32,7 @@ func libMPVDLLCandidates(exeDir string) []string {
 			candidates = append(candidates, path)
 		}
 	}
-	if filepath.IsAbs(exeDir) {
+	if validWindowsLibMPVPath(exeDir) {
 		candidates = append(candidates,
 			filepath.Join(exeDir, "bin", "libmpv-2.dll"),
 			filepath.Join(exeDir, "bin", "mpv-2.dll"),
@@ -67,7 +65,7 @@ func libMPVDLLCandidates(exeDir string) []string {
 func loadMPV() (*mpvLib, error) {
 	loadOnce.Do(func() {
 		exeDir := ""
-		if exe, err := os.Executable(); err == nil {
+		if exe, err := os.Executable(); err == nil && validWindowsLibMPVPath(exe) {
 			exeDir = filepath.Dir(exe)
 		}
 		loaded, loadErr = loadMPVDLL(libMPVDLLCandidates(exeDir))
@@ -79,8 +77,8 @@ func loadMPVDLL(candidates []string) (*mpvLib, error) {
 	var failures []error
 	seen := make(map[string]bool, len(candidates))
 	for _, path := range candidates {
-		if !filepath.IsAbs(path) {
-			failures = append(failures, fmt.Errorf("libmpv DLL override must be an absolute path: %q", path))
+		if !validWindowsLibMPVPath(path) {
+			failures = append(failures, fmt.Errorf("libmpv DLL candidate must be an absolute path on a Windows drive without parent-directory segments: %q", path))
 			continue
 		}
 		path = filepath.Clean(path)

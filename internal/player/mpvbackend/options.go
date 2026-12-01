@@ -12,6 +12,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 
 	"binggantv/internal/player"
+	"binggantv/internal/winproc"
 )
 
 // This file holds every decision the libmpv backend makes that does not need
@@ -44,6 +45,14 @@ const (
 type option struct {
 	Name  string
 	Value string
+}
+
+// validWindowsLibMPVPath checks the raw path before filepath.Clean or Join
+// can hide parent-directory segments. Drive-rooted syntax excludes UNC and
+// device paths regardless of the host OS.
+func validWindowsLibMPVPath(path string) bool {
+	return winproc.IsAbsoluteWindowsDrivePath(path) &&
+		!slices.Contains(strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }), "..")
 }
 
 // baseOptions are applied once, before mpv_initialize. config=no keeps a
@@ -332,8 +341,8 @@ func videoFilterChain(req player.BackendOpenRequest) string {
 }
 
 // headerFields renders mpv's StringList property for http-header-fields.
-// Keys are sorted so the plan is deterministic, and commas inside values are
-// escaped with mpv's backslash syntax.
+// Fields are sorted by case-insensitive name. When callers supply multiple
+// spellings of a name, the lexicographically first valid spelling wins.
 func headerFields(headers map[string]string) string {
 	if len(headers) == 0 {
 		return ""
@@ -344,11 +353,27 @@ func headerFields(headers map[string]string) string {
 		value string
 	}
 	fields := make([]field, 0, len(headers))
-	size := 0
-	for key, value := range headers {
-		name := strings.TrimSpace(key)
-		lower := strings.ToLower(name)
+	var connectionOptions map[string]struct{}
+	for name, value := range headers {
+		if !strings.EqualFold(name, "Connection") || !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		for token := range strings.SplitSeq(value, ",") {
+			token = strings.Trim(token, " \t")
+			if validHeaderName(token) {
+				if connectionOptions == nil {
+					connectionOptions = make(map[string]struct{})
+				}
+				connectionOptions[strings.ToLower(token)] = struct{}{}
+			}
+		}
+	}
+	for name, value := range headers {
 		if !validHeaderName(name) || !httpguts.ValidHeaderFieldValue(value) {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if _, nominated := connectionOptions[lower]; nominated || httpStackOwnedHeader(lower) {
 			continue
 		}
 		switch lower {
@@ -356,16 +381,8 @@ func headerFields(headers map[string]string) string {
 			// Carried by the dedicated user-agent / referrer properties.
 			continue
 		}
-		if httpStackOwnedHeader(lower) {
-			// Defense in depth: PlanNativeOpenRequest already drops these, but
-			// headerFields must never hand mpv a header the HTTP stack owns
-			// (framing, hop-by-hop framing, proxy auth) even when called directly.
-			continue
-		}
 		if value = strings.TrimSpace(value); value != "" {
 			fields = append(fields, field{name: name, lower: lower, value: value})
-			size += len(name) + len(": ") + len(value) + strings.Count(value, "\\") + strings.Count(value, ",")
-			size += strings.Count(name, "\\")
 		}
 	}
 	if len(fields) == 0 {
@@ -377,13 +394,18 @@ func headerFields(headers map[string]string) string {
 		}
 		return strings.Compare(a.name, b.name)
 	})
+	fields = slices.CompactFunc(fields, func(a, b field) bool { return a.lower == b.lower })
+	size := len(fields) - 1
+	for _, f := range fields {
+		size += len(f.name) + len(": ") + len(f.value) + strings.Count(f.value, "\\") + strings.Count(f.value, ",")
+	}
 	var out strings.Builder
-	out.Grow(size + len(fields) - 1)
+	out.Grow(size)
 	for i, f := range fields {
 		if i > 0 {
 			out.WriteByte(',')
 		}
-		listValueEscaper.WriteString(&out, f.name)
+		out.WriteString(f.name)
 		out.WriteString(": ")
 		listValueEscaper.WriteString(&out, f.value)
 	}
@@ -391,17 +413,14 @@ func headerFields(headers map[string]string) string {
 }
 
 // httpStackOwnedHeader reports headers that the HTTP stack sets itself and that
-// a caller must never smuggle into mpv's http-header-fields: Host and
-// Content-Length describe the request the transport builds, the hop-by-hop set
-// (Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Upgrade) and
-// Transfer-Encoding govern framing or the proxy hop, and Proxy-Authorization
-// would leak proxy credentials to the origin. lower must already be
-// lower-cased and trimmed.
+// a caller must never supply in mpv's http-header-fields. This covers request
+// routing, framing, hop-by-hop behavior, and proxy authentication. The name
+// must already be lowercase.
 func httpStackOwnedHeader(lower string) bool {
 	switch lower {
 	case "host", "content-length", "transfer-encoding", "connection",
-		"keep-alive", "proxy-connection", "proxy-authorization",
-		"te", "trailer", "upgrade":
+		"keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+		"te", "trailer", "upgrade", "expect":
 		return true
 	default:
 		return false
@@ -409,16 +428,7 @@ func httpStackOwnedHeader(lower string) bool {
 }
 
 func validHeaderName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c <= ' ' || c >= 0x7f || c == ':' || c == ',' {
-			return false
-		}
-	}
-	return true
+	return httpguts.ValidHeaderFieldName(name)
 }
 
 var listValueEscaper = strings.NewReplacer(`\`, `\\`, ",", `\,`)

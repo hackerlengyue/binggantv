@@ -32,6 +32,9 @@ const maxConcurrentLANUploads = 2
 // still unverified. Multipart payload parts are refused up front instead.
 const lanPreAuthFormBytes = 4 << 20
 
+// Bound simultaneous unauthenticated urlencoded forms independently of uploads.
+const maxConcurrentLANPreAuthForms = 2
+
 // Allow multipart headers and a short title and token before authentication.
 const lanPreAuthMultipartBytes = 16 << 10
 
@@ -155,6 +158,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 	}
 	sessionToken := newLANUploadToken()
 	uploadSem := make(chan struct{}, maxConcurrentLANUploads)
+	preAuthFormSem := make(chan struct{}, maxConcurrentLANPreAuthForms)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -341,6 +345,13 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 			if !tokenVerified {
 				if r.ContentLength < 0 || r.ContentLength > lanPreAuthFormBytes {
 					lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
+					return
+				}
+				select {
+				case preAuthFormSem <- struct{}{}:
+					defer func() { <-preAuthFormSem }()
+				default:
+					lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
 					return
 				}
 				r.Body = http.MaxBytesReader(w, r.Body, lanPreAuthFormBytes)
