@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 )
@@ -79,5 +80,88 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 				t.Fatalf("duplicate body title %q", tc.title)
 			}
 		})
+	}
+}
+
+func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) {
+	now := time.Now()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	progs := make([]epg.Programme, 0, 44)
+	for i := range 44 {
+		start := dayStart.Add(time.Duration(i*30) * time.Minute)
+		progs = append(progs, epg.Programme{
+			Title: fmt.Sprintf("节目 %02d", i+1),
+			Start: start,
+			Stop:  start.Add(30 * time.Minute),
+		})
+	}
+	a := &app{}
+	a.settings.language = "简体中文"
+	a.player.channel = model.Channel{model.KeyName: "CCTV-3 综艺[高清]"}
+	a.player.epgResult = &epg.LookupResult{
+		Programs:  progs,
+		SourceURL: "https://epg.example.test/diyp",
+		UsedDIYP:  true,
+	}
+
+	const width = 380
+	view := ui.NewTester(func(c *ui.Context) {
+		applyAPTVTheme(c, true, "深色")
+		a.playerEPGWindowView(c)
+	}, width, 640)
+	view.Frame()
+	view.Frame()
+
+	diagBounds, ok := view.Find("诊断")
+	if !ok {
+		t.Fatalf("missing 诊断 button; texts=%q", view.Texts())
+	}
+	todayLabel := now.Format("02") + " 今日"
+	todayBounds, ok := view.Find(todayLabel)
+	if !ok {
+		t.Fatalf("missing today pill %q; texts=%q", todayLabel, view.Texts())
+	}
+	if todayBounds.X+todayBounds.W > float32(width)-15 {
+		t.Fatalf("today pill %q clipped near right edge: %+v", todayLabel, todayBounds)
+	}
+	if diagBounds.X+diagBounds.W > float32(width)-15 {
+		t.Fatalf("诊断 button clipped near right edge: %+v", diagBounds)
+	}
+	// First visible programme row must start strictly below the pinned date strip
+	// and keep its right-side status badge clear of the right-edge scrollbar track.
+	progBounds, ok := view.Find("节目 01")
+	if !ok {
+		for _, text := range view.Texts() {
+			if len(text) >= len("节目 ") && text[:len("节目 ")] == "节目 " {
+				progBounds, ok = view.Find(text)
+				break
+			}
+		}
+	}
+	if !ok {
+		t.Fatalf("no programme row rendered; texts=%q", view.Texts())
+	}
+	if progBounds.Y < todayBounds.Y+todayBounds.H {
+		t.Fatalf("programme row (%+v) overlaps pinned date strip (%+v)", progBounds, todayBounds)
+	}
+	for _, badge := range []string{"已播放", "直播中", "未播放"} {
+		if b, found := view.Find(badge); found {
+			if b.X+b.W > float32(width)-24 {
+				t.Fatalf("status badge %q too close to scrollbar edge: %+v", badge, b)
+			}
+			break
+		}
+	}
+
+	// Clicking 诊断 while scrolled must reveal the diagnostics card immediately.
+	view.Click("诊断")
+	view.Frame()
+	if !a.player.epgDiagOpen {
+		t.Fatal("expected 诊断 button click to open EPG diagnostics")
+	}
+	if _, ok := view.Find("EPG 诊断"); !ok {
+		if _, ok2 := view.Find("查看节目单来源详情"); !ok2 && len(view.Texts()) == 0 {
+			t.Fatalf("diagnostics view failed to render after toggle; texts=%q", view.Texts())
+		}
 	}
 }

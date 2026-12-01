@@ -3869,17 +3869,21 @@ func (a *app) renderBrowserBookmarksDrawer(c *ui.Context, st *browserWindowState
 		ui.Text(c, fmt.Sprintf(tr("已收藏 %d / 100"), len(bookmarks))).
 			FontSize(11).TextColor(tk.TextDescription).Padding(0, 14, 8, 14)
 		layout.Divider(c, layout.DividerProps{})
-		box := ui.Column(c.Key("bw-bookmarks-body")).FillWidth().Grow(1).MinHeight(0).Padding(8, 10)
+		box := ui.Column(c.Key("bw-bookmarks-body")).FillWidth().Grow(1).MinHeight(0)
 		state := ui.Local(box, "rows", func() ui.ListState { return ui.ListState{} })
 		box.Children(func() {
-			a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
+			if bookmarkErr != "" {
+				ui.Column(c).FillWidth().Shrink(0).Padding(8, 12, 0, 10).Children(func() {
+					a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
+				})
+			}
 			if len(bookmarks) == 0 {
-				ui.Column(c).FillWidth().Padding(24, 8).Center().Children(func() {
+				ui.Column(c).FillWidth().Padding(32, 18).Center().Children(func() {
 					ui.Text(c, tr("暂无书签")).FontSize(12.5).TextColor(tk.TextDescription)
 				})
 				return
 			}
-			ui.List(c.Key("rows"), state, len(bookmarks)).FillWidth().Grow(1).Gap(2).ItemKey(func(i int) any { return bookmarks[i].RecordID }).Rows(func(row ui.ListRow) { a.renderBrowserBookmarkRow(c, st, bookmarks[row.Index], tk, tr) })
+			ui.List(c.Key("rows"), state, len(bookmarks)).FillWidth().Grow(1).Padding(8, 12, 8, 10).Gap(2).ItemKey(func(i int) any { return bookmarks[i].RecordID }).Rows(func(row ui.ListRow) { a.renderBrowserBookmarkRow(c, st, bookmarks[row.Index], tk, tr) })
 		})
 	})
 }
@@ -4142,17 +4146,17 @@ func (a *app) renderBrowserSnifferDrawer(c *ui.Context, st *browserWindowState, 
 				FontSize(11).TextColor(tk.TextDescription).Grow(1).SingleLine()
 		})
 		layout.Divider(c, layout.DividerProps{})
-		box := ui.Column(c.Key("bw-cards-body")).FillWidth().Grow(1).MinHeight(0).Padding(8, 10)
+		box := ui.Column(c.Key("bw-cards-body")).FillWidth().Grow(1).MinHeight(0)
 		state := ui.Local(box, "rows", func() ui.ListState { return ui.ListState{} })
 		box.Children(func() {
 			if len(cards) == 0 {
-				ui.Column(c).FillWidth().Padding(24, 8).Center().Gap(6).Children(func() {
+				ui.Column(c).FillWidth().Padding(32, 18).Center().Gap(6).Children(func() {
 					ui.Icon(c, lucide.Radar()).FontSize(22).TextColor(tk.TextQuaternary)
 					ui.Text(c, tr("暂无嗅探结果")).FontSize(12.5).TextColor(tk.TextDescription)
 				})
 				return
 			}
-			ui.List(c.Key("rows"), state, len(cards)).FillWidth().Grow(1).Gap(8).ItemKey(func(i int) any { return cards[i].stream.URL }).Rows(func(row ui.ListRow) { a.renderBrowserStreamCard(c, tab, row.Index, cards[row.Index], tk, lang, tr) })
+			ui.List(c.Key("rows"), state, len(cards)).FillWidth().Grow(1).Padding(8, 12, 8, 10).Gap(8).ItemKey(func(i int) any { return cards[i].stream.URL }).Rows(func(row ui.ListRow) { a.renderBrowserStreamCard(c, tab, row.Index, cards[row.Index], tk, lang, tr) })
 		})
 	})
 }

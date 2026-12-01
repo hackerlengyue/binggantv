@@ -3983,15 +3983,17 @@ func (a *app) renderSearchPage(c *ui.Context) {
 		return
 	}
 
-	body := ui.Column(c.Key("search-results-scroll")).Grow(1).MinHeight(0).FillWidth().Padding(16, 20, 0, 20).Gap(18)
+	body := ui.Column(c.Key("search-results-scroll")).Grow(1).MinHeight(0).FillWidth().Gap(14)
 	state := ui.Local(body, "groups", func() ui.ListState { return ui.ListState{} })
 	body.Children(func() {
-		ui.Text(c, fmt.Sprintf(tr("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
-			FontSize(12).TextColor(tk.TextDescription).SingleLine()
-		if hydrating > 0 {
-			a.renderSearchHydratingHint(c, tk, hydrating)
-		}
-		ui.List(c.Key("groups"), state, len(proj.groups)).Grow(1).FillWidth().Gap(18).ItemKey(func(i int) any { return proj.groups[i].cfg.ID }).Rows(func(row ui.ListRow) {
+		ui.Column(c).FillWidth().Shrink(0).Padding(16, 20, 0, 20).Gap(8).Children(func() {
+			ui.Text(c, fmt.Sprintf(tr("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
+				FontSize(12).TextColor(tk.TextDescription).SingleLine()
+			if hydrating > 0 {
+				a.renderSearchHydratingHint(c, tk, hydrating)
+			}
+		})
+		ui.List(c.Key("groups"), state, len(proj.groups)).Grow(1).FillWidth().Padding(0, 20, 20, 20).Gap(18).ItemKey(func(i int) any { return proj.groups[i].cfg.ID }).Rows(func(row ui.ListRow) {
 			g := proj.groups[row.Index]
 			cfg := g.cfg
 			hits := g.hits
@@ -4024,7 +4026,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 				strip := ui.ScrollHorizontal(c.Key("sg-strip-" + cfg.ID)).FillWidth()
 				scroll := ui.Local(strip, "offset", func() ui.ScrollState { return ui.ScrollState{} })
 				strip.TrackScroll(scroll).Children(func() {
-					ui.Row(c).Gap(10).Padding(2, 0, 6, 0).Children(func() {
+					ui.Row(c).Gap(10).Padding(2, 0, 10, 0).Children(func() {
 						const pitch = 206
 						width := strip.Bounds().W
 						if width <= 0 {

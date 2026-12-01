@@ -9977,7 +9977,7 @@ func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string
 		})
 		layout.Divider(c, layout.DividerProps{}).Shrink(0)
 		if scrollKey == "pw-epg-win-scroll" {
-			ui.Column(c.Key(scrollKey)).Grow(1).FillWidth().MinHeight(0).Padding(14, 16, 22, 16).Children(body)
+			ui.Column(c.Key(scrollKey)).Grow(1).FillWidth().MinHeight(0).Children(body)
 			return
 		}
 		layout.ScrollArea(c.Key(scrollKey), layout.ScrollAreaProps{}, func() {
@@ -9997,7 +9997,7 @@ func (a *app) playerInfoWindowView(c *ui.Context) {
 // playerEPGWindowView renders the independent 节目单 companion window (APTV 26-player-epg.png).
 func (a *app) playerEPGWindowView(c *ui.Context) {
 	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "节目单"), "pw-epg-win-scroll", func() {
-		a.renderPlayerEPGDrawer(c)
+		a.renderPlayerEPGDrawerPadded(c, 14, 16, 22, 16)
 	})
 }
 
@@ -11156,6 +11156,10 @@ func (a *app) renderPlayerEPGDays(c *ui.Context, tk *theme.Tokens, dayList []epg
 }
 
 func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
+	a.renderPlayerEPGDrawerPadded(c, 0, 0, 0, 0)
+}
+
+func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBottom, padLeft float32) {
 	tk := lobeTokens(c)
 	lang := i18n.ResolveLanguage(a.settings.language)
 	tr := func(key string) string { return i18n.TForLang(lang, key) }
@@ -11171,9 +11175,11 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 	state := ui.Local(guide, "programmes", func() ui.ListState { return ui.ListState{} })
 	scrolledToLive := ui.Local(guide, "scrolled-to-live", func() bool { return false })
 	scrolledReqID := ui.Local(guide, "scrolled-to-live-req-id", func() uint64 { return 0 })
+	scrolledDay := ui.Local(guide, "scrolled-day", func() string { return "" })
 	if *scrolledReqID != a.player.loadReqID {
 		*scrolledReqID = a.player.loadReqID
 		*scrolledToLive = false
+		*scrolledDay = ""
 	}
 	diagAtFooter := ui.Local(guide, "diagnostics-at-footer", func() bool { return false })
 	// The day strip and effective stops are cached per lookup so scrolling or
@@ -11192,8 +11198,20 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 	if diy || len(dayList) > 1 {
 		a.normalizePlayerEPGSelectedDay(dayList, dayBuckets, todayKey)
 	}
+	if *scrolledDay != a.player.epgSelectedDay {
+		prevDay := *scrolledDay
+		*scrolledDay = a.player.epgSelectedDay
+		if prevDay != "" {
+			if a.player.epgSelectedDay == todayKey {
+				*scrolledToLive = false
+			} else {
+				state.ScrollTo(0, ui.Start)
+			}
+		}
+	}
+	topDiagOpen := a.player.epgDiagOpen && (!*diagAtFooter || !hasFooter)
 	header := func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Shrink(0).AlignItems(ui.Center).Gap(6).Children(func() {
 			statusText := tr("暂未获取到该频道的节目单")
 			if a.player.epgLoading {
 				feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center)
@@ -11216,49 +11234,61 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 			}).Clicked() {
 				a.player.epgDiagOpen = !a.player.epgDiagOpen || *diagAtFooter
 				*diagAtFooter = false
+				if a.player.epgDiagOpen {
+					state.ScrollTo(0, ui.Start)
+				}
 			}
 		})
-
-		if a.player.epgDiagOpen && (!*diagAtFooter || !hasFooter) {
-			a.renderEPGDiagnosticsCard(c)
-		}
 
 		if diy || len(dayList) > 1 {
 			a.renderPlayerEPGDays(c, tk, dayList, dayBuckets, todayKey, diy)
 		}
-		if !hasPrograms {
-			if !a.player.epgLoading && !a.player.epgDiagOpen {
-				if summary := summarizeEPGFailure(a.player.epgResult); summary != "" {
-					layout.Block(c.Key("epg-empty-err"), layout.BlockProps{
-						Variant: layout.BlockOutlined,
-					}).FillWidth().Padding(12, 14).Gap(8).Children(func() {
-						ui.Text(c, tr("节目单拉取失败")).FontSize(12.5).FontWeight(600).TextColor(tk.Error)
-						ui.Text(c, summary).FillWidth().FontSize(11.5).TextColor(tk.TextDescription)
-						ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-							if action.Button(c.Key("epg-empty-diag-btn"), tr("诊断"), action.ButtonProps{
-								Variant: action.Filled,
-								Size:    theme.Small,
-							}).Clicked() {
-								a.player.epgDiagOpen = true
-								*diagAtFooter = false
-							}
-							if action.Button(c.Key("epg-empty-settings-btn"), tr("EPG 设置"), action.ButtonProps{
-								Variant: action.Default,
-								Size:    theme.Small,
-							}).Clicked() {
-								a.openPlayerEPGSettings()
-							}
-						})
-					})
-				}
-			}
-			return
-		}
-
 	}
 	guide.Children(func() {
+		// Keep status/refresh/diagnostics controls and the date strip fixed
+		// above the scrollable list so the vertical scrollbar never overlaps
+		// the top-right actions or the rightmost day pill.
+		headerWrap := ui.Column(c).FillWidth().Shrink(0).Gap(10)
+		if padTop > 0 || padRight > 0 || padLeft > 0 {
+			headerWrap.Padding(padTop, padRight, 0, padLeft)
+		}
+		headerWrap.Children(header)
 		if !hasPrograms {
-			layout.ScrollArea(c.Key("epg-empty-scroll"), layout.ScrollAreaProps{}, func() { ui.Column(c).FillWidth().Gap(10).Children(header) }).Grow(1).FillWidth()
+			layout.ScrollArea(c.Key("epg-empty-scroll"), layout.ScrollAreaProps{}, func() {
+				emptyCol := ui.Column(c).FillWidth().Gap(10)
+				if padRight > 0 || padBottom > 0 || padLeft > 0 {
+					emptyCol.Padding(0, padRight, padBottom, padLeft)
+				}
+				emptyCol.Children(func() {
+					if topDiagOpen {
+						a.renderEPGDiagnosticsCard(c)
+					} else if !a.player.epgLoading {
+						if summary := summarizeEPGFailure(a.player.epgResult); summary != "" {
+							layout.Block(c.Key("epg-empty-err"), layout.BlockProps{
+								Variant: layout.BlockOutlined,
+							}).FillWidth().Padding(12, 14).Gap(8).Children(func() {
+								ui.Text(c, tr("节目单拉取失败")).FontSize(12.5).FontWeight(600).TextColor(tk.Error)
+								ui.Text(c, summary).FillWidth().FontSize(11.5).TextColor(tk.TextDescription)
+								ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+									if action.Button(c.Key("epg-empty-diag-btn"), tr("诊断"), action.ButtonProps{
+										Variant: action.Filled,
+										Size:    theme.Small,
+									}).Clicked() {
+										a.player.epgDiagOpen = true
+										*diagAtFooter = false
+									}
+									if action.Button(c.Key("epg-empty-settings-btn"), tr("EPG 设置"), action.ButtonProps{
+										Variant: action.Default,
+										Size:    theme.Small,
+									}).Clicked() {
+										a.openPlayerEPGSettings()
+									}
+								})
+							})
+						}
+					}
+				})
+			}).Grow(1).FillWidth()
 			return
 		}
 		progs := a.player.epgResult.Programs
@@ -11277,12 +11307,16 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 			}
 			return rowIndices[row]
 		}
+		diagOffset := 0
+		if topDiagOpen {
+			diagOffset = 1
+		}
 		if !*scrolledToLive && !a.player.epgDiagOpen {
 			for row := range rowCount {
 				i := indexAt(row)
 				start, stop := progs[i].Start, effStops[i]
 				if !start.IsZero() && !start.After(now) && (stop.IsZero() || stop.After(now)) {
-					state.ScrollTo(row+1, ui.Start)
+					state.ScrollTo(row+diagOffset, ui.Start)
 					break
 				}
 			}
@@ -11312,29 +11346,53 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 				card.Children(func() { a.renderEPGDiagnosticsCard(c) })
 			}
 		}
-		count := rowCount + 1
+		emptyDay := rowCount == 0
+		bodyRows := rowCount
+		if emptyDay {
+			bodyRows = 1
+		}
+		footerRow := diagOffset + bodyRows
+		count := footerRow
 		if hasFooter {
 			count++
 		}
 		key := func(row int) any {
-			switch row {
-			case 0:
-				return "guide-header"
-			case rowCount + 1:
+			if topDiagOpen && row == 0 {
+				return "guide-top-diag"
+			}
+			if hasFooter && row == footerRow {
 				return "guide-footer"
 			}
-			return rowTimes[indexAt(row-1)].key
+			if emptyDay {
+				return "guide-empty-day"
+			}
+			return rowTimes[indexAt(row-diagOffset)].key
 		}
-		ui.List(c.Key("epg-programmes"), state, count).Grow(1).FillWidth().ItemKey(key).Rows(func(row ui.ListRow) {
-			switch row.Index {
-			case 0:
-				ui.Column(c).FillWidth().Gap(10).Padding(0, 0, 10, 0).Children(header)
-				return
-			case rowCount + 1:
-				ui.Column(c).FillWidth().Gap(8).Children(footer)
+		listPadRight := max(padRight, float32(10))
+		ui.List(c.Key("epg-programmes"), state, count).Grow(1).FillWidth().Padding(0, listPadRight, padBottom, padLeft).ItemKey(key).Rows(func(row ui.ListRow) {
+			if topDiagOpen && row.Index == 0 {
+				ui.Column(c).FillWidth().Padding(0, 0, 10, 0).Children(func() {
+					a.renderEPGDiagnosticsCard(c)
+				})
 				return
 			}
-			i := indexAt(row.Index - 1)
+			if hasFooter && row.Index == footerRow {
+				ui.Column(c).FillWidth().Gap(8).Padding(10, 0, 0, 0).Children(footer)
+				return
+			}
+			if emptyDay {
+				msg := tr("暂未获取到该频道的节目单")
+				if a.player.epgLoading {
+					msg = tr("正在拉取 EPG...")
+				}
+				ui.Column(c.Key("epg-empty-day")).FillWidth().Radius(12).Background(tk.BgContainer).
+					Border(1, tk.BorderSecondary).Padding(20, 14).Center().Children(func() {
+					ui.Text(c, msg).FontSize(12.5).TextColor(tk.TextDescription)
+				})
+				return
+			}
+			progRow := row.Index - diagOffset
+			i := indexAt(progRow)
 			prog := progs[i]
 			effStop := effStops[i]
 			isLive := !prog.Start.IsZero() && !prog.Start.After(now) && (effStop.IsZero() || effStop.After(now))
@@ -11351,6 +11409,18 @@ func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
 			}
 			rowKey := rowTimes[i].key
 			rowBox := ui.Column(c.Key("epg-prog-"+rowKey)).FillWidth().Background(tk.BgContainer).Padding(10, 12).Gap(5)
+			isFirst := progRow == 0
+			isLast := progRow == rowCount-1
+			switch {
+			case isFirst && isLast:
+				rowBox.Radius(12).Border(1, tk.BorderSecondary)
+			case isFirst:
+				rowBox.Radius(12, 12, 0, 0).BorderWidth(1, 1, 0, 1).BorderColor(tk.BorderSecondary)
+			case isLast:
+				rowBox.Radius(0, 0, 12, 12).BorderWidth(1, 1, 1, 1).BorderColor(tk.BorderSecondary)
+			default:
+				rowBox.BorderWidth(1, 1, 0, 1).BorderColor(tk.BorderSecondary)
+			}
 			rowBox.Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 					timeInk := tk.TextSecondary
@@ -11966,7 +12036,7 @@ func (a *app) renderPlayerChannelListDrawer(c *ui.Context) {
 				a.switchPlayerChannel(idx-a.player.playlistIdx, false)
 			})
 		})
-		chList.Grow(1).MinHeight(0).FillWidth()
+		chList.Grow(1).MinHeight(0).FillWidth().Padding(0, 10, 0, 0).Gap(6)
 	})
 }
 

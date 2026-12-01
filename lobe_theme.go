@@ -28,6 +28,23 @@ func buildKankanLobeTheme() *theme.Config {
 	// both light and dark modes.
 	cfg.Theme(false).Selection = light.Info.Alpha(0.24)
 	cfg.Theme(true).Selection = dark.Info.Alpha(0.38)
+	// Match Lobe ScrollArea's slim translucent scrollbar across native ui.List views.
+	cfg.Theme(false).ScrollbarStyle = ui.ScrollbarStyle{
+		TrackWidth: 8,
+		ThumbWidth: 4,
+		MinLength:  28,
+		Thumb:      light.TextQuaternary.Alpha(0.55),
+		Hover:      light.TextTertiary.Alpha(0.8),
+		Active:     light.TextSecondary.Alpha(0.9),
+	}
+	cfg.Theme(true).ScrollbarStyle = ui.ScrollbarStyle{
+		TrackWidth: 8,
+		ThumbWidth: 4,
+		MinLength:  28,
+		Thumb:      dark.TextQuaternary.Alpha(0.55),
+		Hover:      dark.TextTertiary.Alpha(0.8),
+		Active:     dark.TextSecondary.Alpha(0.9),
+	}
 	return cfg
 }
 
