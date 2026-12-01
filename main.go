@@ -1215,6 +1215,7 @@ type app struct {
 	storeWriteClosed      bool
 	storeWriteWG          sync.WaitGroup
 	storeRestoreMu        sync.RWMutex
+	uiStoreBarrierDepth   int // UI thread only, including barrier release
 	storeEpoch            atomic.Uint64
 	testBeforeStoreWrite  func()
 	// shutdownStoreWriteTimeout overrides shutdownStoreWriteWait for tests; zero
@@ -2052,24 +2053,46 @@ func (a *app) beginStoreWrite() bool {
 // beginUIStoreWrite guards synchronous mutations without making the UI wait
 // for a restore. The caller defers the returned cleanup through publication.
 func (a *app) beginUIStoreWrite(busyPrefix string) (func(), error) {
-	if a.isShuttingDown() {
-		return nil, errors.New(a.locText("应用正在退出"))
+	return a.beginUIStoreBarrier(busyPrefix)
+}
+
+// beginUIStoreBarrier guards synchronous UI-thread store access. An empty
+// prefix returns restore refusals to the caller without showing a toast.
+func (a *app) beginUIStoreBarrier(busyPrefix string) (func(), error) {
+	// Nested calls belong to the operation already admitted to the shutdown
+	// tracker. Reuse its read lock because a queued restore bars new readers.
+	if a.uiStoreBarrierDepth == 0 {
+		if a.isShuttingDown() {
+			return nil, errors.New(a.locText("应用正在退出"))
+		}
+		if a.store == nil {
+			return func() {}, nil
+		}
+		if !a.storeRestoreMu.TryRLock() {
+			msg := a.locText("正在导入...")
+			if busyPrefix != "" {
+				msg = a.locText(busyPrefix) + msg
+				a.setNotice(msg, true)
+			}
+			return nil, errors.New(msg)
+		}
+		if !a.beginStoreWrite() {
+			a.storeRestoreMu.RUnlock()
+			return nil, errors.New(a.locText("应用正在退出"))
+		}
 	}
-	if a.store == nil {
-		return func() {}, nil
-	}
-	if !a.storeRestoreMu.TryRLock() {
-		msg := a.locText(busyPrefix) + a.locText("正在导入...")
-		a.setNotice(msg, true)
-		return nil, errors.New(msg)
-	}
-	if !a.beginStoreWrite() {
-		a.storeRestoreMu.RUnlock()
-		return nil, errors.New(a.locText("应用正在退出"))
-	}
+	a.uiStoreBarrierDepth++
+	released := false
 	return func() {
-		a.storeRestoreMu.RUnlock()
-		a.endStoreWrite()
+		if released {
+			return
+		}
+		released = true
+		a.uiStoreBarrierDepth--
+		if a.uiStoreBarrierDepth == 0 {
+			a.storeRestoreMu.RUnlock()
+			a.endStoreWrite()
+		}
 	}, nil
 }
 
@@ -3952,9 +3975,6 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 	if id == "" {
 		return fmt.Errorf("配置不存在：%s", id)
 	}
-	if a.channelsLoaded == nil {
-		a.channelsLoaded = make(map[string]bool)
-	}
 	if a.channelsLoaded[id] {
 		return nil
 	}
@@ -3962,11 +3982,11 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 	if cfg == nil {
 		return fmt.Errorf("配置不存在：%s", id)
 	}
-	// Callers may fall back here when the async loader declines a job.
-	if a.isShuttingDown() || !a.beginStoreWrite() {
-		return errors.New(a.locText("应用正在退出"))
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
+		return err
 	}
-	defer a.endStoreWrite()
+	defer finish()
 	fresh, err := a.store.GetConfig(id)
 	if err != nil {
 		return err
@@ -3980,7 +4000,7 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 		a.configsViewRev++
 	}
 	*cfg = *fresh
-	a.channelsLoaded[id] = true
+	a.markConfigChannelsLoaded(id)
 	return nil
 }
 
@@ -4500,17 +4520,11 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 		return errors.New(a.locText("配置为空"))
 	}
 	if a.store != nil {
-		if a.isShuttingDown() {
-			return errors.New(a.locText("应用正在退出"))
+		finish, err := a.beginUIStoreBarrier("")
+		if err != nil {
+			return err
 		}
-		if !a.storeRestoreMu.TryRLock() {
-			return errors.New(a.locText("正在导入..."))
-		}
-		defer a.storeRestoreMu.RUnlock()
-		if !a.beginStoreWrite() {
-			return errors.New(a.locText("应用正在退出"))
-		}
-		defer a.endStoreWrite()
+		defer finish()
 	}
 	cp := cloneConfig(cfg)
 	existing := a.findConfigByID(cp.ID)

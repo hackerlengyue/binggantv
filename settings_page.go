@@ -1602,9 +1602,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		if a.settings.recentlyMax != prevSettings.recentlyMax {
 			limit := max(1, int(a.settings.recentlyMax))
 			if a.settings.recentlyMax > prevSettings.recentlyMax && a.store != nil {
-				if rec, err := a.store.ListRecentlyPlayed(limit); err == nil {
-					a.recentPlayed = rec
-				}
+				a.reloadRecentlyPlayedForLimit(limit)
 			} else if len(a.recentPlayed) > limit {
 				a.recentPlayed = a.recentPlayed[:limit]
 			}
@@ -1674,6 +1672,17 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	}
 
 	a.flushToasts(c)
+}
+
+func (a *app) reloadRecentlyPlayedForLimit(limit int) {
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
+		return
+	}
+	defer finish()
+	if rec, err := a.store.ListRecentlyPlayed(limit); err == nil {
+		a.recentPlayed = rec
+	}
 }
 
 // applySettingsSubtitleTranslationToggle mirrors the player menu's subtitle mode
