@@ -125,6 +125,7 @@ type browserTab struct {
 	userAgent    string
 	collector    *browser.StreamCollector
 	collectorRev uint64
+	navStatus    string
 	attachErr    string
 	crashRetries int
 	lastCrashAt  time.Time
@@ -346,7 +347,37 @@ func (st *browserWindowState) setStatus(msg string, isErr bool) {
 func (st *browserWindowState) status() (string, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.statusMsg, st.statusErr
+	if st.statusMsg != "" {
+		return st.statusMsg, st.statusErr
+	}
+	if tab := st.activeTabLocked(); tab != nil {
+		return tab.navStatus, tab.navStatus != ""
+	}
+	return "", false
+}
+
+// A new navigation error on the active tab supersedes older action feedback.
+func (st *browserWindowState) setTabStatusLocked(tab *browserTab, msg string) {
+	tab.navStatus = msg
+	if st.activeTabLocked() == tab {
+		st.statusMsg, st.statusErr = "", false
+	}
+}
+
+func (st *browserWindowState) setTabStatus(tab *browserTab, msg string) {
+	st.mu.Lock()
+	st.setTabStatusLocked(tab, msg)
+	st.mu.Unlock()
+}
+
+func (st *browserWindowState) dismissStatus() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.statusMsg != "" {
+		st.statusMsg, st.statusErr = "", false
+	} else if tab := st.activeTabLocked(); tab != nil {
+		tab.navStatus = ""
+	}
 }
 
 // activeTabLocked returns the selected tab; st.mu must be held.
@@ -422,6 +453,7 @@ func (st *browserWindowState) beginBrowserUserNavigation(tab *browserTab) {
 	}
 	st.mu.Lock()
 	beginBrowserUserNavigationLocked(tab)
+	tab.resetCrashBudgetLocked()
 	st.mu.Unlock()
 }
 
@@ -1352,6 +1384,9 @@ func (a *app) browserActivateTab(st *browserWindowState, id string) {
 			break
 		}
 	}
+	if changed {
+		st.statusMsg, st.statusErr = "", false
+	}
 	if changed && st.findOpen {
 		if prev != nil {
 			prevWV = prev.webView
@@ -1457,6 +1492,7 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 	closed.stopGen++
 	st.tabs = append(st.tabs[:idx:idx], st.tabs[idx+1:]...)
 	if wasActive {
+		st.statusMsg, st.statusErr = "", false
 		st.closeBrowserFindLocked()
 		switch {
 		case len(st.tabs) == 0:
@@ -1507,12 +1543,12 @@ func (a *app) browserNavigate(st *browserWindowState, tab *browserTab, input str
 	}
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
-		st.setStatus(i18n.T(a.settings.language, "请输入网页地址或搜索内容"), true)
+		st.setTabStatus(tab, i18n.T(a.settings.language, "请输入网页地址或搜索内容"))
 		return
 	}
 	normalized, err := browser.NormalizeAddressInput(trimmed)
 	if err != nil {
-		st.setStatus(i18n.T(a.settings.language, err.Error()), true)
+		st.setTabStatus(tab, i18n.T(a.settings.language, err.Error()))
 		return
 	}
 	// An address-bar entry is an explicit navigation: whatever the sniffer collected belongs to
@@ -1528,7 +1564,7 @@ func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL str
 	}
 	normalized, err := browser.NormalizeAddressInput(strings.TrimSpace(rawURL))
 	if err != nil {
-		st.setStatus(i18n.T(a.settings.language, err.Error()), true)
+		st.setTabStatus(tab, i18n.T(a.settings.language, err.Error()))
 		return
 	}
 	hosted := st.hostWindow() != nil
@@ -1536,19 +1572,19 @@ func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL str
 	st.updateBrowserPageURLLocked(tab, normalized)
 	tab.addressInput = normalized
 	tab.attachErr = ""
+	tab.navStatus = ""
 	tab.loading = hosted
 	beginBrowserUserNavigationLocked(tab)
 	tab.navGen++
 	tab.lastNavAt = time.Now()
-	tab.crashRetries = 0
-	tab.lastCrashAt = time.Time{}
+	tab.resetCrashBudgetLocked()
 	wv := tab.webView
 	if st.activeTabLocked() == tab {
 		st.clearBrowserFindLocked()
+		st.statusMsg, st.statusErr = "", false
 	}
 	st.mu.Unlock()
 	st.cancelBrowserDrainFor(tab)
-	st.setStatus("", false)
 	if wv != nil && !wv.IsDestroyed() {
 		st.stopBrowserFind(wv)
 		a.browserLoadWebView(st, tab, wv, normalized)
@@ -1773,9 +1809,7 @@ func (a *app) browserEnsureWebView(st *browserWindowState, tab *browserTab, targ
 		// No view took the bridge, so nothing holds its secret: drop it rather than leave a
 		// capability for a page that does not exist.
 		tab.snifferBridge = nil
-		if st.activeTabLocked() == tab {
-			st.statusMsg, st.statusErr = "", false
-		}
+		tab.navStatus = ""
 		st.mu.Unlock()
 		return
 	}
@@ -1832,9 +1866,7 @@ func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, 
 	tab.viewGen++
 	tab.loading = false
 	tab.attachErr = "WebView2 未能在限定时间内启动完成，请选择重试重新启动。"
-	if st.activeTabLocked() == tab {
-		st.statusMsg, st.statusErr = "", false
-	}
+	tab.navStatus = ""
 	st.mu.Unlock()
 	st.cancelBrowserDrainFor(tab)
 	if wv != nil && !wv.IsDestroyed() {
@@ -1847,8 +1879,8 @@ func (a *app) browserLoadWebView(st *browserWindowState, tab *browserTab, wv *my
 		st.mu.Lock()
 		tab.loading = false
 		tab.snifferReloading = false
+		st.setTabStatusLocked(tab, i18n.T(a.settings.language, "页面加载失败：")+err.Error())
 		st.mu.Unlock()
-		st.setStatus(i18n.T(a.settings.language, "页面加载失败：")+err.Error(), true)
 	}
 }
 
@@ -1900,6 +1932,7 @@ func (a *app) browserMarkLoading(st *browserWindowState, tab *browserTab) {
 }
 
 func markBrowserLoadingLocked(tab *browserTab) {
+	tab.navStatus = ""
 	tab.loading = true
 	beginBrowserUserNavigationLocked(tab)
 	tab.navGen++
@@ -1936,6 +1969,9 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 			st.mu.Lock()
 			if st.viewCurrentLocked(tab, wv, viewGen) {
 				beginBrowserUserNavigationLocked(tab)
+				if e.UserInitiated {
+					tab.resetCrashBudgetLocked()
+				}
 			}
 			st.mu.Unlock()
 			return
@@ -1955,30 +1991,15 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 		notify := e.UserInitiated
 		e.PreventDefault()
 		a.dispatchTo(winScopeBrowser, func() {
-			if !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch) {
-				return
-			}
+			var msg string
 			if notify {
-				st.setStatus(i18n.T(a.settings.language, "已拦截不安全的页面跳转"), true)
+				msg = i18n.T(a.settings.language, "已拦截不安全的页面跳转")
 			}
+			a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, msg)
 		})
 	})
 	page.OnDidNavigate(func(rawURL string) {
-		if strings.EqualFold(strings.TrimSpace(rawURL), "about:blank") {
-			return
-		}
-		epoch, current := st.browserNavigationEpoch(tab, wv, viewGen, rawURL)
-		if !current {
-			return
-		}
-		a.dispatchTo(winScopeBrowser, func() {
-			if !a.applyBrowserNavigation(st, tab, wv, viewGen, epoch, rawURL) {
-				return
-			}
-			st.browserRefreshNavButtons(tab, wv, viewGen)
-			st.setStatus("", false)
-			st.wakeBrowserSniffer()
-		})
+		a.browserDidNavigate(st, tab, wv, viewGen, rawURL)
 	})
 	page.OnDOMReady(func() {
 		epoch := st.browserCallbackEpoch(tab)
@@ -1996,7 +2017,7 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 	page.OnDidFinishLoad(func() {
 		epoch := st.browserCallbackEpoch(tab)
 		a.dispatchTo(winScopeBrowser, func() {
-			if !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch) {
+			if !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, "") {
 				return
 			}
 			st.browserRefreshNavButtons(tab, wv, viewGen)
@@ -2040,6 +2061,23 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 	})
 }
 
+func (a *app) browserDidNavigate(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, rawURL string) {
+	if strings.EqualFold(strings.TrimSpace(rawURL), "about:blank") {
+		return
+	}
+	epoch, current := st.browserNavigationEpoch(tab, wv, viewGen, rawURL)
+	if !current {
+		return
+	}
+	a.dispatchTo(winScopeBrowser, func() {
+		if !a.applyBrowserNavigation(st, tab, wv, viewGen, epoch, rawURL) {
+			return
+		}
+		st.browserRefreshNavButtons(tab, wv, viewGen)
+		st.wakeBrowserSniffer()
+	})
+}
+
 func (a *app) browserDidFailLoad(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, e *mygo.LoadError) {
 	if e == nil {
 		return
@@ -2051,13 +2089,13 @@ func (a *app) browserDidFailLoad(st *browserWindowState, tab *browserTab, wv *my
 			a.applyBrowserCancelledLoad(st, tab, wv, viewGen, epoch)
 			return
 		}
-		if !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch) {
-			return
-		}
-		st.browserRefreshNavButtons(tab, wv, viewGen)
+		var msg string
 		if !isBenignBrowserLoadError(&loadError) {
 			description := browserLoadErrorDescription(a.settings.language, &loadError)
-			st.setStatus(i18n.T(a.settings.language, "页面加载失败：")+description, true)
+			msg = i18n.T(a.settings.language, "页面加载失败：") + description
+		}
+		if a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, msg) {
+			st.browserRefreshNavButtons(tab, wv, viewGen)
 		}
 	})
 }
@@ -2065,72 +2103,94 @@ func (a *app) browserDidFailLoad(st *browserWindowState, tab *browserTab, wv *my
 func (a *app) applyBrowserCancelledLoad(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, epoch uint64) bool {
 	// A superseded load can report its cancellation after the next load has
 	// already started, even when both requests use the same URL.
-	if browserPageIsLoading(wv) || !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch) {
+	if browserPageIsLoading(wv) || !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, "") {
 		return false
 	}
 	st.browserRefreshNavButtons(tab, wv, viewGen)
 	return true
 }
 
+// Only explicit navigation or a quiet retry window gives automatic recovery a
+// fresh budget. A crash-looping document may commit and finish on every reload.
+func (tab *browserTab) resetCrashBudgetLocked() {
+	tab.crashRetries = 0
+	tab.lastCrashAt = time.Time{}
+}
+
+type browserCrashAction int
+
+const (
+	browserCrashIgnore browserCrashAction = iota
+	browserCrashReload
+	browserCrashRecreate
+	browserCrashManualRetry
+)
+
 // browserRecoverWebView reloads a crashed renderer. WebView2's browser-exited
 // event means the controller itself is dead, so recovery needs a new WebView.
 func (a *app) browserRecoverWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, reason string) {
-	browserExited := strings.Contains(strings.ToLower(reason), "browser-exited")
-	st.mu.Lock()
-	if !st.viewCurrentLocked(tab, wv, viewGen) {
-		st.mu.Unlock()
+	action, target := a.prepareBrowserCrashRecovery(st, tab, wv, viewGen, reason)
+	if action == browserCrashIgnore {
 		return
+	}
+	st.cancelBrowserDrainFor(tab)
+	if action == browserCrashReload {
+		if wv != nil && !wv.IsDestroyed() {
+			wv.Page().Reload()
+		}
+		return
+	}
+	if wv != nil && !wv.IsDestroyed() {
+		wv.Destroy()
+	}
+	if action == browserCrashRecreate {
+		a.browserEnsureWebView(st, tab, target)
+	}
+}
+
+func (a *app) prepareBrowserCrashRecovery(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, reason string) (browserCrashAction, string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.viewCurrentLocked(tab, wv, viewGen) {
+		return browserCrashIgnore, ""
 	}
 	beginBrowserUserNavigationLocked(tab)
 	tab.navGen++
-	tab.loading = true
-	target := tab.url
-	retry := true
-	if browserExited {
-		now := time.Now()
-		if now.Sub(tab.lastCrashAt) > browserCrashRetryWindow {
-			tab.crashRetries = 0
-		}
-		tab.lastCrashAt = now
-		retry = tab.crashRetries < browserCrashRetryLimit && st.hostWin != nil && target != ""
-		if retry {
-			tab.crashRetries++
-		}
-		tab.stopWebViewInitTimerLocked()
-		tab.webView = nil
-		// The dead view's preload is gone with it: its capability must not outlive the page
-		// that could present it, so the replacement builds a fresh bridge (BUG-117).
-		tab.snifferBridge = nil
-		tab.viewGen++
-		tab.snifferAckID = ""
-		tab.snifferResetPending = false
-		tab.snifferReloading = false
-		tab.canGoBack = false
-		tab.canGoForward = false
-		tab.audible = false
+	now := time.Now()
+	if now.Sub(tab.lastCrashAt) > browserCrashRetryWindow {
+		tab.crashRetries = 0
 	}
-	if !retry {
-		tab.loading = false
-		tab.attachErr = reason
-		if st.activeTabLocked() == tab {
-			st.statusMsg, st.statusErr = "", false
+	tab.lastCrashAt = now
+	browserExited := strings.Contains(strings.ToLower(reason), "browser-exited")
+	retry := tab.crashRetries < browserCrashRetryLimit && (!browserExited || (st.hostWin != nil && tab.url != ""))
+	tab.loading = retry
+	if retry {
+		tab.crashRetries++
+		st.setTabStatusLocked(tab, i18n.T(a.settings.language, "页面进程异常，正在重新加载"))
+		if !browserExited {
+			return browserCrashReload, tab.url
 		}
 	}
-	st.mu.Unlock()
-	st.cancelBrowserDrainFor(tab)
-
-	if browserExited && wv != nil && !wv.IsDestroyed() {
-		wv.Destroy()
+	// Release the dead view before recreating it or showing the manual retry card.
+	tab.stopWebViewInitTimerLocked()
+	tab.webView = nil
+	tab.snifferBridge = nil
+	tab.viewGen++
+	tab.snifferAckID = ""
+	tab.snifferResetPending = false
+	tab.snifferReloading = false
+	tab.canGoBack = false
+	tab.canGoForward = false
+	tab.audible = false
+	if retry {
+		return browserCrashRecreate, tab.url
 	}
-	if !retry {
-		return
+	tab.attachErr = strings.TrimSpace(reason)
+	if tab.attachErr == "" {
+		tab.attachErr = i18n.T(a.settings.language, "浏览器发生意外错误")
 	}
-	st.setStatus(i18n.T(a.settings.language, "页面进程异常，正在重新加载"), true)
-	if browserExited {
-		a.browserEnsureWebView(st, tab, target)
-	} else if wv != nil && !wv.IsDestroyed() {
-		wv.Page().Reload()
-	}
+	tab.navStatus = ""
+	return browserCrashManualRetry, tab.url
 }
 
 // applyBrowserNavigation records a navigation that committed in wv: its URL, and that the page
@@ -2159,6 +2219,7 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 	tab.snifferReloading = false
 	tab.lastNavAt = time.Now()
 	tab.attachErr = ""
+	tab.navStatus = ""
 	st.mu.Unlock()
 	st.cancelBrowserDrainFor(tab)
 	return true
@@ -2167,7 +2228,7 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 // applyBrowserLoadFinished clears the loading state of the page that finished (or failed) to
 // load, when the tab still shows that page. A finish delivered after Stop, or queued before a
 // newer navigation, is ignored so it cannot end the newer page's loading state.
-func (a *app) applyBrowserLoadFinished(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, stopGen uint64) bool {
+func (a *app) applyBrowserLoadFinished(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, stopGen uint64, msg string) bool {
 	if tab == nil {
 		return false
 	}
@@ -2179,6 +2240,9 @@ func (a *app) applyBrowserLoadFinished(st *browserWindowState, tab *browserTab, 
 	tab.stopWebViewInitTimerLocked()
 	tab.loading = false
 	tab.snifferReloading = false
+	if msg != "" {
+		st.setTabStatusLocked(tab, msg)
+	}
 	return true
 }
 
@@ -2217,8 +2281,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.stopGen++
 	tab.stopped = false
 	tab.stoppedURL = ""
-	tab.crashRetries = 0
-	tab.lastCrashAt = time.Time{}
+	tab.resetCrashBudgetLocked()
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
 	tab.snifferReloading = false
@@ -2233,13 +2296,14 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.userAgent = ""
 	tab.lastNavAt = time.Time{}
 	tab.attachErr = ""
+	tab.navStatus = ""
 	if st.activeTabLocked() == tab {
+		st.statusMsg, st.statusErr = "", false
 		st.closeBrowserFindLocked()
 	}
 	st.mu.Unlock()
 	st.browserClearCollectedStreams(tab)
 	st.cancelBrowserDrainFor(tab)
-	st.setStatus("", false)
 	if wv != nil && !wv.IsDestroyed() {
 		wv.Destroy()
 	}
@@ -2371,8 +2435,7 @@ func (st *browserWindowState) prepareBrowserReloadLocked(tab *browserTab, live b
 		st.clearBrowserFindLocked()
 	}
 	markBrowserLoadingLocked(tab)
-	tab.crashRetries = 0
-	tab.lastCrashAt = time.Time{}
+	tab.resetCrashBudgetLocked()
 	// While the reload is provisional the outgoing document can still
 	// answer drains. Resume capture when the native load commits or ends.
 	tab.snifferReloading = true
@@ -4481,7 +4544,7 @@ func (a *app) renderBrowserStatusBar(c *ui.Context, st *browserWindowState, tk *
 				GlyphSize: 11,
 				Title:     tr("关闭"),
 			}).Shrink(0).Clicked() {
-				st.setStatus("", false)
+				st.dismissStatus()
 			}
 		})
 	})
