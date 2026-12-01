@@ -225,12 +225,16 @@ func applyLiveAudioDelay(surf nativePlayerSurface, offsetMs int, homePodMode boo
 // selectPlayerAudioTrack records the menu ordinal. A probe can populate the
 // menu before the native engine has published its own track IDs.
 func (a *app) selectPlayerAudioTrack(idx int) {
+	changed := a.player.audioTrackIdx != idx
 	a.player.audioTrackIdx, a.player.audioTrackExplicit = idx, true
 	if surf := a.activeNativeSurface(); surf != nil {
 		snap := a.player.nativeSnap
 		if nativeSnapshotReady(snap) && idx >= 0 && idx < len(snap.AudioTracks) && snap.AudioTracks[idx].ID >= 0 {
 			// The selected flag can still describe the choice before the last click.
 			applyLiveAudioTrack(surf, snap.AudioTracks[idx].ID)
+		}
+		if changed {
+			a.restartASRAfterNativeAudioTrackChange()
 		}
 	} else {
 		a.restartPlayerPlayback()
@@ -241,7 +245,10 @@ func (a *app) syncNativeAudioTrack(surf nativePlayerSurface, prev, snap player.B
 	if !a.player.audioTrackExplicit {
 		for i, track := range snap.AudioTracks {
 			if track.Selected {
-				a.player.audioTrackIdx = i
+				if a.player.audioTrackIdx != i {
+					a.player.audioTrackIdx = i
+					a.restartASRAfterNativeAudioTrackChange()
+				}
 				break
 			}
 		}
@@ -255,6 +262,12 @@ func (a *app) syncNativeAudioTrack(surf nativePlayerSurface, prev, snap player.B
 	if !track.Selected && track.ID >= 0 && (!nativeSnapshotReady(prev) || i >= len(prev.AudioTracks) ||
 		prev.AudioTracks[i].ID != track.ID || !strings.EqualFold(prev.ActiveEngine, snap.ActiveEngine)) {
 		applyLiveAudioTrack(surf, track.ID)
+	}
+}
+
+func (a *app) restartASRAfterNativeAudioTrackChange() {
+	if a.player.subtitleMode >= 2 && a.player.subASRCancel != nil && !a.hasImportedSubtitleCues() {
+		a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
 	}
 }
 

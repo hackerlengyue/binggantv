@@ -301,7 +301,9 @@ func (a *app) publishDesktopNowPlaying(seeked bool) {
 	switch {
 	case a.player.loadErr != "" || a.activePlayerEnded():
 		info.state = mygo.PlaybackStopped
-	case a.player.playing:
+	case a.player.playing && !a.player.loading && !a.activePlayerBuffering() &&
+		(!a.hasNativePlayer() || a.activePlayerPlaying()) &&
+		!a.playerSleepProtected() && !a.playerExtra().fusionSyncHoldActive:
 		info.state = mygo.PlaybackPlaying
 	default:
 		info.state = mygo.PlaybackPaused
