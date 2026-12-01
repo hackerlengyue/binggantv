@@ -44,7 +44,12 @@ func TestLocalFileReference(t *testing.T) {
 }
 
 func TestWindowsFilenameComponents(t *testing.T) {
-	for _, name := range []string{"", ".", "..", strings.Repeat("a", 256), strings.Repeat("😀", 128), "\xff", "con", "Nul.txt", "prn .mp4", "AUX", "lpt9", "com1.a", "COM¹", "CONOUT$", "trailing.", "trailing ", "a:b", "a<", "a>", "a|", "a*", "a?", `a\b`, "a/b", `a"b`, "a\x00b"} {
+	for _, name := range []string{
+		"", ".", "..", strings.Repeat("a", 256), strings.Repeat("😀", 128), "\xff",
+		"con", "Nul.txt", "prn .mp4", "AUX", "lpt9", "com1.a", "COM¹", "CONOUT$",
+		"com0", "LPT0.db", "COM0", "lpt0.sqlite",
+		"trailing.", "trailing ", "a:b", "a<", "a>", "a|", "a*", "a?", `a\b`, "a/b", `a"b`, "a\x00b",
+	} {
 		if IsWindowsFilename(name) {
 			t.Errorf("accepted %q", name)
 		}

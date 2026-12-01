@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"binggantv/internal/winproc"
 )
 
 // Punctuation restoration mirrors APTV Ch. 8.2: an optional
@@ -594,7 +596,7 @@ func DeletePunctuationModelIn(modelDir string) error {
 
 	ptrPath := filepath.Join(cleanBase, punctuationModelDirectory+".active")
 	if isSafeChildPath(cleanBase, ptrPath) {
-		if err := os.Remove(ptrPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
 			asrDirMu.Unlock()
 			return fmt.Errorf("remove punctuation model pointer %q: %w", ptrPath, err)
 		}

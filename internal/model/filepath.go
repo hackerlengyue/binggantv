@@ -40,7 +40,7 @@ func IsWindowsFilename(name string) bool {
 	}
 	if len(stem) > 3 && (strings.EqualFold(stem[:3], "COM") || strings.EqualFold(stem[:3], "LPT")) {
 		switch stem[3:] {
-		case "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+		case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
 			return false
 		}
 	}

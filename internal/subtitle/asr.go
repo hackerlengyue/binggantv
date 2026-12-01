@@ -30,6 +30,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/source"
+	"binggantv/internal/store/fileops"
 	"binggantv/internal/winproc"
 )
 
@@ -977,7 +978,7 @@ func DeleteASRModelIn(spec ASRModelSpec, modelDir string) error {
 
 	ptrPath := filepath.Join(cleanBase, model.directory+".active")
 	if isSafeChildPath(cleanBase, ptrPath) {
-		if err := os.Remove(ptrPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
 			asrDirMu.Unlock()
 			return fmt.Errorf("remove ASR model pointer %q: %w", ptrPath, err)
 		}
@@ -2762,7 +2763,7 @@ func publishASRStage(targetDir, stageDir string, entries []os.DirEntry) error {
 				return fmt.Errorf("写入模型指针失败：%w", err)
 			}
 		}
-		if mvErr := winproc.RetrySharingViolation(func() error { return os.Rename(tmpPtr, ptrPath) }); mvErr != nil {
+		if mvErr := fileops.Replace(tmpPtr, ptrPath); mvErr != nil {
 			_ = os.Remove(tmpPtr)
 			_ = os.RemoveAll(verPath)
 			return fmt.Errorf("切换模型版本失败：%w", mvErr)
