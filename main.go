@@ -8100,6 +8100,9 @@ func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, lab
 	}
 	input := lobeToolbarSearchWithShortcut(c, query, placeholder, label, shortKey, width, minWidth)
 	input.Bind(&a.toolbarSearchHandle).OnShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if *query != "" {
 			*query = ""
 		} else {

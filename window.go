@@ -2068,6 +2068,7 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 			mygo.App.WhenReady(finishClose)
 		}
 	})
+	win.OnMaximize(func() { m.handlePlayerMaximize(win) })
 	win.OnUnmaximize(func() {
 		m.mu.Lock()
 		pending := m.playerWin == win && m.pendingMiniAfterUnmaximize
@@ -2128,6 +2129,36 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 		m.handlePlayerEnterFullScreen(win)
 	}
 	return win
+}
+
+// handlePlayerMaximize exits Mini mode and keeps the native maximized bounds.
+func (m *windowManager) handlePlayerMaximize(win *mygo.Window) {
+	m.mu.Lock()
+	if win != nil && m.playerWin != win {
+		m.mu.Unlock()
+		return
+	}
+	m.pendingMiniAfterFullScreenExit = false
+	m.pendingMiniAfterUnmaximize = false
+	m.playerFullScreenFromMini = false
+	wasMini := m.app.player.miniMode
+	prevPinned := m.playerMiniPrevPinned
+	if wasMini {
+		m.playerMiniHasBounds = false
+		m.playerMiniWasMaximized = false
+	}
+	m.mu.Unlock()
+	if !wasMini {
+		return
+	}
+
+	m.app.player.miniMode = false
+	m.app.player.pinned = prevPinned
+	if w := m.miniModeWindow(win); w != nil {
+		w.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
+		w.SetAlwaysOnTop(prevPinned)
+	}
+	m.invalidateScope(winScopePlayer | winScopeMain)
 }
 
 // handlePlayerEnterFullScreen runs when the player window enters fullscreen.
@@ -2427,9 +2458,14 @@ func (m *windowManager) applyPlayerMiniMode(win *mygo.Window) {
 
 func (m *windowManager) handlePlayerUnmaximize(win *mygo.Window) {
 	m.mu.Lock()
-	pending := m.playerWin == win && m.pendingMiniAfterUnmaximize
+	if m.playerWin != win || !m.pendingMiniAfterUnmaximize {
+		m.mu.Unlock()
+		return
+	}
+	// The deferred callback can run after the OS has already maximized again.
+	m.pendingMiniAfterUnmaximize = false
 	m.mu.Unlock()
-	if w := m.miniModeWindow(win); pending && w != nil && !w.IsFullScreen() && !w.IsMaximized() {
+	if w := m.miniModeWindow(win); w != nil && !w.IsFullScreen() && !w.IsMaximized() {
 		m.finishPlayerMiniMode(w, true)
 	}
 }
