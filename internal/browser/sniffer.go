@@ -2270,6 +2270,8 @@ const snifferPreloadScript = `(function () {
       if (key === routeKey) { return; }
       routeKey = key;
       epoch++;
+      // Keep stateSeen across routes so a retained payload must still match its
+      // original media before it can publish into the new capture epoch.
       routeExcluded.clear();
       routePerfStart = perfNow();
       resetCaptures();

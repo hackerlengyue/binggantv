@@ -333,8 +333,10 @@ class XHR {
 const ctx={URL,atob,TextDecoder,XMLHttpRequest:XHR,location:{href:page},
   document:{baseURI:page,readyState:"complete",addEventListener:(n,f)=>handlers[n]=f,querySelectorAll:()=>nodes},
   performance:{now:()=>0,getEntriesByType:()=>resources},
-  fetch: async url=>new Response(JSON.stringify(body)),addEventListener(){}};
+  fetch: async url=>new Response(JSON.stringify(body)),addEventListener(n,f){if(n==="popstate")handlers[n]=f;}};
 ctx.window=ctx.top=ctx;
+function navigateState(_, __, href){ctx.location.href=new URL(href,ctx.location.href).href;}
+ctx.history={pushState:navigateState,replaceState:navigateState};
 eval(setup);
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync(preload,"utf8"),ctx);
@@ -342,6 +344,6 @@ function resource(url){resources.push({name:url,startTime:1});}
 function video(url,duration){const node={tagName:"video",nodeType:1,currentSrc:url,src:url,duration,readyState:1};nodes.push(node);handlers.loadedmetadata({type:"loadedmetadata",target:node});return node;}
 function xhr(url,data){const x=new ctx.XMLHttpRequest();x.open("GET",url);x.responseURL=url;x.responseText=JSON.stringify(data);x.readyState=4;x.fn();}
 async function api(url,data){body=data;await ctx.fetch(url);await new Promise(setImmediate);}
-function capture(){const result=vm.runInContext(fs.readFileSync(drain,"utf8"),ctx);console.log(result);const rows=JSON.parse(result);const id=rows.at(-1)?.__kankanBatch;if(id)ctx[property](secret,"ack",id);return rows.filter(row=>row.url);}
+function capture(manual=false){const result=manual?ctx[property](secret,"drain",true,true,"",""):vm.runInContext(fs.readFileSync(drain,"utf8"),ctx);console.log(result);const rows=JSON.parse(result);const id=rows.at(-1)?.__kankanBatch;if(id)ctx[property](secret,"ack",id);return rows.filter(row=>row.url);}
 (async()=>{await eval("(async()=>{"+exercise+"})()");capture();})().catch(e=>{console.error(e);process.exitCode=1;});
 `

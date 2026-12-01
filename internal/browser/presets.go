@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 
@@ -88,6 +89,15 @@ func NormalizeAddressInput(raw string) (string, error) {
 
 	if strings.ContainsAny(cleaned, " \t\u3000") {
 		return searchURL(cleaned), nil
+	}
+
+	// A bare IPv6 literal has colons of its own. Bracket it before interpreting
+	// a colon as a scheme separator or as a host's port.
+	if !strings.ContainsAny(cleaned, "/?#\\@[]") {
+		if addr, err := netip.ParseAddr(cleaned); err == nil && addr.Is6() {
+			target := url.URL{Scheme: "https", Host: "[" + addr.String() + "]"}
+			return model.ValidateBookmarkURL(target.String())
+		}
 	}
 
 	if idx := strings.IndexByte(cleaned, ':'); idx > 0 {

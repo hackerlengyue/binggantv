@@ -80,8 +80,8 @@ function siteMediaMime(raw) {
     // Only dedicated playback hosts and distinctive media paths qualify without
     // a MIME type or a player-state reference. The page/API hosts also serve HTML.
     if ((site.directHosts || []).some(d => inDomain(u.hostname, d)) ||
-        (site.directPrefixes || []).some(p => u.hostname.startsWith(p)) ||
-        (site.directPaths || []).some(p => u.pathname.startsWith(p))) {
+        (site.directPrefixes || []).some(p => startsWith(urlHostname(u), p)) ||
+        (site.directPaths || []).some(p => startsWith(urlPathname(u), p))) {
       return "video/mp4";
     }
   } catch (e) {}
@@ -208,7 +208,7 @@ function routeMedia() {
   switch (site.id) {
   case "bilibili":
     match = /^\/video\/(BV[\w]+|av\d+)(?:\/|$)/.exec(path);
-    return { id: match ? match[1] : "", cid: identifier(query.get("cid")) };
+    return { id: match ? match[1] : "", cid: identifier(query.get("cid")), part: identifier(query.get("p")) || "1" };
   case "ixigua": match = /^\/(?:video\/)?(\d+)(?:\/|$)/.exec(path); break;
   case "douyin": match = /^\/video\/(\d+)(?:\/|$)/.exec(path); break;
   case "xiaohongshu": match = /^\/(?:explore|discovery\/item)\/([\w-]+)(?:\/|$)/.exec(path); break;
@@ -239,7 +239,9 @@ function objectMedia(obj) {
   case "iqiyi": return { id: first(["tvid", "tvId"]) };
   case "youku": return { id: first(["encodeid", "encodeId", "vid"]).replace(/=+$/, "") };
   case "tencent-video": return { id: first(["vid"]) };
-  case "mgtv": return { id: first(["clip_id", "clipId", "videoId", "vid"]) };
+  case "mgtv":
+    var episode = first(["videoId", "vid", "video_id"]);
+    return episode ? { id: episode } : { id: first(["clip_id", "clipId"]), clipOnly: true };
   case "cctv": return { id: first(["guid", "pid", "videoCenterId"]) };
   }
   return { id: "" };
@@ -248,7 +250,7 @@ function objectMedia(obj) {
 function apiMedia(raw) {
   var query = new nativeURL(raw).searchParams;
   var obj = create(null);
-  ["bvid", "avid", "aid", "cid", "item_id", "group_id", "aweme_id", "tvid", "vid", "clip_id", "videoId", "guid", "pid"].forEach(key => {
+  ["bvid", "avid", "aid", "cid", "item_id", "group_id", "aweme_id", "tvid", "videoId", "vid", "video_id", "clip_id", "clipId", "guid", "pid"].forEach(key => {
     obj[key] = query.get(key);
   });
   // The Youku API names the same value in the page path "vid".
@@ -264,7 +266,11 @@ function siteIdentity(identity) {
 function selectCurrentNote(root, id) {
   if (!id) { return undefined; }
   var map = own(own(root, "note"), "noteDetailMap");
-  if (map) { return own(map, id); }
+  if (map) {
+    var entry = own(map, id);
+    var entryID = objectMedia(own(entry, "note")).id || objectMedia(entry).id;
+    return !entryID || entryID === id ? entry : undefined;
+  }
   var items = own(own(root, "data"), "items") || own(root, "items");
   if (!Array.isArray(items)) { return undefined; }
   for (var i = 0; i < Math.min(items.length, 128); i++) {
@@ -295,7 +301,8 @@ function compatibleMedia(route, identity) {
   if (route.id && identity.id && route.id !== identity.id) {
     // A Bilibili API can name a BV route by its numeric AV alias.
     if (site.id === "ixigua" || site.id === "douyin" ||
-        site.id === "bilibili" && route.id.startsWith("av") === identity.id.startsWith("av")) { return false; }
+        site.id === "mgtv" && !identity.clipOnly ||
+        site.id === "bilibili" && startsWith(route.id, "av") === startsWith(identity.id, "av")) { return false; }
   }
   return !route.cid || !identity.cid || route.cid === identity.cid;
 }
@@ -315,7 +322,10 @@ function extractSite(root, route, requestMedia) {
     id: requestMedia.id || dataMedia.id || route.id,
     cid: requestMedia.cid || dataMedia.cid || route.cid
   };
-  if (site.id === "bilibili" && route.id.startsWith("BV") && rootMedia.id.startsWith("av")) { rootMedia.id = route.id; }
+  if (site.id === "mgtv") {
+    rootMedia.id = (!requestMedia.clipOnly && requestMedia.id) || (!dataMedia.clipOnly && dataMedia.id) || route.id || rootMedia.id;
+  }
+  if (site.id === "bilibili" && startsWith(route.id, "BV") && startsWith(rootMedia.id, "av")) { rootMedia.id = route.id; }
   function publish(url, mime, duration, quality, audio, source, mediaID) {
     if (routeExcluded.has(url) || outputs >= 64) { return; }
     outputs++;
@@ -331,8 +341,9 @@ function extractSite(root, route, requestMedia) {
     suppressed = suppressed || (site.adFlags || []).some(key => own(obj, key) === true || own(obj, key) === 1);
     var local = site.id === "xiaohongshu" ? { id: "" } : objectMedia(obj);
     if (!suppressed && !compatibleMedia(route, local)) { return; }
-    identity = { id: local.id || identity.id, cid: local.cid || identity.cid };
-    if (site.id === "bilibili" && route.id.startsWith("BV") && identity.id.startsWith("av")) { identity.id = route.id; }
+    var localID = local.clipOnly && identity.id ? "" : local.id;
+    identity = { id: localID || identity.id, cid: local.cid || identity.cid };
+    if (site.id === "bilibili" && startsWith(route.id, "BV") && startsWith(identity.id, "av")) { identity.id = route.id; }
     var mediaID = siteIdentity(identity);
     function emit(raw, mime, duration, quality, audio, source) {
       var url = mediaURL(raw, site.id === "ixigua");
@@ -366,12 +377,13 @@ function extractSite(root, route, requestMedia) {
         }
       } else if (typeof val === "string") {
         var field = Array.isArray(obj) ? parent : key;
-        if (/^(hls_url|hls[1-6]?|m3u8_?url|m3u8|m3u|hls_pull_url|hls_pull_url_map)$/i.test(field) || parent === "hls_pull_url_map") {
+        var flvField = stringLower(field) === "flv_pull_url" || stringLower(parent) === "flv_pull_url";
+        if (!flvField && (/^(hls_url|hls[1-6]?|m3u8_?url|m3u8|m3u|hls_pull_url|hls_pull_url_map)$/i.test(field) || parent === "hls_pull_url_map")) {
           emit(val, "application/vnd.apple.mpegurl", duration);
-        } else if ((site.id === "mgtv" && field === "info") || /^(masterUrl|backupUrls?|main_url|playUrl|play_url|url_list|flv_pull_url)$/i.test(field) ||
-                   parent === "flv_pull_url" ||
+        } else if (flvField || (site.id === "mgtv" && field === "info") || /^(masterUrl|backupUrls?|main_url|playUrl|play_url|url_list)$/i.test(field) ||
                    (field === "url" && /^(durl|chapters\d*|stream|streams|video|data)$/i.test(parent))) {
-          emit(val, parent === "flv_pull_url" ? "video/x-flv" : "video/mp4", duration, own(obj, "qualityType"));
+          var mime = flvField || val.length <= MAX_URL_LEN && pathExtension(urlPath(val)) === "flv" ? "video/x-flv" : "video/mp4";
+          emit(val, mime, duration, own(obj, "qualityType"));
         } else if ((field === "vinfo" || field === "videoResource") && val.length <= maxJSONBytes && val[0] === "{") {
           try { walk(parseJSON(val), depth + 1, field, duration, identity, suppressed); } catch (e) {}
         }
@@ -397,11 +409,17 @@ function scanSiteState(force) {
       var payload = own(obj, "dash") || own(obj, "durl") || own(obj, "dynamic_video") || obj;
       if (typeof payload !== "object") { payload = obj; }
       var previous = stateSeen.get(payload);
-      if (previous && (previous.epoch !== epoch || previous.emitted && !force)) { continue; }
       var identity = objectMedia(obj);
       if (site.id === "xiaohongshu") { identity.id = route.id; }
       if (!compatibleMedia(route, identity)) { continue; }
-      stateSeen.set(payload, { epoch: epoch, emitted: extractSite(obj, route, identity) > 0 });
+      if (previous) {
+        if (previous.epoch === epoch && previous.emitted && !force) { continue; }
+        // History edits and cached back navigation can present the same object
+        // for the same media. A retained object cannot establish a new identity.
+        if (previous.epoch !== epoch && (!route.id || previous.route.id !== route.id ||
+            previous.route.cid !== route.cid || previous.route.part !== route.part)) { continue; }
+      }
+      stateSeen.set(payload, { epoch: epoch, route: route, emitted: extractSite(obj, route, identity) > 0 });
     } catch (e) {}
   }
 }
