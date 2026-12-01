@@ -394,6 +394,13 @@ public class SrtParse: KSParseProtocol {
 }
 
 private extension Scanner {
+    private static let subRipMarkup = try! NSRegularExpression(
+        pattern: #"</?(?:b|i|u|s)>|<font(?:[ \t]+[^<>\n]*)?>|</font>"#, options: .caseInsensitive
+    )
+    private static let webVTTMarkup = try! NSRegularExpression(
+        pattern: #"</?(?:b|i|u|c|v|lang|ruby|rt)>|<(?:b|i|u|c|v|lang|ruby|rt)(?:\.[^\s.<>]+)*(?:[ \t]+[^<>\n]*)?>|<(?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9]{3}>"#
+    )
+
     /// Consume one line, including its separator, without crossing blank lines.
     func scanSubtitleLine() -> String {
         let skipped = charactersToBeSkipped
@@ -440,8 +447,10 @@ private extension Scanner {
                 lines.append(line)
             }
             let text = lines.joined(separator: "\n")
-            var textPosition = TextPosition()
-            return SubtitlePart(startToken.parseDuration(), String(end).parseDuration(), attributedString: text.build(textPosition: &textPosition))
+            let markup = skipCommentBlocks ? Self.webVTTMarkup : Self.subRipMarkup
+            let range = NSRange(text.startIndex..., in: text)
+            let plainText = markup.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+            return SubtitlePart(startToken.parseDuration(), String(end).parseDuration(), attributedString: NSAttributedString(string: plainText))
         }
         return nil
     }

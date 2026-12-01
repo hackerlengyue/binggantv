@@ -333,10 +333,10 @@ struct PlaybackCorrectnessTests {
         options.videoAdaptable = true
         options.syncDecodeVideo = true
         options.maxBufferDuration = 0
-        // The fixture has only 0.4 s of audio. A track switch can happen
-        // after initial buffering, where the usual seek target is 1.5 s.
         options.preferredForwardBufferDuration = 0
-        let item = MEPlayerItem(url: fixture("variants.mp4"), options: options)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let item = MEPlayerItem(url: try makeWave34HLSFixture(in: directory), options: options)
         defer { item.shutdown() }
         let probe = SourceProbe()
         item.delegate = probe

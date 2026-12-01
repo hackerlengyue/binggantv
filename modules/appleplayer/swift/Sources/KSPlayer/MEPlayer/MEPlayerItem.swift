@@ -557,19 +557,13 @@ extension MEPlayerItem {
                 return
             }
 
-            var audioIndex: Int?
-            var videoIndex: Int?
+            let audio = recordingTracks.first { $0.mediaType == .audio && $0.isEnabled }
+            let video = recordingTracks.first { $0.mediaType == .video && $0.isEnabled }
             let formatName = format.pointee.name.map { String(cString: $0) }
             for track in recordingTracks {
+                if track.mediaType == .audio && track !== audio { continue }
+                if track.mediaType == .video && track !== video { continue }
                 let inputIndex = Int(track.trackID)
-                if track.mediaType == .audio, let audioIndex {
-                    streamMapping[inputIndex] = audioIndex
-                    continue
-                }
-                if track.mediaType == .video, let videoIndex {
-                    streamMapping[inputIndex] = videoIndex
-                    continue
-                }
                 guard let stream = avformat_new_stream(outputFormatCtx, nil),
                       let parameters = stream.pointee.codecpar else {
                     KSLog(NSError(errorCode: .formatOutputCreate))
@@ -581,12 +575,8 @@ extension MEPlayerItem {
                     KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
                     return
                 }
-                switch track.mediaType {
-                case .audio: audioIndex = outputIndex
-                case .video: videoIndex = outputIndex
-                case .subtitle where formatName == "mp4" || formatName == "mov":
+                if track.mediaType == .subtitle, formatName == "mp4" || formatName == "mov" {
                     parameters.pointee.codec_id = AV_CODEC_ID_MOV_TEXT
-                default: break
                 }
                 parameters.pointee.codec_tag = parameters.pointee.codec_id == AV_CODEC_ID_HEVC
                     ? CMFormatDescription.MediaSubType.hevc.rawValue.bigEndian : 0
@@ -713,12 +703,15 @@ extension MEPlayerItem {
                 if !first.isAttachedPicture {
                     videoAudioTracks.append(track)
                 }
-                let bitRates = videos.map(\.bitRate).filter {
-                    $0 > 0
+                let isAdaptive = options.formatName.split(separator: ",").contains {
+                    $0 == "hls" || $0 == "applehttp" || $0 == "dash"
                 }
-                if bitRates.count > 1, options.videoAdaptable {
-                    let bitRateState = VideoAdaptationState.BitRateState(bitRate: first.bitRate, time: CACurrentMediaTime())
-                    videoAdaptation = VideoAdaptationState(bitRates: bitRates.sorted(by: <), duration: duration, fps: first.nominalFrameRate, bitRateStates: [bitRateState])
+                if options.videoAdaptable, isAdaptive, !first.isAttachedPicture, first.bitRate > 0 {
+                    let bitRates = Set(videos.filter { !$0.isAttachedPicture && $0.bitRate > 0 }.map(\.bitRate))
+                    if bitRates.count > 1 {
+                        let bitRateState = VideoAdaptationState.BitRateState(bitRate: first.bitRate, time: CACurrentMediaTime())
+                        videoAdaptation = VideoAdaptationState(bitRates: bitRates.sorted(), duration: duration, fps: first.nominalFrameRate, bitRateStates: [bitRateState])
+                    }
                 }
             }
         }
@@ -1416,11 +1409,11 @@ extension MEPlayerItem: CodecCapacityDelegate {
         videoAdaptation?.currentPlaybackTime = currentPlaybackTime
         videoAdaptation?.isPlayable = loadingState.isPlayable
         guard let (oldBitRate, newBitrate) = options.adaptable(state: videoAdaptation), oldBitRate != newBitrate,
-              let newFFmpegAssetTrack = assetTracks.first(where: { $0.mediaType == .video && $0.bitRate == newBitrate })
+              let newFFmpegAssetTrack = assetTracks.first(where: { $0.mediaType == .video && !$0.isAttachedPicture && $0.bitRate == newBitrate })
         else {
             return
         }
-        assetTracks.first { $0.mediaType == .video && $0.bitRate == oldBitRate }?.isEnabled = false
+        assetTracks.first { $0.mediaType == .video && $0.isEnabled }?.isEnabled = false
         newFFmpegAssetTrack.isEnabled = true
         findBestAudio(videoTrack: newFFmpegAssetTrack)
         let bitRateState = VideoAdaptationState.BitRateState(bitRate: newBitrate, time: CACurrentMediaTime())
