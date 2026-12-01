@@ -411,13 +411,9 @@ func (a *app) startScanTool() {
 		a.setScanErr(proxyErr.Error())
 		return
 	}
-	var resultUA string
-	if scanUA != "" {
-		resultUA = strings.TrimSpace(a.resolveUA(scanUA))
-	}
 	ctx, cancel := context.WithCancel(a.baseContext())
 	scanStateMu.Lock()
-	a.scanRunUA, a.scanRunUACaptured = resultUA, true
+	a.scanRunUA, a.scanRunUACaptured = scanUA, true
 	a.scanGen++
 	myGen := a.scanGen
 	a.scanCancel = cancel
@@ -596,10 +592,7 @@ func (a *app) scanFallbackUserAgent() string {
 	if captured {
 		return ua
 	}
-	if raw := strings.TrimSpace(a.scanCustomUA); raw != "" {
-		return strings.TrimSpace(a.resolveUA(raw))
-	}
-	return ""
+	return strings.TrimSpace(a.scanCustomUA)
 }
 
 func (a *app) scanResultChannel(r scan.Result) model.Channel {

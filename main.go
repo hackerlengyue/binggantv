@@ -3904,10 +3904,16 @@ type activeConfigChannelLoad struct {
 	err    error
 }
 
-// loadConfigChannelsAsync loads the missing snapshots on a worker. The
-// continuation can use the requested configs only while their revisions and
-// the selection still match the request.
-func (a *app) loadConfigChannelsAsync(configs []*model.Config, done func(current bool, err error)) bool {
+type configChannelLoadScope uint8
+
+const (
+	configLoadForSelection configChannelLoadScope = iota
+	configLoadForTarget
+)
+
+// loadConfigChannelsAsync loads missing snapshots while the store generation
+// and target revisions match. Selection-scoped loads also follow the active view.
+func (a *app) loadConfigChannelsAsync(configs []*model.Config, scope configChannelLoadScope, done func(current bool, err error)) bool {
 	if a.store == nil || !a.hasDispatcher() {
 		return false
 	}
@@ -3928,7 +3934,7 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, done func(current
 		return false
 	}
 	epoch, selected := a.selectionEpoch, a.activeConfigID
-	st, ctx := a.store, a.baseContext()
+	st, ctx, storeEpoch := a.store, a.baseContext(), a.storeEpoch.Load()
 	go func() {
 		for i := range jobs {
 			job := &jobs[i]
@@ -3948,7 +3954,8 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, done func(current
 			if a.isShuttingDown() || ctx.Err() != nil {
 				return
 			}
-			if a.store != st || a.selectionEpoch != epoch || a.activeConfigID != selected {
+			if a.store != st || a.storeEpoch.Load() != storeEpoch ||
+				(scope == configLoadForSelection && (a.selectionEpoch != epoch || a.activeConfigID != selected)) {
 				done(false, nil)
 				return
 			}
@@ -4155,7 +4162,7 @@ func (a *app) activeConfig() *model.Config {
 			if load == nil || load.target != target || load.epoch != epoch {
 				load = &activeConfigChannelLoad{target: target, epoch: epoch}
 				a.activeChannelLoad = load
-				a.loadConfigChannelsAsync([]*model.Config{cfg}, func(current bool, err error) {
+				a.loadConfigChannelsAsync([]*model.Config{cfg}, configLoadForSelection, func(current bool, err error) {
 					if a.activeChannelLoad != load {
 						return
 					}
@@ -5645,13 +5652,18 @@ func (a *app) setRefreshBusyMessage(message string) {
 	a.setWindowProgress(winScopeMain, 0, state)
 }
 
+// refreshConfigAsync refreshes the configuration presented by the current view.
 func (a *app) refreshConfigAsync(cfg *model.Config) {
+	a.refreshConfigInScopeAsync(cfg, configLoadForSelection)
+}
+
+func (a *app) refreshConfigInScopeAsync(cfg *model.Config, scope configChannelLoadScope) {
 	if !isConfigRefreshable(cfg) || a.busyMessage != "" {
 		return
 	}
 	if a.hasDispatcher() && a.store != nil {
 		targets := append([]*model.Config{cfg}, a.mergeConfigMembers(cfg)...)
-		if a.loadConfigChannelsAsync(targets, func(current bool, err error) {
+		if a.loadConfigChannelsAsync(targets, scope, func(current bool, err error) {
 			a.setRefreshBusyMessage("")
 			if !current {
 				return
@@ -5661,7 +5673,7 @@ func (a *app) refreshConfigAsync(cfg *model.Config) {
 				return
 			}
 			// A newer SQLite snapshot can name a different set of merge members.
-			a.refreshConfigAsync(cfg)
+			a.refreshConfigInScopeAsync(cfg, scope)
 		}) {
 			a.setRefreshBusyMessage(a.locText("刷新中") + " · " + cfg.DisplayTitle())
 			return
@@ -7057,9 +7069,7 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 				switch strings.ToLower(k) {
 				case "user-agent":
 					if strings.TrimSpace(route[model.KeyHTTPUserAgent]) == "" && !hasChHeader("User-Agent") {
-						if ua := a.resolveUA(v); ua != "" {
-							route[model.KeyHTTPUserAgent] = ua
-						}
+						route[model.KeyHTTPUserAgent] = v
 					}
 				case "referer":
 					if strings.TrimSpace(route[model.KeyHTTPReferrer]) == "" && !hasChHeader("Referer") {

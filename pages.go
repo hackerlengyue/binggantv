@@ -3626,7 +3626,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 						}
 						if !cfg.Archive && m.Item(tr("刷新配置")).Chosen() {
 							if canRefresh {
-								a.refreshConfigAsync(cfg)
+								a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
 							} else {
 								a.refreshLocalConfigAssets(cfg)
 							}
@@ -3789,7 +3789,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 										}
 										if refreshBtn.Clicked() {
 											if canRefresh {
-												a.refreshConfigAsync(cfg)
+												a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
 											} else {
 												a.refreshLocalConfigAssets(cfg)
 											}
@@ -3866,7 +3866,7 @@ func (a *app) refreshLocalConfigAssets(cfg *model.Config) {
 	if cfg == nil || cfg.Archive {
 		return
 	}
-	if a.loadConfigChannelsAsync([]*model.Config{cfg}, func(current bool, err error) {
+	if a.loadConfigChannelsAsync([]*model.Config{cfg}, configLoadForTarget, func(current bool, err error) {
 		if !current {
 			return
 		}

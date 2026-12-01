@@ -3732,13 +3732,14 @@ func (a *app) scrubLiveProxyIDs(remove func(string) bool) {
 		id := strings.TrimSpace(ch[model.KeySourceProxyID])
 		return id != "" && id != proxyChoiceDirect && remove(id)
 	}
-	scrub := func(ch model.Channel) (model.Channel, bool) {
+	var scrub func(model.Channel) (model.Channel, bool)
+	scrub = func(ch model.Channel) (model.Channel, bool) {
 		clearPrimary := shouldRemove(ch)
 		subs := ch.SubChannels()
 		subsChanged := false
-		for _, sub := range subs {
-			if shouldRemove(sub) {
-				delete(sub, model.KeySourceProxyID)
+		for i, sub := range subs {
+			if updated, changed := scrub(sub); changed {
+				subs[i] = updated
 				subsChanged = true
 			}
 		}
@@ -3754,26 +3755,33 @@ func (a *app) scrubLiveProxyIDs(remove func(string) bool) {
 		}
 		return ch, true
 	}
-	a.player.channel, _ = scrub(a.player.channel)
-	var playlist []model.Channel
-	for i, ch := range a.player.playlist {
-		if updated, changed := scrub(ch); changed {
-			if playlist == nil {
-				playlist = slices.Clone(a.player.playlist)
+	scrubRoutes := func(routes []model.Channel) []model.Channel {
+		var updatedRoutes []model.Channel
+		for i, ch := range routes {
+			if updated, changed := scrub(ch); changed {
+				if updatedRoutes == nil {
+					updatedRoutes = slices.Clone(routes)
+				}
+				updatedRoutes[i] = updated
 			}
-			playlist[i] = updated
 		}
+		return updatedRoutes
 	}
-	if playlist != nil {
+	a.player.channel, _ = scrub(a.player.channel)
+	if playlist := scrubRoutes(a.player.playlist); playlist != nil {
 		a.player.playlist = playlist
 		a.playerExtra().invalidateChannelList()
 	}
 	if s, ok := a.lookupSplitState(); ok {
 		for i := range s.slots {
-			if ch := s.slots[i].channel; ch != nil {
+			slot := &s.slots[i]
+			if ch := slot.channel; ch != nil {
 				if updated, changed := scrub(*ch); changed {
-					s.slots[i].channel = &updated
+					slot.channel = &updated
 				}
+			}
+			if routes := scrubRoutes(slot.routes); routes != nil {
+				slot.routes = routes
 			}
 		}
 	}

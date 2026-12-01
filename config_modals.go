@@ -4091,7 +4091,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 	a.setNotice(tr("已更新配置「")+cur.DisplayTitle()+"」", false)
 	a.invalidateOtherWindows()
 	if andRefresh && isConfigRefreshable(cur) {
-		a.refreshConfigAsync(cur)
+		a.refreshConfigInScopeAsync(cur, configLoadForTarget)
 	}
 }
 
@@ -4211,7 +4211,7 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			a.setNotice(tr("已更新聚合配置「")+current.DisplayTitle()+"」", false)
 			a.invalidateOtherWindows()
 			if andRefresh {
-				a.refreshConfigAsync(current)
+				a.refreshConfigInScopeAsync(current, configLoadForTarget)
 			}
 		})
 	}
@@ -4473,7 +4473,7 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 			a.setNotice(tr("已更新配置「")+live.DisplayTitle()+"」", false)
 			a.invalidateOtherWindows()
 			if formCurrent && andRefresh && isConfigRefreshable(live) {
-				a.refreshConfigAsync(live)
+				a.refreshConfigInScopeAsync(live, configLoadForTarget)
 			}
 		})
 	}()
@@ -5843,13 +5843,13 @@ func (a *app) saveEditedChannel() {
 		if origVid == "" {
 			origVid = a.editChOrigURL
 		}
-		// A remote source (subscription, Xtream, Stalker) must never be handed a local file:
-		// the playlist is untrusted input, so neither a file:// URL nor a bare path is allowed,
-		// and an earlier row that already carried one is not preserved either.
-		if editCfg != nil && !configAcceptsLocalChannelFiles(editCfg) &&
-			(!m3u.IsSupportedStreamURL(vid) || !m3u.IsSupportedStreamURL(aud)) {
-			a.editChError = tr("远程直播源不允许访问本地文件路径")
-			return
+		if editCfg != nil && !configAcceptsLocalChannelFiles(editCfg) {
+			_, videoIsFile := model.LocalFileURL(vid, nil)
+			_, audioIsFile := model.LocalFileURL(aud, nil)
+			if videoIsFile || audioIsFile {
+				a.editChError = tr("远程直播源不允许访问本地文件路径")
+				return
+			}
 		}
 		if !isValidEditableChannelURLForConfig(editCfg, vid, origVid) ||
 			!isValidEditableChannelURLForConfig(editCfg, aud, a.editChOrigSnap[model.KeyFusionAudio]) {

@@ -835,7 +835,7 @@ nested_code_paths() {
 	local app="$1"
 	[[ -d "$app/Contents/Frameworks" ]] || return 0
 	find "$app/Contents/Frameworks" -depth \
-		\( -name '*.dylib' -o -name '*.so' -o -name '*.framework' \
+		! -type l \( -name '*.dylib' -o -name '*.so' -o -name '*.framework' \
 		-o -name '*.bundle' -o -name '*.xpc' -o -name '*.app' \) \
 		-print0 2>/dev/null
 }
@@ -1113,7 +1113,7 @@ print_plan() {
 	fi
 }
 
-main() {
+main() (
 	parse_args "$@"
 	load_manifest
 	resolve_arch
@@ -1126,7 +1126,7 @@ main() {
 	local dmg="$DIST_DIR/binggantv-$VERSION-macos-$ARCH.dmg"
 	local zip="$DIST_DIR/binggantv-$VERSION-macos-$ARCH.zip"
 	local app="$WORK_DIR/binggantv.app"
-	local artifact notarize=0
+	local notarize=0
 
 	if ((DRY_RUN)); then
 		print_plan "$dmg" "$zip"
@@ -1134,14 +1134,23 @@ main() {
 	fi
 
 	mkdir -p "$DIST_DIR"
+	# A format fallback or a failure must not leave an older release at these paths.
+	rm -f "$dmg" "$dmg.sha256" "$zip" "$zip.sha256"
 	# Keep the staging root private without changing modes inside the archive.
 	(umask 077; mkdir -p "$WORK_DIR")
 	[[ ! -L "$WORK_DIR" && -O "$WORK_DIR" ]] || die "unsafe staging directory: $WORK_DIR"
 	chmod 0700 "$WORK_DIR"
 	umask 022
 
-	# Remove temporary copies of the app if packaging fails midway.
-	trap 'rm -f "$WORK_DIR/$APP_NAME-notarize.zip"; rm -rf "$WORK_DIR/dmg-stage"' EXIT
+	artifact=""
+	artifact_complete=0
+	trap '
+		if (( ! artifact_complete )) && [[ -n "$artifact" ]]; then
+			rm -f "$artifact" "$artifact.sha256"
+		fi
+		rm -f "$WORK_DIR/$APP_NAME-notarize.zip"
+		rm -rf "$WORK_DIR/dmg-stage"
+	' EXIT
 
 	log "$APP_NAME $VERSION — macOS $ARCH"
 	build_app "$app"
@@ -1166,9 +1175,10 @@ main() {
 	fi
 
 	write_checksum "$artifact"
+	artifact_complete=1
 
 	log "Done."
 	ls -lh "$artifact" "$artifact.sha256"
-}
+)
 
 main "$@"
