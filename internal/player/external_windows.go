@@ -23,10 +23,26 @@ func configureExternalCommand(cmd *exec.Cmd) {
 }
 
 func readWindowsExternalRegistryPaths(kind ExternalPlayerKind) []string {
+	return windowsExternalRegistryPaths(kind, readExternalRegistryString)
+}
+
+func windowsExternalRegistryPaths(kind ExternalPlayerKind, readRegistryString func(registry.Key, string, string, uint32) string) []string {
 	if kind != ExternalVLC && kind != ExternalPotPlayer && kind != ExternalMPV {
 		return nil
 	}
 	var paths []string
+	appendEXE := func(path string) {
+		if isAbsoluteWindowsEXE(path) {
+			paths = append(paths, path)
+		}
+	}
+	appendFromDir := func(dir, name string) {
+		if !winproc.IsAbsoluteWindowsDrivePath(dir) {
+			return
+		}
+		// Keep parent segments visible to the validator before any path cleaning.
+		appendEXE(strings.TrimRight(dir, `/\`) + `\` + name)
+	}
 	names := windowsExternalNames(kind)
 	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
 		// Query both registry views, including HKLM\SOFTWARE\WOW6432Node.
@@ -34,12 +50,12 @@ func readWindowsExternalRegistryPaths(kind ExternalPlayerKind) []string {
 			access := registry.QUERY_VALUE | view
 			switch kind {
 			case ExternalVLC:
-				if dir := readExternalRegistryString(root, `SOFTWARE\VideoLAN\VLC`, "InstallDir", access); dir != "" {
-					paths = append(paths, filepath.Join(dir, "vlc.exe"))
+				if dir := readRegistryString(root, `SOFTWARE\VideoLAN\VLC`, "InstallDir", access); dir != "" {
+					appendFromDir(dir, "vlc.exe")
 				}
 			case ExternalPotPlayer:
 				for _, key := range []string{`SOFTWARE\DAUM\PotPlayer64`, `SOFTWARE\DAUM\PotPlayer`} {
-					path := readExternalRegistryString(root, key, "ProgramPath", access)
+					path := readRegistryString(root, key, "ProgramPath", access)
 					if path == "" {
 						continue
 					}
@@ -49,15 +65,13 @@ func readWindowsExternalRegistryPaths(kind ExternalPlayerKind) []string {
 						dir = filepath.Dir(path)
 					}
 					for _, name := range names {
-						paths = append(paths, filepath.Join(dir, name))
+						appendFromDir(dir, name)
 					}
 				}
 			}
 			for _, name := range names {
 				key := `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\` + name
-				if path := readExternalRegistryString(root, key, "", access); path != "" {
-					paths = append(paths, path)
-				}
+				appendEXE(readRegistryString(root, key, "", access))
 			}
 		}
 	}

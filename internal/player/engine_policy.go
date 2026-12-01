@@ -3,7 +3,9 @@ package player
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 
 	"golang.org/x/net/http/httpguts"
@@ -214,13 +216,31 @@ func cloneNativeHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(headers))
+	nominated := make(map[string]struct{})
 	for k, v := range headers {
-		if !httpguts.ValidHeaderFieldName(k) || isForbiddenFFmpegHeader(strings.ToLower(k)) {
+		if !strings.EqualFold(k, "Connection") {
 			continue
 		}
-		if value := sanitizeNativeHeaderValue(v); value != "" {
+		for option := range strings.SplitSeq(v, ",") {
+			name := strings.Trim(option, " \t")
+			if httpguts.ValidHeaderFieldName(name) {
+				nominated[strings.ToLower(name)] = struct{}{}
+			}
+		}
+	}
+	out := make(map[string]string, len(headers))
+	seen := make(map[string]struct{}, len(headers))
+	// For duplicate spellings, retain the first valid one in lexical order.
+	for _, k := range slices.Sorted(maps.Keys(headers)) {
+		name := strings.ToLower(k)
+		_, hopByHop := nominated[name]
+		_, duplicate := seen[name]
+		if hopByHop || duplicate || !httpguts.ValidHeaderFieldName(k) || isForbiddenFFmpegHeader(name) {
+			continue
+		}
+		if value := sanitizeNativeHeaderValue(headers[k]); value != "" {
 			out[k] = value
+			seen[name] = struct{}{}
 		}
 	}
 	if len(out) == 0 {

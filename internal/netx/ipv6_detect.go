@@ -21,6 +21,7 @@ const (
 	// DefaultIPv6LookupTimeout bounds a single AAAA lookup so a slow resolver
 	// cannot stall a refresh for long.
 	DefaultIPv6LookupTimeout = 2 * time.Second
+	maxConcurrentIPv6Probes  = 16
 )
 
 // ipv6CacheEntry is one cached reachability answer for a hostname.
@@ -44,9 +45,10 @@ type ipv6Flight struct {
 // mutex is never held while a DNS lookup is in flight, which keeps
 // CachedHasIPv6 safe to call from UI render frames.
 type IPv6Detector struct {
-	mu      sync.Mutex
-	cache   map[string]ipv6CacheEntry
-	flights map[string]*ipv6Flight
+	mu         sync.Mutex
+	cache      map[string]ipv6CacheEntry
+	flights    map[string]*ipv6Flight
+	probeSlots chan struct{}
 
 	// lookupIPFn resolves host; overridable in tests for deterministic results.
 	lookupIPFn func(ctx context.Context, host string) ([]netip.Addr, error)
@@ -75,6 +77,9 @@ func NewIPv6Detector() *IPv6Detector {
 func (d *IPv6Detector) defaultsLocked() {
 	if d.cache == nil {
 		d.cache = make(map[string]ipv6CacheEntry)
+	}
+	if d.probeSlots == nil {
+		d.probeSlots = make(chan struct{}, maxConcurrentIPv6Probes)
 	}
 	if d.lookupIPFn == nil {
 		d.lookupIPFn = ipv6DefaultLookup
@@ -159,13 +164,7 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 			lookup, timeout := d.lookupIPFn, d.lookupTimeout
 			d.mu.Unlock()
 
-			if ctx.Err() != nil {
-				// Preserve the resolver's handling of a context already
-				// cancelled at lookup start. Live waiters can retry it.
-				d.resolveIPv6(ctx, host, flight, lookup, timeout)
-				return flight.hasIPv6
-			}
-			go d.resolveIPv6(context.WithoutCancel(ctx), host, flight, lookup, timeout)
+			d.startIPv6Lookup(ctx, host, flight, lookup, timeout)
 		} else {
 			d.mu.Unlock()
 		}
@@ -181,22 +180,45 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 	}
 }
 
+func (d *IPv6Detector) startIPv6Lookup(ctx context.Context, host string, flight *ipv6Flight, lookup func(context.Context, string) ([]netip.Addr, error), timeout time.Duration) {
+	// Wait for capacity before spawning a resolver goroutine. Once running,
+	// the lookup can finish even if its original caller stops waiting.
+	select {
+	case d.probeSlots <- struct{}{}:
+		if ctx.Err() == nil {
+			go func() {
+				defer func() { <-d.probeSlots }()
+				d.resolveIPv6(context.WithoutCancel(ctx), host, flight, lookup, timeout)
+			}()
+			return
+		}
+		<-d.probeSlots
+	case <-ctx.Done():
+	}
+	// No probe ran. Live callers sharing this flight can try again.
+	flight.retry = true
+	d.finishIPv6Flight(host, flight)
+}
+
 func (d *IPv6Detector) resolveIPv6(ctx context.Context, host string, flight *ipv6Flight, lookup func(context.Context, string) ([]netip.Addr, error), timeout time.Duration) {
+	defer d.finishIPv6Flight(host, flight)
 	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	addrs, err := lookup(lookupCtx, host)
 	flight.hasIPv6 = ipv6ContainsUsableAddr(addrs)
-	flight.retry = err != nil && ctx.Err() != nil
 
 	d.mu.Lock()
-	if !flight.retry {
-		ttl := d.ttl
-		var dnsErr *net.DNSError
-		if err != nil && !flight.hasIPv6 && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
-			ttl = min(ttl, 15*time.Second)
-		}
-		d.storeResultLocked(host, flight.hasIPv6, ttl)
+	defer d.mu.Unlock()
+	ttl := d.ttl
+	var dnsErr *net.DNSError
+	if err != nil && !flight.hasIPv6 && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
+		ttl = min(ttl, 15*time.Second)
 	}
+	d.storeResultLocked(host, flight.hasIPv6, ttl)
+}
+
+func (d *IPv6Detector) finishIPv6Flight(host string, flight *ipv6Flight) {
+	d.mu.Lock()
 	delete(d.flights, host)
 	close(flight.done)
 	d.mu.Unlock()

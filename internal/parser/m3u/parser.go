@@ -63,6 +63,9 @@ const (
 	// unbounded memory.
 	maxPlaylistLineBytes = 1 << 20 // 1 MiB
 
+	// maxPlaylistEPGURLs caps the number of EPG sources a playlist can declare.
+	maxPlaylistEPGURLs = 64
+
 	// maxParsedChannels caps primary channels plus alternate routes across the
 	// whole playlist, bounding peak heap for playlists made of millions of
 	// tiny entries.
@@ -255,6 +258,14 @@ func hasUnsafeHeaderValue(value string) bool {
 	return hasHeaderInjection(value) || !httpguts.ValidHeaderFieldValue(value)
 }
 
+func isASCIIControl(r rune) bool {
+	return r < 0x20 || r == 0x7f
+}
+
+func isPlaylistProxyOption(key string) bool {
+	return key == model.KeyHTTPProxy || key == model.KeySOCKS5Proxy
+}
+
 // headerAttrLikelyInjects reports whether a raw (still entity-encoded) value would decode
 // into a line break. The check runs on the raw text because scanQuotedAttrs shares one
 // reusable scratch map across every #EXTINF line of a playlist, so a rejected value can
@@ -337,10 +348,14 @@ func scanQuotedAttrsFiltered(dst map[string]string, raw string, keep, rejectName
 		}
 		if _, exists := dst[key]; !exists {
 			value := raw[valueStart:valueEnd]
-			if keep != nil && !isSingleLineHeaderAttr(key) && key != model.KeyHTTPHeader {
+			isProxy := isPlaylistProxyOption(key)
+			if keep != nil && !isSingleLineHeaderAttr(key) && key != model.KeyHTTPHeader && !isProxy {
 				value = strings.ReplaceAll(value, "\n", " ")
 			}
-			dst[key] = unescapeAttr(value)
+			value = unescapeAttr(value)
+			if !isProxy || !strings.ContainsFunc(value, isASCIIControl) {
+				dst[key] = value
+			}
 		}
 		i = valueEnd + 1
 	}
@@ -452,6 +467,9 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	seenTvg := make(map[string]struct{})
 	addTvgs := func(raw string) {
 		for part := range strings.SplitSeq(raw, ",") {
+			if len(urlTvgs) == maxPlaylistEPGURLs {
+				break
+			}
 			// Trim horizontal spaces/tabs around comma-separated URLs while preserving
 			// literal CR/LF characters decoded from &#13;/&#10; entities.
 			u := strings.Trim(part, " \t")
@@ -586,13 +604,13 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 					pendingExtGrp = grp
 				}
 			case hasASCIIPrefixFold(trimmed, "#extvlcopt:"), hasASCIIPrefixFold(trimmed, "#kodiprop:"):
-				_, opt, _ := strings.Cut(trimmed, ":")
+				_, opt, _ := strings.Cut(line, ":")
 				if k, v, ok := strings.Cut(opt, "="); ok {
-					k, v = strings.ToLower(strings.TrimSpace(k)), unquotePlaylistOption(v)
+					k = strings.ToLower(strings.TrimSpace(k))
 					kodiHeaders := k == "inputstream.adaptive.stream_headers" || k == "inputstream.ffmpegdirect.stream_headers" ||
 						k == "inputstream.adaptive.common_headers" || k == "inputstream.adaptive.manifest_headers"
 					if hasASCIIPrefixFold(trimmed, "#kodiprop:") && kodiHeaders {
-						options, _ := parsePlaylistHeaderOptions(v)
+						options, _ := parsePlaylistHeaderOptions(unquotePlaylistOption(v))
 						if pendingHeaders.Len()+len(options.headers)+1 > maxPlaylistLineBytes {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrLineTooLong}
 						}
@@ -1060,6 +1078,10 @@ type playlistRequestOptions struct {
 }
 
 func (o *playlistRequestOptions) setOption(key, value string) {
+	if isPlaylistProxyOption(key) && strings.ContainsFunc(value, isASCIIControl) {
+		return
+	}
+	value = unquotePlaylistOption(value)
 	if isSingleLineHeaderAttr(key) && hasUnsafeHeaderValue(value) {
 		return
 	}
@@ -1086,7 +1108,7 @@ func (o playlistRequestOptions) merge(dst *playlistRequestOptions) {
 }
 
 func unquotePlaylistOption(value string) string {
-	v := strings.Trim(value, " \t")
+	v := strings.TrimLeft(strings.TrimRightFunc(value, unicode.IsSpace), " \t")
 	if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[0] == v[len(v)-1] {
 		return v[1 : len(v)-1]
 	}
@@ -1233,7 +1255,7 @@ func visitCustomHeaderLine(line string, visit func(name, value string)) {
 func IsBlockedRequestHeader(name string) bool {
 	switch strings.ToLower(name) {
 	case "host", "content-length", "transfer-encoding", "connection", "keep-alive",
-		"proxy-connection", "proxy-authorization", "te", "trailer", "upgrade":
+		"proxy-connection", "proxy-authorization", "proxy-authenticate", "te", "trailer", "upgrade", "expect":
 		return true
 	}
 	return false
@@ -1303,6 +1325,9 @@ func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
 			continue
 		}
 		lowered := strings.ToLower(name)
+		if isPlaylistProxyOption(lowered) && strings.ContainsFunc(value, isASCIIControl) {
+			continue
+		}
 		switch lowered {
 		case "user-agent", "http-user-agent":
 			options.userAgent = value
@@ -1515,10 +1540,10 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 	writeEntry := func(ch model.Channel, isAltRoute bool) bool {
 		u := ch.URL()
 		splitFusion := u == ""
-		if splitFusion {
+		if splitFusion && !hasHeaderInjection(ch[model.KeyFusionVideo]) {
 			u = splitFusionExportURL(ch)
 		}
-		if u == "" {
+		if u == "" || hasHeaderInjection(ch[model.KeyURL]) {
 			skipped++
 			return false
 		}

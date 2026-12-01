@@ -3,6 +3,7 @@ package player
 import (
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"sort"
@@ -94,6 +95,18 @@ func cookiePathMatches(reqPath, cookiePath string) bool {
 	return false
 }
 
+// cookieDomainName canonicalizes IP literals for exact domain matching.
+func cookieDomainName(name string) (string, bool) {
+	literal := name
+	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+		literal = name[1 : len(name)-1]
+	}
+	if addr, err := netip.ParseAddr(literal); err == nil {
+		return addr.WithZone("").String(), true
+	}
+	return strings.ToLower(name), false
+}
+
 // cookieNameIsToken reports whether name is an HTTP token (RFC 9110 §5.6.2).
 // Anything else ("a=b", "a b", "a;b") would change the structure of a
 // "name=value; name2=value2" Cookie header once it is serialised again.
@@ -110,18 +123,15 @@ func cookieNameIsToken(name string) bool {
 	return true
 }
 
+func cookieTextHasControl(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+}
+
 // sanitizeCookieText strips control bytes (CR, LF, NUL, TAB, DEL, ...). A bare
 // CR can survive header parsing, and echoing it back would let a hostile
 // Set-Cookie smuggle extra header lines into the next outgoing request.
 func sanitizeCookieText(s string) string {
-	clean := true
-	for i := 0; i < len(s); i++ {
-		if b := s[i]; b < 0x20 || b == 0x7f {
-			clean = false
-			break
-		}
-	}
-	if clean {
+	if !cookieTextHasControl(s) {
 		return s
 	}
 	var b strings.Builder
@@ -213,7 +223,7 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		return
 	}
 	now := time.Now()
-	reqHost := strings.ToLower(u.Hostname())
+	reqHost, hostIsIP := cookieDomainName(u.Hostname())
 	reqEscapedPath := u.EscapedPath()
 
 	j.mu.Lock()
@@ -230,12 +240,13 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		if ck == nil {
 			continue
 		}
-		// Reject cookies explicitly targeting an unrelated domain.
-		domain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ck.Domain), "."))
-		if domain != "" {
-			if reqHost != domain && !strings.HasSuffix(reqHost, "."+domain) {
-				continue
-			}
+		// RFC 6265 permits suffix matching for hostnames only.
+		domain, domainIsIP := cookieDomainName(strings.TrimPrefix(strings.TrimSpace(ck.Domain), "."))
+		if domain != "" && reqHost != domain && (hostIsIP || domainIsIP || !strings.HasSuffix(reqHost, "."+domain)) {
+			continue
+		}
+		if cookieTextHasControl(ck.Path) {
+			continue
 		}
 		path := strings.TrimSpace(ck.Path)
 		if path == "" || !strings.HasPrefix(path, "/") {

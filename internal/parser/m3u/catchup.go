@@ -206,7 +206,25 @@ func escapeCatchupToken(s string, inQuery bool) string {
 	} else {
 		s = strings.ReplaceAll(s, "?", "%3F")
 	}
-	return s
+	firstControl := strings.IndexFunc(s, isASCIIControl)
+	if firstControl < 0 {
+		return s
+	}
+	const hex = "0123456789ABCDEF"
+	var escaped strings.Builder
+	escaped.Grow(len(s) + 2)
+	escaped.WriteString(s[:firstControl])
+	for i := firstControl; i < len(s); i++ {
+		b := s[i]
+		if isASCIIControl(rune(b)) {
+			escaped.WriteByte('%')
+			escaped.WriteByte(hex[b>>4])
+			escaped.WriteByte(hex[b&15])
+		} else {
+			escaped.WriteByte(b)
+		}
+	}
+	return escaped.String()
 }
 
 var catchupStrftimeLayouts = map[string]string{
