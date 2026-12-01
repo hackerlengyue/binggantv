@@ -1908,6 +1908,8 @@ func (a *app) dismissTopSettingsSheet() bool {
 	case a.faqModalOpen:
 		a.faqModalOpen = false
 		return true
+	case a.settingsSubSheet == "asr" && a.asrDownloading:
+		return true
 	case a.settingsSubSheet != "":
 		a.closeSettingsSubSheetState(a.settingsSubSheet)
 		return true
@@ -2237,7 +2239,15 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 	a.clearBatchDeleteConfirm(extra)
 	extra.catDeleteConfirmName = ""
 
+	_, proxyExists := a.userProxyByID(a.proxyEditID)
+	if (a.settingsSubSheet == "proxy" && (replace || (a.proxyEditID != "" && !proxyExists))) ||
+		strings.HasPrefix(a.settingsSubSheet, pendingProxyDeletePrefix) {
+		a.clearProxySheetState()
+		a.settingsSubSheet = ""
+	}
 	if replace {
+		a.dangerConfirmKind = ""
+		a.resetConfirmOpen = false
 		a.resetPrimaryTabSelection()
 		a.resetGridSelectionCaches()
 	} else {
@@ -2370,6 +2380,18 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.applyNativeAppearance()
 	}
 	a.reloadFromStore()
+	closePlayer := mode == store.BackupRestoreReplace ||
+		(a.player.configID != "" && a.findConfigByID(a.player.configID) == nil)
+	if closePlayer {
+		// Pending playback writes belong to the pre-restore store snapshot.
+		a.playerExtra().volumePersistDirty = false
+		a.player.skipPlaybackProgress = true
+		a.cancelSettingsEPGReload()
+		a.closePlayerSession()
+		a.player.configID = ""
+		a.player.channel = nil
+		a.player.playlist = nil
+	}
 	// Named proxies can change even when the managed global route stays the same.
 	a.closePooledProxyClients(false)
 	validProxyIDs := make(map[string]struct{}, len(a.userProxies))
@@ -2464,7 +2486,9 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	a.syncSubtitleTranslator()
 	a.syncManagedHTTPClient()
 	a.notifyCollapsedChange()
-	a.reloadLiveSettingsEPG()
+	if !closePlayer {
+		a.reloadLiveSettingsEPG()
+	}
 	a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已恢复备份：%d 个配置、%d 个收藏、%d 个代理"), summary.Configs, summary.Favorites, summary.UserProxies), false)
 	a.invalidateOtherWindows()
 }
@@ -4813,10 +4837,27 @@ func aboutEngineLabel() string {
 	return "libmpv · FFmpeg"
 }
 
+func settingsAppVersion() string {
+	// Desktop initialization sets an override on mygo.App. A zero-value Application
+	// reads the packaged version without that override.
+	var packaged mygo.Application
+	version := packaged.Version()
+	if version == "" {
+		version = mygo.App.Version()
+	}
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	switch strings.ToLower(version) {
+	case "", "dev", "devel", "(devel)":
+		return desktopAppVersion
+	}
+	return version
+}
+
 func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	hasFFmpeg := settingsProbeCacheFor(c).hasFFmpeg(time.Now())
+	version := "v" + settingsAppVersion()
 
 	// Centered Apple-native hero card: real app icon, wordmark, concise tagline, and version badge.
 	layout.Block(c.Key("about-hero-card"), layout.BlockProps{
@@ -4837,7 +4878,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 				ui.Text(c, tr("跨平台原生桌面 IPTV 播放器")).FontSize(12.5).TextColor(tk.TextSecondary)
 			})
 			ui.Row(c).Wrap().Justify(ui.Center).AlignItems(ui.Center).Gap(6).Margin(2, 0, 0, 0).Children(func() {
-				lobeTag(c, "v0.1.2", display.TagInfo, display.TagFilled)
+				lobeTag(c, version, display.TagInfo, display.TagFilled)
 			})
 		})
 	})
@@ -4869,8 +4910,8 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 					ffmpegState = "available"
 				}
 				diag := fmt.Sprintf(
-					"饼干TV (Cookie TV / binggantv) v0.1.2\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
-					runtime.GOOS, runtime.GOARCH, runtime.Version(),
+					"饼干TV (Cookie TV / binggantv) %s\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
+					version, runtime.GOOS, runtime.GOARCH, runtime.Version(),
 					aboutEngineLabel(), a.settings.defaultPlayer,
 					ffmpegState, a.settings.language, a.settings.appearance,
 				)
@@ -4923,6 +4964,7 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 
 	if a.updateLogModalOpen {
 		open := a.updateLogModalOpen
+		version := settingsAppVersion()
 		m := lobeModalKeyed(c, "modal-update-log", &open, func() {
 			ui.Column(c).Width(sheetW(560)).Gap(12).Children(func() {
 				lobeModalHeader(c, tr("更新日志"), false, "updatelog-close", tr("完成"), func() {
@@ -4930,7 +4972,7 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 				})
 				layout.ScrollArea(c.Key("updatelog-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Gap(8).Padding(0, 2, 4, 2).Children(func() {
-						ui.Text(c, tr("饼干TV")+" 0.1.2").FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
+						ui.Text(c, tr("饼干TV")+" "+version).FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
 						for _, line := range []string{
 							"• 全新原生桌面界面，支持 13 种语言",
 							"• AI 实时字幕：语音识别、翻译与标点恢复",
@@ -5037,7 +5079,12 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 		transScrollMaxH = max(160, min(340, winH-220))
 		proxyScrollMaxH = max(160, min(360, winH-210))
 	}
+	dismissLocked := a.settingsSubSheet == "asr" && a.asrDownloading
 	m := lobeModal(c.Key("modal-settings-sub-"+a.settingsSubSheet), &open, func() {
+		if dismissLocked {
+			// MyGo updates the bound flag before building the sheet's content.
+			open = true
+		}
 		switch a.settingsSubSheet {
 		case "tabbar":
 			ui.Column(c).Width(sheetW(460)).Gap(12).Children(func() {
@@ -5098,11 +5145,12 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 			// the dispatch back lands so a second confirm cannot delete twice (BUG-038).
 			asrDeleteBusy := a.asrDeleteRunning()
 			ui.Column(c).Width(sheetW(540)).Gap(12).Children(func() {
-				lobeModalHeader(c, tr("语音识别模型"), a.asrDownloading, "sub-asr-close", tr("完成"), func() {
-					if !a.asrDownloading {
-						a.asrDownloadMsg = ""
-					}
-					a.settingsSubSheet = ""
+				ui.Column(c).FillWidth().Gap(12).Disabled(dismissLocked).DimDisabled(false).Children(func() {
+					lobeModalHeader(c, tr("语音识别模型"), dismissLocked, "sub-asr-close", tr("完成"), func() {
+						if !dismissLocked {
+							a.closeSettingsSubSheetState("asr")
+						}
+					})
 				})
 				if a.asrDownloadMsg != "" || a.asrDownloading {
 					ui.Column(c.Key("asr-dl-status")).FillWidth().Gap(6).Children(func() {
@@ -5642,7 +5690,7 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 			})
 		}
 	})
-	if m.Dismissed() || !open {
+	if !dismissLocked && (m.Dismissed() || !open) {
 		a.closeSettingsSubSheetState(a.settingsSubSheet)
 	}
 }

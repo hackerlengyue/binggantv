@@ -225,10 +225,13 @@ func scanTemplateErrorText(language string, err error) string {
 	return base + "：" + reason
 }
 
-// bumpScanWinGen invalidates the callbacks of the previous scan-window generation.
+// bumpScanWinGen starts a new window lifetime. Open requests for the existing
+// scanner only bring it forward, so its callbacks still belong to that window.
 func (a *app) bumpScanWinGen() {
 	scanStateMu.Lock()
-	a.scanWinGen++
+	if !a.scanModalOpen {
+		a.scanWinGen++
+	}
 	scanStateMu.Unlock()
 }
 
@@ -327,19 +330,25 @@ func (a *app) dispatchScanSaveCompletion(token uint64, fn func()) {
 }
 
 func (a *app) stopScanTool() {
+	a.cancelScanRun(true)
+}
+
+func (a *app) cancelScanRun(closing bool) {
 	scanStateMu.Lock()
 	cancel := a.scanCancel
 	a.scanCancel = nil
 	a.scanRunning = false
 	a.resetScanSeenLocked()
-	// An in-flight save keeps its slot but no longer owns this window.
-	a.scanWinGen++
+	if closing {
+		// Scan and save callbacks no longer own this window. A save keeps its slot
+		// until the write finishes.
+		a.scanWinGen++
+	}
 	scanStateMu.Unlock()
 	if cancel != nil {
 		cancel()
 		a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
 	}
-
 }
 
 func (a *app) startScanTool() {
@@ -412,6 +421,7 @@ func (a *app) startScanTool() {
 		return
 	}
 	ctx, cancel := context.WithCancel(a.baseContext())
+	myWinGen := a.scanWinGeneration()
 	scanStateMu.Lock()
 	a.scanRunUA, a.scanRunUACaptured = scanUA, true
 	a.scanGen++
@@ -550,7 +560,9 @@ func (a *app) startScanTool() {
 			}
 			notice := ""
 			scanStateMu.Lock()
-			if a.scanGen != myGen {
+			// Closing the scanner retires its generation before clearing scanModalOpen.
+			// Compare under the lock so headless dispatch can also complete inline.
+			if a.scanGen != myGen || a.scanWinGen != myWinGen {
 				scanStateMu.Unlock()
 				return
 			}
@@ -710,6 +722,7 @@ func (a *app) saveScanResultsAsConfig(minHeight int, label string) {
 		if !owned || a.scanWinGeneration() != myWinGen {
 			return
 		}
+		a.stopScanTool()
 		a.scanModalOpen = false
 		a.closeScanWindow()
 		a.setNotice(fmt.Sprintf(savedTemplate, saved.DisplayTitle(), saved.ChannelCount), false)
@@ -875,6 +888,7 @@ func (a *app) exportScanResultsM3UAsync() {
 // scanWindowView renders the independent APTV-style Scanner window (900x600).
 func (a *app) scanWindowView(c *ui.Context) {
 	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	// Esc stops a running scan; when the scanner is idle it closes the window.
@@ -886,9 +900,10 @@ func (a *app) scanWindowView(c *ui.Context) {
 		running := a.scanRunning
 		scanStateMu.Unlock()
 		if running {
-			a.stopScanTool()
+			a.cancelScanRun(false)
 			return
 		}
+		a.stopScanTool()
 		a.scanModalOpen = false
 		a.closeScanWindow()
 	})
@@ -958,7 +973,8 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	playTextWidth, _ := c.MeasureText(0, ui.Span{Text: playLabel, Size: 12})
 	playWidth := max(float32(72), playTextWidth+24)
 	showName := winW <= 0 || winW >= playWidth+360
-	canStart := !snap.running && !snap.saving
+	formDisabled := snap.running || snap.saving
+	canStart := !formDisabled
 	if canStart {
 		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, a.startScanTool)
 	}
@@ -970,7 +986,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 	ui.Column(c).FillWidth().Gap(6).Shrink(0).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				in := lobeInput(c.Key("scan-tpl"), &a.scanTemplate, "http://ip:port/000000001000(0-9)/index.m3u8", snap.running, snap.err != "")
+				in := lobeInput(c.Key("scan-tpl"), &a.scanTemplate, "http://ip:port/000000001000(0-9)/index.m3u8", formDisabled, snap.err != "")
 				if in.Changed() && snap.err != "" {
 					a.setScanErr("")
 				}
@@ -982,7 +998,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 				if action.Button(c.Key("scan-cancel"), tr("停止扫描"), action.ButtonProps{
 					Variant: action.Default,
 				}).Clicked() {
-					a.stopScanTool()
+					a.cancelScanRun(false)
 				}
 			} else {
 				if action.Button(c.Key("scan-start"), tr("开始扫描"), action.ButtonProps{
@@ -1033,7 +1049,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 				}
 				fields.Children(func() {
 					ua := ui.Field(c.Key("f-scan-ua"), "User-Agent", func() {
-						lobeInput(c.Key("scan-ua"), &a.scanCustomUA, tr("留空使用全局默认 User-Agent"), snap.running, false).MinWidth(0)
+						lobeInput(c.Key("scan-ua"), &a.scanCustomUA, tr("留空使用全局默认 User-Agent"), formDisabled, false).MinWidth(0)
 					}).MinWidth(0)
 					if compact {
 						ua.FillWidth()
@@ -1042,10 +1058,10 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 					}
 					ui.Row(c).Gap(12).Wrap().Children(func() {
 						ui.Field(c.Key("f-scan-conc"), tr("并发数"), func() {
-							lobeNumberInput(c.Key("scan-conc"), &a.scanConcurrency, 1, 99, 1, snap.running)
+							lobeNumberInput(c.Key("scan-conc"), &a.scanConcurrency, 1, 99, 1, formDisabled)
 						}).MinWidth(0)
 						ui.Field(c.Key("f-scan-to"), tr("超时（秒）"), func() {
-							lobeNumberInput(c.Key("scan-to"), &a.scanTimeout, 1, 99, 1, snap.running)
+							lobeNumberInput(c.Key("scan-to"), &a.scanTimeout, 1, 99, 1, formDisabled)
 						}).MinWidth(0)
 					})
 				})
@@ -1053,7 +1069,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 					enh := a.scanMode == 1
 					label := tr("增强模式（支持组播/RTSP 探测与分辨率/编码识别）")
 					cb := choice.Checkbox(c.Key("scan-enhanced-cb"), &enh, "", choice.CheckboxProps{}).
-						Label(label).Disabled(snap.running).Shrink(0)
+						Label(label).Disabled(formDisabled).Shrink(0)
 					text := ui.Text(c, label).MinWidth(0).Grow(1)
 					cb.LabelledBy(text).OnChange(func() {
 						a.scanMode = 0
