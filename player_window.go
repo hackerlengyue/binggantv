@@ -6059,21 +6059,23 @@ func (a *app) applyFusionCalibrationStep(delta int, now time.Time) {
 	ex.gestureOSD.ShowAudioDelay(now, ex.fusionCalDraftMs, func(s string) string {
 		return i18n.T(a.settings.language, s)
 	})
-	// Live preview: FusionSync adopts the draft immediately, commit is Enter.
-	a.player.audioOffsetM = ex.fusionCalDraftMs
-	a.applyPlayerAudioOffset(false)
+	if a.player.audioOffsetM != ex.fusionCalDraftMs {
+		// Preview the draft now, including on engines that read it only at open.
+		a.player.audioOffsetM = ex.fusionCalDraftMs
+		a.applyPlayerAudioOffset(true)
+	}
 }
 
 // applyPlayerAudioOffset updates the active playback or reopens it when the
 // current engine needs the delay in its open request.
-func (a *app) applyPlayerAudioOffset(restartRelay bool) {
+func (a *app) applyPlayerAudioOffset(restartIfNeeded bool) {
 	if surf := a.activeNativeSurface(); surf != nil {
-		if applied, effective := applyLiveAudioDelay(surf, a.player.audioOffsetM, a.settings.homePodMode); !applied && effective != 0 {
+		if applied, effective := applyLiveAudioDelay(surf, a.player.audioOffsetM, a.settings.homePodMode); !applied && (restartIfNeeded || effective != 0) {
 			a.restartPlayerPlayback()
 		}
 	} else if fusion := a.player.fusionEngine; fusion != nil {
 		fusion.SetOffsetMs(a.player.audioOffsetM)
-	} else if restartRelay && a.player.channel != nil {
+	} else if restartIfNeeded && a.player.channel != nil {
 		a.restartPlayerPlayback()
 	}
 }
@@ -6104,8 +6106,9 @@ func (a *app) cancelFusionCalibrationOverlay() {
 	ex.fusionCalHoldAt = time.Time{}
 	ex.fusionCalHoldLast = time.Time{}
 	ex.fusionCalHoldDir = 0
+	prevOffset := a.player.audioOffsetM
 	a.syncActiveRouteFusionOffset()
-	a.applyPlayerAudioOffset(false)
+	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
 }
 
 func (a *app) startDLNADiscoveryAsync() {
@@ -8748,34 +8751,22 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		}
 		a.togglePlayerPlayPause()
 	})
-	c.OnShortcut(0, ui.KeyUp, func() {
-		if c.ShortcutRepeated() {
-			return
+	// Leave Up and Down available to drawer scrolling and focused controls.
+	if adjustingSubtitle() || (!a.player.drawerOpen && !blockPlayerHotkeys()) {
+		verticalArrow := func(dir int) {
+			if c.ShortcutRepeated() {
+				return
+			}
+			a.notePlayerInteraction()
+			if adjustingSubtitle() {
+				a.nudgeFloatingSubtitleCenter(0, float64(dir)*0.03)
+			} else if !a.player.drawerOpen && !blockPlayerHotkeys() {
+				a.switchPlayerChannel(dir, true)
+			}
 		}
-		a.notePlayerInteraction()
-		if adjustingSubtitle() {
-			a.nudgeFloatingSubtitleCenter(0, -0.03)
-			return
-		}
-		if ex.fusionCalOpen || a.player.drawerOpen || blockPlayerHotkeys() {
-			return
-		}
-		a.switchPlayerChannel(-1, true)
-	})
-	c.OnShortcut(0, ui.KeyDown, func() {
-		if c.ShortcutRepeated() {
-			return
-		}
-		a.notePlayerInteraction()
-		if adjustingSubtitle() {
-			a.nudgeFloatingSubtitleCenter(0, 0.03)
-			return
-		}
-		if ex.fusionCalOpen || a.player.drawerOpen || blockPlayerHotkeys() {
-			return
-		}
-		a.switchPlayerChannel(1, true)
-	})
+		c.OnShortcut(0, ui.KeyUp, func() { verticalArrow(-1) })
+		c.OnShortcut(0, ui.KeyDown, func() { verticalArrow(1) })
+	}
 	c.OnShortcut(0, ui.KeyLeft, func() {
 		a.notePlayerInteraction()
 		if ex.fusionCalOpen {
@@ -8885,15 +8876,17 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		a.applyPlayerAudio(true, false)
 		ex.gestureOSD.ShowVolume(c.Now(), a.player.volume, a.player.muted, tr)
 	})
-	c.OnShortcut(0, ui.KeyEnter, func() {
-		if ex.fusionCalOpen {
-			a.saveFusionCalibrationOverlay()
-			return
-		}
-		if adjustingSubtitle() {
-			a.saveSubtitlePositionAdjust()
-		}
-	})
+	if ex.fusionCalOpen || adjustingSubtitle() {
+		c.OnShortcut(0, ui.KeyEnter, func() {
+			if ex.fusionCalOpen {
+				a.saveFusionCalibrationOverlay()
+				return
+			}
+			if adjustingSubtitle() {
+				a.saveSubtitlePositionAdjust()
+			}
+		})
+	}
 	c.OnShortcut(0, ui.KeyEscape, func() {
 		a.notePlayerInteraction()
 		if ex.fusionCalOpen {
@@ -11192,7 +11185,7 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 				if resetBtn.Clicked() {
 					ex.fusionCalDraftMs = 0
 					a.player.audioOffsetM = 0
-					a.applyPlayerAudioOffset(false)
+					a.applyPlayerAudioOffset(true)
 				}
 				if action.Button(c.Key("pw-fusion-cal-cancel"), tr("取消 (Esc)"), action.ButtonProps{
 					Variant: action.Text,
