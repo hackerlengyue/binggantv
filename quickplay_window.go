@@ -423,11 +423,14 @@ func (a *app) updateLocalVideoPlaybackPosition(localPath string, posSec float64)
 	if idx < 0 {
 		return
 	}
-	if a.localVideoHistory[idx].LastPlaybackPosition == posSec {
+	prev := a.localVideoHistory[idx].LastPlaybackPosition
+	if prev == posSec {
 		return
 	}
 	a.localVideoHistory[idx].LastPlaybackPosition = posSec
-	_ = a.saveLocalVideoHistory("")
+	if err := a.saveLocalVideoHistory(""); err != nil {
+		a.localVideoHistory[idx].LastPlaybackPosition = prev
+	}
 }
 
 func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
@@ -478,16 +481,34 @@ var (
 
 func (a *app) saveQuickPlayHistory(failure string) error {
 	if a.store == nil || !a.hasDispatcher() {
-		return a.persistQuickPlayHistory()
+		return a.saveHistorySynchronously(a.persistQuickPlayHistory)
 	}
 	return a.queueQuickPlayHistory(kvKeyQuickPlayHist, a.quickPlayHistory, failure)
 }
 
 func (a *app) saveLocalVideoHistory(failure string) error {
 	if a.store == nil || !a.hasDispatcher() {
-		return a.persistLocalVideoHistory()
+		return a.saveHistorySynchronously(a.persistLocalVideoHistory)
 	}
 	return a.queueQuickPlayHistory(kvKeyLocalVideoHist, a.localVideoHistory, failure)
+}
+
+func (a *app) saveHistorySynchronously(persist func() error) error {
+	if a.store == nil {
+		return nil
+	}
+	if a.isShuttingDown() {
+		return errors.New(a.locText("应用正在退出"))
+	}
+	if !a.storeRestoreMu.TryRLock() {
+		return errors.New(a.locText("正在导入..."))
+	}
+	defer a.storeRestoreMu.RUnlock()
+	if !a.beginStoreWrite() {
+		return errors.New(a.locText("应用正在退出"))
+	}
+	defer a.endStoreWrite()
+	return persist()
 }
 
 // Snapshot on the UI thread. One worker per app serializes the writes, with
@@ -500,7 +521,7 @@ func (a *app) queueQuickPlayHistory(key string, history any, failure string) err
 		return err
 	}
 	if !a.beginStoreWrite() {
-		return errors.New("store is closing")
+		return errors.New(i18n.T(a.settings.language, "应用正在退出"))
 	}
 	write := &quickPlayHistoryWrite{key: key, value: string(data), failure: failure, epoch: epoch}
 	quickPlayHistoryMu.Lock()

@@ -2354,6 +2354,12 @@ func (a *app) renderChannelsByStyle(
 	isFavList bool,
 	allowReorder bool,
 ) {
+	scope := [3]string{prefix, cfgID, a.settings.listStyle}
+	previousScope := ui.Local(c.Root(), "channel-action-menu-scope", func() [3]string { return scope })
+	if *previousScope != scope {
+		a.channelMenuOpenKey = ""
+		*previousScope = scope
+	}
 	switch a.settings.listStyle {
 	case "单列表", "列表":
 		a.renderChannelTwoColListView(c, cfgID, proj, prefix, listGS, selectedID, isFavList, allowReorder)
@@ -2786,9 +2792,13 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 	}
 }
 
-func (a *app) renderChannelActionMenuButton(c *ui.Context, key, cfgID string, ch model.Channel, items []model.Channel, idx int, isFavList bool) ui.Element {
-	menuOpen := a.channelMenuOpenKey == key
-	btn := action.ActionIcon(c.Key(key), lucide.Ellipsis(), action.ActionIconProps{
+func channelActionMenuScope(prefix, layout, cfgID string) string {
+	return prefix + "-" + layout + "-menu-" + strconv.Quote(cfgID) + ":"
+}
+
+func (a *app) renderChannelActionMenuButton(c *ui.Context, openKey, cfgID string, ch model.Channel, items []model.Channel, idx int, isFavList bool) ui.Element {
+	menuOpen := a.channelMenuOpenKey == openKey
+	btn := action.ActionIcon(c.Key(openKey), lucide.Ellipsis(), action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 22,
 		GlyphSize: 13,
@@ -2806,8 +2816,8 @@ func (a *app) renderChannelActionMenuButton(c *ui.Context, key, cfgID string, ch
 		Open: &menuOpen,
 	})
 	if menuOpen {
-		a.channelMenuOpenKey = key
-	} else if a.channelMenuOpenKey == key {
+		a.channelMenuOpenKey = openKey
+	} else if a.channelMenuOpenKey == openKey {
 		a.channelMenuOpenKey = ""
 	}
 	return btn
@@ -3046,6 +3056,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	cfg := a.findConfigByID(cfgID)
+	menuScope := channelActionMenuScope(prefix, "list", cfgID)
 	showGroup := a.settings.showGroup && (cfg == nil || !cfg.HideGroup())
 	items := proj.items
 	selIdx := proj.indexOf(*selectedID)
@@ -3152,7 +3163,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 						}
 					}
-					menuBtn := a.renderChannelActionMenuButton(c, "menu", cfgID, ch, items, i, isFavList)
+					menuBtn := a.renderChannelActionMenuButton(c, menuScope+eid, cfgID, ch, items, i, isFavList)
 					a.registerMarqueeExclude(prefix, menuBtn)
 				})
 				switch {
@@ -3213,6 +3224,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	cfg := a.findConfigByID(cfgID)
+	menuScope := channelActionMenuScope(prefix, "simple", cfgID)
 	showGroup := a.settings.showGroup && (cfg == nil || !cfg.HideGroup())
 	items := proj.items
 	selIdx := proj.indexOf(*selectedID)
@@ -3308,7 +3320,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 						}
 					}
-					menuBtn := a.renderChannelActionMenuButton(c, "menu", cfgID, ch, items, i, isFavList)
+					menuBtn := a.renderChannelActionMenuButton(c, menuScope+eid, cfgID, ch, items, i, isFavList)
 					a.registerMarqueeExclude(prefix, menuBtn)
 				})
 				switch {
