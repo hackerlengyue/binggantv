@@ -11,9 +11,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -44,6 +46,7 @@ type proxyBridgeTunables struct {
 	responseBodyIdle     time.Duration
 	tunnelDrainTimeout   time.Duration
 	headerLimit          int64
+	tlsRootCAs           *x509.CertPool
 }
 
 const (
@@ -55,6 +58,7 @@ const (
 	defaultProxyBridgeResponseBodyIdle           = 60 * time.Second
 	defaultProxyBridgeTunnelDrainTimeout         = 60 * time.Second
 	defaultProxyBridgeMaxHeaderBytes       int64 = 1 << 20
+	proxyBridgeStatusWriteTimeout                = 5 * time.Second
 )
 
 // Bridge timeouts are variables so tests can exercise expiry without real delays.
@@ -81,10 +85,17 @@ var (
 	// proxyBridgeMaxHeaderBytes caps the request-line/status-line + header section read
 	// from local clients or upstream servers before body/tunnel streaming begins.
 	proxyBridgeMaxHeaderBytes = defaultProxyBridgeMaxHeaderBytes
-	// proxyBridgeDefaultTLSRootCAs is nil in production (using system root CAs) and may
-	// be overridden in tests to trust an ephemeral local TLS proxy certificate.
-	proxyBridgeDefaultTLSRootCAs *x509.CertPool
+	// Tests may publish a read-only pool to trust a local certificate.
+	// A nil pool uses the system roots.
+	proxyBridgeDefaultTLSRootCAs atomic.Pointer[x509.CertPool]
 )
+
+func snapshotProxyBridgeTLSRootCAs() *x509.CertPool {
+	if roots := proxyBridgeDefaultTLSRootCAs.Load(); roots != nil {
+		return roots.Clone()
+	}
+	return nil
+}
 
 func snapshotProxyBridgeTunables() proxyBridgeTunables {
 	return proxyBridgeTunables{
@@ -96,6 +107,7 @@ func snapshotProxyBridgeTunables() proxyBridgeTunables {
 		responseBodyIdle:     positiveBridgeTunable(proxyBridgeResponseBodyIdleTimeout, defaultProxyBridgeResponseBodyIdle),
 		tunnelDrainTimeout:   positiveBridgeTunable(proxyBridgeTunnelDrainTimeout, defaultProxyBridgeTunnelDrainTimeout),
 		headerLimit:          positiveBridgeTunable(proxyBridgeMaxHeaderBytes, defaultProxyBridgeMaxHeaderBytes),
+		tlsRootCAs:           snapshotProxyBridgeTLSRootCAs(),
 	}
 }
 
@@ -106,7 +118,10 @@ func positiveBridgeTunable[T ~int64](value, fallback T) T {
 	return value
 }
 
-var errProxyBridgeHeaderTooLarge = errors.New("proxy header exceeds limit")
+var (
+	errProxyBridgeHeaderTooLarge = errors.New("proxy header exceeds limit")
+	errProxyBridgeInterimWrite   = errors.New("could not forward interim response")
+)
 
 // proxyBridgeHeaderLimiter caps bytes read while parsing an HTTP head, then switches
 // to pass-through mode so bodies and CONNECT tunnels can stream without bound.
@@ -157,9 +172,8 @@ func (b *DynamicProxyBridge) snapshotTunables() {
 		config.MinVersion = tls.VersionTLS12
 	}
 	if config.RootCAs == nil {
-		config.RootCAs = proxyBridgeDefaultTLSRootCAs
-	}
-	if config.RootCAs != nil {
+		config.RootCAs = b.tlsRootCAs
+	} else {
 		config.RootCAs = config.RootCAs.Clone()
 	}
 	b.upstreamTLSConfig = config
@@ -200,24 +214,16 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	targetURL := *req.URL
 	if connect {
 		targetURL.Scheme = "https"
-		if targetURL.Path != "" || targetURL.RawQuery != "" || targetURL.User != nil {
+		if !validProxyConnectURL(&targetURL) {
 			proxyBridgeWriteStatus(client, "400 Bad Request")
 			return
 		}
 	}
-	if targetURL.Hostname() == "" || (!connect && targetURL.Scheme != "http") {
-		proxyBridgeWriteStatus(client, "400 Bad Request")
-		return
-	}
-	if _, present, valid := proxyPort(targetURL.Host); present && !valid {
+	if !validProxyTargetHost(&targetURL) || (!connect && targetURL.Scheme != "http") {
 		proxyBridgeWriteStatus(client, "400 Bad Request")
 		return
 	}
 	target := proxyTCPAddr(&targetURL)
-	if strings.IndexFunc(target, unicode.IsControl) >= 0 {
-		proxyBridgeWriteStatus(client, "400 Bad Request")
-		return
-	}
 	targetURL.Host = target
 	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
 	defer cancel()
@@ -294,7 +300,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	}
 	if connect {
 		upstreamLimiter.unlimited = true
-		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
+		if err := proxyBridgeWriteShort(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err == nil {
 			proxyBridgeRelayTunnelWithDrain(client, clientReader, upstream, upstreamReader, b.tunnelDrainTimeout)
 		}
 		return
@@ -319,7 +325,7 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		// the header from the upstream.
 		req.Header.Del("Expect")
 		if req.Body != nil && req.Body != http.NoBody {
-			if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+			if err := proxyBridgeWriteShort(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
 				return
 			}
 		}
@@ -360,6 +366,9 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 	_ = upstream.SetReadDeadline(time.Time{})
 	if err != nil {
 		stopWatching()
+		if errors.Is(err, errProxyBridgeInterimWrite) {
+			return
+		}
 		if proxyBridgeIsTimeout(err) {
 			proxyBridgeWriteStatus(client, "504 Gateway Timeout")
 		} else {
@@ -435,6 +444,25 @@ func (b *DynamicProxyBridge) dialRoute(ctx context.Context, dial func(context.Co
 	}
 }
 
+func validProxyConnectURL(u *url.URL) bool {
+	return u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.User == nil
+}
+
+func validProxyTargetHost(u *url.URL) bool {
+	host := u.Hostname()
+	if host == "" || strings.IndexFunc(u.Host, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
+		return false
+	}
+	if _, present, valid := proxyPort(u.Host); present && !valid {
+		return false
+	}
+	if strings.Contains(host, ":") || strings.ContainsAny(u.Host, "[]") {
+		ip, err := netip.ParseAddr(host)
+		return strings.HasPrefix(u.Host, "[") && err == nil && ip.Is6()
+	}
+	return true
+}
+
 func proxyTCPAddr(u *url.URL) string {
 	port := u.Port()
 	if port == "" {
@@ -500,13 +528,13 @@ func readProxyResponse(reader *bufio.Reader, req *http.Request, interimWriter io
 		if interimWriter != nil {
 			proxyBridgeRemoveHopByHop(resp.Header)
 			if _, err := fmt.Fprintf(interimWriter, "%s %s\r\n", resp.Proto, resp.Status); err != nil {
-				return nil, err
+				return nil, errors.Join(errProxyBridgeInterimWrite, err)
 			}
 			if err := resp.Header.Write(interimWriter); err != nil {
-				return nil, err
+				return nil, errors.Join(errProxyBridgeInterimWrite, err)
 			}
 			if _, err := io.WriteString(interimWriter, "\r\n"); err != nil {
-				return nil, err
+				return nil, errors.Join(errProxyBridgeInterimWrite, err)
 			}
 		}
 	}
@@ -703,7 +731,7 @@ func proxyBridgeIsTimeout(err error) bool {
 }
 
 func proxyBridgeWriteStatus(client net.Conn, status string) {
-	if _, err := io.WriteString(client, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
+	if err := proxyBridgeWriteShort(client, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
 		return
 	}
 	if half, ok := client.(proxyBridgeHalfCloser); ok {
@@ -716,6 +744,17 @@ func proxyBridgeWriteStatus(client net.Conn, status string) {
 		_, _ = io.CopyN(io.Discard, client, maxDrainBytes)
 		_ = client.SetReadDeadline(time.Time{})
 	}
+}
+
+func proxyBridgeWriteShort(client net.Conn, response string) error {
+	if err := client.SetWriteDeadline(time.Now().Add(proxyBridgeStatusWriteTimeout)); err != nil {
+		return err
+	}
+	n, err := io.WriteString(client, response)
+	if err == nil && n < len(response) {
+		err = io.ErrShortWrite
+	}
+	return errors.Join(err, client.SetWriteDeadline(time.Time{}))
 }
 
 func stripProxyHeaders(headers http.Header) {

@@ -230,6 +230,17 @@ func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, raw, text stri
 // punctuationCLITextSupported reports whether the helper's narrow argv can carry
 // text; it is provided per platform (see acp_windows.go / acp_other.go).
 
+// windowsACPAllowsNoBestFit reports whether WideCharToMultiByte accepts
+// WC_NO_BEST_FIT_CHARS for the code page. Keep the table platform-independent
+// so it can be verified without calling Win32.
+func windowsACPAllowsNoBestFit(codePage uint32) bool {
+	switch codePage {
+	case 42, 54936, 65000, 65001:
+		return false
+	}
+	return (codePage < 50220 || codePage > 50229) && (codePage < 57002 || codePage > 57011)
+}
+
 // punctuationCLITextSafe reports whether text may be handed to the punctuation
 // helper as its positional argument. The helper receives the text as argv, so a
 // value that a CLI parser reads as an option ("--help", "/?", "-v"), that
@@ -344,11 +355,8 @@ func punctuationModelDirs(base string) []string {
 		seen[path] = struct{}{}
 		dirs = append(dirs, path)
 	}
-	if active, err := os.ReadFile(filepath.Join(base, punctuationModelDirectory+".active")); err == nil {
-		name := strings.TrimSpace(string(active))
-		if name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\`+"\x00") {
-			add(filepath.Join(base, name))
-		}
+	if name := activePunctuationModelName(base); name != "" {
+		add(filepath.Join(base, name))
 	}
 	add(filepath.Join(base, punctuationModelDirectory))
 	add(filepath.Join(base, punctuationModelID))
@@ -362,6 +370,33 @@ func punctuationModelDirs(base string) []string {
 	// Some users extract the archive contents directly into the model root.
 	add(base)
 	return dirs
+}
+
+func activePunctuationModelName(base string) string {
+	const maxPointerBytes = 256
+	path := filepath.Join(base, punctuationModelDirectory+".active")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxPointerBytes {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPointerBytes+1))
+	if err != nil || len(data) > maxPointerBytes {
+		return ""
+	}
+	name := strings.TrimSpace(string(data))
+	if name == punctuationModelDirectory || asrVersionName(name, punctuationModelDirectory) {
+		return name
+	}
+	return ""
 }
 
 // punctuationFilesIn verifies that dir contains a usable CT-transformer model.

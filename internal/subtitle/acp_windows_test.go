@@ -54,3 +54,21 @@ func TestNarrowCLIWindowsPath(t *testing.T) {
 		t.Fatalf("selected path %q does not identify the original file: %v", got, err)
 	}
 }
+
+func TestWave13WindowsACPExactRoundTrip(t *testing.T) {
+	wide, err := windows.UTF16FromString("字幕-🦄.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, codePage := range []uint32{54936, 65001} {
+		if !fitsWindowsCodePage(wide, codePage) {
+			t.Errorf("Unicode path did not round-trip through code page %d", codePage)
+		}
+		if fitsWindowsCodePage([]uint16{0xd800, 0}, codePage) {
+			t.Errorf("code page %d accepted an unpaired surrogate", codePage)
+		}
+	}
+	if fitsWindowsCodePage(wide, 1252) {
+		t.Fatal("accepted a path containing characters outside code page 1252")
+	}
+}

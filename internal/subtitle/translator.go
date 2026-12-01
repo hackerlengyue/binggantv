@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"binggantv/internal/source"
@@ -120,6 +123,7 @@ func translatorProxyFromContext(ctx context.Context) (translatorProxySettings, b
 var (
 	ErrSystemTranslationUnavailable = errors.New("Apple Translation is unavailable in this build; configure Microsoft or Google as a fallback")
 	ErrTranslationRecentlyFailed    = errors.New("translation recently failed; retry after the failure cache expires")
+	ErrTranslationBusy              = errors.New("translation is busy; retry when a pending request completes")
 )
 
 // TranslationErrorCode enumerates the SubtitleTranslator.TranslationRequestError
@@ -205,6 +209,7 @@ const (
 var translationHTTPClient = func() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = source.SystemProxyDynamic
+	tr.DialContext = translationDialer.DialContext
 	return &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: tr,
@@ -216,12 +221,30 @@ var translationHTTPClient = func() *http.Client {
 var translationDirectHTTPClient = func() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
+	tr.DialContext = translationDialer.DialContext
 	return &http.Client{
 		Timeout:       15 * time.Second,
 		Transport:     tr,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }()
+
+var translationDialer = net.Dialer{
+	Timeout:   30 * time.Second,
+	KeepAlive: 30 * time.Second,
+	ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
+		// net.Dialer passes the numeric address it is about to connect to,
+		// including addresses obtained through DNS and its fallback dials.
+		addr, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return err
+		}
+		if isProviderMetadataAddr(addr.Addr()) {
+			return errProviderMetadataEndpoint
+		}
+		return nil
+	},
+}
 
 // Translator is safe for concurrent use. Construct one with NewTranslator and
 // reuse it across subtitle requests.
@@ -233,6 +256,7 @@ type Translator struct {
 	cacheOrder    []string // insertion order of cache keys, for age-based eviction
 	failureCache  map[string]failureEntry
 	inFlight      map[string]*inFlightCall
+	activeCalls   int // includes canceled calls and calls from prior configurations until they exit
 	edge          *edgeTokenCache
 	breakers      map[Provider]*providerBreaker
 	sem           chan struct{} // bounds concurrent provider requests
@@ -267,6 +291,7 @@ const (
 	// maxConcurrentProviderRequests bounds simultaneous provider calls from
 	// one Translator.
 	maxConcurrentProviderRequests = 4
+	maxPendingTranslations        = 64
 )
 
 // breakerTripsOn reports whether err is a provider rejection that should open
@@ -361,6 +386,10 @@ func newCustomProxyClient(config TranslatorConfig) (*http.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid translation proxy: %w", err)
 	}
+	// Install the guard on a private transport. The source client shares its
+	// transport with playback and source downloads.
+	client, _ = source.CloneClientWithProxy(client, source.BaseHTTPTransport(client.Transport).Proxy)
+	source.BaseHTTPTransport(client.Transport).DialContext = translationDialer.DialContext
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return client, nil
 }
@@ -440,6 +469,7 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 	if text == "" {
 		return "", nil
 	}
+	text = truncateRunes(text, maxTranslateTextRunes)
 
 	t.mu.Lock()
 	config, err := normalizeConfig(t.config).resolved()
@@ -471,11 +501,16 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 	proxyClient, proxyErr := t.customProxyClient, t.customProxyErr
 	call := t.inFlight[key]
 	if call == nil {
+		if t.activeCalls >= maxPendingTranslations {
+			t.mu.Unlock()
+			return "", ErrTranslationBusy
+		}
 		// A subscriber cancellation only stops the request once all subscribers
 		// have left. The HTTP client provides the request deadline.
 		requestCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &inFlightCall{done: make(chan struct{}), cancel: cancel}
 		t.inFlight[key] = call
+		t.activeCalls++
 		go t.translateShared(requestCtx, call, version, config, t.edge, proxyClient, proxyErr, t.sem, text, key)
 	}
 	call.waiters++
@@ -515,15 +550,16 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 	defer func() {
 		// Last-resort guard for a panic in the bookkeeping below. The
 		// deferred Unlock registered there has already run.
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		t.activeCalls--
 		if r := recover(); r != nil {
 			if call.err == nil {
 				call.result, call.err = "", fmt.Errorf("translation failed unexpectedly: %v", r)
 			}
-			t.mu.Lock()
 			if t.inFlight[key] == call {
 				delete(t.inFlight, key)
 			}
-			t.mu.Unlock()
 		}
 	}()
 	// Publish this request's outcome before another queued line takes its slot.
@@ -671,7 +707,6 @@ func requestTranslation(ctx context.Context, config TranslatorConfig, edge *edge
 		client: proxyClient,
 		err:    proxyErr,
 	})
-	text = truncateRunes(text, maxTranslateTextRunes)
 	ctx = withRedactions(ctx, translationSecrets(config, text, llmMessage)...)
 	var result string
 	var err error

@@ -58,16 +58,34 @@ func narrowCLIPath(path string) (string, error) {
 }
 
 func fitsWindowsACP(wide []uint16) bool {
-	const cpACP = 0
+	return fitsWindowsCodePage(wide, windows.GetACP())
+}
+
+func fitsWindowsCodePage(wide []uint16, codePage uint32) bool {
+	if len(wide) == 0 || wideCharToMultiByte.Find() != nil {
+		return false
+	}
+	proc := wideCharToMultiByte.Addr()
 	var usedDefault uint32 // Win32 BOOL
-	encoded := make([]byte, len(wide)*4)
-	n, _, _ := syscall.SyscallN(wideCharToMultiByte.Addr(), cpACP, wcNoBestFitChars,
+	var flags uintptr
+	var usedDefaultPtr *uint32
+	if windowsACPAllowsNoBestFit(codePage) {
+		flags = wcNoBestFitChars
+		usedDefaultPtr = &usedDefault
+	}
+	size, _, _ := syscall.SyscallN(proc, uintptr(codePage), flags,
+		uintptr(unsafe.Pointer(&wide[0])), uintptr(len(wide)), 0, 0, 0, 0)
+	if size == 0 {
+		return false
+	}
+	encoded := make([]byte, size)
+	n, _, _ := syscall.SyscallN(proc, uintptr(codePage), flags,
 		uintptr(unsafe.Pointer(&wide[0])), uintptr(len(wide)),
-		uintptr(unsafe.Pointer(&encoded[0])), uintptr(len(encoded)), 0, uintptr(unsafe.Pointer(&usedDefault)))
+		uintptr(unsafe.Pointer(&encoded[0])), uintptr(len(encoded)), 0, uintptr(unsafe.Pointer(usedDefaultPtr)))
 	if n == 0 || usedDefault != 0 {
 		return false
 	}
 	decoded := make([]uint16, len(wide))
-	decodedLen, err := windows.MultiByteToWideChar(cpACP, 0, &encoded[0], int32(n), &decoded[0], int32(len(decoded)))
+	decodedLen, err := windows.MultiByteToWideChar(codePage, 0, &encoded[0], int32(n), &decoded[0], int32(len(decoded)))
 	return err == nil && int(decodedLen) == len(wide) && slices.Equal(decoded, wide)
 }

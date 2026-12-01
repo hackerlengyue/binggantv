@@ -90,17 +90,17 @@ func TestSocksBridgeForwardsAbsoluteHTTPSUsingTLS(t *testing.T) {
 	socksAddr := startFakeSOCKS5Server(t, "", "")
 	host, port, _ := net.SplitHostPort(socksAddr)
 	p, _ := strconv.ParseUint(port, 10, 16)
+	roots := x509.NewCertPool()
+	roots.AddCert(origin.Certificate())
+	previous := proxyBridgeDefaultTLSRootCAs.Swap(roots)
+	defer proxyBridgeDefaultTLSRootCAs.Store(previous)
+
 	bridge := NewSocksBridge(host, uint16(p), "", "")
 	if _, err := bridge.Start(); err != nil {
 		t.Fatal(err)
 	}
 	defer bridge.Close()
 
-	previous := proxyBridgeDefaultTLSRootCAs
-	defer func() { proxyBridgeDefaultTLSRootCAs = previous }()
-	roots := x509.NewCertPool()
-	roots.AddCert(origin.Certificate())
-	proxyBridgeDefaultTLSRootCAs = roots
 	originHost := strings.TrimPrefix(origin.URL, "https://")
 	conn, err := net.DialTimeout("tcp", bridge.LocalAddr(), time.Second)
 	if err != nil {

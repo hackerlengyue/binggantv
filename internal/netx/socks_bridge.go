@@ -146,9 +146,11 @@ func (b *loopbackProxy) authorizeLocalClient(req *http.Request) bool {
 
 // denyLocalClient answers an unauthenticated or mis-authenticated local request.
 func denyLocalClient(client net.Conn) {
-	_, _ = io.WriteString(client, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
+	if err := proxyBridgeWriteShort(client, "HTTP/1.1 407 Proxy Authentication Required\r\n"+
 		"Proxy-Authenticate: Basic realm=\"kankan\"\r\n"+
-		"Connection: close\r\nContent-Length: 0\r\n\r\n")
+		"Connection: close\r\nContent-Length: 0\r\n\r\n"); err != nil {
+		return
+	}
 	if half, ok := client.(proxyBridgeHalfCloser); ok {
 		_ = half.CloseWrite()
 	}
@@ -269,7 +271,10 @@ func (b *loopbackProxy) Close() error {
 	return run.closeErr
 }
 
-const loopbackProxyCloseDrain = 5 * time.Second
+const (
+	loopbackProxyCloseDrain = 5 * time.Second
+	maxLoopbackProxyClients = 256
+)
 
 func (b *loopbackProxy) trackConn(ctx context.Context, c net.Conn) error {
 	b.mu.Lock()
@@ -292,6 +297,7 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 	var handlers sync.WaitGroup
 	defer close(run.drained)
 	defer handlers.Wait()
+	slots := make(chan struct{}, maxLoopbackProxyClients)
 	var retryDelay time.Duration
 	for {
 		conn, err := run.ln.Accept()
@@ -311,6 +317,12 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 			continue
 		}
 		retryDelay = 0
+		select {
+		case slots <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
 		if err := b.trackConn(ctx, conn); err != nil {
 			_ = conn.Close()
 			return
@@ -321,6 +333,7 @@ func (b *loopbackProxy) acceptLoop(ctx context.Context, run *loopbackProxyRun, h
 			defer func() {
 				b.untrackConn(conn)
 				_ = conn.Close()
+				<-slots
 			}()
 			handleClient(ctx, conn)
 		}()
@@ -333,8 +346,14 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	br := bufio.NewReader(limiter)
 	req, err := http.ReadRequest(br)
 	if err != nil {
-		if limiter.exceeded || errors.Is(err, errProxyBridgeHeaderTooLarge) {
+		switch {
+		case errors.Is(err, io.EOF):
+		case limiter.exceeded || errors.Is(err, errProxyBridgeHeaderTooLarge):
 			proxyBridgeWriteStatus(client, "431 Request Header Fields Too Large")
+		case proxyBridgeIsTimeout(err):
+			proxyBridgeWriteStatus(client, "408 Request Timeout")
+		default:
+			proxyBridgeWriteStatus(client, "400 Bad Request")
 		}
 		return
 	}
@@ -346,21 +365,32 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
-	defer cancel()
-
-	if req.Method == http.MethodConnect {
-		target := strings.TrimSpace(req.Host)
-		if target == "" && req.URL != nil {
-			target = strings.TrimSpace(req.URL.Host)
-		}
-		if stripHostBrackets(target) == "" {
+	if req.ProtoMajor != 1 || (req.ProtoMinor != 0 && req.ProtoMinor != 1) {
+		proxyBridgeWriteStatus(client, "400 Bad Request")
+		return
+	}
+	connect := req.Method == http.MethodConnect
+	targetURL := *req.URL
+	if connect {
+		if !validProxyConnectURL(&targetURL) {
 			proxyBridgeWriteStatus(client, "400 Bad Request")
 			return
 		}
-		if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {
-			target = net.JoinHostPort(stripHostBrackets(target), "443")
-		}
+		targetURL.Scheme = "https"
+	} else if targetURL.Scheme != "http" && targetURL.Scheme != "https" {
+		// Forwarding requires an absolute-form HTTP or HTTPS URL.
+		proxyBridgeWriteStatus(client, "405 Method Not Allowed")
+		return
+	}
+	if !validProxyTargetHost(&targetURL) {
+		proxyBridgeWriteStatus(client, "400 Bad Request")
+		return
+	}
+	target := proxyTCPAddr(&targetURL)
+	ctx, cancel := context.WithTimeout(lifetime, b.routeTimeout)
+	defer cancel()
+
+	if connect {
 		up, err := b.dialSOCKS5(ctx, target)
 		if err != nil {
 			writeSocksRouteError(ctx, client, err)
@@ -370,28 +400,13 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 			b.untrackConn(up)
 			_ = up.Close()
 		}()
-		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		if err := proxyBridgeWriteShort(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
 		proxyBridgeRelayTunnelWithDrain(client, br, up, up, b.tunnelDrainTimeout)
 		return
 	}
 
-	// Absolute-form HTTP(S) forwarding for clients that do not use CONNECT.
-	if req.URL == nil || req.URL.Hostname() == "" ||
-		(!strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https")) {
-		proxyBridgeWriteStatus(client, "405 Method Not Allowed")
-		return
-	}
-	useTLS := strings.EqualFold(req.URL.Scheme, "https")
-	target := strings.TrimSpace(req.URL.Host)
-	if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {
-		port := "80"
-		if useTLS {
-			port = "443"
-		}
-		target = net.JoinHostPort(stripHostBrackets(target), port)
-	}
 	up, err := b.dialSOCKS5(ctx, target)
 	if err != nil {
 		writeSocksRouteError(ctx, client, err)
@@ -408,11 +423,11 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 			_ = resp.Body.Close()
 		}
 	}()
-	if useTLS {
+	if targetURL.Scheme == "https" {
 		secure := tls.Client(up, &tls.Config{
 			ServerName: req.URL.Hostname(),
 			MinVersion: tls.VersionTLS12,
-			RootCAs:    proxyBridgeDefaultTLSRootCAs,
+			RootCAs:    b.tlsRootCAs,
 		})
 		if err := secure.HandshakeContext(ctx); err != nil {
 			writeSocksRouteError(ctx, client, err)
@@ -440,7 +455,7 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	if proxyBridgeHasToken(req.Header, "Expect", "100-continue") {
 		req.Header.Del("Expect")
 		if req.Body != nil && req.Body != http.NoBody {
-			if _, err := io.WriteString(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+			if err := proxyBridgeWriteShort(client, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
 				return
 			}
 		}
@@ -555,7 +570,7 @@ func writeSocksRouteError(ctx context.Context, client net.Conn, err error) {
 		proxyBridgeWriteStatus(client, "504 Gateway Timeout")
 		return
 	}
-	_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"+err.Error())
+	_ = proxyBridgeWriteShort(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n"+err.Error())
 }
 
 func (b *SocksBridge) dialSOCKS5(ctx context.Context, targetAddr string) (net.Conn, error) {
@@ -831,7 +846,7 @@ func TestProxyConnectivity(
 			tlsConn := tls.Client(rawConn, &tls.Config{
 				ServerName: cleanHost,
 				MinVersion: tls.VersionTLS12,
-				RootCAs:    proxyBridgeDefaultTLSRootCAs,
+				RootCAs:    snapshotProxyBridgeTLSRootCAs(),
 			})
 			if err := tlsConn.HandshakeContext(ctx); err != nil {
 				_ = rawConn.Close()

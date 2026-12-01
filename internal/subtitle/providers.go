@@ -11,15 +11,18 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -115,11 +118,17 @@ func truncateRunes(s string, limit int) string {
 	if limit <= 0 || len(s) <= limit {
 		return s
 	}
-	if utf8.RuneCountInString(s) <= limit {
-		return s
+	for i := range s {
+		if limit == 0 {
+			// Keep a large input's backing storage out of the cache key.
+			if utf8.ValidString(s[:i]) {
+				return strings.Clone(s[:i])
+			}
+			return string([]rune(s[:i]))
+		}
+		limit--
 	}
-	runes := []rune(s)
-	return string(runes[:limit])
+	return s
 }
 
 func boundedOneLine(text string, limit int) string {
@@ -259,26 +268,33 @@ func promptLanguage(code, fallback string) string {
 	return tag
 }
 
-// llmSystemPromptCache memoizes the rendered system prompt per language pair so
-// a per-caption translation does not rebuild it. The key space is bounded by
-// the normalized language tags.
-var llmSystemPromptCache sync.Map // llmPromptKey -> string
+const maxLLMSystemPrompts = 64
 
 type llmPromptKey struct{ source, target string }
+
+var llmSystemPromptCache = struct {
+	sync.Mutex
+	prompts map[llmPromptKey]string
+}{prompts: make(map[llmPromptKey]string)}
 
 func llmSystemPromptFor(config TranslatorConfig) string {
 	key := llmPromptKey{
 		source: promptLanguage(config.SourceLang, "auto"),
 		target: promptLanguage(config.TargetLang, langSimplifiedChinese),
 	}
-	if cached, ok := llmSystemPromptCache.Load(key); ok {
-		return cached.(string)
+	llmSystemPromptCache.Lock()
+	defer llmSystemPromptCache.Unlock()
+	if cached, ok := llmSystemPromptCache.prompts[key]; ok {
+		return cached
 	}
 	prompt := strings.NewReplacer(
 		"{SOURCE_LANG}", key.source,
 		"{TARGET_LANG}", key.target,
 	).Replace(llmSystemPrompt)
-	llmSystemPromptCache.Store(key, prompt)
+	if len(llmSystemPromptCache.prompts) >= maxLLMSystemPrompts {
+		clear(llmSystemPromptCache.prompts)
+	}
+	llmSystemPromptCache.prompts[key] = prompt
 	return prompt
 }
 
@@ -1083,8 +1099,8 @@ func tencentLanguage(code string) string {
 }
 
 func requestTencent(ctx context.Context, config TranslatorConfig, text string) (string, error) {
-	if config.TencentSecretID == "" || config.TencentSecretKey == "" {
-		return "", errors.New("set the Tencent secret ID and key")
+	if strings.TrimSpace(config.TencentSecretID) == "" || strings.TrimSpace(config.TencentSecretKey) == "" {
+		return "", &TranslationRequestError{Code: TransErrMissingCredentials, Provider: ProviderTencent, Message: "set the Tencent secret ID and key"}
 	}
 	endpoint, err := parseEndpoint(endpointOrOverride(config.EndpointOverride, "https://tmt.tencentcloudapi.com/"))
 	if err != nil {
@@ -1203,12 +1219,121 @@ func endpointOrOverride(override, endpoint string) string {
 	return endpoint
 }
 
+var errProviderMetadataEndpoint = errors.New("provider connections to link-local addresses or cloud metadata are blocked")
+
 func parseEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || strings.Contains(endpoint, "#") {
 		return nil, errors.New("provider endpoint must be an HTTP(S) URL without user credentials or a fragment")
 	}
+	if strings.IndexFunc(endpoint, unicode.IsControl) >= 0 || strings.IndexFunc(u.Host, unicode.IsControl) >= 0 {
+		return nil, errors.New("provider endpoint must not contain control characters")
+	}
+	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, errors.New("provider endpoint port must be between 1 and 65535")
+		}
+	}
+	host := u.Hostname()
+	if addr := providerLiteralIP(host); addr.IsValid() {
+		if addr.Is6() && !strings.HasPrefix(u.Host, "[") {
+			return nil, errors.New("provider endpoint IPv6 address must use brackets")
+		}
+		if isProviderMetadataAddr(addr) {
+			return nil, errProviderMetadataEndpoint
+		}
+	} else {
+		if strings.ContainsAny(u.Host, "[]") || strings.Contains(host, ":") {
+			return nil, errors.New("provider endpoint has an invalid host")
+		}
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil || ascii == "" {
+			return nil, errors.New("provider endpoint has an invalid host")
+		}
+		switch strings.ToLower(strings.TrimSuffix(ascii, ".")) {
+		case "metadata", "metadata.google.internal", "metadata.goog", "metadata.azure.internal", "instance-data", "instance-data.ec2.internal":
+			return nil, errProviderMetadataEndpoint
+		}
+		if isProviderMetadataAddr(providerLiteralIP(ascii)) {
+			return nil, errProviderMetadataEndpoint
+		}
+	}
 	return u, nil
+}
+
+// providerLiteralIP recognizes the legacy numeric IPv4 spellings some
+// resolvers and forward proxies accept as literals.
+func providerLiteralIP(host string) netip.Addr {
+	host = strings.TrimSuffix(host, ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr
+	}
+	if host == "" || host[0] < '0' || host[0] > '9' {
+		return netip.Addr{}
+	}
+	parts := strings.SplitN(host, ".", 5)
+	if len(parts) > 4 {
+		return netip.Addr{}
+	}
+	var addr [4]byte
+	for i, part := range parts {
+		base := 10
+		if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
+			base, part = 16, part[2:]
+		} else if len(part) > 1 && part[0] == '0' {
+			base = 8
+		}
+		bits := 8
+		if i == len(parts)-1 {
+			bits *= len(addr) - i
+		}
+		value, err := strconv.ParseUint(part, base, bits)
+		if err != nil {
+			return netip.Addr{}
+		}
+		for j := i + bits/8 - 1; j >= i; j-- {
+			addr[j] = byte(value)
+			value >>= 8
+		}
+	}
+	return netip.AddrFrom4(addr)
+}
+
+var (
+	providerIPv6Metadata   = netip.MustParseAddr("fd00:ec2::254")
+	providerNAT64          = netip.MustParsePrefix("64:ff9b::/96")
+	providerNAT64Local     = netip.MustParsePrefix("64:ff9b:1::/48")
+	providerIPv4Compatible = netip.MustParsePrefix("::/96")
+	providerIPv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96")
+	provider6To4           = netip.MustParsePrefix("2002::/16")
+	providerTeredo         = netip.MustParsePrefix("2001::/32")
+)
+
+func isProviderMetadataAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLinkLocalUnicast() || addr == providerIPv6Metadata {
+		return true
+	}
+	if !addr.Is6() {
+		return false
+	}
+	b := addr.As16()
+	linkLocalIPv4 := func(a, b byte) bool { return a == 169 && b == 254 }
+	switch {
+	case providerNAT64.Contains(addr), providerIPv4Compatible.Contains(addr), providerIPv4Translated.Contains(addr):
+		return linkLocalIPv4(b[12], b[13])
+	case providerNAT64Local.Contains(addr):
+		// The local-use prefix may carry IPv4 in the low bits or after
+		// a /48, /56, /64 or /96 operator prefix (RFC 6052 and RFC 8215).
+		return linkLocalIPv4(b[12], b[13]) || linkLocalIPv4(b[6], b[7]) ||
+			(b[8] == 0 && (linkLocalIPv4(b[7], b[9]) || linkLocalIPv4(b[9], b[10])))
+	case provider6To4.Contains(addr):
+		return linkLocalIPv4(b[2], b[3])
+	case providerTeredo.Contains(addr):
+		return linkLocalIPv4(b[4], b[5]) || linkLocalIPv4(^b[12], ^b[13])
+	}
+	// ISATAP carries IPv4 after the 0000:5efe or 0200:5efe interface marker.
+	return (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe && linkLocalIPv4(b[12], b[13])
 }
 
 func serviceEndpoint(override, base, path, name string) (string, error) {
@@ -1309,7 +1434,8 @@ func withRedactions(ctx context.Context, secrets ...string) context.Context {
 var (
 	redactBearerRe = regexp.MustCompile(`(?i)\b(bearer|basic|deepl-auth-key)\s+[A-Za-z0-9._~+/=:-]{4,}`)
 	redactSKRe     = regexp.MustCompile(`\b(sk|pk|rk|AIza)[-_]?[A-Za-z0-9_-]{16,}`)
-	redactFieldRe  = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|token|secret|authorization|subscription[_-]?key|password)(["']?\s*[:=]\s*["']?)[^\s"',;}&]{4,}`)
+	redactFieldRe  = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|token|secret|authorization|subscription[_-]?key|password|key)(["']?\s*[:=]\s*["']?)[^\s"',;}&]+`)
+	redactURLRe    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
 )
 
 var sensitiveQueryParams = map[string]bool{
@@ -1327,6 +1453,13 @@ func sanitizeProviderErrorBody(body []byte, secrets []string) string {
 		return "(HTML error page)"
 	}
 	text := strings.ToValidUTF8(string(body), "")
+	text = redactURLRe.ReplaceAllStringFunc(text, func(raw string) string {
+		scheme, rest, _ := strings.Cut(raw, "://")
+		if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+			return scheme + "://[redacted]" + rest[at:]
+		}
+		return raw
+	})
 	sorted := make([]string, 0, len(secrets))
 	for _, secret := range secrets {
 		if secret = strings.TrimSpace(secret); len(secret) >= 3 {
@@ -1377,10 +1510,41 @@ func providerRequestSecrets(ctx context.Context, u *url.URL, headers http.Header
 			secrets = append(secrets, values...)
 		}
 	}
+	// Keep the original spelling as well as the decoded value. A proxy may
+	// echo the URL verbatim, with lowercase escapes or %20 instead of '+'.
+	for param := range strings.SplitSeq(u.RawQuery, "&") {
+		name, raw, found := strings.Cut(param, "=")
+		if decoded, err := url.QueryUnescape(name); found && err == nil && sensitiveQueryParams[strings.ToLower(decoded)] {
+			secrets = append(secrets, raw)
+		}
+	}
 	if len(body) > 0 && len(body) <= 8<<10 {
 		secrets = append(secrets, string(body))
 	}
+	for _, value := range secrets {
+		if escaped := url.QueryEscape(value); escaped != value {
+			secrets = append(secrets, escaped)
+		}
+	}
 	return secrets
+}
+
+func sanitizeProviderTransportError(err error, secrets []string) error {
+	// Preserve cancellation classification without retaining an error chain
+	// whose URLs or proxy settings may contain credentials.
+	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded, errProviderMetadataEndpoint} {
+		if errors.Is(err, sentinel) {
+			return sentinel
+		}
+	}
+	for {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) || urlErr.Err == nil {
+			break
+		}
+		err = urlErr.Err
+	}
+	return errors.New(sanitizeProviderErrorBody([]byte(err.Error()), secrets))
 }
 
 // parseRetryAfter reads a Retry-After header (delay-seconds or HTTP-date).
@@ -1435,16 +1599,13 @@ func providerHTTP(ctx context.Context, method, endpoint string, headers http.Hea
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// url.Error includes the full URL, which can carry API keys and subtitles.
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err
-		}
 		code := TransErrNetworkError
-		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		var timeout interface{ Timeout() bool }
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
 			code = TransErrTimeout
 		}
-		return nil, &TranslationRequestError{Code: code, Message: "send provider request", Err: err}
+		safeErr := sanitizeProviderTransportError(err, providerRequestSecrets(ctx, u, headers, body))
+		return nil, &TranslationRequestError{Code: code, Message: "send provider request", Err: safeErr}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -1462,7 +1623,11 @@ func providerHTTP(ctx context.Context, method, endpoint string, headers http.Hea
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
 	}
-	return readLimited(resp.Body, 1<<20)
+	data, err := readLimited(resp.Body, 1<<20)
+	if err != nil {
+		return nil, sanitizeProviderTransportError(err, providerRequestSecrets(ctx, u, headers, body))
+	}
+	return data, nil
 }
 
 func readLimited(r io.Reader, limit int64) ([]byte, error) {
