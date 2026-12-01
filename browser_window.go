@@ -178,13 +178,12 @@ type browserWindowState struct {
 	bookmarks         []model.BrowserBookmark
 	bookmarkURLSet    map[string]struct{}
 	bookmarkRev       uint64
-	// bookmarkLoadSeq orders bookmark list loads: a refresh captures the sequence before it reads
-	// the store and drops its result when a mutation or a newer refresh has since bumped it, so a
-	// slow page's stale list can never overwrite the toggle the user just made.
+	// bookmarkLoadSeq keeps earlier refreshes from publishing over newer ones.
 	bookmarkLoadSeq    uint64
 	bookmarksLoaded    bool
 	bookmarkLoading    bool
 	bookmarkWriting    bool
+	bookmarkWriteEpoch uint64
 	bookmarkErr        string
 	statusMsg          string
 	statusErr          bool
@@ -279,6 +278,8 @@ func (a *app) closeBrowserRuntime() {
 	}
 	st.stopBrowserSnifferPolling()
 	st.mu.Lock()
+	st.bookmarkWriting = false
+	st.bookmarkLoading = false
 	st.clearBrowserFindLocked()
 	tabs := st.tabs
 	views := make([]*mygo.WebView, 0, len(tabs))
@@ -2652,6 +2653,14 @@ var browserListBookmarks = func(s *store.Store) ([]model.BrowserBookmark, error)
 	return s.ListBrowserBookmarks()
 }
 
+// bookmarkWriteInProgress clears a write invalidated by restore. st.mu must be held.
+func (st *browserWindowState) bookmarkWriteInProgress(epoch uint64) bool {
+	if st.bookmarkWriteEpoch != epoch {
+		st.bookmarkWriting = false
+	}
+	return st.bookmarkWriting
+}
+
 func (a *app) ensureBrowserBookmarks(st *browserWindowState) {
 	st.mu.Lock()
 	started := st.bookmarkLoadSeq != 0
@@ -2661,20 +2670,24 @@ func (a *app) ensureBrowserBookmarks(st *browserWindowState) {
 	}
 }
 
-// refreshBrowserBookmarks runs the list read off the UI thread. Only the latest
-// request may publish, so a read started before a bookmark mutation cannot
-// restore stale rows. On failure the user can retry from the bookmark panel.
+// refreshBrowserBookmarks reads off the UI thread. Only the latest request
+// from the current store epoch may publish.
 func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
+	if a.isShuttingDown() {
+		return
+	}
 	tr := i18n.Translator(a.settings.language)
 	db := a.store
 	st.mu.Lock()
-	if st.closed || st.bookmarkWriting {
+	epoch := a.storeEpoch.Load()
+	if st.closed || st.bookmarkWriteInProgress(epoch) {
 		st.mu.Unlock()
 		return
 	}
 	st.bookmarkLoadSeq++
 	seq := st.bookmarkLoadSeq
 	if db == nil {
+		st.bookmarkLoading = false
 		st.bookmarks = nil
 		st.bookmarkURLSet = nil
 		st.bookmarkRev++
@@ -2686,9 +2699,26 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 	st.bookmarkErr = ""
 	st.mu.Unlock()
 	read := func() {
-		list, err := browserListBookmarks(db)
+		var list []model.BrowserBookmark
+		var err error
+		func() {
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if !a.isShuttingDown() && a.storeEpoch.Load() == epoch {
+				list, err = browserListBookmarks(db)
+			}
+		}()
 		a.dispatchTo(winScopeBrowser, func() {
-			st.applyBrowserBookmarkLoad(seq, list, err, tr)
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if st.closed || st.bookmarkLoadSeq != seq {
+				return
+			}
+			st.bookmarkLoading = false
+			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
+				return
+			}
+			st.applyBrowserBookmarkLoad(list, err, tr)
 		})
 	}
 	if a.hasDispatcher() {
@@ -2698,13 +2728,8 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 	read()
 }
 
-func (st *browserWindowState) applyBrowserBookmarkLoad(seq uint64, list []model.BrowserBookmark, err error, tr func(string) string) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.closed || st.bookmarkLoadSeq != seq {
-		return
-	}
-	st.bookmarkLoading = false
+// applyBrowserBookmarkLoad publishes the accepted list result. st.mu must be held.
+func (st *browserWindowState) applyBrowserBookmarkLoad(list []model.BrowserBookmark, err error, tr func(string) string) {
 	if err != nil {
 		st.bookmarksLoaded = false
 		st.bookmarkErr = tr("读取书签失败：") + err.Error()
@@ -2801,7 +2826,8 @@ func (a *app) browserToggleBookmark(st *browserWindowState, tab *browserTab) {
 		return
 	}
 	st.mu.Lock()
-	canToggle := st.bookmarksLoaded && !st.bookmarkLoading && !st.bookmarkWriting
+	writing := st.bookmarkWriteInProgress(a.storeEpoch.Load())
+	canToggle := st.bookmarksLoaded && !st.bookmarkLoading && !writing
 	st.mu.Unlock()
 	if !canToggle {
 		return
@@ -2829,26 +2855,54 @@ func (a *app) browserRemoveBookmark(st *browserWindowState, bm model.BrowserBook
 }
 
 func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, success string, mutate func(*store.Store) error) {
+	if a.isShuttingDown() {
+		return
+	}
 	tr := i18n.Translator(a.settings.language)
-	if a.store == nil {
+	db := a.store
+	if db == nil {
 		st.setStatus(tr("本地存储不可用"), true)
 		return
 	}
 	st.mu.Lock()
-	if st.closed || st.bookmarkWriting || st.bookmarkLoading {
+	epoch := a.storeEpoch.Load()
+	if st.closed || st.bookmarkWriteInProgress(epoch) || st.bookmarkLoading || !a.beginStoreWrite() {
 		st.mu.Unlock()
 		return
 	}
+	seq := st.bookmarkLoadSeq
+	st.bookmarkWriteEpoch = epoch
 	st.bookmarkWriting = true
 	st.mu.Unlock()
-	a.runStoreMutation(func(db *store.Store) func() {
-		err := mutate(db)
-		return func() {
-			st.mu.Lock()
-			st.bookmarkWriting = false
-			closed := st.closed
-			st.mu.Unlock()
-			if closed {
+
+	// Restore may have started a new refresh or write before this one finishes.
+	finish := func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if !st.bookmarkWriting || st.bookmarkWriteEpoch != epoch || st.bookmarkLoadSeq != seq {
+			return false
+		}
+		st.bookmarkWriting = false
+		return !st.closed
+	}
+	run := func() {
+		var err error
+		wrote := func() bool {
+			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
+				return false
+			}
+			err = mutate(db)
+			return true
+		}()
+		if !wrote || a.isShuttingDown() || a.storeEpoch.Load() != epoch {
+			finish()
+			return
+		}
+		a.dispatchTo(winScopeBrowser, func() {
+			if !finish() || a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
 			switch {
@@ -2860,8 +2914,13 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 				a.refreshBrowserBookmarks(st)
 				st.setStatus(tr(success), false)
 			}
-		}
-	})
+		})
+	}
+	if a.hasDispatcher() {
+		go run()
+		return
+	}
+	run()
 }
 
 // Sniffed streams → player and configs.
@@ -3490,7 +3549,7 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 	backDisabled := !hasLiveView || !tab.canGoBack
 	forwardDisabled := !hasLiveView || !tab.canGoForward
 	bookmarkCount := len(st.bookmarks)
-	bookmarkBusy := !st.bookmarksLoaded || st.bookmarkLoading || st.bookmarkWriting
+	bookmarkBusy := st.bookmarkWriteInProgress(a.storeEpoch.Load()) || !st.bookmarksLoaded || st.bookmarkLoading
 	tabZoom := browserTabZoomLocked(tab)
 	muted := tab.muted
 	sniffCount := tab.snifferBadgeCount()

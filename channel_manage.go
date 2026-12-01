@@ -2944,21 +2944,39 @@ func (a *app) startupConfigPlaylist(cfg *model.Config) ([]model.Channel, int) {
 // Playback starts from the Player, Quick Play and Scan windows too, so the Channels page, which
 // lists 最近播放, is asked to repaint.
 func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
+	if a.isShuttingDown() {
+		return
+	}
+	db := a.store
+	if db != nil {
+		// History recording must never wait for a restore on the UI thread.
+		if !a.storeRestoreMu.TryRLock() {
+			return
+		}
+		if !a.beginStoreWrite() {
+			a.storeRestoreMu.RUnlock()
+			return
+		}
+		defer func() {
+			a.storeRestoreMu.RUnlock()
+			a.endStoreWrite()
+		}()
+	}
 	cfg := a.findConfigByID(cfgID)
 	ch = source.SnapshotChannelWithSource(ch, cfg)
 	if cfg != nil && cfgID != "" {
 		cfg.LastPlay = ch.Clone()
-		if a.store != nil {
-			_ = a.store.UpdateConfigLastPlay(cfgID, ch)
+		if db != nil {
+			_ = db.UpdateConfigLastPlay(cfgID, ch)
 		}
 	}
 	maxCount := int(a.settings.recentlyMax)
 	if maxCount < 1 {
 		maxCount = 10
 	}
-	if a.store != nil {
-		if err := a.store.RecordRecentlyPlayed(cfgID, ch, maxCount); err == nil {
-			if list, listErr := a.store.ListRecentlyPlayed(maxCount); listErr == nil {
+	if db != nil {
+		if err := db.RecordRecentlyPlayed(cfgID, ch, maxCount); err == nil {
+			if list, listErr := db.ListRecentlyPlayed(maxCount); listErr == nil {
 				a.recentPlayed = list
 				a.invalidateOtherWindows()
 				return
