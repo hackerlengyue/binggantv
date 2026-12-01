@@ -658,19 +658,25 @@ func (a *app) submitQuickPlayNetwork() {
 		return
 	}
 	a.quickPlayError = ""
-	if msg := a.quickPlayRecordInputError(quickPlayRecord{
+	rec := quickPlayRecord{
 		URL:         raw,
 		Headers:     strings.TrimSpace(a.quickPlayHeaders),
 		HTTPProxy:   strings.TrimSpace(a.quickPlayHTTPProxy),
 		SOCKS5Proxy: strings.TrimSpace(a.quickPlaySOCKS5Proxy),
-	}); msg != "" {
+	}
+	if msg := a.quickPlayRecordInputError(rec); msg != "" {
 		a.quickPlayError = msg
 		return
 	}
 	// .m3u / .txt can only be a subscription list: offer the import banner instead of
 	// handing a list to the player.
 	if isSubscriptionListURL(raw) {
-		a.setQuickLinkProbe(modalLinkProbe{kind: source.SniffOutcomePlaylist, url: raw})
+		a.setQuickLinkProbe(modalLinkProbe{
+			kind:        source.SniffOutcomePlaylist,
+			url:         raw,
+			httpProxy:   rec.HTTPProxy,
+			socks5Proxy: rec.SOCKS5Proxy,
+		})
 		return
 	}
 	// An extensionless HTTP(S) address must be classified before playing: it may just as

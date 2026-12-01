@@ -176,6 +176,20 @@ appimage_arch() {
 	esac
 }
 
+# Inspect the source bytes so cross-packaging also checks static helpers.
+check_helper_arch() {
+	local helper="$1" path="$2" header detected
+	header="$(LC_ALL=C od -An -v -tx1 -N 20 < "$path" | tr -d '[:space:]')" ||
+		die "Cannot read $helper ($path) for ARCH=$ARCH"
+	case "${header:0:12}/${header:36:4}" in
+	7f454c460201/3e00) detected=amd64 ;;
+	7f454c460201/b700) detected=arm64 ;;
+	7f454c46*) detected="unsupported ELF (class=${header:8:2}, data=${header:10:2}, machine bytes=${header:36:4})" ;;
+	*) detected="non-ELF" ;;
+	esac
+	[[ "$detected" == "$ARCH" ]] || die "$helper ($path) is $detected; required ARCH=$ARCH (little-endian ELF64)"
+}
+
 resolve_ffmpeg_sources() {
 	local want="${BUNDLE_FFMPEG:-0}"
 	local ff="${FFMPEG_BIN:-}"
@@ -210,6 +224,12 @@ resolve_ffmpeg_sources() {
 		[[ -n "$fp" ]] || die "BUNDLE_FFMPEG=1 but ffprobe was not found; install ffprobe or set FFPROBE_BIN"
 	fi
 
+	if [[ -n "$ff" ]]; then
+		check_helper_arch ffmpeg "$ff"
+	fi
+	if [[ -n "$fp" ]]; then
+		check_helper_arch ffprobe "$fp"
+	fi
 	FFMPEG_SRC="$ff"
 	FFPROBE_SRC="$fp"
 }

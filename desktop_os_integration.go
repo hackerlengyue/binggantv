@@ -461,8 +461,7 @@ func (m *windowManager) seedRuntimeSystemLocale() bool {
 	return i18n.ResolveLanguage(m.app.settings.language) != before
 }
 
-// ensureWindowsURLSchemes registers aptv:// and kankan:// under HKCU on
-// Windows portable/dev launches when not already pointing at this executable.
+// ensureWindowsURLSchemes fills unclaimed schemes for Windows portable/dev launches.
 // In headless unit tests without injected hooks it is a no-op.
 func (m *windowManager) ensureWindowsURLSchemes() {
 	if m == nil || m.app == nil || !urlSchemeAutoRegisterOS() {
@@ -474,11 +473,10 @@ func (m *windowManager) ensureWindowsURLSchemes() {
 		if !mygo.App.IsReady() || !m.app.isLiveUI() {
 			return
 		}
-		isReg = mygo.App.IsURLSchemeRegistered
 		reg = mygo.App.RegisterURLScheme
 	}
 	if isReg == nil {
-		isReg = func(string) bool { return false }
+		isReg = windowsURLSchemeClaimed
 	}
 	if reg == nil {
 		return
