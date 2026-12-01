@@ -120,6 +120,8 @@ final class ApplePlayerView: NSView, Player {
         let playerID: ObjectIdentifier
         let generation: UInt64
         let videoTrackID: Int32?
+        let avAudioTrackID: Int32?
+        let avAudioFormat: CMFormatDescription?
         let videoCodec: String
         let videoBitRate: Int64
         let videoDynamicRange: DynamicRange?
@@ -1136,9 +1138,13 @@ final class ApplePlayerView: NSView, Player {
         }
 
         if readyToPlay {
+            let avAudioTracks = avPlayer?.tracks(mediaType: .audio)
+            let activeAVAudio = avAudioTracks?.first(where: \.isEnabled)
+            let activeAVAudioFormat = activeAVAudio?.formatDescription
             let meta: CachedTrackMetadata
             if let existing = cachedTrackMetadata, existing.playerID == playerID,
-               existing.generation == trackCacheGeneration, existing.videoTrackID == activeVideo?.trackID
+               existing.generation == trackCacheGeneration, existing.videoTrackID == activeVideo?.trackID,
+               existing.avAudioTrackID == activeAVAudio?.trackID, existing.avAudioFormat == activeAVAudioFormat
             {
                 meta = existing
             } else {
@@ -1161,7 +1167,7 @@ final class ApplePlayerView: NSView, Player {
                 var resolvedAudioChannels = 0
                 var resolvedAudioSampleRate = 0
                 var resolvedAudioLayout = ""
-                let rawAudioTracks = player.tracks(mediaType: .audio)
+                let rawAudioTracks = avAudioTracks ?? player.tracks(mediaType: .audio)
                 let builtAudioTracks: [TrackInfo] = rawAudioTracks.map { track in
                     var codec = ""
                     var ch = 0
@@ -1230,6 +1236,8 @@ final class ApplePlayerView: NSView, Player {
                     playerID: playerID,
                     generation: trackCacheGeneration,
                     videoTrackID: activeVideo?.trackID,
+                    avAudioTrackID: activeAVAudio?.trackID,
+                    avAudioFormat: activeAVAudioFormat,
                     videoCodec: resolvedVideoCodec,
                     videoBitRate: resolvedVideoBitRate,
                     videoDynamicRange: resolvedVideoDynamicRange,

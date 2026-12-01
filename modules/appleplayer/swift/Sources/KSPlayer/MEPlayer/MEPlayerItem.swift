@@ -1445,10 +1445,18 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         return frame
     }
 
-    private func pacedVideoFrame(from track: SyncPlayerItemTrack<VideoVTBFrame>) -> VideoVTBFrame? {
+    func pacedVideoFrame(from track: SyncPlayerItemTrack<VideoVTBFrame>) -> VideoVTBFrame? {
         dynamicInfo.audioVideoSyncDiff = 0
         let now = CACurrentMediaTime()
-        let mediaTime = clocks.withLock { $0.videoPlayback.time(at: now) }
+        let headTime = track.outputRenderQueue.peek()?.seconds
+        let mediaTime = clocks.withLock { clocks -> TimeInterval? in
+            guard let mediaTime = clocks.videoPlayback.time(at: now) else { return nil }
+            if let headTime, headTime.isFinite, abs(headTime - mediaTime) > videoClockDiscontinuityThreshold {
+                clocks.videoPlayback.reset(to: headTime, at: now)
+                return headTime
+            }
+            return mediaTime
+        }
         guard let mediaTime else {
             // The first displayed frame anchors the video-only timeline.
             return track.getOutputRender()
@@ -1458,7 +1466,10 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         // Keep the newest one, bounded by the frames queued at the start.
         for _ in 0 ..< max(1, track.frameCount) {
             guard let frame = track.getOutputRender(where: { frame, _ in
-                !frame.seconds.isFinite || frame.seconds <= mediaTime
+                let time = frame.seconds
+                // A backward jump encountered within this batch stays queued
+                // so it can re-anchor the clock at the next render tick.
+                return !time.isFinite || (time <= mediaTime && mediaTime - time <= videoClockDiscontinuityThreshold)
             }) else { break }
             if result != nil {
                 dynamicInfo.droppedVideoFrameCount += 1
@@ -1499,6 +1510,8 @@ private final class DemuxHTTPStatus {
         Thread.current.threadDictionary.removeObject(forKey: Self.key)
     }
 }
+
+private let videoClockDiscontinuityThreshold: TimeInterval = 5
 
 // A host-clock anchor independent of renderer tick frequency and audio offsets.
 struct VideoPlaybackClock {

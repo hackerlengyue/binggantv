@@ -1129,10 +1129,17 @@ func requestTencent(ctx context.Context, config TranslatorConfig, text string) (
 	}
 	if response.Response.Error != nil {
 		code := response.Response.Error.Code
-		if code == "RequestLimitExceeded" || strings.HasPrefix(code, "RequestLimitExceeded.") {
+		message := fmt.Sprintf("Tencent API rejected the request (%q)", code)
+		switch {
+		case code == "RequestLimitExceeded" || strings.HasPrefix(code, "RequestLimitExceeded."):
 			return "", &TranslationRequestError{Code: TransErrRateLimited, Provider: ProviderTencent, Message: "Tencent request limit exceeded"}
+		case code == "AuthFailure" || strings.HasPrefix(code, "AuthFailure."):
+			return "", &TranslationRequestError{Code: TransErrAuthFailed, Provider: ProviderTencent, Message: message}
+		case code == "FailedOperation.NoFreeAmount", code == "FailedOperation.ServiceIsolate",
+			code == "LimitExceeded" || strings.HasPrefix(code, "LimitExceeded."):
+			return "", &TranslationRequestError{Code: TransErrQuotaExceeded, Provider: ProviderTencent, Message: message}
 		}
-		return "", fmt.Errorf("Tencent API rejected the request (%q)", code)
+		return "", errors.New(message)
 	}
 	return response.Response.TargetText, nil
 }

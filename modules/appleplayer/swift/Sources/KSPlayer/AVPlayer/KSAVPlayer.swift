@@ -433,8 +433,21 @@ extension KSAVPlayer {
            let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
            let tracks = AVMediaSelectionAudioTrack.renditions(item: item, group: group) {
             alternateAudioTracks = tracks
-        } else if let index = fallbackAudioTrackIndex(audioTracks.map({ ($0.isPlayable, $0.isEnabled, $0.isEnabledInAsset) })) {
-            audioTracks[index].isEnabled = true
+        } else {
+            let enabledPlayable = audioTracks.indices.filter { audioTracks[$0].isPlayable && audioTracks[$0].isEnabled }
+            let selected: Int?
+            if enabledPlayable.count > 1 {
+                selected = enabledPlayable.first { audioTracks[$0].isEnabledInAsset } ?? enabledPlayable.first
+            } else if enabledPlayable.isEmpty {
+                selected = fallbackAudioTrackIndex(audioTracks.map { ($0.isPlayable, $0.isEnabled, $0.isEnabledInAsset) })
+            } else {
+                selected = nil
+            }
+            if let selected {
+                for index in audioTracks.indices {
+                    audioTracks[index].isEnabled = index == selected
+                }
+            }
         }
     }
 
@@ -754,7 +767,19 @@ final class AVMediaSelectionAudioTrack: MediaPlayerTrack {
     let trackID: Int32
     let name: String
     let languageCode: String?
-    let formatDescription: CMFormatDescription? = nil
+    @MainActor
+    var formatDescription: CMFormatDescription? {
+        guard isEnabled, let item else { return nil }
+        // AVFoundation presents the current HLS rendition through the enabled
+        // item track. Read it on demand because switching can replace the track.
+        for track in item.tracks where track.isEnabled {
+            if let assetTrack = track.assetTrack, assetTrack.mediaType == .audio,
+               let format = assetTrack.formatDescriptions.first {
+                return (format as! CMFormatDescription)
+            }
+        }
+        return nil
+    }
     let mediaType: AVFoundation.AVMediaType = .audio
     var nominalFrameRate: Float = 0
     let naturalSize = CGSize.zero

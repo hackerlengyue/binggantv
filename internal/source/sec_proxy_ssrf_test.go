@@ -103,6 +103,87 @@ func TestSecMediaProxyGatewayErrorsAreGeneric(t *testing.T) {
 	}
 }
 
+func TestSameOriginProxyStreamsPlaylistRedirectToMedia(t *testing.T) {
+	packet := make([]byte, 188)
+	packet[0] = 0x47
+	stream := bytes.Repeat(packet, (8<<20)/len(packet)+1)
+	mp4 := make([]byte, (8<<20)+1)
+	copy(mp4, "\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom")
+	for _, tc := range []struct {
+		name, contentType, wantType string
+		body                        []byte
+	}{
+		{"typed TS", "video/mp2t", "video/mp2t", stream},
+		{"untyped TS", "application/octet-stream", "video/mp2t", stream},
+		{"mislabeled TS", "application/vnd.apple.mpegurl", "video/mp2t", stream},
+		{"mislabeled MP4", "application/vnd.apple.mpegurl", "", mp4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/entry.m3u8" {
+					http.Redirect(w, r, "/live", http.StatusFound)
+					return
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = w.Write(tc.body)
+			}))
+			defer upstream.Close()
+			local, stop, err := StartSameOriginHTTPProxyWithOptions(t.Context(), upstream.URL+"/entry.m3u8", SameOriginProxyOptions{DisableSystemProxy: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			resp, err := upstream.Client().Do(secProxyRequest(t, local))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || !bytes.Equal(body, tc.body) {
+				t.Fatalf("media response = HTTP %d, %d bytes, %v, want HTTP 200 and %d original bytes", resp.StatusCode, len(body), err, len(tc.body))
+			}
+			if got := resp.Header.Get("Content-Type"); tc.wantType != "" && got != tc.wantType {
+				t.Fatalf("media Content-Type = %q, want %q", got, tc.wantType)
+			}
+		})
+	}
+}
+
+func TestSameOriginProxyAbortsTruncatedChunkedMedia(t *testing.T) {
+	payload := strings.Repeat("segment", 100)
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{{"complete", false}, {"truncated", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "video/mp2t")
+				_, _ = io.WriteString(w, payload)
+				w.(http.Flusher).Flush()
+				if tc.truncated {
+					panic(http.ErrAbortHandler)
+				}
+			}))
+			defer upstream.Close()
+			local, stop, err := StartSameOriginHTTPProxyWithOptions(t.Context(), upstream.URL+"/live.ts", SameOriginProxyOptions{DisableSystemProxy: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			resp, err := upstream.Client().Do(secProxyRequest(t, local))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || resp.ContentLength != -1 || string(body) != payload ||
+				(tc.truncated && !errors.Is(err, io.ErrUnexpectedEOF)) || (!tc.truncated && err != nil) {
+				t.Fatalf("response = HTTP %d, length %d, %d bytes, %v", resp.StatusCode, resp.ContentLength, len(body), err)
+			}
+		})
+	}
+}
+
 func TestSecApplyHeadersValidatesAndCanonicalizes(t *testing.T) {
 	req := secProxyRequest(t, "https://media.example.test/stream")
 	headers := map[string]string{

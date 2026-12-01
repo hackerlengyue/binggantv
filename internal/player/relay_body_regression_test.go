@@ -202,14 +202,16 @@ func TestRelayConditionalMediaRange(t *testing.T) {
 }
 
 func TestRelayHEADMatchesDecodedGET(t *testing.T) {
-	for _, tc := range []struct{ file, contentType, payload string }{
-		{"live.m3u8", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:1,\npart.ts\n"},
-		{"part.ts", "video/mp2t", "raw media payload"},
+	for _, tc := range []struct{ file, contentType, payload, encoding string }{
+		{"live.m3u8", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:1,\npart.ts\n", "GZip"},
+		{"part.ts", "video/mp2t", "raw media payload", "GZip"},
+		{"live.m3u8", "application/vnd.apple.mpegurl", "#EXTM3U\n#EXTINF:1,\npart.ts\n", "X-GZip"},
+		{"part.ts", "video/mp2t", "raw media payload", "X-GZip"},
 	} {
-		t.Run(tc.file, func(t *testing.T) {
+		t.Run(tc.encoding+"/"+tc.file, func(t *testing.T) {
 			wire := testmedia.GzipPayload(t, []byte(tc.payload), 0, "")
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Encoding", "GZip")
+				w.Header().Set("Content-Encoding", tc.encoding)
 				w.Header().Set("Content-Type", tc.contentType)
 				w.Header().Set("Content-Length", fmt.Sprint(len(wire)))
 				if r.Method == http.MethodGet {
@@ -227,12 +229,15 @@ func TestRelayHEADMatchesDecodedGET(t *testing.T) {
 			if get.Uncompressed || get.Header.Get("Content-Encoding") != "" || len(body) == 0 {
 				t.Fatalf("GET returned encoded media: headers %v, bytes %d", get.Header, len(body))
 			}
+			if tc.file == "part.ts" && string(body) != tc.payload {
+				t.Fatalf("decoded GET = %q, want %q", body, tc.payload)
+			}
 			head, err := origin.Client().Head(session.LocalURL)
 			if err != nil {
 				t.Fatal(err)
 			}
 			head.Body.Close()
-			if head.Header.Get("Content-Encoding") != "" || head.ContentLength != -1 || head.Header.Get("Content-Type") != get.Header.Get("Content-Type") {
+			if head.StatusCode != get.StatusCode || head.Header.Get("Content-Encoding") != "" || head.ContentLength != -1 || head.Header.Get("Content-Type") != get.Header.Get("Content-Type") {
 				t.Fatalf("HEAD describes the compressed upstream: %v", head.Header)
 			}
 		})

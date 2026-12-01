@@ -15,7 +15,8 @@ import (
 
 const hlsSignature = "#EXTM3U"
 
-func hasGzipEncoding(resp *http.Response) bool {
+// HasGzipEncoding reports whether the response uses a single gzip or x-gzip content coding.
+func HasGzipEncoding(resp *http.Response) bool {
 	values := resp.Header.Values("Content-Encoding")
 	if len(values) != 1 {
 		return false
@@ -70,7 +71,7 @@ func releaseGzipReader(reader *pooledGzipReader) {
 // DecodeGzipResponse handles explicit Accept-Encoding, which bypasses net/http's
 // automatic decompression. On failure the caller still owns the original body.
 func DecodeGzipResponse(resp *http.Response) error {
-	if !hasGzipEncoding(resp) {
+	if !HasGzipEncoding(resp) {
 		return nil
 	}
 	reader, err := acquireGzipReader(resp.Body)
@@ -139,7 +140,7 @@ func isInitialPartialResponse(resp *http.Response) bool {
 // InspectPartialGzipHLS checks a compressed range starting at byte zero for
 // a playlist. Sampled wire bytes remain available for partial passthrough.
 func InspectPartialGzipHLS(resp *http.Response) PartialGzipHLSState {
-	if !isInitialPartialResponse(resp) || !hasGzipEncoding(resp) {
+	if !isInitialPartialResponse(resp) || !HasGzipEncoding(resp) {
 		return PartialGzipNotHLS
 	}
 	const maxCompressedSample = 128 << 10

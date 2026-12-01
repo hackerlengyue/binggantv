@@ -2218,7 +2218,7 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 	}
 	if playlist == nil && !knownHLS {
 		if resp != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) &&
-			(probeMediaType(resp) == "video/mp2t" || probeHasMPEGTransportStream(sample.body)) {
+			(probeMediaType(resp) == "video/mp2t" || source.HasMPEGTransportStreamPrefix(sample.body)) {
 			probe.isRawTS, probe.needsFFmpeg = true, true
 			probe.hevcHint = hasHEVCResponseHint(resp)
 			probe.knownLength = sample.knownLength || headHasLength
@@ -2390,21 +2390,6 @@ func hasHEVCCodec(codecs string) bool {
 func playlistHasMap(playlist []byte) bool {
 	for line := range bytes.Lines(playlist) {
 		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("#EXT-X-MAP:")) {
-			return true
-		}
-	}
-	return false
-}
-
-func probeHasMPEGTransportStream(prefix []byte) bool {
-	for _, size := range [...]int{188, 192, 204} {
-		// M2TS packets start with a four-byte timestamp before the sync byte.
-		offset := 0
-		if size == 192 {
-			offset = 4
-		}
-		if len(prefix) > offset+size && prefix[offset] == 0x47 && prefix[offset+size] == 0x47 &&
-			(len(prefix) <= offset+2*size || prefix[offset+2*size] == 0x47) {
 			return true
 		}
 	}
@@ -3688,7 +3673,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
 			if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
 				isPlaylist = true
-			} else if probeHasMPEGTransportStream(sniffed) {
+			} else if source.HasMPEGTransportStreamPrefix(sniffed) {
 				isPlaylist, sniffedTS = false, true
 			} else if redirected && resp.StatusCode == http.StatusOK && !bytes.HasPrefix([]byte("#EXTM3U"), trimmed) {
 				// A redirect may advertise the entry's MIME type even when its
@@ -3726,8 +3711,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		setProxyResponseHeaders(w.Header(), resp, leaf)
 		// A full GET decodes a single gzip coding before copying or rewriting
 		// the body. Its decoded length is unavailable from upstream HEAD.
-		encodings := resp.Header.Values("Content-Encoding")
-		if resp.StatusCode == http.StatusOK && len(encodings) == 1 && strings.EqualFold(strings.TrimSpace(encodings[0]), "gzip") {
+		if resp.StatusCode == http.StatusOK && netx.HasGzipEncoding(resp) {
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Content-Length")
 		}

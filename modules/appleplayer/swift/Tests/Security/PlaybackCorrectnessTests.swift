@@ -136,6 +136,27 @@ struct PlaybackCorrectnessTests {
         #expect(tracks.filter(\.isEnabled).map(\.trackID) == [english.trackID])
     }
 
+    @Test func avPlayerKeepsOnlyOneEnabledUngroupedMP4AudioTrack() async throws {
+        // Both audio track headers mark the track enabled and use alternate_group 0.
+        let url = fixture("ungrouped-audio.mp4")
+        let asset = AVURLAsset(url: url)
+        let assetTracks = try await asset.loadTracks(withMediaType: .audio)
+        try #require(assetTracks.count == 2)
+        for track in assetTracks {
+            let enabled = try await track.load(.isEnabled)
+            try #require(enabled)
+        }
+
+        let engine = KSAVPlayer(url: url, options: KSOptions())
+        defer { engine.shutdown() }
+        engine.prepareToPlay()
+        try await eventually { engine.isReadyToPlay }
+        let tracks = engine.tracks(mediaType: .audio)
+        try #require(tracks.count == 2)
+        let result = tracks.filter(\.isEnabled)
+        #expect(result.map(\.trackID) == [tracks[0].trackID])
+    }
+
     @Test func avPlayerListsAndSelectsHLSAudibleRenditions() async throws {
         let muxed = try Data(contentsOf: fixture("muxed.ts"))
         let german = try Data(contentsOf: fixture("german.ts"))
@@ -170,10 +191,19 @@ struct PlaybackCorrectnessTests {
         let tracks = engine.tracks(mediaType: .audio)
         #expect(Set(tracks.compactMap(\.languageCode)) == ["en", "de"])
         #expect(Set(tracks.map(\.trackID)).count == 2)
-        let selected = try #require(tracks.first(where: { $0.isEnabled }))
-        let other = try #require(tracks.first(where: { !$0.isEnabled }))
-        engine.select(track: other)
-        try await eventually { other.isEnabled && !selected.isEnabled }
+        let english = try #require(tracks.first { $0.languageCode == "en" })
+        let germanTrack = try #require(tracks.first { $0.languageCode == "de" })
+        engine.select(track: english)
+        engine.play()
+        try await eventually { english.isEnabled && english.audioStreamBasicDescription?.mSampleRate == 16_000 }
+        #expect(english.audioStreamBasicDescription?.mChannelsPerFrame == 1)
+
+        engine.select(track: germanTrack)
+        try await eventually { germanTrack.isEnabled && !english.isEnabled }
+        try await eventually { germanTrack.audioStreamBasicDescription?.mSampleRate == 48_000 }
+        #expect(germanTrack.mediaSubType == .mpeg4AAC)
+        #expect(germanTrack.audioStreamBasicDescription?.mChannelsPerFrame == 2)
+        #expect(english.audioStreamBasicDescription == nil)
     }
 
     @Test(arguments: [false, true], [401, 403, 404, 410])
@@ -209,6 +239,30 @@ struct PlaybackCorrectnessTests {
         #expect(clock.time(at: 11) == 10 + rate * 2)
         clock.setRate(1.0, at: 11)
         #expect(clock.time(at: 12) == 11 + rate * 2)
+    }
+
+    @Test(arguments: [false, true])
+    func videoOnlyPacingReanchorsAcrossPTSDiscontinuity(backwards: Bool) {
+        let options = KSOptions()
+        let item = MEPlayerItem(url: fixture("silent.mp4"), options: options)
+        defer { item.shutdown() }
+        let track = SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: 4, options: options)
+        let start: Double = backwards ? 3_600 : 0
+        let next: Int64 = backwards ? 0 : 30
+        item.setVideo(time: CMTime(seconds: start), position: 0)
+
+        let first = VideoVTBFrame(fps: 2, isDovi: false)
+        first.timebase = Timebase(num: 1, den: 2)
+        first.timestamp = next * 2
+        let later = VideoVTBFrame(fps: 2, isDovi: false)
+        later.timebase = first.timebase
+        later.timestamp = first.timestamp + 1
+        track.outputRenderQueue.push(first)
+        track.outputRenderQueue.push(later)
+
+        #expect(item.pacedVideoFrame(from: track) === first)
+        #expect(item.pacedVideoFrame(from: track) == nil)
+        #expect(track.outputRenderQueue.peek() === later)
     }
 
     @Test func silentVideoIgnoresAudioDelayAndReportsSoftwareDecode() async throws {

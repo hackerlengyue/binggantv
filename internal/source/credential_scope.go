@@ -259,19 +259,20 @@ func getProxyCopyBuf() *[]byte {
 	return buf
 }
 
-// hlsFlushWriter forwards each write and flushes it immediately, preserving live-stream
-// latency while letting io.CopyBuffer drive the transfer.
-type hlsFlushWriter struct {
-	w       io.Writer
-	flusher http.Flusher
-}
-
-func (fw hlsFlushWriter) Write(p []byte) (int, error) {
-	n, err := fw.w.Write(p)
-	if n > 0 && fw.flusher != nil {
-		fw.flusher.Flush()
+// HasMPEGTransportStreamPrefix checks for recurring sync bytes in common TS packet layouts.
+func HasMPEGTransportStreamPrefix(prefix []byte) bool {
+	for _, size := range [...]int{188, 192, 204} {
+		// M2TS packets start with a four-byte timestamp before the sync byte.
+		offset := 0
+		if size == 192 {
+			offset = 4
+		}
+		if len(prefix) > offset+size && prefix[offset] == 0x47 && prefix[offset+size] == 0x47 &&
+			(len(prefix) <= offset+2*size || prefix[offset+2*size] == 0x47) {
+			return true
+		}
 	}
-	return n, err
+	return false
 }
 
 func canSniffPlaylist(statusCode int, contentRange string) bool {
@@ -1089,8 +1090,11 @@ func startSameOriginHTTPProxy(
 		}()
 
 		ct := resp.Header.Get("Content-Type")
-		isPlaylist := knownPlaylist || isKnownPlaylistPath(resp.Request.URL.Path) ||
-			strings.Contains(strings.ToLower(ct), "mpegurl")
+		mediaType := netx.HTTPMediaType(ct)
+		typedMedia := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/")
+		redirected := resp.Request.Response != nil
+		finalPlaylist := isKnownPlaylistPath(resp.Request.URL.Path)
+		isPlaylist := strings.Contains(mediaType, "mpegurl") || (!typedMedia && finalPlaylist)
 		playlistRetried := false
 		if !isPlaylist {
 			switch netx.InspectPartialGzipHLS(resp) {
@@ -1112,7 +1116,8 @@ func startSameOriginHTTPProxy(
 
 		var sniffed []byte
 		var sniffEOF bool
-		if !isPlaylist && resp.Header.Get("Content-Encoding") == "" && canSniffPlaylist(resp.StatusCode, resp.Header.Get("Content-Range")) {
+		var sniffedTS bool
+		if !playlistRetried && resp.Header.Get("Content-Encoding") == "" && canSniffPlaylist(resp.StatusCode, resp.Header.Get("Content-Range")) {
 			head := make([]byte, 512)
 			n, sErr := readInitialPrefix(resp.Body, head, 16)
 			if n > 0 {
@@ -1120,6 +1125,11 @@ func startSameOriginHTTPProxy(
 				trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
 				if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
 					isPlaylist = true
+				} else if HasMPEGTransportStreamPrefix(sniffed) {
+					isPlaylist, sniffedTS = false, true
+				} else if redirected && resp.StatusCode == http.StatusOK && !bytes.HasPrefix([]byte("#EXTM3U"), trimmed) {
+					// A redirected response can carry the entry playlist's MIME type.
+					isPlaylist = false
 				}
 			}
 			if sErr == io.EOF {
@@ -1152,8 +1162,9 @@ func startSameOriginHTTPProxy(
 			}
 		}
 
-		if isPlaylist && resp.StatusCode == http.StatusOK &&
-			(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || (playlistRetried && resp.Header.Get("Content-Encoding") != "")) {
+		badPlaylistType := (isPlaylist || knownPlaylist || finalPlaylist) &&
+			(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || netx.LooksLikeHTML(sniffed))
+		if resp.StatusCode == http.StatusOK && (badPlaylistType || (playlistRetried && resp.Header.Get("Content-Encoding") != "")) {
 			http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 			return
 		}
@@ -1214,6 +1225,9 @@ func startSameOriginHTTPProxy(
 				w.Header().Set(h, v)
 			}
 		}
+		if sniffedTS {
+			w.Header().Set("Content-Type", "video/mp2t")
+		}
 		for _, encoding := range resp.Header.Values("Content-Encoding") {
 			w.Header().Add("Content-Encoding", encoding)
 		}
@@ -1232,7 +1246,24 @@ func startSameOriginHTTPProxy(
 		}
 		buf := getProxyCopyBuf()
 		defer proxyCopyBufPool.Put(buf)
-		_, _ = io.CopyBuffer(hlsFlushWriter{w: w, flusher: flusher}, resp.Body, *buf)
+		for {
+			n, readErr := resp.Body.Read(*buf)
+			if n > 0 {
+				if _, writeErr := w.Write((*buf)[:n]); writeErr != nil {
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if readErr == io.EOF {
+				return
+			}
+			if readErr != nil {
+				// Headers are committed. A clean chunked terminator would hide the upstream failure.
+				panic(http.ErrAbortHandler)
+			}
+		}
 	})
 
 	srv := &http.Server{

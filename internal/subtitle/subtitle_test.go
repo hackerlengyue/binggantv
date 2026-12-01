@@ -1074,3 +1074,38 @@ func TestProviderQuotaRepliesStartCooldown(t *testing.T) {
 		})
 	}
 }
+
+func TestTencentJSONErrorsStartCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		apiCode string
+		code    TranslationErrorCode
+	}{
+		{"AuthFailure", TransErrAuthFailed},
+		{"AuthFailure.SignatureFailure", TransErrAuthFailed},
+		{"FailedOperation.NoFreeAmount", TransErrQuotaExceeded},
+		{"FailedOperation.ServiceIsolate", TransErrQuotaExceeded},
+		{"LimitExceeded", TransErrQuotaExceeded},
+		{"LimitExceeded.TextLimit", TransErrQuotaExceeded},
+	} {
+		t.Run(tc.apiCode, func(t *testing.T) {
+			var requests atomic.Int32
+			server := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				fmt.Fprintf(w, `{"Response":{"Error":{"Code":%q}}}`, tc.apiCode)
+			})
+			tr := NewTranslator(TranslatorConfig{
+				Provider: ProviderTencent, SourceLang: "en", TencentSecretID: "test-id",
+				TencentSecretKey: "fixture-key", EndpointOverride: server.URL,
+			})
+			_, err := tr.Translate(t.Context(), "first line", nil, MediaContext{})
+			var requestErr *TranslationRequestError
+			if !errors.As(err, &requestErr) || requestErr.Code != tc.code || requestErr.Provider != ProviderTencent {
+				t.Errorf("provider error = %v, want Tencent code %v", err, tc.code)
+			}
+			if _, err := tr.Translate(t.Context(), "second line", nil, MediaContext{}); !errors.Is(err, ErrTranslationRecentlyFailed) {
+				t.Errorf("provider did not cool down: %v", err)
+			}
+			equal(t, "provider requests", requests.Load(), int32(1))
+		})
+	}
+}

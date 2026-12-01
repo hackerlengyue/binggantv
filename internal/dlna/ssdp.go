@@ -44,6 +44,10 @@ const (
 	connectionManagerType = "urn:schemas-upnp-org:service:ConnectionManager:1"
 	mediaRendererType     = "urn:schemas-upnp-org:device:MediaRenderer:1"
 	maxXMLSize            = 1 << 20
+
+	maxDescriptionDepth     = 8
+	maxDescriptionRenderers = 32
+	maxDiscoveredDevices    = 128
 )
 
 type Device struct {
@@ -454,12 +458,45 @@ func (c *DeviceCache) Len() int {
 }
 
 type deviceDescription struct {
-	FriendlyName string              `xml:"friendlyName"`
-	UDN          string              `xml:"UDN"`
-	Manufacturer string              `xml:"manufacturer"`
-	ModelName    string              `xml:"modelName"`
-	Services     []deviceService     `xml:"serviceList>service"`
-	Devices      []deviceDescription `xml:"deviceList>device"`
+	FriendlyName string                `xml:"friendlyName"`
+	UDN          string                `xml:"UDN"`
+	Manufacturer string                `xml:"manufacturer"`
+	ModelName    string                `xml:"modelName"`
+	Services     []deviceService       `xml:"serviceList>service"`
+	Children     deviceDescriptionList `xml:"deviceList"`
+}
+
+type deviceDescriptionList struct {
+	depth   int
+	devices []deviceDescription
+}
+
+func (l *deviceDescriptionList) UnmarshalXML(decoder *xml.Decoder, _ xml.StartElement) error {
+	if l.depth >= maxDescriptionDepth {
+		return decoder.Skip()
+	}
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			if token.Name.Local != "device" {
+				if err := decoder.Skip(); err != nil {
+					return err
+				}
+				continue
+			}
+			child := deviceDescription{Children: deviceDescriptionList{depth: l.depth + 1}}
+			if err := decoder.DecodeElement(&child, &token); err != nil {
+				return err
+			}
+			l.devices = append(l.devices, child)
+		case xml.EndElement:
+			return nil
+		}
+	}
 }
 
 type deviceService struct {
@@ -485,6 +522,7 @@ func parseDeviceDescriptions(location string, xmlBody []byte, allowed func(*url.
 		URLBase string            `xml:"URLBase"`
 		Device  deviceDescription `xml:"device"`
 	}
+	root.Device.Children.depth = 1 // Child devices start one level below the root.
 	if err := xml.Unmarshal(xmlBody, &root); err != nil {
 		return nil, fmt.Errorf("decode UPnP description: %w", err)
 	}
@@ -544,7 +582,10 @@ func (d deviceDescription) appendRenderers(devices []Device, base *url.URL, base
 	if device.ID != "" && (device.AVTransportURL != "" || device.OpenHomePlaylistControlURL != "") {
 		devices = append(devices, device)
 	}
-	for _, child := range d.Devices {
+	for _, child := range d.Children.devices {
+		if len(devices) == maxDescriptionRenderers {
+			break
+		}
 		devices = child.appendRenderers(devices, base, baseIsPrefix, allowed)
 	}
 	return devices
@@ -721,12 +762,7 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 				foundDevices, err := fetchDiscoveredDescriptions(scan, client, candidate.location, candidate.peer, allowLoopback)
 				if err == nil {
 					resultsMu.Lock()
-					for _, device := range foundDevices {
-						existing, found := byID[device.ID]
-						if !found || device.Location < existing.Location {
-							byID[device.ID] = device
-						}
-					}
+					mergeDiscoveredDevices(byID, foundDevices)
 					resultsMu.Unlock()
 				}
 			}
@@ -791,6 +827,17 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 		return strings.Compare(a.ID, b.ID)
 	})
 	return devices, ctx.Err()
+}
+
+// mergeDiscoveredDevices admits new IDs up to the scan budget while still
+// letting an earlier location replace a duplicate that was already accepted.
+func mergeDiscoveredDevices(byID map[string]Device, devices []Device) {
+	for _, device := range devices {
+		existing, found := byID[device.ID]
+		if (found && device.Location < existing.Location) || (!found && len(byID) < maxDiscoveredDevices) {
+			byID[device.ID] = device
+		}
+	}
 }
 
 // maxDiscoveryLocations bounds how many distinct description URLs one scan

@@ -60,6 +60,64 @@ func TestParseDeviceDescription(t *testing.T) {
 	}
 }
 
+func TestParseDeviceDescriptionTruncatesRenderers(t *testing.T) {
+	const location = "http://192.0.2.10/description.xml"
+	rendererFields := func(id string) string {
+		return fmt.Sprintf("<UDN>uuid:%s</UDN><serviceList><service><serviceType>%s</serviceType><controlURL>/control</controlURL></service></serviceList>", id, avTransportType)
+	}
+	t.Run("depth", func(t *testing.T) {
+		const extraDepth = 6000
+		body := "<root><device>" + strings.Repeat("<deviceList><device>", 7) +
+			rendererFields("depth-7") + "<deviceList><device>" + rendererFields("depth-8") +
+			strings.Repeat("<deviceList><device>", extraDepth-1) +
+			rendererFields("too-deep") + strings.Repeat("</device></deviceList>", 7+extraDepth) + "</device></root>"
+		devices, err := parseDeviceDescriptions(location, []byte(body), nil)
+		if err != nil || len(devices) != 1 || devices[0].ID != "uuid:depth-7" {
+			t.Fatalf("renderers at depth limit = %+v, %v", devices, err)
+		}
+	})
+	t.Run("count", func(t *testing.T) {
+		var body strings.Builder
+		body.WriteString("<root><device><deviceList>")
+		for i := range 40 {
+			body.WriteString("<device>" + rendererFields(fmt.Sprint(i)) + "</device>")
+		}
+		body.WriteString("</deviceList></device></root>")
+		devices, err := parseDeviceDescriptions(location, []byte(body.String()), nil)
+		if err != nil || len(devices) != 32 {
+			t.Fatalf("renderer count = %d, %v, want 32", len(devices), err)
+		}
+		for i, device := range devices {
+			if want := fmt.Sprintf("uuid:%d", i); device.ID != want {
+				t.Fatalf("renderer %d = %q, want %q", i, device.ID, want)
+			}
+		}
+	})
+}
+
+func TestDiscoveryCapsUniqueDevicesAndUpdatesDuplicates(t *testing.T) {
+	devices := make([]Device, 136)
+	for i := range devices {
+		devices[i] = Device{ID: fmt.Sprintf("uuid:%d", i), Location: "http://192.0.2.10/z"}
+	}
+	byID := make(map[string]Device)
+	mergeDiscoveredDevices(byID, devices)
+	if len(byID) != 128 {
+		t.Fatalf("discovered %d devices, want 128", len(byID))
+	}
+	for i, device := range devices {
+		if _, found := byID[device.ID]; found != (i < 128) {
+			t.Fatalf("presence of device %q = %t", device.ID, found)
+		}
+	}
+	preferred := devices[0]
+	preferred.Location = "http://192.0.2.10/a"
+	mergeDiscoveredDevices(byID, []Device{preferred, devices[0]})
+	if got := byID[preferred.ID].Location; got != preferred.Location {
+		t.Fatalf("deduplicated location = %q, want %q", got, preferred.Location)
+	}
+}
+
 func TestBuildDIDLLite(t *testing.T) {
 	title := `News & <Sports> "live" '频道'`
 	const wantHTTP = "http-get:*:video/*:DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
