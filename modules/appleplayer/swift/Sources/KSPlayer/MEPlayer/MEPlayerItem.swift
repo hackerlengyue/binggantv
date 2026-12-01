@@ -764,16 +764,7 @@ extension MEPlayerItem {
         let isOpened = (state == .opened)
         condition.unlock()
         if isOpened {
-            if options.startPlayTime > 0 {
-                let timestamp = startTime + CMTime(seconds: options.startPlayTime)
-                let flags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
-                let seekStartTime = CACurrentMediaTime()
-                let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
-                if result >= 0 {
-                    updateClocks(videoTime: timestamp, audioTime: timestamp)
-                }
-                KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
-            }
+            seekToInitialPlaybackTime()
             condition.lock()
             let becameReading = (state == .opened)
             if becameReading {
@@ -882,6 +873,27 @@ extension MEPlayerItem {
                 }
             }
         }
+    }
+
+    private func seekToInitialPlaybackTime() {
+        let startPlayTime = options.startPlayTime
+        guard startPlayTime.isFinite, startPlayTime > 0 else { return }
+        let timestamp = startTime + CMTime(seconds: startPlayTime)
+        guard timestamp.seconds.isFinite else { return }
+
+        let byteSeek: (position: Int64, bitRate: Int64)? = seekByBytes
+            ? (formatCtx?.pointee.pb.map(avio_tell) ?? 0, formatCtx?.pointee.bit_rate ?? 0)
+            : nil
+        let (seekMin, target, seekMax) = demuxSeekParameters(
+            to: startPlayTime, start: startTime.seconds, clock: startTime.seconds, byteSeek: byteSeek
+        )
+        let seekFlags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
+        let seekStartTime = CACurrentMediaTime()
+        let result = avformat_seek_file(formatCtx, -1, seekMin, target, seekMax, seekFlags)
+        if result >= 0 {
+            updateClocks(videoTime: timestamp, audioTime: timestamp)
+        }
+        KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
     }
 
     private func reading(httpStatus: DemuxHTTPStatus) -> Int32 {
@@ -1326,22 +1338,26 @@ extension MEPlayerItem: CodecCapacityDelegate {
     }
 
     private func handleCodecDidFinished() {
-        let allSatisfy = videoAudioTracks.allSatisfy(\.isDrained)
-        if allSatisfy {
-            delegate?.sourceDidFinished(self)
-            timer.fireDate = Date.distantFuture
-            if options.isLoopPlay {
-                setAudioStalled(audioTrack == nil)
-                clocks.withLock { $0.videoPlayback.reset() }
-                audioTrack?.isLoopModel = false
-                videoTrack?.isLoopModel = false
-                condition.lock()
-                let isFinished = (state == .finished)
-                condition.unlock()
-                if isFinished {
-                    seek(time: 0) { _ in }
-                }
-            }
+        guard videoAudioTracks.allSatisfy(\.isDrained) else { return }
+        delegate?.sourceDidFinished(self)
+        guard options.isLoopPlay else {
+            timer.fireDate = .distantFuture
+            return
+        }
+
+        setAudioStalled(audioTrack == nil)
+        clocks.withLock { $0.videoPlayback.reset() }
+        tracksSnapshot().forEach { $0.isLoopModel = false }
+        let sourceState = condition.withLock { state }
+        switch sourceState {
+        case .finished:
+            timer.fireDate = .distantFuture
+            seek(time: 0) { _ in }
+        case .reading, .paused:
+            resume()
+            timer.fireDate = .distantPast
+        default:
+            break
         }
     }
 
