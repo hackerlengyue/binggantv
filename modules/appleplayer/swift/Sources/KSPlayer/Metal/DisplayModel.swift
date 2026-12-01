@@ -59,6 +59,8 @@ private class PlaneDisplayModel {
     private lazy var p010LE = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", bitDepth: 10)
     private lazy var p010LEHighDepth = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", bitDepth: 16)
     private lazy var bgra = MetalRender.makePipelineState(fragmentFunction: "displayTexture")
+    private lazy var bgra10 = MetalRender.makePipelineState(fragmentFunction: "displayTexture", bitDepth: 10)
+    private lazy var bgra16 = MetalRender.makePipelineState(fragmentFunction: "displayTexture", bitDepth: 16)
     let indexCount: Int
     let indexType = MTLIndexType.uint16
     let primitiveType = MTLPrimitiveType.triangleStrip
@@ -114,6 +116,10 @@ private class PlaneDisplayModel {
             return p010LE
         case (2, _):
             return nv12
+        case (_, 11...):
+            return bgra16
+        case (_, 9 ... 10):
+            return bgra10
         default:
             return bgra
         }
@@ -129,6 +135,8 @@ private class SphereDisplayModel {
     private lazy var p010LE = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", isSphere: true, bitDepth: 10)
     private lazy var p010LEHighDepth = MetalRender.makePipelineState(fragmentFunction: "displayNV12Texture", isSphere: true, bitDepth: 16)
     private lazy var bgra = MetalRender.makePipelineState(fragmentFunction: "displayTexture", isSphere: true)
+    private lazy var bgra10 = MetalRender.makePipelineState(fragmentFunction: "displayTexture", isSphere: true, bitDepth: 10)
+    private lazy var bgra16 = MetalRender.makePipelineState(fragmentFunction: "displayTexture", isSphere: true, bitDepth: 16)
     private var fingerRotationX = Float(0)
     private var fingerRotationY = Float(0)
     fileprivate var modelViewMatrix = matrix_identity_float4x4
@@ -243,6 +251,10 @@ private class SphereDisplayModel {
             return p010LE
         case (2, _):
             return nv12
+        case (_, 11...):
+            return bgra16
+        case (_, 9 ... 10):
+            return bgra10
         default:
             return bgra
         }

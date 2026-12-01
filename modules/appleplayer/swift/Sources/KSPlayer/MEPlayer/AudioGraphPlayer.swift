@@ -140,7 +140,9 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         self.audioUnitForDynamicsProcessor = audioUnitForDynamicsProcessor!
         AUGraphNodeInfo(graph, nodeForMixer, &descriptionForMixer, &audioUnitForMixer)
         AUGraphNodeInfo(graph, nodeForOutput, &descriptionForOutput, &audioUnitForOutput)
-        addRenderNotify(audioUnit: audioUnitForOutput)
+        if let audioUnitForOutput {
+            addRenderNotify(audioUnit: audioUnitForOutput)
+        }
         var value = UInt32(1)
         AudioUnitSetProperty(audioUnitForTimePitch,
                              kAudioOutputUnitProperty_EnableIO,
@@ -167,7 +169,7 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         sampleSize = audioFormat.sampleSize
         var audioStreamBasicDescription = audioFormat.formatDescription.audioStreamBasicDescription
         let audioStreamBasicDescriptionSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        let channelLayout = audioFormat.channelLayout?.layout
+        let channelLayout = audioFormat.channelLayout
         for unit in [audioUnitForTimePitch, audioUnitForDynamicsProcessor, audioUnitForMixer, audioUnitForOutput] {
             guard let unit else { continue }
             AudioUnitSetProperty(unit,
@@ -175,22 +177,26 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
                                  kAudioUnitScope_Input, 0,
                                  &audioStreamBasicDescription,
                                  audioStreamBasicDescriptionSize)
-            AudioUnitSetProperty(unit,
-                                 kAudioUnitProperty_AudioChannelLayout,
-                                 kAudioUnitScope_Input, 0,
-                                 channelLayout,
-                                 UInt32(MemoryLayout<AudioChannelLayout>.size))
+            if let channelLayout {
+                AudioUnitSetProperty(unit,
+                                     kAudioUnitProperty_AudioChannelLayout,
+                                     kAudioUnitScope_Input, 0,
+                                     channelLayout.layout,
+                                     UInt32(MemoryLayout<AudioChannelLayout>.size))
+            }
             if unit != audioUnitForOutput {
                 AudioUnitSetProperty(unit,
                                      kAudioUnitProperty_StreamFormat,
                                      kAudioUnitScope_Output, 0,
                                      &audioStreamBasicDescription,
                                      audioStreamBasicDescriptionSize)
-                AudioUnitSetProperty(unit,
-                                     kAudioUnitProperty_AudioChannelLayout,
-                                     kAudioUnitScope_Output, 0,
-                                     channelLayout,
-                                     UInt32(MemoryLayout<AudioChannelLayout>.size))
+                if let channelLayout {
+                    AudioUnitSetProperty(unit,
+                                         kAudioUnitProperty_AudioChannelLayout,
+                                         kAudioUnitScope_Output, 0,
+                                         channelLayout.layout,
+                                         UInt32(MemoryLayout<AudioChannelLayout>.size))
+                }
             }
             if unit == audioUnitForTimePitch {
                 var inputCallbackStruct = renderCallbackStruct()
@@ -201,6 +207,7 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
                                      UInt32(MemoryLayout<AURenderCallbackStruct>.size))
             }
         }
+        withExtendedLifetime(channelLayout) {}
         AUGraphInitialize(graph)
     }
 
@@ -264,7 +271,7 @@ extension AudioGraphPlayer {
         AudioUnitAddRenderNotify(audioUnit, AudioGraphPlayer.renderNotifyProc, Unmanaged.passUnretained(self).toOpaque())
     }
 
-    private func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
+    func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
         var ioDataWriteOffset = 0
         var numberOfSamples = numberOfFrames
         while numberOfSamples > 0 {
@@ -281,13 +288,11 @@ extension AudioGraphPlayer {
             }
             let residueLinesize = render.numberOfSamples - readOffset
             if sourceNodeAudioFormat != render.audioFormat {
-                runOnMainThread { [weak self] in
-                    guard let self else {
-                        return
-                    }
-                    self.prepare(audioFormat: render.audioFormat)
+                let format = render.audioFormat
+                DispatchQueue.main.async { [weak self] in
+                    self?.prepare(audioFormat: format)
                 }
-                return
+                break
             }
             let framesToCopy = min(numberOfSamples, residueLinesize)
             let bytesToCopy = Int(framesToCopy) * Int(sampleSize)

@@ -461,20 +461,33 @@ extension Scanner {
             _ = scanUpToCharacters(from: .newlines)
             return nil
         }
+        // Metadata belongs to this line. A malformed entry must leave the next
+        // #EXTINF available to the playlist scanner.
+        let line = string[currentIndex...].prefix(while: { !$0.isNewline })
+        currentIndex = line.endIndex
+        let metadata = Scanner(string: String(line))
         var extinf = [String: String]()
-        if let duration = scanDouble() {
+        if let duration = metadata.scanDouble() {
             extinf["duration"] = String(duration)
         }
-        while scanString(",") == nil {
-            let key = scanUpToString("=")
-            _ = scanString("=\"")
-            let value = scanUpToString("\"")
-            _ = scanString("\"")
+        var hasTitleSeparator = false
+        while !metadata.isAtEnd {
+            let start = metadata.currentIndex
+            if metadata.scanString(",") != nil {
+                hasTitleSeparator = true
+                break
+            }
+            let key = metadata.scanUpToString("=")
+            _ = metadata.scanString("=\"")
+            let value = metadata.scanUpToString("\"")
+            _ = metadata.scanString("\"")
             if let key, let value {
                 extinf[key] = value
             }
+            guard metadata.currentIndex > start else { break }
         }
-        let title = scanUpToCharacters(from: .newlines)
+        guard hasTitleSeparator else { return nil }
+        let title = metadata.scanUpToCharacters(from: .newlines)
         while scanString("#EXT") != nil {
             if scanString("VLCOPT:") != nil {
                 let key = scanUpToString("=")

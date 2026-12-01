@@ -154,7 +154,10 @@ public struct Timebase {
     static let defaultValue = Timebase(num: 1, den: 1)
     public let num: Int32
     public let den: Int32
-    func getPosition(from seconds: TimeInterval) -> Int64 { Int64(seconds * TimeInterval(den) / TimeInterval(num)) }
+    func getPosition(from seconds: TimeInterval) -> Int64 {
+        guard num != 0 else { return 0 }
+        return clampToInt64(seconds * TimeInterval(den) / TimeInterval(num))
+    }
 
     func cmtime(for timestamp: Int64) -> CMTime {
         guard timestamp != Int64.min else { return .invalid }

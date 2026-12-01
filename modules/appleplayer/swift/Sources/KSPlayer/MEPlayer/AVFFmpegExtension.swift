@@ -435,7 +435,7 @@ extension AVBufferSrcParameters: @retroactive Equatable {
 
     var arg: String {
         if sample_rate > 0 {
-            let fmt = String(cString: av_get_sample_fmt_name(AVSampleFormat(rawValue: format)))
+            let fmt = av_get_sample_fmt_name(AVSampleFormat(rawValue: format)).map { String(cString: $0) } ?? "none"
             return "sample_rate=\(sample_rate):sample_fmt=\(fmt):time_base=\(time_base.num)/\(time_base.den):channels=\(ch_layout.nb_channels):channel_layout=\(ch_layout.description)"
         } else {
             return "video_size=\(width)x\(height):pix_fmt=\(format):time_base=\(time_base.num)/\(time_base.den):pixel_aspect=\(sample_aspect_ratio.num)/\(sample_aspect_ratio.den)"

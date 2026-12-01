@@ -8,41 +8,60 @@
 import AudioToolbox
 import AVFAudio
 import CoreAudio
+import os
 
 public final class AudioUnitPlayer: AudioOutput {
-    private var audioUnitForOutput: AudioUnit!
-    private var currentRenderReadOffset = UInt32(0)
-    private var sourceNodeAudioFormat: AVAudioFormat?
-    private var sampleSize = UInt32(MemoryLayout<Float>.size)
-    public weak var renderSource: OutputRenderSourceDelegate?
-    private var currentRender: AudioFrame? {
-        didSet {
-            if currentRender == nil {
-                currentRenderReadOffset = 0
-            }
-        }
+    private struct RenderState {
+        weak var source: OutputRenderSourceDelegate?
+        var frame: AudioFrame?
+        var readOffset: UInt32 = 0
+        var format: AVAudioFormat?
+        var sampleSize: UInt32 = 0
+        var isMuted = false
+        var outputLatency: TimeInterval = 0
+        var generation: UInt64 = 0
+        var pendingFormatChange = false
     }
 
+    // CoreAudio calls may wait for the render thread. Only control operations
+    // take this lock, and none hold the render-state lock while calling CoreAudio.
+    private let controlLock = NSLock()
+    private let renderState = OSAllocatedUnfairLock(initialState: RenderState())
+    private var audioUnitForOutput: AudioUnit?
     private var isPlaying = false
+    private var isInitialized = false
+
+    public var renderSource: OutputRenderSourceDelegate? {
+        get { renderState.withLock { $0.source } }
+        set { renderState.withLock { $0.source = newValue } }
+    }
+
     public func play() {
-        if !isPlaying {
-            isPlaying = true
-            AudioOutputUnitStart(audioUnitForOutput)
-        }
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard let unit = audioUnitForOutput else { return }
+        startOutput(unit)
     }
 
     public func pause() {
-        if isPlaying {
-            isPlaying = false
-            AudioOutputUnitStop(audioUnitForOutput)
-        }
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard let unit = audioUnitForOutput else { return }
+        _ = stopOutput(unit)
     }
 
     public var playbackRate: Float = 1
     public var volume: Float = 1
-    public var isMuted: Bool = false
-    private var outputLatency = TimeInterval(0)
-    public init() {
+    public var isMuted: Bool {
+        get { renderState.withLock { $0.isMuted } }
+        set { renderState.withLock { $0.isMuted = newValue } }
+    }
+
+    public convenience init() {
+        self.init(findOutputComponent: { AudioComponentFindNext(nil, &$0) })
+    }
+
+    init(findOutputComponent: (inout AudioComponentDescription) -> AudioComponent?) {
         var descriptionForOutput = AudioComponentDescription()
         descriptionForOutput.componentType = kAudioUnitType_Output
         descriptionForOutput.componentManufacturer = kAudioUnitManufacturer_Apple
@@ -50,63 +69,129 @@ public final class AudioUnitPlayer: AudioOutput {
         descriptionForOutput.componentSubType = kAudioUnitSubType_HALOutput
         #else
         descriptionForOutput.componentSubType = kAudioUnitSubType_RemoteIO
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
+        refreshOutputLatency()
         #endif
-        let nodeForOutput = AudioComponentFindNext(nil, &descriptionForOutput)
-        AudioComponentInstanceNew(nodeForOutput!, &audioUnitForOutput)
+        var instance: AudioUnit?
+        guard let component = findOutputComponent(&descriptionForOutput),
+              AudioComponentInstanceNew(component, &instance) == noErr,
+              let unit = instance else { return }
+        audioUnitForOutput = unit
         var value = UInt32(1)
-        AudioUnitSetProperty(audioUnitForOutput,
+        AudioUnitSetProperty(unit,
                              kAudioOutputUnitProperty_EnableIO,
                              kAudioUnitScope_Output, 0,
                              &value,
                              UInt32(MemoryLayout<UInt32>.size))
-        addRenderNotify(audioUnit: audioUnitForOutput)
+        addRenderNotify(audioUnit: unit)
     }
 
     public func prepare(audioFormat: AVAudioFormat) {
-        if sourceNodeAudioFormat == audioFormat {
-            return
+        prepare(audioFormat: audioFormat, generation: nil)
+    }
+
+    private func prepare(audioFormat: AVAudioFormat, generation: UInt64?) {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        let needsFormat = renderState.withLock { state in
+            if let generation, state.generation != generation { return false }
+            state.pendingFormatChange = false
+            return state.format != audioFormat
         }
+        guard needsFormat, let unit = audioUnitForOutput else { return }
+
         let resume = isPlaying
-        pause()
-        defer { if resume { play() } }
-        currentRender = nil
-        sourceNodeAudioFormat = audioFormat
+        guard stopOutput(unit) else { return }
+        if isInitialized {
+            guard AudioUnitUninitialize(unit) == noErr else {
+                if resume { startOutput(unit) }
+                return
+            }
+            isInitialized = false
+        }
+        resetRender()
+        renderState.withLock { state in
+            state.format = nil
+            state.sampleSize = 0
+        }
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
         KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
         #endif
-        sampleSize = audioFormat.sampleSize
-        var audioStreamBasicDescription = audioFormat.formatDescription.audioStreamBasicDescription
-        AudioUnitSetProperty(audioUnitForOutput,
-                             kAudioUnitProperty_StreamFormat,
-                             kAudioUnitScope_Input, 0,
-                             &audioStreamBasicDescription,
-                             UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
-        let channelLayout = audioFormat.channelLayout?.layout
-        AudioUnitSetProperty(audioUnitForOutput,
-                             kAudioUnitProperty_AudioChannelLayout,
-                             kAudioUnitScope_Input, 0,
-                             channelLayout,
-                             UInt32(MemoryLayout<AudioChannelLayout>.size))
+        var description = audioFormat.formatDescription.audioStreamBasicDescription
+        guard AudioUnitSetProperty(unit,
+                                   kAudioUnitProperty_StreamFormat,
+                                   kAudioUnitScope_Input, 0,
+                                   &description,
+                                   UInt32(MemoryLayout<AudioStreamBasicDescription>.size)) == noErr else {
+            return
+        }
+        if let channelLayout = audioFormat.channelLayout {
+            AudioUnitSetProperty(unit,
+                                 kAudioUnitProperty_AudioChannelLayout,
+                                 kAudioUnitScope_Input, 0,
+                                 channelLayout.layout,
+                                 UInt32(MemoryLayout<AudioChannelLayout>.size))
+            withExtendedLifetime(channelLayout) {}
+        }
         var inputCallbackStruct = renderCallbackStruct()
-        AudioUnitSetProperty(audioUnitForOutput,
-                             kAudioUnitProperty_SetRenderCallback,
-                             kAudioUnitScope_Input, 0,
-                             &inputCallbackStruct,
-                             UInt32(MemoryLayout<AURenderCallbackStruct>.size))
-        AudioUnitInitialize(audioUnitForOutput)
+        guard AudioUnitSetProperty(unit,
+                                   kAudioUnitProperty_SetRenderCallback,
+                                   kAudioUnitScope_Input, 0,
+                                   &inputCallbackStruct,
+                                   UInt32(MemoryLayout<AURenderCallbackStruct>.size)) == noErr,
+              AudioUnitInitialize(unit) == noErr else { return }
+        isInitialized = true
+        renderState.withLock { state in
+            state.format = audioFormat
+            state.sampleSize = audioFormat.sampleSize
+        }
+        if resume { startOutput(unit) }
     }
 
     public func flush() {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        guard let unit = audioUnitForOutput else { return }
         let resume = isPlaying
-        pause()
-        defer { if resume { play() } }
-        currentRender = nil
+        guard stopOutput(unit) else { return }
+        resetRender()
         #if !os(macOS)
-        outputLatency = AVAudioSession.sharedInstance().outputLatency
+        refreshOutputLatency()
         #endif
+        if resume { startOutput(unit) }
     }
+
+    private func startOutput(_ unit: AudioUnit) {
+        if isInitialized, !isPlaying {
+            isPlaying = AudioOutputUnitStart(unit) == noErr
+        }
+    }
+
+    private func stopOutput(_ unit: AudioUnit) -> Bool {
+        guard isPlaying else { return true }
+        guard AudioOutputUnitStop(unit) == noErr else { return false }
+        isPlaying = false
+        return true
+    }
+
+    private func resetRender() {
+        let previousFrame = renderState.withLock { state in
+            let previousFrame = state.frame
+            state.frame = nil
+            state.readOffset = 0
+            state.generation &+= 1
+            state.pendingFormatChange = false
+            return previousFrame
+        }
+        withExtendedLifetime(previousFrame) {}
+    }
+
+    #if !os(macOS)
+    private func refreshOutputLatency() {
+        let latency = AVAudioSession.sharedInstance().outputLatency
+        renderState.withLock { $0.outputLatency = latency }
+    }
+    #endif
 
     deinit {
         // The render callback and the post-render notify both reference `self`
@@ -114,7 +199,6 @@ public final class AudioUnitPlayer: AudioOutput {
         // disposing of it before this object's memory is freed keeps a render
         // pass from calling into a deallocated player.
         guard let unit = audioUnitForOutput else { return }
-        isPlaying = false
         AudioOutputUnitStop(unit)
         AudioUnitRemoveRenderNotify(unit, AudioUnitPlayer.renderNotifyProc, Unmanaged.passUnretained(self).toOpaque())
         var renderCallback = AURenderCallbackStruct()
@@ -125,7 +209,6 @@ public final class AudioUnitPlayer: AudioOutput {
                              UInt32(MemoryLayout<AURenderCallbackStruct>.size))
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
-        audioUnitForOutput = nil
     }
 }
 
@@ -158,71 +241,83 @@ extension AudioUnitPlayer {
         AudioUnitAddRenderNotify(audioUnit, AudioUnitPlayer.renderNotifyProc, Unmanaged.passUnretained(self).toOpaque())
     }
 
-    private func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
-        var ioDataWriteOffset = 0
-        var numberOfSamples = numberOfFrames
-        while numberOfSamples > 0 {
-            if currentRender == nil {
-                currentRender = renderSource?.getAudioOutputRender()
+    func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
+        // Pulling a frame can enter the decoder, so use a snapshot and publish
+        // the new cursor only if a format change or flush hasn't invalidated it.
+        var render = renderState.withLock { $0 }
+        var ioDataWriteOffset: UInt64 = 0
+        var samplesLeft = numberOfFrames
+        var newFormat: AVAudioFormat?
+        while samplesLeft > 0 {
+            if render.frame == nil {
+                render.frame = render.source?.getAudioOutputRender()
+                render.readOffset = 0
             }
-            guard let currentRender else {
-                break
-            }
-            guard currentRenderReadOffset < currentRender.numberOfSamples else {
-                self.currentRender = nil
+            guard let frame = render.frame else { break }
+            guard render.readOffset < frame.numberOfSamples else {
+                render.frame = nil
                 continue
             }
-            let residueLinesize = currentRender.numberOfSamples - currentRenderReadOffset
-            if sourceNodeAudioFormat != currentRender.audioFormat {
-                runOnMainThread { [weak self] in
-                    guard let self else {
-                        return
-                    }
-                    self.prepare(audioFormat: currentRender.audioFormat)
-                }
-                return
+            guard render.format == frame.audioFormat else {
+                newFormat = frame.audioFormat
+                break
             }
-            let framesToCopy = min(numberOfSamples, residueLinesize)
-            let bytesToCopy = Int(framesToCopy) * Int(sampleSize)
-            let offset = Int(currentRenderReadOffset) * Int(sampleSize)
-            // Realtime thread: never write past the destination buffer. A
-            // render frame larger than the unit's buffer (or a stale sample
-            // size) used to overrun `mData`.
-            for i in 0 ..< min(ioData.count, currentRender.data.count) {
-                if let source = currentRender.data[i], let destination = ioData[i].mData {
-                    let writable = Int(ioData[i].mDataByteSize) - ioDataWriteOffset
-                    let copyable = min(bytesToCopy, writable, currentRender.dataSize - offset)
-                    guard copyable > 0 else { continue }
-                    if isMuted {
-                        memset(destination + ioDataWriteOffset, 0, copyable)
-                    } else {
-                        (destination + ioDataWriteOffset).copyMemory(from: source + offset, byteCount: copyable)
-                    }
+
+            let framesToCopy = min(samplesLeft, frame.numberOfSamples - render.readOffset)
+            let bytesToCopy = UInt64(framesToCopy) * UInt64(render.sampleSize)
+            let offset = UInt64(render.readOffset) * UInt64(render.sampleSize)
+            let sourceSize = UInt64(frame.dataSize)
+            let readable = offset < sourceSize ? sourceSize - offset : 0
+            for i in ioData.indices {
+                let capacity = UInt64(ioData[i].mDataByteSize)
+                guard ioDataWriteOffset < capacity, let destination = ioData[i].mData else { continue }
+                let output = destination + Int(ioDataWriteOffset)
+                let writable = Int(min(bytesToCopy, capacity - ioDataWriteOffset))
+                var copied = 0
+                if !render.isMuted, readable > 0, i < frame.data.count, let source = frame.data[i] {
+                    copied = min(writable, Int(readable))
+                    output.copyMemory(from: source + Int(offset), byteCount: copied)
+                }
+                if copied < writable {
+                    memset(output + copied, 0, writable - copied)
                 }
             }
-            numberOfSamples -= framesToCopy
+            samplesLeft -= framesToCopy
             ioDataWriteOffset += bytesToCopy
-            currentRenderReadOffset += framesToCopy
+            render.readOffset += framesToCopy
         }
-        let sizeCopied = ioDataWriteOffset
-        for i in 0 ..< ioData.count {
-            guard let destination = ioData[i].mData else { continue }
-            let sizeLeft = Int(ioData[i].mDataByteSize) - Int(sizeCopied)
-            if sizeLeft > 0 {
-                memset(destination + Int(sizeCopied), 0, sizeLeft)
+        for i in ioData.indices {
+            let capacity = UInt64(ioData[i].mDataByteSize)
+            guard ioDataWriteOffset < capacity, let destination = ioData[i].mData else { continue }
+            memset(destination + Int(ioDataWriteOffset), 0, Int(capacity - ioDataWriteOffset))
+        }
+
+        let shouldPrepare = renderState.withLock { state in
+            guard state.generation == render.generation else { return false }
+            state.frame = render.frame
+            state.readOffset = render.readOffset
+            guard newFormat != nil, !state.pendingFormatChange else { return false }
+            state.pendingFormatChange = true
+            return true
+        }
+        if shouldPrepare, let newFormat {
+            let generation = render.generation
+            DispatchQueue.main.async { [weak self] in
+                self?.prepare(audioFormat: newFormat, generation: generation)
             }
         }
     }
 
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        if let currentRender, let currentPreparePosition = currentRender.timestamp(afterReading: currentRenderReadOffset) {
-            if currentPreparePosition > 0 {
-                var time = currentRender.timebase.cmtime(for: currentPreparePosition)
-                if outputLatency != 0 {
-                    time = time - CMTime(seconds: outputLatency, preferredTimescale: time.timescale)
-                }
-                renderSource?.setAudio(time: time, position: currentRender.position)
+        let (frame, offset, latency, source) = renderState.withLock {
+            ($0.frame, $0.readOffset, $0.outputLatency, $0.source)
+        }
+        if let frame, offset > 0, let position = frame.timestamp(afterReading: offset), position > 0 {
+            var time = frame.timebase.cmtime(for: position)
+            if latency != 0 {
+                time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
             }
+            source?.setAudio(time: time, position: frame.position)
         }
     }
 }

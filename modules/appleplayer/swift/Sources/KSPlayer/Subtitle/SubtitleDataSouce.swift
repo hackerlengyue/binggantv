@@ -46,17 +46,32 @@ public class URLSubtitleInfo: KSSubtitle, SubtitleInfo {
         super.init()
         if !url.isFileURL, name.isEmpty {
             url.download(userAgent: userAgent) { [weak self] filename, tmpUrl in
-                guard let self else {
-                    return
-                }
-                self.name = filename
-                self.downloadURL = tmpUrl
-                var fileURL = URL(fileURLWithPath: NSTemporaryDirectory())
-                fileURL.appendPathComponent(filename)
-                try? FileManager.default.moveItem(at: tmpUrl, to: fileURL)
-                self.downloadURL = fileURL
+                self?.storeDownload(filename: filename, temporaryURL: tmpUrl)
             }
         }
+    }
+
+    func storeDownload(filename: String, temporaryURL: URL) {
+        let path = filename.replacingOccurrences(of: "\\", with: "/")
+        let name = (path as NSString).lastPathComponent
+        guard !name.isEmpty, name != ".", name != "..", name != "/", !name.contains("\0") else { return }
+
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let destination = directory.appendingPathComponent(name, isDirectory: false)
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        } catch {
+            return
+        }
+        do {
+            try files.moveItem(at: temporaryURL, to: destination)
+        } catch {
+            try? files.removeItem(at: directory)
+            return
+        }
+        self.name = name
+        downloadURL = destination
     }
 }
 

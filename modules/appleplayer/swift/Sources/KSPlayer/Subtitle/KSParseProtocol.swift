@@ -131,14 +131,14 @@ public class AssParse: KSParseProtocol {
         if let style = dic["Style"], let assStyle = styleMap[style] {
             attributes = assStyle.attrs
             textPosition = assStyle.textPosition
-            if let marginL = dic["MarginL"].flatMap(Double.init), marginL != 0 {
-                textPosition.leftMargin = CGFloat(marginL)
+            if let marginL = assMargin(dic["MarginL"], inheritsOnZero: true) {
+                textPosition.leftMargin = marginL
             }
-            if let marginR = dic["MarginR"].flatMap(Double.init), marginR != 0 {
-                textPosition.rightMargin = CGFloat(marginR)
+            if let marginR = assMargin(dic["MarginR"], inheritsOnZero: true) {
+                textPosition.rightMargin = marginR
             }
-            if let marginV = dic["MarginV"].flatMap(Double.init), marginV != 0 {
-                textPosition.verticalMargin = CGFloat(marginV)
+            if let marginV = assMargin(dic["MarginV"], inheritsOnZero: true) {
+                textPosition.verticalMargin = marginV
             }
         } else {
             textPosition = TextPosition()
@@ -162,6 +162,17 @@ public struct ASSStyle {
 private func assFontSize(_ size: Double) -> CGFloat? {
     guard size.isFinite, size > 0 else { return nil }
     return CGFloat(min(256, max(6, size)))
+}
+
+private func assClamped(_ value: Double?, to range: ClosedRange<Double>) -> CGFloat? {
+    guard let value, value.isFinite else { return nil }
+    return CGFloat(min(range.upperBound, max(range.lowerBound, value)))
+}
+
+private func assMargin(_ value: String?, inheritsOnZero: Bool = false) -> CGFloat? {
+    let margin = value.flatMap(Double.init)
+    if inheritsOnZero, margin == 0 { return nil }
+    return assClamped(margin, to: 0 ... 4096)
 }
 
 // swiftlint:disable cyclomatic_complexity
@@ -213,7 +224,7 @@ extension String {
                     textPosition.ass(alignment: scanner.scanUpToCharacters(from: .newlines))
                 }
             case "b":
-                attributes[.expansion] = scanner.scanFloat()
+                attributes[.expansion] = assClamped(scanner.scanDouble(), to: -4 ... 4)
             case "c":
                 attributes[.foregroundColor] = scanner.scanUpToCharacters(from: .newlines).flatMap(UIColor.init(assColor:))
             case "f":
@@ -224,13 +235,13 @@ extension String {
                     fontSize = scanner.scanDouble().flatMap(assFontSize)
                 }
             case "i":
-                attributes[.obliqueness] = scanner.scanFloat()
+                attributes[.obliqueness] = assClamped(scanner.scanDouble(), to: -4 ... 4)
             case "s":
                 if scanner.scanString("had") != nil {
-                    if let size = scanner.scanFloat() {
+                    if let size = assClamped(scanner.scanDouble(), to: 0 ... 100) {
                         shadow = shadow ?? NSShadow()
-                        shadow?.shadowOffset = CGSize(width: CGFloat(size), height: CGFloat(size))
-                        shadow?.shadowBlurRadius = CGFloat(size)
+                        shadow?.shadowOffset = CGSize(width: size, height: size)
+                        shadow?.shadowBlurRadius = size
                     }
                     attributes[.shadow] = shadow
                 } else {
@@ -318,18 +329,18 @@ public extension [String: String] {
 //        }
 
         if self["BorderStyle"] == "1" {
-            if let strokeWidth = self["Outline"].flatMap(Double.init), strokeWidth > 0 {
+            if let strokeWidth = assClamped(self["Outline"].flatMap(Double.init), to: 0 ... 100), strokeWidth > 0 {
                 attributes[.strokeWidth] = -strokeWidth
                 if let assColor = self["OutlineColour"] {
                     attributes[.strokeColor] = UIColor(assColor: assColor)
                 }
             }
             if let assColor = self["BackColour"],
-               let shadowOffset = self["Shadow"].flatMap(Double.init),
+               let shadowOffset = assClamped(self["Shadow"].flatMap(Double.init), to: 0 ... 100),
                shadowOffset > 0
             {
                 let shadow = NSShadow()
-                shadow.shadowOffset = CGSize(width: CGFloat(shadowOffset), height: CGFloat(shadowOffset))
+                shadow.shadowOffset = CGSize(width: shadowOffset, height: shadowOffset)
                 shadow.shadowBlurRadius = shadowOffset
                 shadow.shadowColor = UIColor(assColor: assColor)
                 attributes[.shadow] = shadow
@@ -337,14 +348,14 @@ public extension [String: String] {
         }
         var textPosition = TextPosition()
         textPosition.ass(alignment: self["Alignment"])
-        if let marginL = self["MarginL"].flatMap(Double.init) {
-            textPosition.leftMargin = CGFloat(marginL)
+        if let marginL = assMargin(self["MarginL"]) {
+            textPosition.leftMargin = marginL
         }
-        if let marginR = self["MarginR"].flatMap(Double.init) {
-            textPosition.rightMargin = CGFloat(marginR)
+        if let marginR = assMargin(self["MarginR"]) {
+            textPosition.rightMargin = marginR
         }
-        if let marginV = self["MarginV"].flatMap(Double.init) {
-            textPosition.verticalMargin = CGFloat(marginV)
+        if let marginV = assMargin(self["MarginV"]) {
+            textPosition.verticalMargin = marginV
         }
         return ASSStyle(attrs: attributes, textPosition: textPosition)
     }
