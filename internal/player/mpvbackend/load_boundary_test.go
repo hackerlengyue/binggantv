@@ -45,7 +45,7 @@ func TestReplacementSuppressesPreviousTelemetryAndDetectsIdleAfterBusy(t *testin
 		t.Fatalf("active load snapshot = %+v", snap)
 	}
 	frame := image.NewRGBA(image.Rect(0, 0, 16, 16))
-	before := b.loadStarted
+	before := b.loadSeq
 	b.publishFrame(frame, before)
 	if b.Bitmap() == nil {
 		t.Fatal("active load did not publish a bitmap")
@@ -63,7 +63,7 @@ func TestReplacementSuppressesPreviousTelemetryAndDetectsIdleAfterBusy(t *testin
 		t.Fatalf("previous load leaked into replacement snapshot %+v", snap)
 	}
 	b.publishFrame(frame, before)
-	b.publishFrame(frame, b.loadStarted)
+	b.publishFrame(frame, b.loadSeq)
 	if b.Bitmap() != nil {
 		t.Fatal("previous load's bitmap survived the replacement")
 	}
@@ -88,8 +88,8 @@ func TestReplacementSuppressesPreviousTelemetryAndDetectsIdleAfterBusy(t *testin
 
 func TestFrameListenerCoalescesWhileBitmapIsPending(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		current := time.Now()
-		b := Backend{loadStarted: current, sawBusy: true, frameNotifyCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
+		const loadSeq uint64 = 1
+		b := Backend{loadSeq: loadSeq, loadStarted: time.Now(), sawBusy: true, frameNotifyCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
 		defer close(b.stopCh)
 		go b.notifyFrames()
 		redraws := 0
@@ -97,8 +97,8 @@ func TestFrameListenerCoalescesWhileBitmapIsPending(t *testing.T) {
 		first := image.NewRGBA(image.Rect(0, 0, 16, 16))
 		second := image.NewRGBA(image.Rect(0, 0, 16, 16))
 
-		b.publishFrame(first, current)
-		b.publishFrame(second, current)
+		b.publishFrame(first, loadSeq)
+		b.publishFrame(second, loadSeq)
 		synctest.Wait()
 		if redraws != 1 || b.readyBuf != second {
 			t.Fatalf("pending frames = %p, redraws = %d, want newest frame and one redraw", b.readyBuf, redraws)
@@ -106,7 +106,7 @@ func TestFrameListenerCoalescesWhileBitmapIsPending(t *testing.T) {
 		if b.Bitmap() == nil || b.shownBuf != second {
 			t.Fatal("UI did not receive the newest frame")
 		}
-		b.publishFrame(first, current)
+		b.publishFrame(first, loadSeq)
 		synctest.Wait()
 		if redraws != 2 {
 			t.Fatalf("redraws after consuming the previous frame = %d, want 2", redraws)
@@ -161,11 +161,11 @@ func TestCloseWhileFrameListenerIsBlocked(t *testing.T) {
 
 func TestInstallingFrameListenerSignalsPendingFrame(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		current := time.Now()
-		b := Backend{sawBusy: true, loadStarted: current, frameNotifyCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
+		const loadSeq uint64 = 1
+		b := Backend{sawBusy: true, loadSeq: loadSeq, loadStarted: time.Now(), frameNotifyCh: make(chan struct{}, 1), stopCh: make(chan struct{})}
 		defer close(b.stopCh)
 		go b.notifyFrames()
-		b.publishFrame(image.NewRGBA(image.Rect(0, 0, 16, 16)), current)
+		b.publishFrame(image.NewRGBA(image.Rect(0, 0, 16, 16)), loadSeq)
 		redraws := 0
 		b.SetFrameListener(func() { redraws++ })
 		synctest.Wait()

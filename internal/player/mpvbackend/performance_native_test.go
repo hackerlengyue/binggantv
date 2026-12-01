@@ -4,7 +4,6 @@ package mpvbackend
 
 import (
 	"testing"
-	"time"
 	"unsafe"
 )
 
@@ -30,6 +29,6 @@ func BenchmarkMPVRenderFrame(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		backend.renderOneFrame(width, height, 0, time.Time{})
+		backend.renderOneFrame(width, height, 0, 0)
 	}
 }

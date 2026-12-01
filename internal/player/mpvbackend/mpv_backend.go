@@ -57,6 +57,7 @@ type Backend struct {
 	nextSubID     uint64
 	lastReq       player.BackendOpenRequest
 	lastError     string
+	loadSeq       uint64
 	loadStarted   time.Time
 	loadSubmitted bool
 	sawBusy       bool
@@ -322,6 +323,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	b.mu.Lock()
 	b.lastReq = req
 	b.lastError = ""
+	b.loadSeq++
 	b.loadStarted = time.Now()
 	b.loadSubmitted = false
 	b.sawBusy = false
@@ -702,10 +704,10 @@ func (b *Backend) renderLoop(ready chan<- error) {
 			b.mu.Lock()
 			w, h := b.snapshot.Width, b.snapshot.Height
 			aspectMode := b.lastReq.AspectMode
-			loadStarted, canRender := b.loadStarted, b.sawBusy && !b.stopped
+			loadSeq, canRender := b.loadSeq, b.sawBusy && !b.stopped
 			b.mu.Unlock()
 			if canRender && w > 0 && h > 0 {
-				b.renderOneFrame(w, h, aspectMode, loadStarted)
+				b.renderOneFrame(w, h, aspectMode, loadSeq)
 			}
 		}
 	}
@@ -777,9 +779,9 @@ func (b *Backend) nextRenderBuffer(w, h int) *image.RGBA {
 
 // publishFrame drops frames rendered during a load change and recycles the
 // previous unread frame. Notify the window only when it needs a redraw.
-func (b *Backend) publishFrame(frame *image.RGBA, loadStarted time.Time) {
+func (b *Backend) publishFrame(frame *image.RGBA, loadSeq uint64) {
 	b.mu.Lock()
-	if b.stopped || !b.sawBusy || b.loadStarted != loadStarted {
+	if b.stopped || !b.sawBusy || b.loadSeq != loadSeq {
 		b.mu.Unlock()
 		return
 	}
@@ -806,7 +808,7 @@ type softwareRenderArgs struct {
 	params [5]mpvRenderParam
 }
 
-func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadStarted time.Time) {
+func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadSeq uint64) {
 	renderCtx := b.renderCtx
 	if renderCtx == 0 {
 		return
@@ -840,7 +842,7 @@ func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadStarted tim
 	args.params[3].data = nil
 
 	if rc >= 0 {
-		b.publishFrame(frame, loadStarted)
+		b.publishFrame(frame, loadSeq)
 		return
 	}
 	// On error the buffer stays b.renderBuf and is simply reused next tick.
@@ -926,6 +928,7 @@ func (b *Backend) pollStats() {
 		b.mu.Unlock()
 		return
 	}
+	loadSeq := b.loadSeq
 	loadStarted := b.loadStarted
 	everStarted := b.everStarted
 	sawBusy := b.sawBusy
@@ -951,7 +954,7 @@ func (b *Backend) pollStats() {
 	snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
 	var fwBytes, fileSize, cacheSpeed float64
 	if sawBusy && !flags.IdleActive && lastErr == "" {
-		snap = b.metadata.read(loadStarted, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
+		snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
 		snap.PositionSec = b.getFloat("time-pos", "playback-time")
 		snap.DurationSec = b.getFloat("duration")
 		snap.BufferingProgress = b.getFloat("cache-buffering-state")
@@ -972,7 +975,7 @@ func (b *Backend) pollStats() {
 	state, failure := playbackState(flags)
 
 	b.mu.Lock()
-	if b.loadStarted != loadStarted || b.stopped || !b.loadSubmitted {
+	if b.loadSeq != loadSeq || b.stopped || !b.loadSubmitted {
 		b.mu.Unlock()
 		return
 	}

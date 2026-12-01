@@ -15,14 +15,17 @@ const (
 // metadataCache is owned by the event/poll goroutine. Dynamic counters are
 // added to a copy of the snapshot each tick.
 type metadataCache struct {
-	load, fallbackAt  time.Time
+	hasLoad           bool
+	loadSeq           uint64
+	fallbackAt        time.Time
 	dirty, unobserved uint64
 	snapshot          player.BackendSnapshot
 }
 
-func (c *metadataCache) read(load, now time.Time, static func() player.BackendSnapshot, tracks func() (string, bool)) player.BackendSnapshot {
-	if c.load != load {
-		c.load = load
+func (c *metadataCache) read(loadSeq uint64, now time.Time, static func() player.BackendSnapshot, tracks func() (string, bool)) player.BackendSnapshot {
+	if !c.hasLoad || c.loadSeq != loadSeq {
+		c.hasLoad = true
+		c.loadSeq = loadSeq
 		c.dirty = allMetadata
 	}
 	if c.unobserved != 0 && !now.Before(c.fallbackAt) {

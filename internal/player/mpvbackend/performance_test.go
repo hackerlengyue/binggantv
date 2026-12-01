@@ -43,9 +43,9 @@ func BenchmarkMPVUnchangedMetadata(b *testing.B) {
 	now := time.Now()
 	static := func() player.BackendSnapshot { return player.BackendSnapshot{Width: 1920} }
 	read := func() (string, bool) { return benchmarkTracks, true }
-	cache.read(now, now, static, read) // startup has already delivered the initial metadata
+	cache.read(1, now, static, read) // startup has already delivered the initial metadata
 	for b.Loop() {
-		snap := cache.read(now, time.Now(), static, read)
+		snap := cache.read(1, time.Now(), static, read)
 		if len(snap.AudioTracks) != 2 {
 			b.Fatal("missing tracks")
 		}
@@ -53,10 +53,11 @@ func BenchmarkMPVUnchangedMetadata(b *testing.B) {
 }
 func TestMPVMetadataInvalidation(t *testing.T) {
 	var c metadataCache
-	load := time.Now()
+	var loadSeq uint64 = 1
+	now := time.Now()
 	statics, lists := 0, 0
 	read := func() {
-		c.read(load, load, func() player.BackendSnapshot { statics++; return player.BackendSnapshot{} }, func() (string, bool) { lists++; return benchmarkTracks, true })
+		c.read(loadSeq, now, func() player.BackendSnapshot { statics++; return player.BackendSnapshot{} }, func() (string, bool) { lists++; return benchmarkTracks, true })
 	}
 	read()
 	read()
@@ -67,7 +68,7 @@ func TestMPVMetadataInvalidation(t *testing.T) {
 	}
 	c.dirty = trackMetadata
 	read()
-	load = load.Add(time.Second)
+	loadSeq++
 	read()
 	if statics != 3 || lists != 3 {
 		t.Fatalf("after load: metadata %d, tracks %d", statics, lists)
