@@ -559,10 +559,18 @@ extension MEPlayerItem {
 
             let audio = recordingTracks.first { $0.mediaType == .audio && $0.isEnabled }
             let video = recordingTracks.first { $0.mediaType == .video && $0.isEnabled }
-            let formatName = format.pointee.name.map { String(cString: $0) }
+            // FFmpeg uses the ipod muxer for .m4v and .m4a files.
+            let movFamily = ["mp4", "mov", "ipod", "3gp", "ismv"]
+                .contains(String(cString: format.pointee.name))
             for track in recordingTracks {
                 if track.mediaType == .audio && track !== audio { continue }
                 if track.mediaType == .video && track !== video { continue }
+                if track.mediaType == .subtitle {
+                    // Stream copy preserves packet framing. MOV_TEXT requires length-prefixed samples.
+                    let codec = track.codecpar.pointee.codec_id
+                    if movFamily && codec != AV_CODEC_ID_MOV_TEXT { continue }
+                    guard avformat_query_codec(format, codec, FF_COMPLIANCE_NORMAL) > 0 else { continue }
+                }
                 let inputIndex = Int(track.trackID)
                 guard let stream = avformat_new_stream(outputFormatCtx, nil),
                       let parameters = stream.pointee.codecpar else {
@@ -574,9 +582,6 @@ extension MEPlayerItem {
                 guard ret >= 0 else {
                     KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
                     return
-                }
-                if track.mediaType == .subtitle, formatName == "mp4" || formatName == "mov" {
-                    parameters.pointee.codec_id = AV_CODEC_ID_MOV_TEXT
                 }
                 parameters.pointee.codec_tag = parameters.pointee.codec_id == AV_CODEC_ID_HEVC
                     ? CMFormatDescription.MediaSubType.hevc.rawValue.bigEndian : 0
