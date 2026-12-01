@@ -864,22 +864,20 @@ func TestSecFix18MetadataHostParity(t *testing.T) {
 		host string
 		want hostTier
 	}{
-		{"100.100.100.200", tierPrivate},      // CGNAT 100.64.0.0/10
-		{"100.100.100.199", tierPrivate},      // still CGNAT
-		{"[fd00:ec2::254]", tierLinkLocal},    // AWS IPv6 metadata
-		{"[64:ff9b::6464:64c8]", tierPrivate}, // NAT64 of 100.100.100.200
-		{"[2002:6464:64c8::]", tierPrivate},   // 6to4 of 100.100.100.200
-		{"239.255.0.1", tierLinkLocal},        // IPv4 multicast
-		{"[ff02::1]", tierLinkLocal},          // IPv6 multicast
+		{"100.100.100.200", tierLinkLocal},      // Alibaba Cloud metadata
+		{"100.100.100.199", tierPrivate},        // CGNAT 100.64.0.0/10
+		{"[fd00:ec2::254]", tierLinkLocal},      // AWS IPv6 metadata
+		{"[64:ff9b::6464:64c8]", tierLinkLocal}, // NAT64 of 100.100.100.200
+		{"[2002:6464:64c8::]", tierLinkLocal},   // 6to4 of 100.100.100.200
+		{"239.255.0.1", tierLinkLocal},          // IPv4 multicast
+		{"[ff02::1]", tierLinkLocal},            // IPv6 multicast
 		{"[ff05::1:3]", tierLinkLocal},
 	} {
 		if got, ok := hostTierOf(&url.URL{Host: tc.host}); !ok || got != tc.want {
 			t.Errorf("hostTierOf(%q) = %v, %v, want %v, true", tc.host, got, ok, tc.want)
 		}
 	}
-	// A public address outside the restricted ranges is still reachable. Its CGNAT neighbor is
-	// not: the whole 100.64.0.0/10 block is private to this site, which is why the Alibaba
-	// metadata address needs no entry of its own here.
+	// Addresses outside the restricted ranges remain reachable from a public page.
 	for _, target := range []string{"http://100.128.0.1/live.m3u8", "https://cdn.example/live.m3u8"} {
 		if !SniffTargetAllowed(page, target) {
 			t.Errorf("public page capture of %q was blocked", target)

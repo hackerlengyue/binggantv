@@ -53,10 +53,10 @@ func TestWave19bSnifferRespectsHostTiers(t *testing.T) {
 		{"nas.local", tierPrivate, false, true},
 		{"nas。local", tierPrivate, false, true},
 		{"NAS.LOCAL.", tierPrivate, false, true},
-		{"local", tierPublic, true, true},
+		{"local", tierPrivate, false, true},
 		{"0.1.2.3", tierLoopback, false, false},
 		{"127.0.0.1\u200b", tierLoopback, false, false},
-		{"100.100.100.200", tierPrivate, false, true},
+		{"100.100.100.200", tierLinkLocal, false, false},
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			if tier, ok := hostTierOf(&url.URL{Host: tc.host}); !ok || tier != tc.tier {

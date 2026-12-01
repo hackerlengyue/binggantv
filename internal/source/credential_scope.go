@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"path/filepath"
+	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -1315,9 +1315,17 @@ func startSameOriginHTTPProxy(
 		closeProxy()
 	}
 
-	ext := filepath.Ext(parsed.Path)
-	if len(ext) > 6 {
+	// Path is percent-decoded. Only append a URL-safe media extension.
+	ext := path.Ext(parsed.Path)
+	if len(ext) < 2 || len(ext) > 6 {
 		ext = ""
+	}
+	for i := 1; i < len(ext); i++ {
+		b := ext[i]
+		if !('0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z') {
+			ext = ""
+			break
+		}
 	}
 	return fmt.Sprintf("http://%s/p/%s%s", baseAddr, initialToken, ext), stopFn, nil
 }

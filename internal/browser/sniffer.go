@@ -1206,8 +1206,12 @@ const (
 	tierLinkLocal
 )
 
-var carrierGradeNAT = netip.MustParsePrefix("100.64.0.0/10")
-var awsIPv6IMDS = netip.MustParseAddr("fd00:ec2::254")
+var (
+	carrierGradeNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	awsIPv6IMDS          = netip.MustParseAddr("fd00:ec2::254")
+	alibabaIPv4IMDS      = netip.MustParseAddr("100.100.100.200")
+	ipv4LimitedBroadcast = netip.MustParseAddr("255.255.255.255")
+)
 
 var (
 	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
@@ -1240,17 +1244,19 @@ func hostTierOf(u *url.URL) (hostTier, bool) {
 	if !ok {
 		return tierPublic, false
 	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return tierLoopback, true
-	}
-	if _, metadata := cloudMetadataHosts[host]; metadata {
-		return tierLinkLocal, true
-	}
-	if strings.HasSuffix(host, ".local") {
-		return tierPrivate, true
-	}
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
+		// canonicalHost already rejects malformed IPv6 literals. Apply DNS
+		// suffix rules here so an IPv6 zone cannot match them.
+		if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+			return tierLoopback, true
+		}
+		if _, metadata := cloudMetadataHosts[host]; metadata {
+			return tierLinkLocal, true
+		}
+		if host == "local" || strings.HasSuffix(host, ".local") {
+			return tierPrivate, true
+		}
 		addr = parseLegacyIPv4(host)
 	}
 	if !addr.IsValid() {
@@ -1276,7 +1282,7 @@ func addressHostTier(addr netip.Addr) hostTier {
 	case addr.IsUnspecified() || (addr.Is4() && addr.As4()[0] == 0):
 		// Unspecified addresses and IPv4's "this network" range can reach the local host.
 		return tierLoopback
-	case addr.IsLinkLocalUnicast() || addr == awsIPv6IMDS:
+	case addr.IsLinkLocalUnicast() || addr == awsIPv6IMDS || addr == alibabaIPv4IMDS || addr == ipv4LimitedBroadcast:
 		return tierLinkLocal
 	case addr.IsMulticast():
 		return tierLinkLocal
