@@ -79,10 +79,89 @@ private final class PassThroughRoutePickerView: AVRoutePickerView {
     }
 }
 
+/// KSPlayer's embedded-track search consumes matching frames. Keep the visible
+/// parts between clock ticks until they expire or a replacement arrives (including an
+/// empty bitmap clear frame).
+@MainActor
+final class EmbeddedSubtitleView: NSView {
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private let bitmap = NSImageView()
+    private var parts: [SubtitlePart] = []
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isHidden = true
+        label.alignment = .center
+        label.font = .systemFont(ofSize: 24, weight: .semibold)
+        label.textColor = .white
+        let shadow = NSShadow()
+        shadow.shadowColor = .black
+        shadow.shadowBlurRadius = 3
+        label.shadow = shadow
+        bitmap.imageScaling = .scaleProportionallyDown
+        bitmap.imageAlignment = .alignBottom
+        for child in [bitmap, label] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(child)
+        }
+        let area = safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: area.centerXAnchor),
+            label.widthAnchor.constraint(lessThanOrEqualTo: area.widthAnchor, multiplier: 0.94),
+            label.bottomAnchor.constraint(equalTo: area.bottomAnchor, constant: -12),
+            bitmap.leadingAnchor.constraint(equalTo: area.leadingAnchor),
+            bitmap.trailingAnchor.constraint(equalTo: area.trailingAnchor),
+            bitmap.topAnchor.constraint(equalTo: area.topAnchor),
+            bitmap.bottomAnchor.constraint(equalTo: label.bottomAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(track: any SubtitleInfo, time: TimeInterval) {
+        let cueTime = time - track.delay
+        var visible = parts.filter { $0 == cueTime }
+        for next in track.search(for: cueTime) {
+            // FFmpeg emits a new picture (or an empty frame) to end an
+            // open-ended bitmap cue. Finite text cues may legitimately overlap.
+            visible.removeAll { $0.end == .infinity && $0.start < next.start }
+            if next.text?.length ?? 0 > 0 || next.image != nil {
+                visible.append(next)
+            } else {
+                visible.removeAll()
+            }
+        }
+        guard !visible.elementsEqual(parts, by: { $0 === $1 }) else { return }
+        parts = visible
+        let text = NSMutableAttributedString()
+        for part in visible {
+            if let line = part.text, line.length > 0 {
+                if text.length > 0 { text.append(NSAttributedString(string: "\n")) }
+                text.append(line)
+            }
+        }
+        label.attributedStringValue = text
+        bitmap.image = visible.last(where: { $0.image != nil })?.image
+        isHidden = visible.isEmpty
+    }
+
+    func clear() {
+        parts.removeAll()
+        bitmap.image = nil
+        label.stringValue = ""
+        isHidden = true
+    }
+}
+
 @MainActor
 final class ApplePlayerView: NSView, Player {
     private let videoHostView = NSView(frame: .zero)
     private(set) var playerLayer: KSPlayerLayer?
+    private let embeddedSubtitles = EmbeddedSubtitleView(frame: .zero)
+    private weak var selectedEmbeddedTrack: (any SubtitleInfo)?
     private var currentOptions: KSOptions?
     private var currentRequest: OpenRequest?
 
@@ -199,6 +278,7 @@ final class ApplePlayerView: NSView, Player {
         // The run loop retains the timer; stop it when the Go side drops the
         // object without calling close.
         pollTimer?.invalidate()
+        runOnMainThread { [embeddedSubtitles] in embeddedSubtitles.clear() }
     }
 
     // Never intercept pointer events so Go Liquid Glass overlays, double-click,
@@ -281,6 +361,7 @@ final class ApplePlayerView: NSView, Player {
 
     func seek(posSec: Double) {
         guard !closed, posSec.isFinite, let layer = playerLayer else { return }
+        embeddedSubtitles.clear()
         let target = max(0, posSec)
         // A seek issued while the engine sits in "ready" (a resume or restart
         // requested before the first frame) must keep playing. Reading only the
@@ -289,6 +370,7 @@ final class ApplePlayerView: NSView, Player {
         layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self, weak layer] _ in
             DispatchQueue.main.async {
                 guard let self, let layer, self.playerLayer === layer else { return }
+                self.updateEmbeddedSubtitles(at: layer.player.currentPlaybackTime)
                 self.emitSnapshot()
             }
         }
@@ -341,6 +423,10 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func selectSubtitleTrack(trackID: Int) {
+        if trackID < 0 {
+            selectedEmbeddedTrack = nil
+            embeddedSubtitles.clear()
+        }
         guard !closed, let player = playerLayer?.player, player.isReadyToPlay else { return }
         let tracks = player.tracks(mediaType: .subtitle)
         if trackID < 0 {
@@ -352,10 +438,39 @@ final class ApplePlayerView: NSView, Player {
             return
         }
         if let target = tracks.first(where: { Int($0.trackID) == trackID }) {
+            let wasEnabled = target.isEnabled
             player.select(track: target)
+            if let me = player as? KSMEPlayer, let info = target as? any SubtitleInfo {
+                if selectedEmbeddedTrack !== info {
+                    embeddedSubtitles.clear()
+                    selectedEmbeddedTrack = info
+                }
+                // Disabled streams were discarded during read-ahead. Refill
+                // from the playhead so selecting a buffered VOD has cues.
+                if !wasEnabled, me.seekable, currentOptions?.isLiveStream == false,
+                   me.playbackState != .seeking {
+                    seek(posSec: me.currentPlaybackTime)
+                } else {
+                    updateEmbeddedSubtitles(at: me.currentPlaybackTime)
+                }
+            }
             invalidateTrackCache()
             emitSnapshot()
         }
+    }
+
+    private func updateEmbeddedSubtitles(at time: TimeInterval) {
+        guard let track = selectedEmbeddedTrack else {
+            if !embeddedSubtitles.isHidden { embeddedSubtitles.clear() }
+            return
+        }
+        guard let me = playerLayer?.player as? KSMEPlayer, me.isReadyToPlay,
+              me.playbackState != .seeking, me.playbackState != .finished,
+              track.isEnabled, time.isFinite else {
+            embeddedSubtitles.clear()
+            return
+        }
+        embeddedSubtitles.update(track: track, time: time)
     }
 
     func setQualityEnhance(enabled: Bool) {
@@ -423,6 +538,7 @@ final class ApplePlayerView: NSView, Player {
         } onDismiss: { [weak self] restore in
             self?.finishPanelPiP(restore: restore)
         }
+        embeddedSubtitles.removeFromSuperview()
         pipPanel = panel
         panel.updatePlayback(isPlaying: player.isPlaying)
         panel.orderFrontRegardless()
@@ -664,8 +780,7 @@ final class ApplePlayerView: NSView, Player {
         // always using the library default.
         options.deinterlaceMode = req.deinterlaceDoubleRate ? 1 : 0
         options.forceAVSync = req.forceAVSync
-        // Subtitles are rendered by the app's own Go overlay: do not let
-        // KSPlayer auto-pick an embedded subtitle or decode every text track.
+        // Go owns track selection, including disabling native captions for translation.
         options.autoSelectEmbedSubtitle = false
         options.videoDelay = -Double(req.audioDelayMs) / 1000.0
         options.startPlayRate = Float(desiredRate)
@@ -796,6 +911,7 @@ final class ApplePlayerView: NSView, Player {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        embeddedSubtitles.removeFromSuperview()
         for sub in videoHostView.subviews {
             sub.removeFromSuperview()
         }
@@ -812,6 +928,9 @@ final class ApplePlayerView: NSView, Player {
         view.autoresizingMask = [.width, .height]
         view.frame = videoHostView.bounds
         videoHostView.addSubview(view)
+        if player is KSMEPlayer {
+            addSubview(embeddedSubtitles, positioned: .above, relativeTo: videoHostView)
+        }
         layoutVideoHost()
     }
 
@@ -919,6 +1038,9 @@ final class ApplePlayerView: NSView, Player {
         } else {
             targetFrame = b
         }
+        if embeddedSubtitles.superview != nil, embeddedSubtitles.frame != targetFrame {
+            embeddedSubtitles.frame = targetFrame
+        }
         if videoHostView.frame != targetFrame {
             videoHostView.frame = targetFrame
         }
@@ -968,6 +1090,9 @@ final class ApplePlayerView: NSView, Player {
     }
 
     private func teardownLayer(resetState: Bool) {
+        selectedEmbeddedTrack = nil
+        embeddedSubtitles.clear()
+        embeddedSubtitles.removeFromSuperview()
         desiredPlaying = false
         stopPolling()
         pipActiveCancellable?.cancel()
@@ -1493,6 +1618,8 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
         // If KSPlayerLayer fell back to secondPlayerType, re-apply settings & view wiring.
         let currentPlayerID = ObjectIdentifier(layer.player as AnyObject)
         if attachedPlayerID != currentPlayerID {
+            selectedEmbeddedTrack = nil
+            embeddedSubtitles.clear()
             invalidateTrackCache()
             // The route picker retains the previous AVQueuePlayer until rebound.
             bindAirPlayPickerPlayer()
@@ -1533,9 +1660,11 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "paused"
             desiredPlaying = false
         case .playedToTheEnd:
+            embeddedSubtitles.clear()
             stateString = "ended"
             desiredPlaying = false
         case .error:
+            embeddedSubtitles.clear()
             // player(layer:finish:) owns the failure snapshot: it carries the
             // described error and HTTP status. Emitting here would publish
             // "failed" with an empty error first.
@@ -1558,6 +1687,7 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
 
     func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
         guard layer === playerLayer else { return }
+        updateEmbeddedSubtitles(at: currentTime)
         if currentTime.isFinite { currentPosition = max(0, currentTime) }
         if totalTime.isFinite { currentDuration = max(0, totalTime) }
         bufferingProgress = Double(layer.bufferingProgress)

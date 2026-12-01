@@ -1,0 +1,136 @@
+import AppKit
+import Testing
+@testable import Appleplayer
+@testable import KSPlayer
+
+@MainActor
+struct SwiftMEPlayerEmbeddedSubtitleTests {
+    @Test func selectedEmbeddedTextFollowsPlaybackAndSeeks() async throws {
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        layer.prepareToPlay()
+        try await waitFor("MEPlayer to prepare") { layer.player.isReadyToPlay }
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let label = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first)
+        let track = try #require(layer.player.tracks(mediaType: .subtitle).first)
+        #expect(overlay.isHidden)
+        #expect(overlay.hitTest(.zero) == nil)
+        view.setFrameSize(NSSize(width: 800, height: 450))
+        view.layoutSubtreeIfNeeded()
+        #expect(overlay.frame == view.bounds)
+        view.selectSubtitleTrack(trackID: Int(track.trackID))
+        view.play()
+        try await waitFor("embedded MOV_TEXT cue") { !overlay.isHidden && label.stringValue == "Loop test" }
+        view.layoutSubtreeIfNeeded()
+        #expect(label.frame.width > 0 && label.frame.height > 0 && overlay.bounds.contains(label.frame))
+        try await waitFor("cue to expire") { layer.player.currentPlaybackTime > 0.9 && overlay.isHidden }
+        #expect(label.stringValue.isEmpty)
+
+        // The checked-in clip has a cue from 0.1 to 0.9s followed by a gap.
+        view.seek(posSec: 0)
+        view.play()
+        try await waitFor("cue after rewind") { !overlay.isHidden && label.stringValue == "Loop test" }
+        view.seek(posSec: 1.2)
+        #expect(overlay.isHidden && label.stringValue.isEmpty)
+        try await waitFor("seek into the gap") {
+            layer.player.playbackState != .seeking && layer.player.currentPlaybackTime >= 1.2
+        }
+        #expect(overlay.isHidden && label.stringValue.isEmpty)
+
+        view.seek(posSec: 0)
+        view.play()
+        try await waitFor("cue before deselection") { !overlay.isHidden }
+        view.selectSubtitleTrack(trackID: -1)
+        #expect(overlay.isHidden && label.stringValue.isEmpty)
+        view.player(layer: layer, currentTime: 0.5, totalTime: 2)
+        #expect(overlay.isHidden)
+    }
+
+    @Test func bitmapClearsOnDeselectEngineReplacementAndClose() async throws {
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        layer.prepareToPlay()
+        try await waitFor("MEPlayer to prepare") { layer.player.isReadyToPlay }
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let imageView = try #require(overlay.subviews.compactMap { $0 as? NSImageView }.first)
+        let part = SubtitlePart(1.2, 1.8, attributedString: nil)
+        let cg = try #require(CGContext(data: nil, width: 24, height: 8, bitsPerComponent: 8,
+                                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        cg.setFillColor(NSColor.white.cgColor)
+        cg.fill(CGRect(x: 0, y: 0, width: 24, height: 8))
+        part.image = NSImage(cgImage: try #require(cg.makeImage()), size: .zero)
+        func showBitmap(on layer: KSPlayerLayer) async throws {
+            try await waitFor("MEPlayer to prepare") { layer.player.isReadyToPlay }
+            let track = try #require(layer.player.tracks(mediaType: .subtitle).first as? FFmpegAssetTrack)
+            view.selectSubtitleTrack(trackID: Int(track.trackID))
+            try await waitFor("subtitle selection seek") { layer.player.playbackState != .seeking }
+            let decoder = try #require(track.subtitle)
+            decoder.outputRenderQueue.push(SubtitleFrame(part: part, timebase: track.timebase))
+            view.player(layer: layer, currentTime: 1.3, totalTime: 2)
+            // Embedded searches consume their result. Keep the image until its end.
+            view.player(layer: layer, currentTime: 1.5, totalTime: 2)
+            #expect(!overlay.isHidden && imageView.image === part.image)
+        }
+        try await showBitmap(on: layer)
+        view.player(layer: layer, currentTime: 1.9, totalTime: 2)
+        #expect(overlay.isHidden && imageView.image == nil)
+        try await showBitmap(on: layer)
+        view.selectSubtitleTrack(trackID: -1)
+        #expect(overlay.isHidden && imageView.image == nil)
+        try await showBitmap(on: layer)
+        layer.player = KSAVPlayer(url: layer.url, options: layer.options)
+        view.player(layer: layer, state: .preparing)
+        #expect(overlay.superview == nil && overlay.isHidden && imageView.image == nil)
+
+        try view.open(req: request(engine: "ksplayer"))
+        let newLayer = try #require(view.playerLayer)
+        newLayer.prepareToPlay()
+        try await showBitmap(on: newLayer)
+        try view.close()
+        #expect(overlay.superview == nil && overlay.isHidden && imageView.image == nil)
+    }
+
+    @Test func droppingPlayerWithoutCloseReleasesOwnerAndClearsCaption() async throws {
+        weak var owner: ApplePlayerView?
+        let overlay: EmbeddedSubtitleView
+        do {
+            let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+            owner = view
+            try view.open(req: request(engine: "ksplayer"))
+            let layer = try #require(view.playerLayer)
+            layer.prepareToPlay()
+            try await waitFor("MEPlayer to prepare") { layer.player.isReadyToPlay }
+            overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+            let track = try #require(layer.player.tracks(mediaType: .subtitle).first)
+            view.selectSubtitleTrack(trackID: Int(track.trackID))
+            view.play()
+            try await waitFor("visible caption before releasing owner") { !overlay.isHidden }
+            withExtendedLifetime(view) {}
+        }
+        try await waitFor("player deinit") { owner == nil }
+        #expect(overlay.isHidden && overlay.superview == nil)
+    }
+
+    private func request(engine: String) -> OpenRequest {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Fixtures/loop-subtitles.mp4")
+        return OpenRequest(url: url.path, engine: engine, userAgent: "", referer: "", preferredDPI: "",
+                           timeoutSec: 0, forceAVSync: false, hardwareDecode: false, secondOpen: false,
+                           miniBufferSec: 0.2, autoDeinterlace: false, deinterlaceDoubleRate: false,
+                           rtspOverTCP: false, audioDelayMs: 0, qualityEnhance: false, frameInterp: false,
+                           aspectMode: 0, autoPlay: false, volume: 0, muted: true, rate: 0.5)
+    }
+
+    private func waitFor(_ description: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !condition() {
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description)")
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
