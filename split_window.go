@@ -413,6 +413,7 @@ type splitWindowState struct {
 	pickerSource       int  // 0 = active config, 1 = favorites
 	pickerFocusSearch  bool // auto-focus search bar when opening picker
 	pickerFocusList    bool // move focus to picker list when arrowing from search
+	pickerScrollReset  bool
 	pickerSearchHandle ui.Handle
 	pickerListHandle   ui.Handle
 	toolbarFocus       int  // FocusBind value for toolbar buttons to clear focus after activation
@@ -1272,6 +1273,7 @@ func (a *app) renderSplitPicker(c *ui.Context, s *splitWindowState) {
 				})
 				if s.pickerQuery != prevQuery {
 					s.pickerSelected = -1
+					s.pickerScrollReset = true
 				}
 				if s.pickerFocusSearch {
 					s.pickerFocusSearch = false
@@ -1310,6 +1312,7 @@ func (a *app) renderSplitPicker(c *ui.Context, s *splitWindowState) {
 				if s.pickerSource != prevSource {
 					s.pickerSelected = -1
 					s.pickerFilterValid = false
+					s.pickerScrollReset = true
 				}
 			})
 
@@ -1332,6 +1335,10 @@ func (a *app) renderSplitPicker(c *ui.Context, s *splitWindowState) {
 				listTheme.AccentText = origTheme.Text
 				ui.Themed(c.Key("sp-picker-list-theme"), &listTheme).Background(ui.Transparent).Fill().Children(func() {
 					ls := ui.Local(c.Root(), "sp-picker-list-state", func() ui.ListState { return ui.ListState{} })
+					if s.pickerScrollReset {
+						ls.ScrollTo(0, ui.Start)
+						s.pickerScrollReset = false
+					}
 					ls.Selected = &s.pickerSelected
 					lv := ui.List(c.Key("sp-picker-list"), ls, len(entries))
 					lv.Bind(&s.pickerListHandle)
@@ -1470,6 +1477,7 @@ func (a *app) openSplitPicker(idx int) {
 	}
 	s.pickerFocusSearch = true
 	s.pickerFocusList = false
+	s.pickerScrollReset = true
 	s.pickerFilterValid = false
 }
 
@@ -1638,7 +1646,7 @@ func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
 			return
 		}
 		if !advanceSplitSlotRoute(slot) {
-			a.finishSplitSlotRouteFailure(idx, slot, failure)
+			a.finishSplitSlotRouteFailure(s, idx, failure)
 			return
 		}
 	}
@@ -2423,7 +2431,7 @@ func (a *app) failSplitSlotRoute(idx int, failure string) {
 		a.startSlotPlayback(idx)
 		return
 	}
-	a.finishSplitSlotRouteFailure(idx, slot, failure)
+	a.finishSplitSlotRouteFailure(s, idx, failure)
 }
 
 func advanceSplitSlotRoute(slot *splitSlot) bool {
@@ -2440,10 +2448,17 @@ func advanceSplitSlotRoute(slot *splitSlot) bool {
 	return true
 }
 
-func (a *app) finishSplitSlotRouteFailure(idx int, slot *splitSlot, failure string) {
+func (a *app) finishSplitSlotRouteFailure(s *splitWindowState, idx int, failure string) {
+	slot := &s.slots[idx]
+	// Rejecting a new, inactive tile during setup should leave selection alone.
+	reconcileAudio := idx == s.activeSlot || slot.startID != 0 || s.mutedMainPlayerBySplit
 	a.stopSplitSlotResources(idx)
 	slot.claimAudioOnStart = false
 	slot.errMsg = failure
+	if reconcileAudio {
+		a.reconcileSplitAudioOwner(s)
+	}
+	a.applySplitAudioFocus()
 }
 
 // retrySplitSlotPlayback starts a fresh manual attempt, clearing the one-shot
@@ -2706,10 +2721,12 @@ func (a *app) focusSplitSlot(idx int) {
 		return
 	}
 	unmuted := false
-	if s.slots[idx].channel != nil && s.globalMuted {
+	if s.globalMuted {
 		s.globalMuted = false
 		unmuted = true
-		a.muteMainPlayerForSplit()
+		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
 	}
 	if s.activeSlot == idx && !unmuted {
 		return
@@ -2735,7 +2752,9 @@ func (a *app) toggleSplitSlotAudio(idx int) {
 	}
 	s.globalMuted = false
 	s.activeSlot = idx
-	a.muteMainPlayerForSplit()
+	if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+		a.muteMainPlayerForSplit()
+	}
 	a.applySplitAudioFocus()
 }
 
@@ -2758,7 +2777,9 @@ func (a *app) handleSplitAudioReadoutClick() {
 		}
 		s.globalMuted = false
 		s.activeSlot = target
-		a.muteMainPlayerForSplit()
+		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
 		a.applySplitAudioFocus()
 		return
 	}
@@ -3043,10 +3064,7 @@ func (a *app) swapSplitSlotWithMain(idx int) {
 	a.applySplitAudioFocus()
 }
 
-// closeSplitSlot releases one slot and moves the audio focus to another live slot, or to slot 0.
-// Closing the tile that emptied the window hands the sound back to the single
-// player, exactly as 清空全部 and closing the window do, so a user who closes
-// every tile through their own X buttons is never left with silence.
+// closeSplitSlot releases one slot and reconciles the remaining audio owners.
 func (a *app) closeSplitSlot(idx int) {
 	if idx < 0 || idx >= maxSplitSlots {
 		return
@@ -3057,20 +3075,33 @@ func (a *app) closeSplitSlot(idx int) {
 	}
 	a.stopSplitSlotResources(idx)
 	s.slots[idx] = splitSlot{}
-	if s.activeSlot == idx {
-		next := 0
+	a.reconcileSplitAudioOwner(s)
+	a.applySplitAudioFocus()
+}
+
+// reconcileSplitAudioOwner prefers a playing or loading tile after an audio
+// owner disappears. Idle and failed tiles only retain the visual selection.
+func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
+	isLive := func(i int) bool {
+		slot := &s.slots[i]
+		return slot.channel != nil && (slot.loading || splitSlotActivelyPlaying(slot))
+	}
+	if s.activeSlot < 0 || s.activeSlot >= len(s.slots) || !isLive(s.activeSlot) {
+		next := -1
 		for i := range s.slots {
-			if s.slots[i].channel != nil {
+			if isLive(i) {
 				next = i
 				break
 			}
+			if next < 0 && s.slots[i].channel != nil {
+				next = i
+			}
 		}
-		s.activeSlot = next
+		s.activeSlot = max(0, next)
 	}
-	if splitPopulatedCount(s) == 0 {
+	if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
 		a.restoreMainPlayerAudioAfterSplit(s)
 	}
-	a.applySplitAudioFocus()
 }
 
 // clearSplitSlots empties every slot without closing the window. Like

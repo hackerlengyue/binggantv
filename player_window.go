@@ -5523,9 +5523,11 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 		FollowingPrograms:   a.followingCatchupPrograms(prog),
 	}
 	a.playerExtra().catchupQueueProgressIDs = a.buildCatchupQueueProgressIDs(prog, mode, template, progressID)
+	a.resetPlayerRouteControls()
 	// Choosing a programme is an explicit play request; a prior terminal
 	// failure left playing=false and the catchup attach would open paused.
 	a.player.playing = true
+	a.claimMainPlayerAudio()
 	a.startPlayerPlayback()
 	return true
 }
@@ -5641,8 +5643,10 @@ func (a *app) exitCatchupToLive() {
 	a.player.lookback = nil
 	a.playerExtra().catchupQueueProgressIDs = nil
 	a.resetPlaybackFallbackState()
+	a.resetPlayerRouteControls()
 	a.player.autoNextHops = 0
 	a.player.playing = true
+	a.claimMainPlayerAudio()
 	a.startPlayerPlayback()
 }
 
@@ -6264,7 +6268,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	}
 	if !enhanced && (fusionAudioURL != "" || !needStalkerResolve) && requiresRelay(rawURL, castHdrs, castRef) {
 		a.player.dlnaStatus.Error = relayRequiredNotice
-		a.setNotice(a.player.dlnaStatus.Error, true)
+		a.setNotice(a.trPlayer(relayRequiredNotice), true)
 		return
 	}
 	// Build the relay's StreamOptions from UI-thread settings now, so the cast
@@ -6366,7 +6370,8 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 					return
 				}
 				a.player.dlnaStatus = cur
-				a.setNotice(cur.Error, true)
+				a.player.dlnaActiveCtrlID = a.dlnaCtrl.ActiveCastID()
+				a.setNotice(a.trPlayer(relayRequiredNotice), true)
 			})
 			return
 		}
@@ -9171,6 +9176,11 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		// Desktop ergonomics: the canvas carries the full player action menu on
 		// right-click, including 在分屏中打开 and copy-stream-URL.
 		canvasEl.ContextMenu(func(m *ui.Menu) { a.buildPlayerCanvasMenu(c, m) })
+		// Check before click handling can dismiss the drawer.
+		if canvasEl.DoubleClicked() && !a.player.drawerOpen && !a.player.dlnaModalOpen &&
+			!ex.fusionCalOpen && !ex.subAdjustMode && a.player.loadErr == "" {
+			a.togglePlayerFullScreen()
+		}
 		canvasClicked := canvasEl.Clicked()
 		if canvasClicked {
 			a.notePlayerInteraction()
@@ -9187,13 +9197,6 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			}
 		}
 		focusPlayer := func() { rootEl.Focus(ui.FocusOptions{PreventScroll: true}) }
-		// Double click on the video canvas toggles fullscreen, as every desktop
-		// player does. MyGo only reports a double click when both presses land on
-		// the same element within the platform's double-click time and distance,
-		// so two distant clicks never toggle fullscreen.
-		if canvasEl.DoubleClicked() {
-			a.togglePlayerFullScreen()
-		}
 		canvasEl.Children(func() {
 			// Use the same frame clock for the idle deadline and the fade.
 			fade := float32(1)
@@ -11835,10 +11838,13 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 				i := indexAt(row)
 				if &progs[i] == liveRow {
 					state.ScrollTo(row+diagOffset, ui.Start)
+					*scrolledToLive = true
 					break
 				}
 			}
-			*scrolledToLive = true
+			if !a.player.epgLoading && rowCount > 0 {
+				*scrolledToLive = true
+			}
 		}
 		footer := func() {
 			// APTV bottom footer bar: 正在播放 + 查看节目单来源详情 (26-player-epg.png).
@@ -12455,8 +12461,7 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 	}
 	m.Separator()
 
-	ch := a.activeRouteChannel()
-	if ch != nil {
+	if ch := a.player.channel; ch != nil {
 		cfg := a.findConfigByID(a.player.configID)
 		isFav := a.isChannelFavorited(cfg, ch)
 		favLbl := tr("收藏")
@@ -12476,7 +12481,7 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 		}
 	}
 	a.buildCurrentExternalPlayerMenu(m)
-	if ch != nil && isSplitFusionChannel(ch) {
+	if ch := a.activeRouteChannel(); ch != nil && isSplitFusionChannel(ch) {
 		m.Separator()
 		if m.Item(tr("音画同步校准")).Checked(a.playerExtra().fusionCalOpen).Chosen() {
 			a.openFusionCalibration()
@@ -12630,7 +12635,8 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 		castSection(layout.BlockFilled, 10, 12).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, tr("增强投屏（中继转封装）")).FontSize(13).FontWeight(500).TextColor(tk.Text).Grow(1).MinWidth(0)
-				choice.Switch(c.Key("pw-dlna-enhanced"), &a.player.dlnaEnhanced, choice.SwitchProps{})
+				choice.Switch(c.Key("pw-dlna-enhanced"), &a.player.dlnaEnhanced, choice.SwitchProps{}).
+					Label(tr("增强投屏（中继转封装）"))
 			})
 		})
 
@@ -12695,7 +12701,8 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
 					ui.Text(c, tr("音量")).FontSize(11.5).TextColor(tk.TextDescription)
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						volSl := choice.Slider(c.Key("dlna-vol"), &a.player.dlnaVolume, choice.SliderProps{Min: 0, Max: 100, Disabled: controlsDisabled})
+						volSl := choice.Slider(c.Key("dlna-vol"), &a.player.dlnaVolume, choice.SliderProps{Min: 0, Max: 100, Disabled: controlsDisabled}).
+							Label(tr("音量"))
 						if volSl.Changed() && !controlsDisabled {
 							a.queueDLNAVolumeAsync(int(a.player.dlnaVolume))
 						}
@@ -12820,7 +12827,7 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 		if a.dlnaRecvRunning && a.dlnaRecvAddr != "" {
 			// APTV Ch. 9: a running receiver is only useful if senders can find
 			// it, so surface its name and the upload endpoint with a copy action.
-			recvName := "饼干TV"
+			recvName := tr("饼干TV")
 			if a.dlnaRecv != nil && strings.TrimSpace(a.dlnaRecv.FriendlyName) != "" {
 				recvName = strings.TrimSpace(a.dlnaRecv.FriendlyName)
 			}
