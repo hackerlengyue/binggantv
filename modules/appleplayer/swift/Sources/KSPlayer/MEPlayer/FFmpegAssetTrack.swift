@@ -53,7 +53,8 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         }
     }
     var startTime = CMTime.zero
-    var codecpar: AVCodecParameters
+    private let ownedCodecParameters: UnsafeMutablePointer<AVCodecParameters>
+    var codecpar: UnsafePointer<AVCodecParameters> { UnsafePointer(ownedCodecParameters) }
     var timebase: Timebase = .defaultValue
     let bitsPerRawSample: Int32
     // audio
@@ -101,8 +102,9 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     }
 
     convenience init?(stream: UnsafeMutablePointer<AVStream>, selectionChanged: @escaping () -> Void) {
-        let codecpar = stream.pointee.codecpar.pointee
-        self.init(codecpar: codecpar)
+        guard let source = stream.pointee.codecpar else { return nil }
+        self.init(copying: source)
+        let codecpar = self.codecpar.pointee
         isAttachedPicture = stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC != 0
         self.selectionChanged = selectionChanged
         streamLock.withLock { _stream = stream }
@@ -167,8 +169,17 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         //        avcodec_string(&buf, buf.count, codecpar, 0)
     }
 
-    init?(codecpar: AVCodecParameters) {
-        self.codecpar = codecpar
+    convenience init?(codecpar: AVCodecParameters) {
+        var codecpar = codecpar
+        self.init(copying: &codecpar)
+    }
+
+    private init?(copying source: UnsafePointer<AVCodecParameters>) {
+        var allocation = avcodec_parameters_alloc()
+        guard let parameters = allocation else { return nil }
+        defer { avcodec_parameters_free(&allocation) }
+        guard avcodec_parameters_copy(parameters, source) >= 0 else { return nil }
+        let codecpar = parameters.pointee
         bitRate = codecpar.bit_rate
         // codec_tag byte order is LSB first CMFormatDescription.MediaSubType(rawValue: codecpar.codec_tag.bigEndian)
         let codecType = codecpar.codec_id.mediaSubType
@@ -261,7 +272,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
                     guard avio_open_dyn_buf(&ioContext) == 0 else {
                         return nil
                     }
-                    ff_isom_write_vpcc(nil, ioContext, nil, 0, &self.codecpar)
+                    ff_isom_write_vpcc(nil, ioContext, nil, 0, parameters)
                     extradataSize = avio_close_dyn_buf(ioContext, &extradata)
                     guard let extradata else {
                         return nil
@@ -329,19 +340,29 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         bitsPerRawSample = codecpar.bits_per_raw_sample
         isImageSubtitle = [AV_CODEC_ID_DVD_SUBTITLE, AV_CODEC_ID_DVB_SUBTITLE, AV_CODEC_ID_DVB_TELETEXT, AV_CODEC_ID_HDMV_PGS_SUBTITLE].contains(codecpar.codec_id)
         trackID = 0
+        ownedCodecParameters = parameters
+        allocation = nil
+    }
+
+    deinit {
+        var allocation: UnsafeMutablePointer<AVCodecParameters>? = ownedCodecParameters
+        avcodec_parameters_free(&allocation)
     }
 
     public var naturalSize: CGSize {
         if let formatDescription {
             return formatDescription.naturalSize
         }
-        let sar = codecpar.sample_aspect_ratio.size
-        return CGSize(width: CGFloat(codecpar.width), height: CGFloat(codecpar.height) * sar.height / sar.width)
+        let parameters = codecpar.pointee
+        let sar = parameters.sample_aspect_ratio.size
+        return CGSize(width: CGFloat(parameters.width), height: CGFloat(parameters.height) * sar.height / sar.width)
     }
 
     func createContext(options: KSOptions, hardwareDecode: Bool? = nil) throws -> UnsafeMutablePointer<AVCodecContext> {
-        var parameters = codecpar
-        return try parameters.createContext(options: options, hardwareDecode: hardwareDecode)
+        try withExtendedLifetime(self) {
+            var parameters = codecpar.pointee
+            return try parameters.createContext(options: options, hardwareDecode: hardwareDecode)
+        }
     }
 
     public var isEnabled: Bool {
@@ -364,13 +385,14 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
 
 extension FFmpegAssetTrack {
     var pixelFormatType: OSType? {
-        let format = AVPixelFormat(codecpar.format)
+        let parameters = codecpar.pointee
+        let format = AVPixelFormat(parameters.format)
         // VideoToolbox supplies a Core Video buffer and can request a packed
         // destination even when FFmpeg describes the source as planar.
         if format.isPlanar444Alpha {
             return kCVPixelFormatType_4444AYpCbCr16
         }
-        return format.osType(fullRange: formatDescription?.fullRangeVideo ?? format.isFullRange(codecpar.color_range))
+        return format.osType(fullRange: formatDescription?.fullRangeVideo ?? format.isFullRange(parameters.color_range))
     }
 
     /// Channel count the container declares for this audio stream, before the
@@ -381,6 +403,6 @@ extension FFmpegAssetTrack {
         if let audioDescriptor {
             return audioDescriptor.sourceChannelCount
         }
-        return codecpar.ch_layout.safeChannelCount
+        return codecpar.pointee.ch_layout.safeChannelCount
     }
 }

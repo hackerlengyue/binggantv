@@ -69,6 +69,8 @@ class VideoSwscale: FrameTransfer {
 }
 
 class VideoSwresample: FrameChange {
+    private let resourceLock = NSLock()
+    private var isShutDown = false
     private var imgConvertCtx: OpaquePointer?
     private var format: AVPixelFormat = AV_PIX_FMT_NONE
     private var height: Int32 = 0
@@ -89,8 +91,13 @@ class VideoSwresample: FrameChange {
         self.isDovi = isDovi
     }
 
+    deinit { shutdown() }
+
     func change(avframe: UnsafeMutablePointer<AVFrame>, hasHDRVivid: Bool) -> MEFrame {
+        resourceLock.lock()
+        defer { resourceLock.unlock() }
         let frame = VideoVTBFrame(fps: fps, isDovi: isDovi)
+        guard !isShutDown else { return frame }
         if avframe.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
             if let data = avframe.pointee.data.3 {
                 let pixelBuffer = Unmanaged<CVPixelBuffer>.fromOpaque(data).takeUnretainedValue()
@@ -100,7 +107,7 @@ class VideoSwresample: FrameChange {
                 frame.corePixelBuffer = pixelBuffer
             }
         } else {
-            frame.corePixelBuffer = transfer(frame: avframe.pointee, hasHDRVivid: hasHDRVivid)
+            frame.corePixelBuffer = transferFrameLocked(avframe.pointee, hasHDRVivid: hasHDRVivid)
         }
         return frame
     }
@@ -140,6 +147,13 @@ class VideoSwresample: FrameChange {
     }
 
     func transfer(frame: AVFrame, hasHDRVivid: Bool = false) -> PixelBufferProtocol? {
+        resourceLock.withLock {
+            guard !isShutDown else { return nil }
+            return transferFrameLocked(frame, hasHDRVivid: hasHDRVivid)
+        }
+    }
+
+    private func transferFrameLocked(_ frame: AVFrame, hasHDRVivid: Bool) -> PixelBufferProtocol? {
         let format = AVPixelFormat(rawValue: frame.format)
         let width = frame.width
         let height = frame.height
@@ -147,7 +161,7 @@ class VideoSwresample: FrameChange {
         let fullRange = format.isFullRange(frame.color_range)
         let needsConversion = dstWidth != nil || dstHeight != nil || dstFormat != nil
         if format.leftShift == 0 || needsConversion,
-           let pbuf = transfer(format: format, width: width, height: height, data: Array(tuple: frame.data), linesize: Array(tuple: frame.linesize), fullRange: fullRange)
+           let pbuf = transferLocked(format: format, width: width, height: height, data: Array(tuple: frame.data), linesize: Array(tuple: frame.linesize), fullRange: fullRange)
         {
             pbuf.aspectRatio = frame.sample_aspect_ratio.size
             if !pbuf.applyHDRColorMetadata(from: frame, bitDepth: format.bitDepth, hasHDRVivid: hasHDRVivid) {
@@ -173,6 +187,13 @@ class VideoSwresample: FrameChange {
     }
 
     func transfer(format: AVPixelFormat, width: Int32, height: Int32, data: [UnsafeMutablePointer<UInt8>?], linesize: [Int32], fullRange: Bool = false) -> CVPixelBuffer? {
+        resourceLock.withLock {
+            guard !isShutDown else { return nil }
+            return transferLocked(format: format, width: width, height: height, data: data, linesize: linesize, fullRange: fullRange)
+        }
+    }
+
+    private func transferLocked(format: AVPixelFormat, width: Int32, height: Int32, data: [UnsafeMutablePointer<UInt8>?], linesize: [Int32], fullRange: Bool) -> CVPixelBuffer? {
         let planeCount = Int(format.planeCount)
         guard width > 0, height > 0, planeCount > 0, data.count >= planeCount, linesize.count >= planeCount,
               (0 ..< planeCount).allSatisfy({ plane in
@@ -277,11 +298,15 @@ class VideoSwresample: FrameChange {
     }
 
     func shutdown() {
-        sws_freeContext(imgConvertCtx)
-        imgConvertCtx = nil
-        if let pool {
-            CVPixelBufferPoolFlush(pool, .excessBuffers)
-            self.pool = nil
+        resourceLock.withLock {
+            guard !isShutDown else { return }
+            isShutDown = true
+            sws_freeContext(imgConvertCtx)
+            imgConvertCtx = nil
+            if let pool {
+                CVPixelBufferPoolFlush(pool, .excessBuffers)
+                self.pool = nil
+            }
         }
     }
 }

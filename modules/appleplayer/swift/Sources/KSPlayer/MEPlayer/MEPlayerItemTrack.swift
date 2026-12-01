@@ -178,10 +178,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         }
         _seekTime = seekTarget
         _isEndOfFile = false
+        _isLoopModel = false
         _state = .flush
         stateLock.unlock()
         outputRenderQueue.flush()
-        isLoopModel = false
     }
 
     func putPacket(packet: Packet) {
@@ -331,8 +331,11 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             decoderMap[trackID] = decoder
         }
         let nominalFrameRate = packet.assetTrack.nominalFrameRate
+        let hardwareDecoder = decoder as? VideoToolboxDecode
+        let usesVideoToolbox = hardwareDecoder != nil
 //        var startTime = CACurrentMediaTime()
-        let completion: (Result<MEFrame, Error>, () -> Bool) -> Void = { [weak self] result, isCurrent in
+        // A VideoToolbox session may retain pending output callbacks.
+        let completion: (Result<MEFrame, Error>, () -> Bool) -> Void = { [weak self, weak hardwareDecoder] result, isCurrent in
             guard let self else {
                 return
             }
@@ -345,7 +348,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 // A hardware frame came out: this is the only place that decides
                 // hardware is healthy again. Runs on the VT callback thread, so
                 // it takes `stateLock` only.
-                if decoder is VideoToolboxDecode {
+                if usesVideoToolbox {
                     self.noteHardwareFrame(isCurrent: isCurrent)
                 }
                 guard self.shouldOutput(frame, isCurrent: isCurrent) else { return }
@@ -363,16 +366,16 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 }
             } catch {
                 KSLog("Decoder did Failed : \(error)")
-                guard decoder is VideoToolboxDecode else {
+                guard usesVideoToolbox else {
                     self.transition(from: .decoding, to: .failed)
                     return
                 }
                 // VideoToolbox callbacks only record failures. The decoder
                 // reports them here on the calling thread under decoderLock.
-                guard self.state == .decoding,
+                guard let hardwareDecoder, self.state == .decoding,
                       let current = self.decoderMap[trackID] as? VideoToolboxDecode,
-                      current === (decoder as? VideoToolboxDecode) else { return }
-                decoder.shutdown()
+                      current === hardwareDecoder else { return }
+                hardwareDecoder.shutdown()
                 let failures = self.noteHardwareFailure()
                 guard self.state == .decoding else {
                     self.decoderMap.removeValue(forKey: trackID)
@@ -397,7 +400,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 }
             }
         }
-        if let decoder = decoder as? VideoToolboxDecode {
+        if let decoder = hardwareDecoder {
             stateLock.withLock { _isHardwareDecoding = decoder.isHardwareDecoding }
             decoder.decodeFrameWithValidity(from: packet, completionHandler: completion)
         } else if let decoder = decoder as? FFmpegDecode, mediaType == .video {
@@ -421,6 +424,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
 final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private let operationQueue = OperationQueue()
+    // The worker may flush codecs only after the seek has discarded queued
+    // packets. Never take this lock from inside a queue's wait predicate.
+    private let packetFlushLock = NSLock()
     private var decodeOperation: BlockOperation?
     // 无缝播放使用的PacketQueue
     private var loopPacketQueue: CircularBuffer<Packet>?
@@ -443,6 +449,8 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     override var isLoopModel: Bool {
         get { super.isLoopModel }
         set {
+            packetFlushLock.lock()
+            defer { packetFlushLock.unlock() }
             stateLock.lock()
             guard _state != .closed, _isLoopModel != newValue else {
                 stateLock.unlock()
@@ -511,37 +519,58 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     private func decodeThread(operation: BlockOperation) {
-        guard transition(to: .decoding) else {
+        let initialState: MECodecState? = stateLock.withLock {
+            guard decodeOperation === operation, _state != .closed else { return nil }
+            if _state != .flush { _state = .decoding }
+            return _state
+        }
+        guard let initialState else {
             // Shut down before the thread started: nothing to decode.
             return
         }
-        decoderLock.lock()
-        decoderMap.values.forEach { $0.decode() }
-        decoderLock.unlock()
+        if initialState == .decoding {
+            decoderLock.withLock { decoderMap.values.forEach { $0.decode() } }
+        }
         outerLoop: while !operation.isCancelled {
-            switch state {
+            guard let currentState = stateLock.withLock({ decodeOperation === operation ? _state : nil }) else {
+                // A loop restart has already queued a replacement worker.
+                shutdownDecoders()
+                break
+            }
+            switch currentState {
             case .idle:
                 break outerLoop
-            case .failed:
-                // This track will no longer consume packets. Release a demux
-                // producer blocked at its queue ceiling so other tracks can read.
-                let queues = stateLock.withLock { (_packetQueue, loopPacketQueue) }
-                queues.0.wake()
-                queues.1?.wake()
-                shutdownDecoders()
-                break outerLoop
-            case .finished, .closed:
+            case .failed, .finished, .closed:
+                let shouldExit = stateLock.withLock {
+                    guard decodeOperation === operation else { return true }
+                    // A seek may have revived this worker since it saw EOF.
+                    guard _state == currentState else { return false }
+                    decodeOperation = nil
+                    return true
+                }
+                guard shouldExit else { continue }
+                if currentState == .failed {
+                    // Release a demux producer blocked at the packet ceiling.
+                    let queues = stateLock.withLock { (_packetQueue, loopPacketQueue) }
+                    queues.0.wake()
+                    queues.1?.wake()
+                }
                 shutdownDecoders()
                 break outerLoop
             case .flush:
-                decoderLock.lock()
-                decoderMap.values.forEach { $0.doFlushCodec() }
-                transition(from: .flush, to: .decoding)
-                decoderLock.unlock()
+                decoderLock.withLock {
+                    packetFlushLock.withLock {
+                        guard state == .flush else { return }
+                        decoderMap.values.forEach { $0.doFlushCodec() }
+                        transition(from: .flush, to: .decoding)
+                    }
+                }
             case .decoding:
                 let queue = packetQueue
                 guard let packet = queue.pop(waitWhile: {
                     stateLock.withLock { _state == .decoding && !_isEndOfFile && _packetQueue === queue }
+                }, where: { _, _ in
+                    stateLock.withLock { _state == .decoding && _packetQueue === queue }
                 }) else {
                     stateLock.withLock {
                         if _state == .decoding, _isEndOfFile, _packetQueue === queue, queue.count == 0 {
@@ -563,11 +592,17 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     override func flushDecodedFrames(seekTarget: TimeInterval) {
+        packetFlushLock.withLock {
+            super.flushDecodedFrames(seekTarget: seekTarget)
+            let queues = stateLock.withLock {
+                let queues = (_packetQueue, loopPacketQueue)
+                loopPacketQueue = nil
+                return queues
+            }
+            queues.0.flush()
+            queues.1?.shutdown()
+        }
         decode()
-        let queues = stateLock.withLock { (_packetQueue, loopPacketQueue) }
-        queues.0.flush()
-        queues.1?.flush()
-        super.flushDecodedFrames(seekTarget: seekTarget)
     }
 
     override func shutdown() {

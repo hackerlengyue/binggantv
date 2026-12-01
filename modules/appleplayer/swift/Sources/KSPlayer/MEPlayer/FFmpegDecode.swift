@@ -12,6 +12,9 @@ import Libavutil
 
 class FFmpegDecode: DecodeProtocol {
     private let options: KSOptions
+    private let resourceLock = NSRecursiveLock()
+    private var isDecoding = false
+    private var isShutDown = false
     private var coreFrame: UnsafeMutablePointer<AVFrame>? = av_frame_alloc()
     private var codecContext: UnsafeMutablePointer<AVCodecContext>?
     private var nextTimestamp: (value: Int64, timebase: Timebase)?
@@ -36,6 +39,8 @@ class FFmpegDecode: DecodeProtocol {
         }
     }
 
+    deinit { shutdown() }
+
     private func openCodec(hardware: Bool?) -> Bool {
         do {
             codecContext = try assetTrack.createContext(options: options, hardwareDecode: hardware)
@@ -59,13 +64,22 @@ class FFmpegDecode: DecodeProtocol {
     }
 
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        resourceLock.lock()
+        defer { resourceLock.unlock() }
+        guard !isShutDown, !isDecoding else { return }
         guard codecContext != nil else {
             completionHandler(.failure(NSError(errorCode: .codecContextCreate)))
             return
         }
+        isDecoding = true
+        defer {
+            isDecoding = false
+            if isShutDown { releaseResources() }
+        }
         while let codecContext,
               let failure = decodePacket(packet, codecContext: codecContext, completionHandler: completionHandler)
         {
+            guard !isShutDown else { return }
             avcodec_free_context(&self.codecContext)
             filter.flush()
             if failure == .external, !didRebuildHardware {
@@ -104,7 +118,7 @@ class FFmpegDecode: DecodeProtocol {
                 }
             }
         }
-        while true {
+        while !isShutDown {
             let result = avcodec_receive_frame(codecContext, coreFrame)
             if result == 0, let inputFrame = coreFrame {
                 isHardwareDecoding = inputFrame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue
@@ -195,6 +209,7 @@ class FFmpegDecode: DecodeProtocol {
                     inputFrame.pointee.pts = inputFrame.pointee.best_effort_timestamp
                 }
                 filter.filter(inputFrame: inputFrame) { avframe, sinkTimebase in
+                    guard !isShutDown else { return }
                     do {
                         var frame = try frameChange.change(avframe: avframe, hasHDRVivid: hasHDRVivid)
                         if let videoFrame = frame as? VideoVTBFrame, let pixelBuffer = videoFrame.corePixelBuffer {
@@ -283,14 +298,28 @@ class FFmpegDecode: DecodeProtocol {
     }
 
     func doFlushCodec() {
-        nextTimestamp = nil
-        filter.flush()
-        if let codecContext {
-            avcodec_flush_buffers(codecContext)
+        resourceLock.withLock {
+            guard !isShutDown, !isDecoding else { return }
+            nextTimestamp = nil
+            filter.flush()
+            if let codecContext {
+                avcodec_flush_buffers(codecContext)
+            }
         }
     }
 
     func shutdown() {
+        resourceLock.withLock {
+            guard !isShutDown else { return }
+            isShutDown = true
+            // A synchronous frame callback can shut down its own decoder.
+            // Keep the current frame and filter alive until that call unwinds.
+            if !isDecoding { releaseResources() }
+        }
+    }
+
+    private func releaseResources() {
+        filter.flush()
         av_frame_free(&coreFrame)
         avcodec_free_context(&codecContext)
         frameChange.shutdown()

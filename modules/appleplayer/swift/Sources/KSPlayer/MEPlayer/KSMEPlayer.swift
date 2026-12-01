@@ -19,7 +19,21 @@ public class KSMEPlayer: NSObject {
     public var isHardwareDecoding: Bool { playerItem.isHardwareDecoding }
     public let audioOutput: AudioOutput
     private var options: KSOptions
-    private var bufferingCountDownTimer: Timer?
+    private struct BufferingCountdown {
+        let id = UUID()
+        let completion: () -> Void
+        var timer: Timer?
+
+        func finish() {
+            runOnMainThread {
+                timer?.invalidate()
+                completion()
+            }
+        }
+    }
+
+    private let bufferingCountdownLock = NSLock()
+    private var bufferingCountdown: BufferingCountdown?
     public private(set) var videoOutput: (VideoOutput & UIView)? {
         didSet {
             oldValue?.invalidate()
@@ -150,6 +164,7 @@ public class KSMEPlayer: NSObject {
     }
 
     deinit {
+        finishBufferingCountdown()
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(2)
         #endif
@@ -514,6 +529,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
         if KSOptions.isClearVideoWhereReplace {
             videoOutput?.flush()
         }
+        finishBufferingCountdown()
     }
 
     @MainActor
@@ -660,20 +676,47 @@ extension KSMEPlayer: AVPlaybackCoordinatorPlaybackControlDelegate {
             completionHandler()
             return
         }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else {
+        scheduleBufferingCountdown(dueDate: bufferingCommand.completionDueDate, completionHandler: completionHandler)
+    }
+}
+
+extension KSMEPlayer {
+    func scheduleBufferingCountdown(dueDate: Date?, completionHandler: @escaping () -> Void) {
+        // Publish the completion before dispatching to main so shutdown can
+        // finish it even if the timer has not been installed yet.
+        let countdown = BufferingCountdown(completion: completionHandler)
+        let previous = bufferingCountdownLock.withLock {
+            let previous = bufferingCountdown
+            bufferingCountdown = countdown
+            return previous
+        }
+        previous?.finish()
+        let id = countdown.id
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            guard self.loadState != .playable, !self.playerItem.isClosed(), let dueDate else {
+                self.finishBufferingCountdown(id: id)
                 return
             }
-            guard self.loadState != .playable, let countDown = bufferingCommand.completionDueDate?.timeIntervalSinceNow else {
-                completionHandler()
-                return
-            }
-            self.bufferingCountDownTimer?.invalidate()
-            self.bufferingCountDownTimer = nil
-            self.bufferingCountDownTimer = Timer(timeInterval: countDown, repeats: false) { _ in
-                completionHandler()
+            self.bufferingCountdownLock.withLock {
+                guard self.bufferingCountdown?.id == id else { return }
+                let timer = Timer(timeInterval: max(0, dueDate.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+                    self?.finishBufferingCountdown(id: id)
+                }
+                self.bufferingCountdown?.timer = timer
+                RunLoop.main.add(timer, forMode: .common)
             }
         }
+    }
+
+    private func finishBufferingCountdown(id: UUID? = nil) {
+        let finished = bufferingCountdownLock.withLock {
+            let current = bufferingCountdown
+            guard id == nil || current?.id == id else { return nil as BufferingCountdown? }
+            bufferingCountdown = nil
+            return current
+        }
+        finished?.finish()
     }
 }
 

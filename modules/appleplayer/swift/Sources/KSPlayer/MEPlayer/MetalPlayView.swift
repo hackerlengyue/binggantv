@@ -269,24 +269,47 @@ class MetalView: UIView {
     private let render = MetalRender()
     #if canImport(UIKit)
     override public class var layerClass: AnyClass { CAMetalLayer.self }
-    #endif
-    var metalLayer: CAMetalLayer {
-        // swiftlint:disable force_cast
-        layer as! CAMetalLayer
-        // swiftlint:enable force_cast
+    #else
+    override func makeBackingLayer() -> CALayer {
+        let layer = CAMetalLayer()
+        configure(layer)
+        return layer
     }
+    #endif
+    var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
 
     init() {
         super.init(frame: .zero)
-        #if !canImport(UIKit)
-        layer = CAMetalLayer()
+        #if canImport(UIKit)
+        if let metalLayer { configure(metalLayer) }
+        #else
+        wantsLayer = true
+        syncBackingScale()
         #endif
+    }
+
+    private func configure(_ layer: CAMetalLayer) {
         // nil on a machine without Metal: the layer stays unusable and
         // `nextDrawable()` returns nil, so `clear()`/`draw()` become no-ops.
-        metalLayer.device = MetalRender.device
-        metalLayer.framebufferOnly = true
-//        metalLayer.displaySyncEnabled = false
+        layer.device = MetalRender.device
+        layer.framebufferOnly = true
     }
+
+    #if !canImport(UIKit)
+    private func syncBackingScale() {
+        metalLayer?.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+    }
+    #endif
 
     @available(*, unavailable)
     required init?(coder _: NSCoder) {
@@ -294,13 +317,13 @@ class MetalView: UIView {
     }
 
     func clear() {
-        if metalLayer.device != nil, let drawable = metalLayer.nextDrawable() {
+        if let metalLayer, metalLayer.device != nil, let drawable = metalLayer.nextDrawable() {
             render.clear(drawable: drawable)
         }
     }
 
     func draw(pixelBuffer: PixelBufferProtocol, frame: VideoVTBFrame, display: DisplayEnum, size: CGSize) {
-        guard metalLayer.device != nil,
+        guard let metalLayer, metalLayer.device != nil,
               size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { return }
         let scale = min(1, 16_384 / max(size.width, size.height))
         let drawableSize = CGSize(width: min(16_384, max(1, size.width * scale)), height: min(16_384, max(1, size.height * scale)))

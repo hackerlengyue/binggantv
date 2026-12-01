@@ -45,6 +45,11 @@ public final class MEPlayerItem: @unchecked Sendable {
     // libavformat may clear formatCtx on open failure. Custom I/O and its
     // callback owner still belong to the demux queue until closeInput().
     private var customIO: CustomIOContext?
+    // Recorder lock also guards the stream snapshot used by callers outside
+    // the demux queue. Those callers must never walk the live input context.
+    private let recorderLock = NSLock()
+    private var recordingTracks = [FFmpegAssetTrack]()
+    private var outputHeaderWritten = false
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
     private var streamMapping = [Int: Int]()
@@ -340,6 +345,10 @@ extension MEPlayerItem {
     }
 
     private func closeInput() {
+        recorderLock.withLock {
+            closeOutputFormatContextLocked(writeTrailer: true)
+            recordingTracks.removeAll()
+        }
         avformat_close_input(&formatCtx)
         customIO = nil
     }
@@ -500,60 +509,111 @@ extension MEPlayerItem {
     }
 
     func startRecord(url: URL) {
-        stopRecord()
-        let filename = url.isFileURL ? url.path : url.absoluteString
-        var ret = avformat_alloc_output_context2(&outputFormatCtx, nil, nil, filename)
-        guard let outputFormatCtx, let formatCtx else {
-            KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
-            return
-        }
-        var index = 0
-        var audioIndex: Int?
-        var videoIndex: Int?
-        let formatName = outputFormatCtx.pointee.oformat.pointee.name.flatMap { String(cString: $0) }
-        for i in 0 ..< Int(formatCtx.pointee.nb_streams) {
-            if let inputStream = formatCtx.pointee.streams[i] {
-                let codecType = inputStream.pointee.codecpar.pointee.codec_type
-                if [AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_SUBTITLE].contains(codecType) {
-                    if codecType == AVMEDIA_TYPE_AUDIO {
-                        if let audioIndex {
-                            streamMapping[i] = audioIndex
-                            continue
-                        } else {
-                            audioIndex = index
-                        }
-                    } else if codecType == AVMEDIA_TYPE_VIDEO {
-                        if let videoIndex {
-                            streamMapping[i] = videoIndex
-                            continue
-                        } else {
-                            videoIndex = index
-                        }
-                    }
-                    if let outStream = avformat_new_stream(outputFormatCtx, nil) {
-                        streamMapping[i] = index
-                        index += 1
-                        avcodec_parameters_copy(outStream.pointee.codecpar, inputStream.pointee.codecpar)
-                        if codecType == AVMEDIA_TYPE_SUBTITLE, formatName == "mp4" || formatName == "mov" {
-                            outStream.pointee.codecpar.pointee.codec_id = AV_CODEC_ID_MOV_TEXT
-                        }
-                        if inputStream.pointee.codecpar.pointee.codec_id == AV_CODEC_ID_HEVC {
-                            outStream.pointee.codecpar.pointee.codec_tag = CMFormatDescription.MediaSubType.hevc.rawValue.bigEndian
-                        } else {
-                            outStream.pointee.codecpar.pointee.codec_tag = 0
-                        }
-                    }
+        recorderLock.withLock {
+            guard !isClosed(), !recordingTracks.isEmpty else { return }
+            closeOutputFormatContextLocked(writeTrailer: true)
+            defer {
+                if !outputHeaderWritten {
+                    closeOutputFormatContextLocked(writeTrailer: false)
                 }
             }
+
+            let filename = url.isFileURL ? url.path : url.absoluteString
+            var ret = avformat_alloc_output_context2(&outputFormatCtx, nil, nil, filename)
+            guard ret >= 0, let outputFormatCtx, let format = outputFormatCtx.pointee.oformat else {
+                KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
+                return
+            }
+
+            var audioIndex: Int?
+            var videoIndex: Int?
+            let formatName = format.pointee.name.map { String(cString: $0) }
+            for track in recordingTracks {
+                let inputIndex = Int(track.trackID)
+                if track.mediaType == .audio, let audioIndex {
+                    streamMapping[inputIndex] = audioIndex
+                    continue
+                }
+                if track.mediaType == .video, let videoIndex {
+                    streamMapping[inputIndex] = videoIndex
+                    continue
+                }
+                guard let stream = avformat_new_stream(outputFormatCtx, nil),
+                      let parameters = stream.pointee.codecpar else {
+                    KSLog(NSError(errorCode: .formatOutputCreate))
+                    return
+                }
+                let outputIndex = Int(stream.pointee.index)
+                ret = avcodec_parameters_copy(parameters, track.codecpar)
+                guard ret >= 0 else {
+                    KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
+                    return
+                }
+                switch track.mediaType {
+                case .audio: audioIndex = outputIndex
+                case .video: videoIndex = outputIndex
+                case .subtitle where formatName == "mp4" || formatName == "mov":
+                    parameters.pointee.codec_id = AV_CODEC_ID_MOV_TEXT
+                default: break
+                }
+                parameters.pointee.codec_tag = parameters.pointee.codec_id == AV_CODEC_ID_HEVC
+                    ? CMFormatDescription.MediaSubType.hevc.rawValue.bigEndian : 0
+                streamMapping[inputIndex] = outputIndex
+            }
+
+            if format.pointee.flags & AVFMT_NOFILE == 0 {
+                ret = avio_open(&outputFormatCtx.pointee.pb, filename, AVIO_FLAG_WRITE)
+                guard ret >= 0 else {
+                    KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
+                    return
+                }
+            }
+            outputPacket = av_packet_alloc()
+            guard outputPacket != nil else {
+                KSLog(NSError(errorCode: .formatOutputCreate))
+                return
+            }
+            ret = avformat_write_header(outputFormatCtx, nil)
+            guard ret >= 0 else {
+                KSLog(NSError(errorCode: .formatWriteHeader, avErrorCode: ret))
+                return
+            }
+            outputHeaderWritten = true
         }
-        avio_open(&(outputFormatCtx.pointee.pb), filename, AVIO_FLAG_WRITE)
-        ret = avformat_write_header(outputFormatCtx, nil)
-        guard ret >= 0 else {
-            KSLog(NSError(errorCode: .formatWriteHeader, avErrorCode: ret))
-            avformat_close_input(&self.outputFormatCtx)
-            return
+    }
+
+    private func closeOutputFormatContextLocked(writeTrailer: Bool) {
+        if let outputFormatCtx {
+            if writeTrailer, outputHeaderWritten {
+                av_write_trailer(outputFormatCtx)
+            }
+            if let format = outputFormatCtx.pointee.oformat, format.pointee.flags & AVFMT_NOFILE == 0 {
+                avio_closep(&outputFormatCtx.pointee.pb)
+            }
+            avformat_free_context(outputFormatCtx)
+            self.outputFormatCtx = nil
         }
-        outputPacket = av_packet_alloc()
+        av_packet_free(&outputPacket)
+        outputHeaderWritten = false
+        streamMapping.removeAll()
+    }
+
+    private func writeRecordedPacket(_ packet: UnsafeMutablePointer<AVPacket>) {
+        recorderLock.withLock {
+            let index = Int(packet.pointee.stream_index)
+            guard outputHeaderWritten, let outputFormatCtx, let outputPacket, let formatCtx,
+                  let outputIndex = streamMapping[index], index >= 0, index < Int(formatCtx.pointee.nb_streams),
+                  let inputTimebase = formatCtx.pointee.streams[index]?.pointee.time_base,
+                  let outputTimebase = outputFormatCtx.pointee.streams[outputIndex]?.pointee.time_base
+            else { return }
+            guard av_packet_ref(outputPacket, packet) >= 0 else { return }
+            outputPacket.pointee.stream_index = Int32(outputIndex)
+            av_packet_rescale_ts(outputPacket, inputTimebase, outputTimebase)
+            outputPacket.pointee.pos = -1
+            if av_interleaved_write_frame(outputFormatCtx, outputPacket) < 0 {
+                KSLog("can not av_interleaved_write_frame")
+            }
+        }
     }
 
     private func createCodec(formatCtx: UnsafeMutablePointer<AVFormatContext>) {
@@ -652,7 +712,7 @@ extension MEPlayerItem {
         }
         if let first = audios.first(where: {
             index >= 0 ? $0.trackID == index : true
-        }), first.codecpar.codec_id != AV_CODEC_ID_NONE {
+        }), first.codecpar.pointee.codec_id != AV_CODEC_ID_NONE {
             first.isEnabled = true
             options.process(assetTrack: first)
             // 音频要比较所有的音轨，因为truehd的fps是1200，跟其他的音轨差距太大了
@@ -672,6 +732,7 @@ extension MEPlayerItem {
         self.bestAudioForVideo = bestAudioForVideo
         allPlayerItemTracks = newPlayerItemTracks
         condition.unlock()
+        recorderLock.withLock { recordingTracks = assetTracks }
     }
 
     private func read() {
@@ -844,23 +905,7 @@ extension MEPlayerItem {
                 metadataRefreshBudget = 32
                 refreshMetadataSnapshot()
             }
-            if let outputFormatCtx, let formatCtx {
-                let index = Int(corePacket.pointee.stream_index)
-                if let outputIndex = streamMapping[index],
-                   let inputTb = formatCtx.pointee.streams[index]?.pointee.time_base,
-                   let outputTb = outputFormatCtx.pointee.streams[outputIndex]?.pointee.time_base,
-                   let outputPacket
-                {
-                    av_packet_ref(outputPacket, corePacket)
-                    outputPacket.pointee.stream_index = Int32(outputIndex)
-                    av_packet_rescale_ts(outputPacket, inputTb, outputTb)
-                    outputPacket.pointee.pos = -1
-                    let ret = av_interleaved_write_frame(outputFormatCtx, outputPacket)
-                    if ret < 0 {
-                        KSLog("can not av_interleaved_write_frame")
-                    }
-                }
-            }
+            writeRecordedPacket(corePacket)
             if corePacket.pointee.size <= 0 {
                 return 0
             }
@@ -1030,10 +1075,6 @@ extension MEPlayerItem: MediaPlayback {
         let closeOperation = BlockOperation {
             Thread.current.name = (self.operationQueue.name ?? "") + "_close"
             self.tracksSnapshot().forEach { $0.shutdown() }
-            // The read thread writes recorded packets; finish the recording
-            // only after it has exited (close depends on readOperation).
-            self.stopRecord()
-            av_packet_free(&self.outputPacket)
             KSLog("清空formatCtx")
             self.updateBytesRead()
             self.formatCtx?.pointee.interrupt_callback.opaque = nil
@@ -1048,7 +1089,6 @@ extension MEPlayerItem: MediaPlayback {
                 track.detachStream()
             }
             self.closeInput()
-            avformat_close_input(&self.outputFormatCtx)
             self.duration = 0
             self.closeOperation = nil
             self.operationQueue.cancelAllOperations()
@@ -1076,9 +1116,7 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     func stopRecord() {
-        if let outputFormatCtx {
-            av_write_trailer(outputFormatCtx)
-        }
+        recorderLock.withLock { closeOutputFormatContextLocked(writeTrailer: true) }
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {

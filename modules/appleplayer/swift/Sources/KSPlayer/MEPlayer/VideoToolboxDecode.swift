@@ -30,6 +30,12 @@ class VideoToolboxDecode: DecodeProtocol {
         self.wakeFrameProducers = wakeFrameProducers
     }
 
+    deinit {
+        // The output callback temporarily retains this decoder. If it releases
+        // the last reference, teardown must not wait on that same callback.
+        shutdown(waitForFrames: false)
+    }
+
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
         decodeFrameWithValidity(from: packet) { result, isCurrent in
             if isCurrent() {
@@ -142,9 +148,14 @@ class VideoToolboxDecode: DecodeProtocol {
     }
 
     func shutdown() {
+        shutdown(waitForFrames: true)
+    }
+
+    private func shutdown(waitForFrames: Bool) {
         // Drop our reference to the session under the lock first so no other caller can
         // pick it up, then invalidate the retired one outside of the lock.
         let retired: DecompressionSession? = stateLock.withLock {
+            guard !isShutDown else { return nil }
             generation &+= 1
             isShutDown = true
             pendingError = nil
@@ -152,15 +163,17 @@ class VideoToolboxDecode: DecodeProtocol {
             session = nil
             return current
         }
-        if let retired {
-            invalidate(retired)
-        }
-    }
-
-    private func invalidate(_ session: DecompressionSession) {
+        guard let retired else { return }
         wakeFrameProducers()
-        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
-        VTDecompressionSessionInvalidate(session.decompressionSession)
+        let invalidate = {
+            VTDecompressionSessionWaitForAsynchronousFrames(retired.decompressionSession)
+            VTDecompressionSessionInvalidate(retired.decompressionSession)
+        }
+        if waitForFrames {
+            invalidate()
+        } else {
+            DispatchQueue.global().async { invalidate() }
+        }
     }
 
     func decode() {
@@ -198,8 +211,8 @@ class DecompressionSession {
         let attributes: NSMutableDictionary = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormatType,
             kCVPixelBufferMetalCompatibilityKey: true,
-            kCVPixelBufferWidthKey: assetTrack.codecpar.width,
-            kCVPixelBufferHeightKey: assetTrack.codecpar.height,
+            kCVPixelBufferWidthKey: assetTrack.codecpar.pointee.width,
+            kCVPixelBufferHeightKey: assetTrack.codecpar.pointee.height,
             kCVPixelBufferIOSurfacePropertiesKey: NSDictionary(),
         ]
         var session: VTDecompressionSession?
