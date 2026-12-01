@@ -234,6 +234,9 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 			delete(settings, key)
 		}
 	}
+	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
+		return nil, err
+	}
 	calibrations, err := listFusionCalibrationsQuery(tx)
 	if err != nil {
 		return nil, fmt.Errorf("export fusion calibrations: %w", err)
@@ -1567,7 +1570,49 @@ func isBackupLocalFileHost(host string) bool {
 		!backupNumericFileHost.MatchString(host)
 }
 
-func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {
+// The app caches the selected named proxy's URL in its UI state. Keep the
+// named record as the sole source of that address, including in older backups.
+func normalizeBackupProxyAddr(settings map[string]string, proxies []model.UserProxy) error {
+	raw := settings[uiStateSettingKey]
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var fields map[string]jsontext.Value
+	if err := jsonv2.Unmarshal([]byte(raw), &fields); err != nil {
+		// Retain the usual schema diagnostics, including duplicate-field rejection.
+		return validateBackupSetting(uiStateSettingKey, raw)
+	}
+	var addr, id string
+	if value, ok := fields["customProxyAddr"]; !ok {
+		return nil
+	} else if err := jsonv2.Unmarshal(value, &addr); err != nil {
+		return errors.New("备份设置 customProxyAddr 必须是字符串")
+	}
+	if addr == "" {
+		return nil
+	}
+	if value, ok := fields["selectProxyID"]; ok {
+		if err := jsonv2.Unmarshal(value, &id); err != nil {
+			return errors.New("备份设置 selectProxyID 必须是字符串")
+		}
+	}
+	if id = strings.TrimSpace(id); id != "" {
+		for _, proxy := range proxies {
+			if proxy.ID == id && addr == proxy.URLString() {
+				delete(fields, "customProxyAddr")
+				data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
+				if err != nil {
+					return errors.New("备份设置 ui_state_v1 无法序列化")
+				}
+				settings[uiStateSettingKey] = string(data)
+				return nil
+			}
+		}
+	}
+	return validateBackupProxyAddr(addr)
+}
+
+func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]string, []string, error) {
 	var settings map[string]string
 	if err := json.UnmarshalNoCopy(raw, &settings); err != nil {
 		return nil, nil, errors.New("备份设置解析失败")
@@ -1575,6 +1620,9 @@ func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {
 	// Older backups may include the internal revision sequence. The local sequence
 	// always wins, including during a replace restore.
 	delete(settings, configRevSeqKey)
+	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
+		return nil, nil, err
+	}
 	keys := make([]string, 0, len(settings))
 	for key := range settings {
 		keys = append(keys, key)
@@ -1653,11 +1701,6 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
-	settings, settingKeys, err := prepareBackupSettings(topLevel["settings"])
-	if err != nil {
-		return nil, err
-	}
-
 	// Decode each section straight from its validated top-level slice instead of unmarshaling
 	// the whole — often multi-megabyte — backup a second time. UnmarshalNoCopy lets the decoded
 	// strings view those slices while ImportBackup consumes the prepared payload.
@@ -1730,6 +1773,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			p.CreatedAt = time.Now()
 		}
 		proxies = append(proxies, p)
+	}
+
+	settings, settingKeys, err := prepareBackupSettings(topLevel["settings"], proxies)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate and prepare configs (normalizing channel keys and EntryIDs).
@@ -2458,7 +2506,10 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
 		return err
 	}
-	for rows.Next() {
+	for count := 0; rows.Next(); count++ {
+		if count >= maxBackupConfigs {
+			return fmt.Errorf("备份配置数量超过上限（最大 %d）", maxBackupConfigs)
+		}
 		var raw []byte
 		cfg, err := scanConfigRow(rows, &raw)
 		if err != nil {
@@ -2697,9 +2748,9 @@ func listFusionCalibrationsQuery(q sqlQueryer) ([]model.FusionCalibration, error
 
 func listRecentlyPlayedQuery(q sqlQueryer) ([]model.RecentlyPlay, error) {
 	rows, err := q.Query(
-		`SELECT key, config_id, channel_json, seq, played_at
-		 FROM recently_play
-		 ORDER BY played_at DESC, seq DESC, key ASC`,
+		`SELECT r.key, COALESCE(c.id, ''), r.channel_json, r.seq, r.played_at
+		 FROM recently_play r LEFT JOIN configs c ON c.id = r.config_id
+		 ORDER BY r.played_at DESC, r.seq DESC, r.key ASC`,
 	)
 	if err != nil {
 		return nil, err

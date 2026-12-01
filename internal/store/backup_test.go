@@ -1178,6 +1178,9 @@ func TestRound54BackupExportAndRestoreRecentlyPlayedAndPlaybackProgress(t *testi
 	}
 	defer src.Close()
 
+	if err := src.SaveConfig(&model.Config{ID: "cfg-sports", Title: "Sports", Type: model.ConfigTypeLocal}); err != nil {
+		t.Fatal(err)
+	}
 	histCh := model.Channel{
 		model.KeyName:          "CCTV-5 体育",
 		model.KeyURL:           "https://live.example.com/cctv5.m3u8",

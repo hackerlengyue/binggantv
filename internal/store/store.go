@@ -1552,8 +1552,28 @@ FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id WHERE id =
 
 // DeleteConfig removes a config by ID.
 func (s *Store) DeleteConfig(id string) error {
-	_, err := s.db.Exec(`DELETE FROM configs WHERE id = ?`, id)
-	return s.finishSensitiveWrite(err)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := deleteConfigTx(tx, id); err != nil {
+		return err
+	}
+	return s.finishSensitiveWrite(tx.Commit())
+}
+
+func deleteConfigTx(tx *sql.Tx, id string) (bool, error) {
+	var selected int
+	err := tx.QueryRow(`DELETE FROM configs WHERE id=? RETURNING selected`, id).Scan(&selected)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.Exec(`UPDATE recently_play SET config_id='' WHERE config_id=?`, id)
+	return selected != 0, err
 }
 
 // DeleteConfigAndReconcile atomically deletes a config and reconciles persisted selection
@@ -1572,12 +1592,11 @@ func (s *Store) DeleteConfigsAndReconcile(ids []string) (string, error) {
 
 	deletedSelected := false
 	for _, id := range ids {
-		var selected int
-		err := tx.QueryRow(`DELETE FROM configs WHERE id=? RETURNING selected`, id).Scan(&selected)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		selected, err := deleteConfigTx(tx, id)
+		if err != nil {
 			return "", err
 		}
-		deletedSelected = deletedSelected || selected != 0
+		deletedSelected = deletedSelected || selected
 	}
 	activeID, err := reconcileSelectionTx(tx, deletedSelected)
 	if err != nil {
