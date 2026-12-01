@@ -620,7 +620,7 @@ func (a *app) submitQuickPlayNetwork() {
 		return
 	}
 	if !m3u.IsSupportedStreamURL(raw) {
-		a.quickPlayError = tr("不支持的播放地址协议") + "：" + tr("请输入以 http、rtp、rtsp、rtmp 等开头的有效直播流地址")
+		a.quickPlayError = tr("不支持的播放地址协议") + localeColon(a.settings.language) + tr("请输入以 http、rtp、rtsp、rtmp 等开头的有效直播流地址")
 		return
 	}
 	a.quickPlayError = ""

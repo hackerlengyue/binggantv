@@ -848,14 +848,14 @@ func (a *app) allowsLocalFileOrigin(cfgID string, cfg *model.Config, ch model.Ch
 // players. Any invalid or explicit channel/config/global proxy blocks the handoff.
 func (a *app) canLaunchExternalWithProxy(cfg *model.Config, ch model.Channel) error {
 	if ch == nil {
-		return errors.New("缺少频道信息")
+		return errors.New(a.trPlayer("缺少频道信息"))
 	}
 	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	if proxyErr != nil {
 		return fmt.Errorf("%s%w", a.trPlayer("代理配置无效："), proxyErr)
 	}
 	if proxyURL != "" {
-		return errors.New("该频道已配置专用代理，外部播放器无法强制经代理访问，请使用内置播放器")
+		return errors.New(a.trPlayer("该频道已配置专用代理，外部播放器无法强制经代理访问，请使用内置播放器"))
 	}
 	return nil
 }
@@ -869,7 +869,7 @@ func (a *app) canLaunchExternalWithProxy(cfg *model.Config, ch model.Channel) er
 // resolveChannelHeaders.
 func (a *app) externalLaunchHeaderError(cfg *model.Config, ch model.Channel) error {
 	if ch == nil {
-		return errors.New("缺少频道信息")
+		return errors.New(a.trPlayer("缺少频道信息"))
 	}
 	chUA := strings.TrimSpace(ch[model.KeyHTTPUserAgent])
 	requiresCustom := len(source.ParseCustomHeaders(ch[model.KeyHTTPHeader])) > 0 ||
@@ -895,7 +895,7 @@ func (a *app) externalLaunchHeaderError(cfg *model.Config, ch model.Channel) err
 		}
 	}
 	if requiresCustom {
-		return errors.New("当前频道需要特定的 header 才可以播放")
+		return errors.New(a.trPlayer("当前频道需要特定的 header 才可以播放"))
 	}
 	return nil
 }
@@ -3157,7 +3157,7 @@ func (a *app) failFusionAudioPlayback(reqID uint64, message string, err error) {
 	}
 	a.closeActiveVideosAndRelays()
 	a.player.loading = false
-	a.player.loadErr = a.trPlayer(message) + "：" + err.Error()
+	a.player.loadErr = a.trPlayer(message) + localeColon(a.settings.language) + err.Error()
 	a.player.statusHint = a.player.loadErr
 	a.handlePlaybackFailure(reqID)
 }
@@ -5838,13 +5838,13 @@ func (a *app) addEPGProgrammeToCalendarAsync(channelName string, prog epg.Progra
 		}
 		a.dispatchTo(winScopePlayer, func() {
 			lang := a.settings.language
-			a.setNotice(i18n.T(lang, "已在日历中打开提醒")+calendarReminderSeparator(lang)+prog.Title, false)
+			a.setNotice(i18n.T(lang, "已在日历中打开提醒")+localeColon(lang)+prog.Title, false)
 		})
 	}()
 }
 
-func calendarReminderSeparator(lang string) string {
-	// Korean can arrive as a system locale even though it has no dictionary.
+func localeColon(lang string) string {
+	// French and Korean can arrive as system locales without an app dictionary.
 	locale := strings.TrimSpace(lang)
 	if locale == "" || locale == i18n.FollowSystem {
 		locale = i18n.RuntimeSystemLocale()
@@ -5853,7 +5853,7 @@ func calendarReminderSeparator(lang string) string {
 		locale = locale[:i]
 	}
 	switch strings.ToLower(locale) {
-	case "ko", "korean", "한국어":
+	case "fr", "french", "français", "ko", "korean", "한국어":
 		return ": "
 	}
 	switch i18n.ResolveLanguage(lang) {
@@ -6235,13 +6235,13 @@ func (a *app) dlnaRelayStreamOptions(t dlnaCastRelayTarget) player.StreamOptions
 // dlnaRelayFunc starts the enhanced LAN relay for one cast target. The full
 // channel cast and the SetNext preload share it, so proxy, header and A/V
 // options never diverge between casting and preloading.
-func dlnaRelayFunc(lanSrv *player.RelayServer, opts player.StreamOptions, requireRelay bool) dlna.RelayFunc {
+func dlnaRelayFunc(lanSrv *player.RelayServer, opts player.StreamOptions, requireRelay bool, lang i18n.Lang) dlna.RelayFunc {
 	return func(rCtx context.Context, targetURL string, _ map[string]string) (string, func(), error) {
 		if lanSrv == nil {
 			if requireRelay {
 				return "", nil, dlna.ErrRelayRequired
 			}
-			return "", nil, errors.New("增强投屏中继未启动")
+			return "", nil, errors.New(i18n.TForLang(lang, "增强投屏中继未启动"))
 		}
 		opts.URL = targetURL
 		sess, err := lanSrv.StartSession(rCtx, opts)
@@ -6383,6 +6383,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 
 	beforeCast := a.testBeforeDLNACast
 	stalkerErrPrefix := a.trPlayer("Stalker 解析投屏地址失败：")
+	lang := i18n.ResolveLanguage(a.settings.language)
 	go func() {
 		defer castCancel()
 		abortCast := func() bool {
@@ -6481,7 +6482,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		castRelayOptions.URL = effURL
 		castRelayOptions.Headers = effHdrs
 		castRelayOptions.Referer = effRef
-		relayFn := dlnaRelayFunc(lanSrv, castRelayOptions, requireRelay)
+		relayFn := dlnaRelayFunc(lanSrv, castRelayOptions, requireRelay, lang)
 		if abortCast() {
 			return
 		}
@@ -6852,7 +6853,7 @@ type dlnaPreloadTarget struct {
 func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	var t dlnaPreloadTarget
 	if idx < 0 || idx >= len(a.player.playlist) {
-		return t, errors.New("播放列表中没有可预载的下一频道")
+		return t, errors.New(a.trPlayer("播放列表中没有可预载的下一频道"))
 	}
 	ch := a.player.playlist[idx]
 	t.rawURL = strings.TrimSpace(ch.URL())
@@ -6863,7 +6864,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		t.rawURL = fusionVideoURL
 	}
 	if t.rawURL == "" {
-		return t, errors.New("下一频道没有可用的播放地址")
+		return t, errors.New(a.trPlayer("下一频道没有可用的播放地址"))
 	}
 	// The next entry owns its config: mixed-source playlists must not resolve
 	// headers, proxy or relay options through the currently playing channel.
@@ -6995,6 +6996,7 @@ func (a *app) preloadNextChannelToDLNA() {
 		return
 	}
 	requiresEnhancedMessage := a.trPlayer("下一频道需要特定的 header 才可以播放，请开启「增强投屏」后再预载")
+	lang := i18n.ResolveLanguage(a.settings.language)
 	a.runDLNACommandAsync("预载下一频道", func(ctx context.Context) error {
 		castURL, castHdrs, requiresRelay, relayOptions, err := a.resolveDLNAPreloadLink(ctx, &target)
 		if err != nil {
@@ -7003,7 +7005,7 @@ func (a *app) preloadNextChannelToDLNA() {
 		if requiresRelay && !target.enhanced {
 			return errors.New(requiresEnhancedMessage)
 		}
-		relayFn := dlnaRelayFunc(a.lanRelaySrv, relayOptions, requiresRelay)
+		relayFn := dlnaRelayFunc(a.lanRelaySrv, relayOptions, requiresRelay, lang)
 		return a.dlnaCtrl.SetNext(ctx, target.title, castURL, castHdrs, target.enhanced, relayFn)
 	})
 	a.setNotice(a.trPlayer("已请求投屏设备预载：")+target.title, false)
@@ -8031,8 +8033,14 @@ func playerClosingQuote(opening string) string {
 		return "」"
 	case strings.HasSuffix(opening, "“"):
 		return "”"
+	case strings.HasSuffix(opening, "„"):
+		return "“"
+	case strings.HasSuffix(opening, "« "):
+		return " »"
 	case strings.HasSuffix(opening, "«"):
 		return "»"
+	case strings.HasSuffix(opening, "\""):
+		return "\""
 	}
 	return ""
 }
@@ -10041,7 +10049,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									if !a.settings.enableSubTranslation {
 										transModeLabel = tr("关闭")
 									}
-									m.Submenu(tr("翻译模式")+"："+transModeLabel, func(sm *ui.Menu) {
+									m.Submenu(tr("翻译模式")+localeColon(a.settings.language)+transModeLabel, func(sm *ui.Menu) {
 										if sm.Item(tr("关闭")).Checked(!a.settings.enableSubTranslation).Chosen() {
 											a.setSubtitleTranslationEnabled(false, pos)
 										}
@@ -10051,7 +10059,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 											}
 										}
 									})
-									m.Submenu(tr("目标语言")+"："+tr(a.settings.subTargetLang), func(sm *ui.Menu) {
+									m.Submenu(tr("目标语言")+localeColon(a.settings.language)+tr(a.settings.subTargetLang), func(sm *ui.Menu) {
 										for _, lang := range subtitleTargetLanguageOptions {
 											if sm.Item(tr(lang)).Checked(a.settings.subTargetLang == lang).Chosen() {
 												a.settings.subTargetLang = lang
@@ -10059,7 +10067,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 											}
 										}
 									})
-									m.Submenu(tr("翻译服务商")+"："+tr(a.settings.subProvider), func(sm *ui.Menu) {
+									m.Submenu(tr("翻译服务商")+localeColon(a.settings.language)+tr(a.settings.subProvider), func(sm *ui.Menu) {
 										for _, prov := range subtitleProviderOptions {
 											if sm.Item(tr(prov)).Checked(a.settings.subProvider == prov).Chosen() {
 												a.settings.subProvider = prov
@@ -10067,7 +10075,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 											}
 										}
 									})
-									m.Submenu(tr("识别模型")+"："+tr(a.playerASRModelLabel()), func(sm *ui.Menu) {
+									m.Submenu(tr("识别模型")+localeColon(a.settings.language)+tr(a.playerASRModelLabel()), func(sm *ui.Menu) {
 										if sm.Item(tr("跟随设置") + " (" + tr(a.settings.asrModelName) + ")").Checked(a.channelASRModel(a.player.channel) == "").Chosen() {
 											a.setChannelASRModel(a.player.channel, "")
 											a.applySubtitleMenuChange(pos)
@@ -10161,7 +10169,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								a.player.volumePopoverOpen = false
 								ex.openMenuActive = true
 								aspectLabel := playerAspectLabel(a.settings.language, aspectLabels[min(max(a.player.aspectIdx, 0), len(aspectLabels)-1)])
-								m.Submenu(tr("画面显示")+"："+aspectLabel, func(sm *ui.Menu) {
+								m.Submenu(tr("画面显示")+localeColon(a.settings.language)+aspectLabel, func(sm *ui.Menu) {
 									for i, lbl := range aspectLabels {
 										if sm.Item(playerAspectLabel(a.settings.language, lbl)).Checked(a.player.aspectIdx == i).Chosen() {
 											a.player.aspectIdx = i
@@ -10175,7 +10183,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								if a.player.metrics != nil && a.player.audioTrackIdx >= 0 && a.player.audioTrackIdx < len(a.player.metrics.AudioTracks) {
 									audioLabel = a.playerAudioTrackLabel(a.player.metrics, a.player.audioTrackIdx, tr("音轨"))
 								}
-								m.Submenu(tr("音频")+"："+audioLabel, func(sm *ui.Menu) {
+								m.Submenu(tr("音频")+localeColon(a.settings.language)+audioLabel, func(sm *ui.Menu) {
 									if a.player.metrics == nil || len(a.player.metrics.AudioTracks) == 0 {
 										sm.Item(tr("默认音轨")).Checked(true)
 										return
@@ -10188,7 +10196,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									}
 								})
 								rateLabel := rateLabels[a.player.rateIdx%len(rateLabels)]
-								m.Submenu(tr("播放速度")+"："+rateLabel, func(sm *ui.Menu) {
+								m.Submenu(tr("播放速度")+localeColon(a.settings.language)+rateLabel, func(sm *ui.Menu) {
 									for i, lbl := range rateLabels {
 										if sm.Item(lbl).ID("speed-" + strconv.Itoa(i)).Checked(a.player.rateIdx == i).Chosen() {
 											a.notePlayerInteraction()
@@ -11960,7 +11968,7 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 			revealFooterDiagnostics := false
 			if hasFooter {
 				ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(tk.FillTertiary).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, tr("正在播放")+"："+curProg.Title).FontSize(12.5).FontWeight(700).TextColor(tk.TextHeading)
+					ui.Text(c, tr("正在播放")+localeColon(a.settings.language)+curProg.Title).FontSize(12.5).FontWeight(700).TextColor(tk.TextHeading)
 					if action.Button(c.Key("epg-source-details-btn"), tr("查看节目单来源详情"), action.ButtonProps{
 						Variant: action.Filled,
 						Size:    theme.Small,
@@ -12436,7 +12444,7 @@ func (a *app) togglePlayerPiP() {
 	if outcome == pipOutcomeFailed {
 		msg := a.trPlayer("当前引擎不支持画中画")
 		if err != nil {
-			msg += "：" + err.Error()
+			msg += localeColon(a.settings.language) + err.Error()
 		}
 		a.setNotice(msg, true)
 	}

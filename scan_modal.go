@@ -209,9 +209,10 @@ func (a *app) setScanErr(msg string) {
 // scan.ExpansionError text is English and never shown to the user.
 func scanTemplateErrorText(language string, err error) string {
 	base := i18n.T(language, "备扫链接格式有误")
+	separator := localeColon(language)
 	var exp *scan.ExpansionError
 	if !errors.As(err, &exp) {
-		return base + "：" + err.Error()
+		return base + separator + err.Error()
 	}
 	var reason string
 	switch exp.Kind {
@@ -222,7 +223,7 @@ func scanTemplateErrorText(language string, err error) string {
 	default:
 		reason = i18n.T(language, "请填写包含区间如 (0-9) 或 (0-f) 的备扫链接模板")
 	}
-	return base + "：" + reason
+	return base + separator + reason
 }
 
 // bumpScanWinGen starts a new window lifetime. Open requests for the existing
