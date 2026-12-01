@@ -2015,8 +2015,14 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 							cp.NormalizeDefaults()
 							return nil
 						}, func(cfg *model.Config) {
-							if a.activeConfigID == cfg.ID && a.batchSelectionRev == rev {
-								a.clearBatchSelection()
+							if a.activeConfigID == cfg.ID {
+								if a.batchSelectionRev == rev {
+									a.clearBatchSelection()
+								} else {
+									for id := range ids {
+										a.setBatchSelected(id, false)
+									}
+								}
 							}
 							a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
 						})
@@ -2410,6 +2416,8 @@ func (a *app) renderChannelsWithMarquee(
 		// time and the input observer reads that instead of an expired Element.
 		wrap.Draw(func(_ *ui.Painter, r ui.Rect) {
 			extra.marqueeWrapRects[prefix] = r
+			// The release click has already been handled by the grid build.
+			extra.marqueeClickSuppress = false
 		})
 		wrap.ObserveInput(func(ev ui.InputEvent) {
 			a.observeMarqueeInput(extra, ms, prefix, isFavList, ev)
@@ -2515,6 +2523,8 @@ func marqueeOriginExcluded(extra *pagesExtraState, prefix string, originX, origi
 // that happen over it, with coordinates relative to its own box, which its last paint recorded.
 func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *pagesMarqueeState, prefix string, isFavList bool, ev ui.InputEvent) {
 	switch ev.Kind {
+	case ui.InputKeyDown:
+		extra.marqueeClickSuppress = false
 	case ui.InputPointerDown:
 		ms.pressing, ms.moved = false, false
 		// A new press is a new gesture: drop a suppression whose release click never arrived

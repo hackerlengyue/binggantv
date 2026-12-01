@@ -2631,12 +2631,28 @@ func (a *app) switchPrimaryTab(index int) bool {
 }
 
 func (a *app) resetPrimaryTabSelection() {
+	a.resetChannelBatchViewState()
+	a.configsEditMode = false
+	clear(a.configsEditSelected)
+}
+
+func (a *app) resetChannelBatchViewState() {
 	a.batchSelectMode = false
 	a.clearBatchSelection()
 	a.batchMoveModalOpen = false
+	a.batchMoveGroup = ""
 	a.channelMenuOpenKey = ""
-	a.configsEditMode = false
-	clear(a.configsEditSelected)
+}
+
+func (a *app) resetActiveConfigChannelFocus() {
+	a.previewPaused = false
+	a.selectedFilter = ""
+	a.homeSelectedID = ""
+}
+
+func (a *app) resetActiveConfigViewState() {
+	a.resetActiveConfigChannelFocus()
+	a.resetChannelBatchViewState()
 }
 
 // refreshCurrentContext implements the context-aware ⌘R shortcut: it refreshes
@@ -3571,6 +3587,17 @@ func (a *app) hasConfigFormWindow() bool {
 	return has
 }
 
+func (a *app) currentConfigFormWindow() *mygo.Window {
+	v, ok := windowManagers.Load(a)
+	if !ok {
+		return nil
+	}
+	m := v.(*windowManager)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.configFormWin
+}
+
 func (a *app) openConfigFormWindow(title string) {
 	a.dispatchMu.RLock()
 	fn := a.openConfigFormFn
@@ -4188,6 +4215,10 @@ func (a *app) activeConfig() *model.Config {
 }
 
 func (a *app) selectConfig(id string) error {
+	return a.selectConfigWithPageSelection(id, false)
+}
+
+func (a *app) selectConfigWithPageSelection(id string, keepPageSelection bool) error {
 	if id != "" {
 		cfg := a.findConfigByID(id)
 		if cfg == nil {
@@ -4209,14 +4240,12 @@ func (a *app) selectConfig(id string) error {
 	}
 	a.selectionEpoch++
 	a.activeChannelLoad = nil
-	a.previewPaused = false
 	a.activeConfigID = id
-	a.selectedFilter = ""
-	a.homeSelectedID = ""
-	a.batchSelectMode = false
-	a.clearBatchSelection()
-	a.batchMoveModalOpen = false
-	a.channelMenuOpenKey = ""
+	if keepPageSelection {
+		a.resetActiveConfigChannelFocus()
+	} else {
+		a.resetActiveConfigViewState()
+	}
 	for _, cfg := range a.configs {
 		cfg.Selected = cfg.ID == id
 	}
@@ -4527,7 +4556,7 @@ func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDelet
 				delete(a.channelsLoaded, id)
 				delete(a.configsEditSelected, id)
 				a.bumpConfigRev(id)
-				a.closeEditConfigForDeletedConfig(id)
+				a.closeModalsForDeletedConfig(id)
 			}
 			if epoch == a.selectionEpoch || removed[prev] {
 				a.selectionEpoch++
@@ -4543,9 +4572,7 @@ func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDelet
 				}
 			}
 			if prev != a.activeConfigID {
-				a.previewPaused = false
-				a.selectedFilter = ""
-				a.homeSelectedID = ""
+				a.resetActiveConfigViewState()
 			}
 			if len(a.configs) == 0 {
 				a.configsEditMode = false
@@ -4583,9 +4610,7 @@ func (a *app) deleteConfig(id string) error {
 		}
 	}
 	if a.activeConfigID != prevActive {
-		a.previewPaused = false
-		a.selectedFilter = ""
-		a.homeSelectedID = ""
+		a.resetActiveConfigViewState()
 	}
 	delete(a.channelsLoaded, id)
 	// A deleted config must not stay selected in Edit Mode: a stale selection
@@ -4597,13 +4622,55 @@ func (a *app) deleteConfig(id string) error {
 		a.configsEditMode = false
 		clear(a.configsEditSelected)
 	}
-	a.closeEditConfigForDeletedConfig(id)
+	a.closeModalsForDeletedConfig(id)
 	a.setNotice(i18n.T(a.settings.language, "已删除配置"), false)
 	// Open windows still paint the deleted row (sidebar, split picker, merge
 	// member list); repaint them instead of leaving a config that no longer
 	// exists clickable until the next interaction (BUG-072).
 	a.invalidateOtherWindows()
 	return nil
+}
+
+func (a *app) closeModalsForDeletedConfig(id string) {
+	a.closeEditConfigForDeletedConfig(id)
+	if a.catModalOpen && a.catModalCfgID == id {
+		a.catModalOpen = false
+		a.catModalCfgID = ""
+		a.catModalError = ""
+		a.catRenameOrig, a.catRenameNew = "", ""
+		a.pagesExtra().catDeleteConfirmName = ""
+	}
+	if a.channelModalOpen && a.channelModalCfgID == id {
+		a.closeAddChannelModal()
+		a.channelModalCfgID = ""
+	}
+	if a.editChModalOpen && a.editChCfgID == id {
+		a.editChModalOpen = false
+		a.editChCfgID = ""
+		a.clearFavoriteEditSnapshot()
+		a.clearModalWrites(modalWriteEditChannel)
+	}
+	if a.detailChModalOpen && a.detailChCfgID == id {
+		a.detailChModalOpen = false
+		a.detailChCfgID = ""
+		a.detailCh = nil
+	}
+	if a.deleteConfirmOpen && a.deleteConfirmTarget.id == id {
+		a.deleteConfirmOpen = false
+		a.deleteConfirmTarget = configDeleteTarget{}
+		a.deleteConfirmCfgTitle = ""
+	}
+	if a.configsBatchDeleteOpen && slices.Contains(a.configsBatchDeleteIDs, id) {
+		a.configsBatchDeleteOpen = false
+		a.configsBatchDeleteIDs = nil
+		a.configsBatchDeleteTargets = nil
+	}
+	if v, ok := pagesExtraByApp.Load(a); ok {
+		extra := v.(*pagesExtraState)
+		if extra.batchDeleteConfirmOpen && !extra.batchDeleteFav && extra.batchDeleteCfgID == id {
+			a.clearBatchDeleteConfirm(extra)
+		}
+	}
 }
 
 // closeEditConfigForDeletedConfig closes an Edit Config form that targets the
@@ -4689,9 +4756,7 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 		}
 	}
 	if a.activeConfigID != prevActive {
-		a.previewPaused = false
-		a.selectedFilter = ""
-		a.homeSelectedID = ""
+		a.resetActiveConfigViewState()
 	}
 
 	if nextArchive {
@@ -6582,80 +6647,70 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 	}()
 }
 
+var localPlaylistOpenDialog = mygo.Dialog.Open
+
 func (a *app) importLocalFileDialogAsync(fromAddModal bool) {
-	win := a.mainWindow()
 	modalGen := a.addModalGen
 	epoch := a.storeEpoch.Load()
 	winGen := a.currentMainWinGen()
 	customTitle, epgURL := "", ""
+	var win *mygo.Window
+	var submitSeq uint64
 	if fromAddModal {
-		if !a.validateAddConfigEPGURL() {
+		if a.addConfigSubmitBlocked() || !a.validateAddConfigEPGURL() {
 			return
+		}
+		if a.hasConfigFormWindow() {
+			win = a.currentConfigFormWindow()
 		}
 		epgURL = strings.TrimSpace(a.formEPGURL)
 		customTitle = strings.TrimSpace(a.formTitle)
+		submitSeq = a.beginAddConfigSubmit()
 		a.formError = ""
 		a.addModalBusy = true
+	}
+	if win == nil {
+		win = a.mainWindow()
 	}
 	seq := a.nextConfigSeq()
 	// The dialog runs on its own goroutine, so its localized title and filter names are
 	// resolved here, on the UI thread, before it starts (BUG-176).
 	dialogTitle := a.locText("选择直播源文件")
 	dialogFilterName := a.locText("直播源列表")
+	openDialog := localPlaylistOpenDialog
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := openDialog(mygo.OpenDialogOptions{
 			Parent: win,
 			Title:  dialogTitle,
 			Filters: []mygo.FileFilter{
 				{Name: dialogFilterName, Extensions: []string{"m3u", "m3u8", "txt"}},
 			},
 		})
-		if err != nil {
-			a.dispatch(func() {
-				if fromAddModal {
-					if a.addModalOpen && a.addModalGen == modalGen {
-						a.addModalBusy = false
-						a.formError = a.locText("打开文件对话框失败：") + err.Error()
-					}
-					return
-				}
-				if a.currentMainWinGen() != winGen {
-					return
-				}
-				a.setNotice(i18n.T(a.settings.language, "打开文件对话框失败：")+err.Error(), true)
-			})
+		if submitSeq == 0 && err == nil && len(paths) == 0 {
 			return
 		}
-		if len(paths) == 0 {
-			if fromAddModal {
-				a.dispatch(func() {
-					if a.addModalOpen && a.addModalGen == modalGen {
-						a.addModalBusy = false
-					}
-				})
-			}
-			return
-		}
-		cfg, importErr := source.ImportLocalFile(paths[0], customTitle)
+		errorPrefix := "打开文件对话框失败："
 		var prepared *store.PreparedConfigSave
-		if importErr == nil {
-			cfg.EPGURL = epgURL
-			if abs, absErr := filepath.Abs(paths[0]); absErr == nil {
-				if cfg.MetaData == nil {
-					cfg.MetaData = make(map[string]string)
+		if err == nil && len(paths) != 0 {
+			errorPrefix = "导入本地文件失败："
+			var cfg *model.Config
+			cfg, err = source.ImportLocalFile(paths[0], customTitle)
+			if err == nil {
+				cfg.EPGURL = epgURL
+				if abs, absErr := filepath.Abs(paths[0]); absErr == nil {
+					if cfg.MetaData == nil {
+						cfg.MetaData = make(map[string]string)
+					}
+					cfg.MetaData[localPlaylistPathKey] = launchEchoFileTargetForOS(abs, runtime.GOOS)
 				}
-				cfg.MetaData[localPlaylistPathKey] = launchEchoFileTargetForOS(abs, runtime.GOOS)
+				cfg.ID = store.NewID("cfg")
+				cfg.Seq = seq
+				cfg.Selected = true
+				prepared, err = store.PrepareConfigSaveNormalized(cfg)
 			}
-			cfg.ID = store.NewID("cfg")
-			cfg.Seq = seq
-			cfg.Selected = true
-			prepared, importErr = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			if a.storeEpoch.Load() != epoch {
-				return
-			}
-			a.applyPreparedLocalFileImportResultForEpoch(epoch, fromAddModal, modalGen, winGen, prepared, importErr)
+			a.applyLocalFileDialogResult(epoch, modalGen, winGen, submitSeq, prepared, err, errorPrefix)
 		})
 	}()
 }
@@ -6694,50 +6749,64 @@ func (a *app) applyLocalFileImportResult(fromAddModal bool, modalGen, winGen uin
 	a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), cfg.DisplayTitle(), cfg.ChannelCount), false)
 }
 
-func (a *app) applyPreparedLocalFileImportResult(fromAddModal bool, modalGen, winGen uint64, prepared *store.PreparedConfigSave, importErr error) {
-	a.applyPreparedLocalFileImportResultForEpoch(a.storeEpoch.Load(), fromAddModal, modalGen, winGen, prepared, importErr)
-}
-
-func (a *app) applyPreparedLocalFileImportResultForEpoch(epoch uint64, fromAddModal bool, modalGen, winGen uint64, prepared *store.PreparedConfigSave, importErr error) {
-	if a.storeEpoch.Load() != epoch {
-		return
+func (a *app) applyLocalFileDialogResult(epoch, modalGen, winGen, submitSeq uint64, prepared *store.PreparedConfigSave, resultErr error, errorPrefix string) {
+	fromAddModal := submitSeq != 0
+	finishSubmit := func() bool {
+		if !fromAddModal {
+			return false
+		}
+		seq, submitting := a.addLinkProbeOwner()
+		a.endAddConfigSubmit(submitSeq)
+		if !submitting || seq != submitSeq || !a.addModalOpen || a.addModalGen != modalGen {
+			return false
+		}
+		a.addModalBusy = false
+		return true
 	}
+	dispatchCompletion := a.dispatch
 	if fromAddModal {
-		if !a.addModalOpen || a.addModalGen != modalGen {
+		if !a.addModalOpen || a.addModalGen != modalGen || !a.addSubmitOwnsForm(submitSeq, epoch) {
+			finishSubmit()
 			return
 		}
-		if importErr != nil {
-			a.addModalBusy = false
-			a.formError = a.locText("导入本地文件失败：") + importErr.Error()
-			return
+		// A store restore can skip both save callbacks. Release the submit slot
+		// when that completion reaches the UI thread too.
+		dispatchCompletion = func(fn func()) {
+			a.dispatch(func() {
+				defer finishSubmit()
+				fn()
+			})
 		}
-		a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
-			if a.addModalOpen && a.addModalGen == modalGen {
-				a.closeAddConfigModal()
-			}
-			a.guideModalOpen = false
-			a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
-		}, func(err error) {
-			if a.addModalOpen && a.addModalGen == modalGen {
-				a.addModalBusy = false
-				a.formError = a.locText("保存失败：") + err.Error()
-			}
-		})
+	} else if a.currentMainWinGen() != winGen || a.storeEpoch.Load() != epoch {
 		return
 	}
-	if a.currentMainWinGen() != winGen {
+	reportError := func(prefix string, err error) {
+		if !fromAddModal {
+			a.setNotice(a.locText(prefix)+err.Error(), true)
+		} else if finishSubmit() {
+			a.formError = a.locText(prefix) + err.Error()
+		}
+	}
+	if resultErr != nil {
+		reportError(errorPrefix, resultErr)
 		return
 	}
-	if importErr != nil {
-		a.setNotice(i18n.T(a.settings.language, "导入本地文件失败：")+importErr.Error(), true)
+	if prepared == nil {
+		finishSubmit()
 		return
 	}
-	a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
+	a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, dispatchCompletion, func(saved *model.Config) {
+		if finishSubmit() {
+			a.closeAddConfigModal()
+		}
 		a.guideModalOpen = false
 		a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入本地配置「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
 	}, func(err error) {
-		a.setNotice(i18n.T(a.settings.language, "保存失败：")+err.Error(), true)
+		reportError("保存失败：", err)
 	})
+	if a.storeEpoch.Load() != epoch {
+		finishSubmit()
+	}
 }
 
 func (a *app) pickLocalVideoFileAsync() {
@@ -7627,10 +7696,10 @@ func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang fun
 		prevTab := a.activeTab
 		if strings.HasPrefix(a.sidebarSel, "cfg:") {
 			cfgID := strings.TrimPrefix(a.sidebarSel, "cfg:")
-			if err := a.selectConfig(cfgID); err == nil {
-				a.activeTab = "home"
-			} else {
+			if err := a.selectConfigWithPageSelection(cfgID, !a.settings.showChannelTab); err != nil {
 				a.sidebarSel = a.activeTab
+			} else if a.settings.showChannelTab {
+				a.activeTab = "home"
 			}
 		} else {
 			a.activeTab = a.sidebarSel

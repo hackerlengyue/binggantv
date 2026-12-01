@@ -870,11 +870,18 @@ func TestGlobalSearchEditTargetsExactSourceAndMissingEntryKeepsModalOpen(t *test
 		t.Fatal("expected malformed stream URL with spaces to keep modal open with error")
 	}
 
-	// Missing entry (source deleted before save) must keep modal open with error.
+	// Deleting the edited channel's source closes the modal; saving against a stale missing source
+	// ID still keeps an open modal open with an error.
 	a.openEditChannelModal(gotB.ID, gotB.Channels[0], false)
 	if err := a.deleteConfig(gotB.ID); err != nil {
 		t.Fatalf("delete B: %v", err)
 	}
+	if a.editChModalOpen {
+		t.Fatal("expected deleting edited channel's source to close edit modal")
+	}
+	a.editChModalOpen = true
+	a.editChCfgID = gotB.ID
+	a.editChError = ""
 	a.saveEditedChannel()
 	if !a.editChModalOpen || a.editChError == "" {
 		t.Fatal("expected missing source on save to keep modal open with error")
