@@ -888,7 +888,7 @@ func closeAllReverse(closers []io.Closer) {
 func openResponse(ctx context.Context, client *http.Client, endpoint *url.URL, headers map[string]string) (io.ReadCloser, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	xzBudget := xzLimits{inputBytes: maxGuideBytes, dictBytes: xzMaxDictSize}
-	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxXMLTVBytes+maxCompressedOverheadBytes, maxXMLTVBytes, xzBudget, errXMLTVResponseTooLarge, source.HTTPDownloadIdleTimeout)
+	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxXMLTVBytes+maxCompressedOverheadBytes, maxXMLTVBytes, xzBudget, errXMLTVResponseTooLarge, source.HTTPDownloadIdleTimeout, true)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -966,6 +966,7 @@ func openResponseWithLimits(
 	xzBudget xzLimits,
 	tooLargeErr error,
 	idleTimeout time.Duration,
+	requireFullGuide bool,
 ) (io.ReadCloser, error) {
 	if endpoint == nil {
 		return nil, errors.New("invalid EPG HTTP URL")
@@ -975,6 +976,9 @@ func openResponseWithLimits(
 		return nil, errors.New("invalid EPG HTTP request")
 	}
 	applyEPGHeaders(req, headers)
+	if requireFullGuide {
+		req.Header.Del("Range")
+	}
 	// A public EPG origin may not pivot this fetch onto an internal destination, neither
 	// through a redirect nor through a DNS answer that resolves to loopback, RFC1918 or a
 	// cloud metadata address. A restricted origin (a user-typed LAN or loopback guide URL)
@@ -1015,6 +1019,14 @@ func openResponseWithLimits(
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fail(fmt.Errorf("EPG request returned HTTP %d", resp.StatusCode))
+	}
+	if requireFullGuide {
+		if resp.StatusCode != http.StatusOK {
+			return fail(fmt.Errorf("expected complete XMLTV guide, received HTTP %d", resp.StatusCode))
+		}
+		if err := source.CheckCompleteResponseBody(resp); err != nil {
+			return fail(err)
+		}
 	}
 	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
 	if strings.EqualFold(strings.TrimSpace(mediaType), "text/html") {
@@ -1122,7 +1134,7 @@ var defaultHTTPClient = source.DefaultHTTPClient(0)
 
 func fetchJSON(ctx context.Context, client *http.Client, endpoint *url.URL, headers map[string]string) ([]byte, error) {
 	xzBudget := xzLimits{inputBytes: maxJSONBytes, dictBytes: maxJSONBytes}
-	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxJSONBytes+maxCompressedOverheadBytes, maxJSONBytes, xzBudget, errJSONResponseTooLarge, 0)
+	body, err := openResponseWithLimits(ctx, client, endpoint, headers, maxJSONBytes+maxCompressedOverheadBytes, maxJSONBytes, xzBudget, errJSONResponseTooLarge, 0, false)
 	if err != nil {
 		return nil, err
 	}

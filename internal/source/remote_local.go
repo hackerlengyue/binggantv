@@ -9,7 +9,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -73,6 +75,55 @@ func readLimitedAtMost(r io.Reader, limit int64) ([]byte, error) {
 	}
 }
 
+var completeByteRange = regexp.MustCompile(`(?i)^bytes 0+-([0-9]+)/([0-9]+)$`)
+
+var errIncompleteRange = errors.New("响应的 Content-Range 无效或内容不完整")
+
+// CheckCompleteResponseBody rejects partial range metadata and checks the body
+// length as the caller reads it. Call before decoding any HTTP content coding.
+func CheckCompleteResponseBody(resp *http.Response) error {
+	values := resp.Header.Values("Content-Range")
+	if len(values) == 0 {
+		if !resp.Uncompressed && resp.ContentLength > 0 {
+			resp.Body = &lengthCheckedBody{ReadCloser: resp.Body, remaining: resp.ContentLength}
+		}
+		return nil
+	}
+	if len(values) != 1 {
+		return errIncompleteRange
+	}
+	parts := completeByteRange.FindStringSubmatch(strings.Trim(values[0], " \t"))
+	if parts == nil {
+		return errIncompleteRange
+	}
+	end, endErr := strconv.ParseInt(parts[1], 10, 64)
+	size, sizeErr := strconv.ParseInt(parts[2], 10, 64)
+	if endErr != nil || sizeErr != nil || size <= 0 || end != size-1 {
+		return errIncompleteRange
+	}
+	if !resp.Uncompressed {
+		if resp.ContentLength >= 0 && resp.ContentLength != size {
+			return errIncompleteRange
+		}
+		resp.Body = &lengthCheckedBody{ReadCloser: resp.Body, remaining: size}
+	}
+	return nil
+}
+
+type lengthCheckedBody struct {
+	io.ReadCloser
+	remaining int64
+}
+
+func (b *lengthCheckedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.remaining -= int64(n)
+	if b.remaining < 0 || (err == io.EOF && b.remaining != 0) {
+		return n, errors.New("响应体长度与声明长度不一致")
+	}
+	return n, err
+}
+
 // FetchRemote downloads and parses a remote M3U/TXT subscription URL.
 func FetchRemote(ctx context.Context, client *http.Client, rawURL string, headers map[string]string) (*model.PlaylistResult, error) {
 	ctx, cancel := playlistDownloadContext(ctx)
@@ -86,6 +137,11 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Detail: "直播源地址格式不正确", Err: scrubURLError(err)}
 	}
 	ApplyHeaders(req, headers, "")
+	req.Header.Del("Range")
+	// Decode gzip here so Content-Range can be checked against the wire bytes.
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
 
 	resp, err := doSourceRequest(client, req, true)
 	if err != nil {
@@ -97,6 +153,9 @@ func FetchRemote(ctx context.Context, client *http.Client, rawURL string, header
 	// range response would parse as a valid but truncated M3U and silently drop channels.
 	if resp.StatusCode != http.StatusOK {
 		return nil, &model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: resp.StatusCode}
+	}
+	if err := CheckCompleteResponseBody(resp); err != nil {
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Detail: err.Error(), Err: err}
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
 		return nil, downloadError("", "", scrubURLError(err))

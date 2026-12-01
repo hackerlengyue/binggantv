@@ -558,12 +558,15 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 	firstDate := civilDayStart(threshold, threshold.Location())
 	lastDate := civilDayStart(last, last.Location())
 	var failures []error
+	var expired []Programme
+	var expiredAlias diypChannelName
+	providerNow := now.Add(-shift)
 	for _, candidate := range candidates {
 		attempt.MatchField, attempt.MatchValue = candidate.field, candidate.value
 		var programs []Programme
 		for date := firstDate; !date.After(lastDate); date = addCivilDays(date, 1) {
 			schedule, err := m.fetchDIYPForDate(ctx, client, spec, candidate.value, date, version)
-			if errors.Is(err, errXMLTVResponse) {
+			if expired == nil && errors.Is(err, errXMLTVResponse) {
 				return nil, err
 			}
 			if err != nil && !slices.ContainsFunc(failures, func(previous error) bool { return previous.Error() == err.Error() }) {
@@ -592,11 +595,25 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 				// one channel alias. Let the next alias try the requested interval.
 				continue
 			}
+			if !day.explicit {
+				current, next := FindNowNextSorted(programs, providerNow)
+				if current == nil && next == nil {
+					if expired == nil {
+						expired, expiredAlias = programs, candidate
+					}
+					continue
+				}
+			}
 			// Record the DIYP win on the attempt so callers know the schedule
 			// came from DIYP even when the URL looked like XMLTV.
 			attempt.IsDIYP = true
 			return programs, nil
 		}
+	}
+	if expired != nil {
+		attempt.IsDIYP = true
+		attempt.MatchField, attempt.MatchValue = expiredAlias.field, expiredAlias.value
+		return expired, nil
 	}
 	if len(failures) > 0 {
 		return nil, errors.Join(failures...)

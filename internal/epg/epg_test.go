@@ -273,7 +273,7 @@ func TestDIYPLookupKeepsOvernightProgrammeAfterItAired(t *testing.T) {
 	}
 }
 
-func TestDIYPDateLookupTriesAliasWhenFirstScheduleIsStale(t *testing.T) {
+func TestDIYPLookupTriesAliasWhenFirstScheduleIsStale(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		date := query.Get("date")
@@ -291,6 +291,10 @@ func TestDIYPDateLookupTriesAliasWhenFirstScheduleIsStale(t *testing.T) {
 	got := mgr.LookupForDate(t.Context(), server.Client(), ch, specs, now, now)
 	if len(got.Programs) != 1 || got.Programs[0].Title != "Current schedule" || got.MatchValue != "News" {
 		t.Fatalf("expected valid schedule from channel name, got %+v", got)
+	}
+	got = mgr.Lookup(t.Context(), server.Client(), ch, specs, now)
+	if got.Current == nil || got.Current.Title != "Current schedule" || got.MatchValue != "News" {
+		t.Fatalf("expected current programme from channel name, got %+v", got)
 	}
 }
 
