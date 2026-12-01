@@ -3070,7 +3070,7 @@ func (a *app) applyChannelBatchMutation(cfgID string, entryIDs map[string]bool, 
 		return nil
 	}
 	if a.store != nil && a.hasDispatcher() {
-		a.mutateStoredChannels(cfgID, mutate, func(*model.Config) { done(count) })
+		a.mutateStoredChannels(cfgID, mutate, func(*model.Config) { done(count) }, channelMutationNotice{readOnly: unsupported})
 		return nil
 	}
 	err := a.commitConfigMutationCAS(cfg, mutate)
@@ -3103,6 +3103,11 @@ func channelMoveTarget(cfg *model.Config, idx, delta int) int {
 	return -1
 }
 
+const (
+	channelOrderReadOnly    = "仅本地配置和空白配置支持调整频道顺序"
+	channelOrderErrorPrefix = "调整频道顺序失败："
+)
+
 // moveChannelOrderInConfig atomically swaps a channel up/down by delta inside a writable config via SQLite CAS.
 // The swap partner is the channel listed next to it, stepping over channels hidden by banned categories.
 // Every window that lists the config's channels is asked to repaint.
@@ -3114,13 +3119,12 @@ func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
 	if cfg == nil {
 		return errors.New("目标配置不存在")
 	}
-	const readOnly = "仅本地配置和空白配置支持调整频道顺序"
 	if !isConfigWritable(cfg) {
-		return errors.New(readOnly)
+		return errors.New(channelOrderReadOnly)
 	}
 	move := func(cp *model.Config) error {
 		if !isConfigWritable(cp) {
-			return errors.New(readOnly)
+			return errors.New(channelOrderReadOnly)
 		}
 		idx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == entryID })
 		target := channelMoveTarget(cp, idx, delta)
@@ -3131,7 +3135,7 @@ func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
 		return nil
 	}
 	if a.store != nil && a.hasDispatcher() {
-		a.mutateStoredChannels(cfgID, move, nil, "调整频道顺序失败：")
+		a.mutateStoredChannels(cfgID, move, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
 		return nil
 	}
 	err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
@@ -3543,7 +3547,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 				return errChannelsUnchanged
 			}
 			return nil
-		}, func(*model.Config) {})
+		}, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
 		return true
 	}
 	reloaded := false
@@ -4267,10 +4271,20 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 
 var errChannelsUnchanged = errors.New("channels unchanged")
 
+type channelMutationNotice struct {
+	readOnly    string
+	errorPrefix string
+}
+
 // mutateStoredChannels reads a complete private row on the worker for each
 // CAS attempt. A newer committed revision always wins during publication.
-// Callers may supply a localized error notice prefix.
-func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, done func(*model.Config), errorPrefix ...string) {
+// Channel additions use the default notice. Other callers supply the message
+// for their operation and may also supply an error prefix key.
+func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, done func(*model.Config), notices ...channelMutationNotice) {
+	notice := channelMutationNotice{readOnly: "仅本地配置和空白配置支持手动添加频道"}
+	if len(notices) > 0 {
+		notice = notices[0]
+	}
 	a.runStoreMutation(func(st *store.Store) func() {
 		var cfg *model.Config
 		var err error
@@ -4280,7 +4294,7 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 				break
 			}
 			if !isConfigWritable(cfg) {
-				err = errors.New("目标配置不可写")
+				err = errors.New(notice.readOnly)
 				break
 			}
 			cfg.NormalizeDefaults()
@@ -4302,11 +4316,7 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 				return
 			}
 			if err != nil {
-				msg := err.Error()
-				if len(errorPrefix) > 0 {
-					msg = a.locText(errorPrefix[0]) + msg
-				}
-				a.setNotice(msg, true)
+				a.setNotice(a.locText(notice.errorPrefix)+a.locText(err.Error()), true)
 				return
 			}
 			cur := a.findConfigByID(id)

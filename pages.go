@@ -1304,16 +1304,24 @@ func (a *app) startSearchHydration(pending []*model.Config) {
 	if len(jobs) == 0 {
 		return
 	}
+	storeEpoch := a.storeEpoch.Load()
+	if !a.beginStoreWrite() {
+		for _, job := range jobs {
+			extra.finishSearchHydrate(job, nil)
+		}
+		return
+	}
 	ctx := a.baseContext()
 	st := a.store
 	go func() {
+		defer a.endStoreWrite()
 		for _, job := range jobs {
 			if a.isShuttingDown() || ctx.Err() != nil {
 				extra.finishSearchHydrate(job, nil)
 				continue
 			}
-			fresh, err := st.GetConfig(job.id)
-			if a.isShuttingDown() || ctx.Err() != nil {
+			fresh, err := a.readConfigForEpoch(st, storeEpoch, job.id)
+			if a.isShuttingDown() || ctx.Err() != nil || a.storeEpoch.Load() != storeEpoch {
 				extra.finishSearchHydrate(job, nil)
 				continue
 			}
@@ -1324,7 +1332,8 @@ func (a *app) startSearchHydration(pending []*model.Config) {
 				fresh.NormalizeDefaults()
 			}
 			if !a.dispatchConfigLoad(func() {
-				if ctx.Err() != nil || a.store != st || !a.configChannelLoadCurrent(job) || !a.searchConfigPending(job.config) {
+				if a.isShuttingDown() || ctx.Err() != nil || a.store != st || a.storeEpoch.Load() != storeEpoch ||
+					!a.configChannelLoadCurrent(job) || !a.searchConfigPending(job.config) {
 					extra.finishSearchHydrate(job, nil)
 					return
 				}
@@ -1407,18 +1416,20 @@ func (a *app) invertListedChannelSelection(items []model.Channel, isFavList bool
 // text field that has the focus, so it still selects the text being typed. The grid binds Cmd+A
 // too when it holds the keyboard; both paths select the same listed set.
 func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, isFavList bool) {
+	pop := homeGroupPopover(c)
 	if a.batchSelectMode && !c.FocusTakesText() {
 		c.OnWindowShortcut(ui.Cmd, ui.KeyA, func() {
-			if a.batchSelectMode && !a.pageModalOpen() {
-				a.setListedChannelSelection(items, isFavList, true)
+			if !a.batchSelectMode || a.pageModalOpen() || pop.open {
+				return
 			}
+			a.setListedChannelSelection(items, isFavList, true)
 		})
 	}
 	if !a.batchSelectMode {
 		return
 	}
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
-		if !a.batchSelectMode || a.pageModalOpen() {
+		if !a.batchSelectMode || a.pageModalOpen() || pop.open {
 			return
 		}
 		a.batchSelectMode = false
@@ -2038,7 +2049,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 								}
 							}
 							a.setNotice(fmt.Sprintf(a.locText("已删除 %d 个频道"), removed), false)
-						})
+						}, channelMutationNotice{readOnly: "仅本地配置和空白配置支持删除频道"})
 						return
 					}
 					if err := a.batchDeleteChannelsFromConfig(target.ID, ids); err != nil {
