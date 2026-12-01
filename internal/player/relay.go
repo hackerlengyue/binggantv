@@ -1385,6 +1385,7 @@ func relayRedirectPermitted(resp *http.Response) bool {
 // relayMetadataHostNames answer cloud instance-metadata APIs by name. They resolve
 // to a link-local or private address, so they are rejected before any DNS lookup.
 var relayMetadataHostNames = map[string]struct{}{
+	"metadata":                   {},
 	"metadata.google.internal":   {},
 	"metadata.goog":              {},
 	"metadata.azure.internal":    {},
@@ -1403,6 +1404,7 @@ var (
 	// route to the embedded IPv4 host.
 	relayTeredo         = netip.MustParsePrefix("2001:0000::/32")
 	relayIPv4Compatible = netip.MustParsePrefix("::/96")
+	relayIPv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96") // RFC 2765 SIIT
 	// relayCGNAT is RFC 6598 shared address space: it reaches other subscribers'
 	// private addresses through the carrier, never a public origin.
 	relayCGNAT = netip.MustParsePrefix("100.64.0.0/10")
@@ -1415,7 +1417,7 @@ func relayUnwrapTransitionAddr(addr netip.Addr) netip.Addr {
 		return addr
 	}
 	switch {
-	case relayNAT64WellKnown.Contains(addr), relayIPv4Compatible.Contains(addr):
+	case relayNAT64WellKnown.Contains(addr), relayIPv4Compatible.Contains(addr), relayIPv4Translated.Contains(addr):
 		b := addr.As16()
 		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 	case relaySixToFour.Contains(addr):

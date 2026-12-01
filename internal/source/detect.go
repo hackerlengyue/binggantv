@@ -612,7 +612,7 @@ func parseHostIP(host string) netip.Addr {
 			bits = 8 * (len(addr) - i)
 		}
 		base := 10
-		if strings.HasPrefix(part, "0x") {
+		if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
 			part, base = part[2:], 16
 		} else if len(part) > 1 && part[0] == '0' {
 			base = 8
@@ -654,6 +654,7 @@ var (
 // link-local address on the platform that defines them, so a media URL must never reach
 // one, even though the name itself resolves through ordinary DNS.
 var cloudMetadataHostNames = map[string]struct{}{
+	"metadata":                   {},
 	"metadata.google.internal":   {},
 	"metadata.goog":              {},
 	"metadata.azure.internal":    {},
@@ -837,7 +838,11 @@ func matchesNoProxy(scheme, hostPort, hostname, noProxy string) bool {
 	if strings.TrimSpace(noProxy) == "" {
 		return false
 	}
-	reqIP, _ := netip.ParseAddr(hostname)
+	hostname = strings.TrimSuffix(hostname, ".")
+	reqIP, err := netip.ParseAddr(hostname)
+	if err != nil {
+		reqIP = parseHostIP(hostname)
+	}
 	dnsName := strings.ToLower(hostname)
 	reqPort := ""
 	if _, p, err := net.SplitHostPort(hostPort); err == nil {
@@ -874,8 +879,9 @@ func matchesNoProxy(scheme, hostPort, hostname, noProxy string) bool {
 		if pPort != "" && pPort != reqPort {
 			continue
 		}
-		if entryIP, err := netip.ParseAddr(pHost); err == nil {
-			if entryIP.Unmap() == reqIP.Unmap() {
+		pHost = strings.TrimSuffix(pHost, ".")
+		if entryIP := parseHostIP(pHost); entryIP.IsValid() {
+			if entryIP == reqIP.Unmap() {
 				return true
 			}
 			continue
@@ -1002,6 +1008,9 @@ func DetectURL(rawURL string) URLDetection {
 			Kind:  URLKindSingleChannel,
 			Title: guessTitleFromURL(u),
 		}
+	}
+	if schemeLower != "http" && schemeLower != "https" {
+		return URLDetection{Kind: URLKindRemote}
 	}
 
 	// Format scheme + authority via url.URL.String so RFC 6874 IPv6 zone IDs re-escape '%' as '%25'.

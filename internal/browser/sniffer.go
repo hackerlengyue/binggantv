@@ -1197,6 +1197,7 @@ var (
 	sixToFour      = netip.MustParsePrefix("2002::/16")
 	teredo         = netip.MustParsePrefix("2001::/32")
 	ipv4Compatible = netip.MustParsePrefix("::/96")
+	ipv4Translated = netip.MustParsePrefix("::ffff:0:0:0/96") // RFC 2765 SIIT
 )
 
 // cloudMetadataHosts are the well-known instance-metadata names. They resolve to a link-local
@@ -1266,7 +1267,8 @@ func hostTierOf(u *url.URL) hostTier {
 func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	b := addr.As16()
 	switch {
-	case nat64WellKnown.Contains(addr), ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
+	case nat64WellKnown.Contains(addr), ipv4Translated.Contains(addr),
+		ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
 		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 	case sixToFour.Contains(addr):
 		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true

@@ -337,9 +337,7 @@ func (s *PlaylistSniffer) fetchOutcome(ctx context.Context, rawURL string, heade
 	}
 	applySniffRequestHeaders(req, headers, fallbackUA)
 
-	// SameOriginClient strips Authorization/Cookie and every other non-safe
-	// header as soon as a redirect crosses origins.
-	resp, err := SameOriginClient(s.httpClient()).Do(req)
+	resp, err := doSourceRequest(s.httpClient(), req, false)
 	if err != nil {
 		return SniffOutcome{Kind: SniffOutcomeRejected, Cacheable: false, Detail: sniffRequestFailureDetail(err)}
 	}

@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1548,9 +1549,11 @@ func isBackupLocalPath(raw string) bool {
 	return ok && isBackupLocalFileHost(u.Host)
 }
 
+// Decimal and octal literals share the all-digit form.
+var backupNumericFileHost = regexp.MustCompile(`^([0-9]+|0[xX][0-9a-fA-F]+)$`)
+
 func isBackupLocalFileHost(host string) bool {
-	return host == "" || strings.EqualFold(host, "localhost") ||
-		(!strings.ContainsAny(host, ".:") && net.ParseIP(host) == nil)
+	return !strings.ContainsAny(host, ".:") && !backupNumericFileHost.MatchString(host)
 }
 
 func prepareBackupSettings(raw []byte) (map[string]string, []string, error) {
