@@ -162,10 +162,10 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 		ui.Row(c).FillWidth().Gap(12).Children(func() {
 			ui.Field(c.Key("qp-ua-field"), "User-Agent", func() {
 				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-ua"), &a.quickPlayUA, tr("Mozilla/5.0（可选）"), false, false))
-			}).Grow(1)
+			}).Grow(1).MinWidth(0)
 			ui.Field(c.Key("qp-ref-field"), "Referer", func() {
 				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-ref"), &a.quickPlayReferer, tr("https://example.com（可选）"), false, false))
-			}).Grow(1)
+			}).Grow(1).MinWidth(0)
 		})
 
 		ui.Field(c.Key("qp-headers-field"), tr("HTTP 请求头"), func() {
@@ -175,10 +175,10 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context) {
 		ui.Row(c).FillWidth().Gap(12).Children(func() {
 			ui.Field(c.Key("qp-http-field"), tr("HTTP 代理"), func() {
 				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-http-proxy"), &a.quickPlayHTTPProxy, tr("host:port（可选）"), false, false))
-			}).Grow(1)
+			}).Grow(1).MinWidth(0)
 			ui.Field(c.Key("qp-socks5-field"), tr("SOCKS5 代理"), func() {
 				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-socks5-proxy"), &a.quickPlaySOCKS5Proxy, tr("host:port（可选）"), false, false))
-			}).Grow(1)
+			}).Grow(1).MinWidth(0)
 		})
 
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Margin(2, 0, 0, 0).Children(func() {

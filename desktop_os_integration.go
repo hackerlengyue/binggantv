@@ -273,10 +273,22 @@ type scopedWindowProgress struct {
 	order uint64
 }
 
+// latestWindowProgressLocked returns the most recently updated active task.
+// The zero bar clears an app-wide indicator when all tasks have ended.
+func (m *windowManager) latestWindowProgressLocked() (windowScope, mygo.ProgressBar) {
+	var scope windowScope
+	var latest scopedWindowProgress
+	for activeScope, active := range m.progressByScope {
+		if active.order > latest.order {
+			scope, latest = activeScope, active
+		}
+	}
+	return scope, latest.bar
+}
+
 // setWindowProgress updates the native taskbar/Dock progress bar on every live
-// window matched by scope. On platforms where progress is app-wide (macOS Dock,
-// Linux launcher), clearing progress after the scoped window closed falls back
-// to any remaining live managed window so the indicator never stays stuck.
+// window matched by scope. App-wide progress falls back to another managed
+// window, or waits for one to open when the app is running without windows.
 func (m *windowManager) setWindowProgress(scope windowScope, value float64, state mygo.ProgressState) {
 	if m == nil || scope == winScopeNone {
 		return
@@ -291,12 +303,8 @@ func (m *windowManager) setWindowProgress(scope windowScope, value float64, stat
 		m.mu.Lock()
 		if state == mygo.ProgressNone {
 			delete(m.progressByScope, scope)
-			var latest uint64
-			for activeScope, active := range m.progressByScope {
-				if active.order > latest {
-					latest = active.order
-					scope, pb = activeScope, active.bar
-				}
+			if activeScope, activeBar := m.latestWindowProgressLocked(); activeScope != winScopeNone {
+				scope, pb = activeScope, activeBar
 			}
 		} else {
 			if m.progressByScope == nil {
@@ -305,6 +313,7 @@ func (m *windowManager) setWindowProgress(scope windowScope, value float64, stat
 			m.progressOrder++
 			m.progressByScope[scope] = scopedWindowProgress{bar: pb, order: m.progressOrder}
 		}
+		m.progressPendingSync = false
 		m.mu.Unlock()
 	}
 	applied := false
@@ -316,9 +325,30 @@ func (m *windowManager) setWindowProgress(scope windowScope, value float64, stat
 	if !applied && appWide {
 		for _, w := range m.windowsForScope(winScopeAll) {
 			if applyWindowProgress(w, pb) {
-				break
+				return
 			}
 		}
+		m.mu.Lock()
+		m.progressPendingSync = true
+		m.mu.Unlock()
+	}
+}
+
+// syncWindowProgressTo sends the current app-wide state on the first show
+// after a progress update had no live window to receive it.
+func (m *windowManager) syncWindowProgressTo(w *mygo.Window) {
+	m.mu.Lock()
+	if !m.progressPendingSync {
+		m.mu.Unlock()
+		return
+	}
+	_, pb := m.latestWindowProgressLocked()
+	m.progressPendingSync = false
+	m.mu.Unlock()
+	if !applyWindowProgress(w, pb) {
+		m.mu.Lock()
+		m.progressPendingSync = true
+		m.mu.Unlock()
 	}
 }
 
@@ -822,7 +852,40 @@ func classifyDroppedFile(path string) droppedFileKind {
 	}
 }
 
-func buildDroppedLocalVideoChannel(path string) (model.Channel, string, bool) {
+type droppedFile struct {
+	path string
+	kind droppedFileKind
+}
+
+func uniqueDroppedFiles(paths []string) []droppedFile {
+	seen := make(map[string]struct{}, len(paths))
+	var files []droppedFile
+	for _, path := range paths {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		kind := classifyDroppedFile(path)
+		if kind == droppedFileUnknown {
+			continue
+		}
+		key := normalizeLocalVideoPath(path)
+		if abs, err := filepath.Abs(key); err == nil {
+			key = abs
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if info, err := os.Stat(path); err == nil && info.IsDir() {
+			continue
+		}
+		files = append(files, droppedFile{path: path, kind: kind})
+	}
+	return files
+}
+
+func buildDroppedLocalVideoChannel(path string, language ...string) (model.Channel, string, bool) {
 	if strings.TrimSpace(path) == "" {
 		return nil, "", false
 	}
@@ -830,10 +893,16 @@ func buildDroppedLocalVideoChannel(path string) (model.Channel, string, bool) {
 	if cleanPath == "" {
 		return nil, "", false
 	}
+	// OS file-open callers use the canonical group name; window drops pass
+	// the current UI language.
+	lang := string(i18n.LangZhHans)
+	if len(language) != 0 {
+		lang = language[0]
+	}
 	ch := model.Channel{
 		model.KeyName:       localVideoDisplayName(cleanPath),
 		model.KeyURL:        filePathToURL(cleanPath),
-		model.KeyGroupTitle: "本地视频",
+		model.KeyGroupTitle: i18n.T(lang, "本地视频"),
 	}
 	ch.EnsureKey()
 	return ch, cleanPath, true
@@ -885,12 +954,12 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 		winGen = m.app.currentMainWinGen()
 	}
 	var videos []model.Channel
-	for _, p := range e.Paths {
-		switch classifyDroppedFile(p) {
+	for _, file := range uniqueDroppedFiles(e.Paths) {
+		switch file.kind {
 		case droppedFilePlaylist:
-			importDroppedPlaylist(m.app, p, winGen)
+			importDroppedPlaylist(m.app, file.path, winGen)
 		case droppedFileVideo:
-			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
+			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
 				recent = append(recent, cleanPath)
 				videos = append(videos, ch)
 			}
@@ -917,17 +986,17 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 		subtitles []string
 		playlists []string
 	)
-	for _, p := range e.Paths {
-		switch classifyDroppedFile(p) {
+	for _, file := range uniqueDroppedFiles(e.Paths) {
+		switch file.kind {
 		case droppedFileVideo:
-			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
+			if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
 				recent = append(recent, cleanPath)
 				videos = append(videos, ch)
 			}
 		case droppedFileSubtitle:
-			subtitles = append(subtitles, p)
+			subtitles = append(subtitles, file.path)
 		case droppedFilePlaylist:
-			playlists = append(playlists, p)
+			playlists = append(playlists, file.path)
 		}
 	}
 	canLoadSubtitle := true
@@ -963,11 +1032,11 @@ func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
 	ctx := m.dropContext(winScopeQuick)
 
 	var videos []model.Channel
-	for _, p := range e.Paths {
-		if classifyDroppedFile(p) != droppedFileVideo {
+	for _, file := range uniqueDroppedFiles(e.Paths) {
+		if file.kind != droppedFileVideo {
 			continue
 		}
-		if ch, cleanPath, ok := buildDroppedLocalVideoChannel(p); ok {
+		if ch, cleanPath, ok := buildDroppedLocalVideoChannel(file.path, m.app.settings.language); ok {
 			recent = append(recent, cleanPath)
 			videos = append(videos, ch)
 		}

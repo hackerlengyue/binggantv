@@ -58,7 +58,7 @@ jobs:
             tag="${INPUT_TAG:-v$version}"
           fi
           ref="refs/tags/$tag"
-          if [[ "$tag" == -* || "${tag#v}" != "$version" ]] || ! git check-ref-format "$ref"; then
+          if ! [[ "$tag" == "v$version" ]] || ! git check-ref-format "$ref"; then
             echo "::error::Invalid release tag or tag version does not match mygo.json ($version)." >&2
             exit 1
           fi

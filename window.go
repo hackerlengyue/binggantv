@@ -361,6 +361,7 @@ type windowManager struct {
 	dropCancel            map[windowScope]context.CancelFunc
 	progressByScope       map[windowScope]scopedWindowProgress
 	progressOrder         uint64
+	progressPendingSync   bool
 	mu                    sync.Mutex
 	mainWin               *mygo.Window
 	playerWin             *mygo.Window
@@ -1005,7 +1006,12 @@ func (m *windowManager) invalidateScope(scope windowScope) {
 
 func (m *windowManager) trackWindowVisibility(w *mygo.Window) {
 	w.OnRestore(func() { m.repaintDirtyWindow(w) })
-	w.OnShow(func() { m.repaintDirtyWindow(w) })
+	w.OnShow(func() {
+		// A native call during registration can show the window before
+		// its other listeners are attached.
+		m.syncWindowProgressTo(w)
+		m.repaintDirtyWindow(w)
+	})
 	w.OnFocus(func() { m.handleWindowFocus(w, time.Now()) })
 	w.OnClosed(func() {
 		m.mu.Lock()

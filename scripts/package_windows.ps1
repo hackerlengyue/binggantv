@@ -190,7 +190,11 @@ if (-not $Version) {
 # from mygo.json so this build agrees with `mygo build`.
 $DisplayName = if ($manifest.name) { [string]$manifest.name } else { '饼干TV' }
 $BundleId = if ($manifest.identifier) { [string]$manifest.identifier } else { 'com.example.binggantv' }
-$UrlSchemes = if ($manifest.urlSchemes) { @($manifest.urlSchemes) -join ',' } else { 'aptv,binggantv,kankan' }
+$manifestUrlSchemes = @()
+if ($manifest.PSObject.Properties['urlSchemes'] -and $manifest.urlSchemes) {
+    $manifestUrlSchemes = @($manifest.urlSchemes)
+}
+$UrlSchemes = $manifestUrlSchemes -join ','
 $extensionNames = [ordered]@{}
 foreach ($association in @($manifest.fileAssociations)) {
     if ($association -and $association.ext) {
@@ -607,18 +611,48 @@ $associationComponents = foreach ($ext in $extensionNames.Keys) {
 "@
 }
 
+# The first scheme remains the component key path (aptv in mygo.json).
+$keyPath = ' KeyPath="yes"'
+$protocolKeys = foreach ($scheme in $manifestUrlSchemes) {
+    if ($scheme -notmatch '\A[a-z][a-z0-9+.-]*\z') {
+        throw "Invalid URL scheme in mygo.json: $scheme"
+    }
+    @"
+        <RegistryKey Root="HKCU" Key="Software\Classes\$scheme">
+          <RegistryValue Type="string" Value="URL:$scheme Protocol"$keyPath />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\$scheme\DefaultIcon">
+          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
+        </RegistryKey>
+        <RegistryKey Root="HKCU" Key="Software\Classes\$scheme\shell\open\command">
+          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+"@
+    $keyPath = ''
+}
+$protocolComponent = ''
+if ($protocolKeys) {
+    $protocolComponent = @"
+      <Component Id="UrlProtocols" Guid="$guidProtocols">
+$($protocolKeys -join [Environment]::NewLine)
+      </Component>
+"@
+}
+
+$displayNameXml = [System.Security.SecurityElement]::Escape($DisplayName)
 $wxs = @'
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="饼干TV"
+  <Package Name="__DISPLAY_NAME__"
            Manufacturer="binggantv"
            Version="__VERSION__"
            UpgradeCode="__UPGRADE_CODE__"
            Language="1033"
            Scope="perUser"
            Compressed="yes">
-    <SummaryInformation Codepage="936" Description="饼干TV IPTV player" Manufacturer="binggantv" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of 饼干TV is already installed."
+    <SummaryInformation Codepage="936" Description="__DISPLAY_NAME__ IPTV player" Manufacturer="binggantv" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of __DISPLAY_NAME__ is already installed."
                   AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
@@ -633,7 +667,7 @@ __BIN_FOLDER__
       <Directory Id="ProgramMenuDir" Name="binggantv" />
     </StandardDirectory>
 
-    <Feature Id="Main" Title="饼干TV" Level="1">
+    <Feature Id="Main" Title="__DISPLAY_NAME__" Level="1">
       <ComponentGroupRef Id="MainComponents" />
       <ComponentGroupRef Id="ShortcutComponents" />
       <ComponentGroupRef Id="RegistryComponents" />
@@ -659,8 +693,8 @@ __BUNDLED_GROUP__
     <ComponentGroup Id="ShortcutComponents">
       <Component Id="StartMenuShortcut" Directory="ProgramMenuDir" Guid="__GUID_SHORTCUT__">
         <Shortcut Id="StartMenuShortcutEntry"
-                  Name="饼干TV"
-                  Description="饼干TV IPTV player"
+                  Name="__DISPLAY_NAME__"
+                  Description="__DISPLAY_NAME__ IPTV player"
                   Target="[INSTALLFOLDER]binggantv.exe"
                   WorkingDirectory="INSTALLFOLDER" />
         <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
@@ -672,38 +706,7 @@ __BUNDLED_GROUP__
     <ComponentGroup Id="RegistryComponents" Directory="INSTALLFOLDER">
 __ASSOCIATION_COMPONENTS__
 
-      <Component Id="UrlProtocols" Guid="__GUID_PROTOCOLS__">
-        <RegistryKey Root="HKCU" Key="Software\Classes\aptv">
-          <RegistryValue Type="string" Value="URL:aptv Protocol" KeyPath="yes" />
-          <RegistryValue Name="URL Protocol" Type="string" Value="" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\aptv\DefaultIcon">
-          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\aptv\shell\open\command">
-          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv">
-          <RegistryValue Type="string" Value="URL:binggantv Protocol" />
-          <RegistryValue Name="URL Protocol" Type="string" Value="" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv\DefaultIcon">
-          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\binggantv\shell\open\command">
-          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan">
-          <RegistryValue Type="string" Value="URL:kankan Protocol" />
-          <RegistryValue Name="URL Protocol" Type="string" Value="" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan\DefaultIcon">
-          <RegistryValue Type="string" Value="&quot;[#BingganTVExe]&quot;,0" />
-        </RegistryKey>
-        <RegistryKey Root="HKCU" Key="Software\Classes\kankan\shell\open\command">
-          <RegistryValue Type="string" Value="&quot;[INSTALLFOLDER]binggantv.exe&quot; &quot;%1&quot;" />
-        </RegistryKey>
-      </Component>
+__PROTOCOL_COMPONENT__
     </ComponentGroup>
   </Fragment>
 </Wix>
@@ -714,7 +717,8 @@ $wxs = $wxs.Replace('__UPGRADE_CODE__', $upgradeCode)
 $wxs = $wxs.Replace('__GUID_EXECUTABLE__', $guidExecutable)
 $wxs = $wxs.Replace('__GUID_SHORTCUT__', $guidShortcut)
 $wxs = $wxs.Replace('__ASSOCIATION_COMPONENTS__', ($associationComponents -join [Environment]::NewLine))
-$wxs = $wxs.Replace('__GUID_PROTOCOLS__', $guidProtocols)
+$wxs = $wxs.Replace('__PROTOCOL_COMPONENT__', $protocolComponent)
+$wxs = $wxs.Replace('__DISPLAY_NAME__', $displayNameXml)
 $wxs = $wxs.Replace('__BUNDLED_GROUP__', $bundledGroup)
 $wxs = $wxs.Replace('__BUNDLED_REF__', $bundledRef)
 $wxs = $wxs.Replace('__LIBMPV_COMPONENT__', $libmpvComponent)

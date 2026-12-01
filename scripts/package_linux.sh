@@ -149,7 +149,7 @@ load_manifest() {
 	FILE_EXTENSIONS="${FILE_EXTENSIONS:-m3u,m3u8,txt,mp4,m4v,mkv,mov,ts,flv,webm,avi}"
 }
 
-# The version becomes part of artifact paths and the Debian control file.
+# The version becomes part of artifact paths and the build metadata.
 validate_version() {
 	local LC_ALL=C
 	[[ "$VERSION" =~ ^[0-9A-Za-z._+-]{1,32}$ ]] ||
@@ -293,7 +293,7 @@ write_desktop_file() {
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=饼干TV
+Name=$APP_DISPLAY_NAME
 Comment=IPTV player with live channels, EPG and casting
 Exec=binggantv %U
 Icon=binggantv
@@ -386,6 +386,13 @@ exec "$libdir/binggantv" "$@"
 EOF
 } > "$bindir/binggantv"
 chmod 0755 "$bindir/binggantv"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+	update-desktop-database "$prefix/share/applications" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+	gtk-update-icon-cache -t "$prefix/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
 
 echo "installed binggantv to $libdir"
 echo "run: $bindir/binggantv"
@@ -588,6 +595,7 @@ create_appimage() {
 create_deb() {
 	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
 	local stage="$WORK_DIR/deb"
+	local deb_version="${VERSION//_/-}"
 	local size
 
 	if ! command -v dpkg-deb >/dev/null 2>&1; then
@@ -636,9 +644,12 @@ WRAPPER
 	write_desktop_file "$stage/usr/share/applications/binggantv.desktop"
 
 	size="$(du -sk "$stage" | awk '{print $1}')"
+	# Debian requires a digit prefix and a nonempty revision after the last hyphen.
+	[[ "$deb_version" == [0-9]* ]] || deb_version="0+$deb_version"
+	[[ "$deb_version" != *- ]] || deb_version="${deb_version}0"
 	cat >"$stage/DEBIAN/control" <<CONTROL
 Package: binggantv
-Version: $VERSION
+Version: $deb_version
 Architecture: $ARCH
 Maintainer: binggantv <binggantv@localhost>
 Installed-Size: $size
@@ -744,6 +755,11 @@ main() {
 	fi
 
 	mkdir -p "$DIST_DIR"
+	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
+	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
+	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
+	rm -f "$tarball" "$tarball.sha256" "$deb" "$deb.sha256"
+
 	# Keep the staging root private without changing modes inside the packages.
 	(umask 077; mkdir -p "$WORK_DIR")
 	[[ ! -L "$WORK_DIR" && -O "$WORK_DIR" ]] || die "unsafe staging directory: $WORK_DIR"
@@ -754,9 +770,6 @@ main() {
 	stage_appdir "$binary"
 	check_bundle_closure "$APPDIR"
 
-	local tarball="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.tar.gz"
-	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
-	local deb="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.deb"
 	create_tarball "$binary" "$VERSION" >/dev/null
 	artifacts+=("$tarball")
 
@@ -782,8 +795,6 @@ main() {
 	if command -v dpkg-deb >/dev/null 2>&1; then
 		create_deb >/dev/null
 		artifacts+=("$deb")
-	else
-		rm -f "$deb" "$deb.sha256"
 	fi
 
 	for artifact in "${artifacts[@]}"; do
