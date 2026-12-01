@@ -468,6 +468,10 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 		prep := newMergeSourceHeaders(src)
 		snapshot := func(raw model.Channel) model.Channel {
 			ch := materializeSourceContextWithHeaders(raw, src, prep)
+			// Local artwork belongs to the member playlist, including on alternate routes.
+			if scheme, _, ok := strings.Cut(strings.TrimSpace(ch[model.KeyTvgLogo]), ":"); ok && strings.EqualFold(scheme, "file") {
+				delete(ch, model.KeyTvgLogo)
+			}
 			if src.ID != "" {
 				ch[model.KeyMergeSourceID] = src.ID
 			}

@@ -266,7 +266,7 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 		BrowserBookmarks:   bookmarks,
 	}
 	for _, fav := range favorites {
-		if err := budget.prepareExportChannel(fav.Channel, true, 0); err != nil {
+		if err := budget.prepareExportChannel(fav.Channel, exportChannelContext{allowLocal: true}, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -351,16 +351,39 @@ func (b *backupChannelBudget) charge(bytesPerRecord int) error {
 	return nil
 }
 
-func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, allowLocal bool, depth int) error {
+type exportChannelContext struct {
+	allowLocal bool
+	merged     bool
+}
+
+func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportChannelContext, depth int) error {
 	if err := b.charge(channelSnapshotBytes(ch)); err != nil {
 		return err
 	}
-	allowLocal = channelAllowsLocal(ch, allowLocal)
-	if err := normalizeBackupChannelLogo(ch, allowLocal); err != nil {
+	// readBackupRoute enforces the nested field limits. The serialized route list
+	// itself has a separate, larger limit checked by walkBackupRoutes.
+	if depth == 0 {
+		for key, value := range ch {
+			if len(key) > maxBackupStringLen || (key != model.KeySubChannels && len(value) > maxBackupStringLen) {
+				return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+			}
+		}
+	}
+	ctx.allowLocal = channelAllowsLocal(ch, ctx.allowLocal)
+	ctx.merged = ctx.merged || strings.TrimSpace(ch[model.KeyMergeSourceID]) != ""
+	if ctx.merged && !ctx.allowLocal {
+		// Older merge snapshots copied artwork relative to a local member's playlist.
+		logo := ch[model.KeyTvgLogo]
+		scheme, _, _ := strings.Cut(strings.TrimSpace(logo), ":")
+		if strings.EqualFold(scheme, "file") && !hasControlChars(logo) && isBackupLocalMediaURL(strings.TrimSpace(logo)) {
+			delete(ch, model.KeyTvgLogo)
+		}
+	}
+	if err := normalizeBackupChannelLogo(ch, ctx.allowLocal); err != nil {
 		return err
 	}
 	return walkBackupRoutes(ch, depth, func(route model.Channel, depth int) error {
-		return b.prepareExportChannel(route, allowLocal, depth)
+		return b.prepareExportChannel(route, ctx, depth)
 	})
 }
 
@@ -1126,6 +1149,7 @@ const (
 	backupNumber
 	backupEndpoint
 	backupProxy
+	backupQuickPlayProxy
 	backupHeaders
 	backupSecret
 	backupMediaURL
@@ -1194,11 +1218,11 @@ var backupUIStateEnums = map[string][]string{
 }
 
 var backupQuickPlayFields = backupSettingFields(map[backupSettingField][]string{
-	backupText:        {"id", "name", "ua", "referer", "lastPlayedAt"},
-	backupMediaURL:    {"url"},
-	backupHeaders:     {"headers"},
-	backupProxy:       {"httpProxy", "socks5Proxy"},
-	backupFingerprint: {"fingerprint"},
+	backupText:           {"id", "name", "ua", "referer", "lastPlayedAt"},
+	backupMediaURL:       {"url"},
+	backupHeaders:        {"headers"},
+	backupQuickPlayProxy: {"httpProxy", "socks5Proxy"},
+	backupFingerprint:    {"fingerprint"},
 })
 
 var backupLocalVideoFields = map[string]backupSettingField{
@@ -1436,6 +1460,8 @@ func validateBackupSettingField(token jsontext.Token, rule backupSettingField, f
 		return validateBackupEgressURL(field, value)
 	case backupProxy:
 		return validateBackupProxyAddr(value)
+	case backupQuickPlayProxy:
+		return validateBackupChannelProxy(field, value)
 	case backupHeaders:
 		value = strings.NewReplacer("\r\n", "", "\n", "", "\t", "").Replace(value)
 	case backupFingerprint:
@@ -2581,16 +2607,16 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 // Stream each channel while checking the stored []map[string]string shape. Only
 // the small config metadata passes through a separate encoder.
 func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget) error {
-	allowLocal := backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL)
+	ctx := exportChannelContext{allowLocal: backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL), merged: cfg.Type == model.ConfigTypeMerge}
 	if len(cfg.LastPlay) > 0 {
-		if err := budget.prepareExportChannel(cfg.LastPlay, allowLocal, 0); err != nil {
+		if err := budget.prepareExportChannel(cfg.LastPlay, ctx, 0); err != nil {
 			return err
 		}
 	}
 	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 		return err
 	}
-	count, err := writeStoredChannels(enc, raw, allowLocal, budget)
+	count, err := writeStoredChannels(enc, raw, ctx, budget)
 	if err != nil {
 		return err
 	}
@@ -2648,7 +2674,7 @@ func exportGuideURLs(guides []string) []string {
 
 // The enclosing config omits an empty channels field. A nonempty list
 // contains channel objects with string values (or historical null maps).
-func writeStoredChannels(enc *jsontext.Encoder, raw []byte, allowLocal bool, budget *backupChannelBudget) (int, error) {
+func writeStoredChannels(enc *jsontext.Encoder, raw []byte, ctx exportChannelContext, budget *backupChannelBudget) (int, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return 0, nil
@@ -2676,7 +2702,7 @@ func writeStoredChannels(enc *jsontext.Encoder, raw []byte, allowLocal bool, bud
 		if err := jsonv2.UnmarshalDecode(dec, &ch); err != nil {
 			return 0, err
 		}
-		if err := budget.prepareExportChannel(ch, allowLocal, 0); err != nil {
+		if err := budget.prepareExportChannel(ch, ctx, 0); err != nil {
 			return 0, err
 		}
 		if err := jsonv2.MarshalEncode(enc, ch, jsonv2.Deterministic(true), jsonv2.FormatNilMapAsNull(true)); err != nil {
@@ -2820,7 +2846,8 @@ func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model
 		if err := json.Unmarshal([]byte(chJSON), &rec.Channel); err != nil || !hasValidChannelIdentity(rec.Channel) {
 			return nil, errors.New("invalid stored recently played channel")
 		}
-		if err := budget.prepareExportChannel(rec.Channel, rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), 0); err != nil {
+		ctx := exportChannelContext{allowLocal: rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), merged: kind == model.ConfigTypeMerge}
+		if err := budget.prepareExportChannel(rec.Channel, ctx, 0); err != nil {
 			return nil, err
 		}
 		rec.Key = rec.Channel.RecomputeKey()
