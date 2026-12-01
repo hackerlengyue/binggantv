@@ -2968,7 +2968,7 @@ func splitSlotEnded(slot *splitSlot) bool {
 
 func splitSlotFinite(slot *splitSlot) bool {
 	return (slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD())) ||
-		(slot.vp != nil && slot.vp.Duration() > 0) ||
+		(slot.vp != nil && !slot.relaySess.LiveEOFAfterEndList() && slot.vp.Duration() > 0) ||
 		(slot.nativeSurf != nil && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
 }
 
@@ -3165,7 +3165,7 @@ func splitSlotPlayerStartPoint(slot *splitSlot) playerStartPoint {
 		initial.duration = slot.routeChannel().MediaDuration()
 		if dur := finiteNativeDuration(slot.nativeSnap.DurationSec); slot.nativeSurf != nil && dur > 0 {
 			initial.duration = dur
-		} else if slot.vp != nil && slot.vp.Duration() > 0 {
+		} else if slot.vp != nil && !slot.relaySess.LiveEOFAfterEndList() && slot.vp.Duration() > 0 {
 			initial.duration = slot.vp.Duration()
 		}
 		if !splitSlotEnded(slot) {
@@ -3176,7 +3176,7 @@ func splitSlotPlayerStartPoint(slot *splitSlot) playerStartPoint {
 				pos := nativeLiveSanitizePosition(slot.nativeSnap.PositionSec, 0)
 				initial.position = time.Duration(pos * float64(time.Second))
 			case slot.vp != nil:
-				initial.position = slot.vp.Position()
+				initial.position = max(0, slot.vp.Position())
 			}
 		}
 	}
