@@ -4795,12 +4795,8 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 		cancelRename()
 	}
 	// Escape backs out of the inline state before it closes the modal (BUG-062b).
-	// MyGo's Modal dismisses on an unreserved Escape of its own accord, so the only way
-	// to make the first Escape cancel a rename editor or a pending delete confirmation
-	// is to withhold it from the modal: the backdrop and panel both stop receiving keys
-	// it has already been read as. Renaming is the sharper case — the inline field takes
-	// Escape itself, but only while it still holds the focus, and a click on its 保存 or
-	// 取消 neighbour moves the focus out of the modal's rename row entirely.
+	// Reserve it on the whole content column so it still cancels the inline action
+	// after focus moves from the input to another control in the modal.
 	inlineActive := func() bool {
 		return extra.catDeleteConfirmName != "" || a.catRenameOrig != ""
 	}
@@ -4809,6 +4805,9 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 			return e
 		}
 		return e.OnShortcut(0, ui.KeyEscape, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
 			cancelRename()
 			extra.catDeleteConfirmName = ""
 		})
@@ -4837,11 +4836,19 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 			// Search + quick bulk Enable/Disable controls (APTV 24-category-management.png).
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					field.SearchBar(c.Key("cat-search"), &a.catSearchQuery, field.SearchBarProps{
+					search := field.SearchBar(c.Key("cat-search"), &a.catSearchQuery, field.SearchBarProps{
 						Placeholder: a.locText("搜索分类"),
 						Variant:     field.InputOutlined,
 						Size:        theme.Small,
 					}).Label(a.locText("搜索分类"))
+					if a.catSearchQuery != "" {
+						search.OnShortcut(0, ui.KeyEscape, func() {
+							if c.ShortcutRepeated() {
+								return
+							}
+							a.catSearchQuery = ""
+						})
+					}
 				})
 				if action.Button(c.Key("cat-enable-all"), a.locText("全部启用"), action.ButtonProps{
 					Variant: action.Default,
@@ -4937,9 +4944,6 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 										if in.Submitted() {
 											saveRename()
 										}
-										if in.Shortcut(0, ui.KeyEscape) {
-											cancelRename()
-										}
 									})
 									if action.Button(c.Key("cat-ren-ok-"+cat), a.locText("保存"), action.ButtonProps{
 										Variant: action.Primary,
@@ -5016,7 +5020,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 			footer()
 		})
 	})
-	if m.Dismissed() {
+	if dismissedByFreshInput(c, m, &a.catModalOpen) {
 		closeModal()
 	}
 }

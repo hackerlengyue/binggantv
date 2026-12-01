@@ -1429,6 +1429,9 @@ func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, is
 		return
 	}
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		if !a.batchSelectMode || a.pageModalOpen() || pop.open {
 			return
 		}
@@ -3493,6 +3496,9 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 	// The toolbar and list are siblings, so both share window-level batch shortcuts.
 	if a.configsEditMode {
 		c.OnWindowShortcut(0, ui.KeyEscape, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
 			if a.pageModalOpen() {
 				return
 			}

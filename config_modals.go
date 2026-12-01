@@ -2452,6 +2452,9 @@ func (a *app) configFormWindowView(c *ui.Context) {
 	// The form window has no MyGo Modal chrome around it, so it owns its own Esc and
 	// Cmd/Ctrl+Enter.
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
 		// The duplicate-config confirmation above this form owns Escape itself.
 		if a.duplicateConfigPromptOpen() {
 			return
@@ -2563,6 +2566,19 @@ func (a *app) renderAddConfigFormBody(c *ui.Context, maxBodyH float32) {
 	}
 }
 
+// dismissedByFreshInput keeps the modal open when MyGo dismisses it on a held Escape.
+// Call it immediately after building the modal, before running dismissal cleanup.
+func dismissedByFreshInput(c *ui.Context, modal ui.Element, open *bool) bool {
+	if !modal.Dismissed() {
+		return false
+	}
+	if c.ShortcutRepeated() {
+		*open = true
+		return false
+	}
+	return true
+}
+
 func (a *app) renderAddConfigModal(c *ui.Context) {
 	if a.hasConfigFormWindow() {
 		return
@@ -2584,7 +2600,7 @@ func (a *app) renderAddConfigModal(c *ui.Context) {
 			a.renderAddConfigFormBody(c, maxBodyH)
 		})
 	})
-	if m.Dismissed() {
+	if dismissedByFreshInput(c, m, &a.addModalOpen) {
 		a.closeAddConfigModal()
 	}
 	a.renderDuplicateConfigAlert(c)
@@ -3020,11 +3036,19 @@ func (a *app) renderMergeSourcePicker(c *ui.Context, key, label, excludeID strin
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	ui.Field(c.Key(key+"-field"), label, func() {
 		ui.Column(c).FillWidth().MinWidth(0).Gap(6).Children(func() {
-			field.SearchBar(c.Key(key+"-search"), &a.mergeSearchQuery, field.SearchBarProps{
+			search := field.SearchBar(c.Key(key+"-search"), &a.mergeSearchQuery, field.SearchBarProps{
 				Placeholder: tr("搜索来源配置"),
 				Variant:     field.InputOutlined,
 				Size:        theme.Small,
 			}).Label(tr("搜索来源配置")).Disabled(disabled)
+			if a.mergeSearchQuery != "" {
+				search.OnShortcut(0, ui.KeyEscape, func() {
+					if c.ShortcutRepeated() {
+						return
+					}
+					a.mergeSearchQuery = ""
+				})
+			}
 			list := layout.Block(c, layout.BlockProps{
 				Variant: layout.BlockFilled,
 			}).FillWidth().Radius(tk.BorderRadius).Clip()
@@ -3931,7 +3955,7 @@ func (a *app) renderEditConfigModal(c *ui.Context) {
 			a.renderEditConfigFormBody(c, maxBodyH)
 		})
 	})
-	if m.Dismissed() {
+	if dismissedByFreshInput(c, m, &a.editCfgModalOpen) {
 		a.closeEditConfigModal()
 	}
 }
