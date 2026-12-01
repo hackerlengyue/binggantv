@@ -74,9 +74,7 @@ func baseOptions() []option {
 		{Name: "demuxer-max-bytes", Value: "64MiB"},
 		{Name: "demuxer-max-back-bytes", Value: "16MiB"},
 		{Name: "network-timeout", Value: "10"},
-		// IPTV origins routinely use self-signed certificates; verifying
-		// them would make most of the catalog unplayable.
-		{Name: "tls-verify", Value: "no"},
+		{Name: "tls-verify", Value: "yes"},
 		{Name: "sub-auto", Value: "no"},
 		// Start with mpv's own caption renderer off: the Go overlay draws
 		// sidecar and AI-translated captions, and burning a second copy into

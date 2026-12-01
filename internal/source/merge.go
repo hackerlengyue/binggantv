@@ -409,7 +409,7 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 	var urlTvgs []string
 	addGuide := func(tvg string) {
 		tvg = strings.TrimSpace(tvg)
-		if tvg == "" {
+		if tvg == "" || len(urlTvgs) == m3u.MaxConfigEPGURLs {
 			return
 		}
 		if _, ok := seenTvgs[tvg]; !ok {
@@ -458,6 +458,9 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 		}
 		addGuide(ResolveConfigEPGURL(src))
 		for _, tvg := range src.URLTvgs {
+			if len(urlTvgs) == m3u.MaxConfigEPGURLs {
+				break
+			}
 			addGuide(resolveConfigGuideURL(src, tvg))
 		}
 

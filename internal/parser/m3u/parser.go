@@ -66,6 +66,9 @@ const (
 	// maxPlaylistEPGURLs caps the number of EPG sources a playlist can declare.
 	maxPlaylistEPGURLs = 64
 
+	// MaxConfigEPGURLs bounds the guide list in merged configs and backups.
+	MaxConfigEPGURLs = 256
+
 	// maxParsedChannels caps primary channels plus alternate routes across the
 	// whole playlist, bounding peak heap for playlists made of millions of
 	// tiny entries.
@@ -639,8 +642,14 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 					if ch[model.KeyTvgShift] == "" && globalShift != "" {
 						ch[model.KeyTvgShift] = globalShift
 					}
-					if logo := ch[model.KeyTvgLogo]; logo != "" && base != nil {
-						ch[model.KeyTvgLogo] = resolvePlaylistReference(logo, base)
+					if logo := ch[model.KeyTvgLogo]; logo != "" {
+						if base != nil {
+							ch[model.KeyTvgLogo] = resolvePlaylistReference(logo, base)
+						} else if !IsValidHTTPURL(logo) {
+							if _, local := model.LocalFileURL(logo, nil); !local {
+								delete(ch, model.KeyTvgLogo)
+							}
+						}
 					}
 					isAltRoute := hasInfo && attrScratch[keyKankanRouteMarker] == "1"
 					splitFusion := hasInfo && attrScratch[keyKankanSplitFusion] == "1" && len(routes) == 1 &&

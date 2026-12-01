@@ -54,7 +54,7 @@ const (
 	// Route JSON is charged both as a channel field and as decoded routes.
 	maxBackupSubRoutesBytes = maxBackupChannelPayloadBytes / 2
 	maxBackupRouteKeys      = 128
-	maxBackupEPGURLs        = 256
+	maxBackupEPGURLs        = m3u.MaxConfigEPGURLs
 
 	// maxBackupJSONTokens bounds the total number of JSON tokens the validator walks, so a
 	// tiny-but-pathological payload (an array of millions of empty objects, or deeply nested
@@ -241,7 +241,8 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("export fusion calibrations: %w", err)
 	}
-	recentlyPlayed, err := listRecentlyPlayedQuery(tx)
+	budget := &backupChannelBudget{}
+	recentlyPlayed, err := listRecentlyPlayedQuery(tx, budget)
 	if err != nil {
 		return nil, fmt.Errorf("export recently played: %w", err)
 	}
@@ -264,14 +265,8 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 		PlaybackProgress:   playbackProgress,
 		BrowserBookmarks:   bookmarks,
 	}
-	budget := &backupChannelBudget{}
 	for _, fav := range favorites {
-		if err := budget.chargeChannel(fav.Channel, 0); err != nil {
-			return nil, err
-		}
-	}
-	for _, rec := range recentlyPlayed {
-		if err := budget.chargeChannel(rec.Channel, 0); err != nil {
+		if err := budget.prepareExportChannel(fav.Channel, true, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -356,11 +351,17 @@ func (b *backupChannelBudget) charge(bytesPerRecord int) error {
 	return nil
 }
 
-func (b *backupChannelBudget) chargeChannel(ch model.Channel, depth int) error {
+func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, allowLocal bool, depth int) error {
 	if err := b.charge(channelSnapshotBytes(ch)); err != nil {
 		return err
 	}
-	return walkBackupRoutes(ch[model.KeySubChannels], depth, b.chargeChannel)
+	allowLocal = channelAllowsLocal(ch, allowLocal)
+	if err := normalizeBackupChannelLogo(ch, allowLocal); err != nil {
+		return err
+	}
+	return walkBackupRoutes(ch, depth, func(route model.Channel, depth int) error {
+		return b.prepareExportChannel(route, allowLocal, depth)
+	})
 }
 
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
@@ -1794,8 +1795,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if !isValidConfigType(cfg.Type) {
 			return nil, fmt.Errorf("备份配置 configs[%d] 类型无效", i)
 		}
-		remoteURL := strings.TrimSpace(cfg.RemoteURL)
-		allowLocal := isBackupLocalConfig(cfg.Type) && (remoteURL == "" || isBackupLocalMediaURL(remoteURL))
+		allowLocal := backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL)
 		cfg.ID = strings.TrimSpace(cfg.ID)
 		if cfg.ID != "" {
 			if _, dup := configAllowsLocal[cfg.ID]; dup {
@@ -2121,6 +2121,11 @@ func hasValidChannelIdentity(ch model.Channel) bool {
 		strings.TrimSpace(ch[model.KeyStreamID]) != ""
 }
 
+func backupConfigAllowsLocal(kind model.ConfigType, remoteURL string) bool {
+	remoteURL = strings.TrimSpace(remoteURL)
+	return isBackupLocalConfig(kind) && (remoteURL == "" || isBackupLocalMediaURL(remoteURL))
+}
+
 func isBackupLocalConfig(kind model.ConfigType) bool {
 	return kind == model.ConfigTypeLocal || kind == model.ConfigTypeBlank
 }
@@ -2180,6 +2185,17 @@ func validateBackupConfigHeaders(headers map[string]string) error {
 	return nil
 }
 
+func channelAllowsLocal(ch model.Channel, allowLocal bool) bool {
+	// Provider snapshots remain remote even when detached or displayed by a local config.
+	for _, key := range []string{model.KeyStalkerCmd, model.KeyStalkerPortal, model.KeyStalkerMAC,
+		model.KeyStalkerEndpt, model.KeyXtreamServer, model.KeyStreamID, model.KeyMergeSourceID} {
+		if strings.TrimSpace(ch[key]) != "" {
+			return false
+		}
+	}
+	return allowLocal
+}
+
 func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChannelBudget, depth int) error {
 	if err := budget.charge(channelSnapshotBytes(ch)); err != nil {
 		return err
@@ -2187,13 +2203,7 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 	if !hasValidChannelIdentity(ch) {
 		return errors.New("缺少有效的频道流地址或标识")
 	}
-	// Provider snapshots remain remote even when detached or displayed by a local config.
-	for _, key := range []string{model.KeyStalkerCmd, model.KeyStalkerPortal, model.KeyStalkerMAC,
-		model.KeyStalkerEndpt, model.KeyXtreamServer, model.KeyStreamID, model.KeyMergeSourceID} {
-		if strings.TrimSpace(ch[key]) != "" {
-			allowLocal = false
-		}
-	}
+	allowLocal = channelAllowsLocal(ch, allowLocal)
 	for _, key := range []string{model.KeyURL, model.KeyFusionVideo, model.KeyFusionAudio} {
 		raw := ch[key]
 		if hasControlChars(raw) {
@@ -2215,7 +2225,7 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 	if err := validateBackupChannelCatchupSource(ch[model.KeyCatchupSource], allowLocal); err != nil {
 		return err
 	}
-	if err := validateBackupChannelLogo(ch[model.KeyTvgLogo], allowLocal); err != nil {
+	if err := normalizeBackupChannelLogo(ch, allowLocal); err != nil {
 		return err
 	}
 	for _, key := range []string{model.KeyHTTPProxy, model.KeySOCKS5Proxy} {
@@ -2223,12 +2233,13 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 			return err
 		}
 	}
-	return walkBackupRoutes(ch[model.KeySubChannels], depth, func(route model.Channel, depth int) error {
+	return walkBackupRoutes(ch, depth, func(route model.Channel, depth int) error {
 		return validateBackupChannel(route, allowLocal, budget, depth)
 	})
 }
 
-func walkBackupRoutes(raw string, depth int, visit func(model.Channel, int) error) error {
+func walkBackupRoutes(ch model.Channel, depth int, visit func(model.Channel, int) error) error {
+	raw := ch[model.KeySubChannels]
 	if len(raw) > maxBackupSubRoutesBytes {
 		return errors.New("备份备用线路长度超过上限")
 	}
@@ -2244,21 +2255,40 @@ func walkBackupRoutes(raw string, depth int, visit func(model.Channel, int) erro
 		return errors.New("备份备用线路必须是 JSON 数组")
 	}
 	_, _ = dec.ReadToken()
+	var updated strings.Builder
+	var copied int64
 	for dec.PeekKind() != jsontext.KindEndArray {
 		_, count := dec.StackIndex(1)
 		if count >= maxBackupSubRoutes {
 			return errors.New("备份备用线路数量超过上限")
 		}
+		start := dec.InputOffset()
 		route, err := readBackupRoute(dec)
 		if err != nil {
 			return err
 		}
+		logo, subs := route[model.KeyTvgLogo], route[model.KeySubChannels]
 		if err := visit(route, depth+1); err != nil {
 			return err
+		}
+		if logo != route[model.KeyTvgLogo] || subs != route[model.KeySubChannels] {
+			// Preserve untouched routes and the comma/whitespace preceding this object.
+			start += int64(strings.IndexByte(routes[start:], '{'))
+			updated.WriteString(routes[copied:start])
+			data, err := jsonv2.Marshal(route, jsonv2.Deterministic(true))
+			if err != nil {
+				return err
+			}
+			updated.Write(data)
+			copied = dec.InputOffset()
 		}
 	}
 	if !finishBackupJSON(dec) {
 		return errors.New("备份备用线路格式无效")
+	}
+	if copied != 0 {
+		updated.WriteString(routes[copied:])
+		ch[model.KeySubChannels] = updated.String()
 	}
 	return nil
 }
@@ -2347,6 +2377,29 @@ func isBackupUnixAbsolutePath(raw string) bool {
 		return true
 	}
 	return false
+}
+
+// isUnresolvedLogo identifies an ordinary relative artwork path that cannot be
+// used without a playlist base. Leave absolute and unsafe references to the
+// consumer's URL policy.
+func isUnresolvedLogo(raw string) bool {
+	if hasControlChars(raw) || strings.ContainsRune(raw, '\\') {
+		return false
+	}
+	ref, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && !ref.IsAbs() && ref.Host == "" && ref.Path != "" &&
+		!strings.HasPrefix(ref.Path, "/") && !strings.ContainsAny(ref.Path, `\:`) &&
+		!hasControlChars(ref.Path) && !hasPathTraversal(ref.Path)
+}
+
+func normalizeBackupChannelLogo(ch model.Channel, allowLocal bool) error {
+	logo := ch[model.KeyTvgLogo]
+	err := validateBackupChannelLogo(logo, allowLocal)
+	if err != nil && isUnresolvedLogo(logo) {
+		delete(ch, model.KeyTvgLogo)
+		return nil
+	}
+	return err
 }
 
 // validateBackupChannelLogo checks model.KeyTvgLogo. A remote config may only reference a
@@ -2528,21 +2581,23 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 // Stream each channel while checking the stored []map[string]string shape. Only
 // the small config metadata passes through a separate encoder.
 func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget) error {
+	allowLocal := backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL)
 	if len(cfg.LastPlay) > 0 {
-		if err := budget.chargeChannel(cfg.LastPlay, 0); err != nil {
+		if err := budget.prepareExportChannel(cfg.LastPlay, allowLocal, 0); err != nil {
 			return err
 		}
 	}
 	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 		return err
 	}
-	count, err := writeStoredChannels(enc, raw, budget)
+	count, err := writeStoredChannels(enc, raw, allowLocal, budget)
 	if err != nil {
 		return err
 	}
 	if cfg.ChannelCount == 0 {
 		cfg.ChannelCount = count
 	}
+	cfg.URLTvgs = exportGuideURLs(cfg.URLTvgs)
 	meta, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -2570,9 +2625,30 @@ func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, bud
 	return enc.WriteToken(jsontext.EndObject)
 }
 
+// Keep the first distinct guides in source order for databases predating the merge cap.
+func exportGuideURLs(guides []string) []string {
+	seen := make(map[string]bool, min(len(guides), maxBackupEPGURLs))
+	out := guides[:0]
+	for _, guide := range guides {
+		if hasControlChars(guide) {
+			continue
+		}
+		guide = strings.TrimSpace(guide)
+		if guide == "" || len(guide) > maxBackupStringLen || seen[guide] || !isBackupGuideReference(guide) {
+			continue
+		}
+		seen[guide] = true
+		out = append(out, guide)
+		if len(out) == maxBackupEPGURLs {
+			break
+		}
+	}
+	return out
+}
+
 // The enclosing config omits an empty channels field. A nonempty list
 // contains channel objects with string values (or historical null maps).
-func writeStoredChannels(enc *jsontext.Encoder, raw []byte, budget *backupChannelBudget) (int, error) {
+func writeStoredChannels(enc *jsontext.Encoder, raw []byte, allowLocal bool, budget *backupChannelBudget) (int, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return 0, nil
@@ -2595,51 +2671,25 @@ func writeStoredChannels(enc *jsontext.Encoder, raw []byte, budget *backupChanne
 		}
 	}
 	count := 0
-	var field, routes string
-	var recordBytes int
-	for dec.StackDepth() > 0 {
-		depth := dec.StackDepth()
-		t, err := dec.ReadToken()
-		if err != nil {
+	for dec.PeekKind() != jsontext.KindEndArray {
+		var ch model.Channel
+		if err := jsonv2.UnmarshalDecode(dec, &ch); err != nil {
 			return 0, err
 		}
-		if depth == 1 && t.Kind() != jsontext.KindEndArray {
-			if t.Kind() != jsontext.KindBeginObject && t.Kind() != jsontext.KindNull {
-				return 0, errors.New("expected channel object")
-			}
-			count++
-			recordBytes, routes = 2, ""
+		if err := budget.prepareExportChannel(ch, allowLocal, 0); err != nil {
+			return 0, err
 		}
-		if depth == 2 && t.Kind() != jsontext.KindEndObject && t.Kind() != jsontext.KindString {
-			if t.Kind() != jsontext.KindNull {
-				return 0, errors.New("expected channel string")
-			}
-			t = jsontext.String("") // decoding a JSON null into a Go string gives its zero value
+		if err := jsonv2.MarshalEncode(enc, ch, jsonv2.Deterministic(true), jsonv2.FormatNilMapAsNull(true)); err != nil {
+			return 0, err
 		}
-		if depth == 2 && t.Kind() == jsontext.KindString {
-			_, position := dec.StackIndex(2)
-			if position%2 == 1 {
-				field = t.String()
-			} else {
-				value := t.String()
-				recordBytes += backupChannelFieldBytes(field, value)
-				if field == model.KeySubChannels {
-					routes = value
-				}
-			}
-		}
-		if (depth == 2 && t.Kind() == jsontext.KindEndObject) || (depth == 1 && t.Kind() == jsontext.KindNull) {
-			if err := budget.charge(recordBytes); err != nil {
-				return 0, err
-			}
-			if err := walkBackupRoutes(routes, 0, budget.chargeChannel); err != nil {
-				return 0, err
-			}
-		}
-		if nonempty {
-			if err := enc.WriteToken(t); err != nil {
-				return 0, err
-			}
+		count++
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return 0, err
+	}
+	if nonempty {
+		if err := enc.WriteToken(jsontext.EndArray); err != nil {
+			return 0, err
 		}
 	}
 	if _, err := dec.ReadToken(); err != io.EOF {
@@ -2746,9 +2796,9 @@ func listFusionCalibrationsQuery(q sqlQueryer) ([]model.FusionCalibration, error
 	return out, rows.Err()
 }
 
-func listRecentlyPlayedQuery(q sqlQueryer) ([]model.RecentlyPlay, error) {
+func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model.RecentlyPlay, error) {
 	rows, err := q.Query(
-		`SELECT r.key, COALESCE(c.id, ''), r.channel_json, r.seq, r.played_at
+		`SELECT r.key, COALESCE(c.id, ''), COALESCE(c.config_type, ''), COALESCE(c.remote_url, ''), r.channel_json, r.seq, r.played_at
 		 FROM recently_play r LEFT JOIN configs c ON c.id = r.config_id
 		 ORDER BY r.played_at DESC, r.seq DESC, r.key ASC`,
 	)
@@ -2762,11 +2812,16 @@ func listRecentlyPlayedQuery(q sqlQueryer) ([]model.RecentlyPlay, error) {
 		var rec model.RecentlyPlay
 		var chJSON string
 		var playedUnix int64
-		if err := rows.Scan(&rec.Key, &rec.ConfigID, &chJSON, &rec.Seq, &playedUnix); err != nil {
+		var kind model.ConfigType
+		var remoteURL string
+		if err := rows.Scan(&rec.Key, &rec.ConfigID, &kind, &remoteURL, &chJSON, &rec.Seq, &playedUnix); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(chJSON), &rec.Channel); err != nil || !hasValidChannelIdentity(rec.Channel) {
 			return nil, errors.New("invalid stored recently played channel")
+		}
+		if err := budget.prepareExportChannel(rec.Channel, rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), 0); err != nil {
+			return nil, err
 		}
 		rec.Key = rec.Channel.RecomputeKey()
 		rec.PlayedAt = time.Unix(playedUnix, 0)
