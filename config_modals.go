@@ -4091,7 +4091,8 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 	a.bumpConfigRev(cur.ID)
 	a.reloadEditedConfigEPG(cur, prevEPGURL)
 	a.closeEditConfigModal()
-	a.setNotice(tr("已更新配置「")+cur.DisplayTitle()+"」", false)
+	prefix := tr("已更新配置「")
+	a.setNotice(prefix+cur.DisplayTitle()+playerClosingQuote(prefix), false)
 	a.invalidateOtherWindows()
 	if andRefresh && isConfigRefreshable(cur) {
 		a.refreshConfigInScopeAsync(cur, configLoadForTarget)
@@ -4219,7 +4220,8 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			if formCurrent {
 				a.closeEditConfigModal()
 			}
-			a.setNotice(tr("已更新聚合配置「")+current.DisplayTitle()+"」", false)
+			prefix := tr("已更新聚合配置「")
+			a.setNotice(prefix+current.DisplayTitle()+playerClosingQuote(prefix), false)
 			a.invalidateOtherWindows()
 			if andRefresh {
 				a.refreshConfigInScopeAsync(current, configLoadForTarget)
@@ -4483,7 +4485,8 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 			if formCurrent {
 				a.closeEditConfigModal()
 			}
-			a.setNotice(tr("已更新配置「")+live.DisplayTitle()+"」", false)
+			prefix := tr("已更新配置「")
+			a.setNotice(prefix+live.DisplayTitle()+playerClosingQuote(prefix), false)
 			a.invalidateOtherWindows()
 			if formCurrent && andRefresh && isConfigRefreshable(live) {
 				a.refreshConfigInScopeAsync(live, configLoadForTarget)

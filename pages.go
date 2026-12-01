@@ -2128,7 +2128,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 				ids[id] = true
 			}
 			if err := a.batchMoveChannelsGroup(cfg.ID, ids, a.batchMoveGroup); err != nil {
-				a.setNotice(err.Error(), true)
+				a.setNotice(categoryMutationErrorText(a.settings.language, err), true)
 			} else {
 				a.batchMoveModalOpen = false
 			}
@@ -4049,13 +4049,11 @@ func (a *app) renderSearchPage(c *ui.Context) {
 				feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
 			} else if hydrating > 0 {
 				a.renderSearchHydratingHint(c, tk, hydrating)
-			} else if failed > 0 {
-				ui.Text(c, tr("读取配置失败")+" · "+fmt.Sprintf(tr("共 %d 项配置"), failed)).
-					FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
-				action.Button(c.Key("retry-search-config-loads"), tr("重试"), action.ButtonProps{Size: theme.Small}).
-					OnClick(func() { a.retrySearchHydration(cfgs) })
-			} else {
+			} else if failed == 0 {
 				ui.Text(c, fmt.Sprintf(tr("未找到「%s」"), strings.TrimSpace(a.globalSearchQuery))).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
+			}
+			if failed > 0 {
+				a.renderSearchHydrationFailure(c, tk, cfgs, failed)
 			}
 		})
 		return
@@ -4069,6 +4067,9 @@ func (a *app) renderSearchPage(c *ui.Context) {
 				FontSize(12).TextColor(tk.TextDescription).SingleLine()
 			if hydrating > 0 {
 				a.renderSearchHydratingHint(c, tk, hydrating)
+			}
+			if failed > 0 {
+				a.renderSearchHydrationFailure(c, tk, cfgs, failed)
 			}
 		})
 		ui.List(c.Key("groups"), state, len(proj.groups)).Grow(1).FillWidth().Padding(0, 20, 20, 20).Gap(18).ItemKey(func(i int) any { return proj.groups[i].cfg.ID }).Rows(func(row ui.ListRow) {
@@ -4118,14 +4119,15 @@ func (a *app) renderSearchPage(c *ui.Context) {
 						for i := first; i < end; i++ {
 							ch := hits[i]
 							eid := ch.EntryID()
+							rowKey := cfg.ID + "-" + eid + "-" + strconv.Itoa(i)
 							isFav := a.isChannelFavorited(cfg, ch)
 							probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
-							card := ui.Column(c.Key("sr-" + cfg.ID + "-" + eid)).Width(196).Height(142).Gap(6).Shrink(0)
+							card := ui.Column(c.Key("sr-" + rowKey)).Width(196).Height(142).Gap(6).Shrink(0)
 							card.ContextMenu(func(m *ui.Menu) {
 								a.buildChannelMenu(m, cfg.ID, ch, hits, i, false)
 							})
 							card.Children(func() {
-								playBtn := ui.ButtonBase(c.Key("sr-play-" + cfg.ID + "-" + eid)).
+								playBtn := ui.ButtonBase(c.Key("sr-play-" + rowKey)).
 									FillWidth().Grow(1).Padding(0).Radius(10).Clip().
 									Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
 								switch {
@@ -4164,7 +4166,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 								if playBtn.Clicked() || playBtn.Shortcut(0, ui.KeyEnter) || playBtn.Shortcut(0, ui.KeySpace) {
 									a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
 								}
-								titleBtn := ui.ButtonBase(c.Key("sr-title-"+cfg.ID+"-"+eid)).
+								titleBtn := ui.ButtonBase(c.Key("sr-title-"+rowKey)).
 									Row().FillWidth().Height(24).AlignItems(ui.Center).Justify(ui.Start).
 									Padding(0, 2).Gap(6).Shrink(0).Cursor(ui.CursorPointer)
 								titleBtn.Children(func() {
@@ -4210,6 +4212,17 @@ func (a *app) renderSearchPage(c *ui.Context) {
 				})
 			})
 		})
+	})
+}
+
+func (a *app) renderSearchHydrationFailure(c *ui.Context, tk *theme.Tokens, cfgs []*model.Config, count int) {
+	ui.Row(c.Key("search-hydration-failure")).AlignItems(ui.Center).Gap(8).
+		Padding(4, 8).Radius(tk.BorderRadiusSM).Background(tk.WarningBg).Children(func() {
+		ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(tk.Warning).Shrink(0)
+		ui.Text(c, a.locText("读取配置失败")+" · "+fmt.Sprintf(a.locText("共 %d 项配置"), count)).
+			FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
+		action.Button(c.Key("retry-search-config-loads"), a.locText("重试"), action.ButtonProps{Size: theme.Small}).
+			Shrink(0).OnClick(func() { a.retrySearchHydration(cfgs) })
 	})
 }
 

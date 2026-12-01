@@ -1381,6 +1381,7 @@ type app struct {
 	pendingToasts     []ui.Toast
 	scopedNotices     []scopedNotice
 	testSaveM3UDialog func(mygo.SaveDialogOptions) (string, error)
+	configM3UExports  sync.Map // Config ID -> in-flight export, released by its worker.
 
 	// Add-config modal state (type-specific form opened directly per source type).
 	addModalOpen           bool
@@ -4759,11 +4760,12 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 		a.resetActiveConfigViewState()
 	}
 
+	noticeKey := "已移出归档「"
 	if nextArchive {
-		a.setNotice(i18n.T(a.settings.language, "已归档「")+title+"」", false)
-	} else {
-		a.setNotice(i18n.T(a.settings.language, "已移出归档「")+title+"」", false)
+		noticeKey = "已归档「"
 	}
+	prefix := a.locText(noticeKey)
+	a.setNotice(prefix+title+playerClosingQuote(prefix), false)
 	// Archiving can reconcile a different applied config, so an open split
 	// picker or merge member list is stale either way (BUG-072).
 	a.invalidateOtherWindows()
@@ -7310,14 +7312,15 @@ func (a *app) saveM3UExportPath(win *mygo.Window, dialog m3uExportDialog) string
 }
 
 func (a *app) exportConfigM3UAsync(cfg *model.Config) {
-	if cfg == nil {
+	if cfg == nil || a.findConfigByID(cfg.ID) != cfg || a.isShuttingDown() {
 		return
 	}
-	// Exporting a lazily listed config needs its real channel list first.
-	if !a.ensureConfigChannelsLoaded(cfg.ID) && len(cfg.Channels) == 0 {
-		a.setNotice(i18n.T(a.settings.language, "读取配置内容失败：")+cfg.DisplayTitle(), true)
+	target := a.captureConfigChannelLoad(cfg)
+	if _, pending := a.configM3UExports.LoadOrStore(target.id, struct{}{}); pending {
 		return
 	}
+	st, storeEpoch := a.store, a.storeEpoch.Load()
+	needsRead := st != nil && !a.channelsLoaded[target.id]
 	cp := shallowCloneConfig(cfg)
 	ctx := a.baseContext()
 	requests := a.exportRequestSnapshot()
@@ -7327,9 +7330,43 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 	win := a.mainWindow()
 
 	go func() {
+		defer a.configM3UExports.Delete(target.id)
 		defer requests.closePooledProxyClients(true)
+		if ctx.Err() != nil {
+			return
+		}
+		if needsRead {
+			// Export can also target an archived config. Read a private snapshot for
+			// the export and check that the action still targets the same UI state.
+			fresh, err := st.GetConfig(target.id)
+			if err == nil {
+				fresh.NormalizeDefaults()
+			}
+			ready := false
+			a.dispatchSync(func() {
+				live := a.findConfigByID(target.id)
+				if ctx.Err() != nil || a.store != st || a.storeEpoch.Load() != storeEpoch ||
+					live != target.config || live.Rev != target.rev || a.configRevs[target.id] != target.memRev ||
+					live.Archive != cp.Archive || a.mainWindow() != win {
+					return
+				}
+				if err != nil || fresh.ID != target.id || fresh.Rev < target.rev || fresh.Archive != cp.Archive {
+					a.setNotice(a.locText("读取配置内容失败：")+live.DisplayTitle(), true)
+					return
+				}
+				ready = true
+			})
+			if !ready {
+				return
+			}
+			cp = fresh
+			dialog.defaultName = sanitizeFilename(cp.DisplayTitle()) + ".m3u"
+		}
+		if ctx.Err() != nil {
+			return
+		}
 		outPath := a.saveM3UExportPath(win, dialog)
-		if strings.TrimSpace(outPath) == "" {
+		if strings.TrimSpace(outPath) == "" || ctx.Err() != nil {
 			return
 		}
 		content, exported, skipped, err := requests.buildExportM3U(ctx, cp, cp.Channels, nil, &model.PlaylistResult{
@@ -7338,7 +7375,9 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 			Catchup:       cp.Catchup,
 			CatchupSource: cp.CatchupSource,
 		})
-		a.writeM3UExport(outPath, content, exported, skipped, err)
+		if ctx.Err() == nil {
+			a.writeM3UExport(outPath, content, exported, skipped, err)
+		}
 	}()
 }
 
@@ -8253,6 +8292,7 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 				clear(a.configsEditSelected)
 			}
 		}).Label(tr("编辑配置操作")).Shrink(1)
+		a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
 		return
 	}
 

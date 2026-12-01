@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -2998,9 +2999,18 @@ func (a *app) batchDeleteChannelsFromConfig(cfgID string, entryIDs map[string]bo
 
 // batchMoveChannelsGroup atomically moves selected channels to targetGroup via SQLite CAS.
 func (a *app) batchMoveChannelsGroup(cfgID string, entryIDs map[string]bool, targetGroup string) error {
-	targetGroup = strings.TrimSpace(targetGroup)
+	// Keep line breaks for validation, even at the edges of the input.
+	targetGroup = strings.TrimFunc(targetGroup, func(r rune) bool {
+		return r != '\r' && r != '\n' && unicode.IsSpace(r)
+	})
 	if targetGroup == "" {
 		targetGroup = model.DefaultUncategorizedGroup
+	}
+	// The built-in uncategorized group is a valid destination for existing channels.
+	if targetGroup != model.DefaultUncategorizedGroup {
+		if err := validateNewCategoryName(targetGroup); err != nil {
+			return err
+		}
 	}
 	selectionRev := a.batchSelectionRev
 	return a.applyChannelBatchMutation(cfgID, entryIDs, "仅本地配置和空白配置支持批量移动分组", func(cp *model.Config) int {
@@ -4822,8 +4832,9 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 								layout.Divider(c, layout.DividerProps{})
 							}
 							enabled := !bannedSet[cat]
+							canEditCategory := writable && cat != model.DefaultUncategorizedGroup && cat != model.FilterAllChannels
 							ui.Row(c.Key("cat-row-"+cat)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
-								if writable && a.catRenameOrig == cat {
+								if canEditCategory && a.catRenameOrig == cat {
 									saveRename := func() {
 										if err := a.renameCategoryInConfig(cfg, cat, a.catRenameNew); err != nil {
 											a.catModalError = categoryMutationErrorText(a.settings.language, err)
@@ -4864,7 +4875,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 									ui.Text(c, cat).FontSize(13).FontWeight(500).TextColor(col).SingleLine()
 									ui.Text(c, fmt.Sprintf(a.locText("%d 个频道"), counts[cat])).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 								})
-								if writable {
+								if canEditCategory {
 									if extra.catDeleteConfirmName == cat {
 										// Deleting a category reassigns its channels, so it takes a
 										// second, explicit click, with 取消 to back out.
@@ -4906,7 +4917,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 										}
 									}
 								}
-								sw := choice.Switch(c.Key("cat-sw-"+cat), &enabled, choice.SwitchProps{Size: 0})
+								sw := choice.Switch(c.Key("cat-sw-"+cat), &enabled, choice.SwitchProps{Size: 0}).Label(cat)
 								if sw.Changed() {
 									a.toggleBanCategory(cfg, cat)
 								}
