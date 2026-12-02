@@ -1126,11 +1126,17 @@ func ssdpLocation(packet []byte) string {
 	if err != nil {
 		return ""
 	}
-	fields := strings.Fields(line)
+	fields := splitHTTPStartLine(line)
 	if len(fields) < 2 || !strings.HasPrefix(fields[0], "HTTP/1.") || fields[1] != "200" {
 		return ""
 	}
-	return header.Get("Location")
+	// textproto.ReadMIMEHeader preserves trailing OWS, which is valid HTTP but
+	// does not belong in the URL: an untrimmed LOCATION would be fetched as
+	// ".../description.xml%20" and 404. ParseSSDPNotify already trims the same
+	// header, so trimming here also keeps M-SEARCH responses and multicast
+	// announcements deduplicated by an identical LOCATION. Only SP and HTAB are
+	// OWS; a trailing NBSP is part of the value and is not stripped.
+	return trimHTTPOWS(header.Get("Location"))
 }
 
 type ssdpPacketBuffer struct {
@@ -1143,6 +1149,27 @@ var ssdpPacketBuffers = sync.Pool{New: func() any {
 	buffer.buf = bufio.NewReader(&buffer.input)
 	return buffer
 }}
+
+// trimHTTPOWS trims only the optional whitespace bytes SP and HTAB defined by
+// RFC 9110 §5.6.3. strings.TrimSpace would also strip Unicode whitespace such
+// as NBSP and the vertical tab / form feed, which are not OWS and must not be
+// silently dropped from start-line tokens or headers such as MAN, ST and
+// LOCATION.
+func trimHTTPOWS(s string) string {
+	return strings.Trim(s, " \t")
+}
+
+// splitHTTPStartLine splits an SSDP request or status line on ASCII SP and
+// HTAB only. strings.Fields would also split on Unicode whitespace (NBSP and
+// friends), accepting a malformed line whose tokens are separated by NBSP as
+// well formed. Tokens are returned verbatim so callers can compare them
+// case-sensitively.
+func splitHTTPStartLine(line string) []string {
+	line = trimHTTPOWS(line)
+	return strings.FieldsFunc(line, func(r rune) bool {
+		return r == ' ' || r == '\t'
+	})
+}
 
 func readSSDPPacket(packet []byte) (string, textproto.MIMEHeader, error) {
 	buffer := ssdpPacketBuffers.Get().(*ssdpPacketBuffer)

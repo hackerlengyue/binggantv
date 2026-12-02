@@ -223,6 +223,13 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 	}
 	probeProxy := cfg.ProxyURL
 	if cfg.Mode == ModeEnhanced && strings.TrimSpace(cfg.ProxyURL) != "" {
+		// Reject a proxy that FFprobe cannot honor before the shared bridge starts and
+		// before PhaseRunning is reported. Otherwise every candidate would fail with a
+		// per-probe configuration error that Run reports as an ordinary unreachable
+		// result instead of failing the scan fast.
+		if proxyErr := validateScanProxyForStreams(cfg.ProxyURL, streamURLs); proxyErr != nil {
+			return nil, PhaseIdle, proxyErr
+		}
 		// FFprobe only understands plain HTTP proxy environment variables. SOCKS5 and
 		// HTTPS proxies are bridged through one loopback listener for the whole scan
 		// instead of starting (and tearing down) a listener for every candidate.
@@ -340,6 +347,27 @@ func scanProxyURL(rawProxyURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid scan proxy: %w", err)
 	}
 	return proxyURL, nil
+}
+
+// validateScanProxyForStreams rejects an enhanced-scan proxy configuration before any
+// worker starts. The proxy address is validated first so a malformed value is always
+// reported as such; then every candidate URL must be routable through an HTTP proxy,
+// mirroring the per-probe check in probeMediaWithScanOptions.
+func validateScanProxyForStreams(rawProxyURL string, streamURLs []*url.URL) *ConfigurationError {
+	if _, err := scanProxyURL(rawProxyURL); err != nil {
+		return &ConfigurationError{Reason: ConfigurationReasonInvalidProxy, Detail: err.Error(), Err: err}
+	}
+	for _, u := range streamURLs {
+		// url.Parse lowercases the scheme, so this is the same check probe.go makes.
+		if u.Scheme == "http" || u.Scheme == "https" {
+			continue
+		}
+		return &ConfigurationError{
+			Reason: ConfigurationReasonInvalidProxy,
+			Detail: fmt.Sprintf("proxy routing is not supported for %s scan streams", u.Scheme),
+		}
+	}
+	return nil
 }
 
 // startSharedScanProxyBridge starts the single loopback HTTP bridge that serves every

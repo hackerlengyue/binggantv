@@ -1291,9 +1291,15 @@ func ffmpegProtocolScheme(input string) (scheme string, ok bool) {
 // validateFFmpegMediaInput guards the argument passed to FFmpeg's -i option.
 // Bare paths can contain control characters that are invalid in protocol URLs.
 // A "scheme:payload" input is only accepted for a Windows drive path or one of
-// the remote stream schemes; every other colon prefix is an FFmpeg
-// pseudo-protocol (subfile:, concat:, data:, cache:, lavfi:, fd:, pipe:, ...)
-// and is rejected before FFmpeg can interpret it.
+// the remote stream schemes, and every remote scheme must carry an authority
+// with a non-empty host ("scheme://host"): FFmpeg accepts
+// "http:169.254.169.254/live.m3u8" as a URL even though the HTTP-side header
+// and proxy guards only recognize "http://", so an authority-less spelling must
+// be rejected here rather than passed down. "scheme:///path" and
+// "scheme://:port/path" carry no host at all and are rejected the same way.
+// Every other colon prefix is an FFmpeg pseudo-protocol (subfile:, concat:,
+// data:, cache:, lavfi:, fd:, pipe:, ...) and is rejected before FFmpeg can
+// interpret it.
 func validateFFmpegMediaInput(input string) error {
 	if strings.TrimSpace(input) == "" {
 		return errors.New("media input is empty")
@@ -1304,7 +1310,33 @@ func validateFFmpegMediaInput(input string) error {
 	if strings.ContainsRune(input, 0) {
 		return errors.New("media input contains a NUL character")
 	}
-	if strings.Contains(input, "://") {
+	scheme, hasScheme := ffmpegProtocolScheme(input)
+	if hasScheme {
+		if scheme != "file" {
+			if _, remote := ffmpegNetworkSchemes[scheme]; !remote {
+				return fmt.Errorf("media input uses the unsupported FFmpeg protocol %q", scheme+":")
+			}
+		}
+		for i := range len(input) {
+			if input[i] < ' ' || input[i] == 0x7f {
+				return errors.New("media URL contains an ASCII control character")
+			}
+		}
+		if scheme == "file" {
+			return nil
+		}
+		if !strings.HasPrefix(input[len(scheme):], "://") {
+			return fmt.Errorf("media input uses the network protocol %q without an authority", scheme+":")
+		}
+		// "://" alone is not an authority: "rtsp:///clip", "rtsp://:8554/clip"
+		// and "rtmp://" carry an empty host. FFmpeg would still accept them and
+		// resolve the payload through the protocol default (or the local
+		// machine), so require a parseable URL with a non-empty hostname.
+		parsed, err := url.Parse(input)
+		if err != nil || strings.TrimSpace(parsed.Hostname()) == "" {
+			return fmt.Errorf("media input uses the network protocol %q without a host", scheme+":")
+		}
+	} else if strings.Contains(input, "://") {
 		for i := range len(input) {
 			if input[i] < ' ' || input[i] == 0x7f {
 				return errors.New("media URL contains an ASCII control character")
@@ -1312,16 +1344,9 @@ func validateFFmpegMediaInput(input string) error {
 		}
 	}
 	if isHTTPMediaInput(input) {
-		if _, err := url.Parse(strings.TrimSpace(input)); err != nil {
+		parsed, err := url.Parse(strings.TrimSpace(input))
+		if err != nil || parsed.Hostname() == "" {
 			return errors.New("malformed HTTP(S) media URL")
-		}
-	}
-	if scheme, hasScheme := ffmpegProtocolScheme(input); hasScheme {
-		if scheme == "file" {
-			return nil
-		}
-		if _, remote := ffmpegNetworkSchemes[scheme]; !remote {
-			return fmt.Errorf("media input uses the unsupported FFmpeg protocol %q", scheme+":")
 		}
 	}
 	return nil

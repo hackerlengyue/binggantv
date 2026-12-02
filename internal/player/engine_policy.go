@@ -108,11 +108,24 @@ type NativeOpenConfig struct {
 // and HomePod advance survive initial engine selection and fallback.
 func PlanNativeOpenRequest(cfg NativeOpenConfig) BackendOpenRequest {
 	audioDelayMs := nativeAudioDelayMs(cfg.AudioOffsetMs, cfg.HomePodMode)
+	// A Connection header nominates hop-by-hop fields for this hop (RFC 9110
+	// §7.6.1). The map half is filtered in cloneNativeHeaders; the dedicated
+	// UserAgent/Referer fields are separate request fields on the native
+	// engines, so a nomination of either must suppress it too.
+	nominated := connectionNominatedHeaders(cfg.Headers)
+	userAgent := sanitizeNativeHeaderValue(cfg.UserAgent)
+	if _, hopByHop := nominated["user-agent"]; hopByHop {
+		userAgent = ""
+	}
+	referer := sanitizeNativeHeaderValue(cfg.Referer)
+	if _, hopByHop := nominated["referer"]; hopByHop {
+		referer = ""
+	}
 	return BackendOpenRequest{
 		URL:                   cfg.PlayURL,
 		Engine:                nativeEngineForAudioDelay(nativeOpenEngine(cfg.DefaultPlayer, cfg.BackendKind), audioDelayMs),
-		UserAgent:             sanitizeNativeHeaderValue(cfg.UserAgent),
-		Referer:               sanitizeNativeHeaderValue(cfg.Referer),
+		UserAgent:             userAgent,
+		Referer:               referer,
 		Headers:               cloneNativeHeaders(cfg.Headers),
 		PreferredDPI:          cfg.PreferredDPI,
 		TimeoutSec:            cfg.TimeoutSec,
@@ -216,18 +229,7 @@ func cloneNativeHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
 		return nil
 	}
-	nominated := make(map[string]struct{})
-	for k, v := range headers {
-		if !strings.EqualFold(k, "Connection") {
-			continue
-		}
-		for option := range strings.SplitSeq(v, ",") {
-			name := strings.Trim(option, " \t")
-			if httpguts.ValidHeaderFieldName(name) {
-				nominated[strings.ToLower(name)] = struct{}{}
-			}
-		}
-	}
+	nominated := connectionNominatedHeaders(headers)
 	out := make(map[string]string, len(headers))
 	seen := make(map[string]struct{}, len(headers))
 	// For duplicate spellings, retain the first valid one in lexical order.

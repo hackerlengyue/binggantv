@@ -35,6 +35,10 @@ const lanPreAuthFormBytes = 4 << 20
 // Bound simultaneous unauthenticated urlencoded forms independently of uploads.
 const maxConcurrentLANPreAuthForms = 2
 
+// Bound simultaneous unauthenticated multipart readers too, so a LAN peer cannot
+// pin unbounded connections while it drips bytes before presenting the token.
+const maxConcurrentLANPreAuthMultipart = 2
+
 // Allow multipart headers and a short title and token before authentication.
 const lanPreAuthMultipartBytes = 16 << 10
 
@@ -91,21 +95,39 @@ func lanUploadReply(w http.ResponseWriter, msg string, code int) {
 	http.Error(w, msg, code)
 }
 
-// lanUploadBody renews the server's read deadline before every body read while the
-// client keeps making progress, never past hardDeadline.
+// lanUploadBody renews the server's read deadline before every body read only
+// after the session token has been verified. While the request is still
+// unauthenticated the whole-request http.Server.ReadTimeout stays in force, so a
+// slow-drip peer cannot hold a connection (and an upload slot) for the long
+// upload budget.
 type lanUploadBody struct {
 	io.ReadCloser
 	rc           *http.ResponseController
 	hardDeadline time.Time
 	preAuth      *io.LimitedReader
+	verified     bool
+}
+
+// markVerified switches the body from the server's whole-request read deadline
+// to upload-specific pacing once the session token is known good.
+func (b *lanUploadBody) markVerified() {
+	if b == nil || b.verified {
+		return
+	}
+	b.verified = true
+	b.preAuth = nil
+	b.hardDeadline = time.Now().Add(lanUploadMaxDuration)
+	_ = b.rc.SetReadDeadline(time.Now().Add(lanUploadIdleTimeout))
 }
 
 func (b *lanUploadBody) Read(p []byte) (int, error) {
-	deadline := time.Now().Add(lanUploadIdleTimeout)
-	if deadline.After(b.hardDeadline) {
-		deadline = b.hardDeadline
+	if b.verified {
+		deadline := time.Now().Add(lanUploadIdleTimeout)
+		if deadline.After(b.hardDeadline) {
+			deadline = b.hardDeadline
+		}
+		_ = b.rc.SetReadDeadline(deadline)
 	}
-	_ = b.rc.SetReadDeadline(deadline)
 	if b.preAuth != nil {
 		return b.preAuth.Read(p)
 	}
@@ -159,6 +181,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 	sessionToken := newLANUploadToken()
 	uploadSem := make(chan struct{}, maxConcurrentLANUploads)
 	preAuthFormSem := make(chan struct{}, maxConcurrentLANPreAuthForms)
+	preAuthMultipartSem := make(chan struct{}, maxConcurrentLANPreAuthMultipart)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -214,8 +237,14 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 			hardDeadline: time.Now().Add(lanUploadMaxDuration),
 		}
 		r.Body = http.MaxBytesReader(w, pacedBody, lanMaxRequestBodyBytes)
-		if tokenVerified && !takeSlot() {
-			return
+		if tokenVerified {
+			// The token arrived with the request, so upload pacing starts
+			// immediately; the server's short ReadTimeout must not cut a large
+			// authenticated upload short.
+			pacedBody.markVerified()
+			if !takeSlot() {
+				return
+			}
 		}
 
 		var (
@@ -234,6 +263,24 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		if strings.HasPrefix(ct, "multipart/") {
 			// Stream multipart parts directly via MultipartReader so large text pastes (up to 64 MiB)
 			// do not hit ParseMultipartForm's small non-file memory limit or spill temp files to disk.
+			var releasePreAuthMultipart func()
+			if !tokenVerified {
+				// Unverified multipart readers share a small budget. The slot is
+				// released as soon as the token part verifies (the upload slot
+				// takes over) or when the request ends.
+				select {
+				case preAuthMultipartSem <- struct{}{}:
+					releasePreAuthMultipart = func() { <-preAuthMultipartSem }
+					defer func() {
+						if releasePreAuthMultipart != nil {
+							releasePreAuthMultipart()
+						}
+					}()
+				default:
+					lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
+					return
+				}
+			}
 			mr, err := r.MultipartReader()
 			if err != nil {
 				lanUploadReply(w, "解析表单失败："+err.Error(), http.StatusBadRequest)
@@ -283,7 +330,11 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 							return
 						}
 						tokenVerified = true
-						pacedBody.preAuth = nil
+						pacedBody.markVerified()
+						if releasePreAuthMultipart != nil {
+							releasePreAuthMultipart()
+							releasePreAuthMultipart = nil
+						}
 					}
 				case "title":
 					b, rerr := readLimitedStrict(part, lanTitleMaxBytes)
@@ -342,6 +393,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 			// A urlencoded body cannot present its token ahead of the payload, so an
 			// unverified request is confined to a small body. Larger urlencoded uploads
 			// must carry the token in the X-Upload-Token header or the token query parameter.
+			var releasePreAuthForm func()
 			if !tokenVerified {
 				if r.ContentLength < 0 || r.ContentLength > lanPreAuthFormBytes {
 					lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
@@ -349,7 +401,12 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				}
 				select {
 				case preAuthFormSem <- struct{}{}:
-					defer func() { <-preAuthFormSem }()
+					releasePreAuthForm = func() { <-preAuthFormSem }
+					defer func() {
+						if releasePreAuthForm != nil {
+							releasePreAuthForm()
+						}
+					}()
 				default:
 					lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
 					return
@@ -374,6 +431,13 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 					return
 				}
 				tokenVerified = true
+				// The upload slot now bounds this request, exactly as it does on the
+				// multipart path. Holding the pre-auth slot through the upload
+				// callback would starve other unauthenticated forms.
+				if releasePreAuthForm != nil {
+					releasePreAuthForm()
+					releasePreAuthForm = nil
+				}
 			}
 			rawTitle := r.FormValue("title")
 			if len(rawTitle) > lanTitleMaxBytes {

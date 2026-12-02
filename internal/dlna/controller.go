@@ -137,14 +137,96 @@ type Controller struct {
 	pending     *sessionResources
 	tearingDown *castSession
 
+	// detachedStops keeps explicit Stop owners discoverable by cast session
+	// ID from the moment they detach the session until they publish its
+	// terminal outcome. A replacement Cast clears c.stopping as soon as it
+	// begins, so a later Stop bound to the detached session would otherwise
+	// miss the owner that is still running its renderer teardown.
+	detachedStops map[uint64]*inFlightStop // guarded by mu
+
 	externalTeardownDone chan struct{} // guarded by mu
 }
 
-type inFlightStop struct {
-	castID uint64
-	done   chan struct{}
-	err    error
+// castStopOutcome records the terminal result of tearing down one cast
+// session. It is shared by the session and by every coalesced stop that
+// targets it, so a waiter that misses the attempt which actually finished the
+// teardown can still report its result instead of a spurious ErrNoActiveCast.
+// The record is garbage collected with the session and its last waiter.
+type castStopOutcome struct {
+	done bool
+	err  error
+
+	// activeStop is the explicit Stop attempt currently tearing this session
+	// down. A replacement Cast clears Controller.stopping so stops of the new
+	// cast start a fresh attempt, but followers of this session keep waiting
+	// on this pointer for the explicit Stop's final wrapped result. Only an
+	// attempt that has actually detached the session blocks terminal
+	// publication; an attempt still waiting for the command gate leaves the
+	// result to whichever path really detaches the session.
+	activeStop *inFlightStop
+
+	// replaced records that a newer cast retired this session while no
+	// explicit Stop owned its teardown. The old renderer's best-effort Stop
+	// error says nothing about the cast the caller asked to stop, so unbound
+	// followers report success while bound followers report ErrNoActiveCast.
+	replaced bool
+
+	// cleanupDone is set when an external STOPPED retired the session while
+	// async cleanup still holds the device claim. Followers wait for it before
+	// reporting success, so a returned Stop means the device is free.
+	cleanupDone <-chan struct{}
 }
+
+// inFlightStop is one coalesced Stop teardown. The leader publishes err for
+// every waiter. sessionOriginID names the stable cast session the stop targets
+// and outcome receives its terminal teardown result. When the leader is
+// canceled while its cast is still live, restoreCanceledStop rewrites the
+// session's request generation but leaves both values untouched, so live
+// waiters can follow the same session and finish the teardown instead of
+// inheriting the canceled leader's error or touching a replacement cast.
+type inFlightStop struct {
+	sessionOriginID uint64
+	outcome         *castStopOutcome
+	done            chan struct{}
+	err             error
+	restored        bool
+	// detached records that this attempt actually detached the session it
+	// targets. Only such an attempt owns the session's terminal outcome; an
+	// attempt that merely registered itself must not block a replacement
+	// Cast, an external STOPPED or Close that really detaches the session
+	// from publishing its retirement.
+	detached bool // guarded by Controller.mu
+
+	// bindingDependent records that this attempt never detached the session and
+	// instead resolved through a replacement retirement. That retirement means
+	// different things to differently bound callers: a caller bound to the
+	// retired session reports ErrNoActiveCast while an unbound caller reports
+	// success. Coalesced waiters must apply their own binding instead of
+	// inheriting the leader's.
+	bindingDependent bool // guarded by Controller.mu
+
+	// retryWaiters records that this attempt exited before detaching the
+	// session and without a terminal outcome published yet (for example, the
+	// leader's own context was canceled while a pending replacement Cast had
+	// already advanced c.castRequestID, preventing restoreCanceledStop). Live
+	// waiters must never inherit the leader's cancellation; they re-enter the
+	// loop as followers to observe the live controller/retirement state with
+	// their own binding.
+	retryWaiters bool // guarded by Controller.mu
+}
+
+// stopDetachHook, stopGateHook, stopRestoreHook and retireStaleHook are test
+// seams for the coalesced-Stop state machine and the canceled replacement
+// cleanup. They are nil in production. A test installs one to pause a Stop
+// leader or a stale-session cleanup at the exact point an interleaving under
+// test requires; the hooks must only block and must never call back into the
+// Controller.
+var (
+	stopDetachHook  func()
+	stopGateHook    func()
+	stopRestoreHook func()
+	retireStaleHook func()
+)
 
 // maxRetainedRelays bounds the queued relays a session keeps alive when the
 // renderer's current track cannot be confirmed. Retention never evicts an
@@ -323,12 +405,73 @@ func (r *sessionResources) closeRelay() {
 }
 
 type castSession struct {
+	// originID is the session's stable identity, assigned once at activation.
+	// restoreCanceledStop never changes it, so bound commands and coalesced
+	// stops keep targeting the same cast across a canceled leader's restore.
+	originID uint64
+	// requestID is the current teardown generation. It is rewritten when a
+	// canceled Stop restores the session; monitors and lifecycle checks use it.
 	requestID   uint64
 	device      Device
 	key         string
 	stopRelay   func()
 	commandsCtx context.Context
 	resources   *sessionResources
+	stopOutcome *castStopOutcome
+}
+
+// recordStopOutcome publishes the session's terminal teardown result. The
+// caller must hold c.mu. A Stop leader records the result it returns to its
+// waiters after the session has been detached, so followers that missed that
+// attempt observe the same outcome.
+//
+// It never overwrites a terminal record: an external STOPPED or Close may have
+// published one already, and an explicit Stop leader that already detached the
+// session still owns (and wraps) the result while its teardown runs. A
+// best-effort renderer error must not replace either. A Stop that has only
+// registered itself, without detaching the session yet, does not block this
+// publication: the path that actually detaches the session owns the terminal
+// result, so a replacement Cast, an external STOPPED or Close can retire a
+// session an explicit Stop is still waiting on the command gate to reach.
+func (s *castSession) recordStopOutcome(err error) {
+	if s == nil || s.stopOutcome == nil {
+		return
+	}
+	outcome := s.stopOutcome
+	if outcome.done || outcome.activeStopOwnsTeardown() {
+		return
+	}
+	outcome.done = true
+	outcome.err = err
+}
+
+// recordRetiredOutcome publishes that the cast lifecycle retired this session
+// with a best-effort renderer Stop, not an explicit Stop. The caller must hold
+// c.mu. Unbound waiters report success: the replacement cast keeps playing, so
+// the old renderer's stop error is not the result they asked for. Bound
+// waiters report ErrNoActiveCast. A terminal record already published (by
+// Close, an external STOPPED, a finished Stop, or an earlier retirement) is
+// kept, and an explicit Stop leader that has already detached the session
+// still owns the result while its teardown runs.
+func (s *castSession) recordRetiredOutcome() {
+	if s == nil || s.stopOutcome == nil {
+		return
+	}
+	outcome := s.stopOutcome
+	if outcome.done || outcome.activeStopOwnsTeardown() {
+		return
+	}
+	outcome.replaced = true
+	outcome.done = true
+	outcome.err = nil
+}
+
+// activeStopOwnsTeardown reports whether an explicit Stop that has actually
+// detached the session is still running its renderer teardown and will publish
+// the terminal result itself. A Stop that only registered before acquiring the
+// command gate does not own the result yet.
+func (o *castStopOutcome) activeStopOwnsTeardown() bool {
+	return o.activeStop != nil && o.activeStop.detached
 }
 
 func (s *castSession) release() {
@@ -383,14 +526,17 @@ func (c *Controller) Status() CastStatus {
 	return status
 }
 
-// ActiveCastID returns the active session's request ID, or zero if there is no active cast.
+// ActiveCastID returns the active session's stable ID, or zero if there is no
+// active cast. The ID survives a canceled Stop restoring the session and is
+// never reused by a later cast, so commands bound to it keep targeting the
+// same session.
 func (c *Controller) ActiveCastID() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.active == nil {
 		return 0
 	}
-	return c.active.requestID
+	return c.active.originID
 }
 
 // SetPollInterval sets how often the casting monitor polls the renderer's
@@ -660,103 +806,390 @@ func (c *Controller) SetMute(ctx context.Context, muted bool) error {
 }
 
 func (c *Controller) Stop(ctx context.Context) (err error) {
-	c.mu.Lock()
-	if err := ctx.Err(); err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	var castID uint64
-	if c.stopping != nil {
-		castID = c.stopping.castID
-	} else if c.active != nil && c.active.requestID == c.castRequestID {
-		castID = c.active.requestID
-	}
-	if expected, bound := ctx.Value(expectedCastIDKey{}).(uint64); bound && (castID == 0 || castID != expected) {
-		c.mu.Unlock()
-		return ErrNoActiveCast
-	}
-	externalTeardownDone := c.externalTeardownDone
-	if c.closedAtID != 0 && c.castRequestID == c.closedAtID {
-		// Close already detached all sessions for this lifecycle.
-		c.mu.Unlock()
-		if externalTeardownDone != nil {
+	// A caller bound with WithExpectedCastID targets one stable cast session
+	// (originID). A leader canceled while the cast kept playing restores the
+	// same session under a new request ID; follow it by origin so the binding
+	// survives any number of canceled leaders. Every attempt shares the
+	// session's terminal stop outcome, so a waiter that misses the attempt
+	// which actually finished the teardown still reports its result instead of
+	// failing with a spurious ErrNoActiveCast.
+	expected, bound := ctx.Value(expectedCastIDKey{}).(uint64)
+	var (
+		targetOrigin  uint64
+		targetOutcome *castStopOutcome
+		following     bool
+	)
+	for {
+		c.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		externalTeardownDone := c.externalTeardownDone
+		if following {
+			// A waiter that already follows a session observes that session's
+			// status before the controller's own state. A replacement Cast,
+			// Close or an external STOPPED may have retired the session while
+			// this waiter was parked, so those outcomes must win over the
+			// closed state and over a spurious ErrNoActiveCast.
+			if targetOutcome != nil {
+				// An explicit Stop owns this session's teardown even if a
+				// replacement Cast has since cleared c.stopping. Wait for its
+				// final wrapped result; only the attempt that actually detached
+				// the session may publish a terminal outcome. A detached owner
+				// stays discoverable by session ID until it publishes, so both
+				// the outcome's owner pointer and the detached-owner map are
+				// consulted.
+				active := targetOutcome.activeStop
+				if active == nil {
+					active = c.detachedStops[targetOrigin]
+				}
+				if active != nil {
+					c.mu.Unlock()
+					restored, err := c.awaitExplicitStop(ctx, active, targetOutcome, bound)
+					if err != nil || !restored {
+						return err
+					}
+					continue
+				}
+				if targetOutcome.done {
+					waitCleanup := targetOutcome.cleanupDone
+					outcomeErr := targetOutcome.err
+					replaced := targetOutcome.replaced
+					c.mu.Unlock()
+					if replaced {
+						if bound {
+							return ErrNoActiveCast
+						}
+						return nil
+					}
+					if waitCleanup != nil {
+						// An external STOPPED retired the session; wait until
+						// cleanup releases the device claim before reporting.
+						select {
+						case <-waitCleanup:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return outcomeErr
+				}
+			}
+			if stopping := c.stopping; stopping != nil && stopping.sessionOriginID != targetOrigin {
+				// Another session's stop is in flight: the cast this caller was
+				// stopping has been replaced or retired. Never touch the new one.
+				c.mu.Unlock()
+				if bound {
+					return ErrNoActiveCast
+				}
+				return nil
+			}
+		}
+		if !following && bound {
+			// An explicit Stop that detached the session keeps running its
+			// renderer teardown after a replacement Cast clears c.stopping and
+			// even after Close marks the controller closed. A caller bound to
+			// that session joins the owner and receives its wrapped result
+			// instead of ErrNoActiveCast, so this lookup must precede the
+			// closed-state early return below.
+			if active := c.detachedStops[expected]; active != nil {
+				c.mu.Unlock()
+				restored, err := c.awaitExplicitStop(ctx, active, active.outcome, bound)
+				if err != nil || !restored {
+					return err
+				}
+				following = true
+				continue
+			}
+		}
+		if c.closedAtID != 0 && c.castRequestID == c.closedAtID {
+			// Close already detached all sessions for this lifecycle. A fresh
+			// bound call has no session left to target; an unbound call is a
+			// best-effort shutdown and reports success.
+			c.mu.Unlock()
+			if bound && !following {
+				return ErrNoActiveCast
+			}
+			if externalTeardownDone != nil {
+				select {
+				case <-externalTeardownDone:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}
+		if !following {
+			// First pass: identify the cast session this call stops under the
+			// same rules as before, but bind it by stable origin ID.
+			var castID uint64
+			if c.stopping != nil {
+				castID = c.stopping.sessionOriginID
+				targetOrigin, targetOutcome = c.stopping.sessionOriginID, c.stopping.outcome
+			} else if c.active != nil {
+				targetOrigin, targetOutcome = c.active.originID, c.active.stopOutcome
+				if c.active.requestID == c.castRequestID {
+					castID = c.active.originID
+				}
+			}
+			if bound && (castID == 0 || castID != expected) {
+				c.mu.Unlock()
+				return ErrNoActiveCast
+			}
+		}
+		if stopping := c.stopping; stopping != nil {
+			c.mu.Unlock()
 			select {
-			case <-externalTeardownDone:
+			case <-stopping.done:
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if !stopping.restored && !stopping.retryWaiters {
+					// The stop completed, failed, or the cast lifecycle was
+					// replaced (new Cast, Close): report its outcome as before.
+					if stopping.bindingDependent {
+						// A replacement retired the session without this attempt
+						// detaching it, so the retirement means different things
+						// to differently bound callers. Apply this caller's own
+						// binding instead of inheriting the leader's.
+						if bound {
+							return ErrNoActiveCast
+						}
+						return nil
+					}
+					return stopping.err
+				}
+				// Either the leader was canceled while the cast kept playing and
+				// restored the session under a new request ID, or the leader
+				// aborted before detaching while a newer lifecycle operation
+				// (such as a pending replacement Cast) prevented restoration.
+				// Re-enter as a follower to apply this caller's own binding to
+				// the live state instead of inheriting the leader's cancellation.
+				following = true
+				continue
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
-		return nil
-	}
-	if stopping := c.stopping; stopping != nil {
+		if following {
+			if c.active == nil || c.active.originID != targetOrigin || c.active.requestID != c.castRequestID {
+				// The session was stopped or superseded while this waiter was
+				// parked; a replacement cast must not be torn down by a stop
+				// that targeted the old one. A bound caller's session is gone.
+				// When no session is active and an external STOPPED cleanup
+				// still holds the device claim, an unbound follower must wait
+				// for externalTeardownDone before reporting success.
+				waitExternal := !bound && c.active == nil && externalTeardownDone != nil
+				c.mu.Unlock()
+				if bound {
+					return ErrNoActiveCast
+				}
+				if waitExternal {
+					select {
+					case <-externalTeardownDone:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			}
+		}
+		if targetOutcome != nil {
+			if active := targetOutcome.activeStop; active != nil {
+				// A first-pass caller found the session's explicit Stop still
+				// in flight even though a replacement Cast cleared c.stopping.
+				// Join that attempt instead of overwriting activeStop: the
+				// owner alone detaches the session and publishes its result.
+				c.mu.Unlock()
+				restored, err := c.awaitExplicitStop(ctx, active, targetOutcome, bound)
+				if err != nil || !restored {
+					return err
+				}
+				following = true
+				continue
+			}
+		}
+		status := c.status
+		status.State = CastStopping
+		status.Error = ""
+		id := c.beginLocked(status, nil)
+		lifecycleCtx := c.lifecycleCtxLocked()
+		stopping := &inFlightStop{sessionOriginID: targetOrigin, outcome: targetOutcome, done: make(chan struct{})}
+		c.stopping = stopping
+		if targetOutcome != nil {
+			// Followers of this session observe the explicit Stop through the
+			// outcome even if a replacement Cast clears c.stopping below. The
+			// check above guarantees no other explicit Stop owns it.
+			targetOutcome.activeStop = stopping
+		}
 		c.mu.Unlock()
-		select {
-		case <-stopping.done:
-			return stopping.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	status := c.status
-	status.State = CastStopping
-	status.Error = ""
-	id := c.beginLocked(status, nil)
-	lifecycleCtx := c.lifecycleCtxLocked()
-	stopping := &inFlightStop{castID: castID, done: make(chan struct{})}
-	c.stopping = stopping
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		stopping.err = err
-		if c.stopping == stopping {
-			c.stopping = nil
-		}
-		close(stopping.done)
-		c.mu.Unlock()
-	}()
 
-	stopCtx, cancelStop := context.WithCancel(ctx)
-	defer cancelStop()
-	stopOnClose := context.AfterFunc(lifecycleCtx, cancelStop)
-	defer stopOnClose()
+		var (
+			restored bool
+			detached bool
+		)
+		defer func() {
+			c.mu.Lock()
+			// Publish every result before waking waiters. Clearing c.stopping
+			// under the same lock guarantees a waiter that loops back can never
+			// observe this already-closed stopping pointer.
+			stopping.err = err
+			stopping.restored = restored
+			if detached && targetOutcome != nil {
+				// Only the explicit Stop attempt that actually detached the
+				// session publishes the wrapped result; an attempt that found
+				// it already gone never overwrites the owner's outcome.
+				targetOutcome.done = true
+				targetOutcome.err = err
+			} else if targetOutcome != nil && targetOutcome.done {
+				// Another lifecycle path actually detached the session while
+				// this attempt was in flight and published its terminal
+				// outcome. Coalesced waiters report that outcome, never this
+				// attempt's cancellation.
+				if targetOutcome.replaced {
+					// The replacement retired the session without an explicit
+					// Stop, so its meaning depends on each caller's own binding:
+					// a caller bound to this exact session reports
+					// ErrNoActiveCast while an unbound caller reports success.
+					// Mark the attempt so waiters apply their own binding
+					// instead of inheriting the leader's.
+					stopping.bindingDependent = true
+					if bound {
+						stopping.err = ErrNoActiveCast
+					} else {
+						stopping.err = nil
+					}
+				} else {
+					stopping.err = targetOutcome.err
+				}
+			} else if !detached && !restored && err != nil {
+				// This attempt never detached the session and no terminal
+				// outcome was published yet (e.g. the leader's context was
+				// canceled while a pending replacement Cast prevented
+				// restoration). Live waiters must re-evaluate the live state
+				// instead of inheriting the leader's cancellation.
+				stopping.retryWaiters = true
+			}
+			if targetOutcome != nil && targetOutcome.activeStop == stopping {
+				targetOutcome.activeStop = nil
+			}
+			if c.stopping == stopping {
+				c.stopping = nil
+			}
+			if c.detachedStops[targetOrigin] == stopping {
+				delete(c.detachedStops, targetOrigin)
+			}
+			close(stopping.done)
+			c.mu.Unlock()
+		}()
 
-	// Advancing the request ID prevents the old monitor from starting a new
-	// teardown. A teardown already registered owns the detached session.
-	if externalTeardownDone != nil {
-		select {
-		case <-externalTeardownDone:
-		case <-stopCtx.Done():
-			c.restoreCanceledStop(id)
-			return stopCtx.Err()
-		}
-	}
+		stopCtx, cancelStop := context.WithCancel(ctx)
+		defer cancelStop()
+		stopOnClose := context.AfterFunc(lifecycleCtx, cancelStop)
+		defer stopOnClose()
 
-	if err := c.lockCommands(stopCtx); err != nil {
-		c.restoreCanceledStop(id)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+		// Advancing the request ID prevents the old monitor from starting a new
+		// teardown. A teardown already registered owns the detached session.
+		if externalTeardownDone != nil {
+			select {
+			case <-externalTeardownDone:
+			case <-stopCtx.Done():
+				restored = c.restoreCanceledStop(id, stopping)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				// Close may have retired the targeted session while this attempt
+				// waited. Report the published retirement, matching the result
+				// this attempt publishes for its coalesced waiters, instead of a
+				// cancellation the caller never asked for.
+				if !restored {
+					if result, retired := c.retiredStopResult(ctx, targetOutcome, bound); retired {
+						return result
+					}
+				}
+				return stopCtx.Err()
+			}
 		}
+
+		if stopGateHook != nil {
+			stopGateHook()
+		}
+		if err := c.lockCommands(stopCtx); err != nil {
+			restored = c.restoreCanceledStop(id, stopping)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			// stopCtx is also canceled by Close and by a replacement Cast. When
+			// another path already retired the targeted session, the caller must
+			// receive that published result, not context.Canceled.
+			if !restored {
+				if result, retired := c.retiredStopResult(ctx, targetOutcome, bound); retired {
+					return result
+				}
+			}
+			return err
+		}
+		defer c.unlockCommands()
+		if err := stopCtx.Err(); err != nil {
+			restored = c.restoreCanceledStop(id, stopping)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if !restored {
+				if result, retired := c.retiredStopResult(ctx, targetOutcome, bound); retired {
+					return result
+				}
+			}
+			return err
+		}
+		if stopDetachHook != nil {
+			stopDetachHook()
+		}
+		// Re-validate that this attempt still owns the session it targeted and
+		// detach it in one critical section. A replacement Cast clears
+		// c.stopping as soon as it begins but leaves c.active in place until
+		// the command gate frees, so checking and detaching separately would
+		// let a later Stop tear down a session it never owned.
+		status = CastStatus{State: CastIdle}
+		current, detachState := c.detachStopTarget(id, targetOrigin, stopping)
+		if detachState == stopDetachOwned {
+			detached = true
+			err = c.stopDetached(stopCtx, current, false)
+			if err != nil {
+				err = fmt.Errorf("停止投屏失败。请检查设备网络连接，或在投屏设备上停止播放。: %w", err)
+				status.Error = err.Error()
+			}
+		} else if result, waitCleanup, published := c.publishedRetirement(targetOutcome, bound); published {
+			// A replacement Cast, an external STOPPED or Close actually
+			// detached the session while this attempt waited for the command
+			// gate and published its terminal outcome. Report that outcome to
+			// this caller and to every coalesced waiter instead of a spurious
+			// cancellation.
+			if waitCleanup != nil {
+				select {
+				case <-waitCleanup:
+				case <-stopCtx.Done():
+					return stopCtx.Err()
+				}
+			}
+			return result
+		} else if detachState == stopDetachForeign || !c.isCurrent(id) {
+			// A replacement session now owns the controller, or a later
+			// generation owns the lifecycle: this attempt targeted the previous
+			// cast and must leave the new one untouched.
+			return context.Canceled
+		} else if waitCleanup := c.cleanupDoneFor(targetOutcome); waitCleanup != nil {
+			// An external STOPPED detached the session and its cleanup still
+			// holds the device claim; a returned Stop means the device is free.
+			select {
+			case <-waitCleanup:
+			case <-stopCtx.Done():
+				return stopCtx.Err()
+			}
+		}
+		c.setStatus(id, status)
 		return err
 	}
-	defer c.unlockCommands()
-	if !c.isCurrent(id) {
-		return context.Canceled
-	}
-	if err := stopCtx.Err(); err != nil {
-		c.restoreCanceledStop(id)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return err
-	}
-	status = CastStatus{State: CastIdle}
-	err = c.stopActive(stopCtx)
-	if err != nil {
-		err = fmt.Errorf("停止投屏失败。请检查设备网络连接，或在投屏设备上停止播放。: %w", err)
-		status.Error = err.Error()
-	}
-	c.setStatus(id, status)
-	return err
 }
 
 // SetNext queues the next channel or program on the active renderer through
@@ -976,37 +1409,67 @@ func (c *Controller) sessionAlive(session *castSession) bool {
 	return c.active != nil && c.active.resources == session.resources
 }
 
-func (c *Controller) restoreCanceledStop(id uint64) {
+// restoreCanceledStop undoes the beginning of a canceled Stop. It reports
+// whether it actually restored the active cast. The session's originID and
+// stop outcome are copied unchanged, so coalesced waiters keep targeting the
+// same cast while requestID names the new monitor generation.
+//
+// Restoration also hands the session back from the canceled leader: its
+// teardown ownership is released and the restarted monitor is started under
+// the same lock. The monitor may observe an external STOPPED immediately, and
+// recordStopOutcome refuses to publish a terminal result while activeStop is
+// still set, so the leader must not keep owning the outcome past this point.
+func (c *Controller) restoreCanceledStop(id uint64, stopping *inFlightStop) bool {
+	restored := c.restoreCanceledStopLocked(id, stopping)
+	if restored && stopRestoreHook != nil {
+		stopRestoreHook()
+	}
+	return restored
+}
+
+func (c *Controller) restoreCanceledStopLocked(id uint64, stopping *inFlightStop) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.castRequestID != id || c.closedAtID >= id {
-		return
+		return false
 	}
-	if c.active != nil {
-		// Refresh session generation & live command context because starting Stop cancelled
-		// the previous command context and bumped castRequestID before waiting on the gate.
-		// Copy the session so concurrent runCommand readers never race on fields.
-		commandsCtx, cancel := context.WithCancel(context.Background())
-		restored := *c.active
-		restored.requestID = id
-		restored.commandsCtx = commandsCtx
-		c.active = &restored
-		c.cancelCommands = cancel
-		if c.status.DeviceID != restored.device.ID {
-			c.status = CastStatus{
-				State:      CastCasting,
-				DeviceID:   restored.device.ID,
-				DeviceName: restored.device.FriendlyName,
-			}
-		} else {
-			c.status.State = CastCasting
-		}
-		// The restored session needs a fresh external-stop monitor: the one
-		// started at activation watched the canceled command context.
-		c.startMonitorLocked()
-	} else {
+	if c.active == nil {
 		c.status = CastStatus{State: CastIdle}
+		return false
 	}
+	// Refresh session generation & live command context because starting Stop cancelled
+	// the previous command context and bumped castRequestID before waiting on the gate.
+	// Copy the session so concurrent runCommand readers never race on fields.
+	commandsCtx, cancel := context.WithCancel(context.Background())
+	restored := *c.active
+	restored.requestID = id
+	restored.commandsCtx = commandsCtx
+	c.active = &restored
+	c.cancelCommands = cancel
+	if c.status.DeviceID != restored.device.ID {
+		c.status = CastStatus{
+			State:      CastCasting,
+			DeviceID:   restored.device.ID,
+			DeviceName: restored.device.FriendlyName,
+		}
+	} else {
+		c.status.State = CastCasting
+	}
+	// A follower that wakes on stopping.done must know the leader gave the
+	// session back instead of finishing it.
+	stopping.restored = true
+	if outcome := restored.stopOutcome; outcome != nil && outcome.activeStop == stopping {
+		outcome.activeStop = nil
+	}
+	if c.stopping == stopping {
+		c.stopping = nil
+	}
+	// The restored session needs a fresh external-stop monitor: the one
+	// started at activation watched the canceled command context. Start it
+	// last, so it can never run while the canceled leader still owns the
+	// session's terminal result.
+	c.startMonitorLocked()
+	return true
 }
 
 func (c *Controller) beginCast(ctx context.Context, status CastStatus, cancel context.CancelFunc) (uint64, <-chan struct{}, error) {
@@ -1015,6 +1478,13 @@ func (c *Controller) beginCast(ctx context.Context, status CastStatus, cancel co
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
+	// A new Cast supersedes the active session, but that supersession is only
+	// provisional until the cast lifecycle actually retires the session
+	// (retire or retireStaleSession -> stopActive detaches it). The old
+	// session may still be playing: if this Cast is canceled and a coalesced
+	// Stop restores the session, its outcome must stay live so parked
+	// followers keep working on the real teardown instead of reporting
+	// success for a cast that never stopped.
 	// Advancing the request ID prevents the previous session's monitor from
 	// starting teardown after this snapshot.
 	return c.beginLocked(status, cancel), c.externalTeardownDone, nil
@@ -1122,12 +1592,14 @@ func (c *Controller) activate(request context.Context, id uint64, status CastSta
 	}
 	commandsCtx, cancel := context.WithCancel(context.Background())
 	c.active = &castSession{
+		originID:    id,
 		requestID:   id,
 		device:      dev,
 		key:         res.key,
 		stopRelay:   res.closeRelay,
 		commandsCtx: commandsCtx,
 		resources:   res,
+		stopOutcome: &castStopOutcome{},
 	}
 	c.cancelCommands = cancel
 	c.cancelRequest = nil
@@ -1156,7 +1628,7 @@ func (c *Controller) retire(id uint64) {
 		return
 	}
 	defer cancel()
-	_ = c.stopActive(ctx)
+	_ = c.stopActive(ctx, id)
 }
 
 // retireStaleSession stops a session superseded by cast id when that cast
@@ -1178,7 +1650,10 @@ func (c *Controller) retireStaleSession(id uint64) {
 	if !c.hasStaleSession(id) {
 		return
 	}
-	_ = c.stopActive(ctx)
+	if retireStaleHook != nil {
+		retireStaleHook()
+	}
+	_ = c.stopActive(ctx, id)
 }
 
 func (c *Controller) hasStaleSession(id uint64) bool {
@@ -1187,33 +1662,205 @@ func (c *Controller) hasStaleSession(id uint64) bool {
 	return c.castRequestID == id && c.active != nil && c.active.requestID < id
 }
 
-func (c *Controller) stopActive(ctx context.Context) error {
+// stopActive detaches the active session and tears it down when that session
+// is still the stale one owned by generation expectedID. The ownership check
+// and the detach share one critical section: the cleanup of a canceled
+// replacement cast runs after the cast generation was superseded, so it must
+// not detach a session that a coalesced Stop restored under a newer
+// generation.
+func (c *Controller) stopActive(ctx context.Context, expectedID uint64) error {
 	c.mu.Lock()
 	current := c.active
+	if current == nil || c.castRequestID != expectedID || current.requestID >= expectedID {
+		c.mu.Unlock()
+		return nil
+	}
 	c.active = nil
-	if current != nil {
-		c.tearingDown = current
-	}
+	c.tearingDown = current
 	c.mu.Unlock()
-	if current != nil {
-		defer func() {
-			c.mu.Lock()
-			if c.tearingDown == current {
-				c.tearingDown = nil
-			}
-			c.mu.Unlock()
-		}()
-		defer current.release()
-		defer current.closeRelay()
-		entryID := current.openHomeEntry()
-		err := c.client.stopPlayback(ctx, current.device, entryID)
-		// The renderer's playlist is not ours to clear: remove only the entry
-		// this cast inserted. Close() ends the session first and never sends a
-		// late DeleteId for it.
-		c.deleteOpenHomeEntry(current.requestID, current.device, entryID)
-		return err
+	return c.stopDetached(ctx, current, true)
+}
+
+// stopDetached runs the renderer teardown for a session the caller already
+// detached from c.active and clears the teardown registration afterwards. The
+// cast lifecycle passes recordRetired=true so a best-effort retirement is
+// published on the session's outcome; an explicit Stop passes false because
+// its leader publishes the wrapped renderer result itself.
+func (c *Controller) stopDetached(ctx context.Context, current *castSession, recordRetired bool) (err error) {
+	defer func() {
+		c.mu.Lock()
+		// Publish the session's terminal result after the renderer call so
+		// coalesced stops that missed this teardown can report it. An explicit
+		// Stop leader owns (and wraps) the result while it is in flight, and a
+		// replacement cast records supersession when this best-effort teardown
+		// detaches the session; recordRetiredOutcome overwrites neither, so the
+		// raw renderer error is never surfaced as the cast's terminal outcome.
+		if recordRetired {
+			current.recordRetiredOutcome()
+		}
+		if c.tearingDown == current {
+			c.tearingDown = nil
+		}
+		c.mu.Unlock()
+	}()
+	defer current.release()
+	defer current.closeRelay()
+	entryID := current.openHomeEntry()
+	err = c.client.stopPlayback(ctx, current.device, entryID)
+	// The renderer's playlist is not ours to clear: remove only the entry
+	// this cast inserted. Close() ends the session first and never sends a
+	// late DeleteId for it.
+	c.deleteOpenHomeEntry(current.requestID, current.device, entryID)
+	return err
+}
+
+// stopDetachState classifies the outcome of a Stop attempt's atomic ownership
+// check.
+type stopDetachState int
+
+const (
+	// stopDetachOwned means this attempt detached the session it targeted.
+	stopDetachOwned stopDetachState = iota
+	// stopDetachGone means no session is active any more; another attempt
+	// already detached the target.
+	stopDetachGone
+	// stopDetachForeign means a replacement session owns the controller. The
+	// Stop attempt must leave it untouched.
+	stopDetachForeign
+)
+
+// detachStopTarget re-validates that this Stop attempt still owns the session
+// identified by originID and detaches it from the controller in one critical
+// section. A replacement Cast clears c.stopping as soon as it begins but
+// leaves c.active in place until it can retire it, so checking the generation
+// and detaching separately would let a later Stop tear down a session it never
+// owned. A successful detach registers the owner by session ID so later calls
+// bound to that session can join it until it publishes its terminal result.
+// The caller must not hold c.mu.
+func (c *Controller) detachStopTarget(id, originID uint64, stopping *inFlightStop) (*castSession, stopDetachState) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	current := c.active
+	if current == nil {
+		return nil, stopDetachGone
 	}
-	return nil
+	if current.originID != originID || current.requestID >= id {
+		return nil, stopDetachForeign
+	}
+	c.active = nil
+	c.tearingDown = current
+	if stopping != nil {
+		stopping.detached = true
+		if c.detachedStops == nil {
+			c.detachedStops = make(map[uint64]*inFlightStop)
+		}
+		c.detachedStops[originID] = stopping
+	}
+	return current, stopDetachOwned
+}
+
+// awaitExplicitStop waits for the explicit Stop that owns target's teardown and
+// reports the result a coalesced Stop must return. It reports restored=true
+// when the owner was canceled and handed the still-live session back, in which
+// case the caller must retry the teardown itself. A waiter applies its own
+// binding when the owner never detached the session and a replacement retired
+// it: the retirement means ErrNoActiveCast to a bound caller and success to an
+// unbound one. The caller must not hold c.mu.
+func (c *Controller) awaitExplicitStop(ctx context.Context, active *inFlightStop, target *castStopOutcome, bound bool) (restored bool, err error) {
+	select {
+	case <-active.done:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if active.restored || active.retryWaiters {
+		return true, nil
+	}
+	// The explicit Stop finished. An external STOPPED may have retired the
+	// same session while this Stop waited for the gate; in that case cleanup
+	// can still hold the device claim, so do not report success before it
+	// finishes.
+	if waitCleanup := c.cleanupDoneFor(target); waitCleanup != nil {
+		select {
+		case <-waitCleanup:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+	if active.bindingDependent {
+		// The owner never detached the session; another lifecycle path retired
+		// it as a replacement. Each waiter reports its own binding.
+		if bound {
+			return false, ErrNoActiveCast
+		}
+		return false, nil
+	}
+	return false, active.err
+}
+
+// publishedRetirement reports the terminal result another lifecycle path
+// published for the session a Stop attempt failed to detach. A replacement
+// Cast, an external STOPPED or Close may have detached the session while the
+// Stop waited for the command gate; the attempt must then report that
+// retirement instead of a spurious cancellation, and coalesced waiters must
+// observe it through the attempt. ok is false when the session has no
+// published terminal outcome (e.g. a newer cast simply owns the lifecycle).
+// The caller must not hold c.mu.
+func (c *Controller) publishedRetirement(target *castStopOutcome, bound bool) (err error, waitCleanup <-chan struct{}, ok bool) {
+	if target == nil {
+		return nil, nil, false
+	}
+	c.mu.Lock()
+	if !target.done {
+		c.mu.Unlock()
+		return nil, nil, false
+	}
+	replaced, outcomeErr, cleanup := target.replaced, target.err, target.cleanupDone
+	c.mu.Unlock()
+	if replaced {
+		if bound {
+			return ErrNoActiveCast, nil, true
+		}
+		return nil, nil, true
+	}
+	return outcomeErr, cleanup, true
+}
+
+// retiredStopResult reports the terminal result a Stop attempt must return when
+// another lifecycle path retired the session it targeted while the attempt
+// could not run and its own caller is still live. Close and a replacement Cast
+// cancel the attempt's stop context, but the caller asked to stop a session that
+// some other path has already retired; once that retirement is published the
+// caller must observe the same result as its coalesced waiters instead of
+// context.Canceled. A retirement still waiting on external cleanup is awaited
+// only while the caller's own context is live. The caller must not hold c.mu or
+// the command gate.
+func (c *Controller) retiredStopResult(ctx context.Context, target *castStopOutcome, bound bool) (error, bool) {
+	result, waitCleanup, published := c.publishedRetirement(target, bound)
+	if !published {
+		return nil, false
+	}
+	if waitCleanup != nil {
+		select {
+		case <-waitCleanup:
+		case <-ctx.Done():
+			return ctx.Err(), true
+		}
+	}
+	return result, true
+}
+
+// cleanupDoneFor reports the external-cleanup completion channel recorded on
+// outcome, if any. The caller must not hold c.mu.
+func (c *Controller) cleanupDoneFor(outcome *castStopOutcome) <-chan struct{} {
+	if outcome == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return outcome.cleanupDone
 }
 
 func (c *Controller) stopDevice(id uint64, dev Device, entryID uint64) {
@@ -1248,6 +1895,9 @@ func (c *Controller) Close() {
 	// Release device claims before publishing CastIdle so a caller that
 	// immediately re-casts after observing CastIdle cannot hit ErrDeviceClaimed.
 	if session != nil {
+		// Shutdown ends the session without a renderer Stop; a coalesced stop
+		// that was following it sees the same successful terminal result.
+		session.recordStopOutcome(nil)
 		session.release()
 	}
 	if pending != nil {
@@ -1315,7 +1965,7 @@ func (c *Controller) runSessionCommand(ctx context.Context, command func(context
 	if current == nil || !c.isCurrent(current.requestID) {
 		return ErrNoActiveCast
 	}
-	if bound && current.requestID != expectedID {
+	if bound && current.originID != expectedID {
 		return ErrNoActiveCast
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -1337,8 +1987,10 @@ func (c *Controller) runSessionCommand(ctx context.Context, command func(context
 
 // castMonitor snapshots the session the external-stop monitor watches. Fields
 // are copied under the controller mutex because a canceled Stop rebinds the
-// live session to a new request ID and command context.
+// live session to a new request ID and command context. castID is the stable
+// session identity reported to SetOnExternalStop callers.
 type castMonitor struct {
+	castID      uint64
 	requestID   uint64
 	device      Device
 	session     *castSession
@@ -1352,7 +2004,14 @@ func (c *Controller) startMonitorLocked() {
 	if session == nil || session.commandsCtx == nil || c.closedAtID >= session.requestID {
 		return
 	}
+	// Sessions created by activate always carry an origin ID; fall back to the
+	// generation for synthetic sessions built directly by tests.
+	castID := session.originID
+	if castID == 0 {
+		castID = session.requestID
+	}
 	monitor := &castMonitor{
+		castID:      castID,
 		requestID:   session.requestID,
 		device:      session.device,
 		session:     session,
@@ -1426,7 +2085,7 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 			}
 			c.teardownExternalStop(monitor, done, disconnected)
 			if onExternalStop != nil {
-				onExternalStop(monitor.requestID)
+				onExternalStop(monitor.castID)
 			}
 			return
 		}
@@ -1508,9 +2167,18 @@ func (c *Controller) retireExternalStopLocked(monitor *castMonitor) (chan struct
 		c.mu.Unlock()
 		return nil, nil
 	}
-	c.active = nil
+	// The renderer ended the session on its own, so any coalesced stop that
+	// followed this cast can report a successful terminal result. Cleanup runs
+	// after the command gate and mutex are released, so publish its completion
+	// channel with the outcome: followers must not report success while
+	// cleanup still holds the device claim.
 	done := make(chan struct{})
 	c.externalTeardownDone = done
+	if outcome := c.active.stopOutcome; outcome != nil {
+		outcome.cleanupDone = done
+	}
+	c.active.recordStopOutcome(nil)
+	c.active = nil
 	if c.cancelCommands != nil {
 		c.cancelCommands()
 		c.cancelCommands = nil

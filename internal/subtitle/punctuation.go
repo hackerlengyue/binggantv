@@ -93,7 +93,7 @@ type punctuationCLIInvocation struct {
 // and an optional explicit sherpa-onnx-offline-punctuation binary.
 func NewPunctuationRestorer(modelDir, binPath string) *PunctuationRestorer {
 	return &PunctuationRestorer{
-		modelDir: strings.TrimSpace(modelDir),
+		modelDir: modelDir,
 		binPath:  strings.TrimSpace(binPath),
 	}
 }
@@ -193,9 +193,9 @@ func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, raw, text stri
 		asrDirMu.Unlock()
 		return "", false
 	}
-	asrPinnedDirs[canonicalPath(inv.model)]++
+	pinID := pinASRPathWithIDLocked(inv.model)
 	asrDirMu.Unlock()
-	defer unpinASRModelDir(inv.model)
+	defer unpinASRPathByID(pinID)
 	defer func() {
 		if ok {
 			r.cliFailures = 0
@@ -557,16 +557,12 @@ func punctuationRootModelFiles(base string) []string {
 // modelDir. It never deletes the model root itself, never touches other ASR
 // model directories, and refuses unsafe paths.
 func DeletePunctuationModelIn(modelDir string) error {
-	rawBase := strings.TrimSpace(asrModelDir(modelDir))
+	rawBase := asrModelDir(modelDir)
 	if rawBase == "" {
 		return errors.New("cannot determine ASR model directory")
 	}
-	rawClean := filepath.Clean(rawBase)
-	if rawClean == "." || rawClean == string(filepath.Separator) || filepath.Dir(rawClean) == rawClean {
-		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
-	}
-	cleanBase := canonicalPath(rawClean)
-	if cleanBase == "" || cleanBase == string(filepath.Separator) || filepath.Dir(cleanBase) == cleanBase {
+	cleanBase, ok := asrValidModelRoot(rawBase)
+	if !ok {
 		return fmt.Errorf("invalid ASR model directory: %q", rawBase)
 	}
 
@@ -580,91 +576,114 @@ func DeletePunctuationModelIn(modelDir string) error {
 		return err
 	}
 
-	seen := map[string]struct{}{}
-	var targets []string
-	addTarget := func(path string) {
-		path = canonicalPath(path)
-		if !isSafeChildPath(cleanBase, path) {
-			return
-		}
-		if _, ok := seen[path]; ok {
-			return
-		}
-		seen[path] = struct{}{}
-		targets = append(targets, path)
-	}
-
-	ptrPath := filepath.Join(cleanBase, punctuationModelDirectory+".active")
-	if isSafeChildPath(cleanBase, ptrPath) {
-		if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
-			asrDirMu.Unlock()
-			return fmt.Errorf("remove punctuation model pointer %q: %w", ptrPath, err)
-		}
-	}
-
-	addTarget(filepath.Join(cleanBase, punctuationModelDirectory))
-	addTarget(filepath.Join(cleanBase, punctuationModelID))
-	if entries, err := os.ReadDir(cleanBase); err == nil {
-		for _, entry := range entries {
-			if entry.IsDir() && asrVersionName(entry.Name(), punctuationModelDirectory) {
-				addTarget(filepath.Join(cleanBase, entry.Name()))
-			}
-		}
-	}
-	// Legacy installs extracted the archive flat into the ASR root. Remove the
-	// named model files only; the root itself and sibling model directories
-	// stay untouched.
-	for _, path := range punctuationRootModelFiles(cleanBase) {
-		addTarget(path)
-	}
-
 	var firstErr error
 	var reaps []string
-	for _, candidate := range targets {
-		info, err := os.Lstat(candidate)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("stat punctuation model path %q: %w", candidate, err)
+	// The model-root OS lock spans the pointer removal, generation enumeration
+	// and every removal or tombstoning, so a concurrent publisher can never
+	// install a generation between enumeration and deletion.
+	lockErr := withASRFlatLock(cleanBase, func() error {
+		ptrPath := filepath.Join(cleanBase, punctuationModelDirectory+".active")
+		if isSafeChildPath(cleanBase, ptrPath) {
+			if asrSameFileIdentity(ptrPath, filepath.Join(cleanBase, asrFlatLockName)) {
+				return fmt.Errorf("refusing to unlink ASR control lock via pointer %q", ptrPath)
 			}
-			continue
+			if err := winproc.RetrySharingViolation(func() error { return os.Remove(ptrPath) }); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove punctuation model pointer %q: %w", ptrPath, err)
+			}
+			asrDeleteCriticalSectionFn("pointer-removed")
 		}
-		if isPathPinnedLocked(candidate) {
-			markDeferredCleanupLocked(candidate)
-			continue
+
+		seen := map[string]struct{}{}
+		var targets []string
+		addTarget := func(path string) {
+			path = canonicalPath(path)
+			if !isSafeChildPath(cleanBase, path) {
+				return
+			}
+			if _, ok := seen[path]; ok {
+				return
+			}
+			seen[path] = struct{}{}
+			targets = append(targets, path)
 		}
-		if info.IsDir() {
-			// Rename the live path away under the lock so a concurrent
-			// reinstall can never be deleted by the removal below.
-			if reapPath, ok := vacateASRPathLocked(candidate); ok {
-				reaps = append(reaps, reapPath)
-				delete(asrDeferredCleanup, candidate)
+
+		addTarget(filepath.Join(cleanBase, punctuationModelDirectory))
+		addTarget(filepath.Join(cleanBase, punctuationModelID))
+		if entries, err := os.ReadDir(cleanBase); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() && asrVersionName(entry.Name(), punctuationModelDirectory) {
+					addTarget(filepath.Join(cleanBase, entry.Name()))
+				}
+			}
+		}
+		// Legacy installs extracted the archive flat into the ASR root. Remove the
+		// named model files only; the root itself and sibling model directories
+		// stay untouched.
+		for _, path := range punctuationRootModelFiles(cleanBase) {
+			addTarget(path)
+		}
+		asrDeleteCriticalSectionFn("targets-enumerated")
+
+		for _, candidate := range targets {
+			info, err := os.Lstat(candidate)
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-		}
-		var rmErr error
-		if info.IsDir() {
-			rmErr = removeTombstonedDir(candidate)
-		} else {
-			rmErr = asrRemoveFn(candidate)
-		}
-		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			if pathExistsLstat(candidate) {
-				markDeferredCleanupLocked(candidate)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("stat punctuation model path %q: %w", candidate, err)
+				}
+				continue
 			}
-			if firstErr == nil {
-				firstErr = fmt.Errorf("remove punctuation model path %q: %w", candidate, rmErr)
+			if isPathPinnedLocked(candidate) {
+				if deferErr := markDeferredCleanupRootLocked(candidate); deferErr != nil && firstErr == nil {
+					firstErr = deferErr
+				}
+				asrDeleteCriticalSectionFn("target-deferred")
+				continue
 			}
-		} else if !pathExistsLstat(candidate) {
-			removeRegularFileIfPresent(candidate + asrDeletePendingMarker)
-			delete(asrDeferredCleanup, candidate)
+			if info.IsDir() {
+				// Rename the live path away under the lock so a concurrent
+				// reinstall can never be deleted by the removal below.
+				if reapPath, ok := vacateASRPathLocked(candidate); ok {
+					reaps = append(reaps, reapPath)
+					delete(asrDeferredCleanup, candidate)
+					asrDeleteCriticalSectionFn("target-removed")
+					continue
+				}
+			}
+			var rmErr error
+			if info.IsDir() {
+				rmErr = removeTombstonedDir(candidate)
+			} else {
+				// Flat punctuation files share the ASR model root, so their
+				// deletion goes through the same cross-process flat lock as ASR
+				// weights and their sidecars. The lock is already held for the
+				// whole deletion, so the under-lock variant is required.
+				rmErr = deleteFlatASRWeightUnderLock(candidate)
+			}
+			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				if pathExistsLstat(candidate) && info.IsDir() {
+					if deferErr := markDeferredCleanupRootLocked(candidate); deferErr != nil && firstErr == nil {
+						firstErr = deferErr
+					}
+				}
+				if firstErr == nil {
+					firstErr = fmt.Errorf("remove punctuation model path %q: %w", candidate, rmErr)
+				}
+			} else if !pathExistsLstat(candidate) && info.IsDir() {
+				delete(asrDeferredCleanup, candidate)
+			}
+			asrDeleteCriticalSectionFn("target-removed")
 		}
-	}
+		return nil
+	})
 	asrDirMu.Unlock()
 	for _, reapPath := range reaps {
 		reapASRDir(reapPath)
+	}
+	if lockErr != nil {
+		return lockErr
 	}
 	return firstErr
 }

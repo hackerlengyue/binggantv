@@ -123,7 +123,7 @@ func TestPunctuationDeletionDefersPinnedVersion(t *testing.T) {
 		t.Fatal("expected the active model to be installed")
 	}
 	asrDirMu.Lock()
-	asrPinnedDirs[modelPath]++
+	pinASRPathLocked(modelPath)
 	asrDirMu.Unlock()
 	t.Cleanup(func() { unpinASRModelDir(modelPath) })
 

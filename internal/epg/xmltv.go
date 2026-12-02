@@ -279,15 +279,28 @@ func parseXMLTVLenient(ctx context.Context, r io.Reader, limit int64, started ti
 		return nil, fmt.Errorf("read XMLTV feed: %w", err)
 	}
 	if limited.N == 0 {
+		// The rescan only exists to salvage a failed or programme-less strict
+		// pass. When the strict pass already succeeded within the caller's limit,
+		// crossing the smaller lenient cap means the feed is valid but too large
+		// to replay, not that it is malformed: the strict result (channels
+		// included) stands.
+		if strictErr == nil {
+			if strict == nil {
+				strict = newXMLTVBuilder()
+			}
+			return strict.finish(started), nil
+		}
 		return nil, lenientCaptureError(strictErr)
 	}
 	return finishLenientXMLTVContext(ctx, data, started, strictErr, strict)
 }
 
-// lenientCaptureError distinguishes a malformed feed that cannot be rescanned
-// from a feed that exceeded the size limit without a strict syntax error.
+// lenientCaptureError maps a failed strict pass whose feed is too large to
+// rescan tolerantly. Callers only reach it with a non-nil strictErr: a valid
+// guide that merely crossed the lenient cap is returned from its strict builder
+// before this point.
 func lenientCaptureError(strictErr error) error {
-	if strictErr == nil || errors.Is(strictErr, errXMLTVResponseTooLarge) {
+	if errors.Is(strictErr, errXMLTVResponseTooLarge) {
 		return errXMLTVResponseTooLarge
 	}
 	return errXMLTVLenientTooLarge
@@ -323,7 +336,14 @@ func parseXMLTVWithLimit(r io.Reader, limit int64, started time.Time) (*Guide, e
 		return nil, strictErr
 	}
 	if replay.tooLarge {
-		return nil, lenientCaptureError(strictErr)
+		// The strict decoder already consumed the whole stream within limit (the
+		// limited reader above would have reported errXMLTVResponseTooLarge
+		// otherwise). Only the replay capture gave up, so a valid guide that
+		// crossed the lenient cap keeps its strict result.
+		if strictErr == nil {
+			return builder.finish(started), nil
+		}
+		return nil, errXMLTVLenientTooLarge
 	}
 	remaining := int64(maxLenientXMLTVBytes - replay.size + 1)
 	if _, err := io.CopyN(io.Discard, stream, remaining); err != nil && !errors.Is(err, io.EOF) {
@@ -338,7 +358,13 @@ func parseXMLTVWithLimit(r io.Reader, limit int64, started time.Time) (*Guide, e
 	reader, err := replay.Reader()
 	if err != nil {
 		if errors.Is(err, errXMLTVLenientTooLarge) {
-			return nil, lenientCaptureError(strictErr)
+			// Same rule as replay.tooLarge above: a successful strict pass is
+			// authoritative, while a failed one is reported as too large to
+			// salvage.
+			if strictErr == nil {
+				return builder.finish(started), nil
+			}
+			return nil, errXMLTVLenientTooLarge
 		}
 		if strictErr != nil {
 			return nil, fmt.Errorf("parse XMLTV feed: %w", strictErr)

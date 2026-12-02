@@ -13,14 +13,17 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
+	"unsafe"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/egoist/mygo/netproxy"
@@ -182,6 +185,11 @@ func (rt *retryingRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	// Pin the route before the first attempt. Every retry clones this request's
+	// context, so a guard below reads the first routing decision instead of
+	// calling its policy again and possibly switching from the proxy to an
+	// unguarded direct dial between attempts.
+	req = withProxyRouteMemo(req)
 	resp, err := base.RoundTrip(req)
 	if err == nil || !retryEligibleRequest(req) || !retryableTransportError(err) {
 		return resp, err
@@ -366,29 +374,929 @@ func BaseHTTPTransport(rt http.RoundTripper) *http.Transport {
 	return nil
 }
 
-// CloneClientWithProxy returns a shallow copy of client whose underlying
-// *http.Transport is cloned with proxyFunc, preserving retryingRoundTripper
-// if installed. The returned cleanup func closes idle connections on the clone.
+// CloneClientWithProxy returns a shallow copy of client whose reachable
+// connection stack is rebuilt around a clone carrying proxyFunc. Known wrapper
+// layers are rebuilt instead of flattened: a *retryingRoundTripper keeps its
+// backoff and sleep hook, and a *restrictedDialTransport keeps its guarded
+// direct side while its proxied side reads the proxy URL that guard selected.
+// proxyFunc is therefore evaluated once per request, inside the guard only: the
+// proxied transport can never re-run a stateful policy, disagree with it, and
+// fall back to an unguarded direct dial. A transport that hides its connections
+// behind an opaque RoundTripper is kept as it is, because replacing it would
+// silently drop whatever policy it implements. A nil transport resolves to
+// http.DefaultTransport, which is inspected like any other layer. The returned
+// cleanup func closes idle connections on every transport this call cloned,
+// never on the caller's borrowed transports.
 func CloneClientWithProxy(client *http.Client, proxyFunc func(*http.Request) (*url.URL, error)) (*http.Client, func()) {
 	noop := func() {}
 	if client == nil {
+		return nil, noop
+	}
+	var closers []func()
+	transport, ok := cloneRoundTripperWithProxy(client.Transport, proxyFunc, &closers)
+	if !ok {
 		return client, noop
 	}
-	tr := BaseHTTPTransport(client.Transport)
+	cloned := *client
+	cloned.Transport = transport
+	return &cloned, func() {
+		for _, closeIdle := range closers {
+			if closeIdle != nil {
+				closeIdle()
+			}
+		}
+	}
+}
+
+// cloneRoundTripperWithProxy rebuilds one layer of a transport stack so that the
+// connection setup underneath uses proxyFunc. It reports false when no such
+// setup is reachable and the original stack must be kept intact.
+func cloneRoundTripperWithProxy(rt http.RoundTripper, proxyFunc func(*http.Request) (*url.URL, error), closers *[]func()) (http.RoundTripper, bool) {
+	return cloneRoundTripperWithProxyDepth(rt, proxyFunc, closers, 0)
+}
+
+// cloneRoundTripperWithProxyDepth bounds the rebuild the way BaseHTTPTransport
+// bounds its unwrap: http.DefaultTransport may itself be a wrapper whose inner
+// transport is nil, and resolving that nil through the default again would
+// otherwise recurse without end.
+func cloneRoundTripperWithProxyDepth(rt http.RoundTripper, proxyFunc func(*http.Request) (*url.URL, error), closers *[]func(), depth int) (http.RoundTripper, bool) {
+	if depth > 16 {
+		return nil, false
+	}
+	if rt == nil {
+		// A nil transport means net/http would use http.DefaultTransport. That
+		// variable is replaceable and may hold a guarded or exotic RoundTripper
+		// whose policy must survive the clone, so resolve it and rebuild through
+		// the same layer-preserving logic instead of synthesizing a bare
+		// *http.Transport that would silently drop the guard.
+		if def := http.DefaultTransport; def != nil {
+			return cloneRoundTripperWithProxyDepth(def, proxyFunc, closers, depth+1)
+		}
+		return cloneHTTPTransportWithProxy(nil, proxyFunc, closers), true
+	}
+	switch layer := rt.(type) {
+	case *http.Transport:
+		return cloneHTTPTransportWithProxy(layer, proxyFunc, closers), true
+	case *retryingRoundTripper:
+		if layer == nil {
+			return cloneHTTPTransportWithProxy(nil, proxyFunc, closers), true
+		}
+		inner, ok := cloneRoundTripperWithProxyDepth(layer.Unwrap(), proxyFunc, closers, depth+1)
+		if !ok {
+			return nil, false
+		}
+		// Shallow-copy the layer so custom backoff and sleep hooks survive.
+		clone := *layer
+		clone.base = inner
+		return &clone, true
+	case *restrictedDialTransport:
+		if layer == nil {
+			return cloneHTTPTransportWithProxy(nil, proxyFunc, closers), true
+		}
+		// The proxied side must never re-run the caller's policy: a second,
+		// stateful or time-varying evaluation could disagree with the first and
+		// dial directly without the restricted dial guard. It reads exactly the
+		// proxy URL the guard already pinned into the request context.
+		proxied, ok := cloneRoundTripperWithProxyDepth(layer.proxied, selectedProxyFromContext, closers, depth+1)
+		if !ok {
+			return nil, false
+		}
+		// Keep the caller's guarded direct side: its dial guard is exactly what
+		// must survive the clone. Only the proxied side is rebuilt around the new
+		// proxy policy, and it stays owned by this clone.
+		guard := &restrictedDialTransport{
+			policy:        proxyFunc,
+			direct:        layer.direct,
+			proxied:       proxied,
+			altProto:      layer.altProto,
+			externalHTTP2: layer.externalHTTP2,
+		}
+		guard.closers = make([]func(), 2, max(2, len(layer.closers)))
+		if closer, ok := proxied.(interface{ CloseIdleConnections() }); ok {
+			guard.closers[1] = closer.CloseIdleConnections
+		}
+		// Hooks beyond the direct/proxied pair belong to neither rebuilt side.
+		if len(layer.closers) > 2 {
+			guard.closers = append(guard.closers, layer.closers[2:]...)
+		}
+		return guard, true
+	default:
+		// An opaque RoundTripper (a test double, a tracing wrapper, another
+		// package's guard) cannot be rebuilt without losing its behaviour, and
+		// flattening its Unwrap chain would discard that policy.
+		return nil, false
+	}
+}
+
+// WithDisabledCompression returns a shallow copy of client whose reachable
+// *http.Transport layers have DisableCompression set, preserving retry/backoff
+// wrappers and restricted-dial guards (both direct and proxied halves, plus
+// the configured proxy policy) without flattening opaque RoundTrippers. It
+// reports whether a new transport clone was created so the caller can close
+// its idle connections when done.
+func WithDisabledCompression(client *http.Client) (*http.Client, bool) {
+	if client == nil {
+		return nil, false
+	}
+	rt, changed := disableCompressionRoundTripperDepth(client.Transport, 0)
+	if !changed {
+		return client, false
+	}
+	cp := *client
+	cp.Transport = rt
+	return &cp, true
+}
+
+func disableCompressionRoundTripperDepth(rt http.RoundTripper, depth int) (http.RoundTripper, bool) {
+	if depth > 16 {
+		return rt, false
+	}
+	if rt == nil {
+		if def := http.DefaultTransport; def != nil {
+			return disableCompressionRoundTripperDepth(def, depth+1)
+		}
+		return rt, false
+	}
+	switch layer := rt.(type) {
+	case *http.Transport:
+		if clone, changed := DisableTransportCompression(layer); changed {
+			return clone, true
+		}
+		return rt, false
+	case *retryingRoundTripper:
+		if layer == nil {
+			return rt, false
+		}
+		inner, changed := disableCompressionRoundTripperDepth(layer.Unwrap(), depth+1)
+		if !changed {
+			return rt, false
+		}
+		clone := *layer
+		clone.base = inner
+		return &clone, true
+	case *restrictedDialTransport:
+		if layer == nil {
+			return rt, false
+		}
+		direct, directChanged := disableCompressionRoundTripperDepth(layer.direct, depth+1)
+		proxied, proxiedChanged := disableCompressionRoundTripperDepth(layer.proxied, depth+1)
+		if !directChanged && !proxiedChanged {
+			return rt, false
+		}
+		guard := &restrictedDialTransport{
+			policy:        layer.policy,
+			direct:        direct,
+			proxied:       proxied,
+			altProto:      layer.altProto,
+			externalHTTP2: layer.externalHTTP2,
+		}
+		// Register CloseIdleConnections only for sides cloned by this call so
+		// tearing down the clone never closes idle connections owned by the caller.
+		guard.closers = make([]func(), 2)
+		if directChanged {
+			if closer, ok := direct.(interface{ CloseIdleConnections() }); ok {
+				guard.closers[0] = closer.CloseIdleConnections
+			}
+		}
+		if proxiedChanged {
+			if closer, ok := proxied.(interface{ CloseIdleConnections() }); ok {
+				guard.closers[1] = closer.CloseIdleConnections
+			}
+		}
+		return guard, true
+	default:
+		return rt, false
+	}
+}
+
+// ExternalHTTP2Config is the method set net/http's unexported
+// http2ExternalTransportConfig requires from the handler registered through
+// RegisterProtocol("http/2", handler). Every method is exported, so a wrapper
+// declared in this package satisfies the net/http interface structurally.
+//
+// net/http consults this configuration in two places: alternateRoundTripper
+// dispatches its RoundTrip for https requests when ExternalRoundTrip reports a
+// caller-provided ConnPool, and the bundled HTTP/2 machinery reads the
+// remaining settings (DisableCompression, MaxHeaderListSize, HTTP2Config, ...)
+// through the same value.
+type ExternalHTTP2Config interface {
+	HTTP2Config() http.HTTP2Config
+	DisableCompression() bool
+	MaxHeaderListSize() int64
+	IdleConnTimeout() time.Duration
+	ConnFromContext(context.Context) net.Conn
+	DialFromContext(ctx context.Context, network, addr string) (net.Conn, error)
+	ExternalRoundTrip() bool
+	RoundTrip(*http.Request) (*http.Response, error)
+	Registered(*http.Transport)
+}
+
+// clonedHTTP2ExternalConfig replays a golang.org/x/net/http2 configuration onto
+// a cloned transport. net/http's registerProtocol calls Registered(*Transport)
+// to report the registration, and the x/net/http2 handler stores that transport
+// in its lazyt1 field, so replaying the original handler would rebind the
+// caller's *http2.Transport to the clone and race with concurrent cloning. The
+// wrapper forwards every configuration query (DisableCompression,
+// MaxHeaderListSize, IdleConnTimeout, HTTP2Config, ...) to the caller's handler
+// and swallows Registered, keeping lazyt1 bound to the original transport.
+type clonedHTTP2ExternalConfig struct {
+	ExternalHTTP2Config
+}
+
+func (clonedHTTP2ExternalConfig) Registered(*http.Transport) {}
+
+// guardedHTTP2ExternalConfig is replayed onto a dial guard's guarded half. The
+// guard dispatches the external RoundTrip itself in net/http's order, so the
+// half reports ExternalRoundTrip false: a configuration that answered
+// http.ErrSkipAltProtocol at the guard must not be invoked a second time by the
+// transport underneath, and the fallback proceeds exactly as net/http's own
+// post-skip path does. Every other configuration query still reaches the
+// caller's transport through the embedded wrapper.
+type guardedHTTP2ExternalConfig struct {
+	clonedHTTP2ExternalConfig
+}
+
+func (guardedHTTP2ExternalConfig) ExternalRoundTrip() bool { return false }
+
+// CloneHTTPTransport returns a copy of tr carrying the same exported settings
+// as Transport.Clone, plus every caller-installed URL-scheme protocol handler
+// from Transport.RegisterProtocol. Transport.Clone deliberately ignores the
+// unexported altProto map, so a plain Clone silently turns a transport that
+// routes a scheme through a user handler into one that always dials the network
+// for it. Copying the handlers keeps guard, compression and timeout rewrites
+// from changing which RoundTripper answers a request.
+//
+// net/http's internal HTTP/2 hooks are rebuilt rather than copied verbatim:
+// an external "http/2" configuration from golang.org/x/net/http2's
+// ConfigureTransports is replayed through clonedHTTP2ExternalConfig so the
+// clone inherits the caller's *http2.Transport settings without rebinding it,
+// and the bundled stub net/http stores in TLSNextProto as its HTTP/2
+// enablement signal is dropped when Transport.Clone copied it, so the clone
+// initializes its own bundled HTTP/2 state instead of failing with
+// "unexpected use of stub RoundTripper".
+// A nil transport returns nil.
+func CloneHTTPTransport(tr *http.Transport) *http.Transport {
+	return cloneHTTPTransport(tr, true)
+}
+
+// CloneHTTPTransportWithoutCallerProtocols returns a copy of tr carrying the
+// same settings as CloneHTTPTransport but omitting the URL-scheme handlers
+// installed with Transport.RegisterProtocol. Dial guards dispatch those
+// handlers themselves, in net/http's order, and build their underlying
+// transports with this function so a handler that returns
+// http.ErrSkipAltProtocol is invoked exactly once per request: once by the
+// guard, never again by net/http inside the transport.
+// A nil transport returns nil.
+func CloneHTTPTransportWithoutCallerProtocols(tr *http.Transport) *http.Transport {
+	return cloneHTTPTransport(tr, false)
+}
+
+func cloneHTTPTransport(tr *http.Transport, callerProtocols bool) *http.Transport {
 	if tr == nil {
-		return client, noop
+		return nil
 	}
 	clone := tr.Clone()
-	clone.Proxy = proxyFunc
-	cloned := *client
-	if _, retrying := client.Transport.(*retryingRoundTripper); retrying {
-		// Keep the AFRetrier policy on the cloned connection setup, so a
-		// snapshotted proxy route still retries transient failures.
-		cloned.Transport = &retryingRoundTripper{base: clone}
-	} else {
-		cloned.Transport = clone
+	// Transport.Clone runs the original transport's lazy HTTP/2 initialization,
+	// which initializes an implicitly HTTP/2-enabled transport's TLSClientConfig
+	// (NextProtos ["h2", "http/1.1"]) and copies that now-non-nil config onto
+	// the clone. The clone itself has Protocols == nil and ForceAttemptHTTP2 ==
+	// false, so its own protocols() would treat the copied TLSClientConfig as
+	// caller-supplied and disable HTTP/2 while TLS still negotiates h2, sending
+	// HTTP/1.1 over an h2 connection. Restore the enablement the original
+	// transport genuinely configured; transports whose HTTP/2 was disabled by a
+	// caller TLSClientConfig, Protocols set, or a custom TLSNextProto["h2"]
+	// entry never configured the bundled implementation and stay untouched.
+	if bundledHTTP2Configured(tr) && clone.Protocols == nil && !clone.ForceAttemptHTTP2 {
+		clone.ForceAttemptHTTP2 = true
 	}
-	return &cloned, clone.CloseIdleConnections
+	handlers := registeredProtocolHandlers(tr)
+	replayExternalHTTP2Registration(clone, handlers, !callerProtocols)
+	if callerProtocols {
+		for scheme, handler := range handlers {
+			if isInternalHTTP2ProtocolHandler(scheme, handler) {
+				continue
+			}
+			clone.RegisterProtocol(scheme, handler)
+		}
+	}
+	dropBundledHTTP2TLSNextProtoStub(tr, clone)
+	return clone
+}
+
+// replayExternalHTTP2Registration re-registers the external HTTP/2
+// configuration found in handlers onto clone through the read-only wrapper.
+// An unknown handler layout is skipped: RegisterProtocol would panic on a
+// value that does not implement net/http's interface.
+//
+// dispatchByCaller is true for a dial guard's guarded half: the guard already
+// dispatched the external RoundTrip itself, so the replayed configuration
+// reports ExternalRoundTrip false and a skipping handler involved a second time
+// by the half can never happen. A wrapper replayed from an earlier guarded half
+// keeps its suppression when the half is cloned again.
+func replayExternalHTTP2Registration(clone *http.Transport, handlers map[string]http.RoundTripper, dispatchByCaller bool) {
+	handler := handlers["http/2"]
+	if handler == nil {
+		return
+	}
+	switch wrapper := handler.(type) {
+	case guardedHTTP2ExternalConfig:
+		clone.RegisterProtocol("http/2", wrapper)
+		return
+	case clonedHTTP2ExternalConfig:
+		if dispatchByCaller {
+			clone.RegisterProtocol("http/2", guardedHTTP2ExternalConfig{clonedHTTP2ExternalConfig: wrapper})
+			return
+		}
+		clone.RegisterProtocol("http/2", wrapper)
+		return
+	}
+	if cfg, ok := handler.(ExternalHTTP2Config); ok {
+		wrapper := clonedHTTP2ExternalConfig{ExternalHTTP2Config: cfg}
+		if dispatchByCaller {
+			clone.RegisterProtocol("http/2", guardedHTTP2ExternalConfig{clonedHTTP2ExternalConfig: wrapper})
+			return
+		}
+		clone.RegisterProtocol("http/2", wrapper)
+	}
+}
+
+// dropBundledHTTP2TLSNextProtoStub removes net/http's bundled HTTP/2
+// enablement stub from a clone that Transport.Clone copied it onto.
+//
+// Transport.Clone runs the original transport's lazy HTTP/2 initialization and
+// then copies TLSNextProto whenever the caller had supplied a non-nil map.
+// configureHTTP2 stores a stub function under "h2" purely as the historical
+// enablement signal; a transport with its own h2Transport handles HTTP/2
+// before the TLSNextProto lookup ever happens. The clone does not inherit
+// h2Transport, so a copied stub makes its own lazy initialization return early
+// and real HTTP/2 connections then fail with "unexpected use of stub
+// RoundTripper". Removing the key lets the clone configure its own HTTP/2 state
+// from the copied Protocols and HTTP2 settings. Every other entry (including a
+// caller-supplied "h2" handler) is left untouched: a caller handler makes
+// onceSetNextProtoDefaults return before configureHTTP2, so the bundle never
+// installs a stub in that case and the clone keeps using the caller's handler.
+func dropBundledHTTP2TLSNextProtoStub(tr, clone *http.Transport) {
+	if tr == nil || clone == nil || clone.TLSNextProto == nil {
+		return
+	}
+	stub, ok := clone.TLSNextProto["h2"]
+	if !ok || !isBundledHTTP2TLSNextProtoStub(stub) {
+		return
+	}
+	if !bundledHTTP2Configured(tr) {
+		return
+	}
+	delete(clone.TLSNextProto, "h2")
+}
+
+// isBundledHTTP2TLSNextProtoStub reports whether fn is the anonymous function
+// net/http's (*Transport).configureHTTP2 stores under TLSNextProto["h2"].
+func isBundledHTTP2TLSNextProtoStub(fn func(string, *tls.Conn) http.RoundTripper) bool {
+	if fn == nil {
+		return false
+	}
+	f := runtime.FuncForPC(reflect.ValueOf(fn).Pointer())
+	if f == nil {
+		return false
+	}
+	return strings.HasPrefix(f.Name(), "net/http.(*Transport).configureHTTP2.func")
+}
+
+// bundledHTTP2Configured reports whether net/http's bundled HTTP/2
+// implementation initialized tr. configureHTTP2 installs the bundled "https"
+// handler; a caller's own "https" registration can make that install fail
+// after the bundled transport was created, so the h2Transport field is also
+// consulted when this Go version still carries it. A future net/http that
+// renames the field degrades to the handler check, which only skips removing
+// the stub and never deletes a caller's handler.
+func bundledHTTP2Configured(tr *http.Transport) bool {
+	if tr == nil {
+		return false
+	}
+	if isInternalHTTP2ProtocolHandler("https", registeredProtocolHandlers(tr)["https"]) {
+		return true
+	}
+	field := reflect.ValueOf(tr).Elem().FieldByName("h2Transport")
+	return field.IsValid() && field.Kind() == reflect.Pointer && !field.IsNil()
+}
+
+// registeredProtocolHandlers returns the immutable map net/http publishes in
+// Transport's unexported altProto atomic.Value, or nil when the field is not
+// recognized. Loading the atomic.Value through its own Load method (instead of
+// reflecting on the payload inside it) synchronizes with net/http's lazy
+// HTTP/2 initialization and with concurrent RegisterProtocol calls: the
+// published map is copy-on-write and never mutated after Store, so iterating it
+// is race-free. A future net/http that changes the field's layout is reported
+// as having no registered protocols, which degrades callers to plain
+// Transport.Clone behavior.
+func registeredProtocolHandlers(tr *http.Transport) map[string]http.RoundTripper {
+	if tr == nil {
+		return nil
+	}
+	field := reflect.ValueOf(tr).Elem().FieldByName("altProto")
+	if !field.IsValid() || !field.CanAddr() || field.Type() != reflect.TypeOf(atomic.Value{}) {
+		return nil
+	}
+	handlers, _ := (*atomic.Value)(unsafe.Pointer(field.UnsafeAddr())).Load().(map[string]http.RoundTripper)
+	return handlers
+}
+
+// isInternalHTTP2ProtocolHandler reports whether scheme/handler is an HTTP/2
+// hook installed into net/http's altProto map rather than a caller-registered
+// URL scheme handler:
+//   - "https" with net/http's bundled http2RoundTripper /
+//     http2noDialH2RoundTripper, installed lazily on first use.
+//   - "http/2" (Go 1.27+), registered by golang.org/x/net/http2's
+//     ConfigureTransports. CloneHTTPTransport replays it through
+//     clonedHTTP2ExternalConfig, which keeps the caller's *http2.Transport
+//     settings without invoking Registered and rebinding lazyt1 to the clone.
+//
+// The bundled "https" handler is not copied: Transport.Clone preserves
+// Protocols and HTTP2 settings, so each clone initializes its own bundled HTTP/2
+// state instead of sharing the original's.
+func isInternalHTTP2ProtocolHandler(scheme string, handler http.RoundTripper) bool {
+	if handler == nil {
+		return false
+	}
+	if scheme == "http/2" {
+		return true
+	}
+	if scheme != "https" {
+		return false
+	}
+	t := reflect.TypeOf(handler)
+	if t.PkgPath() != "net/http" {
+		return false
+	}
+	switch t.Name() {
+	case "http2RoundTripper", "http2noDialH2RoundTripper":
+		return true
+	}
+	return false
+}
+
+// TransportHasRegisteredProtocols reports whether tr carries a caller-installed
+// URL-scheme protocol handler from Transport.RegisterProtocol. Internal HTTP/2
+// hooks (net/http's bundled "https" handler and Go 1.27+'s external "http/2"
+// configuration hook) are not counted: they are infrastructure, not caller URL
+// schemes. The map is inspected through its atomic.Value, never mutated.
+func TransportHasRegisteredProtocols(tr *http.Transport) bool {
+	for scheme, handler := range registeredProtocolHandlers(tr) {
+		if !isInternalHTTP2ProtocolHandler(scheme, handler) {
+			return true
+		}
+	}
+	return false
+}
+
+// CallerRegisteredProtocols returns a copy of the URL-scheme handlers installed
+// with Transport.RegisterProtocol, excluding net/http's internal HTTP/2 hooks
+// (the external "http/2" configuration and the bundled "https" handler). It
+// returns nil when the transport carries none. Dial guards call this so they
+// can dispatch a caller handler themselves, in net/http's order, before
+// evaluating a proxy policy; the same handlers are left off the transports
+// underneath through CloneHTTPTransportWithoutCallerProtocols so none is
+// invoked twice.
+func CallerRegisteredProtocols(tr *http.Transport) map[string]http.RoundTripper {
+	var protocols map[string]http.RoundTripper
+	for scheme, handler := range registeredProtocolHandlers(tr) {
+		if isInternalHTTP2ProtocolHandler(scheme, handler) {
+			continue
+		}
+		if protocols == nil {
+			protocols = make(map[string]http.RoundTripper)
+		}
+		protocols[scheme] = handler
+	}
+	return protocols
+}
+
+// CallerExternalHTTP2Config returns the external HTTP/2 configuration a caller
+// installed through RegisterProtocol("http/2", handler) — the Go 1.27+
+// golang.org/x/net/http2 ConfigureTransports hook — or nil when tr carries
+// none. Dial guards capture it next to the URL-scheme handlers because
+// net/http's alternateRoundTripper consults it, before altProto and before
+// Transport.Proxy, whenever ExternalRoundTrip reports a caller-provided
+// ClientConnPool.
+func CallerExternalHTTP2Config(tr *http.Transport) ExternalHTTP2Config {
+	cfg, _ := registeredProtocolHandlers(tr)["http/2"].(ExternalHTTP2Config)
+	return cfg
+}
+
+// CallerProtocolRoundTripper returns the caller-configured handler that
+// net/http's Transport would dispatch for req before consulting
+// Transport.Proxy, or nil when the transport itself must serve the request.
+// The lookup mirrors net/http's alternateRoundTripper exactly: a request that
+// requires HTTP/1 (a WebSocket upgrade) skips every https dispatch, an
+// external HTTP/2 configuration with a caller-provided ClientConnPool takes
+// precedence over the registered URL schemes, and altProto is keyed by URL
+// scheme as given (url.Parse lowercases schemes and RegisterProtocol stores its
+// argument verbatim).
+func CallerProtocolRoundTripper(altProto map[string]http.RoundTripper, external ExternalHTTP2Config, req *http.Request) http.RoundTripper {
+	if req == nil || req.URL == nil {
+		return nil
+	}
+	if req.URL.Scheme == "https" && requestRequiresHTTP1(req) {
+		return nil
+	}
+	if req.URL.Scheme == "https" && external != nil && external.ExternalRoundTrip() {
+		return external
+	}
+	if len(altProto) == 0 {
+		return nil
+	}
+	return altProto[req.URL.Scheme]
+}
+
+// requestRequiresHTTP1 mirrors net/http's unexported (*Request).requiresHTTP1.
+func requestRequiresHTTP1(req *http.Request) bool {
+	return headerHasToken(req.Header.Get("Connection"), "upgrade") &&
+		asciiEqualFold(req.Header.Get("Upgrade"), "websocket")
+}
+
+// isTokenBoundary mirrors net/http's unexported isTokenBoundary.
+func isTokenBoundary(b byte) bool {
+	return b == ' ' || b == ',' || b == '\t'
+}
+
+// asciiEqualFold mirrors net/http/internal/ascii.EqualFold.
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// headerHasToken mirrors net/http's unexported hasToken: it reports whether
+// lowercase token appears in v, ASCII case-insensitively, bounded by space,
+// tab, or comma.
+func headerHasToken(v, token string) bool {
+	if len(token) > len(v) || token == "" {
+		return false
+	}
+	if v == token {
+		return true
+	}
+	for sp := 0; sp <= len(v)-len(token); sp++ {
+		if b := v[sp]; b != token[0] && b|0x20 != token[0] {
+			continue
+		}
+		if sp > 0 && !isTokenBoundary(v[sp-1]) {
+			continue
+		}
+		if endPos := sp + len(token); endPos != len(v) && !isTokenBoundary(v[endPos]) {
+			continue
+		}
+		if asciiEqualFold(v[sp:sp+len(token)], token) {
+			return true
+		}
+	}
+	return false
+}
+
+// readTrackingBody mirrors net/http's unexported readTrackingBody: it records
+// whether the dispatched handler read or closed the caller's body so a fallback
+// after http.ErrSkipAltProtocol can tell an untouched body from a spent one and
+// rewind only the latter. didRead is not atomic because only the RoundTrip
+// goroutine touches it; Close may run from another goroutine, matching
+// net/http.
+type readTrackingBody struct {
+	io.ReadCloser
+	didRead  bool
+	didClose atomic.Bool
+}
+
+func (r *readTrackingBody) Read(data []byte) (int, error) {
+	r.didRead = true
+	return r.ReadCloser.Read(data)
+}
+
+func (r *readTrackingBody) Close() error {
+	if !r.didClose.CompareAndSwap(false, true) {
+		return nil
+	}
+	return r.ReadCloser.Close()
+}
+
+// ErrCallerProtocolBodySpent is returned when a caller-registered protocol
+// handler consumed the request body before returning http.ErrSkipAltProtocol
+// and the request has no GetBody function that can produce a fresh copy.
+// Forwarding the spent body would silently send an empty request, so the
+// dispatch fails instead.
+var ErrCallerProtocolBodySpent = errors.New("http: RoundTripper implementation returned ErrSkipAltProtocol after reading Request.Body")
+
+// ValidateRequestForAltProtocol mirrors the request checks net/http's
+// Transport.roundTrip performs before it dispatches an alternate RoundTripper:
+// a URL and header map are required, and for http/https URLs the outgoing
+// headers and trailers must carry valid field names and values. Like net/http,
+// a failed check closes the request body.
+func ValidateRequestForAltProtocol(req *http.Request) error {
+	if req == nil {
+		return errors.New("http: nil Request")
+	}
+	if req.URL == nil {
+		closeRequestBody(req)
+		return errors.New("http: nil Request.URL")
+	}
+	if req.Header == nil {
+		closeRequestBody(req)
+		return errors.New("http: nil Request.Header")
+	}
+	switch req.URL.Scheme {
+	case "http", "https":
+		if field := invalidHeaderField(req.Header); field != "" {
+			closeRequestBody(req)
+			return fmt.Errorf("net/http: invalid header %s", field)
+		}
+		if field := invalidHeaderField(req.Trailer); field != "" {
+			closeRequestBody(req)
+			return fmt.Errorf("net/http: invalid trailer %s", field)
+		}
+	}
+	return nil
+}
+
+// invalidHeaderField mirrors net/http's validateHeaders: it describes the first
+// invalid field name or value, or returns "" when every entry is valid. Values
+// are never included in the description because they may be sensitive.
+func invalidHeaderField(hdrs http.Header) string {
+	for k, vv := range hdrs {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Sprintf("field name %q", k)
+		}
+		for _, v := range vv {
+			if !httpguts.ValidHeaderFieldValue(v) {
+				return fmt.Sprintf("field value for %q", k)
+			}
+		}
+	}
+	return ""
+}
+
+// closeRequestBody mirrors net/http's (*Request).closeBody.
+func closeRequestBody(req *http.Request) {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+}
+
+// DispatchCallerProtocol invokes altRT the way net/http's Transport.roundTrip
+// invokes an alternate RoundTripper: after the request validation net/http
+// performs, with the body wrapped so a consumed body can be rewound, and with
+// http.ErrSkipAltProtocol rewinding the body for the fallback transport.
+//
+// The returned nextReq is the request the fallback path must send; the caller's
+// req is never modified, because http.RoundTripper implementations must not
+// modify their request. skipped reports that altRT returned
+// http.ErrSkipAltProtocol and nextReq should continue through the normal
+// proxy/direct route. When the handler consumed the body and the request has no
+// GetBody function, the spent body is not forwarded:
+// ErrCallerProtocolBodySpent is returned instead.
+func DispatchCallerProtocol(req *http.Request, altRT http.RoundTripper) (resp *http.Response, nextReq *http.Request, skipped bool, err error) {
+	if altRT == nil {
+		return nil, req, false, nil
+	}
+	if err := ValidateRequestForAltProtocol(req); err != nil {
+		return nil, nil, false, err
+	}
+	altReq := req
+	var tracking *readTrackingBody
+	if req.Body != nil && req.Body != http.NoBody {
+		cloned := *req
+		tracking = &readTrackingBody{ReadCloser: req.Body}
+		cloned.Body = tracking
+		altReq = &cloned
+	}
+	resp, err = altRT.RoundTrip(altReq)
+	if err != http.ErrSkipAltProtocol {
+		return resp, nil, false, err
+	}
+	if tracking == nil {
+		return nil, req, true, nil
+	}
+	if !tracking.didRead && !tracking.didClose.Load() {
+		// Keep altReq (which carries tracking) on the fallback path so if the
+		// skipping handler closes altReq.Body asynchronously while fallback
+		// also closes it (e.g., on a proxy-policy error), both go through
+		// tracking.Close()'s atomic CompareAndSwap and the underlying Close
+		// still runs at most once.
+		return nil, altReq, true, nil
+	}
+	// The handler is done with the original body; close through the tracking
+	// wrapper's atomic CompareAndSwap so an asynchronous Close inside the
+	// handler can never double-close the underlying ReadCloser.
+	_ = tracking.Close()
+	if req.GetBody == nil {
+		return nil, nil, false, ErrCallerProtocolBodySpent
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	rewound := *req
+	rewound.Body = &readTrackingBody{ReadCloser: body}
+	return nil, &rewound, true, nil
+}
+
+// DisableTransportCompression returns a clone of tr with DisableCompression set
+// and reports whether a clone was made. A nil transport or one that already
+// disables compression is returned unchanged. Protocol handlers registered
+// through Transport.RegisterProtocol are carried onto the clone by
+// CloneHTTPTransport, so a handler that answers a request keeps answering it,
+// and one that returns http.ErrSkipAltProtocol falls through to a cloned
+// transport that sends no Accept-Encoding of its own.
+func DisableTransportCompression(tr *http.Transport) (*http.Transport, bool) {
+	if tr == nil || tr.DisableCompression {
+		return tr, false
+	}
+	clone := CloneHTTPTransport(tr)
+	clone.DisableCompression = true
+	return clone, true
+}
+
+// TransportCloneOptions configures CloneClientTransport. The zero value still
+// rebuilds the stack (cloning every reachable transport) without changing any
+// policy.
+type TransportCloneOptions struct {
+	// DisableSystemProxy clears the forward-proxy policy of every rebuilt
+	// transport. A restrictedDialTransport keeps its guarded direct route and
+	// loses only its forward-proxy decision.
+	DisableSystemProxy bool
+	// DefaultProxy is installed as the proxy policy of transports resolved
+	// from a nil client transport (http.DefaultTransport). It is never applied
+	// to a caller-supplied transport, whose own policy stays in force unless
+	// DisableSystemProxy clears it.
+	DefaultProxy func(*http.Request) (*url.URL, error)
+	// DisableCompression sets DisableCompression on every rebuilt transport so
+	// net/http never injects its own Accept-Encoding: gzip.
+	DisableCompression bool
+	// Transform is called with every rebuilt *http.Transport after the option
+	// fields above are applied and before the transport is placed back into
+	// the stack. Use it for per-transport settings such as startup timeouts.
+	Transform func(*http.Transport)
+	// WrapBase replaces each rebuilt *http.Transport with the RoundTripper the
+	// function returns; a nil return keeps the rebuilt transport. Protocol
+	// handlers registered through Transport.RegisterProtocol are carried onto
+	// the rebuilt transport by CloneHTTPTransport, so a registered "http" or
+	// "https" handler keeps owning its scheme while the rest of the stack is
+	// rebuilt underneath it.
+	WrapBase func(*http.Transport) http.RoundTripper
+}
+
+// CloneClientTransport returns a shallow copy of client whose reachable
+// transport stack is rebuilt layer by layer. A *retryingRoundTripper keeps its
+// backoff and sleep hooks around the rebuilt base, and a
+// *restrictedDialTransport keeps both its guarded direct side and its proxied
+// side (rebuilt too) plus its proxy policy, so a guarded or retrying client is
+// never flattened into an unguarded bare transport. A nil transport resolves
+// through http.DefaultTransport and is treated like any other layer. Protocol
+// handlers registered through Transport.RegisterProtocol are carried onto every
+// rebuilt transport, so rebuilding a stack with a registered "http"/"https"
+// (or unrelated) handler neither drops the handler nor disables the rebuilt
+// stack's dial guard. An opaque RoundTripper is kept untouched rather than
+// losing behavior. The second result reports whether the stack was rebuilt;
+// when false the input client itself is returned.
+func CloneClientTransport(client *http.Client, opts TransportCloneOptions) (*http.Client, bool) {
+	if client == nil {
+		return nil, false
+	}
+	rt := client.Transport
+	fromDefault := false
+	if rt == nil {
+		rt = http.DefaultTransport
+		if rt == nil {
+			return client, false
+		}
+		fromDefault = true
+	}
+	rebuilt, changed := cloneTransportStack(rt, opts, fromDefault, 0)
+	if !changed {
+		return client, false
+	}
+	cloned := *client
+	cloned.Transport = rebuilt
+	return &cloned, true
+}
+
+// cloneTransportStack rebuilds one layer of a transport stack. fromDefault
+// marks the caller's transport as resolved from http.DefaultTransport, whose
+// proxy policy may be replaced by opts.DefaultProxy. depth bounds the rebuild
+// the way BaseHTTPTransport bounds its unwrap.
+func cloneTransportStack(rt http.RoundTripper, opts TransportCloneOptions, fromDefault bool, depth int) (http.RoundTripper, bool) {
+	if depth > 16 || rt == nil {
+		return rt, false
+	}
+	switch layer := rt.(type) {
+	case *http.Transport:
+		if layer == nil {
+			return rt, false
+		}
+		clone := CloneHTTPTransport(layer)
+		switch {
+		case opts.DisableSystemProxy:
+			clone.Proxy = nil
+		case fromDefault && opts.DefaultProxy != nil:
+			clone.Proxy = opts.DefaultProxy
+		}
+		if opts.DisableCompression {
+			clone.DisableCompression = true
+		}
+		if opts.Transform != nil {
+			opts.Transform(clone)
+		}
+		if opts.WrapBase != nil {
+			if wrapped := opts.WrapBase(clone); wrapped != nil {
+				return wrapped, true
+			}
+		}
+		return clone, true
+	case *retryingRoundTripper:
+		if layer == nil {
+			return rt, false
+		}
+		inner, changed := cloneTransportStack(layer.Unwrap(), opts, false, depth+1)
+		if !changed {
+			return rt, false
+		}
+		// Shallow-copy the layer so custom backoff and sleep hooks survive.
+		clone := *layer
+		clone.base = inner
+		return &clone, true
+	case *restrictedDialTransport:
+		if layer == nil {
+			return rt, false
+		}
+		direct, directChanged := cloneTransportStack(layer.direct, opts, false, depth+1)
+		proxied, proxiedChanged := cloneTransportStack(layer.proxied, opts, false, depth+1)
+		policy := layer.policy
+		policyChanged := false
+		if opts.DisableSystemProxy && policy != nil {
+			policy = nil
+			policyChanged = true
+		}
+		if !directChanged && !proxiedChanged && !policyChanged {
+			return rt, false
+		}
+		guard := &restrictedDialTransport{
+			policy:        policy,
+			direct:        direct,
+			proxied:       proxied,
+			altProto:      layer.altProto,
+			externalHTTP2: layer.externalHTTP2,
+		}
+		// Register CloseIdleConnections only for sides cloned by this call so
+		// tearing down the clone never closes connections owned by the caller.
+		guard.closers = make([]func(), 2)
+		if directChanged {
+			if closer, ok := direct.(interface{ CloseIdleConnections() }); ok {
+				guard.closers[0] = closer.CloseIdleConnections
+			}
+		}
+		if proxiedChanged {
+			if closer, ok := proxied.(interface{ CloseIdleConnections() }); ok {
+				guard.closers[1] = closer.CloseIdleConnections
+			}
+		}
+		return guard, true
+	default:
+		// An opaque RoundTripper cannot be rebuilt without losing whatever
+		// policy it implements, so the stack is kept as it is.
+		return rt, false
+	}
+}
+
+// cloneHTTPTransportWithProxy returns an independent transport whose Proxy is
+// proxyFunc and registers its idle-connection teardown with closers. A nil tr
+// stands for http.DefaultTransport.
+func cloneHTTPTransportWithProxy(tr *http.Transport, proxyFunc func(*http.Request) (*url.URL, error), closers *[]func()) *http.Transport {
+	var clone *http.Transport
+	if tr == nil {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok || base == nil {
+			base = &http.Transport{}
+		}
+		clone = CloneHTTPTransport(base)
+	} else {
+		clone = CloneHTTPTransport(tr)
+	}
+	clone.Proxy = proxyFunc
+	*closers = append(*closers, clone.CloseIdleConnections)
+	return clone
 }
 
 // maxPooledHTTPTransports bounds the transport cache so arbitrary user proxy strings cannot
@@ -476,7 +1384,7 @@ func newBaseHTTPTransport() *http.Transport {
 	if !ok || base == nil {
 		return &http.Transport{MaxIdleConnsPerHost: pooledHTTPMaxIdleConnsPerHost}
 	}
-	tr := base.Clone()
+	tr := CloneHTTPTransport(base)
 	tr.MaxIdleConnsPerHost = pooledHTTPMaxIdleConnsPerHost
 	return tr
 }

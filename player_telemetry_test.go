@@ -640,6 +640,101 @@ func TestNativeLiveStallDetectorTracksPositionOrBytesProgress(t *testing.T) {
 	})
 }
 
+// TestNativeLiveStallDetectorBufferingRequiresPositionProgress verifies that
+// HLS playlist-poll byte increments during "buffering" neither clear an active
+// stall nor delay a pending one: while the backend reports buffering, only
+// forward position movement counts as progress.
+func TestNativeLiveStallDetectorBufferingRequiresPositionProgress(t *testing.T) {
+	t.Run("buffering playlist bytes do not clear active stall or re-fire edge", func(t *testing.T) {
+		base := time.Now()
+		var d nativeLiveStallDetector
+
+		d.Observe(base, 1, "playing", 42, 1000)
+		d.Observe(base.Add(10*time.Second), 1, "buffering", 42, 1000)
+		if !d.Observe(base.Add(12*time.Second+500*time.Millisecond), 1, "buffering", 42, 1000) {
+			t.Fatal("stall not reported after a frozen playing+buffering stretch")
+		}
+		if !d.Stalled() {
+			t.Fatal("Stalled() = false after the stall edge")
+		}
+		// A playlist poll bumps bytes while still buffering: the episode must
+		// stay active and the edge must not report again.
+		if d.Observe(base.Add(13*time.Second), 1, "buffering", 42, 1400) {
+			t.Fatal("playlist byte progress during buffering re-fired the stall edge")
+		}
+		if !d.Stalled() {
+			t.Fatal("playlist byte progress during buffering cleared the active stall")
+		}
+		if d.Observe(base.Add(23*time.Second), 1, "buffering", 42, 5000) {
+			t.Fatal("repeated playlist byte progress re-fired the stall edge")
+		}
+		if !d.Stalled() {
+			t.Fatal("repeated playlist byte progress cleared the active stall")
+		}
+	})
+
+	t.Run("buffering playlist bytes do not delay pending stall", func(t *testing.T) {
+		base := time.Now()
+		var d nativeLiveStallDetector
+
+		d.Observe(base, 1, "playing", 42, 1000)
+		d.Observe(base.Add(10*time.Second), 1, "buffering", 42, 1000)
+		// The poll at +11s must not restart the countdown that began at +0s.
+		if d.Observe(base.Add(11*time.Second), 1, "buffering", 42, 1400) {
+			t.Fatal("playlist byte progress during buffering reported a stall too early")
+		}
+		if d.Stalled() {
+			t.Fatal("Stalled() = true before the timeout")
+		}
+		if !d.Observe(base.Add(12*time.Second+500*time.Millisecond), 1, "buffering", 42, 1800) {
+			t.Fatal("playlist byte progress during buffering delayed the pending stall")
+		}
+		if !d.Stalled() {
+			t.Fatal("Stalled() = false after the pending stall fired")
+		}
+	})
+
+	t.Run("position progress during buffering clears the stall", func(t *testing.T) {
+		base := time.Now()
+		var d nativeLiveStallDetector
+
+		d.Observe(base, 1, "buffering", 42, 1000)
+		if !d.Observe(base.Add(nativeLiveStallTimeout+time.Second), 1, "buffering", 42, 1000) {
+			t.Fatal("a buffer stuck without progress was not reported")
+		}
+		recoveredAt := base.Add(nativeLiveStallTimeout + 2*time.Second)
+		if d.Observe(recoveredAt, 1, "buffering", 43, 1400) {
+			t.Fatal("position progress during buffering reported a stall")
+		}
+		if d.Stalled() {
+			t.Fatal("Stalled() = true after position progress during buffering")
+		}
+		// Recovery starts a fresh window: no edge at exactly the timeout.
+		if d.Observe(recoveredAt.Add(nativeLiveStallTimeout), 1, "buffering", 43, 1400) {
+			t.Fatal("stall reported at exactly the timeout after buffering recovery")
+		}
+		if !d.Observe(recoveredAt.Add(nativeLiveStallTimeout+time.Second), 1, "buffering", 43, 1400) {
+			t.Fatal("stall not reported after a fresh full timeout post-recovery")
+		}
+	})
+
+	t.Run("playing byte progress after buffering still clears", func(t *testing.T) {
+		base := time.Now()
+		var d nativeLiveStallDetector
+
+		d.Observe(base, 1, "buffering", 42, 1000)
+		if !d.Observe(base.Add(nativeLiveStallTimeout+time.Second), 1, "buffering", 42, 1000) {
+			t.Fatal("a buffer stuck without progress was not reported")
+		}
+		if d.Observe(base.Add(nativeLiveStallTimeout+2*time.Second), 1, "playing", 42, 1500) {
+			t.Fatal("byte progress in playing after buffering reported a stall")
+		}
+		if d.Stalled() {
+			t.Fatal("Stalled() = true after byte progress resumed in playing")
+		}
+	})
+}
+
 // TestNativeLiveStallDetectorStateGating verifies only playing/buffering states
 // can stall, and pausing re-arms the countdown.
 func TestNativeLiveStallDetectorStateGating(t *testing.T) {

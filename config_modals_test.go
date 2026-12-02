@@ -1,0 +1,1259 @@
+package main
+
+import (
+	"strings"
+	"testing"
+
+	"binggantv/internal/model"
+	"binggantv/internal/store"
+)
+
+const (
+	legacyFusionVideo    = "https://old.example/v.m3u8"
+	legacyFusionAudio    = "https://old.example/a.m3u8"
+	legacyFusionNewVideo = "https://new.example/v.m3u8"
+	legacyFusionOther    = "https://other.example/v.m3u8"
+)
+
+func mustStoredConfig(t *testing.T, st *store.Store, id string) *model.Config {
+	t.Helper()
+	cfg, err := st.GetConfig(id)
+	if err != nil {
+		t.Fatalf("read config %q: %v", id, err)
+	}
+	return cfg
+}
+
+// newLegacyFusionConfig persists a fusion channel that predates KeyFusionVideo: its video
+// stream lives only in KeyURL while KeyIsFusion and KeyFusionAudio are already set.
+func newLegacyFusionConfig(t *testing.T, a *app) (cfg *model.Config, ch model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-legacy-fusion", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{
+			model.KeyName:        "Legacy Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyIsFusion:    "1",
+			model.KeyFusionAudio: legacyFusionAudio,
+		}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save legacy fusion config: %v", err)
+	}
+	cfg = a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("legacy fusion config missing after save: %+v", cfg)
+	}
+	ch = cfg.Channels[0]
+	if got := ch[model.KeyFusionVideo]; got != "" {
+		t.Fatalf("fixture must start without KeyFusionVideo, got %q", got)
+	}
+	return cfg, ch
+}
+
+func channelByEntryID(t *testing.T, cfg *model.Config, entryID string) model.Channel {
+	t.Helper()
+	for _, ch := range cfg.Channels {
+		if ch.EntryID() == entryID {
+			return ch
+		}
+	}
+	t.Fatalf("channel %q missing from config %q", entryID, cfg.ID)
+	return nil
+}
+
+// legacyFusionSnapshot mirrors what saveEditedChannelAsync captures for openEditChannelModal:
+// the modal pre-fills an empty fusion video with the channel URL.
+func legacyFusionSnapshot(cfg *model.Config, ch model.Channel) channelEditSnapshot {
+	return editChannelSnapshotFor(cfg, ch)
+}
+
+// editChannelSnapshotFor reproduces the snapshot saveEditedChannelAsync captures for the
+// values openEditChannelModal loaded into the form.
+func editChannelSnapshotFor(cfg *model.Config, ch model.Channel) channelEditSnapshot {
+	fusion := channelEditFusionActive(ch)
+	fusionVideo := ch[model.KeyFusionVideo]
+	if fusion && strings.TrimSpace(fusionVideo) == "" {
+		fusionVideo = ch.URL()
+	}
+	return channelEditSnapshot{
+		cfgID:       cfg.ID,
+		entryID:     ch.EntryID(),
+		selected:    cfg.Selected,
+		origName:    ch.Name(),
+		origGroup:   ch.Group(),
+		origTvgID:   ch[model.KeyTvgID],
+		origLogo:    ch[model.KeyTvgLogo],
+		origSnap:    ch.Clone(),
+		isFusion:    fusion,
+		fusionVideo: fusionVideo,
+		fusionAudio: ch[model.KeyFusionAudio],
+		videoDelay:  ch[model.KeyVideoDelay],
+		audioDelay:  ch[model.KeyAudioDelay],
+		msgs: channelEditMessages{
+			readFailed:    "read failed",
+			targetMissing: "target missing",
+			channelGone:   "channel gone",
+			changedDuring: "changed during",
+			remoteLocal:   "remote local",
+			saveFailed:    "save failed: ",
+			busyRetry:     "busy retry",
+			updatedPrefix: "updated ",
+		},
+	}
+}
+
+// updateStoredChannel applies a concurrent writer's change directly in SQLite, leaving the
+// app's in-memory config stale exactly like a refresh landing while the editor is open.
+func updateStoredChannel(t *testing.T, st *store.Store, cfgID, entryID string, mutate func(model.Channel)) model.Channel {
+	t.Helper()
+	cfg, err := st.GetConfig(cfgID)
+	if err != nil {
+		t.Fatalf("read config %q: %v", cfgID, err)
+	}
+	for _, ch := range cfg.Channels {
+		if ch.EntryID() != entryID {
+			continue
+		}
+		mutate(ch)
+		if err := st.SaveConfig(cfg); err != nil {
+			t.Fatalf("apply concurrent edit: %v", err)
+		}
+		return ch
+	}
+	t.Fatalf("channel %q missing from config %q", entryID, cfgID)
+	return nil
+}
+
+// newCanonicalFusionConfig persists a fusion channel that carries both copies of its video.
+func newCanonicalFusionConfig(t *testing.T, a *app) (*model.Config, model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-fusion", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{
+			model.KeyName:        "Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: legacyFusionVideo,
+			model.KeyFusionAudio: legacyFusionAudio,
+			model.KeyVideoDelay:  "0",
+			model.KeyAudioDelay:  "0",
+		}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save canonical fusion config: %v", err)
+	}
+	cfg := a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("canonical fusion config missing after save: %+v", cfg)
+	}
+	return cfg, cfg.Channels[0]
+}
+
+// newWhitespaceFusionConfig persists the Codex finding-1 row: a fusion channel whose
+// KeyFusionVideo is only whitespace while KeyURL holds the real video.
+func newWhitespaceFusionConfig(t *testing.T, a *app) (*model.Config, model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-ws-fusion", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{
+			model.KeyName:        "Whitespace Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: "   ",
+			model.KeyFusionAudio: legacyFusionAudio,
+		}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save whitespace fusion config: %v", err)
+	}
+	cfg := a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("whitespace fusion config missing after save: %+v", cfg)
+	}
+	return cfg, cfg.Channels[0]
+}
+
+func assertFusionVideoCopies(t *testing.T, label string, ch model.Channel, want string) {
+	t.Helper()
+	if got := strings.TrimSpace(ch[model.KeyURL]); got != want {
+		t.Fatalf("%s: KeyURL = %q, want %q", label, got, want)
+	}
+	if got := strings.TrimSpace(ch[model.KeyFusionVideo]); got != want {
+		t.Fatalf("%s: KeyFusionVideo = %q, want %q (copies out of sync)", label, got, want)
+	}
+}
+
+func assertFusionFieldsCleared(t *testing.T, label string, ch model.Channel) {
+	t.Helper()
+	for _, key := range []string{model.KeyIsFusion, model.KeyFusionVideo, model.KeyFusionAudio, model.KeyVideoDelay, model.KeyAudioDelay} {
+		if got, ok := ch[key]; ok {
+			t.Fatalf("%s: stale %s = %q, want key removed", label, key, got)
+		}
+	}
+}
+
+func assertCanonicalFusionVideo(t *testing.T, label string, ch model.Channel, wantVideo string) {
+	t.Helper()
+	if got := ch[model.KeyURL]; got != wantVideo {
+		t.Fatalf("%s: KeyURL = %q, want %q", label, got, wantVideo)
+	}
+	if got := ch[model.KeyFusionVideo]; got != wantVideo {
+		t.Fatalf("%s: KeyFusionVideo = %q, want %q (legacy fusion video was not materialized)", label, got, wantVideo)
+	}
+	if got := ch[model.KeyFusionAudio]; got != legacyFusionAudio {
+		t.Fatalf("%s: KeyFusionAudio = %q, want %q", label, got, legacyFusionAudio)
+	}
+	if got := ch[model.KeyIsFusion]; got != "1" {
+		t.Fatalf("%s: KeyIsFusion = %q, want \"1\"", label, got)
+	}
+	if identity := ch.FusionIdentity(); identity != "fusion:"+wantVideo+"\x00"+legacyFusionAudio {
+		t.Fatalf("%s: FusionIdentity = %q", label, identity)
+	}
+}
+
+func TestSaveEditedChannelLegacyFusionMaterializesVideo(t *testing.T) {
+	t.Run("video edit", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChFusionVideo = legacyFusionNewVideo
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("legacy fusion video edit failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		assertCanonicalFusionVideo(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0], legacyFusionNewVideo)
+	})
+	t.Run("name only", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Legacy Renamed"
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("legacy fusion rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if saved.Name() != "Legacy Renamed" {
+			t.Fatalf("rename not persisted: %q", saved.Name())
+		}
+		assertCanonicalFusionVideo(t, "stored", saved, legacyFusionVideo)
+	})
+}
+
+func TestEditChannelWriteLegacyFusionMaterializesVideo(t *testing.T) {
+	newWrite := func(t *testing.T) (*app, *model.Config, model.Channel, channelEditSnapshot) {
+		t.Helper()
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		return a, cfg, ch, legacyFusionSnapshot(cfg, ch)
+	}
+
+	t.Run("video edit", func(t *testing.T) {
+		a, cfg, ch, w := newWrite(t)
+		w.fusionVideo = legacyFusionNewVideo
+		form := channelEditForm{name: ch.Name(), rawURL: legacyFusionNewVideo, group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("legacy fusion video edit failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertCanonicalFusionVideo(t, "returned", channelByEntryID(t, next, ch.EntryID()), legacyFusionNewVideo)
+		assertCanonicalFusionVideo(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0], legacyFusionNewVideo)
+	})
+	t.Run("name only", func(t *testing.T) {
+		a, cfg, ch, w := newWrite(t)
+		form := channelEditForm{name: "Legacy Renamed", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("legacy fusion rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertCanonicalFusionVideo(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0], legacyFusionVideo)
+	})
+}
+
+func TestEditChannelWriteLegacyFusionConcurrentChange(t *testing.T) {
+	t.Run("concurrent URL edit conflicts", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		w := legacyFusionSnapshot(cfg, ch)
+		// Another writer moves KeyURL while KeyFusionVideo is still absent.
+		concurrent := cloneConfig(mustStoredConfig(t, a.store, cfg.ID))
+		concurrent.Channels[0][model.KeyURL] = legacyFusionOther
+		if err := a.store.SaveConfig(concurrent); err != nil {
+			t.Fatalf("apply concurrent edit: %v", err)
+		}
+		w.fusionVideo = legacyFusionNewVideo
+		form := channelEditForm{name: ch.Name(), rawURL: legacyFusionNewVideo, group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err == nil || next != nil {
+			t.Fatalf("concurrent URL change was not reported: next=%+v err=%v", next, err)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if got := saved[model.KeyURL]; got != legacyFusionOther {
+			t.Fatalf("concurrent KeyURL clobbered: %q, want %q", got, legacyFusionOther)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionVideo]); got != "" {
+			t.Fatalf("conflict wrote KeyFusionVideo = %q", got)
+		}
+	})
+	t.Run("concurrent fusion video edit conflicts", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		w := legacyFusionSnapshot(cfg, ch)
+		// Another writer materializes KeyFusionVideo without touching KeyURL.
+		concurrent := cloneConfig(mustStoredConfig(t, a.store, cfg.ID))
+		concurrent.Channels[0][model.KeyFusionVideo] = legacyFusionOther
+		if err := a.store.SaveConfig(concurrent); err != nil {
+			t.Fatalf("apply concurrent edit: %v", err)
+		}
+		w.fusionVideo = legacyFusionNewVideo
+		form := channelEditForm{name: ch.Name(), rawURL: legacyFusionNewVideo, group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err == nil || next != nil {
+			t.Fatalf("concurrent fusion video change was not reported: next=%+v err=%v", next, err)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if got := saved[model.KeyURL]; got != legacyFusionVideo {
+			t.Fatalf("conflict partially wrote KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+		if got := saved[model.KeyFusionVideo]; got != legacyFusionOther {
+			t.Fatalf("concurrent KeyFusionVideo clobbered: %q, want %q", got, legacyFusionOther)
+		}
+	})
+}
+
+// Finding 1: a whitespace-only KeyFusionVideo must not pin the video to the value the row
+// held before a concurrent KeyURL update; the accepted video must land in BOTH copies.
+func TestEditChannelWhitespaceFusionVideoFollowsConcurrentURL(t *testing.T) {
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newWhitespaceFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Whitespace Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), func(stored model.Channel) {
+			stored[model.KeyURL] = legacyFusionOther
+		})
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if saved.Name() != "Whitespace Renamed" {
+			t.Fatalf("rename not persisted: %q", saved.Name())
+		}
+		assertFusionVideoCopies(t, "stored", saved, legacyFusionOther)
+		if got := strings.TrimSpace(saved[model.KeyFusionAudio]); got != legacyFusionAudio {
+			t.Fatalf("fusion audio = %q, want %q", got, legacyFusionAudio)
+		}
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newWhitespaceFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), func(stored model.Channel) {
+			stored[model.KeyURL] = legacyFusionOther
+		})
+		form := channelEditForm{name: "Whitespace Renamed", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertFusionVideoCopies(t, "returned", channelByEntryID(t, next, ch.EntryID()), legacyFusionOther)
+		assertFusionVideoCopies(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0], legacyFusionOther)
+	})
+}
+
+// Finding 2: a concurrent writer that touched only KeyFusionVideo must leave KeyURL and
+// KeyFusionVideo holding the same accepted video instead of splitting the pair.
+func TestEditChannelConcurrentFusionVideoOnlyUpdateStaysInSync(t *testing.T) {
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Legacy Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), func(stored model.Channel) {
+			stored[model.KeyFusionVideo] = legacyFusionOther
+		})
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		assertFusionVideoCopies(t, "stored", saved, legacyFusionOther)
+		if got := strings.TrimSpace(saved[model.KeyFusionAudio]); got != legacyFusionAudio {
+			t.Fatalf("fusion audio = %q, want %q", got, legacyFusionAudio)
+		}
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newLegacyFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), func(stored model.Channel) {
+			stored[model.KeyFusionVideo] = legacyFusionOther
+		})
+		form := channelEditForm{name: "Legacy Renamed", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertFusionVideoCopies(t, "returned", channelByEntryID(t, next, ch.EntryID()), legacyFusionOther)
+		assertFusionVideoCopies(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0], legacyFusionOther)
+	})
+}
+
+// Finding 2 (ambiguity): when both video copies moved to unrelated values, a rename cannot
+// tell which one is the concurrent writer's video and must be rejected.
+func TestEditChannelAmbiguousConcurrentFusionVideoConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stored  func(model.Channel)
+		editVid string
+	}{
+		{
+			name: "rename only",
+			stored: func(ch model.Channel) {
+				ch[model.KeyURL] = legacyFusionOther
+				ch[model.KeyFusionVideo] = legacyFusionNewVideo
+			},
+		},
+		{
+			name: "third video edit",
+			stored: func(ch model.Channel) {
+				ch[model.KeyURL] = legacyFusionOther
+				ch[model.KeyFusionVideo] = legacyFusionNewVideo
+			},
+			editVid: "https://third.example/v.m3u8",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name+"/sync", func(t *testing.T) {
+			a := newAppWithStore(openMemoryStore(t))
+			cfg, ch := newLegacyFusionConfig(t, a)
+			a.openEditChannelModal(cfg.ID, ch, false)
+			a.editChName = "Legacy Renamed"
+			if tc.editVid != "" {
+				a.editChFusionVideo = tc.editVid
+			}
+			updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), tc.stored)
+			a.saveEditedChannel()
+			if !a.editChModalOpen || a.editChError == "" {
+				t.Fatalf("ambiguous video change was not reported: open=%t err=%q", a.editChModalOpen, a.editChError)
+			}
+			saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+			if got := saved[model.KeyURL]; got != legacyFusionOther {
+				t.Fatalf("conflict clobbered KeyURL = %q, want %q", got, legacyFusionOther)
+			}
+			if got := saved[model.KeyFusionVideo]; got != legacyFusionNewVideo {
+				t.Fatalf("conflict clobbered KeyFusionVideo = %q, want %q", got, legacyFusionNewVideo)
+			}
+		})
+		t.Run(tc.name+"/async worker", func(t *testing.T) {
+			a := newAppWithStore(openMemoryStore(t))
+			cfg, ch := newLegacyFusionConfig(t, a)
+			w := editChannelSnapshotFor(cfg, ch)
+			form := channelEditForm{name: "Legacy Renamed", rawURL: ch.URL(), group: ch.Group()}
+			if tc.editVid != "" {
+				w.fusionVideo = tc.editVid
+				form.rawURL = tc.editVid
+			}
+			updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), tc.stored)
+			next, _, err := runChannelEditWrite(a.store, w, form)
+			if err == nil || next != nil {
+				t.Fatalf("ambiguous video change was not reported: next=%+v err=%v", next, err)
+			}
+		})
+	}
+}
+
+// Finding 3: the fusion toggle is part of the 3-way merge, so a concurrent disable is kept
+// when the user only renamed, and conflicts when the user edited a fusion-only field. A real
+// disable clears every fusion field, exactly like mergeEditedFusionFields does; clearing only
+// is-fusion would leave an audio-only legacy fusion row that is still fusion.
+func TestEditChannelConcurrentFusionDisable(t *testing.T) {
+	clearFusionFields := func(stored model.Channel) {
+		delete(stored, model.KeyIsFusion)
+		delete(stored, model.KeyFusionVideo)
+		delete(stored, model.KeyFusionAudio)
+		delete(stored, model.KeyVideoDelay)
+		delete(stored, model.KeyAudioDelay)
+	}
+	t.Run("rename preserves disable/sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newCanonicalFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Disabled Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), clearFusionFields)
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if saved.Name() != "Disabled Renamed" {
+			t.Fatalf("rename not persisted: %q", saved.Name())
+		}
+		assertFusionFieldsCleared(t, "stored", saved)
+		if got := saved.URL(); got != legacyFusionVideo {
+			t.Fatalf("KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+	})
+	t.Run("rename preserves disable/async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newCanonicalFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), clearFusionFields)
+		form := channelEditForm{name: "Disabled Renamed", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertFusionFieldsCleared(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		assertFusionFieldsCleared(t, "stored", saved)
+		if got := saved.URL(); got != legacyFusionVideo {
+			t.Fatalf("KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+	})
+	t.Run("fusion audio edit conflicts/sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newCanonicalFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Disabled Renamed"
+		a.editChFusionAudio = "https://other.example/audio.m3u8"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), clearFusionFields)
+		a.saveEditedChannel()
+		if !a.editChModalOpen || a.editChError == "" {
+			t.Fatalf("concurrent disable vs fusion audio edit was accepted: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if got := strings.TrimSpace(saved[model.KeyFusionAudio]); got != "" {
+			t.Fatalf("conflict wrote fusion audio = %q, want the concurrently cleared row", got)
+		}
+		if _, ok := saved[model.KeyIsFusion]; ok {
+			t.Fatal("conflict restored the concurrently cleared is-fusion flag")
+		}
+	})
+	t.Run("fusion audio edit conflicts/async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newCanonicalFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		w.fusionAudio = "https://other.example/audio.m3u8"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), clearFusionFields)
+		form := channelEditForm{name: "Disabled Renamed", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err == nil || next != nil {
+			t.Fatalf("concurrent disable vs fusion audio edit was accepted: next=%+v err=%v", next, err)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if got := strings.TrimSpace(saved[model.KeyFusionAudio]); got != "" {
+			t.Fatalf("conflict wrote fusion audio = %q, want the concurrently cleared row", got)
+		}
+		if _, ok := saved[model.KeyIsFusion]; ok {
+			t.Fatal("conflict restored the concurrently cleared is-fusion flag")
+		}
+	})
+}
+
+// Finding 3: submitting with fusion off must clear every fusion-only field, in both config
+// save paths and in the favorites extras path.
+func TestEditChannelSubmittingFusionOffClearsFusionFields(t *testing.T) {
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newCanonicalFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChIsFusion = false
+		a.editChName = "Fusion Off"
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("fusion-off save failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		assertFusionFieldsCleared(t, "stored", saved)
+		if got := saved.URL(); got != legacyFusionVideo {
+			t.Fatalf("KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newCanonicalFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		w.isFusion = false
+		form := channelEditForm{name: "Fusion Off", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("fusion-off save failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertFusionFieldsCleared(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		assertFusionFieldsCleared(t, "stored", saved)
+		if got := saved.URL(); got != legacyFusionVideo {
+			t.Fatalf("KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+	})
+	t.Run("favorites extras", func(t *testing.T) {
+		a := newApp()
+		ch := model.Channel{
+			model.KeyName:        "Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: legacyFusionVideo,
+			model.KeyFusionAudio: legacyFusionAudio,
+			model.KeyVideoDelay:  "0",
+			model.KeyAudioDelay:  "0",
+		}
+		a.editChIsFusion = false
+		a.editChFusionVideo = legacyFusionVideo
+		a.editChFusionAudio = legacyFusionAudio
+		a.editChVideoDelay = "0"
+		a.editChAudioDelay = "0"
+		a.applyEditedChannelExtras(ch)
+		assertFusionFieldsCleared(t, "favorite", ch)
+	})
+	t.Run("favorites extras keep plain channel", func(t *testing.T) {
+		a := newApp()
+		ch := model.Channel{model.KeyName: "Plain", model.KeyURL: legacyFusionVideo}
+		a.editChIsFusion = false
+		a.editChTvgName = "Plain Tvg"
+		a.applyEditedChannelExtras(ch)
+		if got := ch[model.KeyTvgName]; got != "Plain Tvg" {
+			t.Fatalf("plain favorite extras not applied: tvg-name = %q", got)
+		}
+		assertFusionFieldsCleared(t, "plain favorite", ch)
+	})
+}
+
+// newAudioOnlyLegacyFusionConfig persists a fusion row that predates KeyIsFusion: only
+// KeyFusionAudio marks it as fusion, and its video lives in KeyURL.
+func newAudioOnlyLegacyFusionConfig(t *testing.T, a *app) (*model.Config, model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-audio-only-fusion", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{
+			model.KeyName:        "Audio Only Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyFusionAudio: legacyFusionAudio,
+		}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save audio-only fusion config: %v", err)
+	}
+	cfg := a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("audio-only fusion config missing after save: %+v", cfg)
+	}
+	ch := cfg.Channels[0]
+	if _, ok := ch[model.KeyIsFusion]; ok {
+		t.Fatalf("fixture must start without KeyIsFusion, got %q", ch[model.KeyIsFusion])
+	}
+	return cfg, ch
+}
+
+// newPlainChannelConfig persists a single plain channel.
+func newPlainChannelConfig(t *testing.T, a *app) (*model.Config, model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-plain", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{model.KeyName: "Plain", model.KeyURL: legacyFusionVideo}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save plain config: %v", err)
+	}
+	cfg := a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("plain config missing after save: %+v", cfg)
+	}
+	return cfg, cfg.Channels[0]
+}
+
+// newSplitFusionConfig persists a fusion channel whose KeyURL and KeyFusionVideo hold
+// different videos, the split layout an older build could leave behind.
+func newSplitFusionConfig(t *testing.T, a *app) (*model.Config, model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-split-fusion", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{
+			model.KeyName:        "Split Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: legacyFusionOther,
+			model.KeyFusionAudio: legacyFusionAudio,
+		}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save split fusion config: %v", err)
+	}
+	cfg := a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("split fusion config missing after save: %+v", cfg)
+	}
+	ch := cfg.Channels[0]
+	if got := strings.TrimSpace(ch[model.KeyURL]); got != legacyFusionVideo {
+		t.Fatalf("fixture KeyURL = %q, want %q", got, legacyFusionVideo)
+	}
+	if got := strings.TrimSpace(ch[model.KeyFusionVideo]); got != legacyFusionOther {
+		t.Fatalf("fixture KeyFusionVideo = %q, want %q", got, legacyFusionOther)
+	}
+	return cfg, ch
+}
+
+// newPlainStaleFusionConfig persists a plain channel that still carries a leftover
+// KeyFusionVideo from an earlier fusion arrangement.
+func newPlainStaleFusionConfig(t *testing.T, a *app) (*model.Config, model.Channel) {
+	t.Helper()
+	src := &model.Config{
+		ID: "cfg-plain-stale-fusion", Type: model.ConfigTypeBlank, Title: "Local",
+		Channels: []model.Channel{{
+			model.KeyName:        "Plain Stale Fusion",
+			model.KeyURL:         legacyFusionVideo,
+			model.KeyFusionVideo: legacyFusionOther,
+		}},
+	}
+	if err := a.saveAndActivateConfig(src, true); err != nil {
+		t.Fatalf("save plain stale fusion config: %v", err)
+	}
+	cfg := a.findConfigByID(src.ID)
+	if cfg == nil || len(cfg.Channels) != 1 {
+		t.Fatalf("plain stale fusion config missing after save: %+v", cfg)
+	}
+	ch := cfg.Channels[0]
+	if got := strings.TrimSpace(ch[model.KeyFusionVideo]); got != legacyFusionOther {
+		t.Fatalf("fixture must keep the stale KeyFusionVideo, got %q", got)
+	}
+	if channelEditFusionActive(ch) {
+		t.Fatal("fixture must present as a plain channel")
+	}
+	return cfg, ch
+}
+
+// Codex Re-Review #2 finding 1: a legacy audio-only fusion row (KeyFusionAudio set, is-fusion
+// absent) is fusion for the editor, so a rename must keep its pairing and materialize the
+// canonical is-fusion flag plus both video copies.
+func TestEditChannelLegacyAudioOnlyFusionSurvivesRename(t *testing.T) {
+	check := func(t *testing.T, label string, saved model.Channel) {
+		t.Helper()
+		if saved.Name() != "Audio Only Renamed" {
+			t.Fatalf("%s: rename not persisted: %q", label, saved.Name())
+		}
+		assertCanonicalFusionVideo(t, label, saved, legacyFusionVideo)
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newAudioOnlyLegacyFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		if !a.editChIsFusion {
+			t.Fatal("modal did not classify the legacy audio-only row as fusion")
+		}
+		a.editChName = "Audio Only Renamed"
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newAudioOnlyLegacyFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		if !w.isFusion {
+			t.Fatal("snapshot did not classify the legacy audio-only row as fusion")
+		}
+		form := channelEditForm{name: "Audio Only Renamed", rawURL: ch.URL(), group: ch.Group()}
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		check(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}
+
+// Codex Re-Review #2 finding 1: an audio-only legacy enable (KeyFusionAudio written without
+// is-fusion) that lands on disk while a plain-channel rename is open must be recognized as
+// fusion and materialized instead of dropped.
+func TestEditChannelConcurrentAudioOnlyLegacyEnable(t *testing.T) {
+	enable := func(stored model.Channel) {
+		stored[model.KeyFusionAudio] = legacyFusionAudio
+	}
+	check := func(t *testing.T, label string, saved model.Channel) {
+		t.Helper()
+		if saved.Name() != "Concurrent Enable Renamed" {
+			t.Fatalf("%s: rename not persisted: %q", label, saved.Name())
+		}
+		assertCanonicalFusionVideo(t, label, saved, legacyFusionVideo)
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlainChannelConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		if a.editChIsFusion {
+			t.Fatal("modal classified a plain row as fusion")
+		}
+		a.editChName = "Concurrent Enable Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), enable)
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlainChannelConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		if w.isFusion {
+			t.Fatal("snapshot classified a plain row as fusion")
+		}
+		form := channelEditForm{name: "Concurrent Enable Renamed", rawURL: ch.URL(), group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), enable)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		check(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}
+
+// Codex Re-Review #2 finding 2: a concurrent refresh that moved only KeyFusionVideo owns the
+// logical video. Submitting the row's untouched KeyURL must conflict instead of clobbering the
+// refresh, while a rename must adopt the refreshed video in both copies.
+func TestEditChannelConcurrentFusionVideoRefresh(t *testing.T) {
+	moveFusionVideo := func(stored model.Channel) {
+		stored[model.KeyFusionVideo] = legacyFusionNewVideo
+	}
+	t.Run("submitted old URL conflicts/sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newSplitFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChFusionVideo = legacyFusionVideo
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), moveFusionVideo)
+		a.saveEditedChannel()
+		if !a.editChModalOpen || a.editChError == "" {
+			t.Fatalf("competing video edit was not reported: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if got := strings.TrimSpace(saved[model.KeyURL]); got != legacyFusionVideo {
+			t.Fatalf("conflict clobbered KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionVideo]); got != legacyFusionNewVideo {
+			t.Fatalf("conflict clobbered KeyFusionVideo = %q, want %q", got, legacyFusionNewVideo)
+		}
+	})
+	t.Run("submitted old URL conflicts/async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newSplitFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		w.fusionVideo = legacyFusionVideo
+		form := channelEditForm{name: ch.Name(), rawURL: legacyFusionVideo, group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), moveFusionVideo)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err == nil || next != nil {
+			t.Fatalf("competing video edit was not reported: next=%+v err=%v", next, err)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if got := strings.TrimSpace(saved[model.KeyURL]); got != legacyFusionVideo {
+			t.Fatalf("conflict clobbered KeyURL = %q, want %q", got, legacyFusionVideo)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionVideo]); got != legacyFusionNewVideo {
+			t.Fatalf("conflict clobbered KeyFusionVideo = %q, want %q", got, legacyFusionNewVideo)
+		}
+	})
+	t.Run("rename adopts refreshed video/sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newSplitFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Video Refresh Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), moveFusionVideo)
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		saved := mustStoredConfig(t, a.store, cfg.ID).Channels[0]
+		if saved.Name() != "Video Refresh Renamed" {
+			t.Fatalf("rename not persisted: %q", saved.Name())
+		}
+		assertFusionVideoCopies(t, "stored", saved, legacyFusionNewVideo)
+	})
+	t.Run("rename adopts refreshed video/async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newSplitFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		form := channelEditForm{name: "Video Refresh Renamed", rawURL: ch[model.KeyFusionVideo], group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), moveFusionVideo)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		assertFusionVideoCopies(t, "returned", channelByEntryID(t, next, ch.EntryID()), legacyFusionNewVideo)
+		assertFusionVideoCopies(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0], legacyFusionNewVideo)
+	})
+}
+
+// Codex Re-Review #2 finding 2: when a concurrent refresh rewrote both video copies to
+// unrelated values, no submitted video can resolve which one is the stream, so every submit
+// must conflict before it is compared against the form.
+func TestEditChannelAmbiguousConcurrentVideoRefreshRejects(t *testing.T) {
+	ambiguous := func(stored model.Channel) {
+		stored[model.KeyURL] = legacyFusionOther
+		stored[model.KeyFusionVideo] = legacyFusionNewVideo
+	}
+	checkUntouched := func(t *testing.T, saved model.Channel) {
+		t.Helper()
+		if got := strings.TrimSpace(saved[model.KeyURL]); got != legacyFusionOther {
+			t.Fatalf("ambiguous refresh was clobbered: KeyURL = %q, want %q", got, legacyFusionOther)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionVideo]); got != legacyFusionNewVideo {
+			t.Fatalf("ambiguous refresh was clobbered: KeyFusionVideo = %q, want %q", got, legacyFusionNewVideo)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		video string
+	}{
+		{name: "submit refreshed URL", video: legacyFusionOther},
+		{name: "submit refreshed fusion video", video: legacyFusionNewVideo},
+		{name: "rename only", video: ""},
+	} {
+		tc := tc
+		t.Run(tc.name+"/sync", func(t *testing.T) {
+			a := newAppWithStore(openMemoryStore(t))
+			cfg, ch := newCanonicalFusionConfig(t, a)
+			a.openEditChannelModal(cfg.ID, ch, false)
+			a.editChName = "Ambiguous Renamed"
+			if tc.video != "" {
+				a.editChFusionVideo = tc.video
+			}
+			updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), ambiguous)
+			a.saveEditedChannel()
+			if !a.editChModalOpen || a.editChError == "" {
+				t.Fatalf("ambiguous refresh was not reported: open=%t err=%q", a.editChModalOpen, a.editChError)
+			}
+			checkUntouched(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+		})
+		t.Run(tc.name+"/async worker", func(t *testing.T) {
+			a := newAppWithStore(openMemoryStore(t))
+			cfg, ch := newCanonicalFusionConfig(t, a)
+			w := editChannelSnapshotFor(cfg, ch)
+			form := channelEditForm{name: "Ambiguous Renamed", rawURL: ch.URL(), group: ch.Group()}
+			if tc.video != "" {
+				w.fusionVideo = tc.video
+				form.rawURL = tc.video
+			}
+			updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), ambiguous)
+			next, _, err := runChannelEditWrite(a.store, w, form)
+			if err == nil || next != nil {
+				t.Fatalf("ambiguous refresh was not reported: next=%+v err=%v", next, err)
+			}
+			checkUntouched(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+		})
+	}
+}
+
+// Codex Re-Review #2 finding 3: a concurrently disabled fusion row keeps its plain KeyURL. A
+// rename must preserve that URL instead of copying the fusion form's video into it.
+func TestEditChannelRenameAfterConcurrentFusionDisablePreservesPlainURL(t *testing.T) {
+	disable := func(stored model.Channel) {
+		delete(stored, model.KeyIsFusion)
+		delete(stored, model.KeyFusionVideo)
+		delete(stored, model.KeyFusionAudio)
+		delete(stored, model.KeyVideoDelay)
+		delete(stored, model.KeyAudioDelay)
+	}
+	check := func(t *testing.T, label string, saved model.Channel) {
+		t.Helper()
+		if saved.Name() != "Disabled Renamed" {
+			t.Fatalf("%s: rename not persisted: %q", label, saved.Name())
+		}
+		if got := strings.TrimSpace(saved[model.KeyURL]); got != legacyFusionVideo {
+			t.Fatalf("%s: KeyURL = %q, want the refreshed plain URL %q (fusion form video leaked)", label, got, legacyFusionVideo)
+		}
+		assertFusionFieldsCleared(t, label, saved)
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newSplitFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Disabled Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), disable)
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newSplitFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		form := channelEditForm{name: "Disabled Renamed", rawURL: ch[model.KeyFusionVideo], group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), disable)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		check(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}
+
+// Codex Re-Review #2 finding 4: a plain row's leftover KeyFusionVideo is not the rename's video
+// baseline. A concurrent refresh that enables fusion must keep its (C, C) pair plus audio when
+// the user only renamed.
+func TestEditChannelRenameAfterConcurrentFusionEnableKeepsRefreshedVideo(t *testing.T) {
+	enable := func(stored model.Channel) {
+		stored[model.KeyIsFusion] = "1"
+		stored[model.KeyURL] = legacyFusionNewVideo
+		stored[model.KeyFusionVideo] = legacyFusionNewVideo
+		stored[model.KeyFusionAudio] = legacyFusionAudio
+	}
+	check := func(t *testing.T, label string, saved model.Channel) {
+		t.Helper()
+		if saved.Name() != "Enabled Renamed" {
+			t.Fatalf("%s: rename not persisted: %q", label, saved.Name())
+		}
+		assertCanonicalFusionVideo(t, label, saved, legacyFusionNewVideo)
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlainStaleFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		if a.editChIsFusion {
+			t.Fatal("modal classified the plain row as fusion")
+		}
+		a.editChName = "Enabled Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), enable)
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlainStaleFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		if w.isFusion {
+			t.Fatal("snapshot classified the plain row as fusion")
+		}
+		form := channelEditForm{name: "Enabled Renamed", rawURL: ch.URL(), group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), enable)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		check(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}
+
+// Codex Re-Review #2 finding 4 baseline: a plain row's leftover KeyFusionVideo is not the merge
+// baseline. A concurrent enable that leaves the row split (new KeyURL, old stale fusion video)
+// moved both copies to unrelated values, so the rename must conflict instead of accepting one.
+func TestEditChannelPlainStaleFusionVideoIsNotTheBaseline(t *testing.T) {
+	splitEnable := func(stored model.Channel) {
+		stored[model.KeyIsFusion] = "1"
+		stored[model.KeyURL] = legacyFusionNewVideo
+		stored[model.KeyFusionAudio] = legacyFusionAudio
+	}
+	check := func(t *testing.T, saved model.Channel) {
+		t.Helper()
+		if got := strings.TrimSpace(saved[model.KeyURL]); got != legacyFusionNewVideo {
+			t.Fatalf("split refresh was clobbered: KeyURL = %q, want %q", got, legacyFusionNewVideo)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionVideo]); got != legacyFusionOther {
+			t.Fatalf("split refresh was clobbered: KeyFusionVideo = %q, want %q", got, legacyFusionOther)
+		}
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlainStaleFusionConfig(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Split Enable Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), splitEnable)
+		a.saveEditedChannel()
+		if !a.editChModalOpen || a.editChError == "" {
+			t.Fatalf("split concurrent enable was not reported: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		check(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlainStaleFusionConfig(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		form := channelEditForm{name: "Split Enable Renamed", rawURL: ch.URL(), group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), splitEnable)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err == nil || next != nil {
+			t.Fatalf("split concurrent enable was not reported: next=%+v err=%v", next, err)
+		}
+		check(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}
+
+// Codex Re-Review #3 finding: opening a plain channel (KeyURL=A, no fusion fields) and
+// concurrently refreshing it to a legacy fusion enable (KeyURL=C, KeyFusionAudio set,
+// KeyFusionVideo absent) must let a rename succeed, preserving the audio, setting
+// KeyIsFusion="1", and writing C to both video keys.
+func TestEditChannelConcurrentLegacyFusionEnableWithNewURLSurvivesRename(t *testing.T) {
+	newPlain := func(t *testing.T, a *app) (*model.Config, model.Channel) {
+		t.Helper()
+		src := &model.Config{
+			ID: "cfg-plain-legacy-enable", Type: model.ConfigTypeBlank, Title: "Local",
+			Channels: []model.Channel{{
+				model.KeyName: "Plain Channel",
+				model.KeyURL:  legacyFusionVideo,
+			}},
+		}
+		if err := a.saveAndActivateConfig(src, true); err != nil {
+			t.Fatalf("save plain config: %v", err)
+		}
+		cfg := a.findConfigByID(src.ID)
+		if cfg == nil || len(cfg.Channels) != 1 {
+			t.Fatalf("plain config missing after save: %+v", cfg)
+		}
+		return cfg, cfg.Channels[0]
+	}
+	legacyEnable := func(stored model.Channel) {
+		stored[model.KeyURL] = legacyFusionNewVideo
+		stored[model.KeyFusionAudio] = legacyFusionAudio
+		delete(stored, model.KeyFusionVideo)
+		delete(stored, model.KeyIsFusion)
+	}
+	check := func(t *testing.T, label string, saved model.Channel) {
+		t.Helper()
+		if saved.Name() != "Plain Renamed" {
+			t.Fatalf("%s: rename not persisted: %q", label, saved.Name())
+		}
+		assertCanonicalFusionVideo(t, label, saved, legacyFusionNewVideo)
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlain(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Plain Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), legacyEnable)
+		a.saveEditedChannel()
+		if a.editChModalOpen || a.editChError != "" {
+			t.Fatalf("rename failed after concurrent legacy enable: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlain(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		form := channelEditForm{name: "Plain Renamed", rawURL: ch.URL(), group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), legacyEnable)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err != nil {
+			t.Fatalf("rename failed after concurrent legacy enable: %v", err)
+		}
+		if next == nil {
+			t.Fatal("worker returned no committed config")
+		}
+		check(t, "returned", channelByEntryID(t, next, ch.EntryID()))
+		check(t, "stored", mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}
+
+// Codex Re-Review #4 finding: opening a plain channel (KeyURL=A, no KeyFusionVideo) and
+// concurrently refreshing it to enable fusion with conflicting KeyURL=C and explicit
+// KeyFusionVideo=A (plus KeyFusionAudio) must conflict and leave the stored row untouched
+// in both save paths instead of treating A as a pre-existing fusion video baseline.
+func TestEditChannelConcurrentFusionEnableWithConflictingExplicitVideoRejects(t *testing.T) {
+	newPlain := func(t *testing.T, a *app) (*model.Config, model.Channel) {
+		t.Helper()
+		src := &model.Config{
+			ID: "cfg-plain-conflict-explicit-video", Type: model.ConfigTypeBlank, Title: "Local",
+			Channels: []model.Channel{{
+				model.KeyName: "Plain Channel",
+				model.KeyURL:  legacyFusionVideo,
+			}},
+		}
+		if err := a.saveAndActivateConfig(src, true); err != nil {
+			t.Fatalf("save plain config: %v", err)
+		}
+		cfg := a.findConfigByID(src.ID)
+		if cfg == nil || len(cfg.Channels) != 1 {
+			t.Fatalf("plain config missing after save: %+v", cfg)
+		}
+		return cfg, cfg.Channels[0]
+	}
+	conflictingEnable := func(stored model.Channel) {
+		stored[model.KeyIsFusion] = "1"
+		stored[model.KeyURL] = legacyFusionNewVideo
+		stored[model.KeyFusionVideo] = legacyFusionVideo
+		stored[model.KeyFusionAudio] = legacyFusionAudio
+	}
+	checkUntouched := func(t *testing.T, saved model.Channel) {
+		t.Helper()
+		if saved.Name() != "Plain Channel" {
+			t.Fatalf("conflicting refresh was overwritten: Name = %q, want %q", saved.Name(), "Plain Channel")
+		}
+		if got := strings.TrimSpace(saved[model.KeyURL]); got != legacyFusionNewVideo {
+			t.Fatalf("conflicting refresh was overwritten: KeyURL = %q, want %q", got, legacyFusionNewVideo)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionVideo]); got != legacyFusionVideo {
+			t.Fatalf("conflicting refresh was overwritten: KeyFusionVideo = %q, want %q", got, legacyFusionVideo)
+		}
+		if got := strings.TrimSpace(saved[model.KeyFusionAudio]); got != legacyFusionAudio {
+			t.Fatalf("conflicting refresh was overwritten: KeyFusionAudio = %q, want %q", got, legacyFusionAudio)
+		}
+	}
+	t.Run("sync", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlain(t, a)
+		a.openEditChannelModal(cfg.ID, ch, false)
+		a.editChName = "Plain Renamed"
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), conflictingEnable)
+		a.saveEditedChannel()
+		if !a.editChModalOpen || a.editChError == "" {
+			t.Fatalf("conflicting concurrent fusion enable was not rejected: open=%t err=%q", a.editChModalOpen, a.editChError)
+		}
+		checkUntouched(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+	t.Run("async worker", func(t *testing.T) {
+		a := newAppWithStore(openMemoryStore(t))
+		cfg, ch := newPlain(t, a)
+		w := editChannelSnapshotFor(cfg, ch)
+		form := channelEditForm{name: "Plain Renamed", rawURL: ch.URL(), group: ch.Group()}
+		updateStoredChannel(t, a.store, cfg.ID, ch.EntryID(), conflictingEnable)
+		next, _, err := runChannelEditWrite(a.store, w, form)
+		if err == nil || next != nil {
+			t.Fatalf("conflicting concurrent fusion enable was not rejected: next=%+v err=%v", next, err)
+		}
+		checkUntouched(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
+	})
+}

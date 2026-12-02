@@ -537,8 +537,14 @@ func (d *nativeLiveStallDetector) Observe(now time.Time, reqID uint64, state str
 		return true
 	}
 
+	// Byte movement only proves liveness while the backend reports playing; a
+	// buffering stream needs forward position movement because playlist polls
+	// keep bytesRead advancing without delivering any media. d.lastBytes above
+	// was still updated, so these buffering bytes cannot masquerade as fresh
+	// playing progress once the state leaves buffering.
+	progressed := positionAdvanced || (!buffering && (bytesAdvanced || counterReset))
 	switch {
-	case positionAdvanced || bytesAdvanced || counterReset:
+	case progressed:
 		d.lastProgressAt = now
 		d.stalled = false
 		return false

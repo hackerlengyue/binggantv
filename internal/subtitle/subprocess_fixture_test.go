@@ -16,6 +16,19 @@ import (
 // ASR selects a backend by its executable name. Give a copy of this test
 // binary the real tool name so discovery, argv, pipes and cancellation are
 // exercised through the same entry points on every OS.
+// asrModelDirEntries lists a model root without the stable cross-process lock
+// file. The lock path is never unlinked, so residue checks must ignore it.
+func asrModelDirEntries(t *testing.T, dir string) []os.DirEntry {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(entries, func(entry os.DirEntry) bool {
+		return entry.Name() == asrFlatLockName
+	})
+}
+
 func executableFixture(t *testing.T, name string) string {
 	t.Helper()
 	exe, err := os.Executable()
@@ -46,6 +59,11 @@ func sherpaFixture(t *testing.T, name, text string, stderr bool) string {
 }
 
 func TestMain(m *testing.M) {
+	// Package tests use fake in-process RoundTrippers to model download
+	// transports. Production rejects opaque transports because the destination
+	// binding cannot be verified through them; this seam is the only way for
+	// tests to exercise the rest of the download path.
+	asrAllowTestTransport.Store(true)
 	if os.Getenv("KANKAN_SUBTITLE_TEST_HELPER") != "1" {
 		os.Exit(m.Run())
 	}

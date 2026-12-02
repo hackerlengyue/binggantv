@@ -83,10 +83,6 @@ func TestSecFix08UnverifiedFrameFallsBackToPage(t *testing.T) {
 	}{
 		{"no frame", `[{"url":"seg/a.m3u8","href":"https://bank.example/dir/page"}]`},
 		{"unknown frame", `[{"url":"seg/a.m3u8","frame":"unknown","href":"https://bank.example/dir/page"}]`},
-		{"top with a frame ID", `[
-			{"url":"seg/a.m3u8","top":true,"frame":"f1","href":"https://bank.example/dir/page"},
-			{"__kankanPage":{"href":"https://video.example/watch"},"__kankanFrameOrigins":{"f1":"https://bank.example"}}
-		]`},
 		{"origin with path", `[
 			{"url":"seg/a.m3u8","frame":"f1","href":"https://bank.example/dir/page"},
 			{"__kankanPage":{"href":"https://video.example/watch"},"__kankanFrameOrigins":{"f1":"https://bank.example/path"}}
@@ -103,6 +99,16 @@ func TestSecFix08UnverifiedFrameFallsBackToPage(t *testing.T) {
 				t.Fatalf("unverified frame resolved as %+v, want the observed page context", streams)
 			}
 		})
+	}
+
+	// Contradictory metadata is dropped outright: the preload never tags a capture both
+	// top-frame and inside an iframe, so such an item can never inherit the page's scope.
+	contradictory := ParseSniffedJSON(`[
+		{"url":"seg/a.m3u8","top":true,"frame":"f1","href":"https://bank.example/dir/page"},
+		{"__kankanPage":{"href":"https://video.example/watch"},"__kankanFrameOrigins":{"f1":"https://bank.example"}}
+	]`, page, "", "")
+	if len(contradictory) != 0 {
+		t.Fatalf("contradictory top/frame capture kept as %+v, want dropped", contradictory)
 	}
 }
 

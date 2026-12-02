@@ -1557,7 +1557,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 				a.stopPlayerSubtitles()
 			} else if a.player.subtitleMode == 0 {
 				a.player.subtitleMode = 1
-				if a.player.sessionActive && a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0 {
+				if a.player.sessionActive && a.embeddedSubtitleTrackCount() > 0 {
 					a.restartSettingsEmbeddedSubtitles()
 				}
 			}
@@ -1677,9 +1677,25 @@ func (a *app) reloadRecentlyPlayedForLimit(limit int) {
 	}
 }
 
+// embeddedSubtitleTrackCount returns how many embedded subtitle tracks the
+// live session can switch between. A native surface resolves the menu index
+// against the engine's own snapshot (nativeSubtitleTrackID reads that list), so
+// the snapshot is authoritative whenever it has tracks; ffprobe metrics may be
+// nil (no bundled ffmpeg, probe still running) or hold a list of its own.
+// Without engine tracks the probe metrics list is the only source, and it is
+// the one the Go overlay extraction indexes.
+func (a *app) embeddedSubtitleTrackCount() int {
+	if a.activeNativeSurface() != nil && len(a.player.nativeSnap.SubtitleTracks) > 0 {
+		return len(a.player.nativeSnap.SubtitleTracks)
+	}
+	if a.player.metrics != nil {
+		return len(a.player.metrics.SubtitleTracks)
+	}
+	return 0
+}
+
 func (a *app) restartSettingsEmbeddedSubtitles() {
-	if a.player.subTrackIdx < 0 || (a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0 &&
-		a.player.subTrackIdx >= len(a.player.metrics.SubtitleTracks)) {
+	if count := a.embeddedSubtitleTrackCount(); a.player.subTrackIdx < 0 || (count > 0 && a.player.subTrackIdx >= count) {
 		a.player.subTrackIdx = 0
 	}
 	a.stopPlayerSubtitles()
@@ -1713,10 +1729,14 @@ func (a *app) applySettingsSubtitleTranslationToggle() {
 	}
 	if a.player.subtitleMode >= 2 {
 		a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
-	} else if a.player.subtitleMode == 1 && a.activeNativeSurface() != nil && a.player.metrics != nil &&
-		a.player.subTrackIdx >= 0 && a.player.subTrackIdx < len(a.player.metrics.SubtitleTracks) &&
+	} else if a.player.subtitleMode == 1 && a.activeNativeSurface() != nil &&
+		a.embeddedSubtitleTrackCount() > 0 &&
 		(a.player.subCues == nil || a.player.subFromEmbedded) {
 		// Let the player reselect native rendering or the Go translation overlay.
+		// The restart normalizes an out-of-range subTrackIdx (a longer track
+		// list from an earlier engine or stream) to the first usable track, so
+		// disabling translation must not be gated on the stale index itself:
+		// otherwise the engine stays on the off track and captions stay lost.
 		a.restartSettingsEmbeddedSubtitles()
 	}
 }
@@ -2646,8 +2666,10 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		} else if a.player.subtitleMode >= 2 && hadLiveASR && !a.hasImportedSubtitleCues() {
 			a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
 		} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() &&
-			(hadEmbedded || len(a.player.nativeSnap.SubtitleTracks) > 0 ||
-				(a.player.metrics != nil && len(a.player.metrics.SubtitleTracks) > 0)) {
+			(hadEmbedded || a.embeddedSubtitleTrackCount() > 0) {
+			// embeddedSubtitleTrackCount resolves the engine's list only while
+			// its surface is attached; a detached snapshot left over from the
+			// previous channel must not start an extraction for this one.
 			a.restartSettingsEmbeddedSubtitles()
 		}
 	}

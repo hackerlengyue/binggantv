@@ -594,11 +594,14 @@ func HLSBlockingReloadClient(base *http.Client) *http.Client {
 // The wrapper stack is rebuilt around the widened transports instead of being
 // flattened: dropping a *restrictedDialTransport would silently reopen direct
 // connections to private addresses, and dropping an unknown wrapper would
-// discard whatever policy it implements. Wrapper fields other than the wrapped
-// transport are carried over unchanged, so a custom retry backoff or sleep hook
-// keeps working. It reports false when nothing needed widening or when an
-// opaque wrapper hides the connection setup, and the transport is then reused
-// as it is.
+// discard whatever policy it implements. Protocol handlers registered through
+// Transport.RegisterProtocol are carried onto the widened clone by
+// CloneHTTPTransport, because a plain Transport.Clone would silently drop them
+// and change which RoundTripper answers a blocking reload request. Wrapper
+// fields other than the wrapped transport are carried over unchanged, so a
+// custom retry backoff or sleep hook keeps working. It reports false when
+// nothing needed widening or when an opaque wrapper hides the connection setup,
+// and the transport is then reused as it is.
 func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Duration) (http.RoundTripper, bool) {
 	// widen clones one layer, recursing into the transports it wraps. A layer
 	// whose effective ResponseHeaderTimeout is already wide enough (or unset,
@@ -610,7 +613,7 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 			if layer == nil || layer.ResponseHeaderTimeout <= 0 || layer.ResponseHeaderTimeout >= minimum {
 				return rt, false
 			}
-			clone := layer.Clone()
+			clone := CloneHTTPTransport(layer)
 			clone.ResponseHeaderTimeout = minimum
 			return clone, true
 		case *retryingRoundTripper:
@@ -650,10 +653,12 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 				closers = append(closers, layer.closers[2:]...)
 			}
 			return &restrictedDialTransport{
-				policy:  layer.policy,
-				direct:  direct,
-				proxied: proxied,
-				closers: closers,
+				policy:        layer.policy,
+				direct:        direct,
+				proxied:       proxied,
+				altProto:      layer.altProto,
+				externalHTTP2: layer.externalHTTP2,
+				closers:       closers,
 			}, true
 		default:
 			// A foreign RoundTripper (a test double, a tracing wrapper, another

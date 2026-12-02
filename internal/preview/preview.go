@@ -586,29 +586,231 @@ var previewForbiddenHeaders = map[string]struct{}{
 	"host":                {},
 }
 
-// writePreviewHeaderBlock appends NAME: value lines for FFmpeg's -headers
-// argument. The request headers were already validated for control bytes by
-// ThumbnailRequest validation, but each name/value is re-checked here so the
-// argv construction site itself carries the invariant, and hop-by-hop or
-// framing headers are dropped.
-func writePreviewHeaderBlock(b *strings.Builder, headers map[string]string) {
+// previewHeaderOWS is the only whitespace HTTP permits around a field name or
+// value (OWS, RFC 9110 §5.6.3): ASCII SP and HTAB. strings.TrimSpace would
+// also strip Unicode whitespace such as U+00A0, which httpguts accepts as part
+// of an obs-text value, so the direct argv path and the loopback proxy would
+// disagree about the same User-Agent.
+const previewHeaderOWS = " \t"
+
+// sanitizePreviewHeaderValue validates the original field value before
+// trimming HTTP whitespace so a line terminator or NUL always rejects the
+// field.
+func sanitizePreviewHeaderValue(raw string) (string, bool) {
+	if !httpguts.ValidHeaderFieldValue(raw) {
+		return "", false
+	}
+	return strings.Trim(raw, previewHeaderOWS), true
+}
+
+// sanitizePreviewHeaderName trims and validates an HTTP header field name.
+func sanitizePreviewHeaderName(raw string) (string, bool) {
+	name := strings.Trim(raw, previewHeaderOWS)
+	if !httpguts.ValidHeaderFieldName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// previewConnectionNominatedHeaders collects the lowercased field names every
+// Connection header in headers nominates as hop-by-hop for this hop
+// (RFC 9110 §7.6.1). Keys and tokens are validated and matched
+// case-insensitively, so `connection` and `Connection` both count. A token
+// that is not a valid field name — including a value carrying CR/LF/NUL —
+// nominates nothing; valid tokens in the same value still count.
+func previewConnectionNominatedHeaders(headers map[string]string) map[string]struct{} {
+	var nominated map[string]struct{}
+	for k, v := range headers {
+		name, ok := sanitizePreviewHeaderName(k)
+		if !ok || !strings.EqualFold(name, "Connection") {
+			continue
+		}
+		for option := range strings.SplitSeq(v, ",") {
+			option = strings.Trim(option, previewHeaderOWS)
+			if !httpguts.ValidHeaderFieldName(option) {
+				continue
+			}
+			if nominated == nil {
+				nominated = make(map[string]struct{})
+			}
+			nominated[strings.ToLower(option)] = struct{}{}
+		}
+	}
+	return nominated
+}
+
+// previewUserAgent resolves the single User-Agent a preview grab sends. It is
+// the one policy both paths share: the direct FFmpeg grab passes the result as
+// -user_agent, and previewProxyOptions carries it to the loopback proxy. A
+// usable User-Agent in the header map (an M3U http-header entry) takes
+// precedence over the dedicated ThumbnailRequest.UserAgent field; empty,
+// whitespace-only, and malformed spellings are skipped so they fall back
+// instead of injecting an unusable field. Names and values are trimmed to
+// strict HTTP OWS only, never Unicode whitespace. Keys are visited in sorted
+// order, so identical maps resolve identically however Go iterates them (the
+// last usable spelling wins, exactly like ApplyHeaders' sorted Set calls). ok
+// is false when a Connection header nominated user-agent as hop-by-hop for this
+// hop: the field must then not be sent on either path.
+func previewUserAgent(headers map[string]string, fallback string) (ua string, ok bool) {
+	if _, hopByHop := previewConnectionNominatedHeaders(headers)["user-agent"]; hopByHop {
+		return "", false
+	}
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		name, nameOK := sanitizePreviewHeaderName(key)
+		if !nameOK || !strings.EqualFold(name, "User-Agent") {
+			continue
+		}
+		if value, valueOK := sanitizePreviewHeaderValue(headers[key]); valueOK && value != "" {
+			ua = value
+		}
+	}
+	if ua != "" {
+		return ua, true
+	}
+	if fallbackUA, fallbackOK := sanitizePreviewHeaderValue(fallback); fallbackOK && fallbackUA != "" {
+		return fallbackUA, true
+	}
+	return source.DefaultUserAgent(), true
+}
+
+// previewSanitizedProxyHeaders returns the header map the loopback preview
+// proxy replays upstream. It applies the same normalization as the direct
+// FFmpeg argv path (writePreviewHeaderBlock): names and values are trimmed to
+// strict HTTP OWS, an invalid entry is dropped, hop-by-hop and framing
+// fields are removed, and every field a Connection header nominates for this
+// hop (RFC 9110 §7.6.1) is removed with it. Duplicate spellings resolve
+// case-insensitively in sorted key order exactly like the sorted Set calls
+// source.ApplyHeaders makes on the proxied request: the last usable value
+// wins, and a later valid-but-empty spelling clears the field as ApplyHeaders
+// would, so the sanitizer never routes a cleared credential upstream. A
+// malformed spelling is skipped instead, so it cannot shadow or erase an
+// earlier usable value. User-Agent is never kept here: it is resolved once by
+// previewUserAgent and attached by previewProxyOptions.
+func previewSanitizedProxyHeaders(headers map[string]string) map[string]string {
 	if len(headers) == 0 {
+		return nil
+	}
+	nominated := previewConnectionNominatedHeaders(headers)
+	type winner struct {
+		name  string
+		value string
+	}
+	// One winner per lowercased field name: later usable spellings overwrite
+	// earlier ones (last-usable precedence), and only the last usable
+	// spelling's value survives. The original spelling is kept so the map
+	// stays human-readable; ApplyHeaders canonicalizes it anyway.
+	winners := make(map[string]winner, len(headers))
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		name, ok := sanitizePreviewHeaderName(key)
+		if !ok {
+			continue
+		}
+		lk := strings.ToLower(name)
+		if _, hopByHop := nominated[lk]; hopByHop {
+			continue
+		}
+		if lk == "user-agent" {
+			continue
+		}
+		if _, forbidden := previewForbiddenHeaders[lk]; forbidden {
+			continue
+		}
+		value, ok := sanitizePreviewHeaderValue(headers[key])
+		if !ok {
+			// A malformed value must not erase the last usable value of the
+			// same field: a later invalid duplicate is simply skipped.
+			continue
+		}
+		if value == "" {
+			if lk == "accept" {
+				// ApplyHeaders initializes Accept to "*/*" and only replaces it
+				// when the map explicitly carries an Accept key. Preserve an
+				// explicitly empty Accept winner instead of deleting it so the
+				// proxy does not silently restore "*/*".
+				winners[lk] = winner{name: name, value: ""}
+				continue
+			}
+			// ApplyHeaders applies the map in sorted key order, so a later
+			// spelling with a valid-but-empty value clears the field. Dropping
+			// the duplicate instead would restore the earlier credential on
+			// the proxied request.
+			delete(winners, lk)
+			continue
+		}
+		winners[lk] = winner{name: name, value: value}
+	}
+	if len(winners) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(winners))
+	for _, w := range winners {
+		out[w.name] = w.value
+	}
+	return out
+}
+
+// previewProxyOptions derives the options for the loopback preview proxy from
+// the request's own options. The initial proxy routing and the retry after a
+// direct FFmpeg failure both use it, so a field the direct path would have
+// dropped (or a Connection header nominated as hop-by-hop) can never reach
+// upstream through the proxy, and a direct grab that discarded a malformed
+// field can still fall back to the proxy instead of failing at proxy startup.
+// The proxy replays the same resolved User-Agent the direct path passes to
+// -user_agent; when a Connection header nominates user-agent, no configured
+// agent is sent at all, and SuppressUserAgent tells the proxy not to supply
+// its own default either. A nominated Referer is cleared and suppressed: Go's
+// client itself synthesizes a Referer from the previous URL on a same-origin
+// redirect, so clearing the field only covers the first hop.
+func previewProxyOptions(opts source.SameOriginProxyOptions) source.SameOriginProxyOptions {
+	out := opts
+	out.Headers = previewSanitizedProxyHeaders(opts.Headers)
+	nominated := previewConnectionNominatedHeaders(opts.Headers)
+	if _, hopByHop := nominated["referer"]; hopByHop {
+		out.Referer = ""
+		out.SuppressReferer = true
+	} else if referer, ok := sanitizePreviewHeaderValue(opts.Referer); ok {
+		out.Referer = referer
+	} else {
+		out.Referer = ""
+	}
+	if opts.SuppressUserAgent {
+		out.UserAgent = ""
+		out.SuppressUserAgent = true
+	} else if ua, ok := previewUserAgent(opts.Headers, opts.UserAgent); ok {
+		out.UserAgent = ua
+		// ApplyHeaders trims its fallback with strings.TrimSpace, but a header
+		// entry keeps strict HTTP OWS. Carrying the resolved value as the single
+		// User-Agent entry makes the proxied request send exactly the bytes the
+		// direct -user_agent argument carries.
+		headers := out.Headers
+		if headers == nil {
+			headers = make(map[string]string, 1)
+		}
+		headers["User-Agent"] = ua
+		out.Headers = headers
+	} else {
+		out.UserAgent = ""
+		// Clearing only the dedicated field would make the proxy's
+		// ApplyHeaders fall back to source.DefaultUserAgent(). Suppression must
+		// be explicit so the hop carries no User-Agent at all.
+		out.SuppressUserAgent = true
+	}
+	return out
+}
+
+// writePreviewHeaderBlock appends NAME: value lines for FFmpeg's -headers
+// argument using the exact same sanitizer as the loopback proxy path
+// (previewSanitizedProxyHeaders), so direct and proxied grabs can never
+// disagree on duplicate precedence, explicitly empty Accept, hop-by-hop
+// filtering, or Connection nominations. Keys are written in sorted order so
+// the same map always produces the same block.
+func writePreviewHeaderBlock(b *strings.Builder, headers map[string]string) {
+	sanitized := previewSanitizedProxyHeaders(headers)
+	if len(sanitized) == 0 {
 		return
 	}
-	keys := slices.Sorted(maps.Keys(headers))
-	for _, key := range keys {
-		name := strings.Trim(key, " \t")
-		if !httpguts.ValidHeaderFieldName(name) || strings.EqualFold(name, "user-agent") {
-			continue
-		}
-		if _, forbidden := previewForbiddenHeaders[strings.ToLower(name)]; forbidden {
-			continue
-		}
-		value := headers[key]
-		if !httpguts.ValidHeaderFieldValue(value) {
-			continue
-		}
-		fmt.Fprintf(b, "%s: %s\r\n", name, strings.Trim(value, " \t"))
+	for _, name := range slices.Sorted(maps.Keys(sanitized)) {
+		fmt.Fprintf(b, "%s: %s\r\n", name, sanitized[name])
 	}
 }
 
@@ -2659,17 +2861,30 @@ func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride strin
 		UserAgent: req.UserAgent, Referer: req.Referer, Headers: req.Headers,
 		ProxyURL: req.ProxyURL, DisableSystemProxy: req.DisableSystemProxy,
 	}
-	if isHTTP {
+	useProxyUpstream := isHTTP && thumbnailHTTPInputNeedsProxy(req)
+	if useProxyUpstream {
+		// Requests initially routed through the loopback proxy fail closed on a
+		// malformed field. The direct FFmpeg path sanitizes each field at the
+		// argv construction site instead (see writePreviewHeaderBlock and
+		// previewUserAgent): an unusable entry is dropped or falls back, so one
+		// bad header from playlist metadata cannot abort an otherwise usable
+		// thumbnail grab.
 		if err := opts.ValidateHeaders(); err != nil {
 			return nil, "", StreamMeta{}, fmt.Errorf("预览请求配置无效：%w", err)
 		}
 	}
-	useProxyUpstream := isHTTP && thumbnailHTTPInputNeedsProxy(req)
-	img, output, meta, err := m.grabFrame(ctx, ff, req, opts, isHTTP, useProxyUpstream)
+	// The proxy replays the configured fields itself, so it gets the same
+	// normalization the direct argv path applies field by field. This drops
+	// fields a Connection header nominated as hop-by-hop for this hop (which
+	// ApplyHeaders cannot know about), and it lets a direct grab that discarded
+	// a malformed field retry through the proxy with those sanitized fields
+	// instead of failing at proxy startup.
+	proxyOpts := previewProxyOptions(opts)
+	img, output, meta, err := m.grabFrame(ctx, ff, req, proxyOpts, isHTTP, useProxyUpstream)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) {
 		// The proxy can recover playlists on any path that reject FFmpeg's initial Range.
-		return m.grabFrame(ctx, ff, req, opts, true, true)
+		return m.grabFrame(ctx, ff, req, proxyOpts, true, true)
 	}
 	return img, output, meta, err
 }
@@ -2735,7 +2950,7 @@ func (w *boundedStderrWriter) String() string {
 	return w.head.String() + stderrTruncationMarker + string(w.tail)
 }
 
-func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest, opts source.SameOriginProxyOptions, isHTTP, useProxyUpstream bool) (image.Image, string, StreamMeta, error) {
+func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest, proxyOpts source.SameOriginProxyOptions, isHTTP, useProxyUpstream bool) (image.Image, string, StreamMeta, error) {
 	tempDir := ""
 	pattern := "kankan-thumb-*.jpg"
 	if m.cacheDir != "" {
@@ -2774,7 +2989,7 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	}
 
 	if useProxyUpstream {
-		localURL, stopProxy, pErr := source.StartSameOriginHTTPProxyWithOptions(ctx, req.StreamURL, opts)
+		localURL, stopProxy, pErr := source.StartSameOriginHTTPProxyWithOptions(ctx, req.StreamURL, proxyOpts)
 		if pErr != nil {
 			return nil, "", StreamMeta{}, fmt.Errorf("启动同源预览代理失败：%w", pErr)
 		}
@@ -2803,11 +3018,14 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 			}
 		}
 		if !useProxyUpstream {
-			ua := strings.TrimSpace(req.UserAgent)
-			if ua == "" {
-				ua = source.DefaultUserAgent()
+			// The header map can carry the channel's own User-Agent (an M3U
+			// http-header entry). It takes precedence over the dedicated
+			// field; previewProxyOptions resolves the same value for the
+			// proxied path, and a Connection nomination suppresses the
+			// argument entirely.
+			if ua, sendUA := previewUserAgent(req.Headers, req.UserAgent); sendUA {
+				args = append(args, "-user_agent", ua)
 			}
-			args = append(args, "-user_agent", ua)
 			var hdrBuf strings.Builder
 			writePreviewHeaderBlock(&hdrBuf, req.Headers)
 			if hdrBuf.Len() > 0 {

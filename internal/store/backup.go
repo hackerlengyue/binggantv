@@ -535,14 +535,18 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}
 
 	if legacyFavorites {
-		// Older opens also read this marker. A store containing legacy keys
-		// must rerun the existing migration rather than assume every key is canonical.
+		// Older opens also read this marker. A store containing legacy keys must rerun the
+		// existing migration rather than assume every key is canonical. The marker must stay
+		// below 4: a version 4 build (this build included) treats user_version 4 as fully
+		// migrated, so writing 4 would make it skip the legacy-favorite repair. Versions at or
+		// above 4 rerun their whole migration block for any stored version below their own, so
+		// 3 makes each of them repair the restored rows on the next Open.
 		version, err := schemaVersion(tx)
 		if err != nil {
 			return BackupRestoreSummary{}, err
 		}
-		if version == storeSchemaVersion {
-			if err := setSchemaVersion(tx, storeSchemaVersion-1); err != nil {
+		if version > legacyFavoritesPendingSchemaVersion {
+			if err := setSchemaVersion(tx, legacyFavoritesPendingSchemaVersion); err != nil {
 				return BackupRestoreSummary{}, err
 			}
 		}
@@ -646,6 +650,14 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 
 	if err := tx.Commit(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("commit backup import: %w", err)
+	}
+	// writeConfigRow persists every archived config as selected=0 and must not mutate the
+	// prepared snapshot before the transaction commits. Mirror that committed invariant onto
+	// the prepared configs now that the restore is durable.
+	for _, p := range prep.configs {
+		if p.Config.Archive {
+			p.Config.Selected = false
+		}
 	}
 	// A restore writes proxies, configs and the settings blob straight into the WAL, so the
 	// sidecars must be re-restricted immediately rather than at the next Open.
@@ -987,7 +999,7 @@ func reconcileBrowserBookmarksTx(tx *sql.Tx) error {
 }
 
 func execRestoreConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool, targetRev int64) error {
-	return writeConfigRow(ex, p, updateSelected, targetRev, true)
+	return writeConfigRow(ex, p, updateSelected, targetRev, true, false)
 }
 
 func validateBackupJSON(raw []byte) error {

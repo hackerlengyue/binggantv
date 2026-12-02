@@ -1,0 +1,2159 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/model"
+	"binggantv/internal/player"
+	"binggantv/internal/store"
+	"binggantv/internal/subtitle"
+)
+
+// newSettingsNativeSubtitleTestApp builds an app with a live native surface
+// that discovered embedded subtitle tracks while ffprobe metrics stayed
+// nil/empty — the state a native-only engine reaches before (or without) a
+// probe. The Settings window opens on the 字幕 selection with subtitles off.
+func newSettingsNativeSubtitleTestApp(t *testing.T, metrics *player.StreamMetrics, trackID int) (*app, *fakeNativePlayerSurface) {
+	t.Helper()
+	a := newApp()
+	a.settingsCategoryID = "video"
+	a.settings.subtitleSelection = "关闭"
+	a.settings.enableSubTranslation = false
+	a.player.sessionActive = true
+	a.player.subtitleMode = 0
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	surface := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive, a.player.nativeSurf = true, surface
+	a.player.nativeSnap = player.BackendSnapshot{
+		State:          "playing",
+		SubtitleTracks: []player.BackendTrack{{ID: trackID, Name: "English"}},
+	}
+	a.player.metrics = metrics
+	a.player.subTrackIdx = 0
+	t.Cleanup(a.stopPlayerSubtitles)
+	return a, surface
+}
+
+func settingsPageClick(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	if err := tt.Click(label); err != nil {
+		t.Fatalf("%v, visible text %v", err, tt.Texts())
+	}
+}
+
+// TestSettingsSubtitleAutoReenablesNativeTrackWithoutProbeMetrics pins the P2
+// bug: switching 字幕选择 from 关闭 back to 自动 must reselect the embedded
+// track that only the native engine discovered. With a nil metrics the old
+// guard skipped the restart and left the engine permanently on the off track.
+func TestSettingsSubtitleAutoReenablesNativeTrackWithoutProbeMetrics(t *testing.T) {
+	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	settingsPageClick(t, tt, "关闭") // open the select; the value is already 关闭
+	settingsPageClick(t, tt, "自动")
+
+	if a.settings.subtitleSelection != "自动" {
+		t.Fatalf("subtitle selection = %q, want 自动", a.settings.subtitleSelection)
+	}
+	if a.player.subtitleMode != 1 {
+		t.Fatalf("subtitle mode = %d, want 1", a.player.subtitleMode)
+	}
+	if got := surface.subtitleTrack; got != 7 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the engine's own track id 7", got)
+	}
+}
+
+// TestSettingsSubtitleAutoClampsNativeOnlyTrackIndex checks the menu index is
+// clamped against the engine's own track list when ffprobe metrics are nil;
+// clamping only against metrics left an out-of-range index in place.
+func TestSettingsSubtitleAutoClampsNativeOnlyTrackIndex(t *testing.T) {
+	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	a.player.subTrackIdx = 5
+	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	settingsPageClick(t, tt, "关闭")
+	settingsPageClick(t, tt, "自动")
+
+	if got := a.player.subTrackIdx; got != 0 {
+		t.Fatalf("subtitle track index = %d, want the clamped 0", got)
+	}
+	if got := surface.subtitleTrack; got != 7 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the clamped first track 7", got)
+	}
+}
+
+// TestSettingsSubtitleAutoUsesNativeTracksWhenProbeListEmpty covers the probe
+// having run but finding nothing while the engine reported a track.
+func TestSettingsSubtitleAutoUsesNativeTracksWhenProbeListEmpty(t *testing.T) {
+	metrics := &player.StreamMetrics{SubtitleTracks: []player.TrackItem{}}
+	a, surface := newSettingsNativeSubtitleTestApp(t, metrics, 7)
+	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	settingsPageClick(t, tt, "关闭")
+	settingsPageClick(t, tt, "自动")
+
+	if a.player.subtitleMode != 1 {
+		t.Fatalf("subtitle mode = %d, want 1", a.player.subtitleMode)
+	}
+	if got := surface.subtitleTrack; got != 7 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the engine's own track id 7", got)
+	}
+}
+
+// pinEmbeddedSubtitleExtraction pins extractor availability and replaces the
+// FFmpeg entry point so a test never launches a real process. run receives the
+// resolved subtitle-stream ordinal; returning nil without emitting cues models
+// a clean EOF, returning an error models an extractor failure.
+func pinEmbeddedSubtitleExtraction(t *testing.T, available bool, run func(ctx context.Context, trackIdx int) error) {
+	t.Helper()
+	previousFFmpeg := findEmbeddedSubtitleFFmpeg
+	previousStream := streamEmbeddedSubtitlesFn
+	findEmbeddedSubtitleFFmpeg = func(string) string {
+		if available {
+			return "ffmpeg-test-stub"
+		}
+		return ""
+	}
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		if run == nil {
+			return errors.New("unexpected embedded subtitle extraction")
+		}
+		return run(ctx, trackIdx)
+	}
+	t.Cleanup(func() {
+		findEmbeddedSubtitleFFmpeg = previousFFmpeg
+		streamEmbeddedSubtitlesFn = previousStream
+	})
+}
+
+// TestSettingsSubtitleTranslationTogglesNativeOnlyTrack pins the second half
+// of the P2 bug: with metrics nil, toggling 启用字幕翻译 on must hand rendering
+// to the Go overlay (off track) and toggling it off must give the engine its
+// own track back. The old metrics-only guard left both states unchanged.
+func TestSettingsSubtitleTranslationTogglesNativeOnlyTrack(t *testing.T) {
+	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	a.settingsCategoryID = "ai"
+	a.player.subtitleMode = 1
+	// A synchronous dispatcher keeps the extraction on the test goroutine: the
+	// toggle must actually reach the extractor instead of stopping at the
+	// no-dispatcher early return.
+	a.dispatchFn = func(fn func()) { fn() }
+	// Block the extractor until the pipeline is stopped so the assertion below
+	// cannot race a failed extraction restoring the native track.
+	pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	extractCalls := make(chan int, 4)
+	previousStream := streamEmbeddedSubtitlesFn
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		select {
+		case extractCalls <- trackIdx:
+		default:
+		}
+		return previousStream(ctx, ffmpegPath, mediaURL, userAgent, headers, proxyURL, disableSystemProxy, trackIdx, onCue)
+	}
+	t.Cleanup(func() { streamEmbeddedSubtitlesFn = previousStream })
+	tt := ui.NewTester(a.settingsWindowView, 960, 900)
+
+	settingsPageClick(t, tt, "启用字幕翻译")
+	if !a.settings.enableSubTranslation {
+		t.Fatal("enableSubTranslation stayed off after clicking 启用字幕翻译")
+	}
+	if got := surface.subtitleTrack; got != subtitleTrackOffID {
+		t.Fatalf("SelectSubtitleTrack with translation on = %d, want %d", got, subtitleTrackOffID)
+	}
+	select {
+	case <-extractCalls:
+	case <-time.After(3 * time.Second):
+		t.Fatal("toggling 启用字幕翻译 on never invoked the embedded-subtitle extractor")
+	}
+
+	settingsPageClick(t, tt, "启用字幕翻译")
+	if a.settings.enableSubTranslation {
+		t.Fatal("enableSubTranslation stayed on after clicking 启用字幕翻译 again")
+	}
+	if got := surface.subtitleTrack; got != 7 {
+		t.Fatalf("SelectSubtitleTrack with translation off = %d, want track 7", got)
+	}
+	select {
+	case trackIdx := <-extractCalls:
+		t.Fatalf("disabling translation invoked the extractor (ordinal %d); the engine's own track owns the captions again", trackIdx)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestSettingsEmbeddedSubtitleTrackCountPrefersNativeSnapshot locks the source
+// of truth used by the Settings handlers to the one nativeSubtitleTrackID
+// resolves against: the engine snapshot on a native surface, the probe metrics
+// everywhere else.
+func TestSettingsEmbeddedSubtitleTrackCountPrefersNativeSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		native  bool
+		snapIDs []int
+		metrics *player.StreamMetrics
+		want    int
+	}{
+		{name: "no sources", want: 0},
+		{name: "probe list only", metrics: &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{}, {}}}, want: 2},
+		{name: "native snapshot only", native: true, snapIDs: []int{7}, want: 1},
+		{name: "native snapshot beats empty probe list", native: true, snapIDs: []int{7}, metrics: &player.StreamMetrics{SubtitleTracks: []player.TrackItem{}}, want: 1},
+		{name: "native snapshot beats shorter probe list", native: true, snapIDs: []int{7, 8}, metrics: &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{}}}, want: 2},
+		{name: "probe list when snapshot has no tracks", native: true, metrics: &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{}, {}, {}}}, want: 3},
+		// A detached snapshot with a different length than the probe list: if
+		// the count ever read the stale engine list, this would report 3.
+		{name: "detached snapshot is ignored", snapIDs: []int{7, 8, 9}, metrics: &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{}}}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			if tc.native {
+				a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+			}
+			for _, id := range tc.snapIDs {
+				a.player.nativeSnap.SubtitleTracks = append(a.player.nativeSnap.SubtitleTracks, player.BackendTrack{ID: id})
+			}
+			a.player.metrics = tc.metrics
+			if got := a.embeddedSubtitleTrackCount(); got != tc.want {
+				t.Fatalf("embeddedSubtitleTrackCount = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// settingsNativeSubtitleHandoff is a three-track engine snapshot: the menu
+// ordinal 2 is French, so a shorter or reordered ffprobe list cannot share it
+// blindly.
+func settingsNativeSubtitleHandoff() []player.BackendTrack {
+	return []player.BackendTrack{
+		{ID: 7, Language: "eng", Name: "English"},
+		{ID: 8, Language: "spa", Name: "Spanish"},
+		{ID: 9, Language: "fre", Name: "French"},
+	}
+}
+
+// settingsNativeHandoffTestApp builds a live native session whose engine found
+// three subtitle tracks while ffprobe reported metrics (possibly shorter).
+func settingsNativeHandoffTestApp(t *testing.T, metrics *player.StreamMetrics) (*app, *fakeNativePlayerSurface) {
+	t.Helper()
+	a, surface := newSettingsNativeSubtitleTestApp(t, metrics, 7)
+	a.player.nativeSnap.SubtitleTracks = settingsNativeSubtitleHandoff()
+	a.player.subTrackIdx = 2
+	a.settings.subtitleSelection = "自动"
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.dispatchFn = func(fn func()) { fn() }
+	return a, surface
+}
+
+func settingsFakeSubtitleTrack(surface *fakeNativePlayerSurface) int {
+	surface.mu.Lock()
+	defer surface.mu.Unlock()
+	return surface.subtitleTrack
+}
+
+func settingsWaitFakeSubtitleTrack(t *testing.T, surface *fakeNativePlayerSurface, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got := settingsFakeSubtitleTrack(surface); got == want {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("SelectSubtitleTrack = %d, want %d", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexMapsMismatchedTrackLists pins the
+// extractor's ordinal resolution: the menu ordinal indexes the engine's list,
+// but FFmpeg needs an ordinal into the probed subtitle streams. A shorter or
+// reordered probe list must be matched or clamped instead of forwarding an
+// out-of-range ordinal (3 native tracks vs 1 probed track) or the wrong track.
+func TestSettingsEmbeddedSubtitleExtractIndexMapsMismatchedTrackLists(t *testing.T) {
+	native := settingsNativeSubtitleHandoff()
+	probeOnly := func(tracks ...player.TrackItem) *player.StreamMetrics {
+		return &player.StreamMetrics{SubtitleTracks: tracks}
+	}
+	for _, tc := range []struct {
+		name     string
+		native   []player.BackendTrack
+		detached bool
+		metrics  *player.StreamMetrics
+		idx      int
+		want     int
+	}{
+		{name: "shorter probe list with a conflicting track is unmatched", native: native, metrics: probeOnly(player.TrackItem{Language: "eng"}), idx: 2, want: -1},
+		{name: "shorter probe list without metadata falls back positionally", native: native, metrics: probeOnly(player.TrackItem{}), idx: 2, want: 0},
+		{name: "conflicting track at the menu ordinal is unmatched", native: native, metrics: probeOnly(player.TrackItem{Language: "eng"}, player.TrackItem{Language: "eng"}, player.TrackItem{Language: "eng"}), idx: 2, want: -1},
+		{name: "language match survives a reordered probe list", native: native, metrics: probeOnly(player.TrackItem{Language: "fre"}, player.TrackItem{Language: "eng"}, player.TrackItem{Language: "spa"}), idx: 2, want: 0},
+		{name: "attached native list matches by language", native: native, metrics: probeOnly(player.TrackItem{Language: "eng"}, player.TrackItem{Language: "fre"}, player.TrackItem{Language: "spa"}), idx: 2, want: 1},
+		{name: "detached native list does not remap", native: native, detached: true, metrics: probeOnly(player.TrackItem{Language: "eng"}, player.TrackItem{Language: "fre"}, player.TrackItem{Language: "spa"}), idx: 2, want: 2},
+		{name: "same order keeps the menu ordinal", native: native, metrics: probeOnly(player.TrackItem{Language: "eng"}, player.TrackItem{Language: "spa"}, player.TrackItem{Language: "fre"}), idx: 2, want: 2},
+		{name: "title match resolves the ordinal", native: native, metrics: probeOnly(player.TrackItem{Title: "French"}, player.TrackItem{Title: "English"}), idx: 2, want: 0},
+		{name: "no probe list uses the engine order", native: native, idx: 1, want: 1},
+		{name: "out-of-range native ordinal clamps", native: native, idx: 9, want: 0},
+		{name: "probe list only keeps the ordinal", metrics: probeOnly(player.TrackItem{}, player.TrackItem{}), idx: 1, want: 1},
+		{name: "probe list only clamps out-of-range", metrics: probeOnly(player.TrackItem{}, player.TrackItem{}), idx: 5, want: 0},
+		{name: "negative ordinal clamps", idx: -1, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			if tc.native != nil {
+				a.player.nativeSnap.SubtitleTracks = tc.native
+			}
+			if tc.native != nil && !tc.detached {
+				a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+			}
+			a.player.metrics = tc.metrics
+			if got := a.embeddedSubtitleExtractIndex(tc.idx); got != tc.want {
+				t.Fatalf("embeddedSubtitleExtractIndex(%d) = %d, want %d", tc.idx, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSettingsSubtitleTranslationKeepsNativeTrackWhenExtractorUnavailable pins
+// the P2 bug: enabling translation without an extractor must not select the
+// engine's off track, because the Go overlay can never replace the captions it
+// just removed.
+func TestSettingsSubtitleTranslationKeepsNativeTrackWhenExtractorUnavailable(t *testing.T) {
+	pinEmbeddedSubtitleExtraction(t, false, func(context.Context, int) error {
+		return errors.New("extractor must not run without FFmpeg")
+	})
+	a, surface := settingsNativeHandoffTestApp(t, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Language: "eng"}}})
+	a.settingsCategoryID = "ai"
+	a.settings.enableSubTranslation = false
+	tt := ui.NewTester(a.settingsWindowView, 960, 900)
+
+	settingsPageClick(t, tt, "启用字幕翻译")
+	if !a.settings.enableSubTranslation {
+		t.Fatal("enableSubTranslation stayed off after clicking 启用字幕翻译")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != 9 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the user's native track 9", got)
+	}
+	if got := a.player.subTrackIdx; got != 2 {
+		t.Fatalf("subTrackIdx = %d, want the preserved native selection 2", got)
+	}
+	if a.player.subFromEmbedded {
+		t.Fatal("an extraction was claimed without FFmpeg")
+	}
+	if !strings.Contains(a.player.subStatus, "FFmpeg") {
+		t.Fatalf("subStatus = %q, want the missing-FFmpeg notice", a.player.subStatus)
+	}
+}
+
+// TestSettingsSubtitleTranslationKeepsNativeTrackWithoutExtractionTarget
+// covers the other unextractable case: FFmpeg exists but there is no media
+// address to read, so the native track must stay selected as well.
+func TestSettingsSubtitleTranslationKeepsNativeTrackWithoutExtractionTarget(t *testing.T) {
+	pinEmbeddedSubtitleExtraction(t, true, func(context.Context, int) error {
+		return errors.New("extractor must not run without a target")
+	})
+	a, surface := settingsNativeHandoffTestApp(t, nil)
+
+	a.extractEmbeddedSubtitlesAsync("", "", nil, "", a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+
+	if got := settingsFakeSubtitleTrack(surface); got != 9 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the user's native track 9", got)
+	}
+	if a.player.subFromEmbedded {
+		t.Fatal("an extraction was claimed without a media target")
+	}
+}
+
+// TestSettingsSubtitleExtractionRestoresNativeTrackOnFailure pins the recovery
+// half of the P2 bug: once extraction has taken the native track down, an
+// error or a clean EOF without cues must hand captions back to the engine, and
+// the ordinal passed to FFmpeg must come from the probe list, not the
+// out-of-range menu index.
+func TestSettingsSubtitleExtractionRestoresNativeTrackOnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		run    func(context.Context, int) error
+		status string
+	}{
+		{name: "extractor error", run: func(context.Context, int) error { return errors.New("boom") }, status: "boom"},
+		{name: "clean EOF without cues", run: func(context.Context, int) error { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			trackIdxCh := make(chan int, 1)
+			pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+				trackIdxCh <- trackIdx
+				return tc.run(ctx, trackIdx)
+			})
+			// The probe lists the selected French track at its own ordinal 0;
+			// a probed English-only list is unmatched and must never extract.
+			a, surface := settingsNativeHandoffTestApp(t, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Language: "fre"}}})
+
+			a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+
+			select {
+			case got := <-trackIdxCh:
+				if got != 0 {
+					t.Fatalf("extractor ordinal = %d, want the probed French ordinal 0", got)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("extractor never ran")
+			}
+			settingsWaitFakeSubtitleTrack(t, surface, 9)
+			if tc.status != "" && !strings.Contains(a.player.subStatus, tc.status) {
+				t.Fatalf("subStatus = %q, want it to mention %q", a.player.subStatus, tc.status)
+			}
+		})
+	}
+}
+
+// TestSettingsSubtitleTranslationDisableRestoresOutOfRangeNativeTrack pins the
+// second P2 bug: a stale subTrackIdx (2 from a longer track list, or -1 from a
+// canceled selection) must not block the translation-off restart from clamping
+// it and giving the engine its first track back.
+func TestSettingsSubtitleTranslationDisableRestoresOutOfRangeNativeTrack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		idx  int
+	}{
+		{name: "index beyond the native list", idx: 2},
+		{name: "negative index", idx: -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+				<-ctx.Done()
+				return ctx.Err()
+			})
+			a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+			a.settingsCategoryID = "ai"
+			a.settings.enableSubTranslation = true
+			a.player.subtitleMode = 1
+			a.player.subTrackIdx = tc.idx
+			tt := ui.NewTester(a.settingsWindowView, 960, 900)
+
+			settingsPageClick(t, tt, "启用字幕翻译")
+			if a.settings.enableSubTranslation {
+				t.Fatal("enableSubTranslation stayed on after clicking 启用字幕翻译")
+			}
+			if got := a.player.subTrackIdx; got != 0 {
+				t.Fatalf("subTrackIdx = %d, want it normalized to the first track 0", got)
+			}
+			if got := settingsFakeSubtitleTrack(surface); got != 7 {
+				t.Fatalf("SelectSubtitleTrack = %d, want the engine's own track 7", got)
+			}
+		})
+	}
+}
+
+// TestSettingsRestoreIgnoresDetachedNativeSubtitleSnapshot pins the backup
+// restore guard: a warm-but-detached surface keeps the previous channel's
+// track list, which must not start an extraction for the restored session.
+func TestSettingsRestoreIgnoresDetachedNativeSubtitleSnapshot(t *testing.T) {
+	extracted := make(chan int, 1)
+	var extractCalls atomic.Int64
+	pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+		select {
+		case extracted <- trackIdx:
+		default:
+		}
+		return ctx.Err()
+	})
+	previousStream := streamEmbeddedSubtitlesFn
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		extractCalls.Add(1)
+		return previousStream(ctx, ffmpegPath, mediaURL, userAgent, headers, proxyURL, disableSystemProxy, trackIdx, onCue)
+	}
+	t.Cleanup(func() { streamEmbeddedSubtitlesFn = previousStream })
+	a := newTestAppWithStore(t)
+	// A synchronous dispatcher lets extractEmbeddedSubtitlesAsync reach the
+	// extractor, so a restore that wrongly started one can no longer pass by
+	// stopping at the missing-dispatcher guard.
+	a.dispatchFn = func(fn func()) { fn() }
+	a.settings.subtitleSelection = "自动"
+	a.player.sessionActive = true
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	a.player.subtitleMode = 1
+	a.player.subTrackIdx = 0
+	a.player.nativeActive, a.player.nativeSurf = false, nil
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: settingsNativeSubtitleHandoff()}
+	a.player.metrics = nil
+
+	a.applyRestoredBackupState(store.BackupRestoreMerge, store.BackupRestoreSummary{})
+
+	select {
+	case trackIdx := <-extracted:
+		t.Fatalf("restore started an extraction (ordinal %d) from a detached native snapshot", trackIdx)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := extractCalls.Load(); got != 0 {
+		t.Fatalf("backup restore invoked the embedded-subtitle extractor %d time(s) from a detached native snapshot", got)
+	}
+}
+
+// snapshotFeedbackSurface models the macOS backend's feedback: every
+// SelectSubtitleTrack call emits a fresh snapshot to the app, exactly like
+// Appleplayer.selectSubtitleTrack, which always calls emitSnapshot().
+type snapshotFeedbackSurface struct {
+	*fakeNativePlayerSurface
+	onSelect    func(trackID int)
+	selectCalls int
+}
+
+func (s *snapshotFeedbackSurface) SelectSubtitleTrack(trackID int) {
+	s.fakeNativePlayerSurface.SelectSubtitleTrack(trackID)
+	s.selectCalls++
+	if s.onSelect != nil {
+		s.onSelect(trackID)
+	}
+}
+
+// snapshotFeedbackApp installs a snapshot-emitting surface whose emitted
+// snapshot always reports the last selected track, the way the real engine
+// does.
+func snapshotFeedbackApp(t *testing.T, tracks []player.BackendTrack, selected int) (*app, *snapshotFeedbackSurface, uint64) {
+	t.Helper()
+	pinEmbeddedSubtitleExtraction(t, false, func(context.Context, int) error {
+		return errors.New("extractor must not run without FFmpeg")
+	})
+	a, fake := newSettingsNativeSubtitleTestApp(t, nil, tracks[0].ID)
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	// A real native load records the stream it opened; autoSelectNativeEmbeddedSubtitle
+	// only starts extraction while this target is known.
+	a.player.activeProbeURL = "https://example.test/live"
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: append([]player.BackendTrack(nil), tracks...)}
+	for i := range a.player.nativeSnap.SubtitleTracks {
+		a.player.nativeSnap.SubtitleTracks[i].Selected = a.player.nativeSnap.SubtitleTracks[i].ID == selected
+	}
+	surf := &snapshotFeedbackSurface{fakeNativePlayerSurface: fake}
+	a.player.nativeSurf = surf
+	reqID := a.player.loadReqID
+	surf.onSelect = func(trackID int) {
+		if surf.selectCalls > 10 {
+			// Stop a runaway recursion so the assertion reports the loop
+			// instead of the test crashing with a stack overflow.
+			return
+		}
+		snap := a.player.nativeSnap
+		snap.State = "playing"
+		tracks := append([]player.BackendTrack(nil), snap.SubtitleTracks...)
+		for i := range tracks {
+			tracks[i].Selected = tracks[i].ID == trackID
+		}
+		snap.SubtitleTracks = tracks
+		a.applyNativeSnapshot(surf, reqID, snap)
+	}
+	return a, surf, reqID
+}
+
+// TestSettingsNativeProbeKeepsFFprobeSubtitleOrder pins the P2 bug: the native
+// snapshot's own subtitle list replaced the FFprobe list before the extraction
+// ordinal was resolved, so a reordered engine list sent FFmpeg to the wrong
+// subtitle stream (French reported as engine ordinal 2 instead of FFmpeg
+// ordinal 1).
+func TestSettingsNativeProbeKeepsFFprobeSubtitleOrder(t *testing.T) {
+	a := newApp()
+	t.Cleanup(a.stopPlayerSubtitles)
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.sessionActive = true
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	surface := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive, a.player.nativeSurf = true, surface
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 7, Language: "eng", Name: "English"},
+		{ID: 9, Language: "jpn", Name: "Japanese"},
+		{ID: 8, Language: "fre", Name: "French"},
+	}}
+	a.player.loadReqID = 5
+	a.player.subTrackIdx = 2 // native menu ordinal: French
+
+	a.applyNativeProbeMetrics(5, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Title: "English", Language: "eng"},
+		{Title: "French", Language: "fre"},
+		{Title: "Japanese", Language: "jpn"},
+	}})
+
+	// The merge folds the engine order into metrics (the bug's precondition).
+	m := a.player.metrics
+	if m == nil || len(m.SubtitleTracks) != 3 || m.SubtitleTracks[1].Title != "Japanese" {
+		t.Fatalf("metrics subtitle tracks = %+v, want the engine order [English Japanese French]", m)
+	}
+	if got := a.embeddedSubtitleExtractIndex(2); got != 1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(2) = %d, want the FFprobe ordinal 1 (French)", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexResolvesDuplicateLabels pins the P2
+// bug: two identically labelled tracks always resolved to the first match, so
+// selecting the second "English" extracted the first one.
+func TestSettingsEmbeddedSubtitleExtractIndexResolvesDuplicateLabels(t *testing.T) {
+	englishPair := func() []player.BackendTrack {
+		return []player.BackendTrack{
+			{Name: "English", Language: "en"},
+			{Name: "English", Language: "en"},
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		native []player.BackendTrack
+		probed []player.TrackItem
+	}{
+		{
+			name: "matching backend ids",
+			native: []player.BackendTrack{
+				{ID: 2, Name: "English", Language: "en"},
+				{ID: 3, Name: "English", Language: "en"},
+			},
+			probed: []player.TrackItem{
+				{Index: 2, Title: "English", Language: "en"},
+				{Index: 3, Title: "English", Language: "en"},
+			},
+		},
+		{
+			name: "reordered unrelated backend ids",
+			native: []player.BackendTrack{
+				{ID: 9, Name: "English", Language: "en"},
+				{ID: 10, Name: "English", Language: "en"},
+			},
+			probed: []player.TrackItem{
+				{Index: 2, Title: "English", Language: "en"},
+				{Index: 3, Title: "English", Language: "en"},
+			},
+		},
+		{
+			name:   "identical labels without ids",
+			native: englishPair(),
+			probed: []player.TrackItem{
+				{Title: "English", Language: "en"},
+				{Title: "English", Language: "en"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+			a.player.nativeSnap.SubtitleTracks = tc.native
+			a.player.metrics = &player.StreamMetrics{SubtitleTracks: tc.probed}
+			if got := a.embeddedSubtitleExtractIndex(1); got != 1 {
+				t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want the second labelled track at ordinal 1", got)
+			}
+			if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+				t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want the first labelled track at ordinal 0", got)
+			}
+		})
+	}
+}
+
+// TestSettingsSubtitleMissingFFmpegDoesNotLoopOnNativeSnapshot pins the P2
+// feedback loop: without FFmpeg the fallback re-selected the native track, and
+// on macOS that selection emits a snapshot which re-entered extraction, which
+// re-selected the track again, forever.
+//
+// The fallback must still issue SelectSubtitleTrack exactly once even when the
+// engine already reports the track as Selected: mpv opens with sid=auto (so the
+// snapshot says Selected) but sub-visibility=no, and only our call turns the
+// captions on. The selection memo — not the engine flag — suppresses the
+// snapshot that call emits.
+func TestSettingsSubtitleMissingFFmpegDoesNotLoopOnNativeSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selected bool
+	}{
+		{name: "engine reports the track selected but hidden (mpv sid=auto)", selected: true},
+		{name: "engine has no track selected", selected: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, surf, reqID := snapshotFeedbackApp(t, []player.BackendTrack{{ID: 7, Name: "English", Language: "eng"}}, func() int {
+				if tc.selected {
+					return 7
+				}
+				return subtitleTrackOffID
+			}())
+
+			a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 0, reqID, a.player.subGen)
+
+			if got := surf.selectCalls; got != 1 {
+				t.Fatalf("SelectSubtitleTrack calls = %d, want exactly 1: the fallback must enable the engine track once and the snapshot it emits must not loop", got)
+			}
+			if a.player.subFromEmbedded {
+				t.Fatal("extraction was claimed without FFmpeg")
+			}
+			if !strings.Contains(a.player.subStatus, "FFmpeg") {
+				t.Fatalf("subStatus = %q, want the missing-FFmpeg notice", a.player.subStatus)
+			}
+		})
+	}
+}
+
+// TestSettingsSubtitleMissingFFmpegRetriesAfterTrackSwitch proves the
+// missing-FFmpeg memo is scoped to one attempt: the guard must reset when the
+// user selects a different track (which bumps subGen in stopPlayerSubtitles).
+func TestSettingsSubtitleMissingFFmpegRetriesAfterTrackSwitch(t *testing.T) {
+	a, surf, reqID := snapshotFeedbackApp(t, []player.BackendTrack{
+		{ID: 7, Name: "English", Language: "eng"},
+		{ID: 8, Name: "Spanish", Language: "spa"},
+	}, subtitleTrackOffID)
+
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 0, reqID, a.player.subGen)
+	if got := surf.selectCalls; got != 1 {
+		t.Fatalf("first attempt SelectSubtitleTrack calls = %d, want 1", got)
+	}
+
+	// The user picks the second track: stopPlayerSubtitles bumps subGen.
+	a.player.subGen++
+	a.player.subTrackIdx = 1
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 1, reqID, a.player.subGen)
+	if got := surf.selectCalls; got != 2 {
+		t.Fatalf("SelectSubtitleTrack calls after switching tracks = %d, want 2 (the memo must reset)", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleLateProbeCorrectsRunningExtraction pins the P2
+// bug: native telemetry can start the extraction before FFprobe finishes, and
+// the extractor then reads the menu ordinal. When the finished FFprobe list
+// resolves the selected track to a different container ordinal, keeping the
+// running extraction translates the wrong stream forever; it must be cancelled
+// and restarted on the FFprobe ordinal.
+func TestSettingsEmbeddedSubtitleLateProbeCorrectsRunningExtraction(t *testing.T) {
+	ordinals := make(chan int, 8)
+	pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+		select {
+		case ordinals <- trackIdx:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	nextOrdinal := func() int {
+		t.Helper()
+		select {
+		case got := <-ordinals:
+			return got
+		case <-time.After(3 * time.Second):
+			t.Fatal("embedded subtitle extractor never started")
+			return -1
+		}
+	}
+	a := newApp()
+	t.Cleanup(a.stopPlayerSubtitles)
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.sessionActive = true
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	a.dispatchFn = func(fn func()) { fn() }
+	surface := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive, a.player.nativeSurf = true, surface
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 7, Language: "eng", Name: "English"},
+		{ID: 9, Language: "jpn", Name: "Japanese"},
+		{ID: 8, Language: "fre", Name: "French"},
+	}}
+	a.player.subTrackIdx = 2 // engine menu ordinal: French
+
+	// Native telemetry arrives first: the extractor starts on the menu ordinal,
+	// the only ordering evidence available before FFprobe reports.
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 2, a.player.loadReqID, a.player.subGen)
+	if got := nextOrdinal(); got != 2 {
+		t.Fatalf("initial extractor ordinal = %d, want the engine menu ordinal 2", got)
+	}
+
+	// FFprobe reports the container order: French is subtitle ordinal 1.
+	a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Title: "English", Language: "eng"},
+		{Title: "French", Language: "fre"},
+		{Title: "Japanese", Language: "jpn"},
+	}})
+
+	if got := nextOrdinal(); got != 1 {
+		t.Fatalf("corrected extractor ordinal = %d, want the FFprobe ordinal 1 (French)", got)
+	}
+	if got := a.playerExtra().subExtractIdx; got != 1 {
+		t.Fatalf("running extraction ordinal = %d, want the corrected 1", got)
+	}
+	if !a.player.subFromEmbedded {
+		t.Fatal("the corrected extraction is not claimed; the native track would render on top of it")
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexPrefersTrackIDOverDuplicateLabel
+// pins the P2 bug: KSPlayer appends "(hearing impaired)" to a decorated track,
+// while FFprobe keeps the container title. Two streams then share the label
+// "English" on the probed side, and the title occurrence match paired the
+// second engine track with the first probed one. The exact backend stream id
+// (KSPlayer reports the FFmpeg index) must win over label order.
+func TestSettingsEmbeddedSubtitleExtractIndexPrefersTrackIDOverDuplicateLabel(t *testing.T) {
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap.SubtitleTracks = []player.BackendTrack{
+		{ID: 3, Name: "English (hearing impaired)", Language: "eng"},
+		{ID: 4, Name: "English", Language: "eng"},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 3, Title: "English", Language: "eng"},
+		{Index: 4, Title: "English", Language: "eng"},
+	}}
+	if got := a.embeddedSubtitleExtractIndex(1); got != 1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want stream id 4 at ordinal 1 (not the first duplicate label)", got)
+	}
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want stream id 3 at ordinal 0", got)
+	}
+}
+
+// TestSettingsSubtitleMissingFFmpegReselectsAfterEngineHandover pins the P2
+// bug: the missing-FFmpeg memo only keyed on (load, subGen, menu index), so a
+// KSPlayer → AVPlayer handover inside the same load returned early and left
+// the replacement engine on its default (hidden) track. The memo must include
+// the target backend id and engine instance.
+func TestSettingsSubtitleMissingFFmpegReselectsAfterEngineHandover(t *testing.T) {
+	a, surf, reqID := snapshotFeedbackApp(t, []player.BackendTrack{
+		{ID: 9, Name: "English", Language: "eng"},
+	}, subtitleTrackOffID)
+
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 0, reqID, a.player.subGen)
+	if surf.selectCalls != 1 || settingsFakeSubtitleTrack(surf.fakeNativePlayerSurface) != 9 {
+		t.Fatalf("first engine: SelectSubtitleTrack calls = %d, track = %d; want 1 and 9", surf.selectCalls, settingsFakeSubtitleTrack(surf.fakeNativePlayerSurface))
+	}
+
+	// Handover within the same load and subtitle generation: AVPlayer reports
+	// its own track id at the same menu index.
+	a.player.nativeSnap = player.BackendSnapshot{
+		State:          "playing",
+		ActiveEngine:   "avplayer",
+		SubtitleTracks: []player.BackendTrack{{ID: 21, Name: "English", Language: "eng"}},
+	}
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 0, reqID, a.player.subGen)
+	if surf.selectCalls != 2 {
+		t.Fatalf("SelectSubtitleTrack calls after the handover = %d, want 2: the replacement engine never got its track", surf.selectCalls)
+	}
+	if got := settingsFakeSubtitleTrack(surf.fakeNativePlayerSurface); got != 21 {
+		t.Fatalf("SelectSubtitleTrack after the handover = %d, want the replacement engine's track 21", got)
+	}
+
+	// The snapshot the replacement selection emits must not re-enter the
+	// fallback and loop.
+	a.applyNativeSnapshot(surf, reqID, a.player.nativeSnap)
+	if surf.selectCalls != 2 {
+		t.Fatalf("SelectSubtitleTrack calls after an unchanged snapshot = %d, want the memo to suppress the loop", surf.selectCalls)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleZeroCueEOFDefersNativeRestore pins the P2 bug:
+// FFprobe can start and end the extraction with zero cues before the native
+// backend delivers its first track list. The restore then returned early while
+// the subFromEmbedded claim stayed set, so the later snapshot could neither
+// restart extraction nor give the engine its captions back. The claim must be
+// released, the failure memoized (no extraction loop), and the native track
+// restored once its backend id is known.
+func TestSettingsEmbeddedSubtitleZeroCueEOFDefersNativeRestore(t *testing.T) {
+	var extractCalls atomic.Int64
+	pinEmbeddedSubtitleExtraction(t, true, func(context.Context, int) error {
+		extractCalls.Add(1)
+		return nil // clean EOF without cues, e.g. a bitmap-only track
+	})
+	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 9)
+	a.player.nativeSnap.SubtitleTracks = nil // the engine has not reported tracks yet
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.activeProbeURL = "https://example.test/live"
+	var mu sync.Mutex
+	var queue []func()
+	a.dispatchFn = func(fn func()) {
+		mu.Lock()
+		queue = append(queue, fn)
+		mu.Unlock()
+	}
+	drain := func() {
+		for {
+			mu.Lock()
+			if len(queue) == 0 {
+				mu.Unlock()
+				return
+			}
+			fn := queue[0]
+			queue = queue[1:]
+			mu.Unlock()
+			fn()
+		}
+	}
+	waitQueued := func() {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			mu.Lock()
+			n := len(queue)
+			mu.Unlock()
+			if n > 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the zero-cue extraction never reported its EOF")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 0, a.player.loadReqID, a.player.subGen)
+	waitQueued()
+	drain()
+
+	if a.player.subFromEmbedded {
+		t.Fatal("zero-cue EOF left the extraction claim set; the later snapshot could never restore native captions")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != subtitleTrackOffID {
+		t.Fatalf("native track = %d before the engine reported its track list, want off (%d)", got, subtitleTrackOffID)
+	}
+
+	reqID := a.player.loadReqID
+	snap := player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{{ID: 9, Name: "English"}}}
+	a.applyNativeSnapshot(surface, reqID, snap)
+	if got := settingsFakeSubtitleTrack(surface); got != 9 {
+		t.Fatalf("native track = %d after the track list arrived, want the deferred restore of 9", got)
+	}
+	// A repeat snapshot (the kind SelectSubtitleTrack itself emits) must neither
+	// restore again nor restart the failed extraction.
+	a.applyNativeSnapshot(surface, reqID, snap)
+	if got := settingsFakeSubtitleTrack(surface); got != 9 {
+		t.Fatalf("native track = %d after a repeat snapshot, want 9", got)
+	}
+	if got := extractCalls.Load(); got != 1 {
+		t.Fatalf("extractor runs = %d, want 1: the failed extraction must not restart in a loop", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleEOFRaceKeepsSingleRenderer reproduces the P2
+// race: a cue batch is published to the UI thread while EOF's empty-cues
+// fallback is queued behind it, but the UI thread runs the restore first. The
+// restore must not hand captions back to the engine once any cue was extracted,
+// or the native track and the overlay both draw.
+func TestSettingsEmbeddedSubtitleEOFRaceKeepsSingleRenderer(t *testing.T) {
+	// The probe pairs the selected French track with its own ordinal 0, so the
+	// extraction starts and the race below is exercised.
+	a, surface := settingsNativeHandoffTestApp(t, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Language: "fre"}}})
+
+	// Defer UI callbacks; draining LIFO runs the EOF restore before the cue
+	// batch that was published earlier, exactly the reported interleaving.
+	var mu sync.Mutex
+	var queue []func()
+	a.dispatchFn = func(fn func()) {
+		mu.Lock()
+		queue = append(queue, fn)
+		mu.Unlock()
+	}
+	previousFFmpeg := findEmbeddedSubtitleFFmpeg
+	previousStream := streamEmbeddedSubtitlesFn
+	findEmbeddedSubtitleFFmpeg = func(string) string { return "ffmpeg-test-stub" }
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		// One full batch publishes immediately from the extraction goroutine,
+		// so its UI delivery is queued before EOF's fallback.
+		for i := 0; i < embeddedCueBatchSize; i++ {
+			onCue(subtitle.Cue{Start: time.Duration(i) * time.Second, End: time.Duration(i)*time.Second + time.Second, Text: "line"})
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		findEmbeddedSubtitleFFmpeg = previousFFmpeg
+		streamEmbeddedSubtitlesFn = previousStream
+	})
+
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		n := len(queue)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d UI callback(s) queued, want the cue batch and the EOF fallback", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for {
+		mu.Lock()
+		if len(queue) == 0 {
+			mu.Unlock()
+			break
+		}
+		fn := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		mu.Unlock()
+		fn()
+	}
+
+	if got := settingsFakeSubtitleTrack(surface); got != subtitleTrackOffID {
+		t.Fatalf("native subtitle track = %d after EOF with extracted cues, want off (%d): both renderers drew captions", got, subtitleTrackOffID)
+	}
+	if len(a.player.subCues) == 0 {
+		t.Fatal("overlay never activated even though a cue batch was extracted")
+	}
+}
+
+// TestSettingsEmbeddedCueBatchHidesRestoredNativeTrack pins the UI-thread
+// defense: a batch that still lands after a zero-cue restore turned the
+// engine's own track back on must hide that track before drawing cues.
+func TestSettingsEmbeddedCueBatchHidesRestoredNativeTrack(t *testing.T) {
+	a, surface := settingsNativeHandoffTestApp(t, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Language: "eng"}}})
+	a.player.nativeSnap.SubtitleTracks[2].Selected = true
+
+	a.applyEmbeddedCueBatch(a.player.loadReqID, a.player.subGen, []subtitle.Cue{{Start: 0, End: time.Second, Text: "hello"}})
+
+	if got := settingsFakeSubtitleTrack(surface); got != subtitleTrackOffID {
+		t.Fatalf("SelectSubtitleTrack = %d after a late cue batch, want off (%d)", got, subtitleTrackOffID)
+	}
+	if len(a.player.subCues) != 1 {
+		t.Fatalf("subCues = %d, want the published batch", len(a.player.subCues))
+	}
+}
+
+// settingsOrderedNativeSubtitleTracks is the engine's own order of a load whose
+// container order is [English, French, Japanese]: menu ordinal 2 is French.
+func settingsOrderedNativeSubtitleTracks() []player.BackendTrack {
+	return []player.BackendTrack{
+		{ID: 7, Language: "eng", Name: "English"},
+		{ID: 9, Language: "jpn", Name: "Japanese"},
+		{ID: 8, Language: "fre", Name: "French"},
+	}
+}
+
+// settingsOrderedProbedSubtitleTracks is the FFprobe container order of the
+// same load: French is subtitle ordinal 1, Japanese is ordinal 2.
+func settingsOrderedProbedSubtitleTracks() []player.TrackItem {
+	return []player.TrackItem{
+		{Title: "English", Language: "eng"},
+		{Title: "French", Language: "fre"},
+		{Title: "Japanese", Language: "jpn"},
+	}
+}
+
+// TestSettingsEmbeddedSubtitleLateNativeSnapshotCorrectsExtraction pins the P2
+// bug: FFprobe can finish before the engine reports its first subtitle list, so
+// the extraction started on the menu ordinal and no FFprobe data existed yet to
+// remap it. When the engine's own list arrived later, the extraction was already
+// claimed and the native-snapshot path skipped the remap, leaving the extractor
+// reading the wrong container stream forever. The snapshot must resolve the
+// selected track again and restart the extraction on the FFprobe ordinal.
+func TestSettingsEmbeddedSubtitleLateNativeSnapshotCorrectsExtraction(t *testing.T) {
+	ordinals := make(chan int, 8)
+	pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+		select {
+		case ordinals <- trackIdx:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	nextOrdinal := func() int {
+		t.Helper()
+		select {
+		case got := <-ordinals:
+			return got
+		case <-time.After(3 * time.Second):
+			t.Fatal("embedded subtitle extractor never started")
+			return -1
+		}
+	}
+	a := newApp()
+	t.Cleanup(a.stopPlayerSubtitles)
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.sessionActive = true
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	a.player.activeProbeURL = "https://example.test/live"
+	a.dispatchFn = func(fn func()) { fn() }
+	surface := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive, a.player.nativeSurf = true, surface
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing"} // the engine has not reported tracks yet
+	a.player.subTrackIdx = 2
+
+	// FFprobe arrives first: with no engine list to match against, the extractor
+	// starts on the provisional menu ordinal 2.
+	a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: settingsOrderedProbedSubtitleTracks()})
+	if got := nextOrdinal(); got != 2 {
+		t.Fatalf("initial extractor ordinal = %d, want the provisional menu ordinal 2", got)
+	}
+
+	// The engine finally reports its own order: menu ordinal 2 is French, which
+	// FFprobe stores at ordinal 1.
+	a.applyNativeSnapshot(surface, a.player.loadReqID, player.BackendSnapshot{
+		State:          "playing",
+		SubtitleTracks: settingsOrderedNativeSubtitleTracks(),
+	})
+
+	if got := nextOrdinal(); got != 1 {
+		t.Fatalf("corrected extractor ordinal = %d, want the FFprobe ordinal 1 (French)", got)
+	}
+	if got := a.playerExtra().subExtractIdx; got != 1 {
+		t.Fatalf("running extraction ordinal = %d, want the corrected 1", got)
+	}
+	if !a.player.subFromEmbedded {
+		t.Fatal("the corrected extraction is not claimed; the engine's track would render on top of it")
+	}
+}
+
+// subtitleExtractionQueue defers dispatcher callbacks so a test can wait for
+// the extraction goroutine to hand one over and then run it on the test
+// goroutine, which keeps every state assertion free of goroutine races.
+type subtitleExtractionQueue struct {
+	mu    sync.Mutex
+	queue []func()
+}
+
+func installSubtitleExtractionQueue(a *app) *subtitleExtractionQueue {
+	q := &subtitleExtractionQueue{}
+	a.dispatchFn = q.dispatch
+	return q
+}
+
+func (q *subtitleExtractionQueue) dispatch(fn func()) {
+	q.mu.Lock()
+	q.queue = append(q.queue, fn)
+	q.mu.Unlock()
+}
+
+func (q *subtitleExtractionQueue) wait(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		q.mu.Lock()
+		n := len(q.queue)
+		q.mu.Unlock()
+		if n > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the extraction never reported back to the UI thread")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (q *subtitleExtractionQueue) drain() {
+	for {
+		q.mu.Lock()
+		if len(q.queue) == 0 {
+			q.mu.Unlock()
+			return
+		}
+		fn := q.queue[0]
+		q.queue = q.queue[1:]
+		q.mu.Unlock()
+		fn()
+	}
+}
+
+// pinFirstZeroCueExtraction pins the extractor so its first run ends with a
+// clean EOF and no cues (a provisional run that read a track without text) and
+// every later run blocks until the pipeline is stopped. It returns the ordered
+// channel of FFmpeg subtitle ordinals the runs received.
+func pinFirstZeroCueExtraction(t *testing.T) chan int {
+	t.Helper()
+	var calls atomic.Int64
+	ordinals := make(chan int, 8)
+	previousFFmpeg := findEmbeddedSubtitleFFmpeg
+	previousStream := streamEmbeddedSubtitlesFn
+	findEmbeddedSubtitleFFmpeg = func(string) string { return "ffmpeg-test-stub" }
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		select {
+		case ordinals <- trackIdx:
+		default:
+		}
+		if calls.Add(1) == 1 {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	t.Cleanup(func() {
+		findEmbeddedSubtitleFFmpeg = previousFFmpeg
+		streamEmbeddedSubtitlesFn = previousStream
+	})
+	return ordinals
+}
+
+func nextSubtitleExtractionOrdinal(t *testing.T, ordinals <-chan int) int {
+	t.Helper()
+	select {
+	case got := <-ordinals:
+		return got
+	case <-time.After(3 * time.Second):
+		t.Fatal("embedded subtitle extractor never started")
+		return -1
+	}
+}
+
+// TestSettingsEmbeddedSubtitleZeroCueFailureRetriesOnCorrectedOrdinal pins the
+// P2 bug: a provisional extraction (started before FFprobe and the engine
+// agreed on the container order) fails with zero cues on the menu ordinal, and
+// that failure memo suppressed every later attempt — including the corrected
+// ordinal a late track list resolves — so translation never started. The memo
+// must be keyed on the FFprobe ordinal FFmpeg actually read, and the corrected
+// ordinal must restart the extraction.
+func TestSettingsEmbeddedSubtitleZeroCueFailureRetriesOnCorrectedOrdinal(t *testing.T) {
+	newProvisionalApp := func(t *testing.T) (*app, *fakeNativePlayerSurface) {
+		t.Helper()
+		a := newApp()
+		t.Cleanup(a.stopPlayerSubtitles)
+		a.settings.enableSubTranslation = true
+		a.player.subtitleMode = 1
+		a.player.sessionActive = true
+		a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+		a.player.activeProbeURL = "https://example.test/live"
+		a.player.subTrackIdx = 2
+		surface := newFakeNativePlayerSurface(backendKindAppleplayer)
+		a.player.nativeActive, a.player.nativeSurf = true, surface
+		return a, surface
+	}
+	assertFailedOn := func(t *testing.T, a *app, wantIdx int) {
+		t.Helper()
+		ex := a.playerExtra()
+		if !ex.subEmbedFailureHit {
+			t.Fatal("the zero-cue EOF was not memoized; a retry could loop")
+		}
+		if got := ex.subEmbedFailureKey.extractIdx; got != wantIdx {
+			t.Fatalf("failed extraction ordinal = %d, want the provisional %d", got, wantIdx)
+		}
+		if a.player.subFromEmbedded {
+			t.Fatal("the failed extraction still claims the overlay")
+		}
+	}
+
+	t.Run("late native track list resolves the failed ordinal", func(t *testing.T) {
+		ordinals := pinFirstZeroCueExtraction(t)
+		a, surface := newProvisionalApp(t)
+		a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: settingsOrderedNativeSubtitleTracks()}
+		queue := installSubtitleExtractionQueue(a)
+
+		// Only the engine list exists yet; the extractor starts on its menu
+		// ordinal 2 and ends with a clean EOF.
+		a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 2, a.player.loadReqID, a.player.subGen)
+		if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 2 {
+			t.Fatalf("provisional extractor ordinal = %d, want the menu ordinal 2", got)
+		}
+		queue.wait(t)
+		queue.drain()
+		assertFailedOn(t, a, 2)
+		if got := settingsFakeSubtitleTrack(surface); got != 8 {
+			t.Fatalf("native track = %d after the zero-cue restore, want the engine's French track 8", got)
+		}
+
+		// FFprobe finally reports the container order: French is ordinal 1. The
+		// stale memo must not suppress the corrected extraction.
+		a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: settingsOrderedProbedSubtitleTracks()})
+		if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 1 {
+			t.Fatalf("corrected extractor ordinal = %d, want the FFprobe ordinal 1 (French)", got)
+		}
+		if got := a.playerExtra().subExtractIdx; got != 1 {
+			t.Fatalf("running extraction ordinal = %d, want the corrected 1", got)
+		}
+		if !a.player.subFromEmbedded {
+			t.Fatal("the corrected extraction is not claimed; translation never restarted")
+		}
+	})
+
+	t.Run("late FFprobe list resolves the failed ordinal", func(t *testing.T) {
+		ordinals := pinFirstZeroCueExtraction(t)
+		a, surface := newProvisionalApp(t)
+		a.player.nativeSnap = player.BackendSnapshot{State: "playing"} // the engine has not reported tracks yet
+		queue := installSubtitleExtractionQueue(a)
+
+		// FFprobe arrives first with no engine list to map against; the
+		// provisional extraction reads the menu ordinal and fails with zero cues.
+		a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: settingsOrderedProbedSubtitleTracks()})
+		if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 2 {
+			t.Fatalf("provisional extractor ordinal = %d, want the menu ordinal 2", got)
+		}
+		queue.wait(t)
+		queue.drain()
+		assertFailedOn(t, a, 2)
+		if got := settingsFakeSubtitleTrack(surface); got != subtitleTrackOffID {
+			t.Fatalf("native track = %d before the engine reported any track, want off (%d)", got, subtitleTrackOffID)
+		}
+
+		// The engine finally reports its own order: menu ordinal 2 is French at
+		// FFprobe ordinal 1. The snapshot must clear the stale memo and restart
+		// the extraction on the corrected ordinal.
+		a.applyNativeSnapshot(surface, a.player.loadReqID, player.BackendSnapshot{
+			State:          "playing",
+			SubtitleTracks: settingsOrderedNativeSubtitleTracks(),
+		})
+		if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 1 {
+			t.Fatalf("corrected extractor ordinal = %d, want the FFprobe ordinal 1 (French)", got)
+		}
+		if got := a.playerExtra().subExtractIdx; got != 1 {
+			t.Fatalf("running extraction ordinal = %d, want the corrected 1", got)
+		}
+		if !a.player.subFromEmbedded {
+			t.Fatal("the corrected extraction is not claimed; translation never restarted")
+		}
+	})
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexLibmpvIDDoesNotOverrideTitle pins the
+// P2 bug: libmpv numbers its subtitle tracks from 1 while FFprobe reports
+// container stream indices, so libmpv's id 2 can equal the FFprobe index of a
+// different stream. The id guard only checked for a shared language, which let
+// a colliding id win before the exact title match and extracted "Full" instead
+// of "Forced". A conflicting non-empty title (after stripping engine
+// decorations) must reject the id match.
+func TestSettingsEmbeddedSubtitleExtractIndexLibmpvIDDoesNotOverrideTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		native []player.BackendTrack
+		probed []player.TrackItem
+	}{
+		{
+			name: "shared language cannot make the colliding id agree",
+			native: []player.BackendTrack{
+				{ID: 1, Name: "Full", Language: "eng"},
+				{ID: 2, Name: "Forced", Language: "eng"},
+			},
+			probed: []player.TrackItem{
+				{Index: 2, Title: "Full", Language: "eng"},
+				{Index: 3, Title: "Forced", Language: "eng"},
+			},
+		},
+		{
+			name:   "no language at all still prefers the exact title",
+			native: []player.BackendTrack{{ID: 2, Name: "Forced"}},
+			probed: []player.TrackItem{
+				{Index: 2, Title: "Full"},
+				{Index: 3, Title: "Forced"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindLibmpv)
+			a.player.nativeSnap.SubtitleTracks = tc.native
+			a.player.metrics = &player.StreamMetrics{SubtitleTracks: tc.probed}
+
+			lastNative := len(tc.native) - 1
+			want := len(tc.probed) - 1
+			if got := a.embeddedSubtitleExtractIndex(lastNative); got != want {
+				t.Fatalf("embeddedSubtitleExtractIndex(%d) = %d, want the exact title match at FFprobe ordinal %d", lastNative, got, want)
+			}
+		})
+	}
+
+	// The KSPlayer duplicate-label pairing must keep working: its decorated
+	// "(hearing impaired)" suffix is compatible with the plain container title,
+	// so the shared stream id still decides which duplicate is which.
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap.SubtitleTracks = []player.BackendTrack{
+		{ID: 3, Name: "English (hearing impaired)", Language: "eng"},
+		{ID: 4, Name: "English", Language: "eng"},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 3, Title: "English", Language: "eng"},
+		{Index: 4, Title: "English", Language: "eng"},
+	}}
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want the decorated track's stream id 3 at ordinal 0", got)
+	}
+	if got := a.embeddedSubtitleExtractIndex(1); got != 1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want the plain track's stream id 4 at ordinal 1", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexDuplicateLibmpvLabelsUseOccurrence
+// pins the P2 bug: libmpv numbers subtitle tracks from 1 while FFprobe reports
+// container stream indexes, so selecting libmpv's second "English" track
+// (id 2) matched FFprobe's stream index 2 (the first "English") before the
+// duplicate occurrence match ran, extracting the wrong stream. Because the
+// engine lists do not share an id space, the id must never decide; the k-th
+// occurrence of the shared label is the only correct pairing.
+func TestSettingsEmbeddedSubtitleExtractIndexDuplicateLibmpvLabelsUseOccurrence(t *testing.T) {
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindLibmpv)
+	a.player.nativeSnap = player.BackendSnapshot{
+		ActiveEngine: player.EngineMPV,
+		SubtitleTracks: []player.BackendTrack{
+			{ID: 1, Name: "English", Language: "eng"},
+			{ID: 2, Name: "English", Language: "eng"},
+		},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 2, Title: "English", Language: "eng"},
+		{Index: 3, Title: "English", Language: "eng"},
+	}}
+
+	if got := a.embeddedSubtitleExtractIndex(1); got != 1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want the second probed occurrence at ordinal 1 (libmpv id 2 is not FFprobe stream index 2)", got)
+	}
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want the first probed occurrence at ordinal 0", got)
+	}
+
+	// The id-space check is independent of the engine token: a KSPlayer list
+	// whose ids really are stream indexes must keep resolving duplicates by id.
+	a = newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{
+		ActiveEngine: "ksplayer",
+		SubtitleTracks: []player.BackendTrack{
+			{ID: 3, Name: "English (hearing impaired)", Language: "eng"},
+			{ID: 4, Name: "English", Language: "eng"},
+		},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 3, Title: "English", Language: "eng"},
+		{Index: 4, Title: "English", Language: "eng"},
+	}}
+	if got := a.embeddedSubtitleExtractIndex(1); got != 1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want KSPlayer stream id 4 at ordinal 1", got)
+	}
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want KSPlayer stream id 3 at ordinal 0", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleRemappedRetryZeroCueRestoresNativeTrackAgain
+// pins the P2 bug: a provisional extraction fails with zero cues and restores
+// the engine's French track 8 (recording that selection in the memo). FFprobe
+// then remaps the ordinal, the retry turns captions off again, and that retry
+// also ends without cues. The memo still held track 8, so the second restore
+// was suppressed and the viewer was left with captions stuck off. Turning the
+// captions off must reset the memo so the restore can select track 8 again,
+// while an unchanged snapshot afterwards must neither re-select nor re-extract.
+func TestSettingsEmbeddedSubtitleRemappedRetryZeroCueRestoresNativeTrackAgain(t *testing.T) {
+	var extractCalls atomic.Int64
+	ordinals := make(chan int, 8)
+	previousFFmpeg := findEmbeddedSubtitleFFmpeg
+	previousStream := streamEmbeddedSubtitlesFn
+	findEmbeddedSubtitleFFmpeg = func(string) string { return "ffmpeg-test-stub" }
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		extractCalls.Add(1)
+		select {
+		case ordinals <- trackIdx:
+		default:
+		}
+		// Every run ends with a clean EOF and zero cues.
+		return nil
+	}
+	t.Cleanup(func() {
+		findEmbeddedSubtitleFFmpeg = previousFFmpeg
+		streamEmbeddedSubtitlesFn = previousStream
+	})
+
+	a := newApp()
+	t.Cleanup(a.stopPlayerSubtitles)
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.sessionActive = true
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	a.player.activeProbeURL = "https://example.test/live"
+	a.player.subTrackIdx = 2 // engine menu ordinal: French
+	surface := &snapshotFeedbackSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer)}
+	a.player.nativeActive, a.player.nativeSurf = true, surface
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: settingsOrderedNativeSubtitleTracks()}
+	queue := installSubtitleExtractionQueue(a)
+
+	// Provisional run: the engine order is all the app knows yet, so the
+	// extractor reads the menu ordinal and ends with zero cues; the restore
+	// hands the engine its French track 8 back.
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 2, a.player.loadReqID, a.player.subGen)
+	if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 2 {
+		t.Fatalf("provisional extractor ordinal = %d, want the menu ordinal 2", got)
+	}
+	queue.wait(t)
+	queue.drain()
+	if got := settingsFakeSubtitleTrack(surface.fakeNativePlayerSurface); got != 8 {
+		t.Fatalf("native track = %d after the provisional zero-cue restore, want the engine's French track 8", got)
+	}
+
+	// FFprobe reports the container order: French is ordinal 1, so the retry
+	// starts on the corrected ordinal and turns the native captions off again.
+	a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: settingsOrderedProbedSubtitleTracks()})
+	if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 1 {
+		t.Fatalf("corrected extractor ordinal = %d, want the FFprobe ordinal 1 (French)", got)
+	}
+	if got := settingsFakeSubtitleTrack(surface.fakeNativePlayerSurface); got != subtitleTrackOffID {
+		t.Fatalf("native track = %d while the corrected extraction runs, want off (%d)", got, subtitleTrackOffID)
+	}
+	queue.wait(t)
+	queue.drain()
+
+	// The remapped retry failed too. The earlier selection memo must not leave
+	// the engine stuck on the off track: track 8 has to come back a second time.
+	if got := settingsFakeSubtitleTrack(surface.fakeNativePlayerSurface); got != 8 {
+		t.Fatalf("native track = %d after the remapped retry's zero-cue failure, want the engine's French track 8 again (captions must not stay off)", got)
+	}
+	// Two off switches (one per extraction start) plus one restore per failed
+	// extraction: four SelectSubtitleTrack calls in all.
+	if got := surface.selectCalls; got != 4 {
+		t.Fatalf("SelectSubtitleTrack calls = %d, want 4 (two off switches and one restore per failed extraction)", got)
+	}
+
+	// An unchanged snapshot (the kind SelectSubtitleTrack emits) must neither
+	// re-select the track nor restart the failed extraction.
+	selects := surface.selectCalls
+	a.applyNativeSnapshot(surface, a.player.loadReqID, a.player.nativeSnap)
+	if got := surface.selectCalls; got != selects {
+		t.Fatalf("SelectSubtitleTrack calls after an unchanged snapshot = %d, want the selection memo to suppress the loop (%d)", got, selects)
+	}
+	if got := extractCalls.Load(); got != 2 {
+		t.Fatalf("extractor runs after an unchanged snapshot = %d, want 2: the failure memo must suppress the restart", got)
+	}
+	if got := settingsFakeSubtitleTrack(surface.fakeNativePlayerSurface); got != 8 {
+		t.Fatalf("native track = %d after an unchanged snapshot, want 8", got)
+	}
+}
+
+// selectCountingSurface counts SelectSubtitleTrack calls without emitting the
+// snapshot the macOS engine sends, so a test can assert call counts without a
+// re-entrant feedback path.
+type selectCountingSurface struct {
+	*fakeNativePlayerSurface
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *selectCountingSurface) SelectSubtitleTrack(trackID int) {
+	s.fakeNativePlayerSurface.SelectSubtitleTrack(trackID)
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
+}
+
+func (s *selectCountingSurface) selectCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// TestSettingsEmbeddedSubtitleUnmatchedNativeTrackKeepsNativeCaptions pins the
+// P2 bug: when the selected native track is French and FFprobe lists only
+// English, the positional fallback extracted English (ordinal 0) and left the
+// engine's French captions off, so the viewer never got the selected language
+// back. An unmatched selection must keep the native track, never invoke
+// FFmpeg, and unchanged snapshots must not loop.
+func TestSettingsEmbeddedSubtitleUnmatchedNativeTrackKeepsNativeCaptions(t *testing.T) {
+	var extractCalls atomic.Int64
+	pinEmbeddedSubtitleExtraction(t, true, func(context.Context, int) error {
+		extractCalls.Add(1)
+		return nil
+	})
+	a, fake := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 7, Name: "English", Language: "eng"},
+		{ID: 8, Name: "French", Language: "fre"},
+	}}
+	a.player.subTrackIdx = 1 // the user picked French
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.activeProbeURL = "https://example.test/live"
+	a.dispatchFn = func(fn func()) { fn() }
+	surf := &selectCountingSurface{fakeNativePlayerSurface: fake}
+	a.player.nativeSurf = surf
+	reqID := a.player.loadReqID
+
+	// FFprobe reports only English; the selected native track is French.
+	a.applyNativeProbeMetrics(reqID, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Title: "English", Language: "eng"}}})
+
+	if got := a.embeddedSubtitleExtractIndex(1); got != -1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want -1: French has no probed stream", got)
+	}
+	if a.player.subFromEmbedded {
+		t.Fatal("an extraction was claimed for a native track the probe list does not contain")
+	}
+	if got := extractCalls.Load(); got != 0 {
+		t.Fatalf("extractor runs = %d, want 0: English must never replace the selected French captions", got)
+	}
+	if got := settingsFakeSubtitleTrack(fake); got != 8 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the selected French track 8 kept active", got)
+	}
+	selects := surf.selectCalls()
+
+	// Unchanged follow-up snapshots must neither restart the extractor nor
+	// re-issue the selection.
+	snap := a.player.nativeSnap
+	a.applyNativeSnapshot(surf, reqID, snap)
+	a.applyNativeSnapshot(surf, reqID, snap)
+	if got := surf.selectCalls(); got != selects {
+		t.Fatalf("SelectSubtitleTrack calls after unchanged snapshots = %d, want %d (no loop)", got, selects)
+	}
+	if got := extractCalls.Load(); got != 0 {
+		t.Fatalf("extractor runs after unchanged snapshots = %d, want 0", got)
+	}
+	if got := settingsFakeSubtitleTrack(fake); got != 8 {
+		t.Fatalf("native track after unchanged snapshots = %d, want 8", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleLateProbeUnmatchedCancelsExtraction pins the
+// late-arrival half of the P2 bug: the extraction started provisionally on the
+// menu ordinal before FFprobe arrived, and FFprobe then listed only English for
+// a selected French track. The wrong-language extraction must be cancelled,
+// its already-published cues dropped, its queued cue batches rejected, its
+// in-flight translation invalidated, and the engine's French captions restored
+// instead of leaving English cues playing over them.
+func TestSettingsEmbeddedSubtitleLateProbeUnmatchedCancelsExtraction(t *testing.T) {
+	var extractCalls atomic.Int64
+	ordinals := make(chan int, 4)
+	cancelled := make(chan struct{}, 1)
+	previousFFmpeg := findEmbeddedSubtitleFFmpeg
+	previousStream := streamEmbeddedSubtitlesFn
+	findEmbeddedSubtitleFFmpeg = func(string) string { return "ffmpeg-test-stub" }
+	streamEmbeddedSubtitlesFn = func(ctx context.Context, ffmpegPath, mediaURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy bool, trackIdx int, onCue func(subtitle.Cue)) error {
+		extractCalls.Add(1)
+		select {
+		case ordinals <- trackIdx:
+		default:
+		}
+		// Publish one full provisional batch before the late FFprobe can
+		// cancel this run: the batcher flushes at its batch size, so these
+		// cues are already queued for the UI thread when the cancellation
+		// arrives.
+		for i := 0; i < embeddedCueBatchSize; i++ {
+			onCue(subtitle.Cue{
+				Start: time.Duration(i) * time.Second,
+				End:   time.Duration(i)*time.Second + time.Second/2,
+				Text:  "provisional",
+			})
+		}
+		<-ctx.Done()
+		select {
+		case cancelled <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}
+	t.Cleanup(func() {
+		findEmbeddedSubtitleFFmpeg = previousFFmpeg
+		streamEmbeddedSubtitlesFn = previousStream
+	})
+
+	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 7, Name: "English", Language: "eng"},
+		{ID: 8, Name: "French", Language: "fre"},
+	}}
+	a.player.subTrackIdx = 1 // the user picked French
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+	a.player.activeProbeURL = "https://example.test/live"
+	queue := installSubtitleExtractionQueue(a)
+
+	// No probe yet: the engine's menu ordinal is the only ordering evidence,
+	// so the extractor starts provisionally on it.
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 1, a.player.loadReqID, a.player.subGen)
+	select {
+	case got := <-ordinals:
+		if got != 1 {
+			t.Fatalf("provisional extractor ordinal = %d, want the menu ordinal 1", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("embedded subtitle extractor never started")
+	}
+	if !a.player.subFromEmbedded {
+		t.Fatal("the provisional extraction is not claimed")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != subtitleTrackOffID {
+		t.Fatalf("native track = %d while the provisional extraction runs, want off (%d)", got, subtitleTrackOffID)
+	}
+
+	// The provisional run already published a cue batch. Keep its queued
+	// callback so the replay below can prove the cancelled run's generation
+	// guard rejects it after the late probe.
+	queue.wait(t)
+	queue.mu.Lock()
+	staleBatches := append([]func(){}, queue.queue...)
+	queue.queue = nil
+	queue.mu.Unlock()
+	if len(staleBatches) == 0 {
+		t.Fatal("the provisional extraction queued no cue batch")
+	}
+	for _, fn := range staleBatches {
+		fn()
+	}
+	if got := len(a.player.subCues); got == 0 {
+		t.Fatal("the provisional extraction published no cues before the late probe")
+	}
+
+	// The discarded cues already launched a translation and its failure
+	// warning landed; another callback may still be in flight holding the
+	// generation captured before the cancellation.
+	transGenBefore := a.player.subTransGen
+	a.playerExtra().subTransError = "字幕翻译失败：stale provisional cue"
+
+	// FFprobe reports only English: no probed stream pairs with French, so the
+	// running extraction is translating the wrong language.
+	a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Title: "English", Language: "eng"}}})
+
+	select {
+	case <-cancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the wrong-language extractor was never cancelled after the late probe")
+	}
+	if a.player.subFromEmbedded {
+		t.Fatal("the wrong-language extraction still claims the overlay")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != 8 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the selected French track 8 restored", got)
+	}
+	if got := len(a.player.subCues); got != 0 {
+		t.Fatalf("subCues = %d, want the wrong-language cues dropped", got)
+	}
+	if got := a.playerExtra().subExtractIdx; got != -1 {
+		t.Fatalf("running extraction ordinal = %d, want -1 after the cancellation", got)
+	}
+	if got := a.playerExtra().subTransError; got != "" {
+		t.Fatalf("subTransError = %q, want the discarded cues' warning cleared", got)
+	}
+	if a.player.subTransGen == transGenBefore {
+		t.Fatal("subTransGen was not bumped: an in-flight translation failure from the discarded cues could still publish a stale warning")
+	}
+	// Replaying the queued batch must not resurrect the cancelled cues: the
+	// generation bump invalidates every callback of the superseded run.
+	for _, fn := range staleBatches {
+		fn()
+	}
+	if got := len(a.player.subCues); got != 0 {
+		t.Fatalf("subCues = %d after replaying the cancelled run's queued batch, want 0", got)
+	}
+	if got := extractCalls.Load(); got != 1 {
+		t.Fatalf("extractor runs = %d, want only the provisional 1: no wrong-language retry", got)
+	}
+
+	// Follow-up snapshots must neither restart the extractor nor loop.
+	snap := a.player.nativeSnap
+	a.applyNativeSnapshot(surface, a.player.loadReqID, snap)
+	a.applyNativeSnapshot(surface, a.player.loadReqID, snap)
+	if got := extractCalls.Load(); got != 1 {
+		t.Fatalf("extractor runs after unchanged snapshots = %d, want 1", got)
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != 8 {
+		t.Fatalf("native track after unchanged snapshots = %d, want 8", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleHearingImpairedWithoutSpace pins the P2 bug:
+// KSPlayer appends "(hearing impaired)" without a leading space, so the
+// decorated engine title did not compare equal to the container title.
+// Selecting the engine's first stream then rejected its exact id and extracted
+// the second, literally decorated stream instead.
+//
+// Only known engine-side decorations are stripped. A container parenthetical
+// such as "(Commentary)", "(Full)" or "(Forced)" names a distinct track and
+// must keep separating it from its siblings.
+func TestSettingsEmbeddedSubtitleHearingImpairedWithoutSpace(t *testing.T) {
+	for _, tc := range []struct {
+		title string
+		want  string
+	}{
+		{title: "English", want: "English"},
+		{title: "English (hearing impaired)", want: "English"},
+		{title: "English(hearing impaired)", want: "English"},
+		{title: "English(hearing impaired)(SDH)", want: "English"},
+		{title: "English (SDH)", want: "English"},
+		{title: "English (CC)", want: "English"},
+		{title: "English (closed captions)", want: "English"},
+		{title: "English (Commentary)", want: "English (Commentary)"},
+		{title: "English (Full)", want: "English (Full)"},
+		{title: "English (Forced)", want: "English (Forced)"},
+	} {
+		if got := embeddedSubtitleBaseTitle(tc.title); got != tc.want {
+			t.Fatalf("embeddedSubtitleBaseTitle(%q) = %q, want %q", tc.title, got, tc.want)
+		}
+	}
+
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap.SubtitleTracks = []player.BackendTrack{
+		{ID: 3, Name: "English(hearing impaired)", Language: "eng"},
+		{ID: 4, Name: "English(hearing impaired)", Language: "eng"},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 3, Title: "English", Language: "eng"},
+		{Index: 4, Title: "English(hearing impaired)", Language: "eng"},
+	}}
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want stream id 3 at ordinal 0 (not the decorated duplicate)", got)
+	}
+	if got := a.embeddedSubtitleExtractIndex(1); got != 1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want stream id 4 at ordinal 1", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexLanguageConflictBeatsMatchingTitle
+// pins the P2 bug: libmpv names one track per language "Full", so a probed
+// English "Full" title-matched the selected French "Full" even though both
+// sides carried explicit, disagreeing language tags, and extraction played the
+// English stream over the French captions. An explicit language disagreement
+// must outrank a shared title everywhere the ordinal is resolved.
+func TestSettingsEmbeddedSubtitleExtractIndexLanguageConflictBeatsMatchingTitle(t *testing.T) {
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindLibmpv)
+	a.player.nativeSnap = player.BackendSnapshot{
+		ActiveEngine: player.EngineMPV,
+		SubtitleTracks: []player.BackendTrack{
+			{ID: 1, Name: "Full", Language: "en"},
+			{ID: 2, Name: "Full", Language: "fr"},
+		},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 3, Title: "Full", Language: "en"},
+	}}
+
+	if got := a.embeddedSubtitleExtractIndex(1); got != -1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(1) = %d, want -1: the same title in a different language is not the selected stream", got)
+	}
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want the probed English stream at ordinal 0", got)
+	}
+
+	// The extraction path must keep the engine's French captions instead of
+	// translating the same-named English stream.
+	var extractCalls atomic.Int64
+	pinEmbeddedSubtitleExtraction(t, true, func(context.Context, int) error {
+		extractCalls.Add(1)
+		return nil
+	})
+	live, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	live.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 1, Name: "Full", Language: "en"},
+		{ID: 2, Name: "Full", Language: "fr"},
+	}}
+	live.player.subTrackIdx = 1 // the user picked the French "Full"
+	live.settings.enableSubTranslation = true
+	live.player.subtitleMode = 1
+	live.player.activeProbeURL = "https://example.test/live"
+	live.dispatchFn = func(fn func()) { fn() }
+
+	// Only the English stream is in the probe list.
+	live.applyNativeProbeMetrics(live.player.loadReqID, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 3, Title: "Full", Language: "en"},
+	}})
+
+	if got := extractCalls.Load(); got != 0 {
+		t.Fatalf("extractor runs = %d, want 0: the same-named English stream must never replace the French captions", got)
+	}
+	if live.player.subFromEmbedded {
+		t.Fatal("an extraction was claimed for a same-named stream in another language")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != 2 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the selected French track 2 kept active", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexIDResolvesDecoratedDuplicateWithoutLanguage
+// pins the P2 bug: KSPlayer decorates its copy of the container title with
+// "(hearing impaired)" and neither list carries a language tag. The decorated
+// engine track's exact stream id (4) was rejected because only an exact title
+// or language could make the id agree, so the title occurrence match extracted
+// the literal "English(hearing impaired)" duplicate (stream 5) instead. A
+// shared base title must let the exact id pick the undecorated stream.
+func TestSettingsEmbeddedSubtitleExtractIndexIDResolvesDecoratedDuplicateWithoutLanguage(t *testing.T) {
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{
+		ActiveEngine: "ksplayer",
+		SubtitleTracks: []player.BackendTrack{
+			{ID: 4, Name: "English(hearing impaired)"},
+		},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 4, Title: "English"},
+		{Index: 5, Title: "English(hearing impaired)"},
+	}}
+
+	if got := a.embeddedSubtitleExtractIndex(0); got != 0 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want stream id 4 at ordinal 0 (not the decorated duplicate at ordinal 1)", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleCancelInvalidatesPendingTranslation pins the P3
+// bug: cancelling an extraction for an unmatched track dropped its cues but
+// left subTransGen and subTransError untouched, so a translation failure the
+// discarded cues already launched could still publish a stale
+// "字幕翻译失败：..." warning over the native captions that took over.
+func TestSettingsEmbeddedSubtitleCancelInvalidatesPendingTranslation(t *testing.T) {
+	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 7, Name: "English", Language: "eng"},
+		{ID: 8, Name: "French", Language: "fre"},
+	}}
+	a.player.subTrackIdx = 1
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 1
+
+	// A provisional extraction is running; its discarded cues already
+	// published a translation-failure warning, and a callback may still be in
+	// flight holding the generation captured before the cancellation.
+	a.player.subFromEmbedded = true
+	a.replacePlayerSubtitleCues([]subtitle.Cue{{Start: 0, End: time.Second, Text: "bonjour"}})
+	transGenBefore := a.player.subTransGen
+	embedGenBefore := a.playerExtra().subEmbedGen
+	a.playerExtra().subTransError = "字幕翻译失败：stale provisional cue"
+
+	a.cancelEmbeddedSubtitleExtractionForUnmatchedTrack(a.player.loadReqID)
+
+	if a.player.subFromEmbedded {
+		t.Fatal("the cancelled extraction still claims the overlay")
+	}
+	if got := len(a.player.subCues); got != 0 {
+		t.Fatalf("subCues = %d, want the cancelled cues dropped", got)
+	}
+	if got := a.playerExtra().subTransError; got != "" {
+		t.Fatalf("subTransError = %q, want the discarded cues' warning cleared", got)
+	}
+	if a.player.subTransGen == transGenBefore {
+		t.Fatal("subTransGen was not bumped: an in-flight translation failure from the discarded cues could still publish a stale warning")
+	}
+	if got := a.playerExtra().subEmbedGen; got == embedGenBefore {
+		t.Fatal("subEmbedGen was not bumped: queued cue batches from the cancelled run would still land")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != 8 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the selected French track 8 restored", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexStreamIDZero pins the P2 bug: FFprobe
+// and KSPlayer container stream indexes start at 0, but the id-first match
+// required ID > 0. A decorated engine track at stream index 0 then fell through
+// to the title occurrence match, which paired it with a later literal
+// "English(hearing impaired)" duplicate instead of its own stream 0. An unset
+// default 0 (an engine that never populated ids) must not be mistaken for a
+// real stream index: a repeated 0 across two tracks, or a probed list without
+// Index 0, keeps the ids untrusted.
+func TestSettingsEmbeddedSubtitleExtractIndexStreamIDZero(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		native []player.BackendTrack
+		probed []player.TrackItem
+		idx    int
+		want   int
+	}{
+		{
+			name:   "stream index zero is a real identity",
+			native: []player.BackendTrack{{ID: 0, Name: "English(hearing impaired)"}},
+			probed: []player.TrackItem{
+				{Index: 0, Title: "English"},
+				{Index: 1, Title: "English(hearing impaired)"},
+			},
+			idx:  0,
+			want: 0,
+		},
+		{
+			name:   "unset default zero is not stream index zero",
+			native: []player.BackendTrack{{Name: "French", Language: "fre"}},
+			probed: []player.TrackItem{
+				{Index: 2, Title: "English", Language: "eng"},
+				{Index: 3, Title: "French", Language: "fre"},
+			},
+			idx:  0,
+			want: 1,
+		},
+		{
+			name: "repeated unset zero falls back to occurrence",
+			native: []player.BackendTrack{
+				{Name: "English", Language: "eng"},
+				{Name: "English", Language: "eng"},
+			},
+			probed: []player.TrackItem{
+				{Index: 0, Title: "English", Language: "eng"},
+				{Index: 1, Title: "English", Language: "eng"},
+			},
+			idx:  1,
+			want: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+			a.player.nativeSnap = player.BackendSnapshot{ActiveEngine: "ksplayer", SubtitleTracks: tc.native}
+			a.player.metrics = &player.StreamMetrics{SubtitleTracks: tc.probed}
+			if got := a.embeddedSubtitleExtractIndex(tc.idx); got != tc.want {
+				t.Fatalf("embeddedSubtitleExtractIndex(%d) = %d, want %d", tc.idx, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexLanguageMatchRejectsConflictingTitle
+// pins the P2 bug: the language-only fallback accepted a unique language match
+// even when its title named another track. A selected "Forced" track tagged
+// "eng" was paired with the container's only "eng" stream, whose title is
+// "Full", so the extractor translated the full track and turned the engine's
+// forced captions off.
+func TestSettingsEmbeddedSubtitleExtractIndexLanguageMatchRejectsConflictingTitle(t *testing.T) {
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{
+		ActiveEngine:   "ksplayer",
+		SubtitleTracks: []player.BackendTrack{{Name: "Forced", Language: "eng"}},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 2, Title: "Full", Language: "eng"},
+	}}
+	if got := a.embeddedSubtitleExtractIndex(0); got != -1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want -1: the only eng stream is titled Full, not the selected Forced", got)
+	}
+
+	// The extraction path must keep the engine's forced captions instead of
+	// translating the same-language full track.
+	var extractCalls atomic.Int64
+	pinEmbeddedSubtitleExtraction(t, true, func(context.Context, int) error {
+		extractCalls.Add(1)
+		return nil
+	})
+	live, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+	live.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: []player.BackendTrack{
+		{ID: 7, Name: "Forced", Language: "eng"},
+	}}
+	live.player.subTrackIdx = 0
+	live.settings.enableSubTranslation = true
+	live.player.subtitleMode = 1
+	live.player.activeProbeURL = "https://example.test/live"
+	live.dispatchFn = func(fn func()) { fn() }
+
+	live.applyNativeProbeMetrics(live.player.loadReqID, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 2, Title: "Full", Language: "eng"},
+	}})
+
+	if got := extractCalls.Load(); got != 0 {
+		t.Fatalf("extractor runs = %d, want 0: the same-language Full stream must never replace the forced captions", got)
+	}
+	if live.player.subFromEmbedded {
+		t.Fatal("an extraction was claimed for a same-language stream with a conflicting title")
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != 7 {
+		t.Fatalf("SelectSubtitleTrack = %d, want the selected Forced track 7 kept active", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleExtractIndexKeepsMeaningfulParentheticals pins
+// the P2 bug: stripping every trailing parenthesized segment equated
+// "English (Commentary)" and "English (Full)", so the conflict guard saw no
+// disagreement and the positional fallback extracted the other track when the
+// language tags were absent. Only known engine decorations may be stripped.
+func TestSettingsEmbeddedSubtitleExtractIndexKeepsMeaningfulParentheticals(t *testing.T) {
+	if !embeddedSubtitleTitlesConflict("English (Commentary)", "English (Full)") {
+		t.Fatal(`embeddedSubtitleTitlesConflict("English (Commentary)", "English (Full)") = false, want true: the parentheticals name different tracks`)
+	}
+	if embeddedSubtitleTitlesConflict("English (hearing impaired)", "English") {
+		t.Fatal(`embeddedSubtitleTitlesConflict("English (hearing impaired)", "English") = true, want false: the engine decoration names the same stream`)
+	}
+
+	a := newApp()
+	a.player.nativeActive, a.player.nativeSurf = true, newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{
+		ActiveEngine:   "ksplayer",
+		SubtitleTracks: []player.BackendTrack{{Name: "English (Commentary)"}},
+	}
+	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{
+		{Index: 0, Title: "English (Full)"},
+	}}
+	if got := a.embeddedSubtitleExtractIndex(0); got != -1 {
+		t.Fatalf("embeddedSubtitleExtractIndex(0) = %d, want -1: the only probed stream is the Full track, not the selected Commentary one", got)
+	}
+}
+
+// TestSettingsEmbeddedSubtitleLateProbeRemapInvalidatesPendingTranslation pins
+// the P3 bug: a late FFprobe remap dropped the provisional cues and restarted
+// the extraction but left subTransGen and subTransError untouched, so a
+// translation failure launched by the discarded cues could still publish a
+// stale "字幕翻译失败：..." warning after the remapped run ended without cues and
+// handed the engine its captions back.
+func TestSettingsEmbeddedSubtitleLateProbeRemapInvalidatesPendingTranslation(t *testing.T) {
+	var extractCalls atomic.Int64
+	ordinals := make(chan int, 8)
+	pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
+		call := extractCalls.Add(1)
+		select {
+		case ordinals <- trackIdx:
+		default:
+		}
+		if call == 1 {
+			// Provisional run: FFmpeg keeps reading until the remap cancels it.
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		// Corrected run: a clean EOF with zero cues hands the engine's
+		// captions back.
+		return nil
+	})
+
+	a := newApp()
+	t.Cleanup(a.stopPlayerSubtitles)
+	a.settings.enableSubTranslation = true
+	a.settings.validateTranslation = true
+	a.player.subtitleMode = 1
+	a.player.sessionActive = true
+	a.player.channel = model.Channel{model.KeyName: "Station", model.KeyURL: "https://example.test/live"}
+	a.player.activeProbeURL = "https://example.test/live"
+	a.player.subTrackIdx = 2 // engine menu ordinal: French
+	surface := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive, a.player.nativeSurf = true, surface
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", SubtitleTracks: settingsOrderedNativeSubtitleTracks()}
+	queue := installSubtitleExtractionQueue(a)
+
+	// Native telemetry starts the extraction on the menu ordinal before
+	// FFprobe arrives.
+	a.extractEmbeddedSubtitlesAsync("https://example.test/live", "", nil, "", 2, a.player.loadReqID, a.player.subGen)
+	if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 2 {
+		t.Fatalf("provisional extractor ordinal = %d, want the menu ordinal 2", got)
+	}
+	if got := settingsFakeSubtitleTrack(surface); got != subtitleTrackOffID {
+		t.Fatalf("native track = %d while the provisional extraction runs, want off (%d)", got, subtitleTrackOffID)
+	}
+
+	// The discarded provisional cues already published a translation warning,
+	// recorded a recent cue retry throttle, and a callback may still be in
+	// flight holding the generation captured before the remap.
+	staleGen := a.player.subTransGen
+	a.player.lastCueAttempt = subtitle.Cue{Start: time.Second, End: 5 * time.Second, Text: "Bonjour"}
+	a.player.lastCueTriedAt = time.Now()
+	a.playerExtra().subTransError = "字幕翻译失败：stale provisional cue"
+	publishStale := func() {
+		// Models the failure callback's guard (renderPlayerSubtitleOverlay):
+		// only a callback whose generation still matches may publish.
+		if a.player.subTransGen != staleGen {
+			return
+		}
+		a.playerExtra().subTransError = "字幕翻译失败：stale provisional cue"
+	}
+
+	// FFprobe reports the container order: French is ordinal 1. The remap drops
+	// the provisional cues and restarts on the corrected ordinal.
+	a.applyNativeProbeMetrics(a.player.loadReqID, &player.StreamMetrics{SubtitleTracks: settingsOrderedProbedSubtitleTracks()})
+	if got := nextSubtitleExtractionOrdinal(t, ordinals); got != 1 {
+		t.Fatalf("corrected extractor ordinal = %d, want the FFprobe ordinal 1 (French)", got)
+	}
+	if got := len(a.player.subCues); got != 0 {
+		t.Fatalf("subCues = %d, want the provisional cues dropped by the remap", got)
+	}
+	if got := a.playerExtra().subTransError; got != "" {
+		t.Fatalf("subTransError = %q, want the discarded cues' warning cleared by the remap", got)
+	}
+	if a.player.subTransGen == staleGen {
+		t.Fatal("subTransGen was not bumped: an in-flight translation failure from the discarded cues could still publish a stale warning")
+	}
+	if a.player.lastCueAttempt != (subtitle.Cue{}) || !a.player.lastCueTriedAt.IsZero() {
+		t.Fatalf("translation retry state not cleared on remap: attempt=%+v triedAt=%v", a.player.lastCueAttempt, a.player.lastCueTriedAt)
+	}
+
+	// The corrected run ends without cues and gives the engine its captions
+	// back; the stale warning must not return with them, not even when its
+	// callback replays.
+	queue.wait(t)
+	queue.drain()
+	publishStale()
+	if got := settingsFakeSubtitleTrack(surface); got != 8 {
+		t.Fatalf("native track = %d after the corrected zero-cue run, want the engine's French track 8", got)
+	}
+	if got := a.playerExtra().subTransError; got != "" {
+		t.Fatalf("subTransError = %q after the native restore, want no stale warning", got)
+	}
+	if a.player.subFromEmbedded {
+		t.Fatal("the zero-cue corrected run still claims the overlay")
+	}
+}

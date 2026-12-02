@@ -62,37 +62,76 @@ type SniffedStream struct {
 	DetectedAt  time.Time  `json:"detectedAt"`
 	frame       string
 	frameEpoch  uint64
+	// frameReg is the top window's monotonic registration token for the frame that produced this
+	// capture. A frame ID evicted and registered again under another origin is a different owner
+	// even when its frame ID, URL and epoch match, so captures may never share an owner slot or a
+	// dedup/suppression key on the frame ID alone.
+	frameReg uint64
+	// topFrame carries streams()'s explicit classification of a capture the top document itself
+	// made. Ownership must never be inferred from an empty frame ID: an untagged capture (neither
+	// "top" nor a frame ID) has no verified scope and must not be able to replace an iframe's.
+	topFrame    bool
 	hint        bool
 	domTimeline bool
 	suppressed  bool
 	omitReferer bool
 	refPolicy   string
 	pageOrigin  string
+	// frameOrigin is the security scope of the frame that requested the stream: the top page's
+	// own origin for a top-frame capture, the browser-reported origin of a verified iframe, and ""
+	// for an opaque (sandboxed) or unverified subframe. An empty value never stands for the page
+	// here: an opaque frame must not inherit the top page's reach over local and LAN targets.
 	frameOrigin string
-	chapter     bool
+	// unverifiedFrame marks a capture that streams() emitted for a subframe whose origin the
+	// browser never reported, so frameOrigin is "" and no Referer fallback may stand in for it.
+	// A directly constructed SniffedStream leaves both this flag and frameOrigin unset, which
+	// keeps its caller-supplied Referer as its page context.
+	unverifiedFrame bool
+	chapter         bool
 }
 
 // PlaybackContext returns the saved Referer and revalidates the companion URL
 // independently of that header, which a document's referrer policy can omit.
+// Both the top page and the requesting frame must be able to reach the stream: a capture
+// relayed from an opaque or unverified subframe keeps no playback context for a target the
+// page alone could reach, so this can never promote such a frame back to the page's Referer.
 func (s SniffedStream) PlaybackContext() (referer, audio string) {
 	page := s.pageOrigin
 	if page == "" {
 		page = s.Referer
 	}
-	frame := s.frameOrigin
-	if frame == "" {
+	frame := ""
+	switch {
+	case s.unverifiedFrame:
+		// An opaque or unverified subframe has no frame scope at all; its Referer must never
+		// stand in for one.
+	case s.frameOrigin != "":
+		frame = s.frameOrigin
+	default:
+		// Every capture streams() emits catches one of the branches above, so this fallback
+		// can only serve a SniffedStream a Go caller built directly: its Referer is the
+		// caller-supplied page context and may stand in for the frame without handing an
+		// unverified iframe the page's reach.
 		frame = s.Referer
 	}
-	if SniffTargetAllowed(page, s.URL) {
-		audio = SafeAudioURL(page, frame, s.AudioURL)
-		if audio == s.URL {
-			audio = ""
-		}
+	if !SniffTargetAllowed(page, s.URL) || !SniffTargetAllowed(frame, s.URL) {
+		return "", ""
+	}
+	audio = SafeAudioURL(page, frame, s.AudioURL)
+	if audio == s.URL {
+		audio = ""
 	}
 	if !s.omitReferer {
 		referer = mediaRefererForTargets(s.Referer, s.refPolicy, s.URL, audio)
 	}
 	return referer, audio
+}
+
+// verifiedFrameScope reports whether the stream carries a frame scope the browser itself
+// reported. A capture streams() emitted without one is explicitly marked unverified, while a
+// directly constructed SniffedStream has neither marker and keeps its caller-supplied context.
+func (s SniffedStream) verifiedFrameScope() bool {
+	return !s.unverifiedFrame && s.frameOrigin != ""
 }
 
 // mediaMIMEFormat maps media response MIME types to the stream format they carry.
@@ -304,9 +343,28 @@ type StreamCollector struct {
 	blocked map[streamCaptureKey]struct{}
 }
 
+// streamCaptureKey identifies one capture for deduplication and suppression. frameReg keeps two
+// registrations of the same frame ID apart, and top keeps an untagged observation (top:false with
+// no frame) from sharing the top document's key.
 type streamCaptureKey struct {
-	url, frame string
-	epoch      uint64
+	url      string
+	frame    string
+	epoch    uint64
+	frameReg uint64
+	top      bool
+}
+
+// captureKey builds the dedup/suppression key for one capture of url. Every key includes the
+// registration token and top-document identity so one registration's capture can never suppress,
+// replace or retire another's.
+func captureKey(url string, s SniffedStream) streamCaptureKey {
+	return streamCaptureKey{url: url, frame: s.frame, epoch: s.frameEpoch, frameReg: s.frameReg, top: s.topFrame}
+}
+
+// matchesCapture reports whether the stream is the exact observation the key identifies: same
+// owner identity, exact epoch and exact registration.
+func (s SniffedStream) matchesCapture(key streamCaptureKey) bool {
+	return s.topFrame == key.top && s.frame == key.frame && s.frameReg == key.frameReg && s.frameEpoch == key.epoch
 }
 
 // NewStreamCollector returns an empty collector.
@@ -416,7 +474,7 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	if c.index == nil {
 		c.index = make(map[string]int)
 	}
-	capture := streamCaptureKey{key, s.frame, s.frameEpoch}
+	capture := captureKey(key, s)
 	if s.suppressed {
 		return c.blockStream(capture)
 	}
@@ -424,7 +482,7 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 		return false
 	}
 	removed := companionKey != "" && companionKey != key &&
-		c.blockStream(streamCaptureKey{companionKey, s.frame, s.frameEpoch})
+		c.blockStream(captureKey(companionKey, s))
 	if idx, exists := c.index[key]; exists {
 		return c.mergeCapture(idx, s) || removed
 	}
@@ -439,12 +497,13 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 }
 
 // mergeCapture keeps per-frame playback context for when the selected frame
-// navigates away. A newer epoch replaces the old owner of that frame.
+// navigates away. A newer epoch replaces the old owner of that same registration;
+// a frame ID re-registered under a new token is a different owner entirely.
 func (c *StreamCollector) mergeCapture(idx int, incoming SniffedStream) bool {
 	owners := c.owners[idx]
 	for i := range owners {
 		owner := &owners[i]
-		if owner.frame != incoming.frame {
+		if !sameStreamOwner(*owner, incoming) {
 			continue
 		}
 		if owner.frameEpoch > incoming.frameEpoch {
@@ -455,33 +514,153 @@ func (c *StreamCollector) mergeCapture(idx int, incoming SniffedStream) bool {
 		} else {
 			mergeSniffedStream(owner, incoming)
 		}
-		return mergeSniffedStream(&c.streams[idx], incoming)
-	}
-	if len(owners) == maxStreamFrameOwners {
-		// Keep the top document and replace the oldest known iframe. This
-		// also bounds captures left behind by discarded preload frame IDs.
-		oldest := 0
-		if owners[0].frame == "" {
-			oldest = 1
+		if sameStreamOwner(*owner, c.streams[idx]) {
+			return mergeSniffedStream(&c.streams[idx], incoming)
 		}
-		owners = append(slices.Delete(owners, oldest, oldest+1), incoming)
-		c.owners[idx] = owners
+		// The observation updated an owner slot the stream does not currently select. It may
+		// still have become the better base: a hint confirmed by its own registration, or an
+		// owner whose provenance or priority now outranks the selection, carries context the
+		// selected owner's route cannot vouch for. Promote only a strict winner so equal-
+		// priority owners keep the earliest observation (selection stability).
+		if !ownerSelectionBeats(*owner, c.streams[idx]) {
+			return mergeSniffedStream(&c.streams[idx], incoming)
+		}
 		before := c.streams[idx]
-		c.streams[idx] = chooseStreamOwner(owners)
+		c.streams[idx] = chooseStreamOwner(c.owners[idx])
 		return c.streams[idx] != before
 	}
+	if len(owners) == maxStreamFrameOwners {
+		selected := c.streams[idx]
+		victim := unverifiedOwnerSlot(owners, selected)
+		// A markup hint is not a capture. At the cap it may never take the selected confirmed
+		// owner's slot -- that would clear the companion track its scope validated -- so it may
+		// only refine the selected stream's classification.
+		if victim < 0 && incoming.hint {
+			return mergeSniffedStream(&c.streams[idx], incoming)
+		}
+		// An untagged observation carries no frame identity and no verified scope of its own. At
+		// the cap it may only improve the selected stream's classification: taking an owner slot
+		// from a verified capture would silently drop the companion track that capture's scope
+		// validated, even though no other capture displaced it. An unverified slot that is not
+		// currently selected is still fair game.
+		if !incoming.topFrame && incoming.frame == "" && victim < 0 {
+			return mergeSniffedStream(&c.streams[idx], incoming)
+		}
+		if victim < 0 {
+			// Keep the top document and replace the oldest known iframe. This also bounds captures
+			// left behind by discarded preload frame IDs. The owner the stream currently selects is
+			// never the victim: evicting it would drop the context validated for this URL even
+			// though no other capture displaced it.
+			victim = replaceableOwnerSlot(owners, selected)
+			if victim < 0 {
+				return mergeSniffedStream(&c.streams[idx], incoming)
+			}
+		}
+		owners = append(slices.Delete(owners, victim, victim+1), incoming)
+		c.owners[idx] = owners
+		// Replacing an unrelated owner slot must not re-run selection from insertion order: an
+		// earlier owner that has since reached the selected owner's priority would win that
+		// recomputation and drop the companion track the selected owner's scope validated. The
+		// incoming capture merges under the same ownership rules as any other observation.
+		return c.mergeNewOwner(idx, incoming)
+	}
 	c.owners[idx] = append(owners, incoming)
+	return c.mergeNewOwner(idx, incoming)
+}
+
+// mergeNewOwner merges an observation whose owner slot was just recorded into the stream. A
+// confirmed capture takes selection away from a markup hint owned by another registration:
+// merging it in place would confirm the hint's context and drop the capture's companion.
+// Every other observation takes ownership through mergeSniffedStream's own rules, so adding or
+// replacing an unrelated owner slot never churns selection among equal-priority owners.
+func (c *StreamCollector) mergeNewOwner(idx int, incoming SniffedStream) bool {
+	before := c.streams[idx]
+	untagged := !incoming.topFrame && incoming.frame == ""
+	if before.hint && !incoming.hint && !sameStreamOwner(before, incoming) &&
+		!(untagged && before.verifiedFrameScope()) {
+		c.streams[idx] = chooseStreamOwner(c.owners[idx])
+		return c.streams[idx] != before
+	}
 	return mergeSniffedStream(&c.streams[idx], incoming)
 }
 
+// sameStreamOwner reports whether two observations describe the same owner identity: the top
+// document, or one exact browser-verified iframe registration. A matching frame ID string is not
+// enough -- an empty frame ID never equates an untagged observation with the top document, and a
+// frame ID re-registered under a new token is a different owner even at the same epoch.
 func sameStreamOwner(a, b SniffedStream) bool {
-	return a.frame == b.frame && a.frameEpoch == b.frameEpoch
+	return a.topFrame == b.topFrame && a.frame == b.frame && a.frameReg == b.frameReg
 }
 
+// unverifiedOwnerSlot returns the index of the oldest owner that carries no browser-verified
+// frame scope and is not the stream's currently selected owner, or -1 when every owner is
+// verified or selected. Such a slot may be reused without trading away a scope and companion
+// track the browser itself validated.
+func unverifiedOwnerSlot(owners []SniffedStream, selected SniffedStream) int {
+	for i := range owners {
+		if owners[i].verifiedFrameScope() || sameStreamOwner(owners[i], selected) {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// replaceableOwnerSlot returns the index of the oldest owner that may be replaced at the cap: it
+// skips the stream's currently selected owner and the confirmed top-frame owner while any other
+// slot remains, so selection and the companion track it validated survive. It returns -1 when
+// every owner is protected.
+func replaceableOwnerSlot(owners []SniffedStream, selected SniffedStream) int {
+	victim := -1
+	for i := range owners {
+		if sameStreamOwner(owners[i], selected) {
+			continue
+		}
+		if victim < 0 {
+			victim = i
+		}
+		if !owners[i].topFrame {
+			return i
+		}
+	}
+	return victim
+}
+
+// ownerSelectionBeats reports whether a outranks b as the stream's selection base: a confirmed
+// capture outranks a markup hint (which is not a capture at all), a browser-verified capture
+// scope outranks an unverified or untagged observation, then the classification priority
+// decides, and equal preferences keep insertion order.
+//
+// Confirmation is checked before scope. A top-frame markup hint carries the page's verified
+// scope while an opaque iframe capture has none, so ordering scope first let a *repeated* hint
+// take selection from the confirmed capture as soon as it hit the existing-owner update path --
+// even though the first arrival could not -- and the capture's companion track was dropped.
+func ownerSelectionBeats(a, b SniffedStream) bool {
+	if a.hint != b.hint {
+		return !a.hint
+	}
+	if av, bv := a.verifiedFrameScope(), b.verifiedFrameScope(); av != bv {
+		return av
+	}
+	return streamPriority(a) > streamPriority(b)
+}
+
+// chooseStreamOwner selects the best-ranked owner as the stream's base -- confirmed before
+// hint, verified before unverified, higher priority before lower -- and lets every other owner
+// only refine its classification. The earliest observation wins a tie.
 func chooseStreamOwner(owners []SniffedStream) SniffedStream {
-	stream := owners[0]
-	for _, owner := range owners[1:] {
-		mergeSniffedStream(&stream, owner)
+	base := 0
+	for i := 1; i < len(owners); i++ {
+		if ownerSelectionBeats(owners[i], owners[base]) {
+			base = i
+		}
+	}
+	stream := owners[base]
+	for i := range owners {
+		if i == base {
+			continue
+		}
+		mergeSniffedStream(&stream, owners[i])
 	}
 	return stream
 }
@@ -496,14 +675,16 @@ func (c *StreamCollector) blockStream(key streamCaptureKey) bool {
 	}
 	if idx, exists := c.index[key.url]; exists {
 		c.owners[idx] = slices.DeleteFunc(c.owners[idx], func(owner SniffedStream) bool {
-			return owner.frame == key.frame && owner.frameEpoch == key.epoch
+			return owner.matchesCapture(key)
 		})
 		if len(c.owners[idx]) == 0 {
 			c.removeStream(idx)
 			return true
 		}
 		stream := &c.streams[idx]
-		if stream.frame == key.frame && stream.frameEpoch == key.epoch {
+		if !slices.ContainsFunc(c.owners[idx], func(owner SniffedStream) bool {
+			return sameStreamOwner(owner, *stream)
+		}) {
 			*stream = chooseStreamOwner(c.owners[idx])
 			return true
 		}
@@ -516,8 +697,14 @@ func (c *StreamCollector) blockStream(key streamCaptureKey) bool {
 // by a confirmed capture. Iframe ownership follows the frame epoch.
 func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	before := *existing
+	// sameRegistration is the exact owner identity: the top document, or one iframe
+	// registration. Epochs only order observations within one registration; a frame ID
+	// re-registered under a new token must not inherit -- or replace -- another's provenance.
+	sameRegistration := sameStreamOwner(*existing, incoming)
+	// sameFrame is the weaker "same frame slot" test that still lets a capture refine the
+	// classification fields of the route it belongs to.
 	sameFrame := before.frame == incoming.frame
-	if sameFrame && incoming.frame != "" && incoming.frameEpoch < before.frameEpoch {
+	if sameRegistration && incoming.frame != "" && incoming.frameEpoch < before.frameEpoch {
 		return false
 	}
 	stronger := streamPriority(incoming) > streamPriority(before)
@@ -527,13 +714,28 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	if incoming.Kind == StreamPrimary {
 		existing.Kind = StreamPrimary
 	}
-	topPromotion := before.frame != "" && incoming.frame == "" && (!incoming.hint || before.hint)
-	frameChange := !sameFrame && stronger && (before.frame != "" || before.hint)
-	newerEpoch := sameFrame && incoming.frame != "" && incoming.frameEpoch > before.frameEpoch
+	// Only a capture the top document itself made may take ownership from an iframe. A markup
+	// hint is not a capture: it may supersede an earlier hint, but it must never displace a
+	// confirmed iframe entry or clear the companion track that entry's verified scope validated.
+	// An empty frame ID alone proves nothing: an untagged capture (top:false with no frame) is
+	// an opaque observation whose context must never stand in for the page's.
+	topPromotion := incoming.topFrame && !before.topFrame && (!incoming.hint || before.hint)
+	// An untagged opaque capture may upgrade a stream's classification, but it must never replace
+	// the provenance of a verified iframe capture or drop the companion that scope validated.
+	untagged := !incoming.topFrame && incoming.frame == ""
+	frameChange := !topPromotion && !sameFrame && stronger && (before.frame != "" || before.hint) &&
+		!(untagged && before.verifiedFrameScope())
+	newerEpoch := sameRegistration && incoming.frame != "" && incoming.frameEpoch > before.frameEpoch
 	if topPromotion || frameChange || newerEpoch {
 		existing.frame, existing.frameEpoch, existing.hint = incoming.frame, incoming.frameEpoch, incoming.hint
+		existing.frameReg = incoming.frameReg
+		existing.topFrame = incoming.topFrame
 	}
-	if sameFrame && incoming.frameEpoch >= before.frameEpoch && !incoming.hint {
+	// A markup hint is confirmed only by a capture of its own registration. A capture from a
+	// different registration of a reused frame ID describes another owner: clearing the hint here
+	// would promote this registration's context to confirmed while dropping the confirmed
+	// capture's own provenance and companion track.
+	if sameRegistration && incoming.frameEpoch >= before.frameEpoch && !incoming.hint {
 		existing.hint = false
 	}
 	if topPromotion || frameChange || newerEpoch {
@@ -542,20 +744,42 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.domTimeline, existing.chapter = false, false
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
-		existing.frameOrigin = incoming.frameOrigin
+		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, incoming.unverifiedFrame
 	}
+	// A capture of the same frame route can arrive before the browser has reported that frame's
+	// origin, so a later verified observation upgrades the stored provenance. It is adopted
+	// atomically with the companion track it validated: the earlier unverified observation's audio
+	// belonged to no verified scope, so it is replaced too -- including with an empty value. The
+	// reverse never happens, so an unverified observation can neither replace a verified scope nor
+	// attach companion audio that scope has not validated.
+	if sameRegistration && !topPromotion && !frameChange && !newerEpoch &&
+		incoming.verifiedFrameScope() && !existing.verifiedFrameScope() {
+		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
+		existing.refPolicy = incoming.refPolicy
+		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, false
+		existing.AudioURL = incoming.AudioURL
+	}
+	// Context from an unverified subframe observation must not overwrite the verified
+	// provenance of the entry it merges into, and two different registrations describe
+	// different playback contexts even when they share a frame ID: their Referer, policy and
+	// companion fields must never be mixed.
+	contextRoute := sameRegistration || topPromotion || frameChange
+	contextTrusted := contextRoute && (!incoming.unverifiedFrame || !existing.verifiedFrameScope()) &&
+		sameVerifiedOrigin(*existing, incoming)
 	if sameFrame || topPromotion || frameChange {
-		if incoming.omitReferer {
-			existing.Referer, existing.omitReferer = "", true
-		} else if !existing.omitReferer && incoming.Referer != "" && incoming.Referer != existing.Referer &&
-			(existing.Referer == "" || refererIsOrigin(incoming.Referer) || stronger && !refererIsOrigin(existing.Referer)) {
-			existing.Referer = incoming.Referer
-			existing.refPolicy = incoming.refPolicy
+		if contextTrusted {
+			if incoming.omitReferer {
+				existing.Referer, existing.omitReferer = "", true
+			} else if !existing.omitReferer && incoming.Referer != "" && incoming.Referer != existing.Referer &&
+				(existing.Referer == "" || refererIsOrigin(incoming.Referer) || stronger && !refererIsOrigin(existing.Referer)) {
+				existing.Referer = incoming.Referer
+				existing.refPolicy = incoming.refPolicy
+			}
 		}
 		if incoming.SiteID != "" {
 			existing.SiteID = incoming.SiteID
 		}
-		if incoming.AudioURL != "" {
+		if contextRoute && audioMergeTrusted(*existing, incoming) {
 			existing.AudioURL = incoming.AudioURL
 		}
 		if incoming.MediaID != "" {
@@ -589,6 +813,30 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.PageTitle = incoming.PageTitle
 	}
 	return *existing != before
+}
+
+// audioMergeTrusted reports whether incoming's already-validated companion track may be stored
+// on the entry. An unverified observation may only feed an entry that has no verified scope
+// either, and two different browser-reported origins for one frame route are never merged.
+func audioMergeTrusted(existing, incoming SniffedStream) bool {
+	if incoming.AudioURL == "" {
+		return false
+	}
+	if incoming.unverifiedFrame {
+		return existing.unverifiedFrame || existing.frameOrigin == ""
+	}
+	if existing.unverifiedFrame {
+		return false
+	}
+	return sameVerifiedOrigin(existing, incoming)
+}
+
+// sameVerifiedOrigin reports whether two observations of one URL may share playback context. A
+// capture without a browser-reported origin can neither confirm nor contradict a verified one;
+// two non-empty origins that differ describe different frame registrations, so their Referer,
+// referrer policy and companion fields must never be mixed.
+func sameVerifiedOrigin(existing, incoming SniffedStream) bool {
+	return existing.frameOrigin == "" || incoming.frameOrigin == "" || existing.frameOrigin == incoming.frameOrigin
 }
 
 // List returns a copy of the collected streams in insertion order.
@@ -627,15 +875,126 @@ func (c *StreamCollector) Clear() {
 	c.blocked = nil
 }
 
-// RetireFrameEpochs drops captures from iframe routes that have since changed.
+// maxDrainFrameEpochs bounds the frame epoch table one drain record may carry. The preload keeps
+// up to 128 live frame records and up to 128 retirements whose registration the frame table has
+// already evicted, and merges both into every page record so an eviction can never silence a
+// retirement. The record therefore stays within twice the live-table size.
+const maxDrainFrameEpochs = 256
+
+// frameEpochKeySeparator joins a frame ID to its registration token. A frame ID accepted from a
+// page message never contains a control byte (the preload strips them at receipt), so a composite
+// key can never collide with a legacy plain frame ID.
+const frameEpochKeySeparator = "\x00"
+
+// frameRetireSyncKey is the sentinel entry a drain's frame epoch table carries when the preload
+// armed a full retirement sync: its bounded queue had to drop an unacknowledged retirement, whose
+// registration may already be gone from the live frame table, so the record's table is the only
+// statement about which registrations still exist. The preload emits the sentinel only together
+// with an untrimmed table, and a real frame ID never contains a control byte, so the sentinel can
+// never collide with one.
+const frameRetireSyncKey = frameEpochKeySeparator + "retireSync"
+
+// frameEpochKey builds the registration-scoped epoch key ParseSnifferDrain derives from the
+// preload's frame epoch and registration tables, and RetireFrameEpochs' callers pass back.
+func frameEpochKey(frame string, reg uint64) string {
+	return frame + frameEpochKeySeparator + strconv.FormatUint(reg, 10)
+}
+
+// splitFrameEpochKey divides a registration-scoped epoch key. A plain key, an empty frame, or an
+// invalid token is reported as unregistered so it keeps the legacy frame-ID semantics.
+func splitFrameEpochKey(key string) (string, uint64, bool) {
+	idx := strings.LastIndexByte(key, 0)
+	if idx <= 0 || idx == len(key)-1 {
+		return key, 0, false
+	}
+	reg, err := strconv.ParseUint(key[idx+1:], 10, 64)
+	if err != nil || reg == 0 {
+		return key, 0, false
+	}
+	return key[:idx], reg, true
+}
+
+// frameEpochRetirement is one registration-scoped retirement. reg 0 is a legacy key: it only
+// retires unregistered captures of that frame ID.
+type frameEpochRetirement struct {
+	frame string
+	epoch uint64
+	reg   uint64
+}
+
+func frameEpochRetirements(epochs map[string]uint64) []frameEpochRetirement {
+	out := make([]frameEpochRetirement, 0, len(epochs))
+	for key, epoch := range epochs {
+		// The full-sync sentinel is not a frame.
+		if key == frameRetireSyncKey {
+			continue
+		}
+		frame, reg, registered := splitFrameEpochKey(key)
+		if !registered {
+			frame = key
+		}
+		out = append(out, frameEpochRetirement{frame: frame, epoch: epoch, reg: reg})
+	}
+	return out
+}
+
+// frameEpochRetired reports whether a capture with this frame, registration and epoch is stale
+// for one of the retirements. A registration-scoped retirement never touches another
+// registration of the same frame ID, and a legacy plain key only retires unregistered captures.
+func frameEpochRetired(frame string, reg, epoch uint64, retirements []frameEpochRetirement) bool {
+	if frame == "" {
+		return false
+	}
+	for _, retirement := range retirements {
+		if retirement.frame != frame || epoch >= retirement.epoch {
+			continue
+		}
+		if retirement.reg != 0 {
+			if reg == retirement.reg {
+				return true
+			}
+			continue
+		}
+		if reg == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// RetireFrameEpochs drops captures from iframe routes that have since changed. Epochs order
+// observations within one registration only: a registration-scoped key (frameEpochKey) retires
+// captures and suppression keys of that exact registration, while a legacy plain frame key
+// retires only unregistered captures. A frame ID reused by a later registration must therefore
+// never retire the previous registration's retained captures or its suppression keys.
+//
+// A map carrying frameRetireSyncKey is a full sync: the preload lost an unacknowledged retirement
+// from its bounded queue, so the table is the complete set of live registrations. Beyond the
+// ordinary epoch ordering, every registration-tagged capture whose exact (frame, registration)
+// the table does not name is retired -- it cannot be live if the complete table omits it. A
+// top-frame capture and an untagged one carry no registration and are never retired this way.
 func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 	if c == nil || len(epochs) == 0 {
 		return false
 	}
+	_, fullSync := epochs[frameRetireSyncKey]
+	retirements := frameEpochRetirements(epochs)
+	// retired reports whether one owner identity is stale. The full-sync branch never touches a
+	// registration the table still names, so a live frame's capture survives untouched.
+	retired := func(frame string, reg, epoch uint64) bool {
+		if frameEpochRetired(frame, reg, epoch, retirements) {
+			return true
+		}
+		if !fullSync || frame == "" || reg == 0 {
+			return false
+		}
+		_, live := epochs[frameEpochKey(frame, reg)]
+		return !live
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for key := range c.blocked {
-		if key.frame != "" && epochs[key.frame] > key.epoch {
+		if retired(key.frame, key.frameReg, key.epoch) {
 			delete(c.blocked, key)
 		}
 	}
@@ -646,7 +1005,7 @@ func (c *StreamCollector) RetireFrameEpochs(epochs map[string]uint64) bool {
 	keptOwners := c.owners[:0]
 	for i, stream := range c.streams {
 		owners := slices.DeleteFunc(c.owners[i], func(owner SniffedStream) bool {
-			return owner.frame != "" && epochs[owner.frame] > owner.frameEpoch
+			return retired(owner.frame, owner.frameReg, owner.frameEpoch)
 		})
 		if len(owners) == 0 {
 			continue
@@ -902,20 +1261,38 @@ type sniffedItem struct {
 	DOMTimeline bool    `json:"domTimeline,omitempty"`
 	RefPolicy   string  `json:"refPolicy,omitempty"`
 
-	URL         string            `json:"url"`
-	Mime        string            `json:"mime"`
-	MimeType    string            `json:"mimeType"`
-	Source      string            `json:"source"`
-	Href        string            `json:"href"`
-	Epoch       uint64            `json:"epoch"`
-	TopFrame    bool              `json:"top"`
-	Frame       string            `json:"frame"`
+	URL      string `json:"url"`
+	Mime     string `json:"mime"`
+	MimeType string `json:"mimeType"`
+	Source   string `json:"source"`
+	Href     string `json:"href"`
+	Epoch    uint64 `json:"epoch"`
+	TopFrame bool   `json:"top"`
+	Frame    string `json:"frame"`
+	// FrameOrigin is the origin the top-window preload bound to this capture from the browser's
+	// MessageEvent.origin at the moment the frame's message arrived. It identifies one exact frame
+	// registration, so a frame ID later evicted and re-registered under another origin cannot
+	// retroactively authorize this capture. A pointer distinguishes an explicitly bound empty
+	// origin (opaque/sandboxed frame) from a legacy payload that only carries the frame map below.
+	FrameOrigin *string `json:"frameOrigin,omitempty"`
+	// FrameReg is the top window's monotonic registration token for the capture's frame. New
+	// payloads always carry it for iframe captures; legacy fixtures carry neither it nor
+	// FrameOrigin and are resolved through VerifiedFrameOrigins instead.
+	FrameReg    uint64            `json:"frameReg,omitempty"`
 	Page        *SnifferPage      `json:"__kankanPage"`
 	FrameEpochs map[string]uint64 `json:"__kankanFrameEpochs"`
+	// FrameRegs pairs each frame in FrameEpochs with the registration token that epoch belongs to.
+	// A reused frame ID may keep a capture from an earlier registration, so an epoch without its
+	// token cannot say which owner it orders.
+	FrameRegs map[string]uint64 `json:"__kankanFrameRegs"`
 	// FrameOrigins carries, per posting frame, the origin the browser reported for its message.
 	// It is written by the preload into the page state, never by an individual item.
 	FrameOrigins map[string]string `json:"__kankanFrameOrigins"`
-	Batch        any               `json:"__kankanBatch"`
+	// RetireSync marks a page record that carries a full retirement sync: the preload had to drop
+	// an unacknowledged retirement from its bounded queue, so the record's frame table is the
+	// complete set of live registrations and an omission proves a registration ended.
+	RetireSync bool `json:"__kankanRetireSync"`
+	Batch      any  `json:"__kankanBatch"`
 }
 
 func (it sniffedItem) mime() string {
@@ -923,6 +1300,13 @@ func (it sniffedItem) mime() string {
 		return it.Mime
 	}
 	return it.MimeType
+}
+
+// isTopFrame reports whether the item is a genuine top-document capture. The preload never
+// marks a frame capture with "top", so an item carrying both flags is contradictory and is
+// never top-frame: streams() drops it before it can claim the page's scope.
+func (it sniffedItem) isTopFrame() bool {
+	return it.TopFrame && it.Frame == ""
 }
 
 // SnifferPage identifies the top frame's current route, even when no streams were found.
@@ -956,8 +1340,12 @@ func SnifferPageKey(raw string) string {
 
 // SnifferDrain contains the current page, its pending delivery ID and its raw captures.
 type SnifferDrain struct {
-	Page        SnifferPage
-	BatchID     string
+	Page    SnifferPage
+	BatchID string
+	// FrameEpochs maps a frame owner to the epoch it reported. An entry for a registered frame is
+	// keyed by frameEpochKey(frame, reg): epochs only order observations inside one registration,
+	// so a frame ID reused by a later registration must not retire the earlier one's captures. A
+	// legacy payload without registration tokens keeps the plain frame ID as its key.
 	FrameEpochs map[string]uint64
 	// VerifiedFrameOrigins holds, per iframe capture key, the origin the browser itself reported
 	// for a postMessage from that frame (event.origin). Only an origin recorded here may replace
@@ -985,8 +1373,18 @@ func ParseSnifferDrain(rawJSON string) SnifferDrain {
 				drain.Page = *item.Page
 				drain.Page.Href = href
 				drain.FrameEpochs = nil
-				if len(item.FrameEpochs) <= 128 {
-					drain.FrameEpochs = item.FrameEpochs
+				if len(item.FrameEpochs) <= maxDrainFrameEpochs {
+					drain.FrameEpochs = frameEpochs(item.FrameEpochs, item.FrameRegs)
+					// The full-sync sentinel rides inside the epoch table so the host's existing
+					// RetireFrameEpochs call carries it without any signature change. It is only
+					// honored when the record could carry the whole table: a registration map the
+					// parser had to discard would make every live registration look absent.
+					if item.RetireSync && len(item.FrameRegs) <= maxDrainFrameEpochs {
+						if drain.FrameEpochs == nil {
+							drain.FrameEpochs = make(map[string]uint64, 1)
+						}
+						drain.FrameEpochs[frameRetireSyncKey] = 1
+					}
 				}
 				drain.VerifiedFrameOrigins = sanitizeFrameOrigins(item.FrameOrigins)
 			}
@@ -1008,6 +1406,57 @@ func ParseSnifferDrain(rawJSON string) SnifferDrain {
 		}
 	}
 	return drain
+}
+
+// frameEpochs combines the preload's per-frame epoch table with the registration table that
+// accompanies it. A frame with a registration token is keyed by frameEpochKey so later stale
+// filtering and retirement stay inside that registration; a frame without a token keeps the
+// legacy plain key. The cap mirrors the preload's own merged frame-table budget.
+func frameEpochs(epochs, regs map[string]uint64) map[string]uint64 {
+	if len(epochs) == 0 {
+		return nil
+	}
+	if len(regs) > maxDrainFrameEpochs {
+		regs = nil
+	}
+	combined := make(map[string]uint64, len(epochs)+len(regs))
+	for frame, epoch := range epochs {
+		// The full-sync sentinel is only ever added here, from the page record's explicit
+		// marker: a key that merely looks like it must not arm a full sync on its own.
+		if frame == frameRetireSyncKey {
+			continue
+		}
+		combined[frame] = epoch
+	}
+	for frame, reg := range regs {
+		epoch, ok := epochs[frame]
+		if !ok || reg == 0 || frame == "" || len(frame) > 96 ||
+			frame != strings.TrimSpace(stripControlBytes(frame)) {
+			continue
+		}
+		// The plain entry described the same frame under the registration now reported with it.
+		// Leaving it in place would let a token-less observation be judged by a registered
+		// owner's epoch, which is exactly the cross-registration comparison this keying prevents.
+		delete(combined, frame)
+		combined[frameEpochKey(frame, reg)] = epoch
+	}
+	return combined
+}
+
+// frameEpoch reports the epoch the drain recorded for a capture's own owner identity. A
+// token-tagged capture looks up only its registration-scoped key: the plain frame entry may
+// describe a different registration of the same reused frame ID. A legacy capture without a
+// token keeps the plain frame lookup.
+func (drain SnifferDrain) frameEpoch(item sniffedItem) (uint64, bool) {
+	if item.Frame == "" {
+		return 0, false
+	}
+	if item.FrameReg != 0 {
+		epoch, ok := drain.FrameEpochs[frameEpochKey(item.Frame, item.FrameReg)]
+		return epoch, ok
+	}
+	epoch, ok := drain.FrameEpochs[item.Frame]
+	return epoch, ok
 }
 
 // ParseDrainBatchID returns the batch ID carried by a DrainSniffedJSWithAck answer.
@@ -1467,9 +1916,30 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 	pageOrigin, _ := webOrigin(pageURL)
 	now := time.Now()
 	seen := make(map[streamCaptureKey]int, len(drain.items))
+	// A full-sync table is the complete statement about live registrations: the host applies
+	// RetireFrameEpochs before adding these streams, and that call retires every
+	// registration-tagged capture whose exact owner the table omits.
+	_, fullSync := drain.FrameEpochs[frameRetireSyncKey]
 	for _, item := range drain.items {
-		if (item.TopFrame && drain.Page.Href != "" && item.Epoch != drain.Page.Epoch) ||
-			(item.Frame != "" && drain.FrameEpochs[item.Frame] > item.Epoch) {
+		// The preload never tags a capture both top-frame and inside an iframe, so conflicting
+		// metadata can only be forged. Treating it as a top-frame capture would hand it the
+		// page's reach over local and LAN targets, so drop it outright.
+		if item.TopFrame && item.Frame != "" {
+			continue
+		}
+		top := item.isTopFrame()
+		// Emitting an evicted registration's queued capture here would let the caller's Add
+		// resurrect the registration RetireFrameEpochs just retired, so mirror that call exactly:
+		// a registration tag is live only when its own key is in the complete table (a present
+		// key also lets the epoch check below drop an observation the table orders behind).
+		if fullSync && item.Frame != "" && item.FrameReg != 0 {
+			if _, live := drain.FrameEpochs[frameEpochKey(item.Frame, item.FrameReg)]; !live {
+				continue
+			}
+		}
+		reportedEpoch, hasReportedEpoch := drain.frameEpoch(item)
+		if (top && drain.Page.Href != "" && item.Epoch != drain.Page.Epoch) ||
+			(hasReportedEpoch && reportedEpoch > item.Epoch) {
 			continue
 		}
 		rawURL := strings.TrimSpace(stripControlBytes(item.URL))
@@ -1479,6 +1949,19 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			continue
 		}
 		referer, itemBase, itemBaseErr := drain.itemContext(item, pageURL, base, baseErr)
+		// The frame's own security scope, kept separate from the HTTP Referer fallback above.
+		// A top-frame capture belongs to the page the user opened. An iframe may only claim the
+		// origin the browser itself reported for its message; an opaque (sandboxed) or unverified
+		// frame, including one whose origin trimFrames shed, has no local reach of its own.
+		frameScope := pageURL
+		if !top {
+			frameScope = ""
+			if item.Frame != "" {
+				if origin, recorded := drain.capturedFrameOrigin(item); recorded {
+					frameScope = origin
+				}
+			}
+		}
 		if itemBaseErr == nil && itemBase != nil {
 			if ref, err := url.Parse(rawURL); err == nil {
 				rawURL = itemBase.ResolveReference(ref).String()
@@ -1509,15 +1992,17 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		} else if !ok {
 			continue
 		}
-		// A public page must not be able to steer playback at the viewer's own machine or LAN.
-		if !SniffTargetAllowed(pageURL, rawURL) {
+		// A public page must not be able to steer playback at the viewer's own machine or LAN,
+		// and neither may a cross-origin or opaque iframe borrow the top page's reach: the
+		// requesting frame's own verified origin has to reach the target too.
+		if !SniffTargetAllowed(pageURL, rawURL) || !SniffTargetAllowed(frameScope, rawURL) {
 			continue
 		}
 		hint := item.Source == "media.hint"
 		if hint && kind == StreamPrimary {
 			kind = StreamBackup
 		}
-		audio := SafeAudioURL(pageURL, referer, item.AudioURL)
+		audio := SafeAudioURL(pageURL, frameScope, item.AudioURL)
 		if audio == rawURL {
 			audio = ""
 		}
@@ -1544,31 +2029,36 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		}
 		mediaID := siteMediaID(siteID, item.MediaID)
 		safeReferer := mediaRefererForTargets(referer, item.RefPolicy, rawURL, audio)
-		frameOrigin, _ := webOrigin(referer)
+		// The stored frame scope is the verified origin, never the Referer: PlaybackContext
+		// re-checks it and must not be able to promote an opaque frame back to the page.
+		frameOrigin, _ := webOrigin(frameScope)
 		stream := SniffedStream{
-			MediaMode:   mode,
-			DurationSec: duration,
-			SiteID:      siteID,
-			MediaID:     mediaID,
-			AudioURL:    audio,
-			Quality:     quality,
-			URL:         rawURL,
-			Referer:     safeReferer,
-			UserAgent:   userAgent,
-			PageTitle:   pageTitle,
-			Format:      format,
-			Kind:        kind,
-			DetectedAt:  now,
-			frame:       item.Frame,
-			frameEpoch:  item.Epoch,
-			hint:        hint,
-			domTimeline: item.DOMTimeline,
-			suppressed:  suppressed,
-			omitReferer: safeReferer == "",
-			refPolicy:   item.RefPolicy,
-			pageOrigin:  pageOrigin,
-			frameOrigin: frameOrigin,
-			chapter:     item.Source == "site.chapter" && siteID == "cctv",
+			MediaMode:       mode,
+			DurationSec:     duration,
+			SiteID:          siteID,
+			MediaID:         mediaID,
+			AudioURL:        audio,
+			Quality:         quality,
+			URL:             rawURL,
+			Referer:         safeReferer,
+			UserAgent:       userAgent,
+			PageTitle:       pageTitle,
+			Format:          format,
+			Kind:            kind,
+			DetectedAt:      now,
+			frame:           item.Frame,
+			frameEpoch:      item.Epoch,
+			frameReg:        item.FrameReg,
+			topFrame:        top,
+			hint:            hint,
+			domTimeline:     item.DOMTimeline,
+			suppressed:      suppressed,
+			omitReferer:     safeReferer == "",
+			refPolicy:       item.RefPolicy,
+			pageOrigin:      pageOrigin,
+			frameOrigin:     frameOrigin,
+			unverifiedFrame: !top && frameOrigin == "",
+			chapter:         item.Source == "site.chapter" && siteID == "cctv",
 		}
 		if suppressed {
 			out = append(out, stream)
@@ -1576,9 +2066,26 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		}
 		key := streamCaptureKey{url: normalizeStreamKey(rawURL)}
 		if perFrame {
+			// Mirror the preload's capture key: a frame ID re-registered under a new token is a
+			// different capture even at the same URL and epoch, and an untagged observation never
+			// shares the top document's key.
 			key.frame, key.epoch = item.Frame, item.Epoch
+			key.frameReg, key.top = item.FrameReg, top
 		}
 		if idx, dup := seen[key]; dup {
+			// URL-only deduplication normally merges into the first observation, but an earlier
+			// markup hint is not a capture: merging a confirmed capture of another registration
+			// into it would keep the hint's provenance and drop the capture's Referer and
+			// companion. Rebase the entry on the confirmed capture and keep the hint only for
+			// the classification fields it can still refine. A same-registration confirmation
+			// keeps the ordinary in-place merge, which clears the hint itself.
+			if out[idx].hint && !stream.hint && !sameStreamOwner(out[idx], stream) &&
+				ownerSelectionBeats(stream, out[idx]) {
+				merged := stream
+				mergeSniffedStream(&merged, out[idx])
+				out[idx] = merged
+				continue
+			}
 			mergeSniffedStream(&out[idx], stream)
 			continue
 		}
@@ -1628,12 +2135,34 @@ func (drain SnifferDrain) itemContext(item sniffedItem, pageURL string, base *ur
 
 // frameHrefVouched requires a browser-reported frame origin for a cross-origin claim.
 func (drain SnifferDrain) frameHrefVouched(item sniffedItem, href, pageURL string) bool {
+	// The preload never tags a capture both top-frame and inside an iframe, so conflicting
+	// metadata vouches for nothing at all. A capture that names only a frame is judged by that
+	// frame's verified origin, never by the page's.
+	if item.TopFrame && item.Frame != "" {
+		return false
+	}
 	if !item.TopFrame && item.Frame != "" {
-		if origin, recorded := drain.VerifiedFrameOrigins[item.Frame]; recorded {
+		if origin, recorded := drain.capturedFrameOrigin(item); recorded {
 			return SameOriginOriginString(origin, href)
 		}
 	}
 	return SameOrigin(href, pageURL)
+}
+
+// capturedFrameOrigin resolves the browser-reported origin that owns one capture. A new payload
+// binds the origin on the capture itself, so a retained capture from an earlier registration keeps
+// its own scope even after the frame ID has been evicted from the top window's table and
+// registered again under a different origin. Only a legacy payload, which carries neither field,
+// falls back to the per-frame origin map.
+func (drain SnifferDrain) capturedFrameOrigin(item sniffedItem) (string, bool) {
+	if item.FrameOrigin != nil || item.FrameReg != 0 {
+		if item.FrameOrigin != nil && bareWebOrigin(*item.FrameOrigin) {
+			return *item.FrameOrigin, true
+		}
+		return "", true
+	}
+	origin, recorded := drain.VerifiedFrameOrigins[item.Frame]
+	return origin, recorded
 }
 
 // SameOriginOriginString compares a bare origin (scheme://host[:port], as event.origin reports
@@ -2033,7 +2562,8 @@ const snifferPreloadScript = `(function () {
       return !prior || entry.mime !== prior.mime || entry.source !== prior.source ||
         entry.mediaMode !== prior.mediaMode || entry.durationSec !== prior.durationSec ||
         entry.audioURL !== prior.audioURL || entry.quality !== prior.quality ||
-        entry.mediaID !== prior.mediaID || entry.domTimeline !== prior.domTimeline || entry.refPolicy !== prior.refPolicy;
+        entry.mediaID !== prior.mediaID || entry.domTimeline !== prior.domTimeline || entry.refPolicy !== prior.refPolicy ||
+        entry.frameOrigin !== prior.frameOrigin || entry.frameReg !== prior.frameReg;
     }
 
     function entryPriority(item) {
@@ -2055,6 +2585,38 @@ const snifferPreloadScript = `(function () {
     var frames = create(null);
     var frameKeys = privateList();
     var frameRevision = 0;
+    // pendingRetirements keeps the (frame, reg) -> epoch retirements the host has not yet
+    // acknowledged. A trimmed retry can omit an epoch, and the frame table can evict the
+    // registration that owns it before the next complete drain, so neither the pending batch nor
+    // the live table is a reliable carrier on its own. Entries stay here until an acknowledged
+    // envelope actually transmitted them, so an evicted registration's retirement cannot be lost
+    // and leave its stale capture in the collector forever.
+    var pendingRetirements = privateList();
+    // retirementSeq numbers every queued (or re-queued) retirement. Acknowledging a full sync
+    // clears the retirements its complete table settled, and this boundary keeps a retirement
+    // queued after that table was built: its registration may have advanced or been evicted
+    // since, and no later record would name it.
+    var retirementSeq = 0;
+    // retireSyncNeeded records that the bounded queue had to drop an unacknowledged retirement.
+    // Its registration may already be gone from the frame table, so no later record would name
+    // it and the host could keep its stale capture forever. The next complete page record then
+    // asks the host to retire every registration its table omits.
+    var retireSyncNeeded = false;
+    // retireSyncGen increments on every overflow, so an ack clears retireSyncNeeded only when no
+    // newer overflow happened after the envelope it acknowledges was built.
+    var retireSyncGen = 0;
+    // frameRevShed records that a page record left this preload without the complete current
+    // frame-epoch table: trimFrames shed entries to fit its envelope, or an ack left a retirement
+    // queued for the next record. The host compares page records by every field, including
+    // frameRevision, and skips an unchanged page, so the next record that restores the shed
+    // epochs must advertise a strictly newer revision. Otherwise the retirement epoch a trimmed
+    // retry omitted would never reach the collector.
+    var frameRevShed = false;
+    // Every accepted (frame, origin) registration gets a fresh monotonic token. Captures are
+    // stamped with it and with the origin the top window verified at receipt, so a capture kept
+    // from an earlier registration can never be re-read under a later registration's origin after
+    // trimFrames or the frameKeys cap has shed the original record.
+    var frameRegistration = 0;
 
     // The queue is deliberately not published on window. It holds captures that arrived from
     // cross-origin iframes through verified postMessage events, and a page script that could read
@@ -2068,42 +2630,186 @@ const snifferPreloadScript = `(function () {
 
     function captureKey(item) {
       // Acknowledging a capture from an old frame route must not hide the same URL on a new one.
-      return item.frame ? item.frame + ":" + item.epoch + ":" + item.url : item.url;
+      // The registration token is part of the route: a frame ID evicted and re-registered under
+      // another origin can observe the same (frame, epoch, url), and its capture must neither
+      // inherit the earlier registration's companion and policy through the history merge nor be
+      // suppressed by the earlier registration's acknowledgement. Top-frame captures have no
+      // frame and keep the bare URL key; iframe captures always carry the token the top window
+      // assigned when it accepted their message (a child-local capture has none, so 0).
+      return item.frame ? item.frame + ":" + item.epoch + ":" + (item.frameReg || 0) + ":" + item.url : item.url;
     }
 
     function currentFrame(item) {
       var frame = frames[item.frame];
-      return !frame || item.epoch >= frame.epoch;
+      if (!frame) { return true; }
+      // (frame, frameReg) is the owner identity. A frame ID evicted and registered again under a
+      // new token is a different owner, so the later registration's epoch may not retire a
+      // capture the earlier registration made. Only a capture stamped by the current registration
+      // -- or a legacy one without a token -- is ordered by the current epoch.
+      if (item.frameReg && frame.reg !== item.frameReg) { return true; }
+      return item.epoch >= frame.epoch;
     }
 
-    function retainCurrent(items, index) {
+    function retainMatching(items, index, keep) {
       var retained = privateList();
       for (var i = 0; i < items.length; i++) {
         var item = items[i];
-        if (!currentFrame(item)) { continue; }
+        if (!keep(item)) { continue; }
         index[captureKey(item)] = retained.length;
         arrayPush(retained, item);
       }
       return retained;
     }
 
+    function retainCurrent(items, index) {
+      return retainMatching(items, index, currentFrame);
+    }
+
+    // keepAfterFullSync reports whether an unsent or historical capture may survive an
+    // acknowledged full sync. Top-frame captures, untagged captures, and captures from
+    // registrations created after the full-sync table was built always survive; any earlier
+    // registration-tagged capture whose owner was omitted or ordered behind by the table was
+    // retired by the host and must not be emitted on later periodic or manual drains.
+    function keepAfterFullSync(item, transmitted) {
+      if (!item || !item.frame || !item.frameReg) { return true; }
+      if (item.frameReg > transmitted.maxReg) { return true; }
+      var live = transmitted.entries[item.frame];
+      if (!live || live.reg !== item.frameReg) { return false; }
+      return item.epoch >= live.epoch;
+    }
+
+    function pruneFullSync(transmitted) {
+      if (!transmitted || !transmitted.sync) { return; }
+      seenMap = create(null);
+      captures = retainMatching(captures, seenMap, function (item) {
+        return keepAfterFullSync(item, transmitted);
+      });
+      mediaHistoryMap = create(null);
+      mediaHistory = retainMatching(mediaHistory, mediaHistoryMap, function (item) {
+        return keepAfterFullSync(item, transmitted);
+      });
+    }
+
+    // advanceFrame records one browser-verified frame registration and returns its token, or 0
+    // when the message cannot claim the frame route. The token survives epoch advances of the same
+    // registration; a record re-created after eviction always receives a new one.
     function advanceFrame(frame, source, origin, epoch) {
       var old = frames[frame];
-      if (old && (old.source !== source || old.origin !== origin)) { return false; }
-      if (old && epoch < old.epoch) { return false; }
+      if (old && (old.source !== source || old.origin !== origin)) { return 0; }
+      if (old && epoch < old.epoch) { return 0; }
+      var advanced = old && epoch > old.epoch;
+      var reg = old ? old.reg : ++frameRegistration;
       if (!old) {
         arrayPush(frameKeys, frame);
-        if (frameKeys.length > MAX_ITEMS) { delete frames[arrayShift(frameKeys)]; }
+        if (frameKeys.length > MAX_ITEMS) {
+          // The evicted record's retirement is safe: an epoch advance queued it in
+          // pendingRetirements below, which outlives the frame table.
+          delete frames[arrayShift(frameKeys)];
+        }
       }
-      frames[frame] = { __proto__: null, source: source, origin: origin, epoch: epoch };
+      frames[frame] = { __proto__: null, source: source, origin: origin, epoch: epoch, reg: reg };
       if (epoch > (old ? old.epoch : 0)) {
+        // This registration's own advance retires the captures Go already holds for it. Keep the
+        // epoch until an acknowledged drain actually carried it: the retry's page record can be
+        // trimmed, and the frame record can be evicted before a complete drain restores it.
+        if (advanced) { queueRetirement(frame, reg, epoch); }
         frameRevision++;
         seenMap = create(null);
         captures = retainCurrent(captures, seenMap);
         mediaHistoryMap = create(null);
         mediaHistory = retainCurrent(mediaHistory, mediaHistoryMap);
+        // An unacknowledged batch is a serialized snapshot kept before this advance. A retry
+        // resends it verbatim, so the same registration's now-stale captures have to be dropped
+        // from that snapshot too -- the page record that would let Go filter them is exactly the
+        // part trimFrames sheds first when the envelope is full.
+        retainBatch();
       }
-      return true;
+      return reg;
+    }
+
+    // queueRetirement records one unacknowledged retirement. Retirements of one registration
+    // collapse to its highest epoch; the list is bounded like the frame table so a page that
+    // churns registrations cannot grow it without bound.
+    function queueRetirement(frame, reg, epoch) {
+      if (!frame || !reg || !epoch) { return; }
+      retirementSeq++;
+      for (var i = 0; i < pendingRetirements.length; i++) {
+        var entry = pendingRetirements[i];
+        if (entry.frame === frame && entry.reg === reg) {
+          if (epoch > entry.epoch) { entry.epoch = epoch; }
+          entry.seq = retirementSeq;
+          return;
+        }
+      }
+      arrayPush(pendingRetirements, { __proto__: null, frame: frame, reg: reg, epoch: epoch, seq: retirementSeq });
+      if (pendingRetirements.length > MAX_ITEMS) {
+        // The dropped entry can outlive its frame record, and its stale capture would then never
+        // be retired. Arm a full sync so the next complete record retires every registration the
+        // live frame table no longer names.
+        arrayShift(pendingRetirements);
+        markRetireSync();
+      }
+    }
+
+    // markRetireSync arms a full retirement sync after the queue dropped an unacknowledged
+    // retirement. The host skips a page record whose revision did not move, so the revision
+    // advances together with the flag; frameRevShed makes drainPage advance it once more when it
+    // builds the record that carries the marker.
+    function markRetireSync() {
+      retireSyncNeeded = true;
+      retireSyncGen++;
+      frameRevision++;
+      frameRevShed = true;
+    }
+
+    // pendingRetirement reports the retirement a frame's page record must carry: the oldest
+    // entry for that frame ID. A page record can describe only one registration per frame, so a
+    // frame reused by several registrations retires them across successive acknowledged drains.
+    function pendingRetirement(frame) {
+      for (var i = 0; i < pendingRetirements.length; i++) {
+        if (pendingRetirements[i].frame === frame) { return pendingRetirements[i]; }
+      }
+      return null;
+    }
+
+    // ackRetirements clears every retirement an acknowledged envelope actually transmitted. The
+    // table handed in is built from the encoded page record after trimming, so a retirement the
+    // envelope had to shed stays pending for the next drain.
+    function ackRetirements(transmitted) {
+      if (!transmitted) { return; }
+      var entries = transmitted.entries;
+      var kept = privateList();
+      for (var i = 0; i < pendingRetirements.length; i++) {
+        var entry = pendingRetirements[i];
+        var sent = entries[entry.frame];
+        if (sent && sent.reg === entry.reg && sent.epoch >= entry.epoch) { continue; }
+        arrayPush(kept, entry);
+      }
+      pendingRetirements = kept;
+    }
+
+    // transmittedEpochs reads the epoch, registration and full-sync entries of an encoded page
+    // record. It runs on the record after trimFrames, so it describes exactly the retirements the
+    // envelope delivered; ackDrain clears only those. sync is true only when the record still
+    // carries the marker, which trimFrames drops as soon as it narrows the epoch table: a full
+    // sync must never describe a trimmed table.
+    function transmittedEpochs(encoded) {
+      if (!encoded) { return null; }
+      var state = pageState(encoded);
+      var epochs = state.__kankanFrameEpochs;
+      var sync = state.__kankanRetireSync === true;
+      if (!epochs && !sync) { return null; }
+      var regs = state.__kankanFrameRegs;
+      var entries = create(null);
+      if (epochs) {
+        var keys = objectKeys(epochs);
+        for (var i = 0; i < keys.length; i++) {
+          var frame = keys[i];
+          var reg = regs && hasOwn(regs, frame) && isSafeInteger(regs[frame]) ? regs[frame] : 0;
+          entries[frame] = { __proto__: null, epoch: epochs[frame], reg: reg };
+        }
+      }
+      return { __proto__: null, entries: entries, sync: sync, gen: retireSyncGen, seq: retirementSeq, maxReg: frameRegistration };
     }
 
     function storeEntry(items, index, limit, entry) {
@@ -2180,8 +2886,46 @@ const snifferPreloadScript = `(function () {
       lastBatch = {
         __proto__: null,
         id: id, body: body, items: items, page: page, marker: marker,
-        envelopeBytes: utf8Size(body) + marker.length + 3
+        envelopeBytes: utf8Size(body) + marker.length + 3,
+        // transmitted holds the retirements the last envelope for this batch actually carried.
+        // It stays null until pendingDrain builds that envelope, so an ack can never clear a
+        // retirement the host did not receive.
+        transmitted: null
       };
+    }
+
+    // retainBatch drops captures a registration's own epoch advance has retired from the pending
+    // unacknowledged batch. The batch body is a serialized snapshot, so without this a retry
+    // would resend a capture Go must filter -- and the page record that carries the retirement
+    // epoch is exactly the part trimFrames sheds first. The ack marker and the current captures
+    // stay intact.
+    function retainBatch() {
+      if (!lastBatch) { return; }
+      var kept = privateList();
+      var parts = privateList();
+      for (var i = 0; i < lastBatch.items.length; i++) {
+        var item = lastBatch.items[i];
+        if (!currentFrame(item)) { continue; }
+        arrayPush(kept, item);
+        arrayPush(parts, stringify(item));
+      }
+      if (kept.length === lastBatch.items.length) { return; }
+      lastBatch.items = kept;
+      lastBatch.body = arrayJoin(parts, ",");
+      lastBatch.envelopeBytes = utf8Size(lastBatch.body) + lastBatch.marker.length + 3;
+    }
+
+    // pendingFrameKeys collects the frame IDs the unacknowledged batch still carries. trimFrames
+    // keeps their epoch and registration entries as long as they fit, so a retry can still filter
+    // an item whose registration advanced without retainBatch having seen it.
+    function pendingFrameKeys() {
+      var keep = create(null);
+      if (!lastBatch) { return keep; }
+      for (var i = 0; i < lastBatch.items.length; i++) {
+        var item = lastBatch.items[i];
+        if (item && item.frame) { keep[item.frame] = true; }
+      }
+      return keep;
     }
 
     // pageState re-reads a serialized page record so trimFrames can rebuild it without the
@@ -2195,27 +2939,65 @@ const snifferPreloadScript = `(function () {
       } catch (e) { return create(null); }
     }
 
+    // epochTableComplete reports whether the record trimFrames built still carries every frame
+    // epoch of the state it was given. A round that sheds any of them marks the frame revision
+    // dirty, so the host can tell the trimmed record from a later complete one.
+    function epochTableComplete(state, shed) {
+      var full = state.__kankanFrameEpochs;
+      if (!full) { return true; }
+      var keys = objectKeys(full);
+      if (!keys.length) { return true; }
+      var kept = shed && shed.__kankanFrameEpochs;
+      if (!kept) { return false; }
+      if (objectKeys(kept).length !== keys.length) { return false; }
+      for (var i = 0; i < keys.length; i++) {
+        if (!hasOwn(kept, keys[i])) { return false; }
+      }
+      return true;
+    }
+
     // trimFrames sheds frame metadata from a serialized page record until it fits its budget,
     // returning the record as encoded text. A page can open up to MAX_ITEMS frames whose epochs
     // and origins outweigh a retained batch, so the frame bookkeeping gives way before the
     // captures and the ack marker do.
-    function trimFrames(state, budget) {
+    //
+    // protect names the frame IDs an unacknowledged pending batch still needs. Their epoch and
+    // registration entries are kept through every round that still fits, so the retirement epoch
+    // a retry needs to filter the batch is the last thing to go.
+    //
+    // Any round that sheds a frame epoch marks frameRevShed: the record no longer describes the
+    // complete frame table, and the host must not treat a later complete record as unchanged.
+    function trimFrames(state, budget, protect) {
       var epochs = state.__kankanFrameEpochs;
       var origins = state.__kankanFrameOrigins;
+      var regs = state.__kankanFrameRegs;
+      // The full-sync marker may travel only with the complete epoch and registration tables: a
+      // narrowed table's omissions are trimming artifacts, not proof that a registration ended.
+      var syncIntact = state.__kankanRetireSync === true;
       // Drop the browser-reported origins first: they are the only part whose bytes grow with
       // the page's own choice of origin length, and a frame without one still reaches Go as a
       // capture that falls back to the page's own address.
       for (var round = 0; round < 4; round++) {
         if (round === 1) { origins = null; }
-        else if (round === 2) { epochs = create(null); }
-        else if (round === 3) { epochs = null; }
+        else if (round === 2) { epochs = retainFrames(epochs, protect); regs = retainFrames(regs, protect); syncIntact = false; }
+        else if (round === 3) { epochs = null; regs = null; syncIntact = false; }
         var shed = create(null);
         shed.__kankanPage = state.__kankanPage;
+        if (syncIntact) { shed.__kankanRetireSync = true; }
         if (epochs) {
           shed.__kankanFrameEpochs = create(null);
           var keys = objectKeys(epochs);
           for (var i = 0; i < keys.length; i++) {
             shed.__kankanFrameEpochs[keys[i]] = epochs[keys[i]];
+          }
+        }
+        // A registration token describes the same frame as its epoch and is shed with it: an
+        // epoch without its token, or a token without its epoch, cannot order one registration.
+        if (regs) {
+          shed.__kankanFrameRegs = create(null);
+          var tokens = objectKeys(regs);
+          for (var k = 0; k < tokens.length; k++) {
+            shed.__kankanFrameRegs[tokens[k]] = regs[tokens[k]];
           }
         }
         if (origins) {
@@ -2225,10 +3007,26 @@ const snifferPreloadScript = `(function () {
             shed.__kankanFrameOrigins[names[j]] = origins[names[j]];
           }
         }
+        if (!epochTableComplete(state, shed)) { frameRevShed = true; }
         var encoded = stringify(shed);
         if (utf8Size(encoded) <= budget) { return encoded; }
       }
+      if (!epochTableComplete(state, null)) { frameRevShed = true; }
       return "";
+    }
+
+    // retainFrames narrows a frame table to the entries a pending batch still needs. With no
+    // pending batch there is nothing to protect and the table empties, which is the previous
+    // behavior for every other trimFrames caller.
+    function retainFrames(table, protect) {
+      if (!table) { return null; }
+      var out = create(null);
+      if (!protect) { return out; }
+      var keys = objectKeys(table);
+      for (var i = 0; i < keys.length; i++) {
+        if (protect[keys[i]]) { out[keys[i]] = table[keys[i]]; }
+      }
+      return out;
     }
 
     function pendingDrain(page) {
@@ -2238,9 +3036,17 @@ const snifferPreloadScript = `(function () {
         // The frames opened since the batch was kept, not the captures, are what overflows here.
         // Shed their metadata so the newer epochs still reach the host; only a page record that
         // is oversized on its own is dropped, leaving the captures and the ack marker intact.
-        page = trimFrames(pageState(page), budget);
+        page = trimFrames(pageState(page), budget, pendingFrameKeys());
       }
-      return "[" + lastBatch.body + "," + (page ? page + "," : "") + lastBatch.marker + "]";
+      // Record the retirements this envelope actually carries, after trimming. The ack this
+      // batch will receive describes this record, so pendingRetirements may clear only what the
+      // trimmed record transmitted -- an epoch shed here has to wait for the next drain.
+      lastBatch.transmitted = transmittedEpochs(page);
+      var parts = privateList();
+      if (lastBatch.body) { arrayPush(parts, lastBatch.body); }
+      if (page) { arrayPush(parts, page); }
+      arrayPush(parts, lastBatch.marker);
+      return "[" + arrayJoin(parts, ",") + "]";
     }
 
     function ackDrain(id) {
@@ -2248,7 +3054,39 @@ const snifferPreloadScript = `(function () {
       for (var i = 0; i < lastBatch.items.length; i++) {
         markEmitted(lastBatch.items[i]);
       }
+      // Only the retirements the acknowledged envelope actually transmitted may go: an epoch
+      // that trimFrames shed was never applied by the host and stays pending.
+      ackRetirements(lastBatch.transmitted);
+      // An acknowledged untrimmed full sync retired every registration omitted from its complete
+      // table. Drop their remaining captures from both the unsent queue (e.g. leftovers from the
+      // payload cap) and mediaHistory (replayed by manual drains) before the sentinel clears, so
+      // later drains cannot emit them once Streams() no longer sees the full-sync marker.
+      if (lastBatch.transmitted && lastBatch.transmitted.sync) {
+        pruneFullSync(lastBatch.transmitted);
+      }
+      // The acknowledged envelope delivered a complete full-sync table, so the host retired every
+      // registration it omitted. A newer overflow that bumped the generation after this envelope
+      // was built still needs its own sync.
+      if (lastBatch.transmitted && lastBatch.transmitted.sync && lastBatch.transmitted.gen === retireSyncGen) {
+        retireSyncNeeded = false;
+        // The table was complete when it was built, so every retirement queued then is settled:
+        // the table names that registration with an epoch at least as new, or omitted it and the
+        // host retired it wholesale. Keep only a retirement queued after the table was built --
+        // its registration may have advanced or been evicted since, and no later record would
+        // name it. Without this, a pre-sync retirement of a reused frame ID would shadow the
+        // live registration in the next drain.
+        var settled = lastBatch.transmitted.seq;
+        var unretired = privateList();
+        for (var r = 0; r < pendingRetirements.length; r++) {
+          if (pendingRetirements[r].seq > settled) { arrayPush(unretired, pendingRetirements[r]); }
+        }
+        pendingRetirements = unretired;
+      }
       lastBatch = null;
+      // A frame reused by several registrations retires them one page record at a time, and the
+      // host compares page records by revision alone. Keep the next record strictly newer while
+      // a retirement is still waiting, or an idle drain would skip the remaining epoch.
+      if (pendingRetirements.length) { frameRevShed = true; }
     }
 
     // drainCaptures answers one host drain: it acknowledges the previous batch, applies a pending
@@ -2298,7 +3136,11 @@ const snifferPreloadScript = `(function () {
       seenMap = create(null);
       captures = setPrototypeOf(arraySlice(captures, i), null);
       for (var j = 0; j < captures.length; j++) { seenMap[captureKey(captures[j])] = j; }
-      if (parts.length && acknowledged === true) {
+      if (acknowledged === true && (parts.length || pendingRetirements.length || retireSyncNeeded)) {
+        // Retirements and the full-sync marker need an acknowledged envelope just as captures do:
+        // without a batch ID the host could never acknowledge them, and the oldest pending
+        // retirement for a reused frame ID would stay queued forever, hiding every later
+        // retirement of that frame.
         keepDrain(arrayJoin(parts, ","), delivered, page);
         return pendingDrain(page);
       }
@@ -2329,6 +3171,12 @@ const snifferPreloadScript = `(function () {
       mediaHistory = privateList();
       mediaHistoryMap = create(null);
       lastBatch = null;
+      // Every capture and its owner identity is discarded with this reset (the host clears its
+      // collector for the same route or user clear), so held retirements have nothing to retire
+      // and a waiting full sync has nothing to reconcile.
+      pendingRetirements = privateList();
+      retireSyncNeeded = false;
+      retireSyncGen++;
       acceptFrameSince = captureTime();
       perfSince = perfNow();
       perfScanIdx = resourceEntries().length;
@@ -2368,17 +3216,49 @@ const snifferPreloadScript = `(function () {
     function drainPage() {
       var href = frameHref();
       if (!href) { return ""; }
+      // This record carries the complete current frame table, including epochs a trimmed
+      // envelope had to omit, so it must present a strictly newer revision than that envelope
+      // for the host's unchanged-page comparison to dispatch it. While a full sync is still
+      // waiting to be transmitted, every attempt must look new so a trimmed attempt cannot let
+      // the host skip the retry.
+      if (frameRevShed || retireSyncNeeded) { frameRevision++; frameRevShed = false; }
       var state = {
         __proto__: null,
         __kankanPage: { __proto__: null, href: href, epoch: epoch, document: batchPrefix, frameRevision: frameRevision }
       };
-      if (frameKeys.length) {
+      if (retireSyncNeeded) { state.__kankanRetireSync = true; }
+      if (frameKeys.length || pendingRetirements.length || retireSyncNeeded) {
         state.__kankanFrameEpochs = create(null);
+        state.__kankanFrameRegs = create(null);
         state.__kankanFrameOrigins = create(null);
+        var described = create(null);
+        // A full-sync table is the complete statement about live registrations, so the live frame
+        // table must win over a queued retirement of the same reused frame ID. Writing the pending
+        // retirement first would shadow the live registration, and the host's sync would then
+        // retire that live registration's captures and suppression keys. The pending retirement
+        // needs no entry of its own: the sync retires every registration the table omits.
+        if (!retireSyncNeeded) {
+          // An unacknowledged retirement goes first: its frame record may already have been
+          // evicted, leaving nothing else that carries the epoch, and Go pairs each emitted epoch
+          // with the registration that owns it.
+          for (var p = 0; p < pendingRetirements.length; p++) {
+            var awaiting = pendingRetirements[p];
+            if (described[awaiting.frame]) { continue; }
+            described[awaiting.frame] = true;
+            state.__kankanFrameEpochs[awaiting.frame] = awaiting.epoch;
+            state.__kankanFrameRegs[awaiting.frame] = awaiting.reg;
+          }
+        }
         for (var i = 0; i < frameKeys.length; i++) {
           var frame = frameKeys[i];
+          if (described[frame]) { continue; }
           var info = frames[frame];
+          if (!info) { continue; }
+          described[frame] = true;
           state.__kankanFrameEpochs[frame] = info.epoch;
+          // The epoch belongs to this exact registration; Go pairs the two so a later reuse of
+          // the frame ID cannot retire captures the earlier registration already delivered.
+          if (info.reg) { state.__kankanFrameRegs[frame] = info.reg; }
           if (info.origin) { state.__kankanFrameOrigins[frame] = info.origin; }
         }
       }
@@ -2425,6 +3305,13 @@ const snifferPreloadScript = `(function () {
           refPolicy: referrerPolicy(item.refPolicy),
           audioURL: typeof item.audioURL === "string" && item.audioURL.length <= MAX_URL_LEN ? item.audioURL : undefined,
           quality: typeof item.quality === "string" ? stringSlice(item.quality, 0, 32) : undefined,
+          // The top-window listener writes these two fields from the MessageEvent the browser
+          // verified; no iframe-supplied property is ever copied into them. A capture from an
+          // earlier registration keeps its own bound origin for its whole lifetime in the queue.
+          frameOrigin: typeof item.frame === "string" && item.frame && typeof item.frameOrigin === "string" ?
+            stringSlice(item.frameOrigin, 0, 512) : undefined,
+          frameReg: typeof item.frame === "string" && item.frame &&
+            isSafeInteger(item.frameReg) && item.frameReg > 0 ? item.frameReg : undefined,
           at: item.at
         };
         var key = captureKey(entry);
@@ -2529,7 +3416,9 @@ const snifferPreloadScript = `(function () {
             controlFree(item.href) : "";
           if (origin && webOriginOf(href) !== origin) { href = origin + "/"; }
           updateRoute();
-          if (item.at < acceptFrameSince || !advanceFrame(frameID, source, origin, item.epoch)) { return; }
+          if (item.at < acceptFrameSince) { return; }
+          var reg = advanceFrame(frameID, source, origin, item.epoch);
+          if (!reg) { return; }
           if (!hasOwn(item, "url")) { return; }
           remember({
             __proto__: null,
@@ -2543,7 +3432,8 @@ const snifferPreloadScript = `(function () {
             refPolicy: hasOwn(item, "refPolicy") ? item.refPolicy : undefined,
             audioURL: hasOwn(item, "audioURL") ? item.audioURL : undefined,
             quality: hasOwn(item, "quality") ? item.quality : undefined,
-            href: href, epoch: item.epoch, frame: frameID, at: item.at, top: false
+            href: href, epoch: item.epoch, frame: frameID, at: item.at, top: false,
+            frameOrigin: origin, frameReg: reg
           });
         } catch (e) {}
       }, true); }

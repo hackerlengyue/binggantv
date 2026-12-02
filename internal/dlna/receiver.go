@@ -1284,10 +1284,22 @@ func (run *receiverRun) serveSSDP(socket ssdpListener) {
 			return
 		}
 		line, headers, err := readSSDPPacket(packet[:n])
-		if err != nil || line != "M-SEARCH * HTTP/1.1" || !strings.EqualFold(headers.Get("MAN"), `"ssdp:discover"`) {
+		if err != nil {
 			continue
 		}
-		target := headers.Get("ST")
+		// Header parsing preserves trailing OWS (valid HTTP per RFC 9110 §5.5),
+		// so compare the start-line tokens and header values after trimming.
+		// Splitting accepts only ASCII SP/HTAB, and HTTP methods and versions
+		// are case-sensitive (RFC 9112 §3), so a line separated by Unicode
+		// whitespace or a lowercased method/version is not an M-SEARCH.
+		fields := splitHTTPStartLine(line)
+		if len(fields) != 3 || fields[0] != "M-SEARCH" || fields[1] != "*" || fields[2] != "HTTP/1.1" {
+			continue
+		}
+		if !strings.EqualFold(trimHTTPOWS(headers.Get("MAN")), `"ssdp:discover"`) {
+			continue
+		}
+		target := trimHTTPOWS(headers.Get("ST"))
 		targets := run.ssdpNotifyTargets()
 		address := run.addressFor(socket.ip, peer)
 		for _, supported := range targets {

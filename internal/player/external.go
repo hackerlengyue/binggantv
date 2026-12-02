@@ -165,21 +165,255 @@ func isLocalTarget(s string) bool {
 
 // uncHostOfLocalPath returns the server from a UNC path, including shareless
 // paths, extended paths (\\?\UNC), and device namespace paths (\\.\UNC).
+// Namespace paths that do not name UNC report no host; uncShareHost tells them
+// apart from paths that reach the NT object-manager root.
 func uncHostOfLocalPath(localPath string) string {
-	norm := strings.ReplaceAll(localPath, `\`, "/")
-	if !strings.HasPrefix(norm, "//") {
-		return ""
-	}
-	// File URLs and namespace paths can introduce extra separators.
-	host, rest, _ := strings.Cut(strings.TrimLeft(norm, "/"), "/")
-	if host == "?" || host == "." {
-		namespace, rest, _ := strings.Cut(strings.TrimLeft(rest, "/"), "/")
-		if !strings.EqualFold(namespace, "UNC") {
-			return ""
-		}
-		host, _, _ = strings.Cut(strings.TrimLeft(rest, "/"), "/")
-	}
+	host, _ := uncShareHost(localPath)
 	return host
+}
+
+// isWindowsUNCPath reports whether raw starts with a Windows UNC or device
+// namespace prefix: two separators, each either '\' or '/'. Windows unifies
+// '/' and '\' before opening a path, so a mixed spelling such as `\/host\share`
+// addresses the same server as `\\host\share`.
+func isWindowsUNCPath(raw string) bool {
+	return len(raw) >= 2 &&
+		(raw[0] == '\\' || raw[0] == '/') &&
+		(raw[1] == '\\' || raw[1] == '/')
+}
+
+// windowsPathComponents splits a Windows path into raw components. Repeated
+// separators collapse, but every non-empty component is kept verbatim so the
+// caller can tell the `\\?\` device prefix apart before normalizing the rest.
+func windowsPathComponents(localPath string) []string {
+	norm := strings.ReplaceAll(localPath, `\`, "/")
+	parts := strings.Split(strings.TrimLeft(norm, "/"), "/")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// windowsCanonicalComponents applies the normalization Win32 performs on a
+// path: "." vanishes, ".." removes the previous component (and vanishes at
+// the root), and trailing spaces and dots are stripped from every component
+// because Windows ignores them when resolving a name. rootDepth components at
+// the front are rooted and never removed, so ".." cannot erase a drive letter
+// or a UNC server/share root. The literal `\\?\` prefix skips the trimming,
+// so its components are matched literally, but relative components are still
+// resolved by the kernel after the prefix.
+func windowsCanonicalComponents(parts []string, trimNames bool, rootDepth int) []string {
+	pop := func(out []string) []string {
+		if n := len(out); n > rootDepth {
+			return out[:n-1]
+		}
+		return out
+	}
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimNames {
+			if strings.Trim(part, " .") == "" {
+				// A component made only of dots and spaces is relative: one
+				// dot is ".", two or more resolve toward the parent (Windows
+				// strips trailing dots, so `.. ` must not become a literal
+				// component), and space-only runs normalize to nothing.
+				if strings.Count(part, ".") >= 2 {
+					out = pop(out)
+				}
+				continue
+			}
+			part = strings.TrimRight(part, " .")
+		} else {
+			switch part {
+			case ".":
+				continue
+			case "..":
+				out = pop(out)
+				continue
+			}
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+// windowsDriveComponent reports whether segment is a local drive root such as
+// "C:" that the NT object manager resolves to a volume instead of a symbolic
+// link into another namespace.
+func windowsDriveComponent(segment string) bool {
+	if len(segment) != 2 || segment[1] != ':' {
+		return false
+	}
+	return segment[0] >= 'A' && segment[0] <= 'Z' || segment[0] >= 'a' && segment[0] <= 'z'
+}
+
+// windowsVolumeComponent reports whether segment names a volume GUID root,
+// such as Volume{12345678-1234-1234-1234-1234567890ab}, which is likewise a
+// local volume root rather than a namespace link. Only the exact RFC 4122
+// 8-4-4-4-12 spelling is a volume GUID root: a shorter or differently shaped
+// body such as `Volume{media}` names an arbitrary object-manager symlink or
+// volume alias, so it must not be allowlisted as local.
+func windowsVolumeComponent(segment string) bool {
+	const prefix = "Volume{"
+	const guidLen = 36 // 8-4-4-4-12
+	if len(segment) != len(prefix)+guidLen+1 ||
+		!strings.EqualFold(segment[:len(prefix)], prefix) ||
+		segment[len(segment)-1] != '}' {
+		return false
+	}
+	body := segment[len(prefix) : len(segment)-1]
+	for i := 0; i < len(body); i++ {
+		switch i {
+		case 8, 13, 18, 23:
+			if body[i] != '-' {
+				return false
+			}
+		default:
+			if !isASCIIHexDigit(body[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isASCIIHexDigit reports whether b is an ASCII hexadecimal digit, as required
+// inside a volume GUID. Non-ASCII bytes are never valid GUID characters.
+func isASCIIHexDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+}
+
+// windowsDevicePathComponents normalizes the components after a device
+// namespace prefix (`\\.\`, `//?/`, `//./`) the way Win32 normalizes those
+// spellings: trailing spaces and dots are trimmed, "." vanishes, and ".." pops
+// one component. A UNC root (UNC\server\share) is never popped because Win32
+// cannot climb out of the share that way, while a ".." that would climb above
+// a local drive or volume root is reported as escaped: the OS may resolve the
+// remainder back inside the device namespace, so `\\.\C:\..\UNC\host\s` must
+// not be judged as the harmless local path `\\.\C:\UNC\host\s`.
+//
+// The literal `\\?\` spelling skips this normalization entirely; its
+// components are matched verbatim, including "." and "..".
+func windowsDevicePathComponents(parts []string) (out []string, escaped bool) {
+	lockDepth, lockLocal := 0, false
+	for _, part := range parts {
+		if strings.Trim(part, " .") == "" {
+			// One dot is ".", two or more resolve toward the parent (Windows
+			// strips trailing dots, so `.. ` must not become a literal name),
+			// and space-only runs normalize to nothing.
+			if strings.Count(part, ".") >= 2 {
+				switch {
+				case len(out) > lockDepth:
+					out = out[:len(out)-1]
+				case lockLocal && len(out) == lockDepth:
+					escaped = true
+				}
+			}
+			continue
+		}
+		part = strings.TrimRight(part, " .")
+		out = append(out, part)
+		if lockDepth == 0 {
+			i := 0
+			for i < len(out) && strings.EqualFold(out[i], "GLOBAL") {
+				i++
+			}
+			if i < len(out) {
+				switch {
+				case strings.EqualFold(out[i], "UNC") && len(out) >= i+3:
+					lockDepth = i + 3
+				case windowsDriveComponent(out[i]) || windowsVolumeComponent(out[i]):
+					lockDepth, lockLocal = i+1, true
+				}
+			}
+		}
+	}
+	return out, escaped
+}
+
+// uncShareHost resolves the server a local path would reach over SMB and
+// reports whether the path instead reaches an NT device namespace that is not
+// a plain local volume.
+//
+// Win32 normalizes a path before opening it unless it starts with the literal
+// extended prefix `\\?\`. Normalization unifies separators ('/' resolves like
+// '\'), collapses repeated separators, resolves "." and ".." components, and
+// drops trailing spaces and dots from every component. A dot-device spelling
+// such as `\\.\foo\..\UNC\host\share` therefore opens the same share as
+// `\\host\share`, while `\\.\GLOBALROOT.` reaches the object-manager root;
+// the check must run on the path Windows actually opens, not on the spelling.
+//
+// The device namespace is classified on an allowlist basis. After the `?` or
+// `.` marker and any leading GLOBAL aliases, only three shapes are safe:
+// UNC\server\share (judged by its server), a local drive root (`C:`), and a
+// volume GUID (`Volume{...}`). Everything else — GLOBALROOT, GLOBAL??,
+// Device, Pipe, Mailslot and any other object-manager symlink — can reach the
+// SMB/WebDAV redirectors without a UNC component and is rejected. Literal
+// `\\?\` paths never resolve "." or "..", and a normalized path never pops a
+// locked root, so `..` cannot rename the server a path will contact.
+func uncShareHost(localPath string) (host string, deviceNamespace bool) {
+	if !isWindowsUNCPath(localPath) {
+		return "", false
+	}
+	// Only the literal `\\?\` prefix opts out of Win32 normalization. Every
+	// other spelling (including `//?/`, `\\.\` and mixed separators) is
+	// normalized first, so canonicalize components before matching.
+	verbatim := strings.HasPrefix(localPath, `\\?\`)
+	parts := windowsPathComponents(localPath)
+	if len(parts) == 0 {
+		return "", false
+	}
+	prefix := parts[0]
+	isPrefix := prefix == "?" || prefix == "."
+	if !isPrefix && !verbatim {
+		// A dot-device marker spelled with trailing spaces or dots still
+		// reaches the device namespace after normalization. Only the marker
+		// spellings count: trimming plain "." would erase the marker.
+		if trimmed := strings.TrimRight(prefix, " ."); trimmed == "?" || trimmed == "." {
+			isPrefix = true
+		}
+	}
+	if !isPrefix {
+		// A plain UNC path: the first component is the server name. Win32
+		// normalizes the components but ".." can never erase the rooted
+		// server/share pair, so the server that is judged is the one opened.
+		canonical := windowsCanonicalComponents(parts, true, 2)
+		if len(canonical) == 0 {
+			return "", false
+		}
+		return canonical[0], false
+	}
+	rest := parts[1:]
+	if !verbatim {
+		var escaped bool
+		rest, escaped = windowsDevicePathComponents(rest)
+		if escaped {
+			return "", true
+		}
+	}
+	i := 0
+	for i < len(rest) && strings.EqualFold(rest[i], "GLOBAL") {
+		// \GLOBAL?? aliases the namespace root, so the walk continues.
+		i++
+	}
+	if i >= len(rest) {
+		// The bare namespace root is not a file and is never a safe target.
+		return "", true
+	}
+	switch {
+	case strings.EqualFold(rest[i], "UNC"):
+		if i+1 >= len(rest) {
+			return "", true
+		}
+		return rest[i+1], false
+	case windowsDriveComponent(rest[i]), windowsVolumeComponent(rest[i]):
+		return "", false
+	default:
+		return "", true
+	}
 }
 
 // fileURLRemoteShareHostRejected reports whether a file:// URL names a share
@@ -206,10 +440,35 @@ func fileURLRemoteShareHostRejected(host string) bool {
 		relayParseHostIP(strings.ToLower(host)).IsValid()
 }
 
-// RemoteShareLocalPath reports whether a filesystem path names a share host
-// blocked by the external launcher and the app's stream classifier.
+// RemoteShareLocalPath reports whether a Windows filesystem path names a share
+// host blocked by the external launcher and the app's stream classifier, or
+// reaches an unsafe NT device namespace (GLOBALROOT, Device, Pipe, ...), whose
+// network device paths reach the same SMB/WebDAV redirectors without naming
+// UNC. The Windows rules only make sense for Windows path syntax; POSIX
+// callers must use LocalPlaybackTargetAllowed, which applies them only when
+// goos is "windows".
 func RemoteShareLocalPath(localPath string) bool {
-	return fileURLRemoteShareHostRejected(uncHostOfLocalPath(localPath))
+	host, deviceNamespace := uncShareHost(localPath)
+	return deviceNamespace || fileURLRemoteShareHostRejected(host)
+}
+
+// LocalPlaybackTargetAllowed reports whether the built-in player may open
+// target as a local file on goos. target is a filesystem path or a file://
+// URL; file URLs are decoded with the target OS's rules, and every spelling
+// Windows would resolve to an SMB share or the NT object-manager namespace is
+// rejected. goos is explicit so the Windows rules can be exercised on any
+// host, which keeps the guard's regression test deterministic on macOS.
+//
+// The decision is exactly the one resolveMediaInput makes, so the external
+// launcher, the relay and the built-in player can never disagree about the
+// same target.
+func LocalPlaybackTargetAllowed(target, goos string) bool {
+	candidate := strings.TrimLeftFunc(target, unicode.IsSpace)
+	if isFileURI(candidate) {
+		target = candidate
+	}
+	_, err := resolveMediaInput(target, goos == "windows")
+	return err == nil
 }
 
 var (
@@ -375,29 +634,35 @@ func prepareExternalTarget(streamURL, goos string) (target string, isLocal bool,
 	localPath := streamURL
 	candidate := strings.TrimLeftFunc(streamURL, unicode.IsSpace)
 	if isFileURI(candidate) {
-		localPath, err = resolveMediaInput(candidate, goos == "windows")
-		if err != nil && strings.Contains(candidate, "%") {
-			if fixed := escapeLiteralFilePercents(candidate); fixed != candidate {
-				localPath, err = resolveMediaInput(fixed, goos == "windows")
-			}
-		}
-		if err != nil {
-			return "", false, err
-		}
+		localPath = candidate
 	}
-	// Every local path goes through the share check, not only the ones a file://
-	// URL produced: a raw UNC path (`\\attacker.example\share\x.mp4`,
+	// resolveMediaInput owns file-URL decoding (including literal-percent
+	// repair) and both Windows share/namespace spellings: the spelling the
+	// caller supplied and the canonical one defuseLeadingOption hands off.
+	// Every local path goes through it, not only the ones a file:// URL
+	// produced: a raw UNC path (`\\attacker.example\share\x.mp4`,
 	// `//attacker.example/share/x.mp4`, `\\?\UNC\attacker.example\share\x.mp4`)
 	// opens the same SMB connection, and on Windows that hands the signed-in
 	// user's NTLM hash to whoever answers for the name. The reason must not
 	// echo the address, which can carry credentials.
-	if RemoteShareLocalPath(localPath) {
-		return "", false, errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+	localPath, err = resolveMediaInput(localPath, goos == "windows")
+	if err != nil {
+		return "", false, err
 	}
 	if hasControlByte(localPath) {
 		return "", false, errors.New("本地文件路径包含非法控制字符")
 	}
-	return defuseLeadingOption(localPath, goos), true, nil
+	// Validate the final spelling as well, but only when defuseLeadingOption
+	// actually changed the string: a target that starts with a dash or colon
+	// gains a relative prefix, and that spelling must clear the same guard the
+	// input did.
+	finalTarget := defuseLeadingOption(localPath, goos)
+	if finalTarget != localPath {
+		if _, err := resolveMediaInput(finalTarget, goos == "windows"); err != nil {
+			return "", false, err
+		}
+	}
+	return finalTarget, true, nil
 }
 
 func externalAppExists(path string) bool {

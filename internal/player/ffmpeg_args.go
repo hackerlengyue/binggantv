@@ -1,7 +1,9 @@
 package player
 
 import (
+	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -88,33 +90,109 @@ func ffmpegProtocolWhitelistFor(input string, cacheInput bool) string {
 	return ffmpegRemoteProtocols
 }
 
+// connectionNominatedHeaders collects the lowercased field names every
+// Connection header in headers nominates as hop-by-hop for this hop
+// (RFC 9110 §7.6.1). Keys and tokens are validated and matched
+// case-insensitively, so `connection` and `Connection` both count. A token
+// that is not a valid field name — including a value carrying CR/LF/NUL —
+// nominates nothing; valid tokens in the same value still count.
+func connectionNominatedHeaders(headers map[string]string) map[string]struct{} {
+	var nominated map[string]struct{}
+	for k, v := range headers {
+		name, ok := sanitizeHeaderName(k)
+		if !ok || !strings.EqualFold(name, "Connection") {
+			continue
+		}
+		for option := range strings.SplitSeq(v, ",") {
+			option = strings.Trim(option, " \t")
+			if !httpguts.ValidHeaderFieldName(option) {
+				continue
+			}
+			if nominated == nil {
+				nominated = make(map[string]struct{})
+			}
+			nominated[strings.ToLower(option)] = struct{}{}
+		}
+	}
+	return nominated
+}
+
+// appendHTTPInputHeaders appends the direct-HTTP input header arguments shared
+// by the FFmpeg transmuxer and the FFprobe stream-info probe. A Connection
+// header that nominates user-agent suppresses the dedicated -user_agent
+// argument, exactly like writeFFmpegHeaderBlock suppresses the dedicated
+// Referer line: the field was declared hop-by-hop for this hop, so the
+// configured agent must not be reintroduced through a separate argument.
+func appendHTTPInputHeaders(args []string, opts StreamOptions, referer string, skipRange bool) []string {
+	nominated := opts.connectionNominated()
+	if _, hopByHop := nominated["user-agent"]; !hopByHop {
+		ua := sanitizedUserAgent(opts.UserAgent)
+		if ua == "" {
+			ua = source.DefaultUserAgent()
+		}
+		args = append(args, "-user_agent", ua)
+	}
+	var hdrBuf strings.Builder
+	writeFFmpegHeaderBlock(&hdrBuf, referer, opts.Headers, skipRange)
+	if hdrBuf.Len() > 0 {
+		args = append(args, "-headers", hdrBuf.String())
+	}
+	return args
+}
+
 // writeFFmpegHeaderBlock appends sanitized NAME: value lines for FFmpeg's
 // -headers argument. Invalid names and values are dropped instead of being
 // written, which blocks CRLF/control-byte header injection from playlist
 // metadata and user configuration. Hop-by-hop and message-framing headers are
 // dropped as well: they describe the hop FFmpeg itself builds, so a channel
-// entry must not be able to set them.
+// entry must not be able to set them. A Connection header additionally
+// nominates further hop-by-hop fields (RFC 9110 §7.6.1); those are dropped too,
+// including the dedicated referer argument, which must not smuggle a field the
+// playlist explicitly declared hop-by-hop.
+//
+// Keys are visited in sorted order and case-insensitively deduplicated, so the
+// same map always produces the same block: only the first usable spelling of a
+// field is written, and a spelling whose value is invalid or empty does not
+// shadow a later usable one.
 func writeFFmpegHeaderBlock(b *strings.Builder, referer string, headers map[string]string, skipRange bool) {
+	nominated := connectionNominatedHeaders(headers)
 	hasReferer := false
-	if ref, ok := sanitizeHeaderValue(referer); ok && ref != "" {
-		b.WriteString("Referer: " + ref + "\r\n")
-		hasReferer = true
+	if _, hopByHop := nominated["referer"]; !hopByHop {
+		if ref, ok := sanitizeHeaderValue(referer); ok && ref != "" {
+			b.WriteString("Referer: " + ref + "\r\n")
+			hasReferer = true
+		}
 	}
-	for k, v := range headers {
+	seen := make(map[string]struct{}, len(headers))
+	if hasReferer {
+		seen["referer"] = struct{}{}
+	}
+	for _, k := range slices.Sorted(maps.Keys(headers)) {
 		name, ok := sanitizeHeaderName(k)
 		if !ok {
 			continue
 		}
-		switch lk := strings.ToLower(name); {
+		lk := strings.ToLower(name)
+		if _, hopByHop := nominated[lk]; hopByHop {
+			continue
+		}
+		if _, duplicate := seen[lk]; duplicate {
+			continue
+		}
+		switch {
 		case lk == "user-agent",
-			lk == "referer" && hasReferer,
 			lk == "range" && skipRange,
 			isForbiddenFFmpegHeader(lk):
 			continue
 		}
-		if val, ok := sanitizeHeaderValue(v); ok {
-			b.WriteString(name + ": " + val + "\r\n")
+		val, ok := sanitizeHeaderValue(headers[k])
+		if !ok || val == "" {
+			// An unusable value must not mark the field as seen: a later
+			// spelling of the same name with a usable value can still be sent.
+			continue
 		}
+		b.WriteString(name + ": " + val + "\r\n")
+		seen[lk] = struct{}{}
 	}
 }
 
@@ -204,16 +282,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		effInput = "cache:" + effInput
 	}
 	if isHTTP && !useProxyUpstream {
-		ua := sanitizedUserAgent(opts.UserAgent)
-		if ua == "" {
-			ua = source.DefaultUserAgent()
-		}
-		args = append(args, "-user_agent", ua)
-		var hdrBuf strings.Builder
-		writeFFmpegHeaderBlock(&hdrBuf, opts.Referer, opts.Headers, opts.disableHTTPSeeking)
-		if hdrBuf.Len() > 0 {
-			args = append(args, "-headers", hdrBuf.String())
-		}
+		args = appendHTTPInputHeaders(args, opts, opts.Referer, opts.disableHTTPSeeking)
 	}
 	// With useProxyUpstream the loopback proxy is the HTTP client: it owns the
 	// origin's User-Agent and every origin-scoped header (Authorization, Cookie,

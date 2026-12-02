@@ -4,6 +4,7 @@ import AVFoundation
 import Libavfilter
 import Libavutil
 import Metal
+import os
 import Testing
 @testable import KSPlayer
 
@@ -80,6 +81,398 @@ struct SwiftSafetyTests {
 
         #expect(renderSamples(graph.audioPlayerShouldInputData) == [0.25, 0, 0, 0])
         #expect(source.frames.isEmpty)
+    }
+
+    @MainActor
+    @Test func audioGraphMuteAndVolumeStateMachine() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: format)
+        #expect(graph.volume == 1.0)
+        #expect(!graph.isMuted)
+        #expect(graph.appliedMixerGain == 1.0)
+
+        // Startup order: volume first, then unmute. Neither default may be
+        // mistaken for "muted", which used to silence playback immediately.
+        graph.volume = 1.0
+        graph.isMuted = false
+        #expect(graph.volume == 1.0)
+        #expect(!graph.isMuted)
+        #expect(graph.appliedMixerGain == 1.0)
+
+        // Repeating a mute must not remember gain 0 as the volume to restore.
+        graph.isMuted = true
+        graph.isMuted = true
+        graph.isMuted = false
+        #expect(graph.volume == 1.0)
+        #expect(!graph.isMuted)
+        #expect(graph.appliedMixerGain == 1.0)
+
+        // A volume change while muted is stored, not applied (which would
+        // unmute the mixer), and unmuting restores it instead of clobbering it.
+        graph.isMuted = true
+        graph.volume = 0.6
+        #expect(graph.isMuted)
+        #expect(abs(graph.volume - 0.6) < 0.0001)
+        #expect(graph.appliedMixerGain == 0)
+        graph.isMuted = false
+        #expect(!graph.isMuted)
+        #expect(abs(graph.volume - 0.6) < 0.0001)
+        #expect(abs(graph.appliedMixerGain - 0.6) < 0.0001)
+
+        // Volume 0 is a legitimate volume, not a mute.
+        graph.volume = 0
+        #expect(!graph.isMuted)
+        #expect(graph.appliedMixerGain == 0)
+        graph.volume = 1
+        #expect(graph.appliedMixerGain == 1.0)
+
+        // Non-finite input is ignored and the lower bound clamps at silence,
+        // but a finite boost above 1.0 is a working mixer gain, not an invalid
+        // volume: it must be stored and applied so direct callers keep the
+        // amplitude boost the previous setter allowed.
+        graph.volume = .nan
+        #expect(graph.volume == 1.0)
+        graph.volume = .infinity
+        #expect(graph.volume == 1.0)
+        graph.volume = -.infinity
+        #expect(graph.volume == 1.0)
+        graph.volume = -1
+        #expect(graph.volume == 0)
+        #expect(graph.appliedMixerGain == 0)
+        graph.volume = 2
+        #expect(graph.volume == 2.0)
+        #expect(graph.appliedMixerGain == 2.0)
+        graph.isMuted = true
+        #expect(graph.appliedMixerGain == 0)
+        graph.isMuted = false
+        #expect(graph.appliedMixerGain == 2.0)
+    }
+
+    @MainActor
+    @Test func audioGraphReconfiguresCoreAudioWhenPreparedTwice() throws {
+        let first = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let second = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: first)
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+
+        // A second prepare must uninitialize the graph before touching the
+        // stream formats, or Core Audio keeps the old format while the
+        // callback is told to render the new one.
+        graph.volume = 0.5
+        graph.isMuted = true
+        graph.prepare(audioFormat: second)
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 48_000)
+
+        let timePitch = try #require(graph.timePitchUnitForTesting)
+        #expect(try streamSampleRate(of: timePitch, scope: kAudioUnitScope_Input) == 48_000)
+        let mixer = try #require(graph.mixerUnitForTesting)
+        #expect(try streamSampleRate(of: mixer, scope: kAudioUnitScope_Input) == 48_000)
+
+        // Initializing the graph resets the mixer, so the stored gain and mute
+        // state must be re-applied after the new format is in place.
+        #expect(graph.volume == 0.5)
+        #expect(graph.isMuted)
+        #expect(graph.appliedMixerGain == 0)
+        graph.isMuted = false
+        #expect(!graph.isMuted)
+        #expect(abs(graph.appliedMixerGain - 0.5) < 0.0001)
+    }
+
+    /// The render delegate reads player state from the realtime thread while
+    /// `pause()` holds `lifecycleLock` inside `AUGraphStop` (which waits for
+    /// that callback to return). A getter that took the lifecycle lock would
+    /// deadlock the audio thread against the control thread.
+    @MainActor
+    @Test func audioGraphRenderFacingGettersNeverWaitForTheLifecycleLock() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: format)
+        graph.playbackRate = 1.5
+        graph.volume = 0.5
+        graph.isMuted = true
+
+        // Hold `lifecycleLock` on a background thread, as `pause()` does while
+        // waiting for `AUGraphStop` to drain the render callback.
+        let lockHeld = DispatchSemaphore(value: 0)
+        let releaseLock = DispatchSemaphore(value: 0)
+        Thread {
+            graph.withLifecycleLockForTesting {
+                lockHeld.signal()
+                _ = releaseLock.wait(timeout: .now() + 10)
+            }
+        }.start()
+        #expect(lockHeld.wait(timeout: .now() + 5) == .success)
+
+        // Reading the render-facing getters must not wait for that lock.
+        let readsFinished = DispatchSemaphore(value: 0)
+        var rate: Float = 0
+        var volume: Float = 0
+        var muted = false
+        Thread {
+            rate = graph.playbackRate
+            volume = graph.volume
+            muted = graph.isMuted
+            readsFinished.signal()
+        }.start()
+        let finished = readsFinished.wait(timeout: .now() + 5)
+        releaseLock.signal()
+        #expect(finished == .success)
+        if finished == .success {
+            #expect(abs(rate - 1.5) < 0.0001)
+            #expect(abs(volume - 0.5) < 0.0001)
+            #expect(muted)
+        }
+    }
+
+    /// A single failed reconnect used to leave an edge detached, and the
+    /// rollback then tried to disconnect that already-detached edge, got
+    /// `kAUGraphErr_InvalidConnection` and abandoned the rollback instead of
+    /// restoring the previous format.
+    @MainActor
+    @Test func audioGraphRollsBackThroughAPartiallyFailedReconnect() throws {
+        let previous = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let rejected = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: previous)
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+
+        // Reject exactly one inter-node reconnect during the next prepare, so
+        // the failed format change leaves the graph partially connected.
+        var failuresRemaining = 1
+        graph.setConnectFailureHookForTesting { _ in
+            guard failuresRemaining > 0 else { return true }
+            failuresRemaining -= 1
+            return false
+        }
+        defer { graph.setConnectFailureHookForTesting(nil) }
+
+        graph.prepare(audioFormat: rejected)
+
+        // The rollback must detach only the edges that are still attached and
+        // restore the last known-good format, leaving a working graph.
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+        let timePitch = try #require(graph.timePitchUnitForTesting)
+        #expect(try streamSampleRate(of: timePitch, scope: kAudioUnitScope_Input) == 44_100)
+        let mixer = try #require(graph.mixerUnitForTesting)
+        #expect(try streamSampleRate(of: mixer, scope: kAudioUnitScope_Input) == 44_100)
+        #expect(graph.isGraphInitializedForTesting)
+
+        // And the restored graph still plays and renders the restored format.
+        graph.play()
+        graph.pause()
+        let source = SwiftSafetyAudioSource([audioFrame(format: previous, sample: 0.5)])
+        graph.renderSource = source
+        #expect(renderSamples(graph.audioPlayerShouldInputData) == [0.5, 0, 0, 0])
+    }
+
+    /// The stereo mixer keeps its last output format when it rejects a write,
+    /// so rolling back from a rejected multichannel/high-rate format to mono
+    /// used to republish the old format while the mixer output bus stayed at
+    /// the rejected rate. Rollback must restore the negotiated output bus.
+    @MainActor
+    @Test func audioGraphRollbackRestoresTheMixerOutputBus() throws {
+        let mono = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let stereo = try #require(AVAudioFormat(standardFormatWithSampleRate: 96_000, channels: 2))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: mono)
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+
+        let mixer = try #require(graph.mixerUnitForTesting)
+        #expect(try streamSampleRate(of: mixer, scope: kAudioUnitScope_Output) == 44_100)
+
+        // The 96 kHz stereo write is accepted by the units, then graph
+        // initialization fails; rollback must restore both NewTimePitch and
+        // the mixer output bus instead of keeping the rejected 96 kHz rate.
+        graph.failNextGraphInitializeForTesting()
+        graph.prepare(audioFormat: stereo)
+
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+        let timePitch = try #require(graph.timePitchUnitForTesting)
+        #expect(try streamSampleRate(of: timePitch, scope: kAudioUnitScope_Input) == 44_100)
+        #expect(try streamSampleRate(of: mixer, scope: kAudioUnitScope_Output) == 44_100)
+        #expect(graph.isGraphInitializedForTesting)
+    }
+
+    /// `playbackRate.set` must only publish the rate after Core Audio confirms
+    /// the readback under `lifecycleLock`. While paused before readback, a
+    /// concurrent getter on another thread must return immediately with the
+    /// previous rate, update once readback succeeds, and retain the previous
+    /// rate if readback fails.
+    @MainActor
+    @Test func audioGraphPlaybackRateGetterPublishesOnlyConfirmedUnitRate() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: format)
+        #expect(abs(graph.playbackRate - 1.0) < 0.0001)
+
+        let readbackEntered = DispatchSemaphore(value: 0)
+        let releaseReadback = DispatchSemaphore(value: 0)
+        let setterGroup = DispatchGroup()
+        var released = false
+        let releaseOnce = {
+            guard !released else { return }
+            released = true
+            releaseReadback.signal()
+        }
+
+        graph.setPlaybackRateReadbackHookForTesting { performReadback in
+            readbackEntered.signal()
+            guard releaseReadback.wait(timeout: .now() + 10) == .success else {
+                return nil
+            }
+            return performReadback()
+        }
+        defer {
+            releaseOnce()
+            if setterGroup.wait(timeout: .now() + 5) == .success {
+                graph.setPlaybackRateReadbackHookForTesting(nil)
+            } else {
+                setterGroup.notify(queue: .global()) {
+                    graph.setPlaybackRateReadbackHookForTesting(nil)
+                }
+            }
+        }
+
+        setterGroup.enter()
+        Thread {
+            defer { setterGroup.leave() }
+            graph.playbackRate = 1.5
+        }.start()
+        try #require(readbackEntered.wait(timeout: .now() + 5) == .success)
+
+        // Setter already holds `lifecycleLock` and wrote to Core Audio, but
+        // `AudioUnitGetParameter` has not run yet. A concurrent getter on
+        // another thread must complete BEFORE readback is released (proving it
+        // never waits for `lifecycleLock`) and still report 1.0.
+        let getterDone = DispatchSemaphore(value: 0)
+        let observedLock = OSAllocatedUnfairLock<Float>(initialState: 0)
+        Thread {
+            let value = graph.playbackRate
+            observedLock.withLock { $0 = value }
+            getterDone.signal()
+        }.start()
+        try #require(getterDone.wait(timeout: .now() + 2) == .success)
+        let observedDuringWrite = observedLock.withLock { $0 }
+        #expect(abs(observedDuringWrite - 1.0) < 0.0001)
+
+        releaseOnce()
+        try #require(setterGroup.wait(timeout: .now() + 5) == .success)
+        #expect(abs(graph.playbackRate - 1.5) < 0.0001)
+
+        // If a later readback fails, the hook must actually execute and the
+        // getter must retain the last confirmed rate (1.5).
+        var failHookCount = 0
+        graph.setPlaybackRateReadbackHookForTesting { _ in
+            failHookCount += 1
+            return nil
+        }
+        graph.playbackRate = 2.0
+        #expect(failHookCount == 1)
+        #expect(abs(graph.playbackRate - 1.5) < 0.0001)
+    }
+
+    /// Re-preparing a working graph with a mixer requires a valid mixer output
+    /// snapshot so rollback can restore it. If reading that snapshot fails,
+    /// `prepare` must keep the previous configuration untouched rather than
+    /// writing a new format that cannot be rolled back cleanly.
+    @MainActor
+    @Test func audioGraphRefusesReconfigureWhenMixerSnapshotFails() throws {
+        let mono = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let stereo = try #require(AVAudioFormat(standardFormatWithSampleRate: 96_000, channels: 2))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: mono)
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+
+        let mixer = try #require(graph.mixerUnitForTesting)
+        #expect(try streamSampleRate(of: mixer, scope: kAudioUnitScope_Output) == 44_100)
+
+        graph.failNextMixerOutputSnapshotForTesting()
+        graph.prepare(audioFormat: stereo)
+
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+        let timePitch = try #require(graph.timePitchUnitForTesting)
+        #expect(try streamSampleRate(of: timePitch, scope: kAudioUnitScope_Input) == 44_100)
+        #expect(try streamSampleRate(of: mixer, scope: kAudioUnitScope_Output) == 44_100)
+        #expect(graph.isGraphInitializedForTesting)
+    }
+
+    @MainActor
+    @Test func audioGraphSurvivesAMissingMixerUnit() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let changed = try #require(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: format)
+        // Simulate `AUGraphNodeInfo` failing to resolve the mixer node.
+        graph.simulateUnavailableMixerForTesting()
+
+        // Gain requests, the readback and a re-prepare must all degrade to
+        // no-ops without force-unwrapping the missing mixer.
+        graph.volume = 0.5
+        graph.isMuted = true
+        #expect(graph.volume == 0.5)
+        #expect(graph.isMuted)
+        #expect(graph.appliedMixerGain == 0)
+        graph.prepare(audioFormat: changed)
+        #expect(graph.callbackAudioFormatForTesting?.sampleRate == 44_100)
+        #expect(graph.volume == 0.5)
+        #expect(graph.isMuted)
+        graph.isMuted = false
+        #expect(!graph.isMuted)
+        #expect(graph.volume == 0.5)
+    }
+
+    private func streamSampleRate(of unit: AudioUnit, scope: AudioUnitScope) throws -> Double {
+        var description = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let status = AudioUnitGetProperty(unit,
+                                          kAudioUnitProperty_StreamFormat,
+                                          scope, 0,
+                                          &description,
+                                          &size)
+        try #require(status == noErr)
+        return description.mSampleRate
+    }
+
+    @MainActor
+    @Test func audioGraphZeroesUnmappedChannelsAndTruncatedTails() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let graph = AudioGraphPlayer()
+        graph.prepare(audioFormat: format)
+
+        // One mono plane carrying a single sample, but only five bytes are
+        // readable: the half-copied second sample and the second output
+        // channel must both be silence instead of stale buffer memory.
+        let frame = AudioFrame(dataSize: 5, audioFormat: format)
+        frame.numberOfSamples = 2
+        frame.data[0]?.withMemoryRebound(to: Float.self, capacity: 1) { $0.pointee = 0.25 }
+        let source = SwiftSafetyAudioSource([frame])
+        graph.renderSource = source
+
+        let stereo = renderStereo(graph.audioPlayerShouldInputData)
+        #expect(stereo.left == [0.25, 0, 0, 0])
+        #expect(stereo.right == [0, 0, 0, 0])
+
+        // A frame without any readable payload still silences every channel.
+        let emptyFrame = AudioFrame(dataSize: 0, audioFormat: format)
+        emptyFrame.numberOfSamples = 1
+        let emptySource = SwiftSafetyAudioSource([emptyFrame])
+        graph.renderSource = emptySource
+        let silent = renderStereo(graph.audioPlayerShouldInputData)
+        #expect(silent.left == [0, 0, 0, 0])
+        #expect(silent.right == [0, 0, 0, 0])
+
+        // A nil output pointer must be skipped, not dereferenced; the other
+        // channel still receives the sample.
+        let truncatedFrame = AudioFrame(dataSize: 5, audioFormat: format)
+        truncatedFrame.numberOfSamples = 2
+        truncatedFrame.data[0]?.withMemoryRebound(to: Float.self, capacity: 1) { $0.pointee = 0.25 }
+        let truncatedSource = SwiftSafetyAudioSource([truncatedFrame])
+        graph.renderSource = truncatedSource
+        let nilRight = renderStereo(graph.audioPlayerShouldInputData, nilRight: true)
+        #expect(nilRight.left == [0.25, 0, 0, 0])
+        #expect(nilRight.right == [-1, -1, -1, -1])
     }
 
     @MainActor
@@ -286,6 +679,26 @@ struct SwiftSafetyTests {
             }
         }
         return samples
+    }
+
+    private func renderStereo(_ render: (UnsafeMutableAudioBufferListPointer, UInt32) -> Void,
+                              nilRight: Bool = false) -> (left: [Float], right: [Float]) {
+        var left: [Float] = [-1, -1, -1, -1]
+        var right: [Float] = [-1, -1, -1, -1]
+        left.withUnsafeMutableBytes { leftBytes in
+            right.withUnsafeMutableBytes { rightBytes in
+                let bufferList = AudioBufferList.allocate(maximumBuffers: 2)
+                defer { free(bufferList.unsafeMutablePointer) }
+                bufferList[0] = AudioBuffer(
+                    mNumberChannels: 1, mDataByteSize: UInt32(leftBytes.count), mData: leftBytes.baseAddress
+                )
+                bufferList[1] = AudioBuffer(
+                    mNumberChannels: 1, mDataByteSize: UInt32(rightBytes.count), mData: nilRight ? nil : rightBytes.baseAddress
+                )
+                render(bufferList, 4)
+            }
+        }
+        return (left, right)
     }
 }
 

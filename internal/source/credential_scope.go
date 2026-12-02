@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"golang.org/x/net/http/httpguts"
 
@@ -252,6 +254,87 @@ func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
 	return total, nil
 }
 
+// maxProxyPlaylistBytes bounds the body the proxy buffers to validate and
+// rewrite an HLS playlist. The same budget caps how much leading BOM,
+// whitespace, or unfinished signature the sniff may consume before it has to
+// decide that the body cannot be a playlist.
+const maxProxyPlaylistBytes = 8 << 20
+
+// maxSniffBudgetProbes bounds how many zero-byte reads the sniff tolerates at
+// the playlist budget while it waits for the byte that decides whether the body
+// ends exactly at the cap or continues past it.
+const maxSniffBudgetProbes = 8
+
+// errPlaylistSniffInconclusive reports that the playlist sniff consumed its
+// whole budget without a decisive byte. The body must fail closed instead of
+// streaming a leading prelude past a manifest signature that follows it.
+var errPlaylistSniffInconclusive = errors.New("source: playlist sniff budget exhausted before classification")
+
+// playlistSniffBOM is the optional UTF-8 byte order mark a playlist body may
+// carry before its first token.
+var playlistSniffBOM = []byte("\xef\xbb\xbf")
+
+// readPlaylistSniffPrefix reads the body prefix used to classify a playlist
+// signature. It feeds every read directly into the shared incremental
+// netx.HLSPrefixScanner, which examines each byte exactly once and buffers at
+// most a partial UTF-8 rune across read boundaries, so classification is
+// linear and independent of how the body is fragmented. Reads stop at a
+// decisive byte, at EOF, after any other read error, or when
+// maxProxyPlaylistBytes has been buffered and one probed byte shows the body
+// continues past the budget, which lets the caller fail closed. A body that
+// ends exactly at the budget is decided as if the final read had delivered EOF.
+// The caller receives every consumed byte so the prefix can be forwarded or
+// validated with the rest of the body.
+func readPlaylistSniffPrefix(r io.Reader, initial []byte, minBytes int) ([]byte, bool, netx.HLSPrefixState, error) {
+	var scanner netx.HLSPrefixScanner
+	total, err := readInitialPrefix(r, initial, minBytes)
+	state := scanner.Feed(initial[:total])
+	if err != nil {
+		return initial[:total], errors.Is(err, io.EOF), scanner.Finish(), err
+	}
+	buf := initial
+	for state == netx.HLSPrefixNeedMore {
+		if total == len(buf) {
+			if len(buf) >= maxProxyPlaylistBytes {
+				// The sniff budget is full while the prefix is still only a
+				// prelude or a signature awaiting its terminator. A body that
+				// ends exactly here can still be a valid manifest, while a body
+				// with even one more byte exceeds the budget and must fail
+				// closed. Probe that one byte instead of growing past the cap:
+				// when the final data read returned (n, nil), the zero-byte EOF
+				// read would otherwise never happen, and a complete signature at
+				// the cap would be misreported as inconclusive.
+				var extra [1]byte
+				for attempt := 0; attempt < maxSniffBudgetProbes; attempt++ {
+					n, readErr := r.Read(extra[:])
+					if n > 0 {
+						// The body continues past the playlist budget, so its
+						// classification cannot be verified within it.
+						return buf[:total], false, state, errPlaylistSniffInconclusive
+					}
+					if readErr != nil {
+						// A clean EOF at the cap decides the prefix with the
+						// scanner, exactly as if the last data read had
+						// delivered io.EOF itself.
+						return buf[:total], errors.Is(readErr, io.EOF), scanner.Finish(), readErr
+					}
+				}
+				return buf[:total], false, state, errPlaylistSniffInconclusive
+			}
+			grown := make([]byte, min(2*len(buf), maxProxyPlaylistBytes))
+			copy(grown, buf[:total])
+			buf = grown
+		}
+		n, readErr := r.Read(buf[total:])
+		state = scanner.Feed(buf[total : total+n])
+		total += n
+		if readErr != nil {
+			return buf[:total], errors.Is(readErr, io.EOF), scanner.Finish(), readErr
+		}
+	}
+	return buf[:total], false, state, nil
+}
+
 // proxyCopyBufPool recycles the 32 KiB streaming buffers of the loopback proxy so a busy
 // playlist or segment stream does not allocate one buffer per request.
 var proxyCopyBufPool = sync.Pool{
@@ -286,15 +369,222 @@ func HasMPEGTransportStreamPrefix(prefix []byte) bool {
 	return false
 }
 
-func canSniffPlaylist(statusCode int, contentRange string) bool {
-	if statusCode == http.StatusOK {
+// canSniffPlaylist reports whether an upstream body may start a representation
+// and can therefore carry a playlist signature. Every forwardable body-bearing
+// status is sniffed, including a 206: Content-Range is untrusted, origin-supplied
+// metadata, so a manifest body must never skip rewriting and URI validation just
+// because the origin claims to answer with a mid-representation slice. A genuine
+// mid-stream 206 whose bytes are ordinary media still streams through with its
+// status and Content-Range intact.
+func canSniffPlaylist(statusCode int) bool {
+	return responseBodyMayBeForwarded(statusCode)
+}
+
+// trimPlaylistSniffPrefix removes the optional UTF-8 BOM and the leading
+// Unicode whitespace that a media body may carry before its first token. It
+// accepts the same prelude grammar as netx.HLSPrefixScanner: whitespace, then
+// an optional BOM, then whitespace, so the full-body validation of a retried
+// manifest agrees with the incremental sniff.
+func trimPlaylistSniffPrefix(b []byte) []byte {
+	b = bytes.TrimLeftFunc(b, unicode.IsSpace)
+	b = bytes.TrimPrefix(b, playlistSniffBOM)
+	return bytes.TrimLeftFunc(b, unicode.IsSpace)
+}
+
+// hasHLSPlaylistHeaderLine reports whether b begins with a complete "#EXTM3U"
+// header line after an optional UTF-8 BOM and leading whitespace. Only optional
+// horizontal whitespace may follow the token before the line terminator; an
+// extended token ("#EXTM3Ujunk") or trailing junk ("#EXTM3U junk") is not a
+// manifest signature.
+func hasHLSPlaylistHeaderLine(b []byte) bool {
+	return netx.HasExtendedM3UHeader(trimPlaylistSniffPrefix(b), true)
+}
+
+// trimHTTPOWS trims only the optional whitespace (SP / HTAB) that RFC 9110
+// §5.6.3 allows around a field value. Other Unicode spaces such as NBSP are
+// malformed there and must not be normalized away.
+func trimHTTPOWS(s string) string {
+	return strings.Trim(s, " \t")
+}
+
+// cutASCIIDecimal consumes a non-empty run of ASCII digits at the start of s.
+// It reports false for an empty run, a non-digit prefix, or a value that
+// overflows uint64, so callers treat all three as malformed input.
+func cutASCIIDecimal(s string) (value uint64, rest string, ok bool) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		digit := uint64(s[i] - '0')
+		if value > (math.MaxUint64-digit)/10 {
+			return 0, "", false
+		}
+		value = value*10 + digit
+		i++
+	}
+	if i == 0 {
+		return 0, "", false
+	}
+	return value, s[i:], true
+}
+
+// contentRangeHasNonZeroStart reports whether values is exactly one strictly
+// valid RFC 9110 Content-Range ("bytes first-last/complete", where complete may
+// be "*") whose first byte is not zero. Missing, repeated, empty, malformed,
+// unsatisfied ("bytes */N") and zero-starting values all return false, so the
+// body remains a playlist sniffing candidate instead of being trusted as
+// mid-representation.
+func contentRangeHasNonZeroStart(values []string) bool {
+	// A 206 can only be trusted as mid-representation from exactly one
+	// Content-Range. Missing or repeated fields (for example "bytes 1-31/64"
+	// followed by "bytes 0-30/64") have no trustworthy offset, so the body
+	// stays a playlist sniffing candidate.
+	if len(values) != 1 {
+		return false
+	}
+	const unit = "bytes "
+	s := trimHTTPOWS(values[0])
+	if len(s) <= len(unit) || !strings.EqualFold(s[:len(unit)], unit) {
+		return false
+	}
+	first, rest, ok := cutASCIIDecimal(s[len(unit):])
+	if !ok || rest == "" || rest[0] != '-' {
+		return false
+	}
+	last, rest, ok := cutASCIIDecimal(rest[1:])
+	if !ok || rest == "" || rest[0] != '/' || last < first {
+		return false
+	}
+	if complete := rest[1:]; complete != "*" {
+		total, tail, ok := cutASCIIDecimal(complete)
+		if !ok || tail != "" || total <= last {
+			return false
+		}
+	}
+	return first > 0
+}
+
+// isByteZeroRangeHeader reports whether hdr is a Range request for bytes from
+// offset zero ("bytes=0-", "bytes=00-1023", ...). Only such a range is retried
+// without Range when the origin rejects it with 416.
+func isByteZeroRangeHeader(hdr string) bool {
+	const prefix = "bytes="
+	s := strings.TrimSpace(hdr)
+	if len(s) <= len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
+		return false
+	}
+	first, rest, ok := cutASCIIDecimal(strings.TrimSpace(s[len(prefix):]))
+	if !ok || rest == "" || rest[0] != '-' {
+		return false
+	}
+	return first == 0
+}
+
+// byteZeroRangeRejected reports whether resp is a 416 to a Range request that
+// started at byte zero. Such a response is retried without Range, so it must not
+// be decoded or otherwise processed as the representation.
+func byteZeroRangeRejected(resp *http.Response) bool {
+	if resp == nil || resp.StatusCode != http.StatusRequestedRangeNotSatisfiable || resp.Request == nil {
+		return false
+	}
+	return isByteZeroRangeHeader(resp.Request.Header.Get("Range"))
+}
+
+// writeBodylessProxyResponse mirrors a bodyless status that the proxy supports
+// (RFC 9110 §6.4.1: 204, 205 and 304) without copying one byte of the upstream
+// body. Go's net/http only enforces bodyless framing for 204 and 304, so a 205
+// body would otherwise be streamed to the player. Informational 1xx responses
+// are not mirrorable here: they are interim, and a 101 protocol switch cannot be
+// completed without forwarding the upgrade, so writeIfBodyless rejects them
+// before this point. A 204, 205 or 304 response forwards no Content-Length,
+// Content-Encoding or Transfer-Encoding: a body framer on a response without
+// content would describe bytes that never arrive or invite the player to read a
+// body that does not exist. A 304 may keep representation metadata, but still no
+// body framer.
+func writeBodylessProxyResponse(w http.ResponseWriter, resp *http.Response) {
+	for _, name := range [...]string{"Content-Type", "Content-Range", "Accept-Ranges"} {
+		if v := resp.Header.Get(name); v != "" {
+			w.Header().Set(name, v)
+		}
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		// A 304 carries representation metadata (RFC 9110 §15.4.5) but still no
+		// content, so only metadata headers are mirrored alongside it.
+		for _, name := range [...]string{"ETag", "Last-Modified", "Cache-Control", "Expires", "Vary", "Content-Location"} {
+			if v := resp.Header.Get(name); v != "" {
+				w.Header().Set(name, v)
+			}
+		}
+		for _, encoding := range resp.Header.Values("Content-Encoding") {
+			w.Header().Add("Content-Encoding", encoding)
+		}
+	}
+	if resp.StatusCode == http.StatusResetContent {
+		// RFC 9110 §15.3.6: a 205 response is terminated by the end of its
+		// header section. Go's net/http instead auto-frames a bodyless 205 as
+		// "Content-Length: 0", and hiding only that header makes it fall back
+		// to chunked framing. A nil Content-Length entry opts out of the
+		// automatic framing, and an identity Transfer-Encoding makes net/http
+		// end the message at the header section and close the connection.
+		w.Header()["Content-Length"] = nil
+		w.Header().Set("Transfer-Encoding", "identity")
+	}
+	w.WriteHeader(resp.StatusCode)
+}
+
+// responseBodyMayBeForwarded reports whether an upstream status can carry a body
+// the proxy may stream. Interim responses, 204, 205 and 304 never have one
+// (RFC 9110 §6.4.1), so only a status that can be body-bearing is subject to the
+// content checks that protect the player.
+func responseBodyMayBeForwarded(statusCode int) bool {
+	if statusCode < 200 {
+		return false
+	}
+	switch statusCode {
+	case http.StatusNoContent, http.StatusResetContent, http.StatusNotModified:
+		return false
+	}
+	return true
+}
+
+// writeIfBodyless mirrors a supported bodyless response and reports whether it
+// handled one. Every path that can replace resp consults it before touching a
+// body: an unranged playlist retry may answer 205 (or another bodyless status),
+// and such a response must never reach the sniffing or streaming code.
+// Informational 1xx responses (including 100 Continue and a 101 Switching
+// Protocols) fail closed with 502: mirroring a 1xx downstream would announce a
+// protocol switch or interim state whose upgrade headers and protocol the proxy
+// never forwards.
+func writeIfBodyless(w http.ResponseWriter, resp *http.Response) bool {
+	if netx.IsInformationalStatus(resp.StatusCode) {
+		http.Error(w, "upstream returned unsupported informational status", http.StatusBadGateway)
 		return true
 	}
-	if statusCode == http.StatusPartialContent {
-		cr := strings.ToLower(strings.TrimSpace(contentRange))
-		return strings.HasPrefix(cr, "bytes 0-")
+	if responseBodyMayBeForwarded(resp.StatusCode) {
+		return false
 	}
-	return false
+	writeBodylessProxyResponse(w, resp)
+	return true
+}
+
+// writeHeadProxyResponse mirrors the headers of a HEAD probe without reading a
+// byte of the upstream body. A GET would decode a single gzip layer and rewrite
+// a playlist manifest, so when transform reports that the bytes would change,
+// the upstream Content-Length and Content-Encoding no longer describe the
+// response the proxy would send and are omitted.
+func writeHeadProxyResponse(w http.ResponseWriter, resp *http.Response, transform bool) {
+	for _, name := range [...]string{"Content-Type", "Content-Range", "Accept-Ranges"} {
+		if v := resp.Header.Get(name); v != "" {
+			w.Header().Set(name, v)
+		}
+	}
+	if !transform {
+		if v := resp.Header.Get("Content-Length"); v != "" {
+			w.Header().Set("Content-Length", v)
+		}
+		for _, encoding := range resp.Header.Values("Content-Encoding") {
+			w.Header().Add("Content-Encoding", encoding)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
 }
 
 func isKnownPlaylistPath(path string) bool {
@@ -636,15 +926,85 @@ func dialRestrictedMediaGuard(
 // restrictedDialTransport routes each request to the dial-guarded transport when it goes
 // directly to its origin, and to the untouched transport when a forward proxy is configured
 // for it. A forward proxy dials its own endpoint, so guarding that hop would reject a
-// deliberately configured loopback proxy that the user chose.
+// deliberately configured loopback proxy that the user chose. altProto holds the URL-scheme
+// handlers the caller registered with Transport.RegisterProtocol: the guard dispatches them
+// itself, with net/http's precedence, so they run before any proxy decision.
 type restrictedDialTransport struct {
-	policy  func(*http.Request) (*url.URL, error)
-	direct  http.RoundTripper
-	proxied http.RoundTripper
-	closers []func()
+	policy        func(*http.Request) (*url.URL, error)
+	direct        http.RoundTripper
+	proxied       http.RoundTripper
+	altProto      map[string]http.RoundTripper
+	externalHTTP2 ExternalHTTP2Config
+	closers       []func()
 }
 
 type selectedMediaProxyKey struct{}
+
+// proxyRouteMemo pins the first routing decision of one request. A
+// *retryingRoundTripper above a *restrictedDialTransport re-enters the guard for
+// every retry attempt; without a memo each attempt would call the proxy policy
+// again, so a stateful policy could answer "proxy" on the first attempt and
+// "direct" on the second, silently switching routes mid-request. The memo is
+// attached to the request context before the retry loop, travels along with
+// every clone, and records both a proxy URL and a nil (direct) decision.
+type proxyRouteMemo struct {
+	once  sync.Once
+	proxy *url.URL
+	err   error
+}
+
+type proxyRouteMemoKey struct{}
+
+// withProxyRouteMemo attaches a fresh routing memo to req unless it already
+// carries one, so nested retriers still share a single decision.
+func withProxyRouteMemo(req *http.Request) *http.Request {
+	if req.Context().Value(proxyRouteMemoKey{}) != nil {
+		return req
+	}
+	return req.WithContext(context.WithValue(req.Context(), proxyRouteMemoKey{}, &proxyRouteMemo{}))
+}
+
+// proxyRouteMemoFrom returns the request's routing memo, or nil when no retry
+// layer pinned one.
+func proxyRouteMemoFrom(req *http.Request) *proxyRouteMemo {
+	memo, _ := req.Context().Value(proxyRouteMemoKey{}).(*proxyRouteMemo)
+	return memo
+}
+
+// decide returns the request's pinned route, evaluating policy only on the first
+// caller. A nil memo means there is no retry layer to share with, so policy is
+// consulted directly.
+func (m *proxyRouteMemo) decide(req *http.Request, policy func(*http.Request) (*url.URL, error)) (*url.URL, error) {
+	if m == nil {
+		return policy(req)
+	}
+	m.once.Do(func() {
+		if policy != nil {
+			m.proxy, m.err = policy(req)
+		}
+	})
+	return m.proxy, m.err
+}
+
+// selectedProxyFromContext returns the proxy URL that restrictedDialTransport's
+// policy chose for the current request and pinned into its context. The proxied
+// transport reads that selection instead of calling the policy a second time, so
+// a stateful or time-varying policy is evaluated exactly once and can never
+// return nil on the second call and take an unguarded direct dial.
+func selectedProxyFromContext(req *http.Request) (*url.URL, error) {
+	proxy, _ := req.Context().Value(selectedMediaProxyKey{}).(*url.URL)
+	return proxy, nil
+}
+
+// ResolveProxyRoute returns the forward-proxy route for req. A request that
+// already carries the routing memo attached by *retryingRoundTripper keeps the
+// route pinned for its first attempt; without a memo (no retry layer above)
+// policy is consulted directly. Guards below a retry layer call this instead of
+// their policy so every retry attempt keeps the route chosen for the first
+// attempt, even when the policy is stateful or time-varying.
+func ResolveProxyRoute(req *http.Request, policy func(*http.Request) (*url.URL, error)) (*url.URL, error) {
+	return proxyRouteMemoFrom(req).decide(req, policy)
+}
 
 func (rt *restrictedDialTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL == nil || isRestrictedMediaTarget(req.URL.Hostname()) {
@@ -653,8 +1013,29 @@ func (rt *restrictedDialTransport) RoundTrip(req *http.Request) (*http.Response,
 		}
 		return nil, errRestrictedMediaDial
 	}
+	// net/http validates the request and dispatches a caller-registered
+	// URL-scheme handler before it consults Transport.Proxy, so a handler that
+	// answers the request must not be shadowed by a proxy-policy error, and a
+	// malformed header or trailer must be rejected before any caller handler
+	// sees it. The external HTTP/2 configuration with a caller-provided
+	// ClientConnPool takes the same precedence net/http gives it over altProto.
+	// direct and proxied are built with CloneHTTPTransportWithoutCallerProtocols,
+	// so a handler that returns http.ErrSkipAltProtocol runs once here and never
+	// again underneath.
+	if len(rt.altProto) > 0 || rt.externalHTTP2 != nil {
+		if err := ValidateRequestForAltProtocol(req); err != nil {
+			return nil, err
+		}
+		if altRT := CallerProtocolRoundTripper(rt.altProto, rt.externalHTTP2, req); altRT != nil {
+			resp, nextReq, skipped, err := DispatchCallerProtocol(req, altRT)
+			if !skipped {
+				return resp, err
+			}
+			req = nextReq
+		}
+	}
 	if rt.policy != nil {
-		proxy, err := rt.policy(req)
+		proxy, err := ResolveProxyRoute(req, rt.policy)
 		if err != nil {
 			if req.Body != nil {
 				_ = req.Body.Close()
@@ -681,8 +1062,13 @@ func (rt *restrictedDialTransport) CloseIdleConnections() {
 
 // WithRestrictedDialGuard copies client and clones its underlying *http.Transport
 // to limit direct connections to public addresses. Transport.Clone may initialize
-// the original transport's HTTP/2 defaults. Clients whose underlying transport
-// has no accessible dialer are returned as supplied.
+// the original transport's HTTP/2 defaults. Protocol handlers registered through
+// Transport.RegisterProtocol are taken over by the guard itself: it dispatches
+// them before any proxy decision, exactly where net/http would, and both guarded
+// halves are built without them so a skipping handler runs once. A registered
+// "http"/"https" handler therefore keeps answering its scheme while direct dials
+// behind it stay guarded. Clients whose underlying transport has no accessible
+// dialer are returned as supplied.
 func WithRestrictedDialGuard(client *http.Client) *http.Client {
 	return withRestrictedDialGuard(client)
 }
@@ -733,7 +1119,13 @@ func withRestrictedDialGuard(client *http.Client) *http.Client {
 	if tr == nil {
 		return client
 	}
-	direct := tr.Clone()
+	// The guard owns the caller-registered handlers and the external HTTP/2
+	// configuration: it dispatches them before the proxy decision, the same
+	// place net/http would, and the guarded halves are built without them so a
+	// handler that returns http.ErrSkipAltProtocol is invoked exactly once.
+	altProto := CallerRegisteredProtocols(tr)
+	externalHTTP2 := CallerExternalHTTP2Config(tr)
+	direct := CloneHTTPTransportWithoutCallerProtocols(tr)
 	direct.Proxy = nil
 	baseDial := direct.DialContext
 	if baseDial == nil {
@@ -744,11 +1136,8 @@ func withRestrictedDialGuard(client *http.Client) *http.Client {
 	// the socket opened by the guarded DialContext.
 	direct.DialTLSContext = nil
 	direct.DialTLS = nil
-	proxied := tr.Clone()
-	proxied.Proxy = func(req *http.Request) (*url.URL, error) {
-		proxy, _ := req.Context().Value(selectedMediaProxyKey{}).(*url.URL)
-		return proxy, nil
-	}
+	proxied := CloneHTTPTransportWithoutCallerProtocols(tr)
+	proxied.Proxy = selectedProxyFromContext
 	wrap := func(base *http.Transport) http.RoundTripper {
 		if retrying, ok := client.Transport.(*retryingRoundTripper); ok {
 			// Keep the AFRetrier policy on both connection setups.
@@ -760,15 +1149,31 @@ func withRestrictedDialGuard(client *http.Client) *http.Client {
 	}
 	cloned := *client
 	cloned.Transport = &restrictedDialTransport{
-		policy:  tr.Proxy,
-		direct:  wrap(direct),
-		proxied: wrap(proxied),
-		closers: []func(){direct.CloseIdleConnections, proxied.CloseIdleConnections},
+		policy:        tr.Proxy,
+		direct:        wrap(direct),
+		proxied:       wrap(proxied),
+		altProto:      altProto,
+		externalHTTP2: externalHTTP2,
+		closers:       []func(){direct.CloseIdleConnections, proxied.CloseIdleConnections},
 	}
 	return &cloned
 }
 
+// suppressProxyUserAgent writes the canonical "send no User-Agent" sentinel
+// into req.Header. net/http only substitutes its default agent when the field
+// is absent, and both its HTTP/1 writer and its HTTP/2 encoder omit an empty
+// User-Agent value, so this entry keeps the agent off the wire entirely.
+func suppressProxyUserAgent(header http.Header) {
+	header["User-Agent"] = []string{""}
+}
+
 func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar, initial *url.URL) *http.Client {
+	return sameOriginClientWithJarSuppressingHopFields(base, jar, initial, false, false)
+}
+
+// sameOriginClientWithJarSuppressingHopFields enforces the same-origin
+// redirect policy and keeps suppressed hop fields off every hop.
+func sameOriginClientWithJarSuppressingHopFields(base *http.Client, jar *originScopedProxyJar, initial *url.URL, suppressUserAgent, suppressReferer bool) *http.Client {
 	cp := *base
 	origCheck := base.CheckRedirect
 	var leftOrigin atomic.Bool
@@ -814,6 +1219,27 @@ func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar, initi
 				}
 				if req.URL != nil {
 					req.URL.User = nil
+				}
+			}
+		}
+		if suppressUserAgent {
+			// net/http copies the initial request's headers onto every redirect
+			// hop, but a caller-installed CheckRedirect runs first and may
+			// rewrite them. Restore the sentinel so a suppressed agent stays
+			// off the wire on this hop too.
+			if req.Header == nil {
+				req.Header = make(http.Header)
+			}
+			suppressProxyUserAgent(req.Header)
+		}
+		if suppressReferer {
+			// net/http copies the initial request's headers and then fills in a
+			// Referer synthesized from the previous hop's URL before this hook
+			// runs. Delete every spelling afterwards so a suppressed Referer
+			// stays off the wire on same-origin redirects too.
+			for k := range req.Header {
+				if strings.EqualFold(k, "Referer") {
+					delete(req.Header, k)
 				}
 			}
 		}
@@ -879,7 +1305,7 @@ func applyHLSSourceProxyHeaderDeadlines(client *http.Client, deadlines hlsProxyH
 	if !ok || transport == nil {
 		return
 	}
-	clone := transport.Clone()
+	clone := CloneHTTPTransport(transport)
 	if v := deadlines.ResponseHeader; v > 0 &&
 		(clone.ResponseHeaderTimeout <= 0 || clone.ResponseHeaderTimeout > v) {
 		clone.ResponseHeaderTimeout = v
@@ -900,7 +1326,19 @@ func applyHLSSourceProxyHeaderDeadlines(client *http.Client, deadlines hlsProxyH
 
 // SameOriginProxyOptions configures StartSameOriginHTTPProxyWithOptions.
 type SameOriginProxyOptions struct {
-	UserAgent          string
+	UserAgent string
+	// SuppressUserAgent sends no User-Agent field on proxied upstream requests
+	// at all, including redirect hops. A hop whose User-Agent a Connection
+	// header nominated as hop-by-hop must carry none: merely clearing
+	// UserAgent would make the proxy substitute DefaultUserAgent, and leaving
+	// the field absent would let net/http write its own default agent.
+	SuppressUserAgent bool
+	// SuppressReferer sends no Referer field on proxied upstream requests at
+	// all, including redirect hops. Merely clearing Referer is not enough:
+	// net/http synthesizes one from the previous hop's URL on a same-origin
+	// redirect after the initial headers were copied, so the proxy deletes
+	// every spelling again in the redirect hook.
+	SuppressReferer    bool
 	Referer            string
 	Headers            map[string]string
 	ProxyURL           string
@@ -909,10 +1347,12 @@ type SameOriginProxyOptions struct {
 
 // ValidateHeaders rejects malformed HTTP headers before a proxy or subprocess starts.
 func (opts SameOriginProxyOptions) ValidateHeaders() error {
-	if !httpguts.ValidHeaderFieldValue(opts.UserAgent) {
+	// A suppressed User-Agent is never sent, so its value cannot inject a field.
+	if !opts.SuppressUserAgent && !httpguts.ValidHeaderFieldValue(opts.UserAgent) {
 		return errors.New("invalid stream user agent")
 	}
-	if !httpguts.ValidHeaderFieldValue(opts.Referer) {
+	// A suppressed Referer is never sent either.
+	if !opts.SuppressReferer && !httpguts.ValidHeaderFieldValue(opts.Referer) {
 		return errors.New("invalid stream referer")
 	}
 	for name, value := range opts.Headers {
@@ -983,7 +1423,16 @@ func startSameOriginHTTPProxy(
 			hdrs[k] = v
 		}
 	}
-	if r := strings.TrimSpace(opts.Referer); r != "" {
+	if opts.SuppressReferer {
+		// ApplyHeaders replays the configured map verbatim, so every spelling
+		// of the field has to go; the dedicated option is ignored too. The
+		// redirect hook re-applies the suppression on every hop.
+		for k := range hdrs {
+			if strings.EqualFold(k, "Referer") {
+				delete(hdrs, k)
+			}
+		}
+	} else if r := strings.TrimSpace(opts.Referer); r != "" {
 		for k := range hdrs {
 			if strings.EqualFold(k, "Referer") {
 				delete(hdrs, k)
@@ -992,7 +1441,12 @@ func startSameOriginHTTPProxy(
 		hdrs["Referer"] = r
 	}
 	ua := strings.TrimSpace(opts.UserAgent)
-	if ua == "" {
+	if opts.SuppressUserAgent {
+		// ApplyHeaders always installs a User-Agent (its default when the
+		// fallback is empty), so the empty sentinel is written over it right
+		// after the headers are applied.
+		ua = ""
+	} else if ua == "" {
 		ua = DefaultUserAgent()
 	}
 	origOrigin := CanonicalOrigin(rawURL)
@@ -1056,24 +1510,79 @@ func startSameOriginHTTPProxy(
 			headers = StripCredentialHeaders(hdrs)
 		}
 		rng := strings.TrimSpace(req.Header.Get("Range"))
+		// Only a range the client itself asked for can authorize an unranged
+		// playlist retry. A Range configured for the upstream request says
+		// nothing about what the player requested.
+		clientHasRange := rng != ""
 		query := req.URL.Query()
-		fetch := func(withoutRange bool) (*http.Response, error) {
-			upReq, err := http.NewRequestWithContext(req.Context(), http.MethodGet, target, nil)
+		head := req.Method == http.MethodHead
+		// fetch retrieves target for this handler. decodeGzip selects the gzip
+		// coding for an unranged request whose body may be decoded and sniffed;
+		// a retry that only verifies a ranged playlist asks for identity
+		// instead and fails closed on any coding it receives.
+		fetch := func(withoutRange, decodeGzip bool) (*http.Response, error) {
+			method := http.MethodGet
+			if head {
+				// A HEAD probe must stay HEAD upstream: Go's client drains a
+				// small redirect body before following it, and an origin that
+				// stalls that body would pin the probe until its timeout.
+				method = http.MethodHead
+			}
+			upReq, err := http.NewRequestWithContext(req.Context(), method, target, nil)
 			if err != nil {
 				return nil, err
 			}
 			ForwardHLSDeliveryDirectives(upReq.URL, query)
 			ApplyHeaders(upReq, headers, ua)
+			if opts.SuppressUserAgent {
+				// A Connection header nominated User-Agent as hop-by-hop for
+				// this hop, so nothing may put it back: overwrite whatever
+				// ApplyHeaders installed (configured agent or default) with
+				// the canonical empty sentinel.
+				suppressProxyUserAgent(upReq.Header)
+			}
 			if withoutRange {
 				upReq.Header.Del("Range")
 			} else if rng != "" {
 				upReq.Header.Set("Range", rng)
 			}
-			resp, err := sameOriginClientWithJar(baseClient, jar, parsed).Do(upReq)
-			if err == nil && resp.StatusCode == http.StatusOK {
-				if err = netx.DecodeGzipResponse(resp); err != nil {
-					resp.Body.Close()
-					return nil, err
+			// The proxy always selects the content coding itself, overriding any
+			// configured value. An empty or whitespace-only configured
+			// Accept-Encoding would let net/http's transport negotiate gzip on its
+			// own, decompress only the first Content-Encoding layer, and delete
+			// every Content-Encoding line — erasing a second coding (deflate, br,
+			// or a gzip, identity chain) before the fail-closed check below can see
+			// it. A range response is never decoded here, so a ranged fetch asks
+			// for identity unconditionally; an unranged fetch asks for gzip, the
+			// one coding this proxy decodes and validates, unless the caller
+			// requires identity.
+			if upReq.Header.Get("Range") != "" || !decodeGzip {
+				upReq.Header.Set("Accept-Encoding", "identity")
+			} else {
+				upReq.Header.Set("Accept-Encoding", "gzip")
+			}
+			resp, err := sameOriginClientWithJarSuppressingHopFields(baseClient, jar, parsed, opts.SuppressUserAgent, opts.SuppressReferer).Do(upReq)
+			if err == nil {
+				// "identity" is not a coding at all. Dropping it here keeps the sniff and
+				// rewrite paths below in charge of the body instead of treating the
+				// response as an opaque, undecodable stream.
+				netx.NormalizeIdentityContentEncoding(resp)
+				// A byte-zero range rejected with 416 is retried without Range by
+				// the caller. Decoding its error body first would turn that
+				// recoverable status into a failed fetch whenever the origin coded
+				// the (possibly empty) 416 payload.
+				retryWithoutRange := !withoutRange && byteZeroRangeRejected(resp)
+				// Only a body this proxy may forward is decoded, and only when the
+				// complete chain is a single gzip layer. Partial content keeps its
+				// coding so InspectPartialGzipHLS can sample the compressed range;
+				// any coded 206 that survives that inspection fails closed later.
+				// A HEAD probe never reads the body, so it never decodes one: doing
+				// so would block on an origin that stalls its body after the headers.
+				if !head && decodeGzip && responseBodyMayBeForwarded(resp.StatusCode) && resp.StatusCode != http.StatusPartialContent && !retryWithoutRange {
+					if err = netx.DecodeGzipResponse(resp); err != nil {
+						resp.Body.Close()
+						return nil, err
+					}
 				}
 			}
 			return resp, err
@@ -1091,12 +1600,11 @@ func startSameOriginHTTPProxy(
 		}
 		knownPlaylist := isKnownPlaylistPath(targetURL.Path)
 		withoutRange := knownPlaylist
-		resp, err := fetch(withoutRange)
-		if !withoutRange && err == nil && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable &&
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Request.Header.Get("Range"))), "bytes=0-") {
+		resp, err := fetch(withoutRange, true)
+		if !withoutRange && err == nil && byteZeroRangeRejected(resp) {
 			resp.Body.Close()
 			withoutRange = true
-			resp, err = fetch(withoutRange)
+			resp, err = fetch(withoutRange, true)
 		}
 		if err != nil {
 			http.Error(w, "upstream media request failed", http.StatusBadGateway)
@@ -1108,23 +1616,52 @@ func startSameOriginHTTPProxy(
 			}
 		}()
 
+		// RFC 9110 §6.4.1: 1xx, 204, 205 and 304 responses never carry content.
+		// Go's net/http enforces that for 204 and 304, but it happily copies a
+		// 205 body, so the proxy must return before reading a single byte.
+		if writeIfBodyless(w, resp) {
+			return
+		}
+
 		ct := resp.Header.Get("Content-Type")
 		mediaType := netx.HTTPMediaType(ct)
+		// A HEAD probe needs no body. Answer from the upstream headers before any
+		// sniffing, playlist buffering or rewriting: those steps read the body,
+		// which a HEAD response never forwards, and would let an origin that
+		// stalls its body hold the probe open.
+		if head {
+			playlistLike := knownPlaylist || isKnownPlaylistPath(resp.Request.URL.Path) ||
+				strings.Contains(mediaType, "mpegurl")
+			writeHeadProxyResponse(w, resp, playlistLike || netx.HasGzipEncoding(resp))
+			return
+		}
+		finalPlaylist := isKnownPlaylistPath(resp.Request.URL.Path)
+		// A playlist-shaped URL is a playlist whatever Content-Type the origin
+		// attaches. A generic video/* or audio/* label must not be able to turn a
+		// manifest into an opaque stream that skips rewriting and SSRF validation.
+		isPlaylist := strings.Contains(mediaType, "mpegurl") || finalPlaylist
 		typedMedia := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/")
 		redirected := resp.Request.Response != nil
-		finalPlaylist := isKnownPlaylistPath(resp.Request.URL.Path)
-		isPlaylist := strings.Contains(mediaType, "mpegurl") || (!typedMedia && finalPlaylist)
 		playlistRetried := false
 		if !isPlaylist {
 			switch netx.InspectPartialGzipHLS(resp) {
 			case netx.PartialGzipHLS:
 				isPlaylist = true
 			case netx.PartialGzipTruncated:
-				if !withoutRange && resp.Request.Header.Get("Range") != "" {
-					fullResp := netx.FetchFullGzipHLS(func() (*http.Response, error) { return fetch(true) })
+				if !withoutRange && clientHasRange {
+					// The unranged retry asks for identity and never decodes, exactly
+					// like the 206 playlist retry below: an origin that codes the
+					// retried body anyway must fail closed instead of supplying
+					// rewritten-looking bytes through a gzip layer.
+					fullResp := netx.FetchFullGzipHLSOrBodyless(func() (*http.Response, error) { return fetch(true, false) })
 					if fullResp != nil {
 						_ = resp.Body.Close()
 						resp = fullResp
+						// A retry replaces resp, so it must pass the same bodyless
+						// gate as the initial fetch before its body is inspected.
+						if writeIfBodyless(w, resp) {
+							return
+						}
 						ct = resp.Header.Get("Content-Type")
 						isPlaylist = true
 						playlistRetried = true
@@ -1136,39 +1673,107 @@ func startSameOriginHTTPProxy(
 		var sniffed []byte
 		var sniffEOF bool
 		var sniffedTS bool
-		if !playlistRetried && resp.Header.Get("Content-Encoding") == "" && canSniffPlaylist(resp.StatusCode, resp.Header.Get("Content-Range")) {
-			head := make([]byte, 512)
-			n, sErr := readInitialPrefix(resp.Body, head, 16)
-			if n > 0 {
-				sniffed = head[:n]
-				trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
-				if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-					isPlaylist = true
-				} else if HasMPEGTransportStreamPrefix(sniffed) {
-					isPlaylist, sniffedTS = false, true
-				} else if redirected && resp.StatusCode == http.StatusOK && !bytes.HasPrefix([]byte("#EXTM3U"), trimmed) {
-					// A redirected response can carry the entry playlist's MIME type.
-					isPlaylist = false
-				}
-			}
-			if sErr == io.EOF {
-				sniffEOF = true
-			} else if sErr != nil {
+		var sniffState netx.HLSPrefixState
+		// A genuine mid-stream slice is one the client asked for at a non-zero
+		// offset and the origin confirmed with a trustworthy non-zero
+		// Content-Range. Its bytes are one window of a larger representation,
+		// so an incomplete leading fragment of the manifest signature is
+		// ordinary binary data rather than a truncated manifest.
+		genuineMidStreamSlice := clientHasRange && !isByteZeroRangeHeader(rng) &&
+			contentRangeHasNonZeroStart(resp.Header.Values("Content-Range"))
+		if !playlistRetried && !netx.HasContentEncoding(resp) && canSniffPlaylist(resp.StatusCode) {
+			headBuf := make([]byte, 512)
+			var sErr error
+			sniffed, sniffEOF, sniffState, sErr = readPlaylistSniffPrefix(resp.Body, headBuf, 16)
+			if sErr != nil && sErr != io.EOF {
 				message := "upstream media read failed"
-				if errors.Is(sErr, io.ErrUnexpectedEOF) {
+				switch {
+				case errors.Is(sErr, io.ErrUnexpectedEOF):
 					message = "unexpected EOF"
+				case errors.Is(sErr, errPlaylistSniffInconclusive):
+					// Leading BOM, whitespace, or an unfinished signature used the
+					// whole sniff budget without a decisive byte. Streaming now
+					// could forward a manifest whose signature follows the buffered
+					// prelude, so fail closed.
+					message = "upstream returned invalid HLS playlist"
 				}
 				http.Error(w, message, http.StatusBadGateway)
 				return
 			}
+			if len(sniffed) > 0 {
+				switch sniffState {
+				case netx.HLSPrefixPlaylist:
+					isPlaylist = true
+				case netx.HLSPrefixMalformed:
+					// An extended token such as "#EXTM3Ujunk" or junk later on the
+					// signature line ("#EXTM3U junk") is not a manifest for any
+					// media type or status. Fail closed before the streaming path
+					// instead of forwarding raw bytes whose internal URIs would
+					// skip rewriting and validation.
+					http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
+					return
+				case netx.HLSPrefixIncompleteSignature, netx.HLSPrefixIncompletePrelude:
+					// A body that ends inside the manifest signature ("#", "#E",
+					// ...) or after only the optional BOM/whitespace prelude.
+					// readPlaylistSniffPrefix keeps reading past a partial
+					// token, so only a body that actually ends there reaches this
+					// branch. A byte-zero client range explains the truncation:
+					// retry without Range to verify the full body instead of
+					// streaming a manifest prefix, or a prelude whose signature
+					// follows the requested window, as media. A genuine
+					// mid-stream 206 is not a truncated manifest: the slice
+					// begins inside the representation, so the bytes stream
+					// through unchanged with their status and Content-Range
+					// intact.
+					if sniffEOF && resp.StatusCode == http.StatusPartialContent &&
+						clientHasRange && !genuineMidStreamSlice {
+						isPlaylist = true
+					}
+				case netx.HLSPrefixNotPlaylist:
+					// The scanner ruled out a signature, so the bytes are
+					// ordinary media. These bodies override a playlist-shaped
+					// MIME type: a transport stream keeps its video/mp2t label,
+					// a typed audio/video segment or a redirect target streams
+					// instead of being buffered against the playlist cap. Any
+					// other body keeps its MIME-derived treatment so a manifest
+					// appearing after junk is still rewritten, or rejected.
+					switch {
+					case HasMPEGTransportStreamPrefix(sniffed):
+						isPlaylist, sniffedTS = false, true
+					case typedMedia:
+						isPlaylist = false
+					case redirected && resp.StatusCode == http.StatusOK:
+						isPlaylist = false
+					}
+				}
+			}
 		}
 
 		if isPlaylist && resp.StatusCode == http.StatusPartialContent {
-			if !withoutRange && resp.Request.Header.Get("Range") != "" {
+			// A body that starts with a complete manifest signature under a
+			// genuine mid-stream slice cannot be streamed or rewritten safely: the
+			// client asked for a non-zero offset and the origin's Content-Range
+			// confirms the body is only one window of the representation. Retrying
+			// without Range would substitute a different body for the requested
+			// bytes, so fail closed instead of forwarding internal URIs raw.
+			if genuineMidStreamSlice {
+				http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
+				return
+			}
+			if !withoutRange && clientHasRange {
 				resp.Body.Close()
-				resp, err = fetch(true)
+				// Verify the full representation with a coding the proxy never
+				// decodes: a coded retry must fail closed below rather than
+				// supply rewritten-looking bytes through a second layer.
+				resp, err = fetch(true, false)
 				if err != nil {
 					http.Error(w, "upstream media request failed", http.StatusBadGateway)
+					return
+				}
+				// The unranged retry may itself answer with a bodyless status
+				// (205, 304, ...). It must be mirrored without its body instead
+				// of falling through to the streaming loop.
+				if writeIfBodyless(w, resp) {
 					return
 				}
 				playlistRetried = true
@@ -1180,38 +1785,63 @@ func startSameOriginHTTPProxy(
 				return
 			}
 		}
-
-		badPlaylistType := (isPlaylist || knownPlaylist || finalPlaylist) &&
-			(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || netx.LooksLikeHTML(sniffed))
-		if resp.StatusCode == http.StatusOK && (badPlaylistType || (playlistRetried && resp.Header.Get("Content-Encoding") != "")) {
+		// Only a full 200 manifest can be rewritten and validated. A playlist-shaped
+		// body under any other forwardable status (203, 4xx error pages, ...) would
+		// otherwise reach the player with its internal URIs intact.
+		if isPlaylist && resp.StatusCode != http.StatusOK && responseBodyMayBeForwarded(resp.StatusCode) {
 			http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 			return
 		}
-		if isPlaylist && resp.StatusCode == http.StatusOK && (resp.Uncompressed || resp.Header.Get("Content-Encoding") == "") {
+
+		playlistLike := isPlaylist || knownPlaylist || finalPlaylist
+		undecodedEncoding := netx.HasContentEncoding(resp)
+		badPlaylistType := playlistLike &&
+			(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || netx.LooksLikeHTML(sniffed))
+		// A playlist-shaped response that still carries a coding this proxy could not
+		// decode must never be streamed: it would reach the player as raw, unrewritten
+		// bytes. That covers identity/deflate/br and multi-coding chains, whether or
+		// not a retry happened, and every body-bearing status — a 206 is as
+		// forwardable as a 200.
+		if responseBodyMayBeForwarded(resp.StatusCode) && (badPlaylistType || (playlistLike && undecodedEncoding)) {
+			http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
+			return
+		}
+		if isPlaylist && resp.StatusCode == http.StatusOK && (resp.Uncompressed || !undecodedEncoding) {
 			// Count the sniffed prefix and the decoded stream in one buffer. Read one
 			// extra byte to distinguish a full budget from an oversized playlist.
-			const maxPlaylistBytes = 8 << 20
 			var manifest strings.Builder
 			_, _ = manifest.Write(sniffed)
 			if !sniffEOF {
-				limit := int64(maxPlaylistBytes+1) - int64(len(sniffed))
+				limit := int64(maxProxyPlaylistBytes+1) - int64(len(sniffed))
 				if _, err := io.Copy(&manifest, io.LimitReader(resp.Body, limit)); err != nil {
 					http.Error(w, "upstream HLS playlist read failed", http.StatusBadGateway)
 					return
 				}
 			}
-			if manifest.Len() > maxPlaylistBytes {
+			if manifest.Len() > maxProxyPlaylistBytes {
 				http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 				return
 			}
 			text := manifest.String()
-			hasPlaylistHeader := strings.Contains(text, "#EXTM3U")
 			sample := text[:min(len(text), netx.HTTPHTMLSampleSize)]
-			if netx.LooksLikeHTML([]byte(sample)) || (playlistRetried && !hasPlaylistHeader) {
+			// The signature token is validated against the entire buffered body,
+			// not a capped sample: a retried body whose leading whitespace pushes
+			// "#EXTM3U" right up to the sample boundary must not be accepted as
+			// a manifest when the next buffered byte continues the token
+			// ("#EXTM3Ujunk"). A retried body only counts as a manifest when the
+			// leading token is exactly "#EXTM3U"; "#EXTM3Ujunk" must be rejected,
+			// not rewritten, whatever the MIME type.
+			leadingPlaylistHeader := hasHLSPlaylistHeaderLine([]byte(text))
+			trimmedText := trimPlaylistSniffPrefix([]byte(text))
+			if netx.LooksLikeHTML([]byte(sample)) || (playlistRetried && !leadingPlaylistHeader) ||
+				(bytes.HasPrefix(trimmedText, []byte("#EXTM3U")) && !leadingPlaylistHeader) {
 				http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 				return
 			}
-			if hasPlaylistHeader {
+			// Rewrite whenever the signature appears in the body: a playlist-shaped
+			// response whose leading token is not exactly "#EXTM3U" must still never
+			// reach the player with its internal URIs intact.
+			if strings.Contains(text, "#EXTM3U") {
 				rewritten, rwErr := rewriteSameOriginProxyPlaylist(text, resp.Request.URL, inherited, &allowed, initialRestricted)
 				if rwErr != nil {
 					switch {
@@ -1239,6 +1869,16 @@ func startSameOriginHTTPProxy(
 			return
 		}
 
+		if undecodedEncoding && responseBodyMayBeForwarded(resp.StatusCode) {
+			// Only identity, or a single gzip layer this proxy decoded and inspected
+			// above, may reach the player. Any other coding (deflate, br, a
+			// multi-coding chain) or an undecoded second layer hid the bytes from
+			// playlist sniffing, and media servers do not legitimately code raw
+			// audio/video segments, so even a typed media response fails closed.
+			http.Error(w, "upstream returned an unsupported content encoding", http.StatusBadGateway)
+			return
+		}
+
 		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
 			if v := resp.Header.Get(h); v != "" {
 				w.Header().Set(h, v)
@@ -1251,6 +1891,8 @@ func startSameOriginHTTPProxy(
 			w.Header().Add("Content-Encoding", encoding)
 		}
 		w.WriteHeader(resp.StatusCode)
+		// HEAD probes were answered from the upstream headers before any body
+		// was read, so no further body handling can apply here.
 		flusher, _ := w.(http.Flusher)
 		if len(sniffed) > 0 {
 			if _, wErr := w.Write(sniffed); wErr != nil {

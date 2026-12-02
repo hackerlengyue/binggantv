@@ -30,6 +30,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/klauspost/compress/gzip"
+	"golang.org/x/net/idna"
 
 	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
@@ -173,6 +174,22 @@ type StreamOptions struct {
 	fusionAudioProxied     bool
 	fusionAudioPlaylist    bool
 	fusionAudioFinite      bool
+	// nominatedHeaders carries a Connection nomination computed before a
+	// header set was filtered (for example the cross-origin fusion audio
+	// headers). Without it, stripping Connection as a credential header would
+	// silently un-nominate the fields it declared hop-by-hop, so they could
+	// reappear on the filtered request.
+	nominatedHeaders map[string]struct{}
+}
+
+// connectionNominated returns the hop-by-hop fields the origin's Connection
+// header nominated. A nomination captured before a credential strip wins over
+// recomputing from the filtered map, which no longer carries Connection.
+func (opts StreamOptions) connectionNominated() map[string]struct{} {
+	if opts.nominatedHeaders != nil {
+		return opts.nominatedHeaders
+	}
+	return connectionNominatedHeaders(opts.Headers)
 }
 
 func (opts StreamOptions) usesVideoFilters() bool {
@@ -250,7 +267,11 @@ type Session struct {
 	entryIsPlaylist bool   // identified by probing or HLS preselection, even without a URL suffix
 	origOrigin      string // canonical scheme://host:port of configured source URL for credential headers
 	initialURL      string // configured URL before HLS variant selection
-	allowed         source.HLSProxyTargets
+	// nominatedHeaders is the origin's Connection nomination, captured before
+	// any credential strip. Redirect hops must drop these fields too, because
+	// Go re-adds Referer (and copies the request headers) on every hop.
+	nominatedHeaders map[string]struct{}
+	allowed          source.HLSProxyTargets
 
 	// Session cancellation & FFmpeg transmux state.
 	sessCtx           context.Context
@@ -1124,12 +1145,26 @@ func (r *RelayServer) startSession(ctx context.Context, opts StreamOptions, dete
 			if scoped.Refused {
 				return nil, &RelayStartError{Mode: "ffmpeg-hls", Err: errRelayRedirectRefused}
 			}
+			// The origin's Connection nomination is computed against the
+			// original header map. scopeRTSPRedirect strips Connection (and the
+			// fields it nominates) on a cross-origin hop, and the dedicated
+			// UserAgent/Referer fields live outside that map, so they must be
+			// cleared here too: otherwise the configured agent the origin
+			// declared hop-by-hop is restored on the redirected request.
+			nominated := opts.connectionNominated()
+			opts.nominatedHeaders = nominated
 			// Keep an HTTP target from a public RTSP origin on the guarded
 			// Go transport even when it needs FFmpeg transmuxing.
 			opts.proxyRTSPRedirect = isHTTPRelayInput(scoped.URL) && !isRelayRestrictedHost(relayURLHostname(origURL))
 			opts.URL = scoped.URL
 			opts.Headers = scoped.Headers
 			opts.Referer = scoped.Referer
+			if _, hopByHop := nominated["user-agent"]; hopByHop {
+				opts.UserAgent = ""
+			}
+			if _, hopByHop := nominated["referer"]; hopByHop {
+				opts.Referer = ""
+			}
 		}
 	}
 
@@ -1161,7 +1196,24 @@ func (r *RelayServer) startSession(ctx context.Context, opts StreamOptions, dete
 		ext := strings.ToLower(relayInputExtension(opts.URL))
 		nativeHLS := isLikelyHLSURL(opts.URL)
 		hintedHEVCHLS := runtime.GOOS == "darwin" && nativeHLS && hasHEVCURLHint(opts.URL)
-		if (!nativeHLS && !isNativeMP4Extension(ext)) || hintedHEVCHLS {
+		// A URL spelled with an MP4 extension can still answer with an HLS
+		// master playlist (shift endpoints commonly do: `/live/ch1.mp4?utc=`).
+		// When the caller asked for HLS preselection, sniff only the entry
+		// response's prefix: a playlist is probed and preselected as before,
+		// while an ordinary MP4 falls through to the same fast .mp4 proxy path
+		// below even when the origin cannot serve byte ranges (a full media
+		// probe would otherwise escalate a tail-moov MP4 to FFmpeg).
+		preselectMP4 := opts.HLSPreselect && !nativeHLS && isNativeMP4Extension(ext)
+		if preselectMP4 && !probeEntryPlaylistPrefix(startCtx, opts) {
+			// Only a sniff that actually received a 2xx body beginning with
+			// #EXTM3U justifies the full media probe. A failed or inconclusive
+			// sniff (network error, 4xx/5xx, timeout, non-playlist body, or
+			// only a MIME/redirect-suffix hint) keeps the native .mp4 proxy
+			// fast path, so an ordinary MP4 is never escalated to FFmpeg just
+			// because HLSPreselect was requested.
+			preselectMP4 = false
+		}
+		if (!nativeHLS && !isNativeMP4Extension(ext)) || hintedHEVCHLS || preselectMP4 {
 			probe := probeHTTPMedia(startCtx, opts)
 			opts.probedPlaylist = probe.isPlaylist
 			preselection = probe.hlsPreselection
@@ -1250,7 +1302,7 @@ func hasWindowsDrivePrefix(raw string) bool {
 }
 
 func isWindowsPath(raw string) bool {
-	return hasWindowsDrivePrefix(raw) || strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, "//")
+	return hasWindowsDrivePrefix(raw) || isWindowsUNCPath(raw)
 }
 
 func isFileURI(raw string) bool {
@@ -1273,30 +1325,78 @@ func trimRemoteRelayInput(raw string) string {
 // ResolveMediaInput returns one literal argv or libmpv loadfile argument.
 // File URLs are decoded once. Stream URLs retain their original escaping.
 func ResolveMediaInput(raw string) (string, error) {
-	return resolveMediaInput(raw, runtime.GOOS == "windows")
+	return ResolveMediaInputForOS(raw, runtime.GOOS)
+}
+
+// ResolveMediaInputForOS is ResolveMediaInput with an explicit target OS, so
+// the built-in player, the external launcher and the relay share one decoder
+// and the Windows path rules stay testable on every host.
+func ResolveMediaInputForOS(raw, goos string) (string, error) {
+	return resolveMediaInput(raw, goos == "windows")
 }
 
 func resolveMediaInput(raw string, windows bool) (string, error) {
 	if isFileURI(raw) {
-		var err error
-		raw, err = fileURIPath(raw, windows)
+		path, host, err := fileURIPathParts(raw, windows)
 		if err != nil {
 			return "", err
 		}
+		// A file URL with a non-local authority names a share host, not a
+		// path, on every OS: `file://evil.example/share/x` makes the player
+		// open an SMB connection. `file:////media.example/x` has an empty
+		// authority and stays a valid POSIX path, so the authority is judged
+		// separately from the path text.
+		if host != "" && !strings.EqualFold(host, "localhost") && fileURLRemoteShareHostRejected(host) {
+			return "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+		}
+		raw = path
 	}
 	if strings.IndexByte(raw, 0) >= 0 {
 		return "", errors.New("播放地址包含非法控制字符")
 	}
-	if isWindowsPath(raw) && RemoteShareLocalPath(raw) {
-		return "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+	if windows {
+		// Win32 unifies '/' and '\' before opening a normalized path, so both
+		// the spelling the caller supplied and the canonical spelling handed
+		// to the player must clear the guard. Judging only the canonical form
+		// would accept `//?/C:/../Videos/clip.mp4`: Win32 normalizes it to
+		// `\\.\C:\..\Videos\clip.mp4` (climbing above the volume root), while
+		// the literal `\\?\C:\..\Videos\clip.mp4` spelling skips normalization.
+		if isWindowsPath(raw) && RemoteShareLocalPath(raw) {
+			return "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+		}
+		canonical := canonicalWindowsLocalPath(raw)
+		if canonical != raw && isWindowsPath(canonical) && RemoteShareLocalPath(canonical) {
+			return "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+		}
+		raw = canonical
 	}
 	return raw, nil
 }
 
-func fileURIPath(raw string, windows bool) (string, error) {
+// canonicalWindowsLocalPath rewrites the leading-separator spelling Win32
+// unifies before opening a path. Only paths that begin with '/' change, which
+// is exactly the rewrite defuseLeadingOption applies to an external player
+// target, so validation and hand-off always see the same string.
+func canonicalWindowsLocalPath(localPath string) string {
+	if strings.HasPrefix(localPath, "/") {
+		return strings.ReplaceAll(localPath, "/", `\`)
+	}
+	return localPath
+}
+
+// fileURIPathParts decodes a file:// URL into the path the target OS opens and
+// reports the URL authority separately, so a remote share host is judged from
+// the authority (u.Host) instead of from path text. Legacy playlists also put
+// literal percent signs in file names (`file:///tmp/100%.mp4`); a malformed
+// escape falls back to the shared literal-percent repair, so the external
+// launcher, the relay and the built-in guard decode file URLs identically.
+func fileURIPathParts(raw string, windows bool) (localPath, host string, err error) {
 	tail := raw[len("file://"):]
-	// Legacy playlists sometimes put a raw Windows path after file://.
-	if windows || strings.HasPrefix(strings.TrimPrefix(tail, "/"), `\\`) {
+	// Legacy playlists sometimes put a raw Windows path after file://. Only
+	// Windows resolves '\' as a separator: on POSIX it is an ordinary file-name
+	// character, so `file:///\archive.example/clip.mp4` must keep its literal
+	// backslashes instead of turning into a different path.
+	if windows {
 		tail = strings.ReplaceAll(tail, `\`, "/")
 	}
 	if windows && hasURLPrefix(tail, "localhost/") {
@@ -1304,7 +1404,10 @@ func fileURIPath(raw string, windows bool) (string, error) {
 	}
 	head, _, _ := strings.Cut(tail, "/")
 	decodedHead, _ := url.PathUnescape(head)
-	if isWindowsPath(decodedHead) {
+	// A drive letter or UNC server is an authority only to Windows, where the
+	// path text after it belongs to the local path. On POSIX the same text is
+	// literal path characters, so the Windows reading is not applied.
+	if windows && isWindowsPath(decodedHead) {
 		tail = "/" + tail
 	}
 	// In a Windows namespace path the question mark is a path component.
@@ -1320,9 +1423,14 @@ func fileURIPath(raw string, windows bool) (string, error) {
 			tail = "//" + afterSlashes
 		}
 	}
-	u, err := url.Parse("file://" + tail)
-	if err != nil || u.Path == "" || u.User != nil {
-		return "", errors.New("无效的本地文件地址")
+	u, parseErr := url.Parse("file://" + tail)
+	if parseErr != nil && strings.Contains(raw, "%") {
+		if fixed := escapeLiteralFilePercents(raw); fixed != raw {
+			return fileURIPathParts(fixed, windows)
+		}
+	}
+	if parseErr != nil || u.Path == "" || u.User != nil {
+		return "", "", errors.New("无效的本地文件地址")
 	}
 	p := u.Path
 	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
@@ -1331,9 +1439,23 @@ func fileURIPath(raw string, windows bool) (string, error) {
 		p = p[1:]
 	}
 	if windows {
+		// Win32 unifies '/' and '\' before opening a path, so the spelling the
+		// caller supplied is the one Windows normalizes. Judging only the
+		// converted spelling lets a file URL hide the forward-slash form that
+		// climbs through the device namespace: `file:////?/C:/../Videos/clip.mp4`
+		// decodes to `//?/C:/../Videos/clip.mp4`, which Win32 resolves to a
+		// device path above the volume root, while the converted literal
+		// `\\?\C:\..\Videos\clip.mp4` spelling is matched verbatim and would
+		// pass. Both spellings must reach the same decision as the bare path.
+		if isWindowsPath(p) && RemoteShareLocalPath(p) {
+			return "", "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+		}
 		p = strings.ReplaceAll(p, "/", `\`)
+		if isWindowsPath(p) && RemoteShareLocalPath(p) {
+			return "", "", errors.New("本地文件地址指向远程网络共享主机，已拒绝打开")
+		}
 	}
-	return p, nil
+	return p, u.Host, nil
 }
 
 func relayInputExtension(raw string) string {
@@ -1607,9 +1729,11 @@ func relayRestrictedDialGuard(
 }
 
 type relayDialTransport struct {
-	policy  func(*http.Request) (*url.URL, error)
-	direct  *http.Transport
-	proxied *http.Transport
+	policy        func(*http.Request) (*url.URL, error)
+	direct        *http.Transport
+	proxied       *http.Transport
+	altProto      map[string]http.RoundTripper
+	externalHTTP2 source.ExternalHTTP2Config
 }
 
 type relaySelectedProxyKey struct{}
@@ -1621,10 +1745,33 @@ func (t *relayDialTransport) RoundTrip(req *http.Request) (*http.Response, error
 		}
 		return nil, errRelayRestrictedTarget
 	}
+	// net/http validates the request and dispatches a caller-registered
+	// URL-scheme handler before it consults Transport.Proxy, so a handler that
+	// answers the request must not be shadowed by a proxy-policy error, and a
+	// malformed header or trailer must be rejected before any caller handler
+	// sees it. The external HTTP/2 configuration with a caller-provided
+	// ClientConnPool takes the same precedence net/http gives it over altProto.
+	// The direct and proxied transports are built with
+	// CloneHTTPTransportWithoutCallerProtocols, so a handler that returns
+	// http.ErrSkipAltProtocol runs once here and never again.
+	if len(t.altProto) > 0 || t.externalHTTP2 != nil {
+		if err := source.ValidateRequestForAltProtocol(req); err != nil {
+			return nil, err
+		}
+		if altRT := source.CallerProtocolRoundTripper(t.altProto, t.externalHTTP2, req); altRT != nil {
+			resp, nextReq, skipped, err := source.DispatchCallerProtocol(req, altRT)
+			if !skipped {
+				return resp, err
+			}
+			req = nextReq
+		}
+	}
 	if t.policy == nil {
 		return t.direct.RoundTrip(req)
 	}
-	proxy, err := t.policy(req)
+	// A retry layer above the guard attaches a routing memo; reuse the route it
+	// pinned so a stateful policy cannot switch routes between attempts.
+	proxy, err := source.ResolveProxyRoute(req, t.policy)
 	if err != nil {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -1683,25 +1830,53 @@ func guardRelayTransportToPublicDial(client *http.Client, opts StreamOptions) {
 	if isRelayRestrictedHost(host) {
 		return
 	}
-	direct := baseHTTPTransport(client.Transport)
 	if client.Transport == nil {
-		direct = http.DefaultTransport.(*http.Transport).Clone()
-	}
-	if direct == nil {
+		// net/http resolves a nil transport through the replaceable
+		// http.DefaultTransport on every request. A custom RoundTripper there
+		// owns its own connections and exposes no dialer to guard; installing a
+		// synthesized transport would silently replace it.
 		return
 	}
-	guard := &relayDialTransport{policy: direct.Proxy, direct: direct}
+	// Rebuild the stack instead of flattening it: a retrying client keeps its
+	// retry/backoff layer around the new public-dial guard, protocol handlers
+	// registered through RegisterProtocol are carried onto the rebuilt
+	// transport by CloneHTTPTransport, and an opaque transport is left
+	// untouched.
+	rebuilt, changed := source.CloneClientTransport(client, source.TransportCloneOptions{
+		WrapBase: func(direct *http.Transport) http.RoundTripper {
+			return relayPublicDialGuard(direct, opts)
+		},
+	})
+	if !changed {
+		return
+	}
+	client.Transport = rebuilt.Transport
+}
+
+// relayPublicDialGuard splits direct from proxied traffic for a public initial
+// origin. Direct dials are checked after DNS; a configured proxy owns its own
+// connections and is reached through the selected proxy URL pinned into the
+// request context. direct must be owned by the caller (a clone), because this
+// function rewrites its dial hooks.
+func relayPublicDialGuard(direct *http.Transport, opts StreamOptions) *relayDialTransport {
+	// The guard takes ownership of the caller-registered handlers and the
+	// external HTTP/2 configuration: it dispatches them itself, before the proxy
+	// decision, exactly where net/http would. Both halves are rebuilt without
+	// them so a handler that returns http.ErrSkipAltProtocol is invoked once per
+	// request, never twice.
+	altProto := source.CallerRegisteredProtocols(direct)
+	externalHTTP2 := source.CallerExternalHTTP2Config(direct)
+	guard := &relayDialTransport{policy: direct.Proxy, altProto: altProto, externalHTTP2: externalHTTP2}
+	guard.direct = source.CloneHTTPTransportWithoutCallerProtocols(direct)
+	guard.direct.Proxy = nil
 	if guard.policy != nil {
-		guard.proxied = direct
-		direct = direct.Clone()
-		direct.Proxy = nil
-		guard.direct = direct
+		guard.proxied = source.CloneHTTPTransportWithoutCallerProtocols(direct)
 		guard.proxied.Proxy = func(req *http.Request) (*url.URL, error) {
 			proxy, _ := req.Context().Value(relaySelectedProxyKey{}).(*url.URL)
 			return proxy, nil
 		}
 	}
-	client.Transport = guard
+	direct = guard.direct
 	baseDial := direct.DialContext
 	if baseDial == nil {
 		baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
@@ -1720,6 +1895,7 @@ func guardRelayTransportToPublicDial(client *http.Client, opts StreamOptions) {
 	// even though DialContext connects to a verified literal IP address.
 	direct.DialTLSContext = nil
 	direct.DialTLS = nil
+	return guard
 }
 
 // relayURLHostname returns the hostname of rawURL, or "" when it does not parse.
@@ -1763,48 +1939,73 @@ func buildStreamHTTPClient(opts StreamOptions) (*http.Client, error) {
 }
 
 func buildStreamHTTPClientUnguarded(opts StreamOptions) (*http.Client, error) {
+	disableCompression := nominatedHas(opts.connectionNominated(), "accept-encoding")
+	applyTimeout := func(tr *http.Transport) { applyStartupHeaderTimeout(tr, opts.Timeout) }
 	if opts.HTTPClient != nil && strings.TrimSpace(opts.ProxyURL) == "" {
 		cp := *opts.HTTPClient
 		// Active media streams must not be truncated by a whole-request HTTP client Timeout,
 		// while initial connection and response headers MUST honor opts.Timeout.
 		cp.Timeout = 0
-		if baseTr := baseHTTPTransport(cp.Transport); baseTr != nil {
-			tr := baseTr.Clone()
-			if opts.DisableSystemProxy {
-				tr.Proxy = nil
-			}
-			applyStartupHeaderTimeout(tr, opts.Timeout)
-			cp.Transport = tr
-		} else if cp.Transport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			if opts.DisableSystemProxy {
-				tr.Proxy = nil
-			} else {
-				tr.Proxy = source.SystemProxyDynamic
-			}
-			applyStartupHeaderTimeout(tr, opts.Timeout)
-			cp.Transport = tr
-		}
-		return &cp, nil
+		// Rebuild the caller's stack layer by layer: a restricted-dial guard or
+		// retry/backoff wrapper must survive startup, and a caller-supplied
+		// proxy policy stays in force unless system-proxy use is disabled.
+		rebuilt, _ := source.CloneClientTransport(&cp, source.TransportCloneOptions{
+			DisableSystemProxy: opts.DisableSystemProxy,
+			DefaultProxy:       source.SystemProxyDynamic,
+			DisableCompression: disableCompression,
+			Transform:          applyTimeout,
+		})
+		return rebuilt, nil
 	}
 	if strings.TrimSpace(opts.ProxyURL) != "" {
 		u, err := source.ParseProxyURL("", opts.ProxyURL)
 		if err != nil {
 			return nil, err
 		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := cloneDefaultHTTPTransport()
 		tr.Proxy = http.ProxyURL(u)
+		if disableCompression {
+			tr.DisableCompression = true
+		}
 		applyStartupHeaderTimeout(tr, opts.Timeout)
 		return &http.Client{Transport: tr, Timeout: 0}, nil
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr := cloneDefaultHTTPTransport()
 	if opts.DisableSystemProxy {
 		tr.Proxy = nil
 	} else {
 		tr.Proxy = source.SystemProxyDynamic
 	}
+	if disableCompression {
+		tr.DisableCompression = true
+	}
 	applyStartupHeaderTimeout(tr, opts.Timeout)
 	return &http.Client{Transport: tr, Timeout: 0}, nil
+}
+
+// cloneDefaultHTTPTransport returns a clone of http.DefaultTransport. The
+// variable is replaceable at runtime, so a custom RoundTripper installed there
+// must never make stream startup panic by failing an unchecked *http.Transport
+// assertion; a fresh transport with net/http's default connection settings is
+// used instead.
+func cloneDefaultHTTPTransport() *http.Transport {
+	if tr, ok := http.DefaultTransport.(*http.Transport); ok && tr != nil {
+		// CloneHTTPTransport keeps protocol handlers a caller registered on
+		// http.DefaultTransport instead of silently dropping them.
+		return source.CloneHTTPTransport(tr)
+	}
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 }
 
 // baseHTTPTransport returns the *http.Transport behind rt, following Unwrap()
@@ -1824,12 +2025,56 @@ func baseHTTPTransport(rt http.RoundTripper) *http.Transport {
 	return nil
 }
 
+// hasDNSRootDot reports whether rawHost carries a DNS root dot either directly
+// or after IDNA ASCII mapping (such as U+3002, U+FF0E, or U+FF61), matching
+// how net/http normalizes hostnames before dialing.
+func hasDNSRootDot(rawHost string) bool {
+	rawHost = strings.TrimSpace(rawHost)
+	if rawHost == "" {
+		return false
+	}
+	if strings.HasSuffix(rawHost, ".") {
+		return true
+	}
+	ascii, err := idna.Lookup.ToASCII(rawHost)
+	return err == nil && strings.HasSuffix(ascii, ".")
+}
+
 func canonicalOrigin(rawURL string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	if isLocalRelayInput(rawURL) {
 		return ""
 	}
-	return source.CanonicalOrigin(rawURL)
+	origin := source.CanonicalOrigin(rawURL)
+	if origin == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return origin
+	}
+	rawHost := strings.TrimSpace(u.Hostname())
+	if hasDNSRootDot(rawHost) {
+		// Preserve DNS root trailing dot so search-relative "cam.example"
+		// and DNS-rooted "cam.example." (or IDNA equivalents like "cam.example。")
+		// stay distinct across redirects, HLS variant probes, playback, and cookies.
+		if parsed, err := url.Parse(origin); err == nil && parsed != nil {
+			host := parsed.Hostname()
+			if host != "" && !strings.HasSuffix(host, ".") {
+				// A DNS-rooted numeric name ("127.0.0.1.") is still a hostname,
+				// not an address: its root dot is part of the name and must
+				// survive even though the undotted spelling parses as an IPv4
+				// literal. source.CanonicalOrigin strips the dot before this
+				// point, so no IP check may suppress restoring it.
+				host += "."
+				if port := parsed.Port(); port != "" {
+					return parsed.Scheme + "://" + net.JoinHostPort(host, port)
+				}
+				return parsed.Scheme + "://" + host
+			}
+		}
+	}
+	return origin
 }
 
 // canonicalRedirectOrigin returns a normalized "scheme://host:port" origin for
@@ -1859,17 +2104,21 @@ func canonicalRedirectOrigin(rawURL string) string {
 		return ""
 	}
 	rawHost := strings.TrimSpace(u.Hostname())
-	hasTrailingDot := strings.HasSuffix(rawHost, ".")
+	hasTrailingDot := hasDNSRootDot(rawHost)
 	host := source.NormalizeMediaHost(rawHost)
 	if host == "" {
 		return ""
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.Unmap().String()
-	} else if hasTrailingDot {
+	if hasTrailingDot {
 		// Preserve DNS root trailing dot so search-relative "cam.example" and
-		// DNS-rooted "cam.example." are never treated as the same origin.
-		host += "."
+		// DNS-rooted "cam.example." are never treated as the same origin. The
+		// root dot wins over IP normalization: NormalizeMediaHost strips it, and
+		// "127.0.0.1." is a DNS name, not the IPv4 literal "127.0.0.1".
+		if !strings.HasSuffix(host, ".") {
+			host += "."
+		}
+	} else if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
 	}
 	port := u.Port()
 	if port != "" {
@@ -1934,7 +2183,10 @@ func scopeRTSPRedirect(origURL, redir string, opts StreamOptions) relayRedirectS
 	// An origin either side cannot canonicalize can never be proven equal, so
 	// it is treated as cross-origin and loses its scoped credentials.
 	if origOrigin == "" || redirOrigin == "" || origOrigin != redirOrigin {
-		scope.Headers = stripOriginScopedHeaders(opts.Headers)
+		// StripCredentialHeaders removes the Connection header, so capture the
+		// origin's nomination first; otherwise a nominated cross-origin-safe
+		// field (Accept, User-Agent, ...) would survive the strip.
+		scope.Headers = stripNominatedHeaders(stripOriginScopedHeaders(opts.Headers), opts.connectionNominated())
 		scope.Referer = ""
 		target.User = nil
 	} else if target.User == nil && orig != nil && orig.User != nil {
@@ -2025,6 +2277,21 @@ func isPartialHLSPrefix(sniffed []byte) bool {
 	return len(rest) <= len(playlistMagic) && bytes.HasPrefix([]byte(playlistMagic), rest)
 }
 
+// nominatedHas reports whether name is in the Connection nomination set.
+// Names are normally stored lower-cased by connectionNominatedHeaders, but
+// callers and tests may supply a hand-built set, so match case-insensitively.
+func nominatedHas(nominated map[string]struct{}, name string) bool {
+	if _, ok := nominated[name]; ok {
+		return true
+	}
+	for candidate := range nominated {
+		if strings.EqualFold(candidate, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // wrapSameOriginClient clones base with a CheckRedirect policy that strips Authorization,
 // Proxy-Authorization, Cookie, and Referer headers whenever a redirect crosses scheme, host, or port.
 func wrapSameOriginClient(base *http.Client) *http.Client {
@@ -2032,26 +2299,101 @@ func wrapSameOriginClient(base *http.Client) *http.Client {
 }
 
 func wrapSameOriginClientWithJar(base *http.Client, jar *originScopedCookieJar, requestURL string) *http.Client {
+	return wrapSameOriginClientWithJarNominated(base, jar, requestURL, nil)
+}
+
+// wrapSameOriginClientWithJarNominated is wrapSameOriginClientWithJar with the
+// origin's Connection nomination. Callers that captured the nomination before
+// a credential strip removed the Connection header (the HLS preselection
+// request builder) must pass it here: Go re-adds Referer itself on every hop,
+// and a deleted User-Agent key makes the transport fall back to its own agent.
+func wrapSameOriginClientWithJarNominated(base *http.Client, jar *originScopedCookieJar, requestURL string, nominated map[string]struct{}) *http.Client {
 	// An unknown request URL says nothing about whether the stream is public, and
 	// only a stream known to be public has its redirects restricted.
 	allowRestricted := true
 	if host := relayURLHostname(requestURL); host != "" {
 		allowRestricted = isRelayRestrictedHost(host)
 	}
-	return wrapRelayScopedClient(base, jar, requestURL, allowRestricted)
+	return wrapRelayScopedClientNominated(base, jar, requestURL, allowRestricted, nominated)
 }
 
 // wrapRelayScopedClient strips cross-origin credentials and limits redirects
 // from public streams to public destinations.
 func wrapRelayScopedClient(base *http.Client, jar *originScopedCookieJar, requestURL string, allowRestrictedTargets bool) *http.Client {
+	return wrapRelayScopedClientNominated(base, jar, requestURL, allowRestrictedTargets, nil)
+}
+
+// disableCompressionRoundTripper returns rt with every reachable
+// *http.Transport cloned with DisableCompression set, rebuilding the relay's
+// dial-guard wrapper instead of flattening it so its public-dial policy and
+// proxy selection survive. It reports false when no transport had to change
+// (or an opaque wrapper hides the connection setup). net/http's transport
+// injects "Accept-Encoding: gzip" on any GET without a Range, regardless of
+// which headers the caller set, so this is the only way to keep a
+// Connection-nominated Accept-Encoding off the wire.
+func disableCompressionRoundTripper(rt http.RoundTripper) (http.RoundTripper, bool) {
+	switch layer := rt.(type) {
+	case *http.Transport:
+		if clone, changed := source.DisableTransportCompression(layer); changed {
+			return clone, true
+		}
+		return rt, false
+	case *relayDialTransport:
+		if layer == nil || layer.direct == nil {
+			return rt, false
+		}
+		direct, directChanged := disableCompressionRoundTripper(layer.direct)
+		proxied, proxiedChanged := disableCompressionRoundTripper(layer.proxied)
+		if !directChanged && !proxiedChanged {
+			return rt, false
+		}
+		clone := *layer
+		clone.direct = direct.(*http.Transport)
+		if layer.proxied != nil {
+			clone.proxied = proxied.(*http.Transport)
+		} else {
+			clone.proxied = nil
+		}
+		return &clone, true
+	default:
+		return rt, false
+	}
+}
+
+// wrapRelayScopedClientNominated is wrapRelayScopedClient with the origin's
+// Connection nomination. The nomination is applied on every redirect hop:
+// Go's client copies the previous request headers and re-adds Referer itself,
+// so without this a nominated field (Referer included) reappears on the
+// redirected upstream request even though the initial template dropped it.
+func wrapRelayScopedClientNominated(base *http.Client, jar *originScopedCookieJar, requestURL string, allowRestrictedTargets bool, nominated map[string]struct{}) *http.Client {
 	if base == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := cloneDefaultHTTPTransport()
 		base = &http.Client{Transport: tr, Timeout: 0}
 	}
 	cp := *base
+	// A nominated Accept-Encoding never reaches the origin. Deleting the header
+	// is not enough: the transport would inject its own gzip on the wire, and an
+	// empty header value still counts as unset. Cloning the transport with
+	// DisableCompression is the only reliable suppression; the clone owns its
+	// idle connections, which close on its IdleConnTimeout like any transport's.
+	if nominatedHas(nominated, "accept-encoding") {
+		if disabled, changed := disableCompressionRoundTripper(cp.Transport); changed {
+			cp.Transport = disabled
+		} else if disabledClient, changed := source.WithDisabledCompression(&cp); changed {
+			cp.Transport = disabledClient.Transport
+		}
+	}
 	origCheck := base.CheckRedirect
+	// A nominated Cookie is hop-by-hop. Deleting the Cookie header inside
+	// CheckRedirect is not enough: net/http adds jar cookies in Client.send
+	// after CheckRedirect returns, so a Set-Cookie from the previous response
+	// would be replayed on the next hop. Detaching the jar keeps it from both
+	// storing and resending cookies for this redirect chain.
+	nominatedCookie := nominatedHas(nominated, "cookie")
 	var hopJar *hopScopedCookieJar
-	if jar != nil {
+	if nominatedCookie {
+		cp.Jar = nil
+	} else if jar != nil {
 		hopJar = &hopScopedCookieJar{base: jar, startOrigin: canonicalOrigin(requestURL)}
 		cp.Jar = hopJar
 	}
@@ -2072,11 +2414,11 @@ func wrapRelayScopedClient(base *http.Client, jar *originScopedCookieJar, reques
 			return redirectErr
 		}
 		if len(via) > 0 {
-			startOrigin := canonicalOrigin(via[0].URL.String())
-			same := startOrigin != "" && canonicalOrigin(req.URL.String()) == startOrigin
+			startOrigin := canonicalRedirectOrigin(via[0].URL.String())
+			same := startOrigin != "" && canonicalRedirectOrigin(req.URL.String()) == startOrigin
 			if same {
 				for _, prev := range via[1:] {
-					if canonicalOrigin(prev.URL.String()) != startOrigin {
+					if canonicalRedirectOrigin(prev.URL.String()) != startOrigin {
 						same = false
 						break
 					}
@@ -2094,7 +2436,42 @@ func wrapRelayScopedClient(base *http.Client, jar *originScopedCookieJar, reques
 				if req.URL != nil {
 					req.URL.User = nil
 				}
+				// Go carries a custom Host override across a non-absolute
+				// redirect (a relative path, and also a scheme-relative
+				// "//host/path" Location), so a cross-origin hop would send the
+				// previous origin's virtual host to the new destination. Clear
+				// it unconditionally; the transport then uses the destination's
+				// own host.
+				req.Host = ""
+				for k := range req.Header {
+					if strings.EqualFold(k, "host") {
+						delete(req.Header, k)
+					}
+				}
 			}
+		}
+		// A Connection header declares these fields hop-by-hop for the origin's
+		// connection, so no redirect hop may carry them either. Scan map keys
+		// directly so noncanonical keys inserted by a caller's CheckRedirect
+		// cannot survive Header.Del.
+		for k := range req.Header {
+			if nominatedHas(nominated, k) {
+				delete(req.Header, k)
+			}
+		}
+		if nominatedHas(nominated, "user-agent") {
+			// Deleting the key would make net/http fall back to its own
+			// "Go-http-client/1.1" on this hop. An empty value keeps the key
+			// present, so a nominated User-Agent stays absent across redirects.
+			req.Header["User-Agent"] = []string{""}
+		}
+		if nominatedHas(nominated, "host") {
+			req.Host = ""
+		}
+		if nominatedHas(nominated, "authorization") && req.URL != nil {
+			// Prevent net/http from regenerating Basic Authorization from
+			// URL userinfo on a same-origin hop when Authorization is nominated.
+			req.URL.User = nil
 		}
 		return nil
 	}
@@ -2115,7 +2492,13 @@ func isLikelyFiniteMedia(rawURL string) bool {
 }
 
 func (opts StreamOptions) finiteHLS() bool {
-	return !isOpenFlussonicHLS(opts.URL) && (opts.IsFinite || (!opts.probedLiveMP4 && isLikelyFiniteMedia(opts.URL)))
+	// A probed playlist outranks the file-name heuristic: a shift endpoint
+	// spelled with a media extension (`/live/ch1.mp4?utc=...`) can serve a
+	// live HLS playlist, and treating it as finite would keep every segment
+	// (-hls_list_size 0, no delete_segments) while the origin keeps appending.
+	// Only a probe that saw a plain finite file may fall back to the name.
+	return !isOpenFlussonicHLS(opts.URL) &&
+		(opts.IsFinite || (!opts.probedLiveMP4 && !opts.probedPlaylist && isLikelyFiniteMedia(opts.URL)))
 }
 
 const maxFinitePlaylistProbeBytes = 2 << 20
@@ -2187,6 +2570,7 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 	// A probe of a public stream must not follow a redirect to an internal
 	// destination, even though the variant URL itself came from a playlist.
 	allowRestricted := isRelayRestrictedHost(relayURLHostname(opts.URL))
+	nominated := opts.connectionNominated()
 	requestWithCtx := func(reqCtx context.Context, method, target string, ranged bool) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(reqCtx, method, target, nil)
 		if err != nil {
@@ -2196,29 +2580,29 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 			return nil, errRelayRestrictedTarget
 		}
 		source.ForwardHLSDeliveryDirectives(req.URL, nil)
-		source.ApplyHeaders(req, opts.Headers, opts.UserAgent)
-		if ref := strings.TrimSpace(opts.Referer); ref != "" {
-			req.Header.Set("Referer", ref)
-		}
-		if ua := strings.TrimSpace(opts.UserAgent); ua != "" {
-			req.Header.Set("User-Agent", ua)
-		}
+		applyRelayProbeHeaders(req, opts, nominated)
 		if canonicalOrigin(target) != origin {
 			req.Host = req.URL.Host
+			req.URL.User = nil
 			for k := range req.Header {
 				if isCredentialHeader(k) {
-					req.Header.Del(k)
+					delete(req.Header, k)
 				}
 			}
 		}
 		req.Header.Del("Range")
 		if ranged {
-			req.Header.Set("Range", "bytes=0-511")
-		} else if method == http.MethodGet && req.Header.Get("Accept-Encoding") == "" {
+			// A Connection nomination makes Range hop-by-hop: the probe must not
+			// restore a field the origin declared unusable on this connection.
+			if !nominatedHas(nominated, "range") {
+				req.Header.Set("Range", "bytes=0-511")
+			}
+		} else if method == http.MethodGet && req.Header.Get("Accept-Encoding") == "" &&
+			!nominatedHas(nominated, "accept-encoding") {
 			// Decode explicitly so the wire length is still visible to the probe.
 			req.Header.Set("Accept-Encoding", "gzip")
 		}
-		return wrapRelayScopedClient(client, jar, target, allowRestricted).Do(req)
+		return wrapRelayScopedClientNominated(client, jar, target, allowRestricted, nominated).Do(req)
 	}
 	request := func(method, target string, ranged bool) (*http.Response, error) {
 		return requestWithCtx(ctx, method, target, ranged)
@@ -2474,6 +2858,93 @@ func probeHTTPMedia(ctx context.Context, opts StreamOptions) httpMediaProbe {
 		probe.hevcHint = (probe.hevcHint || hasHEVCResponseHint(variantResp)) && !playlistHasMap(playlist)
 	}
 	return probe
+}
+
+// probeEntryPlaylistPrefix performs a bounded GET of an HTTP input's leading
+// bytes and reports whether the origin confirmed an HLS playlist. It never
+// inspects container structure or byte-range support, so an ordinary MP4 keeps
+// the native proxy fast path when HLSPreselect is enabled: a full media probe
+// would escalate a tail-moov MP4 served without Range support to the FFmpeg
+// cache/transmux path even though nothing about it is HLS.
+//
+// The result is true only for a successful HTTP response whose body prefix
+// begins with #EXTM3U. A network error, a non-2xx status, or a body that is
+// not a playlist — even when the response advertises an HLS MIME type or the
+// request was redirected to a .m3u8 suffix — reports false, and the caller
+// keeps the proxy fast path instead of running the full media probe.
+func probeEntryPlaylistPrefix(ctx context.Context, opts StreamOptions) bool {
+	client, err := buildStreamHTTPClient(opts)
+	if err != nil {
+		return false
+	}
+	defer client.CloseIdleConnections()
+	probeBudget := 5 * time.Second
+	if opts.Timeout > 0 && opts.Timeout < probeBudget {
+		probeBudget = opts.Timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeBudget)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.URL, nil)
+	if err != nil {
+		return false
+	}
+	allowRestricted := isRelayRestrictedHost(relayURLHostname(opts.URL))
+	if !relayHostAllowed(req.URL.Hostname(), allowRestricted) {
+		return false
+	}
+	nominated := opts.connectionNominated()
+	source.ForwardHLSDeliveryDirectives(req.URL, nil)
+	applyRelayProbeHeaders(req, opts, nominated)
+	req.Header.Del("Range")
+	jar := newOriginScopedCookieJar()
+	resp, err := wrapRelayScopedClientNominated(client, jar, opts.URL, allowRestricted, nominated).Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	// The prefix sniff sends an unranged GET, so a 206 Partial Content or any
+	// Content-Range header on a 200 response means the body is not proven to
+	// be a complete playlist.
+	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Range")) > 0 {
+		return false
+	}
+	if err := netx.DecodeGzipResponse(resp); err != nil {
+		return false
+	}
+	var prefix [512]byte
+	n := 0
+	reachedEOF := false
+	for n < len(prefix) {
+		m, readErr := resp.Body.Read(prefix[n:])
+		n += m
+		if readErr != nil {
+			// Only a clean end of body proves the prefix is everything the
+			// origin meant to send. io.ErrUnexpectedEOF (net/http detected a
+			// short Content-Length, or an interrupted chunked body), a reset,
+			// and a timeout all mean the response was truncated: the bytes seen
+			// so far cannot confirm an HLS entry, and treating them as one
+			// would escalate an ordinary MP4 to the full media probe.
+			if readErr != io.EOF {
+				return false
+			}
+			reachedEOF = true
+			break
+		}
+	}
+	if probePlaylist(prefix[:n]) == nil {
+		return false
+	}
+	if !reachedEOF {
+		// Confirm the rest of the playlist arrives cleanly up to EOF (bounded
+		// by the same 8 MiB playlist cap) so a response truncated after the
+		// first 512 bytes cannot trigger full media probe escalation.
+		const maxEntryPlaylistProbeBytes = 8 << 20
+		remainingLimit := int64(maxEntryPlaylistProbeBytes-n) + 1
+		if _, copyErr := io.CopyN(io.Discard, resp.Body, remainingLimit); copyErr != io.EOF {
+			return false
+		}
+	}
+	return true
 }
 
 func probePreselectionHeadersCompatible(opts StreamOptions) bool {
@@ -2746,15 +3217,19 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	var skippedReason string
 	var jar *originScopedCookieJar
 
-	if opts.HLSPreselect && isHTTPRelayInput(targetURL) && (localExt == ".m3u8" || !isLikelyFiniteMedia(targetURL)) {
+	// Capture the origin's hop-by-hop nomination once, before any credential
+	// strip drops the Connection header that carries it.
+	nominated := opts.connectionNominated()
+
+	if opts.HLSPreselect && isHTTPRelayInput(targetURL) && (localExt == ".m3u8" || opts.probedPlaylist || !isLikelyFiniteMedia(targetURL)) {
 		var res *HLSResolution
 		if preselection != nil {
 			res, jar = preselection.resolution, preselection.jar
 		} else {
 			jar = newOriginScopedCookieJar()
 			pCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
-			res, _ = ResolveHLSPreselect(pCtx, wrapRelayScopedClient(client, jar, targetURL,
-				allowRestricted), targetURL, opts.PreferredDPI, hdrs, ua)
+			res, _ = resolveHLSPreselectNominated(pCtx, wrapRelayScopedClientNominated(client, jar, targetURL,
+				allowRestricted, nominated), targetURL, opts.PreferredDPI, hdrs, ua, nominated)
 			cancel()
 		}
 		if res != nil {
@@ -2774,28 +3249,31 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 
 	id := newSessionID()
 	sessCtx, sessCancel := context.WithCancel(context.Background())
-	originHeaders := relayHeaderTemplate(hdrs, ua)
+	originHeaders := relayHeaderTemplateNominated(hdrs, ua, nominated)
 	crossHeaders := originHeaders
 	if safeHeaders := source.StripCredentialHeaders(hdrs); len(safeHeaders) != len(hdrs) {
-		crossHeaders = relayHeaderTemplate(safeHeaders, ua)
+		// The filtered map no longer carries the Connection field, so keep
+		// honoring the origin's nomination on the cross-origin hop too.
+		crossHeaders = relayHeaderTemplateNominated(safeHeaders, ua, nominated)
 	}
 	sess := &Session{
-		ID:              id,
-		OriginalURL:     targetURL,
-		RelayMode:       "hls-proxy",
-		SkippedReason:   skippedReason,
-		client:          client,
-		blockingClient:  blockingClient,
-		bodyReadTimeout: opts.Timeout,
-		originHeaders:   originHeaders,
-		crossHeaders:    crossHeaders,
-		jar:             jar,
-		miniMasterBody:  miniBody,
-		entryIsPlaylist: opts.probedPlaylist,
-		origOrigin:      origOrigin,
-		initialURL:      opts.URL,
-		sessCtx:         sessCtx,
-		cancel:          sessCancel,
+		ID:               id,
+		OriginalURL:      targetURL,
+		RelayMode:        "hls-proxy",
+		SkippedReason:    skippedReason,
+		client:           client,
+		blockingClient:   blockingClient,
+		bodyReadTimeout:  opts.Timeout,
+		originHeaders:    originHeaders,
+		crossHeaders:     crossHeaders,
+		jar:              jar,
+		miniMasterBody:   miniBody,
+		entryIsPlaylist:  opts.probedPlaylist,
+		origOrigin:       origOrigin,
+		initialURL:       opts.URL,
+		nominatedHeaders: nominated,
+		sessCtx:          sessCtx,
+		cancel:           sessCancel,
 	}
 	ext := localExt
 	if ext == "" {
@@ -2827,10 +3305,137 @@ type relayRequestHeaders struct {
 	host   string
 }
 
+// applyRelayRequestHeaders applies validated origin headers to one upstream
+// request and then removes every field a Connection header nominated as
+// hop-by-hop (RFC 9110 §7.6.1). Without the second step a playlist could
+// smuggle a hop-by-hop field (Referer included) into the Go relay's request
+// even though FFmpeg's header block drops it. A nominated Host is cleared
+// from req.Host as well, because source.ApplyHeaders stores that field outside
+// req.Header.
+func applyRelayRequestHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
+	applyRelayRequestHeadersNominated(req, headers, fallbackUA, connectionNominatedHeaders(headers))
+}
+
+// applyRelayRequestHeadersNominated is applyRelayRequestHeaders with the
+// nomination set supplied by the caller, for header maps whose Connection
+// field was stripped before the request was built.
+func applyRelayRequestHeadersNominated(req *http.Request, headers map[string]string, fallbackUA string, nominated map[string]struct{}) {
+	source.ApplyHeaders(req, headers, fallbackUA)
+	for name := range nominated {
+		req.Header.Del(name)
+	}
+	if nominatedHas(nominated, "user-agent") {
+		// Deleting the key makes net/http send its own "Go-http-client/1.1".
+		// An empty value keeps the key present, so the nominated field stays
+		// absent on the wire instead of being replaced by the transport agent.
+		req.Header["User-Agent"] = []string{""}
+	}
+	if nominatedHas(nominated, "host") {
+		req.Host = ""
+	}
+	if nominatedHas(nominated, "authorization") && req.URL != nil {
+		req.URL.User = nil
+	}
+}
+
+// applyRelayProbeHeaders applies the effective origin headers to one probe
+// request: the configured header map plus the dedicated Referer/User-Agent
+// overrides, with the origin's Connection nomination honored for every field
+// (Host included). The entry-prefix sniff and the full media probe share this
+// helper so the two requests can never disagree about the headers they send;
+// an origin that only serves HLS to the configured Referer is detected by the
+// prefix sniff exactly as by the full probe.
+func applyRelayProbeHeaders(req *http.Request, opts StreamOptions, nominated map[string]struct{}) {
+	applyRelayRequestHeadersNominated(req, opts.Headers, opts.UserAgent, nominated)
+	if ref := strings.TrimSpace(opts.Referer); ref != "" {
+		if !nominatedHas(nominated, "referer") {
+			req.Header.Set("Referer", ref)
+		}
+	}
+	if ua := strings.TrimSpace(opts.UserAgent); ua != "" {
+		if !nominatedHas(nominated, "user-agent") {
+			req.Header.Set("User-Agent", ua)
+		}
+	}
+}
+
+// ApplyRelayHeaders applies validated origin headers to req and removes every
+// field the header map's Connection header nominated as hop-by-hop. Exported
+// so the app's native HLS probe follows the same policy as the relay and the
+// FFmpeg header block.
+func ApplyRelayHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
+	applyRelayRequestHeaders(req, headers, fallbackUA)
+}
+
+// NominatedHeaders returns the hop-by-hop field names a Connection header in
+// headers nominates, lower-cased. Exported so a caller that filters the header
+// map before applying it (the native HLS probe's cross-origin variant leg)
+// can keep honoring the origin's nomination after Connection itself is gone.
+func NominatedHeaders(headers map[string]string) map[string]struct{} {
+	return connectionNominatedHeaders(headers)
+}
+
+// ApplyRelayHeadersNominated is ApplyRelayHeaders with the nomination set
+// supplied by the caller, for header maps whose Connection field was stripped
+// before the request was built.
+func ApplyRelayHeadersNominated(req *http.Request, headers map[string]string, fallbackUA string, nominated map[string]struct{}) {
+	applyRelayRequestHeadersNominated(req, headers, fallbackUA, nominated)
+}
+
+// FilterNominatedHeaders returns headers without the fields a Connection
+// header nominated as hop-by-hop. Use it before stripping origin-scoped
+// headers: the credential strip removes Connection itself, and the nomination
+// would otherwise be lost on the filtered request.
+func FilterNominatedHeaders(headers map[string]string) map[string]string {
+	return stripNominatedHeaders(headers, connectionNominatedHeaders(headers))
+}
+
+// stripNominatedHeaders removes every field name in nominated from a copy of
+// headers. Names are matched after the same trimming and validation
+// ApplyHeaders uses, so a whitespace spelling cannot dodge a nomination.
+func stripNominatedHeaders(headers map[string]string, nominated map[string]struct{}) map[string]string {
+	if len(headers) == 0 || len(nominated) == 0 {
+		return headers
+	}
+	var out map[string]string
+	for k, v := range headers {
+		if name, ok := sanitizeHeaderName(k); ok {
+			if _, hopByHop := nominated[strings.ToLower(name)]; hopByHop {
+				continue
+			}
+		}
+		if out == nil {
+			out = make(map[string]string, len(headers))
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func relayHeaderTemplate(headers map[string]string, ua string) *relayRequestHeaders {
+	return relayHeaderTemplateNominated(headers, ua, connectionNominatedHeaders(headers))
+}
+
+// relayHeaderTemplateNominated is relayHeaderTemplate with the nomination set
+// supplied by the caller. Cross-origin templates filter the header map (so the
+// Connection field itself is gone) but must still honor the origin's
+// nomination, hence the separate set.
+func relayHeaderTemplateNominated(headers map[string]string, ua string, nominated map[string]struct{}) *relayRequestHeaders {
 	req := http.Request{Header: make(http.Header)}
 	source.ApplyHeaders(&req, headers, ua)
-	return &relayRequestHeaders{header: req.Header, host: req.Host}
+	for name := range nominated {
+		req.Header.Del(name)
+	}
+	if nominatedHas(nominated, "user-agent") {
+		// A deleted key makes net/http inject its own agent on every proxied
+		// request; the empty value keeps the field present but unsent.
+		req.Header["User-Agent"] = []string{""}
+	}
+	host := req.Host
+	if nominatedHas(nominated, "host") {
+		host = ""
+	}
+	return &relayRequestHeaders{header: req.Header, host: host}
 }
 
 func (r *RelayServer) registerSession(ctx context.Context, startEpoch uint64, sess *Session) error {
@@ -2849,6 +3454,28 @@ func (r *RelayServer) registerSession(ctx context.Context, startEpoch uint64, se
 
 func (r *RelayServer) startFFmpegHLSSession(ctx context.Context, baseAddr string, startEpoch uint64, opts StreamOptions) (*Session, error) {
 	return r.startFFmpegHLSSessionWithProbe(ctx, baseAddr, startEpoch, opts, nil)
+}
+
+// fusionAudioOptions derives the fusion audio input's options from the primary
+// ones. A cross-origin audio URL drops the primary's origin-scoped credential
+// headers, but the primary's Connection nomination is captured first and the
+// nominated fields are removed with it: StripCredentialHeaders deletes the
+// Connection header itself, so recomputing the nomination from its output
+// would let a nominated field (for example Accept) reappear on the audio hop.
+// The capture must come from connectionNominated(), not from opts.Headers: an
+// RTSP redirect adopts a header map whose Connection field was already
+// stripped, and only opts.nominatedHeaders still remembers what it declared.
+func fusionAudioOptions(opts StreamOptions) StreamOptions {
+	audioOpts := opts
+	audioOpts.URL = opts.FusionAudioURL
+	audioOpts.HLSPreselect = false
+	// Both the probe and relay treat this URL as the origin of their headers.
+	if canonicalOrigin(audioOpts.URL) != canonicalOrigin(opts.URL) {
+		audioOpts.nominatedHeaders = opts.connectionNominated()
+		audioOpts.Headers = stripNominatedHeaders(source.StripCredentialHeaders(opts.Headers), audioOpts.nominatedHeaders)
+		audioOpts.Referer = ""
+	}
+	return audioOpts
 }
 
 func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAddr string, startEpoch uint64, opts StreamOptions, media *httpMediaProbe) (*Session, error) {
@@ -2951,14 +3578,7 @@ func (r *RelayServer) startFFmpegHLSSessionWithProbe(ctx context.Context, baseAd
 	}
 	// HTTP Fusion audio always uses its own proxy, including restricted hosts.
 	if isHTTPRelayInput(opts.FusionAudioURL) {
-		audioOpts := opts
-		audioOpts.URL = opts.FusionAudioURL
-		audioOpts.HLSPreselect = false
-		// Both the probe and relay treat this URL as the origin of their headers.
-		if canonicalOrigin(audioOpts.URL) != canonicalOrigin(opts.URL) {
-			audioOpts.Headers = source.StripCredentialHeaders(opts.Headers)
-			audioOpts.Referer = ""
-		}
+		audioOpts := fusionAudioOptions(opts)
 		audioProbe := probeHTTPMedia(ctx, audioOpts)
 		if audioProbe.flvAudioCodec == "aac" {
 			opts.CopyAudioAAC = true
@@ -3746,23 +4366,32 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if headers.host != "" {
 			upReq.Host = headers.host
 		}
+		if nominatedHas(sess.nominatedHeaders, "authorization") && upReq.URL != nil {
+			upReq.URL.User = nil
+		}
 		if withoutRange {
 			upReq.Header.Del("Range")
 			upReq.Header.Del("If-Range")
-		} else if rng != "" {
+		} else if rng != "" && !nominatedHas(sess.nominatedHeaders, "range") {
+			// A Connection nomination makes Range hop-by-hop, so a downstream
+			// seek's range is not forwarded. If-Range is meaningless without the
+			// Range it validates and is skipped with it, and never sent when the
+			// origin nominated If-Range itself.
 			upReq.Header.Set("Range", rng)
-			if validator := req.Header.Get("If-Range"); validator != "" {
+			if validator := req.Header.Get("If-Range"); validator != "" && !nominatedHas(sess.nominatedHeaders, "if-range") {
 				upReq.Header.Set("If-Range", validator)
 			}
 		}
-		reqClient := wrapRelayScopedClient(client, sess.jar, upstreamURL, allowRestricted)
+		reqClient := wrapRelayScopedClientNominated(client, sess.jar, upstreamURL, allowRestricted, sess.nominatedHeaders)
 		transport := reqClient.Transport
 		if transport == nil {
 			transport = http.DefaultTransport
 		}
 		// Request gzip explicitly on full GETs so the timeout can wrap the wire
-		// body before decompression starts.
-		if !headOnly && upReq.Header.Get("Range") == "" && upReq.Header.Get("Accept-Encoding") == "" {
+		// body before decompression starts. A nominated Accept-Encoding stays off
+		// the wire: net/http's transport would otherwise inject its own gzip.
+		if !headOnly && upReq.Header.Get("Range") == "" && upReq.Header.Get("Accept-Encoding") == "" &&
+			!nominatedHas(sess.nominatedHeaders, "accept-encoding") {
 			if tr := baseHTTPTransport(transport); tr != nil && !tr.DisableCompression {
 				upReq.Header.Set("Accept-Encoding", "gzip")
 			}
@@ -4591,16 +5220,7 @@ func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHT
 		args = append(args, "-rtsp_transport", "tcp")
 	}
 	if isHTTP && !useProxyUpstream {
-		ua := sanitizedUserAgent(opts.UserAgent)
-		if ua == "" {
-			ua = source.DefaultUserAgent()
-		}
-		args = append(args, "-user_agent", ua)
-		var hdrBuf strings.Builder
-		writeFFmpegHeaderBlock(&hdrBuf, "", opts.Headers, false)
-		if hdrBuf.Len() > 0 {
-			args = append(args, "-headers", hdrBuf.String())
-		}
+		args = appendHTTPInputHeaders(args, opts, "", false)
 	}
 	args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(probeURL, false), "-i", probeURL)
 

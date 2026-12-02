@@ -155,7 +155,15 @@ func needsNativeProxyRelayForOS(goos, rawURL, proxyURL string, disableSystemProx
 	if !isHTTPRelayInput(rawURL) {
 		return false
 	}
-	u, _ := url.Parse(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		// An HTTP(S) URL that Go's parser rejects (for example a bad escape
+		// beside URL userinfo) cannot be inspected for credentials, so it must
+		// not go straight to a native engine. Fail closed: the loopback relay's
+		// startup validation rejects the malformed address with a clear error
+		// instead of a native player receiving it raw.
+		return true
+	}
 	if goos == "windows" {
 		if !isLoopbackRelayOutput(u) {
 			return true
@@ -165,7 +173,7 @@ func needsNativeProxyRelayForOS(goos, rawURL, proxyURL string, disableSystemProx
 	} else if strings.TrimSpace(proxyURL) != "" || disableSystemProxy {
 		return true
 	}
-	if u != nil && u.User != nil {
+	if u.User != nil {
 		return true
 	}
 	for name, value := range headers {

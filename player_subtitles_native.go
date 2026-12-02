@@ -427,4 +427,13 @@ func (a *app) applyEmbeddedCueBatch(reqID, subGen uint64, batch []subtitle.Cue) 
 		a.playerExtra().subCuesGen++
 	}
 	a.player.subStatus = fmt.Sprintf(a.trPlayer("已载入内嵌字幕（%d 条）"), len(a.player.subCues))
+	// The Go overlay renders these cues now. A late batch can arrive after a
+	// zero-cue EOF restore already put the engine back on its own track (the
+	// restore decision is made off the UI thread), which would leave both
+	// renderers drawing captions at once; hide the engine track again.
+	if a.cueTranslationEnabled() {
+		if surf := a.activeNativeSurface(); surf != nil && a.anyNativeSubtitleTrackSelected() {
+			applyLiveSubtitleTrack(surf, subtitleTrackOffID)
+		}
+	}
 }

@@ -167,6 +167,48 @@ type playerExtraState struct {
 	nativePausedBeforeBuffering bool
 	nativeFittedReqID           uint64
 	nativeFirstFrameShownReqID  uint64
+
+	// probedSubtitleTracks retains FFprobe's own subtitle list (container
+	// order) for the current load. applyNativeProbeMetrics merges the engine's
+	// (possibly reordered) track list into metrics.SubtitleTracks, but FFmpeg
+	// extraction ordinals index the container's subtitle streams, so the
+	// retained copy is what embeddedSubtitleExtractIndex must resolve against.
+	probedSubtitleTracks []player.TrackItem
+
+	// Embedded-subtitle extraction bookkeeping. Native telemetry and FFprobe
+	// can discover tracks in either order, and either list may be reordered.
+	//
+	// subEmbedGen invalidates callbacks (cue batches, failure restores) from a
+	// superseded extraction: a stop, a track switch, or the restart that a
+	// late FFprobe result triggers. subExtractIdx is the FFmpeg subtitle
+	// ordinal the running extraction reads (-1 when none), so a late probe
+	// that resolves the selected engine track to a different container
+	// ordinal restarts the extractor instead of translating the wrong stream.
+	// subExtractReq remembers that extraction's media request so the restart
+	// reopens the exact same stream, headers, and proxy.
+	subEmbedGen   uint64
+	subExtractIdx int
+	subExtractReq embeddedSubtitleExtractRequest
+	// subEmbedFailureKey/Hit memoize an extraction request that ended with no
+	// cues. The snapshot emitted by the native restore must not restart the
+	// same request, or the restore/emit feedback would loop. The key carries
+	// the FFmpeg subtitle ordinal that failed too: a probe that later resolves
+	// the selected track to a different container ordinal is a different
+	// request and must be allowed to retry. A user action that may retry
+	// (track switch, translation toggle, new load) bumps subGen or loadReqID
+	// and releases the memo.
+	subEmbedFailureKey embeddedSubtitleFailureKey
+	subEmbedFailureHit bool
+	// subEmbedSelectKey/Issued memoize a native selection issued by the
+	// fallback paths. macOS emits a snapshot for every SelectSubtitleTrack, so
+	// re-issuing the same selection from that snapshot would loop; the key
+	// carries the surface, engine, and backend track id so a KSPlayer →
+	// AVPlayer handover (same load and menu index, different engine and id)
+	// still gets its own selection, and mpv — which reports sid=auto as
+	// Selected while sub-visibility is still off — gets the one call that
+	// actually turns captions on.
+	subEmbedSelectKey    embeddedSubtitleSelectionKey
+	subEmbedSelectIssued bool
 	// bitrateTracker smooths the native backend's raw video-bitrate estimate so
 	// the HUD 码率 never jitters at snapshot cadence; displayBitrateBps is the
 	// value both the HUD and the Info drawer read.
@@ -677,13 +719,22 @@ func isBuiltInNetworkStreamURL(raw string) bool {
 	return false
 }
 
+// builtInLocalPlaybackTargetAllowed reports whether the built-in player may
+// open raw as a local file on goos. It wraps the player package's OS-explicit
+// guard so the Windows share/namespace rules are regression-tested on every
+// host instead of only on Windows.
+func builtInLocalPlaybackTargetAllowed(raw, goos string) bool {
+	return player.LocalPlaybackTargetAllowed(raw, goos)
+}
+
 // classifyExternalTarget mirrors internal/player/external.go's prepareExternalTarget
 // classification: any non-empty target that is not an external remote stream URL
 // (including file:// URLs and bare filesystem paths like /etc/passwd, C:\secret.mp4, or -foo)
-// is classified as local.
+// is classified as local. The guard is OS-explicit so POSIX paths such as
+// `/\archive/clip.mp4` are not mistaken for Windows UNC spellings.
 func classifyExternalTarget(rawURL string) (target string, isLocal bool) {
 	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" || player.RemoteShareLocalPath(trimmed) {
+	if trimmed == "" || !player.LocalPlaybackTargetAllowed(trimmed, runtime.GOOS) {
 		return "", false
 	}
 	if isExternalRemoteStreamURL(trimmed) {
@@ -693,7 +744,7 @@ func classifyExternalTarget(rawURL string) (target string, isLocal bool) {
 		// A file:// URL naming a routable share host is not a local file: it
 		// makes the player open a network share, which on Windows leaks the
 		// signed-in user's NTLM hash to whoever answers for the name.
-		if player.RemoteShareLocalPath(localPath) {
+		if !player.LocalPlaybackTargetAllowed(localPath, runtime.GOOS) {
 			return "", false
 		}
 		return localPath, true
@@ -1701,6 +1752,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	a.player.loading = false
 	a.player.loadErr = ""
 	a.player.metrics = nil
+	a.playerExtra().probedSubtitleTracks = nil
 	a.player.videoAttachedAt = time.Time{}
 	a.player.videoStartPos = 0
 	a.player.failoverHandled = false
@@ -2047,12 +2099,18 @@ func (a *app) stopPlayerSubtitles() {
 		a.player.subEmbedCancel()
 		a.player.subEmbedCancel = nil
 	}
+	ex := a.playerExtra()
+	// Bump the extraction generation so cue batches or failure restores still
+	// queued by the stopped extractor are dropped, and release the running
+	// ordinal claim and its remembered request.
+	ex.subEmbedGen++
+	ex.subExtractIdx = -1
+	ex.subExtractReq = embeddedSubtitleExtractRequest{}
 	a.stopLiveASRCapture(true)
 	a.replacePlayerSubtitleCues(nil)
 	a.player.subFromEmbedded = false
 	a.player.lastCueAttempt = subtitle.Cue{}
 	a.player.lastCueTriedAt = time.Time{}
-	ex := a.playerExtra()
 	// A stopped subtitle track takes its translation warning with it; the
 	// pill must not linger over the next track or channel.
 	ex.subTransError = ""
@@ -2341,132 +2399,28 @@ func (a *app) captureActivePlaybackProgress(periodic bool) {
 	}
 }
 
+// fileURLToLocalPath decodes a file:// URL with the player package's shared
+// resolver, so the built-in player, the external launcher and the relay agree
+// on the exact local path — including legacy literal-percent spellings such as
+// `file:///tmp/100%.mp4` — for the host OS.
 func fileURLToLocalPath(rawURL string) (string, bool) {
 	return fileURLToLocalPathForOS(rawURL, runtime.GOOS)
 }
 
-func parseWindowsExtendedFileURLForOS(rest, goos string) (string, bool) {
-	s := rest
-	if len(s) > len("localhost") && strings.EqualFold(s[:len("localhost")], "localhost") &&
-		(s[len("localhost")] == '/' || s[len("localhost")] == '\\') {
-		s = s[len("localhost"):]
-	}
-	var after string
-	switch {
-	case strings.HasPrefix(s, `/\\?\`):
-		after = s[len(`/\\?\`):]
-	case strings.HasPrefix(s, `\\?\`):
-		after = s[len(`\\?\`):]
-	case strings.HasPrefix(s, `/?/`):
-		after = s[len(`/?/`):]
-	case strings.HasPrefix(s, `?/`):
-		after = s[len(`?/`):]
-	case len(s) >= 5 && strings.EqualFold(s[:5], `/%3F/`):
-		after = s[5:]
-	case len(s) >= 4 && strings.EqualFold(s[:4], `%3F/`):
-		after = s[4:]
-	case strings.HasPrefix(s, `/\\`):
-		tail := s[len(`/\\`):]
-		if decoded, err := url.PathUnescape(tail); err == nil {
-			tail = decoded
-		}
-		if tail == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + strings.ReplaceAll(tail, "/", `\`), true
-		}
-		return "//" + strings.ReplaceAll(tail, `\`, "/"), true
-	case strings.HasPrefix(s, `\\`):
-		tail := s[len(`\\`):]
-		if decoded, err := url.PathUnescape(tail); err == nil {
-			tail = decoded
-		}
-		if tail == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + strings.ReplaceAll(tail, "/", `\`), true
-		}
-		return "//" + strings.ReplaceAll(tail, `\`, "/"), true
-	default:
-		return "", false
-	}
-	if len(after) > 4 && strings.EqualFold(after[:3], "UNC") && (after[3] == '/' || after[3] == '\\') {
-		tail := after[4:]
-		if decoded, err := url.PathUnescape(tail); err == nil {
-			tail = decoded
-		}
-		if tail == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + strings.ReplaceAll(tail, "/", `\`), true
-		}
-		return "//" + strings.ReplaceAll(tail, `\`, "/"), true
-	}
-	if isWindowsDrivePath(after) {
-		decoded := after
-		if d, err := url.PathUnescape(after); err == nil {
-			decoded = d
-		}
-		if goos == "windows" {
-			return strings.ReplaceAll(decoded, "/", `\`), true
-		}
-		return strings.ReplaceAll(decoded, `\`, "/"), true
-	}
-	return "", false
-}
-
+// fileURLToLocalPathForOS is fileURLToLocalPath with an explicit target OS.
+// The shared resolver owns file-URL decoding (literal-percent repair included)
+// and the Windows share/namespace rules, so a target classified here opens the
+// same path the relay and the external launcher validated.
 func fileURLToLocalPathForOS(rawURL, goos string) (string, bool) {
 	trimmed := strings.TrimRight(strings.TrimLeft(rawURL, " \t\r\n"), "\r\n")
 	if len(trimmed) < len("file://") || !strings.EqualFold(trimmed[:len("file://")], "file://") {
 		return "", false
 	}
-	rest := trimmed[len("file://"):]
-	if extPath, ok := parseWindowsExtendedFileURLForOS(rest, goos); ok {
-		return extPath, true
-	}
-	parseTarget := trimmed
-	if isWindowsDrivePath(rest) && strings.Contains(rest, `\`) {
-		parseTarget = "file://" + strings.ReplaceAll(rest, `\`, "/")
-	}
-	u, err := url.Parse(parseTarget)
-	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+	path, err := player.ResolveMediaInputForOS(trimmed, goos)
+	if err != nil {
 		return "", false
 	}
-	p := u.Path
-	if isWindowsDrivePath(u.Host) {
-		if p == "" {
-			return "", false
-		}
-		drivePath := u.Host + p
-		if goos == "windows" {
-			return strings.ReplaceAll(drivePath, "/", `\`), true
-		}
-		return drivePath, true
-	}
-	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-		if p == "" {
-			return "", false
-		}
-		if goos == "windows" {
-			return `\\` + u.Host + strings.ReplaceAll(p, "/", `\`), true
-		}
-		return "//" + u.Host + p, true
-	}
-	if p == "" {
-		return "", false
-	}
-	if len(p) >= 3 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
-		if goos == "windows" {
-			return strings.ReplaceAll(p[1:], "/", `\`), true
-		}
-	}
-	if goos == "windows" {
-		return strings.ReplaceAll(p, "/", `\`), true
-	}
-	return p, true
+	return path, true
 }
 
 // nativeDecodeEligible reports whether the playback loader opens localPath with
@@ -2701,8 +2655,22 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	}
 	playTarget := rawURL
 	if isFile {
+		// The built-in backend is a player too: handing it a Windows SMB share
+		// or an NT object-manager path leaks the signed-in user's NTLM hash
+		// exactly like the external launcher. Validate the raw spelling and the
+		// decoded path before either the native engine or video.Open sees it;
+		// fileURLToLocalPath uses the player package's shared resolver, so the
+		// decoded path is exactly the one the guard validated.
+		if !builtInLocalPlaybackTargetAllowed(rawURL, runtime.GOOS) {
+			refuseLocalOrigin()
+			return ""
+		}
 		if path, ok := fileURLToLocalPath(rawURL); ok {
 			playTarget = path
+		}
+		if !builtInLocalPlaybackTargetAllowed(playTarget, runtime.GOOS) {
+			refuseLocalOrigin()
+			return ""
 		}
 	}
 
@@ -2721,8 +2689,16 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			if (cfg == nil && !routeIsLocal) || !a.allowsLocalFileOrigin(a.player.configID, cfg, activeCh, target, false, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) {
 				return "", false, false
 			}
+			// A local fusion member is an input FFmpeg opens directly, so it
+			// must clear the same share/namespace guard as the main target.
+			if !builtInLocalPlaybackTargetAllowed(target, runtime.GOOS) {
+				return "", false, false
+			}
 			if path, ok := fileURLToLocalPath(target); ok {
 				target = path
+			}
+			if !builtInLocalPlaybackTargetAllowed(target, runtime.GOOS) {
+				return "", false, false
 			}
 			return target, true, true
 		}
@@ -3555,6 +3531,11 @@ func (a *app) startNativeHLSProbe(ex *playerExtraState, surf nativePlayerSurface
 func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 	const maxPlaylistBytes = 4 << 20
 	client := source.SameOriginClient(p.client)
+	// Honor the Connection nomination computed from the original headers before
+	// any credential strip removes Connection: the cross-origin variant leg
+	// filters the header map, and without the carried set a nominated
+	// User-Agent/Referer would be restored from the dedicated fallback fields.
+	nominated := player.NominatedHeaders(p.headers)
 	getPlaylist := func(target *url.URL, reqHeaders map[string]string) (string, *url.URL) {
 		if target.Scheme != "http" && target.Scheme != "https" {
 			return "", nil
@@ -3564,7 +3545,7 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 			return "", nil
 		}
 		source.ForwardHLSDeliveryDirectives(req.URL, nil)
-		source.ApplyHeaders(req, reqHeaders, p.ua)
+		player.ApplyRelayHeadersNominated(req, reqHeaders, p.ua, nominated)
 		req.Header.Del("Range")
 		resp, err := client.Do(req)
 		if err != nil {
@@ -3616,7 +3597,10 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 			return false
 		}
 		if origin := source.CanonicalOrigin(p.url); origin != source.CanonicalOrigin(base.String()) || origin != source.CanonicalOrigin(target.String()) {
-			headers = source.StripCredentialHeaders(headers)
+			// Honor the Connection nomination before the credential strip
+			// removes Connection itself; otherwise a nominated field would
+			// survive onto the cross-origin variant request.
+			headers = source.StripCredentialHeaders(player.FilterNominatedHeaders(headers))
 			target.User = nil
 		}
 		playlist, _ = getPlaylist(target, headers)
@@ -3777,7 +3761,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 		surf.Pause()
 	}
 	a.syncNativeAudioTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
-	a.reapplyNativeSubtitleTrack(surf, player.BackendSnapshot{}, a.player.nativeSnap)
+	a.reapplyNativeSubtitleTrack(reqID, surf, player.BackendSnapshot{}, a.player.nativeSnap)
 
 	if a.player.lookback != nil {
 		a.player.statusHint = a.trPlayer("回看中：") + a.player.lookback.ProgramTitle
@@ -3900,7 +3884,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	// handover (KSPlayer → AVPlayer) rebuilds the backend on its default track.
 	// Re-apply the chosen embedded track on each of those transitions so a
 	// feature-length track is never silently lost.
-	a.reapplyNativeSubtitleTrack(surf, prev, snap)
+	a.reapplyNativeSubtitleTrack(reqID, surf, prev, snap)
 	ex := a.playerExtra()
 	noteNativeFirstFrame(ex, reqID, snap)
 	a.noteNativePlaybackProgress(prev.PositionSec, snap)
@@ -4001,7 +3985,7 @@ func (a *app) syncNativePlaybackIntent(surf nativePlayerSurface, prev, snap play
 // frame; Swift drops SelectSubtitleTrack behind isReadyToPlay, so the selection
 // was lost and no captions appeared. The same applies when the track list
 // arrives one snapshot after readiness and after an engine handover.
-func (a *app) reapplyNativeSubtitleTrack(surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
+func (a *app) reapplyNativeSubtitleTrack(reqID uint64, surf nativePlayerSurface, prev, snap player.BackendSnapshot) {
 	if surf == nil || len(snap.SubtitleTracks) == 0 {
 		return
 	}
@@ -4009,6 +3993,17 @@ func (a *app) reapplyNativeSubtitleTrack(surf nativePlayerSurface, prev, snap pl
 		// Go extraction can start as soon as the track list arrives, even while the engine buffers.
 		if snap.State != "failed" && snap.State != "ended" {
 			a.autoSelectNativeEmbeddedSubtitle(len(snap.SubtitleTracks))
+			// An extraction that already ended without cues may have raced this
+			// snapshot's track list: hand the engine its track back now that
+			// the backend ids are known. The failure memo keeps this from
+			// re-entering the extraction it belongs to.
+			a.restorePendingNativeSubtitleAfterExtractionFailure()
+			// FFprobe can finish before this engine's first track list, so the
+			// extraction started on the menu ordinal and no FFprobe data existed
+			// to remap it. Now that both lists describe the same load, resolve
+			// the selected track again and restart the extractor if it reads a
+			// different container subtitle stream.
+			a.correctEmbeddedSubtitleExtraction(reqID)
 		}
 		return
 	}
@@ -4040,6 +4035,13 @@ func (a *app) autoSelectNativeEmbeddedSubtitle(trackCount int) {
 	}
 	if a.player.subTrackIdx < 0 || a.player.subTrackIdx >= trackCount {
 		a.player.subTrackIdx = 0
+	}
+	// An extraction that already ended without cues must not be restarted by
+	// the snapshot its own native fallback emits. A user action that may retry
+	// (track switch, translation toggle, new load) bumps subGen/loadReqID and
+	// releases the memo.
+	if a.embeddedSubtitleExtractionFailed() {
+		return
 	}
 	target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
 	if target != "" {
@@ -4159,10 +4161,164 @@ func (a *app) applyNativeProbeMetrics(reqID uint64, m *player.StreamMetrics) {
 	if a.player.loadReqID != reqID || !a.player.nativeActive {
 		return
 	}
+	// Keep FFprobe's own subtitle order before the merge below replaces
+	// metrics.SubtitleTracks with the engine's (possibly reordered) list:
+	// FFmpeg extracts by container subtitle ordinal, not engine menu ordinal.
+	if m != nil {
+		ex := a.playerExtra()
+		ex.probedSubtitleTracks = append([]player.TrackItem(nil), m.SubtitleTracks...)
+	}
 	a.player.metrics = mergeBackendMetrics(m, a.player.nativeSnap)
 	if a.player.metrics != nil {
 		a.autoSelectNativeEmbeddedSubtitle(len(a.player.metrics.SubtitleTracks))
 	}
+	a.correctEmbeddedSubtitleExtraction(reqID)
+}
+
+// correctEmbeddedSubtitleExtraction restarts an in-flight extraction when the
+// finished FFprobe list resolves the selected engine track to a different
+// container ordinal than the one FFmpeg is reading. Native telemetry often
+// beats the probe: the extractor then started with the menu ordinal, which the
+// engine's list only approximated. Once the real FFprobe order arrives, keeping
+// the running extraction would translate the wrong stream (for example French
+// reported as engine ordinal 2 but stored by FFmpeg as subtitle ordinal 1).
+// The same correction runs when the engine's own list arrives after FFprobe:
+// it is the missing half of the mapping, and without it the extractor keeps
+// reading the menu ordinal resolved against a list that did not exist yet.
+func (a *app) correctEmbeddedSubtitleExtraction(reqID uint64) {
+	if a.player.loadReqID != reqID {
+		return
+	}
+	ex := a.playerExtra()
+	if len(ex.probedSubtitleTracks) == 0 || a.player.subtitleMode != 1 || !a.cueTranslationEnabled() {
+		return
+	}
+	if a.activeNativeSurface() == nil {
+		return
+	}
+	wantIdx := a.embeddedSubtitleExtractIndex(a.player.subTrackIdx)
+	if !a.player.subFromEmbedded {
+		// No extraction is running. A provisional one may already have ended
+		// without cues on an ordinal the newly arrived track list resolves
+		// differently; that stale failure must not suppress the corrected run.
+		a.retryEmbeddedSubtitleExtractionOnCorrectedOrdinal(reqID, wantIdx)
+		return
+	}
+	if wantIdx < 0 {
+		// The newly arrived probe list pairs no stream with the selected
+		// native track (another language, or a conflicting title). The running
+		// extraction is reading a different track: cancel it and hand the
+		// engine its own captions back instead of leaving the wrong language
+		// playing over them.
+		a.cancelEmbeddedSubtitleExtractionForUnmatchedTrack(reqID)
+		return
+	}
+	if wantIdx == ex.subExtractIdx {
+		return
+	}
+	req := ex.subExtractReq
+	target, ua, hdrs, proxyURL := req.mediaTarget, req.ua, req.hdrs, req.proxyURL
+	if req.reqID != reqID || req.subGen != a.player.subGen || strings.TrimSpace(target) == "" {
+		// The running extraction was not started through the remembered
+		// request (or that request belongs to a superseded session): resolve
+		// the live route instead of abandoning the correction.
+		target, ua, hdrs, proxyURL, _ = a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
+	}
+	if strings.TrimSpace(target) == "" {
+		return
+	}
+	// The running extractor reads the wrong subtitle stream; drop whatever it
+	// published so the corrected run never mixes both tracks. Restarting
+	// bumps the extraction generation, which also discards its queued batches
+	// and failure restores. The discarded cues may still have a translation in
+	// flight: bumping the translation generation makes its callback a no-op,
+	// and clearing a warning the destroyed cues already published keeps a stale
+	// "字幕翻译失败：..." pill from outliving the remap — including when the
+	// corrected run ends without cues and hands the engine its captions back.
+	a.replacePlayerSubtitleCues(nil)
+	a.player.subTransGen++
+	a.player.lastCueAttempt = subtitle.Cue{}
+	a.player.lastCueTriedAt = time.Time{}
+	ex.subTransError = ""
+	a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, reqID, a.player.subGen)
+}
+
+// cancelEmbeddedSubtitleExtractionForUnmatchedTrack stops an extraction whose
+// container ordinal no probed stream pairs with the selected native track. A
+// late FFprobe list can reveal that a provisional extraction (started on the
+// menu ordinal before the probe arrived) is reading another language; leaving
+// it running would draw those cues over the native captions it replaced. The
+// generation bump invalidates the cancelled run's queued cue batches and
+// failure restores, the cues it already published are dropped, and the engine
+// gets its own track back.
+func (a *app) cancelEmbeddedSubtitleExtractionForUnmatchedTrack(reqID uint64) {
+	if a.player.loadReqID != reqID || !a.player.subFromEmbedded {
+		return
+	}
+	if a.player.subEmbedCancel != nil {
+		a.player.subEmbedCancel()
+		a.player.subEmbedCancel = nil
+	}
+	ex := a.playerExtra()
+	ex.subEmbedGen++
+	ex.subExtractIdx = -1
+	ex.subExtractReq = embeddedSubtitleExtractRequest{}
+	ex.subEmbedFailureHit = false
+	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
+	// The discarded provisional cues may still have a translation in flight.
+	// Bumping the translation generation makes that callback a no-op, and
+	// clearing any warning the destroyed cues already published keeps a stale
+	// "字幕翻译失败：..." pill from outliving the cancelled extraction and
+	// hanging over the native captions that take over.
+	a.player.subTransGen++
+	a.player.lastCueAttempt = subtitle.Cue{}
+	a.player.lastCueTriedAt = time.Time{}
+	ex.subTransError = ""
+	a.player.subFromEmbedded = false
+	a.replacePlayerSubtitleCues(nil)
+	a.player.subStatus = ""
+	// A selection issued before the engine can honour it would be dropped and
+	// then suppressed by the selection memo, so wait for the ready snapshot
+	// that retries this path instead.
+	if surf := a.activeNativeSurface(); surf != nil && a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
+		a.selectNativeSubtitleTrackOnce(surf, a.player.subTrackIdx, reqID, a.player.subGen)
+	}
+}
+
+// retryEmbeddedSubtitleExtractionOnCorrectedOrdinal starts the translation
+// extraction again when a provisional run failed on an ordinal that a late
+// track list (FFprobe or the engine's own) has since resolved differently. The
+// failure memo is scoped to the ordinal FFmpeg actually read: without this
+// check a zero-cue memo recorded against the menu ordinal suppresses the
+// corrected container ordinal, the overlay never starts, and translation never
+// returns. A memo whose ordinal still matches keeps the engine's captions in
+// charge, which is what stops the restore/emit feedback loop.
+func (a *app) retryEmbeddedSubtitleExtractionOnCorrectedOrdinal(reqID uint64, wantIdx int) {
+	ex := a.playerExtra()
+	if wantIdx < 0 || !ex.subEmbedFailureHit || len(a.player.subCues) > 0 {
+		return
+	}
+	key := ex.subEmbedFailureKey
+	if key.reqID != reqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx {
+		return
+	}
+	if key.extractIdx == wantIdx {
+		return
+	}
+	req := ex.subExtractReq
+	target, ua, hdrs, proxyURL := req.mediaTarget, req.ua, req.hdrs, req.proxyURL
+	if req.reqID != reqID || req.subGen != a.player.subGen || strings.TrimSpace(target) == "" {
+		target, ua, hdrs, proxyURL, _ = a.currentSubtitleStreamTarget(a.player.activeProbeURL, false)
+	}
+	if strings.TrimSpace(target) == "" {
+		return
+	}
+	// The corrected run supersedes the failed one: drop its memo (and the
+	// native restore it scheduled) before the new extraction claims the
+	// overlay, or the next snapshot would select the engine track on top.
+	ex.subEmbedFailureHit = false
+	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
+	a.extractEmbeddedSubtitlesAsync(target, ua, hdrs, proxyURL, a.player.subTrackIdx, reqID, a.player.subGen)
 }
 
 func (a *app) attachVideoPlayer(
@@ -4789,6 +4945,7 @@ func (a *app) enterTerminalPlaybackFailure(errMsg string) {
 	a.detachNativePlayback()
 	a.player.loading = false
 	a.player.metrics = nil
+	a.playerExtra().probedSubtitleTracks = nil
 	a.player.videoAttachedAt = time.Time{}
 	if finite && pos > 0 {
 		// Keep the user's position so a manual reconnect resumes where the
@@ -4826,7 +4983,130 @@ func (a *app) isLocalRelayTarget(rawURL string) bool {
 	return strings.HasPrefix(u.Path, "/proxy/") || strings.HasPrefix(u.Path, "/hls/")
 }
 
+// findEmbeddedSubtitleFFmpeg resolves the binary the embedded-subtitle
+// extractor runs, and streamEmbeddedSubtitlesFn is the extractor entry point.
+// Both are variables so tests can pin extractor availability and observe the
+// resolved subtitle ordinal without launching a real FFmpeg process.
+var (
+	findEmbeddedSubtitleFFmpeg = player.FindFFmpeg
+	streamEmbeddedSubtitlesFn  = subtitle.StreamEmbeddedSubtitlesWithOptions
+)
+
+// embeddedSubtitleExtractRequest is the media request of the running embedded
+// subtitle extraction. correctEmbeddedSubtitleExtraction reuses it verbatim so
+// the corrected-ordinal restart reopens the same stream with the same UA,
+// headers, and proxy as the original run.
+type embeddedSubtitleExtractRequest struct {
+	mediaTarget string
+	ua          string
+	hdrs        map[string]string
+	proxyURL    string
+	trackIdx    int
+	reqID       uint64
+	subGen      uint64
+}
+
+// embeddedSubtitleFailureKey identifies one extraction request that ended
+// without cues. The memo is scoped to the request (load, subtitle generation,
+// menu track) and to the FFmpeg subtitle ordinal that actually failed: a
+// provisional run can read the menu ordinal before either track list describes
+// the container order, and its zero-cue memo must not suppress the retry on the
+// corrected ordinal a late FFprobe or engine list resolves. The snapshot emitted
+// by the native restore — and the FFprobe metrics that follow it — cannot
+// re-enter the same failing extraction in a loop. User actions that may retry
+// (track switch, translation toggle, new load) bump subGen or loadReqID and
+// release the memo.
+type embeddedSubtitleFailureKey struct {
+	reqID      uint64
+	subGen     uint64
+	trackIdx   int
+	extractIdx int
+}
+
+// embeddedSubtitleSelectionKey identifies one SelectSubtitleTrack call issued
+// by the fallback paths. macOS emits a snapshot for every selection, so the
+// same key must never be issued twice or the fallback would loop. The surface,
+// engine, and backend track id are part of the key: a KSPlayer → AVPlayer
+// handover keeps the same load and menu index but changes the engine and the
+// track id it reports, and that replacement engine must be selected afresh.
+type embeddedSubtitleSelectionKey struct {
+	surface nativePlayerSurface
+	reqID   uint64
+	subGen  uint64
+	trackID int
+	engine  string
+}
+
+// embeddedSubtitleExtractionFailed reports whether the current load's
+// generation already ran an extraction for the selected menu track — on the
+// ordinal that track currently resolves to — and that run produced no cues. A
+// memo recorded on a provisional ordinal stops matching as soon as a late
+// FFprobe or engine list maps the selected track elsewhere, so the corrected
+// extraction is allowed to start.
+func (a *app) embeddedSubtitleExtractionFailed() bool {
+	ex := a.playerExtra()
+	if !ex.subEmbedFailureHit {
+		return false
+	}
+	key := ex.subEmbedFailureKey
+	if key.reqID != a.player.loadReqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx {
+		return false
+	}
+	return key.extractIdx == a.embeddedSubtitleExtractIndex(a.player.subTrackIdx)
+}
+
+// selectNativeSubtitleTrackOnce issues SelectSubtitleTrack(wantID) for the
+// current load unless the same selection was already issued for this native
+// surface, load, subtitle generation, engine, and backend track id. The
+// engine's own Selected flag cannot stand in for this call: mpv reports
+// sid=auto as Selected while sub-visibility is still off, and a KSPlayer →
+// AVPlayer handover rebuilds the backend on its default track. The memo also
+// breaks the macOS feedback loop, where every selection emits a snapshot.
+func (a *app) selectNativeSubtitleTrackOnce(surf nativePlayerSurface, trackIdx int, reqID, subGen uint64) bool {
+	if surf == nil {
+		return false
+	}
+	wantID := a.nativeSubtitleTrackID(trackIdx)
+	key := embeddedSubtitleSelectionKey{
+		surface: surf,
+		reqID:   reqID,
+		subGen:  subGen,
+		trackID: wantID,
+		engine:  strings.ToLower(strings.TrimSpace(a.player.nativeSnap.ActiveEngine)),
+	}
+	ex := a.playerExtra()
+	if ex.subEmbedSelectIssued && ex.subEmbedSelectKey == key {
+		return false
+	}
+	// Record before applying: the engine may emit a snapshot synchronously
+	// from SelectSubtitleTrack, and that snapshot re-enters this path.
+	ex.subEmbedSelectIssued, ex.subEmbedSelectKey = true, key
+	applyLiveSubtitleTrack(surf, wantID)
+	return true
+}
+
+// clearNativeSubtitleSelectionMemo forgets the last native subtitle selection
+// issued by the fallback and restore paths. The memo exists to suppress the
+// snapshot the engine emits for that selection, but it stops describing the
+// engine once another path switches the captions off: a remapped retry can
+// turn the same track off again for the same load and subtitle generation (see
+// retryEmbeddedSubtitleExtractionOnCorrectedOrdinal), and if that retry also
+// ends without cues, the restore must be allowed to issue the very same
+// backend track id again instead of leaving the engine stuck on the off track.
+func (a *app) clearNativeSubtitleSelectionMemo() {
+	ex := a.playerExtra()
+	ex.subEmbedSelectIssued = false
+	ex.subEmbedSelectKey = embeddedSubtitleSelectionKey{}
+}
+
 func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[string]string, proxyURL string, trackIdx int, reqID, subGen uint64) {
+	ffmpeg := findEmbeddedSubtitleFFmpeg("")
+	// The menu ordinal points into the engine's own track list; FFmpeg takes
+	// an ordinal into the container's subtitle streams, which the probe list
+	// may describe with a different count or order. Resolve it before any path
+	// below turns the engine's own captions off, so an unmatched selection can
+	// still keep them.
+	extractIdx := a.embeddedSubtitleExtractIndex(trackIdx)
 	// A native engine can paint the embedded track itself. Extracting it as
 	// well would draw every caption twice (engine + Go overlay), so the Go
 	// path only extracts when it must render: no native surface, or a
@@ -4834,10 +5114,49 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 	if surf := a.activeNativeSurface(); surf != nil {
 		if !a.cueTranslationEnabled() {
 			if a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
-				applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(trackIdx))
+				// mpv reports sid=auto as Selected while sub-visibility is
+				// still off, so the engine flag cannot replace our call. The
+				// selection memo issues it once per load and handover instead
+				// of re-selecting the track on every snapshot.
+				a.selectNativeSubtitleTrackOnce(surf, trackIdx, reqID, subGen)
 			}
 			return
 		}
+		// The overlay can only replace the engine's captions when an extractor
+		// and a media address exist. Select the off track only after both are
+		// verified; otherwise the viewer would lose the working native track
+		// and get nothing in its place (Lane N3B).
+		if ffmpeg == "" || strings.TrimSpace(mediaTarget) == "" {
+			a.player.subStatus = a.embeddedSubtitleUnavailableStatus(ffmpeg)
+			if !a.activePlayerReady() || len(a.player.nativeSnap.SubtitleTracks) == 0 {
+				// Nothing was selected yet, so nothing can loop; a later
+				// snapshot retries once the engine can honour the selection.
+				return
+			}
+			// Keep the native track selected instead of leaving the viewer
+			// with no captions while the Go overlay cannot start. The
+			// selection memo records the one call and suppresses the snapshot
+			// it may emit, so the fallback does not loop.
+			a.selectNativeSubtitleTrackOnce(surf, trackIdx, reqID, subGen)
+			return
+		}
+		if extractIdx < 0 {
+			// No probed stream pairs with the selected native track (for
+			// example the engine track is French while FFprobe lists only
+			// English). FFmpeg's positional fallback would translate the wrong
+			// language and leave the selected native captions off, so keep the
+			// engine's own track and never start the extractor. The selection
+			// memo keeps this one call from looping on the snapshots it emits.
+			if a.activePlayerReady() && len(a.player.nativeSnap.SubtitleTracks) > 0 {
+				a.selectNativeSubtitleTrackOnce(surf, trackIdx, reqID, subGen)
+			}
+			return
+		}
+		// The engine's captions go off now, so the selection memo no longer
+		// describes what it renders. Clearing it lets a later restore for the
+		// same load and generation select the same track again after this
+		// extraction (or a remapped retry of it) ends without cues.
+		a.clearNativeSubtitleSelectionMemo()
 		applyLiveSubtitleTrack(surf, subtitleTrackOffID)
 	}
 	if !a.hasDispatcher() {
@@ -4849,14 +5168,51 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 	}
 	a.player.subEmbedCancel = cancel
 	a.player.subFromEmbedded = true
+	ex := a.playerExtra()
+	// A new extraction supersedes every callback of the previous one (a stop,
+	// a track switch, or the corrected-ordinal restart), even when subGen was
+	// not bumped. Its failure memo belongs to the previous run too: keeping it
+	// would let the pending native restore select the engine's track on top of
+	// the extraction that just replaced it.
+	ex.subEmbedGen++
+	ex.subEmbedFailureHit = false
+	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
+	embedGen := ex.subEmbedGen
+	ex.subExtractIdx = extractIdx
+	ex.subExtractReq = embeddedSubtitleExtractRequest{
+		mediaTarget: mediaTarget,
+		ua:          ua,
+		hdrs:        hdrs,
+		proxyURL:    proxyURL,
+		trackIdx:    trackIdx,
+		reqID:       reqID,
+		subGen:      subGen,
+	}
+	dispatch := func(fn func()) {
+		a.dispatchTo(winScopePlayer, func() {
+			if a.playerExtra().subEmbedGen != embedGen {
+				return
+			}
+			fn()
+		})
+	}
 	relaySrv := a.relaySrv
 	disableSysProxy := a.disableSystemProxyForChannel(a.findConfigByID(a.player.configID), a.activeRouteChannel())
 	targetIsLocalRelay := a.isLocalRelayTarget(mediaTarget)
 	batcher := newEmbeddedCueBatcher(func(batch []subtitle.Cue) {
-		a.dispatchTo(winScopePlayer, func() {
+		dispatch(func() {
 			a.applyEmbeddedCueBatch(reqID, subGen, batch)
 		})
 	})
+	// Count cues when the extractor emits them, before the batcher hands them
+	// to the UI thread. A cue batch can be waiting in the UI queue when EOF
+	// arrives; the EOF fallback must never restore the engine's own captions
+	// then, or both renderers would draw captions at once.
+	var extractedCues atomic.Int64
+	onCue := func(cue subtitle.Cue) {
+		extractedCues.Add(1)
+		batcher.add(cue)
+	}
 	go func() {
 		defer cancel()
 		defer batcher.stop()
@@ -4868,13 +5224,14 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 		lower := strings.ToLower(strings.TrimSpace(target))
 		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && hasHeaderCredentials(hdrs) {
 			if relaySrv == nil {
-				a.dispatchTo(winScopePlayer, func() {
+				dispatch(func() {
 					if a.player.loadReqID != reqID || a.player.subGen != subGen {
 						return
 					}
 					if len(a.player.subCues) == 0 {
 						a.player.subStatus = "内嵌字幕提取失败：本地同源代理不可用"
 					}
+					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, false)
 				})
 				return
 			}
@@ -4888,13 +5245,14 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 				Timeout:            10 * time.Second,
 			})
 			if sErr != nil {
-				a.dispatchTo(winScopePlayer, func() {
+				dispatch(func() {
 					if a.player.loadReqID != reqID || a.player.subGen != subGen {
 						return
 					}
 					if len(a.player.subCues) == 0 {
 						a.player.subStatus = a.trPlayer("内嵌字幕提取失败：") + sErr.Error()
 					}
+					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, false)
 				})
 				return
 			}
@@ -4905,21 +5263,568 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 			effProxy = ""
 			effDisableSysProxy = true
 		}
-		err := subtitle.StreamEmbeddedSubtitlesWithOptions(ctx, player.FindFFmpeg(""), target, effUA, effHdrs, effProxy, effDisableSysProxy, trackIdx, batcher.add)
+		err := streamEmbeddedSubtitlesFn(ctx, ffmpeg, target, effUA, effHdrs, effProxy, effDisableSysProxy, extractIdx, onCue)
 		// EOF (or failure): publish whatever is still buffered before any
 		// error text, so a partial track is never dropped.
 		batcher.flush()
-		if err != nil && !errors.Is(err, context.Canceled) {
-			a.dispatchTo(winScopePlayer, func() {
-				if a.player.loadReqID != reqID || a.player.subGen != subGen {
-					return
-				}
-				if len(a.player.subCues) == 0 {
-					a.player.subStatus = a.trPlayer("内嵌字幕提取失败：") + err.Error()
-				}
+		hadCues := extractedCues.Load() > 0
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				dispatch(func() {
+					if a.player.loadReqID != reqID || a.player.subGen != subGen {
+						return
+					}
+					if len(a.player.subCues) == 0 && !hadCues {
+						a.player.subStatus = a.trPlayer("内嵌字幕提取失败：") + err.Error()
+					}
+					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, hadCues)
+				})
+			}
+		} else {
+			// A clean EOF that produced no cues (for example a bitmap-only
+			// track) is as unusable for the overlay as an error is. hadCues
+			// keeps a batch that is still queued for the UI thread from
+			// racing this decision.
+			dispatch(func() {
+				a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, hadCues)
 			})
 		}
 	}()
+}
+
+// probedSubtitleTracks returns FFprobe's subtitle list for the current load.
+// The merged metrics list is only a fallback: once a native snapshot arrives,
+// mergeBackendMetrics replaces metrics.SubtitleTracks with the engine's own
+// (possibly reordered) list, which cannot describe FFmpeg's stream order.
+func (a *app) probedSubtitleTracks() []player.TrackItem {
+	if tracks := a.playerExtra().probedSubtitleTracks; len(tracks) > 0 {
+		return tracks
+	}
+	if a.player.metrics != nil {
+		return a.player.metrics.SubtitleTracks
+	}
+	return nil
+}
+
+// embeddedSubtitleExtractIndex maps the selected menu ordinal onto the
+// subtitle-stream ordinal FFmpeg extracts (-map 0:s:<ordinal>). The menu
+// ordinal indexes the engine's own track list; the probe list is the only
+// description of FFmpeg's own ordering and may be missing, shorter, or sorted
+// differently, so forwarding the menu ordinal blindly can extract the wrong
+// track or an ordinal the stream does not have (Lane N3B).
+//
+// It returns -1 when the selected native track has no probed counterpart and
+// the positional fallback would name a different track: extracting then would
+// play another language while the engine's captions stay off, so the caller
+// must keep the native track instead (Lane N3).
+func (a *app) embeddedSubtitleExtractIndex(menuIdx int) int {
+	if menuIdx < 0 {
+		menuIdx = 0
+	}
+	probed := a.probedSubtitleTracks()
+	native := a.activeNativeSubtitleTracks()
+	if len(probed) == 0 {
+		// Nothing to verify the engine's order against; its list is the best
+		// available approximation of the container's subtitle order.
+		if len(native) > 0 && menuIdx >= len(native) {
+			return 0
+		}
+		return menuIdx
+	}
+	if menuIdx < len(native) {
+		if match := matchEmbeddedSubtitleProbeIndex(probed, native, menuIdx, a.player.nativeSnap.ActiveEngine); match >= 0 {
+			return match
+		}
+		// No id, title, or language pairs the selected track with a probed
+		// stream. A positional fallback is only safe while the probed track at
+		// that position does not name a different track; otherwise FFmpeg would
+		// extract another language and the viewer would lose the selected
+		// native captions.
+		candidate := menuIdx
+		if candidate >= len(probed) {
+			// The selected ordinal does not exist in the probe list (shorter
+			// list or an unmatchable order). Never hand FFmpeg an out-of-range
+			// ordinal; the first subtitle stream is the only candidate.
+			candidate = 0
+		}
+		if embeddedSubtitleProbeTrackConflicts(native[menuIdx], probed[candidate]) {
+			return -1
+		}
+		return candidate
+	}
+	if menuIdx < len(probed) {
+		return menuIdx
+	}
+	// The selected ordinal does not exist in the probe list (shorter list or
+	// an unmatchable order). Never hand FFmpeg an out-of-range ordinal: the
+	// first subtitle stream is the only safe fallback.
+	return 0
+}
+
+// activeNativeSubtitleTracks returns the engine's track list only while its
+// surface is attached to the current load. A warm-but-detached surface keeps
+// the previous channel's list, which must not steer this load's extraction.
+func (a *app) activeNativeSubtitleTracks() []player.BackendTrack {
+	if a.activeNativeSurface() == nil {
+		return nil
+	}
+	return a.player.nativeSnap.SubtitleTracks
+}
+
+// matchEmbeddedSubtitleProbeIndex finds the probed track that describes the
+// same subtitle stream as native[idx]. An id can only identify the stream when
+// both lists share one id space: the engine's ids must all exist among the
+// probed container stream indexes, and an mpv-family engine never qualifies
+// (libmpv numbers its subtitle tracks from 1, FFprobe reports container stream
+// indexes, so an equal number there is a coincidence). Within such a shared id
+// space the id is the strongest identity signal (KSPlayer ids are such stream
+// indexes), so it is checked first: the engine may decorate a title (it
+// appends "(hearing impaired)") and two streams may share a label, and only
+// the id pairs the second duplicate with its own probed entry. The probed
+// label must still agree with the id, and a probed title that conflicts with
+// the engine's (after stripping engine decorations) rejects the id outright.
+// When the ids do not decide, title and language metadata do: identical labels
+// are resolved by occurrence, so selecting the second of two "English" tracks
+// picks the second probed "English" track instead of the first.
+func matchEmbeddedSubtitleProbeIndex(probed []player.TrackItem, native []player.BackendTrack, idx int, engine string) int {
+	if idx < 0 || idx >= len(native) {
+		return -1
+	}
+	selected := native[idx]
+	name := strings.TrimSpace(selected.Name)
+	language := normalizeSubtitleTrackLanguage(selected.Language)
+	idTrusted := embeddedSubtitleIDsShareProbeStreamSpace(probed, native, engine)
+	// The stream id wins over label order: a hearing-impaired suffix (or any
+	// engine-side decoration) makes the title-only occurrence match pair the
+	// selected track with the first same-named probed stream. A synthetic id
+	// from an engine whose ids are not stream indexes cannot override the
+	// labels, hence the shared-id-space guard and the agreement guard. Stream
+	// index 0 is a real identity (both FFprobe and KSPlayer number streams from
+	// 0); only the id-space guard can reject it, not a "greater than zero" test.
+	if idTrusted && selected.ID >= 0 {
+		if idMatch := embeddedSubtitleUniqueProbeIDMatch(probed, selected.ID); idMatch >= 0 &&
+			embeddedSubtitleIDLabelAgrees(probed[idMatch], name, language) {
+			return idMatch
+		}
+	}
+	if name != "" && language != "" {
+		if match := nthEmbeddedSubtitleProbeMatch(probed, native, idx,
+			func(track player.BackendTrack) bool {
+				return embeddedSubtitleTitleMatches(track.Name, name) &&
+					subtitleTrackLanguagesMatch(track.Language, selected.Language)
+			},
+			func(track player.TrackItem) bool {
+				return embeddedSubtitleTitleMatches(track.Title, name) &&
+					subtitleTrackLanguagesMatch(track.Language, selected.Language)
+			}); match >= 0 {
+			return match
+		}
+	}
+	if name != "" {
+		// A matching title only names the same stream while the language tags
+		// do not explicitly disagree: engines label two languages "Full" or
+		// "Commentary" just as often as the container does, and pairing them by
+		// title alone would extract another language over the selected
+		// captions. Conflicting-language tracks are skipped on both sides so
+		// the occurrence count still pairs like with like.
+		if match := nthEmbeddedSubtitleProbeMatch(probed, native, idx,
+			func(track player.BackendTrack) bool {
+				return embeddedSubtitleTitleMatches(track.Name, name) &&
+					!embeddedSubtitleLanguagesConflict(track.Language, selected.Language)
+			},
+			func(track player.TrackItem) bool {
+				return embeddedSubtitleTitleMatches(track.Title, name) &&
+					!embeddedSubtitleLanguagesConflict(track.Language, selected.Language)
+			}); match >= 0 {
+			return match
+		}
+	}
+	// An exact backend id match is the strongest identity signal when the ids
+	// really are stream indexes, so it comes before the coarse language guess.
+	if idTrusted {
+		if idMatch := embeddedSubtitleUniqueProbeIDMatch(probed, selected.ID); idMatch >= 0 &&
+			embeddedSubtitleIDLabelAgrees(probed[idMatch], name, language) {
+			return idMatch
+		}
+	}
+	if language != "" {
+		match := -1
+		for i, track := range probed {
+			if !subtitleTrackLanguagesMatch(track.Language, selected.Language) {
+				continue
+			}
+			if embeddedSubtitleTitlesConflict(track.Title, name) {
+				// A shared language alone does not name the stream: an engine
+				// "Forced" track and a container "Full" track can both carry
+				// "eng", and a unique language match must not extract the full
+				// track over the forced one (or the reverse). Only a candidate
+				// whose title does not contradict the selection may claim the
+				// ordinal.
+				continue
+			}
+			if match >= 0 {
+				// Ambiguous (two tracks claim the language); a positional
+				// fallback is safer than guessing.
+				match = -1
+				break
+			}
+			match = i
+		}
+		if match >= 0 {
+			return match
+		}
+	}
+	if idTrusted {
+		for i, track := range probed {
+			// Even a shared id cannot override explicit label evidence: a
+			// conflicting title or language means the two lists describe
+			// different streams, so falling back to the positional candidate is
+			// safer than extracting this one.
+			if track.Index == selected.ID && !embeddedSubtitleProbeTrackConflicts(selected, track) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// embeddedSubtitleProbeTrackConflicts reports whether a probed track names a
+// different stream than the selected engine track, which makes a positional
+// extraction ordinal unsafe. Explicit language tags outrank titles: engines and
+// containers both label tracks "Full" or "Commentary" in several languages, so
+// a shared title over disagreeing non-empty languages still names a different
+// stream. Only when the languages do not conflict does a title decide: an exact
+// title match is the same stream, and a non-empty title that disagrees (after
+// stripping engine decorations) is a conflict. A missing side is never evidence
+// either way, so a metadata-less probed list still falls back to the positional
+// ordinal.
+func embeddedSubtitleProbeTrackConflicts(native player.BackendTrack, probed player.TrackItem) bool {
+	if embeddedSubtitleLanguagesConflict(probed.Language, native.Language) {
+		return true
+	}
+	name := strings.TrimSpace(native.Name)
+	if embeddedSubtitleTitleMatches(probed.Title, name) {
+		return false
+	}
+	return embeddedSubtitleTitlesConflict(probed.Title, name)
+}
+
+// embeddedSubtitleLanguagesConflict reports whether two language tags are both
+// present and name different languages. A missing or placeholder tag ("und")
+// on either side is never evidence of a conflict.
+func embeddedSubtitleLanguagesConflict(probedLang, selectedLang string) bool {
+	probedLang = normalizeSubtitleTrackLanguage(probedLang)
+	selectedLang = normalizeSubtitleTrackLanguage(selectedLang)
+	return probedLang != "" && selectedLang != "" && !subtitleTrackLanguagesMatch(probedLang, selectedLang)
+}
+
+// embeddedSubtitleIDsShareProbeStreamSpace reports whether the engine's backend
+// track ids live in the same id space as FFprobe's container stream indexes, so
+// an equal number identifies a stream. Three conditions must hold. The engine
+// must not be libmpv (or its token): libmpv numbers subtitle tracks from 1
+// while FFprobe reports container stream indexes, so equal numbers are a
+// coincidence. The native list must look like container stream indexes: no
+// negative id, and no id shared by two tracks, because two streams cannot share
+// one container index — repeated ids (the unset default 0 on every track) mean
+// the engine never populated them. And every id must appear among the probed
+// indexes: a default 0 with no probed stream at index 0 must not claim the
+// first probed track, while a real stream index 0 (with probed Index == 0)
+// identifies its stream like any other positive id.
+func embeddedSubtitleIDsShareProbeStreamSpace(probed []player.TrackItem, native []player.BackendTrack, engine string) bool {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case player.EngineMPV, "libmpv":
+		return false
+	}
+	if len(native) == 0 || len(probed) == 0 {
+		return false
+	}
+	seen := make(map[int]bool, len(native))
+	for _, track := range native {
+		if track.ID < 0 {
+			return false
+		}
+		if seen[track.ID] {
+			return false
+		}
+		seen[track.ID] = true
+		found := false
+		for _, candidate := range probed {
+			if candidate.Index == track.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// embeddedSubtitleTitleMatches reports whether an engine/probe title names the
+// same track. An empty title on either side never matches.
+func embeddedSubtitleTitleMatches(candidate, name string) bool {
+	candidate = strings.TrimSpace(candidate)
+	return candidate != "" && strings.EqualFold(candidate, name)
+}
+
+// nthEmbeddedSubtitleProbeMatch returns the probed ordinal of the same
+// occurrence of the selected engine track: when the selected track is the k-th
+// engine track that satisfies the predicate, the k-th probed track that
+// satisfies it describes the same stream. This is what keeps two identically
+// labelled tracks apart. A missing k-th probed match returns -1 so the caller
+// can fall through to the id and positional checks.
+func nthEmbeddedSubtitleProbeMatch(
+	probed []player.TrackItem,
+	native []player.BackendTrack,
+	idx int,
+	nativeMatch func(player.BackendTrack) bool,
+	probedMatch func(player.TrackItem) bool,
+) int {
+	occurrence := 0
+	for i := 0; i < idx && i < len(native); i++ {
+		if nativeMatch(native[i]) {
+			occurrence++
+		}
+	}
+	for i, track := range probed {
+		if !probedMatch(track) {
+			continue
+		}
+		if occurrence == 0 {
+			return i
+		}
+		occurrence--
+	}
+	return -1
+}
+
+// embeddedSubtitleUniqueProbeIDMatch returns the probed position whose stream
+// index equals id, or -1 when no probed track (or more than one) does.
+func embeddedSubtitleUniqueProbeIDMatch(probed []player.TrackItem, id int) int {
+	match := -1
+	for i, track := range probed {
+		if track.Index != id {
+			continue
+		}
+		if match >= 0 {
+			return -1
+		}
+		match = i
+	}
+	return match
+}
+
+// embeddedSubtitleIDLabelAgrees reports whether a probed track's label is
+// compatible with the engine track's: a shared title or language. An engine
+// track with no label at all leaves the id as the only evidence. Explicit
+// language tags that disagree veto the id even when the titles match, because
+// libmpv numbers its subtitle tracks from 1 while FFprobe reports container
+// stream indices, so an equal number across the two lists is a coincidence.
+// A shared base title also agrees: KSPlayer decorates its own copy with
+// "(hearing impaired)" while the container keeps the plain title, and when
+// neither list carries a language tag that base pairing is the only label
+// evidence that pairs the decorated engine track with its undecorated stream.
+// Two non-empty titles that disagree even after stripping engine decorations
+// still veto the id.
+func embeddedSubtitleIDLabelAgrees(track player.TrackItem, name, language string) bool {
+	if name == "" && language == "" {
+		return true
+	}
+	if embeddedSubtitleLanguagesConflict(track.Language, language) {
+		return false
+	}
+	if embeddedSubtitleTitleMatches(track.Title, name) {
+		return true
+	}
+	if embeddedSubtitleBaseTitlesMatch(track.Title, name) {
+		return true
+	}
+	if embeddedSubtitleTitlesConflict(track.Title, name) {
+		return false
+	}
+	return language != "" && subtitleTrackLanguagesMatch(track.Language, language)
+}
+
+// embeddedSubtitleDecorations are the trailing parenthesized segments an engine
+// appends to its own copy of a container title. KSPlayer appends
+// "(hearing impaired)" with no separating space (FFmpegAssetTrack.swift); SDH,
+// CC and "closed captions" are the usual spellings of the same accessibility
+// disposition. Only these known decorations are stripped.
+var embeddedSubtitleDecorations = map[string]bool{
+	"hearing impaired": true,
+	"sdh":              true,
+	"cc":               true,
+	"closed captions":  true,
+}
+
+// embeddedSubtitleBaseTitle strips a known engine-side decoration such as
+// "(hearing impaired)" or "(SDH)" from a track title. KSPlayer decorates its
+// own copy while FFprobe keeps the container title, so the decorated and plain
+// spellings still name the same stream. KSPlayer appends "(hearing impaired)"
+// with no separating space, so a trailing parenthesized segment is stripped
+// whether or not a space precedes it, repeatedly for stacked decorations.
+// A parenthesized segment that is not a known engine decoration belongs to the
+// container title itself: "English (Commentary)", "English (Full)" and
+// "English (Forced)" name distinct tracks and must keep distinguishing them.
+func embeddedSubtitleBaseTitle(title string) string {
+	title = strings.TrimSpace(title)
+	for strings.HasSuffix(title, ")") {
+		open := strings.LastIndex(title, "(")
+		if open <= 0 {
+			break
+		}
+		inner := strings.ToLower(strings.TrimSpace(title[open+1 : len(title)-1]))
+		if !embeddedSubtitleDecorations[inner] {
+			break
+		}
+		title = strings.TrimSpace(title[:open])
+	}
+	return title
+}
+
+// embeddedSubtitleBaseTitlesMatch reports whether two titles share a
+// non-empty base title after stripping engine decorations. It pairs a
+// decorated engine title with its plain container spelling even when the
+// language tags are missing on both sides.
+func embeddedSubtitleBaseTitlesMatch(a, b string) bool {
+	a, b = embeddedSubtitleBaseTitle(a), embeddedSubtitleBaseTitle(b)
+	return a != "" && b != "" && strings.EqualFold(a, b)
+}
+
+// embeddedSubtitleTitlesConflict reports whether two titles name different
+// streams. A missing title on either side is never a conflict: the id then has
+// no competing evidence.
+func embeddedSubtitleTitlesConflict(a, b string) bool {
+	a, b = embeddedSubtitleBaseTitle(a), embeddedSubtitleBaseTitle(b)
+	return a != "" && b != "" && !strings.EqualFold(a, b)
+}
+
+func normalizeSubtitleTrackLanguage(raw string) string {
+	lang := strings.ToLower(strings.TrimSpace(raw))
+	switch lang {
+	case "", "und", "unknown", "mul", "zxx":
+		return ""
+	}
+	return lang
+}
+
+// subtitleTrackLanguagesMatch reports whether two language tags name the same
+// language. Engines report ISO 639-1 ("en"), probes ISO 639-2 ("eng"), and
+// either side may append a region ("en-US"); short tags therefore match long
+// tags that extend them.
+func subtitleTrackLanguagesMatch(a, b string) bool {
+	a, b = normalizeSubtitleTrackLanguage(a), normalizeSubtitleTrackLanguage(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if len(a) < 2 || len(b) < 2 {
+		return false
+	}
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
+// embeddedSubtitleUnavailableStatus explains why the translation overlay could
+// not take over from the engine's own captions.
+func (a *app) embeddedSubtitleUnavailableStatus(ffmpeg string) string {
+	if ffmpeg == "" {
+		return a.trPlayer("内嵌字幕提取失败：") + "FFmpeg"
+	}
+	return a.trPlayer("内嵌字幕提取失败：") + a.trPlayer("媒体地址不可用")
+}
+
+// restoreNativeSubtitleAfterExtractionFailure gives the engine its embedded
+// caption track back when a translation extraction produced no usable cues.
+// The extraction path selects the engine's off track up front so the Go
+// overlay never draws on top of the engine's own captions; without this
+// fallback a failed or empty extraction (bitmap-only track, blocked stream,
+// extractor crash) would leave the viewer with no captions at all.
+//
+// hadCues is counted at extraction time. A cue batch can still be queued for
+// the UI thread when EOF arrives, so consulting a.player.subCues alone would
+// restore the engine's captions just before the overlay activates — leaving
+// both renderers drawing. Any extracted cue keeps the overlay in charge.
+// The restore is scoped to the load/subtitle generation that started the
+// extraction and to the embedded-with-translation mode it belongs to, so a
+// newer load, a sidecar import, or a mode change is never undone.
+//
+// The extractor's claim is released here even when the engine's track list has
+// not arrived yet: the claim represents a running extraction, and leaving it
+// set once the extraction ended without cues blocked the later snapshot from
+// ever handing captions back. The failure memo keeps that snapshot from
+// restarting the same failing extraction, and restorePendingNativeSubtitle
+// performs the actual selection once the backend ids are known.
+func (a *app) restoreNativeSubtitleAfterExtractionFailure(reqID, subGen uint64, extractIdx int, hadCues bool) {
+	if hadCues {
+		return
+	}
+	if a.player.loadReqID != reqID || a.player.subGen != subGen {
+		return
+	}
+	if len(a.player.subCues) > 0 {
+		return
+	}
+	if a.player.subtitleMode != 1 || !a.settings.enableSubTranslation {
+		return
+	}
+	ex := a.playerExtra()
+	a.player.subFromEmbedded = false
+	ex.subExtractIdx = -1
+	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{reqID: reqID, subGen: subGen, trackIdx: a.player.subTrackIdx, extractIdx: extractIdx}
+	ex.subEmbedFailureHit = true
+	a.restorePendingNativeSubtitleAfterExtractionFailure()
+}
+
+// restorePendingNativeSubtitleAfterExtractionFailure issues the memoized native
+// restore once the engine reports its track list. The extraction can finish
+// with zero cues before the backend's first SubtitleTracks snapshot; the
+// restore must then wait for the ids instead of leaving captions off. The
+// selection memo makes it a one-time call per load and handover even when the
+// engine emits a snapshot from the selection itself.
+func (a *app) restorePendingNativeSubtitleAfterExtractionFailure() {
+	ex := a.playerExtra()
+	if !ex.subEmbedFailureHit {
+		return
+	}
+	key := ex.subEmbedFailureKey
+	if key.reqID != a.player.loadReqID || key.subGen != a.player.subGen || key.trackIdx != a.player.subTrackIdx {
+		return
+	}
+	if a.player.subtitleMode != 1 || !a.settings.enableSubTranslation {
+		return
+	}
+	surf := a.activeNativeSurface()
+	if surf == nil || len(a.player.nativeSnap.SubtitleTracks) == 0 || !a.activePlayerReady() {
+		// The list may be complete while the engine still drops selections
+		// behind isReadyToPlay; a later snapshot retries.
+		return
+	}
+	a.selectNativeSubtitleTrackOnce(surf, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
+}
+
+// nativeSubtitleTrackSelected reports whether the engine's latest snapshot
+// marks the embedded track wantID as the one it currently renders.
+func (a *app) nativeSubtitleTrackSelected(wantID int) bool {
+	for _, track := range a.player.nativeSnap.SubtitleTracks {
+		if track.Selected {
+			return track.ID == wantID
+		}
+	}
+	return false
+}
+
+// anyNativeSubtitleTrackSelected reports whether the engine renders any
+// embedded subtitle track right now.
+func (a *app) anyNativeSubtitleTrackSelected() bool {
+	for _, track := range a.player.nativeSnap.SubtitleTracks {
+		if track.Selected {
+			return true
+		}
+	}
+	return false
 }
 
 // playerSubtitleOpenDialog is the native picker the sidecar-subtitle import
@@ -7787,12 +8692,14 @@ func (a *app) applySubtitleMenuChange(pos time.Duration) {
 	}
 	if a.player.subtitleMode >= 2 {
 		a.startCurrentLiveSubtitleSession(pos)
-	} else if a.player.subtitleMode == 1 && a.activeNativeSurface() != nil && a.player.metrics != nil &&
-		a.player.subTrackIdx >= 0 && a.player.subTrackIdx < len(a.player.metrics.SubtitleTracks) &&
+	} else if a.player.subtitleMode == 1 && a.activeNativeSurface() != nil &&
+		a.embeddedSubtitleTrackCount() > 0 &&
 		(a.player.subCues == nil || a.player.subFromEmbedded) {
 		// A native engine renders an embedded track itself unless translation
 		// needs the Go overlay; a translation toggle must re-pick the single
-		// renderer so captions never double up or go missing.
+		// renderer so captions never double up or go missing. The track count
+		// resolves through embeddedSubtitleTrackCount so an engine-discovered
+		// track list counts even when ffprobe metrics are nil or shorter.
 		a.stopPlayerSubtitles()
 		playURL := a.activePlayerURL()
 		if a.player.lookback != nil {

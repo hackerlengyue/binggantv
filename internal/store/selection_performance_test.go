@@ -64,7 +64,9 @@ func TestConfigSelectionOnlyWritesAffectedRows(t *testing.T) {
 	}
 	seedDuplicates := func() {
 		t.Helper()
-		exec(`UPDATE configs SET selected = 2 WHERE id IN ('archived', 'duplicate', 'target')`)
+		// The archived row never holds a selection: the configs triggers clear it in the same
+		// statement that would set it, so only the non-archived rows can carry stale counts.
+		exec(`UPDATE configs SET selected = 2 WHERE id IN ('duplicate', 'target')`)
 		exec(`DELETE FROM selection_writes`)
 	}
 
@@ -79,7 +81,7 @@ func TestConfigSelectionOnlyWritesAffectedRows(t *testing.T) {
 	if err := st.SelectConfig("target"); err != nil {
 		t.Fatal(err)
 	}
-	assertWrites(selectionWrite{"archived", 2, 0}, selectionWrite{"duplicate", 2, 0}, selectionWrite{"target", 2, 1})
+	assertWrites(selectionWrite{"duplicate", 2, 0}, selectionWrite{"target", 2, 1})
 	if err := st.SelectConfig("target"); err != nil {
 		t.Fatal(err)
 	}
@@ -89,13 +91,13 @@ func TestConfigSelectionOnlyWritesAffectedRows(t *testing.T) {
 	if err := st.SaveAndSelectConfig(target); err != nil {
 		t.Fatal(err)
 	}
-	assertWrites(selectionWrite{"archived", 2, 0}, selectionWrite{"duplicate", 2, 0}, selectionWrite{"target", 2, 1})
+	assertWrites(selectionWrite{"duplicate", 2, 0}, selectionWrite{"target", 2, 1})
 
 	seedDuplicates()
 	if id, err := st.DeleteConfigAndReconcile("missing"); err != nil || id != "target" {
 		t.Fatalf("reconciled selection = %q, error = %v", id, err)
 	}
-	assertWrites(selectionWrite{"archived", 2, 0}, selectionWrite{"duplicate", 2, 0}, selectionWrite{"target", 2, 1})
+	assertWrites(selectionWrite{"duplicate", 2, 0}, selectionWrite{"target", 2, 1})
 
 	if err := st.SelectConfig(" \t "); err != nil {
 		t.Fatal(err)

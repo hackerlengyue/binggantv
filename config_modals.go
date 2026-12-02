@@ -2137,7 +2137,7 @@ func (a *app) openEditChannelModal(cfgID string, ch model.Channel, isFav bool) {
 	a.editChCatchupSource = ch[model.KeyCatchupSource]
 	a.editChHTTPProxy = ch[model.KeyHTTPProxy]
 	a.editChSOCKS5Proxy = ch[model.KeySOCKS5Proxy]
-	a.editChIsFusion = strings.TrimSpace(ch[model.KeyIsFusion]) == "1" || strings.TrimSpace(ch[model.KeyFusionAudio]) != ""
+	a.editChIsFusion = channelEditFusionActive(ch)
 	a.editChFusionVideo = ch[model.KeyFusionVideo]
 	if a.editChIsFusion && strings.TrimSpace(a.editChFusionVideo) == "" {
 		a.editChFusionVideo = ch.URL()
@@ -6037,6 +6037,14 @@ func (a *app) applyEditedChannelExtras(ch model.Channel) {
 		setOrDel(model.KeyFusionAudio, a.editChFusionAudio)
 		setOrDel(model.KeyVideoDelay, a.editChVideoDelay)
 		setOrDel(model.KeyAudioDelay, a.editChAudioDelay)
+	} else {
+		// Submitting with fusion off must not leave the row's fusion-only fields behind:
+		// a previously enabled channel would otherwise keep a stale paired stream.
+		delete(ch, model.KeyIsFusion)
+		delete(ch, model.KeyFusionVideo)
+		delete(ch, model.KeyFusionAudio)
+		delete(ch, model.KeyVideoDelay)
+		delete(ch, model.KeyAudioDelay)
 	}
 }
 
@@ -6327,23 +6335,7 @@ func (a *app) saveEditedChannel() {
 	}
 
 	// 3-way field merge: preserve freshly refreshed fields the user didn't edit, and reject competing edits.
-	mergeField := func(ch model.Channel, key, curVal, origVal, newVal string, optional bool) bool {
-		origT := strings.TrimSpace(origVal)
-		newT := strings.TrimSpace(newVal)
-		curT := strings.TrimSpace(curVal)
-		if newT == origT || newT == curT {
-			return true
-		}
-		if curT != origT {
-			return false
-		}
-		if optional && newT == "" {
-			delete(ch, key)
-		} else {
-			ch[key] = newT
-		}
-		return true
-	}
+	mergeField := channelMergeField
 
 	const maxAttempts = 4
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -6371,8 +6363,19 @@ func (a *app) saveEditedChannel() {
 		}
 		ch := cp.Channels[idx]
 		orig := a.editChOrigSnap
+		// Capture the stored URL before the fusion/URL merge rewrites it. A legacy fusion row
+		// keeps its video only in KeyURL (KeyFusionVideo empty), so the fusion merge must
+		// compare against the value the row actually held, not the URL the user just saved.
+		prevURL := ch.URL()
 		ok := mergeField(ch, model.KeyName, ch.Name(), a.editChOrigName, name, false) &&
-			mergeField(ch, model.KeyURL, ch.URL(), a.editChOrigURL, rawURL, false) &&
+			mergeEditedFusionFields(ch, orig, prevURL, channelFusionEdit{
+				submitted:  a.editChIsFusion,
+				url:        rawURL,
+				video:      a.editChFusionVideo,
+				audio:      a.editChFusionAudio,
+				videoDelay: a.editChVideoDelay,
+				audioDelay: a.editChAudioDelay,
+			}) &&
 			mergeField(ch, model.KeyGroupTitle, ch.Group(), a.editChOrigGroup, group, false) &&
 			mergeField(ch, model.KeyTvgID, ch[model.KeyTvgID], a.editChOrigTvgID, a.editChTvgID, true) &&
 			mergeField(ch, model.KeyTvgName, ch[model.KeyTvgName], orig[model.KeyTvgName], a.editChTvgName, true) &&
@@ -6384,21 +6387,6 @@ func (a *app) saveEditedChannel() {
 			mergeField(ch, model.KeyCatchupSource, ch[model.KeyCatchupSource], orig[model.KeyCatchupSource], a.editChCatchupSource, true) &&
 			mergeField(ch, model.KeyHTTPProxy, ch[model.KeyHTTPProxy], orig[model.KeyHTTPProxy], a.editChHTTPProxy, true) &&
 			mergeField(ch, model.KeySOCKS5Proxy, ch[model.KeySOCKS5Proxy], orig[model.KeySOCKS5Proxy], a.editChSOCKS5Proxy, true)
-		if ok && a.editChIsFusion {
-			origVid := orig[model.KeyFusionVideo]
-			if origVid == "" {
-				origVid = a.editChOrigURL
-			}
-			curVid := ch[model.KeyFusionVideo]
-			if curVid == "" {
-				curVid = ch.URL()
-			}
-			ch[model.KeyIsFusion] = "1"
-			ok = mergeField(ch, model.KeyFusionVideo, curVid, origVid, a.editChFusionVideo, false) &&
-				mergeField(ch, model.KeyFusionAudio, ch[model.KeyFusionAudio], orig[model.KeyFusionAudio], a.editChFusionAudio, false) &&
-				mergeField(ch, model.KeyVideoDelay, ch[model.KeyVideoDelay], orig[model.KeyVideoDelay], a.editChVideoDelay, true) &&
-				mergeField(ch, model.KeyAudioDelay, ch[model.KeyAudioDelay], orig[model.KeyAudioDelay], a.editChAudioDelay, true)
-		}
 		if !ok {
 			a.editChError = tr("目标频道在刷新后已变更，请关闭后重新编辑")
 			return
@@ -6482,7 +6470,6 @@ type channelEditSnapshot struct {
 	selected bool
 
 	origName         string
-	origURL          string
 	origGroup        string
 	origTvgID        string
 	origLogo         string
@@ -6549,8 +6536,19 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 		}
 		ch := cp.Channels[idx]
 		orig := w.origSnap
+		// Capture the stored URL before the fusion/URL merge rewrites it. A legacy fusion row
+		// keeps its video only in KeyURL (KeyFusionVideo empty), so the fusion merge must
+		// compare against the value the row actually held, not the URL the user just saved.
+		prevURL := ch.URL()
 		ok := mergeField(ch, model.KeyName, ch.Name(), w.origName, form.name, false) &&
-			mergeField(ch, model.KeyURL, ch.URL(), w.origURL, form.rawURL, false) &&
+			mergeEditedFusionFields(ch, orig, prevURL, channelFusionEdit{
+				submitted:  w.isFusion,
+				url:        form.rawURL,
+				video:      w.fusionVideo,
+				audio:      w.fusionAudio,
+				videoDelay: w.videoDelay,
+				audioDelay: w.audioDelay,
+			}) &&
 			mergeField(ch, model.KeyGroupTitle, ch.Group(), w.origGroup, form.group, false) &&
 			mergeField(ch, model.KeyTvgID, ch[model.KeyTvgID], w.origTvgID, w.newTvgID, true) &&
 			mergeField(ch, model.KeyTvgName, ch[model.KeyTvgName], orig[model.KeyTvgName], w.newTvgName, true) &&
@@ -6562,21 +6560,6 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 			mergeField(ch, model.KeyCatchupSource, ch[model.KeyCatchupSource], orig[model.KeyCatchupSource], w.newCatchupSource, true) &&
 			mergeField(ch, model.KeyHTTPProxy, ch[model.KeyHTTPProxy], orig[model.KeyHTTPProxy], w.newHTTPProxy, true) &&
 			mergeField(ch, model.KeySOCKS5Proxy, ch[model.KeySOCKS5Proxy], orig[model.KeySOCKS5Proxy], w.newSOCKS5Proxy, true)
-		if ok && w.isFusion {
-			origVid := orig[model.KeyFusionVideo]
-			if origVid == "" {
-				origVid = w.origURL
-			}
-			curVid := ch[model.KeyFusionVideo]
-			if curVid == "" {
-				curVid = ch.URL()
-			}
-			ch[model.KeyIsFusion] = "1"
-			ok = mergeField(ch, model.KeyFusionVideo, curVid, origVid, w.fusionVideo, false) &&
-				mergeField(ch, model.KeyFusionAudio, ch[model.KeyFusionAudio], orig[model.KeyFusionAudio], w.fusionAudio, false) &&
-				mergeField(ch, model.KeyVideoDelay, ch[model.KeyVideoDelay], orig[model.KeyVideoDelay], w.videoDelay, true) &&
-				mergeField(ch, model.KeyAudioDelay, ch[model.KeyAudioDelay], orig[model.KeyAudioDelay], w.audioDelay, true)
-		}
 		if !ok {
 			return nil, observed, fmt.Errorf("%s", w.msgs.changedDuring)
 		}
@@ -6638,6 +6621,221 @@ func channelMergeField(ch model.Channel, key, curVal, origVal, newVal string, op
 	return true
 }
 
+// channelEditFusionActive reports whether the Edit Channel modal presents ch as a fusion
+// channel: the canonical flag, or a legacy row that still carries an independent audio stream.
+func channelEditFusionActive(ch model.Channel) bool {
+	return strings.TrimSpace(ch[model.KeyIsFusion]) == "1" || strings.TrimSpace(ch[model.KeyFusionAudio]) != ""
+}
+
+// channelFusionEdit is the fusion state the Edit Channel form submitted: the toggle, the
+// fusion-only fields, and the single URL field the same form submits when the toggle is off.
+type channelFusionEdit struct {
+	submitted  bool
+	url        string
+	video      string
+	audio      string
+	videoDelay string
+	audioDelay string
+}
+
+// fusionVideoBaseline is the video state the Edit Channel modal loaded, kept as the two raw
+// copies so each stored key can be compared against the exact value it held when the form
+// opened. effective is the single logical video the modal presented.
+type fusionVideoBaseline struct {
+	origFusion bool   // whether the modal loaded the row as fusion
+	rawURL     string // stored KeyURL
+	fusionVid  string // stored KeyFusionVideo (only active when origFusion is true)
+	effective  string // the one video the modal showed
+}
+
+// fusionVideoBaselineFor derives the baseline from the modal's snapshot of the stored row. A row
+// the modal presented as plain has no fusion video baseline even when a leftover KeyFusionVideo
+// is still stored: its logical video is KeyURL, and any fusion video present later on a refreshed
+// fusion row is evaluated as a fresh concurrent value rather than compared against KeyURL.
+func fusionVideoBaselineFor(orig model.Channel, origFusion bool) fusionVideoBaseline {
+	rawURL := strings.TrimSpace(orig[model.KeyURL])
+	fusionVid := strings.TrimSpace(orig[model.KeyFusionVideo])
+	effective := fusionVid
+	if !origFusion {
+		fusionVid = ""
+		effective = rawURL
+	} else if effective == "" {
+		// Legacy fusion rows keep their video only in KeyURL.
+		effective = rawURL
+	}
+	return fusionVideoBaseline{
+		origFusion: origFusion,
+		rawURL:     rawURL,
+		fusionVid:  fusionVid,
+		effective:  effective,
+	}
+}
+
+// mergeEditedFusionFields applies the Edit Channel 3-way merge to the fusion toggle, the
+// fusion-only fields, and KeyURL, which on a fusion row is the same logical video stream. The
+// synchronous and asynchronous save paths both call it so their behavior can never diverge.
+//
+// Fusion is classified with the same legacy-aware predicate the editor uses for both the loaded
+// and the stored row, so a row that carries only KeyFusionAudio (or keeps its video only in
+// KeyURL) is still fusion and saving it materializes the canonical is-fusion flag and both video
+// copies instead of stripping them. The video is merged as ONE logical field: each stored copy
+// is compared against its own loaded value, which tells a concurrent refresh's video apart from
+// the submitted edit even when the two copies no longer agree.
+func mergeEditedFusionFields(ch, orig model.Channel, prevURL string, edit channelFusionEdit) bool {
+	origFusion := channelEditFusionActive(orig)
+	curFusion := channelEditFusionActive(ch)
+	baseline := fusionVideoBaselineFor(orig, origFusion)
+
+	// 3-way merge on the fusion toggle. Leaving the toggle as the modal loaded it keeps a
+	// concurrent enable/disable in charge, exactly as the field merge keeps a concurrent
+	// refresh for every other field; an explicit toggle transition wins.
+	mergedFusion := curFusion
+	switch {
+	case origFusion && !edit.submitted:
+		mergedFusion = false // explicit disable
+	case !origFusion && edit.submitted:
+		mergedFusion = true // explicit enable
+	}
+
+	submittedVideo := edit.video
+	if !edit.submitted {
+		// The submitted form had a single URL field, so that field carries the video the
+		// user saw rather than the (possibly stale) fusion video input.
+		submittedVideo = edit.url
+	}
+
+	if !mergedFusion {
+		// Accepted disable (or a row that was never fusion): clear the fusion-only fields so
+		// a stale paired stream never outlives the toggle.
+		delete(ch, model.KeyIsFusion)
+		delete(ch, model.KeyFusionVideo)
+		delete(ch, model.KeyFusionAudio)
+		delete(ch, model.KeyVideoDelay)
+		delete(ch, model.KeyAudioDelay)
+
+		if origFusion && !curFusion && edit.submitted {
+			// A concurrent refresh disabled fusion while the modal still showed it on. The
+			// fusion form's URL is the fusion video, not the plain link the refresh retained,
+			// so a pure rename must leave the refreshed KeyURL alone instead of merging that
+			// video into it. Editing any fusion-only field against a fusion arrangement that
+			// no longer exists cannot be applied and is reported as a conflict.
+			if strings.TrimSpace(submittedVideo) != baseline.effective ||
+				strings.TrimSpace(edit.audio) != strings.TrimSpace(orig[model.KeyFusionAudio]) ||
+				strings.TrimSpace(edit.videoDelay) != strings.TrimSpace(orig[model.KeyVideoDelay]) ||
+				strings.TrimSpace(edit.audioDelay) != strings.TrimSpace(orig[model.KeyAudioDelay]) {
+				return false
+			}
+			return true
+		}
+		return channelMergeField(ch, model.KeyURL, prevURL, orig[model.KeyURL], edit.url, false)
+	}
+
+	acceptedVideo, ok := mergeEditedFusionVideo(baseline, curFusion,
+		strings.TrimSpace(prevURL), strings.TrimSpace(ch[model.KeyFusionVideo]), submittedVideo)
+	if !ok {
+		return false
+	}
+	// The accepted merge leaves one logical video: a legacy audio-only fusion row becomes
+	// canonical (is-fusion set, both copies filled) instead of losing its paired stream.
+	ch[model.KeyIsFusion] = "1"
+	ch[model.KeyURL] = acceptedVideo
+	if acceptedVideo == "" {
+		delete(ch, model.KeyFusionVideo)
+	} else {
+		ch[model.KeyFusionVideo] = acceptedVideo
+	}
+	return channelMergeField(ch, model.KeyFusionAudio, ch[model.KeyFusionAudio], orig[model.KeyFusionAudio], edit.audio, false) &&
+		channelMergeField(ch, model.KeyVideoDelay, ch[model.KeyVideoDelay], orig[model.KeyVideoDelay], edit.videoDelay, true) &&
+		channelMergeField(ch, model.KeyAudioDelay, ch[model.KeyAudioDelay], orig[model.KeyAudioDelay], edit.audioDelay, true)
+}
+
+// resolveRefreshedFusionVideoPair extracts the single video from two freshly written fusion
+// copies. A legacy refresh that omits KeyFusionVideo (or clears it while moving KeyURL) carries
+// the video in KeyURL; an empty KeyURL defers to KeyFusionVideo; two distinct non-empty values
+// are ambiguous and rejected.
+func resolveRefreshedFusionVideoPair(curRawURL, curFusionVid string) (string, bool) {
+	switch {
+	case curRawURL == "" && curFusionVid == "":
+		return "", false
+	case curFusionVid == "":
+		return curRawURL, true
+	case curRawURL == "":
+		return curFusionVid, true
+	case curRawURL == curFusionVid:
+		return curRawURL, true
+	default:
+		return "", false
+	}
+}
+
+// mergeEditedFusionVideo resolves the video a concurrent refresh left in the stored row, then
+// runs the standard 3-way merge against the video the modal submitted. When the modal loaded a
+// fusion row, both stored copies are compared against their own loaded values: an untouched
+// KeyURL can coexist with a refreshed fusion video (and the reverse), while two unrelated new
+// values mean the refresh itself is ambiguous. When the modal loaded a plain row, there was no
+// prior fusion video baseline: a still-plain row carries its video solely in KeyURL, while a
+// concurrent fusion enable must present a coherent pair (matching copies or one empty).
+func mergeEditedFusionVideo(orig fusionVideoBaseline, curFusion bool, curRawURL, curFusionVid, submittedVid string) (string, bool) {
+	curRawURL = strings.TrimSpace(curRawURL)
+	curFusionVid = strings.TrimSpace(curFusionVid)
+	submittedVid = strings.TrimSpace(submittedVid)
+
+	// Resolve the refresh's logical video first, from the copies that actually moved.
+	var refreshedVid string
+	switch {
+	case !orig.origFusion && !curFusion:
+		// Row was plain when loaded and is still plain (user explicitly enabled fusion).
+		// Any leftover KeyFusionVideo on the plain stored row is stale and ignored.
+		refreshedVid = curRawURL
+	case !orig.origFusion && curFusion:
+		// A concurrent refresh enabled fusion on a row the modal loaded as plain. Neither
+		// stored copy inherits a prior fusion baseline, so conflicting non-empty URLs must
+		// be rejected even when one happens to equal the old plain KeyURL.
+		var ok bool
+		refreshedVid, ok = resolveRefreshedFusionVideoPair(curRawURL, curFusionVid)
+		if !ok {
+			return "", false
+		}
+	default:
+		urlChanged := curRawURL != orig.rawURL
+		fusionVidChanged := curFusionVid != orig.fusionVid
+		switch {
+		case !urlChanged && !fusionVidChanged:
+			refreshedVid = orig.effective
+		case urlChanged && !fusionVidChanged:
+			// Only KeyURL moved. A non-empty value is the refresh's new video; a cleared URL
+			// defers to the fusion video the refresh left untouched.
+			refreshedVid = curRawURL
+			if refreshedVid == "" {
+				refreshedVid = curFusionVid
+			}
+		case !urlChanged && fusionVidChanged:
+			// KeyFusionVideo moved, or the refresh cleared it back to the legacy KeyURL-only
+			// layout, in which case KeyURL carries the video.
+			refreshedVid = curFusionVid
+			if refreshedVid == "" {
+				refreshedVid = curRawURL
+			}
+		default:
+			// Both copies moved; resolve legacy/matching pairs and reject two distinct non-empty URLs.
+			var ok bool
+			refreshedVid, ok = resolveRefreshedFusionVideoPair(curRawURL, curFusionVid)
+			if !ok {
+				return "", false
+			}
+		}
+	}
+
+	// Standard 3-way merge between the loaded, refreshed and submitted videos.
+	if submittedVid == orig.effective {
+		return refreshedVid, true
+	}
+	if refreshedVid == orig.effective || refreshedVid == submittedVid {
+		return submittedVid, true
+	}
+	return "", false
+}
+
 // saveEditedChannelAsync persists an Edit Channel submit off the UI thread (BUG-025): the
 // SQLite read, the deep playlist clone, the 3-way merge, NormalizeDefaults, the JSON marshal
 // and up to four CAS retries no longer run on the UI thread, and the write is registered with
@@ -6653,7 +6851,6 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 		entryID:          a.editChEntryID,
 		selected:         cur.Selected,
 		origName:         a.editChOrigName,
-		origURL:          a.editChOrigURL,
 		origGroup:        a.editChOrigGroup,
 		origTvgID:        a.editChOrigTvgID,
 		origLogo:         a.editChOrigLogo,

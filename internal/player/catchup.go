@@ -159,13 +159,18 @@ func (s *LookBackSession) AdvanceToNextProgram(
 		remaining = append(remaining, p)
 	}
 	s.FollowingPrograms = remaining
+	// Classify the next window by the rule that built its URL, not by the
+	// window playback is leaving: a channel can switch between template-less
+	// shift playback and a bounded archive template, and the two have
+	// different finiteness and live-edge semantics.
+	mode, template := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
 	next = &LookBackSession{
 		ChannelKey:          s.ChannelKey,
 		ProgramTitle:        prog.Title,
 		ProgramStart:        prog.Start,
 		ProgramEnd:          prog.End,
 		CatchupURL:          catchupURL,
-		IsShift:             s.IsShift,
+		IsShift:             mode == "shift" && template == "",
 		FollowsLiveTimeline: prog.End.IsZero() || prog.End.After(now),
 		FollowingPrograms:   append([]LookBackProgram(nil), remaining...),
 	}
@@ -174,10 +179,12 @@ func (s *LookBackSession) AdvanceToNextProgram(
 
 // IsFiniteCatchup reports whether a catchup window is a bounded past archive
 // whose HLS output will never grow again. Only completed programmes qualify.
-// Live-following catchups and template-less "shift" streams
-// without a bounded past end keep following the live timeline, so they must be
-// treated as live (rolling HLS segments) instead of finite (hls_list_size=0,
-// which retains every segment and would grow the temp directory without bound).
+// Live-following catchups always stay non-finite, and so does template-less
+// "shift" catchup: catchupURLAt builds that URL from the programme start and
+// the live edge (utc/lutc) with no end bound, so even a completed programme
+// leaves a window the origin keeps appending to. Such windows must keep rolling
+// HLS segments instead of finite output (hls_list_size=0, which retains every
+// segment and would grow the temp directory without bound).
 func IsFiniteCatchup(ch model.Channel, cfgCatchup, cfgCatchupSource string, start, end, now time.Time, followsLive bool) bool {
 	mode, template := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
 	return catchupWindowIsFinite(mode == "shift" && template == "", start, end, now, followsLive)
@@ -185,12 +192,10 @@ func IsFiniteCatchup(ch model.Channel, cfgCatchup, cfgCatchupSource string, star
 
 // catchupWindowIsFinite is the window-shaped core of IsFiniteCatchup.
 func catchupWindowIsFinite(isShift bool, start, end, now time.Time, followsLive bool) bool {
-	if followsLive {
-		return false
-	}
-	if isShift && (end.IsZero() || end.After(now)) {
-		// Shift playback starts at the live edge: an open or still-airing end
-		// means the window is still being appended to by the origin.
+	if followsLive || isShift {
+		// Template-less shift playback is open-ended by construction (see
+		// IsFiniteCatchup): a guide end in the past does not bound the origin
+		// window, so it must never count as a finite archive.
 		return false
 	}
 	if end.IsZero() || end.After(now) {
@@ -201,8 +206,8 @@ func catchupWindowIsFinite(isShift bool, start, end, now time.Time, followsLive 
 }
 
 // IsFinite reports whether this catchup session is a bounded past archive.
-// Live-following sessions and shift sessions without a bounded past end report
-// false so callers keep rolling segment deletion enabled.
+// Live-following sessions and template-less shift sessions report false so
+// callers keep rolling segment deletion enabled.
 func (s *LookBackSession) IsFinite(now time.Time) bool {
 	if s == nil || isOpenFlussonicHLS(s.CatchupURL) {
 		return false

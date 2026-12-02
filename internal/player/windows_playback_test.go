@@ -50,7 +50,13 @@ func TestWindowsMediaInput(t *testing.T) {
 	if path, _, err := prepareExternalTarget("file:///D:/片%20库/100%.ts", "windows"); err != nil || path != `D:\片 库\100%.ts` {
 		t.Errorf("legacy external path = %q, %v", path, err)
 	}
-	for _, input := range []string{"file:///C:/clip%00.ts", "file:///D:/invalid%xx", "file:////?/UNC/media.example/share/x.mp4"} {
+	// The literal-percent repair is shared by the external launcher, the relay
+	// and the built-in guard, so a legacy malformed escape resolves to the
+	// same literal file name everywhere instead of splitting the decision.
+	if got, err := resolveMediaInput("file:///D:/invalid%xx", true); err != nil || got != `D:\invalid%xx` {
+		t.Errorf("resolveMediaInput(invalid escape) = %q, %v; want the literal file name", got, err)
+	}
+	for _, input := range []string{"file:///C:/clip%00.ts", "file:////?/UNC/media.example/share/x.mp4"} {
 		if _, err := resolveMediaInput(input, true); err == nil {
 			t.Errorf("accepted invalid input %q", input)
 		}

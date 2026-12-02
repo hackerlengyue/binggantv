@@ -439,6 +439,25 @@ func ResolveHLSPreselect(
 	headers map[string]string,
 	fallbackUA string,
 ) (*HLSResolution, error) {
+	return resolveHLSPreselectNominated(ctx, client, masterURL, pref, headers, fallbackUA,
+		connectionNominatedHeaders(headers))
+}
+
+// resolveHLSPreselectNominated is ResolveHLSPreselect with the origin's
+// Connection nomination supplied by the caller. The relay captures the
+// nomination before a cross-origin strip removes the Connection header, so
+// recomputing it from the filtered map would silently restore fields the
+// origin declared hop-by-hop — Go re-adds Referer itself on every redirect hop
+// and a deleted User-Agent key falls back to the transport's own agent.
+func resolveHLSPreselectNominated(
+	ctx context.Context,
+	client *http.Client,
+	masterURL string,
+	pref PreferredDPI,
+	headers map[string]string,
+	fallbackUA string,
+	nominated map[string]struct{},
+) (*HLSResolution, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, masterURL, nil)
 	if err != nil {
 		return nil, err
@@ -450,11 +469,30 @@ func ResolveHLSPreselect(
 	if client == nil {
 		client = source.DefaultHTTPClient(10 * time.Second)
 	}
-	client = wrapSameOriginClientWithJar(client, nil, masterURL)
+	if nominatedHas(nominated, "accept-encoding") {
+		if disabled, changed := disableCompressionRoundTripper(client.Transport); changed {
+			cp := *client
+			cp.Transport = disabled
+			defer cp.CloseIdleConnections()
+			client = &cp
+		} else if disabledClient, changed := source.WithDisabledCompression(client); changed {
+			// Preserves source retry/backoff wrappers and restricted-dial guards
+			// (including proxy policy and both direct/proxied halves) and handles
+			// a replaced non-*http.Transport http.DefaultTransport without panicking.
+			defer disabledClient.CloseIdleConnections()
+			client = disabledClient
+		}
+	}
+	client = wrapSameOriginClientWithJarNominated(client, nil, masterURL, nominated)
 	if !initialRestricted {
 		// A relayDialTransport is already a public-dial guard; wrapping it again
 		// through source.WithRestrictedDialGuard would unwrap only its direct
-		// half and lose the configured proxy policy.
+		// half and lose the configured proxy policy. A transport with protocols
+		// registered through RegisterProtocol is guarded like any other: the
+		// guard's transport clones carry those handlers (CloneHTTPTransport),
+		// so a registered "http"/"https" handler still answers its scheme and a
+		// handler that returns http.ErrSkipAltProtocol falls through to the
+		// guarded dialer. The redirect check below still confines every hop.
 		if !source.IsRestrictedDialGuarded(client) && !isRelayDialGuarded(client) {
 			guarded := source.WithRestrictedDialGuard(client)
 			if guarded != client {
@@ -471,7 +509,14 @@ func ResolveHLSPreselect(
 		}
 	}
 	source.ForwardHLSDeliveryDirectives(req.URL, nil)
-	source.ApplyHeaders(req, headers, fallbackUA)
+	applyRelayRequestHeadersNominated(req, headers, fallbackUA, nominated)
+	if _, hopByHop := nominated["user-agent"]; hopByHop {
+		// Deleting the key would make net/http fall back to its own
+		// "Go-http-client/1.1". An empty value keeps the key present, so no
+		// configured, fallback or transport-generated agent is sent on a hop
+		// whose origin nominated User-Agent.
+		req.Header["User-Agent"] = []string{""}
+	}
 	// Variant selection needs the complete master playlist.
 	req.Header.Del("Range")
 	resp, err := client.Do(req)

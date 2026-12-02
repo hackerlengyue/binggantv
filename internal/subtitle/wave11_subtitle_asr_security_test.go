@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -169,8 +168,8 @@ func TestWave11ASRDownloadBoundsAggregateStagingBytes(t *testing.T) {
 			if !slices.Equal(requests, []string{"/first", "/second"}) {
 				t.Errorf("requests = %v, want to stop at second file", requests)
 			}
-			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
-				t.Errorf("failed install left %v in model directory: %v", entries, err)
+			if entries := asrModelDirEntries(t, root); len(entries) != 0 {
+				t.Errorf("failed install left %v in model directory", entries)
 			}
 		})
 	}

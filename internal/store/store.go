@@ -34,14 +34,37 @@ import (
 const configRevSeqKey = "__internal_config_rev_seq"
 
 // storeSchemaVersion is the PRAGMA user_version this build writes after its startup
-// migrations complete. Version 4 separates playback state and marks a database whose configs table has every column
-// (including the category_map_json derived cache), whose lookup
+// migrations complete. Version 4 separates playback state and marks a database whose configs
+// table has every column (including the category_map_json derived cache), whose lookup
 // indexes exist, whose favorite and recently-played keys were canonicalized, and whose config
 // revision sequence was seeded, so a later Open can skip those passes entirely instead of
 // rescanning every favorite row and the configs table on each launch.
 // Bump it whenever init gains a migration, and make the new migration run for every stored
 // version below the new value.
+//
+// The archive=1,selected=1 repair and its SQLite triggers are deliberately NOT a versioned
+// migration: they run on every Open regardless of user_version. Another build sharing this
+// database (for example a v4 build that does not know any newer marker) can reintroduce the
+// split-brain pair at any time, and only the triggers stop it at the SQL layer. Keeping the
+// constant at 4 also keeps user_version compatible with v4's favorite-marker logic: a v4
+// restore of legacy keys lowers any version above 3 to legacyFavoritesPendingSchemaVersion,
+// so this build and v4 both rerun their favorite repair on the next Open.
 const storeSchemaVersion = 4
+
+// legacyFavoritesPendingSchemaVersion marks a database whose favorites table may still hold
+// pre-canonicalization keys after a restore. It must stay below 4: a version 4 build (this one
+// included) treats user_version 4 as "every favorite key is already canonical" and skips its
+// startup repair entirely, so a restore that leaves legacy keys has to write a marker those
+// builds still consider pending. Every build at version 4 or later reruns its whole migration
+// block for any stored version below its own, so 3 makes each of them repair the restored rows
+// on the next Open.
+const legacyFavoritesPendingSchemaVersion = 3
+
+// prereleaseSchemaVersionV5 was briefly written by an intermediate build with the same
+// table schema as v4. Leaving user_version at 5 breaks an older v4 backup restore (which
+// only lowers user_version when it equals 4), so Open repairs favorite keys on a v5
+// database and normalizes user_version back to 4 (or 3 if a collision left legacy keys).
+const prereleaseSchemaVersionV5 = 5
 
 // Store persists configurations, favorites, and settings in pure-Go SQLite.
 type Store struct {
@@ -366,11 +389,38 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	if err != nil {
 		return err
 	}
-	if userVersion >= storeSchemaVersion {
+	if userVersion < storeSchemaVersion {
+		if err := ensureConfigColumns(tx); err != nil {
+			return err
+		}
+	}
+	// The archive/selection invariant is repaired and enforced on every open, even when
+	// user_version is current: another build sharing this database does not run these
+	// migrations and can still write the split-brain pair with its unpatched SQL. The triggers
+	// make the invariant hold at the SQLite layer, and the idempotent repair cleans up rows a
+	// pre-trigger build already left behind.
+	if err := clearArchivedConfigSelection(tx); err != nil {
+		return err
+	}
+	if err := ensureArchiveSelectionTriggers(tx); err != nil {
+		return err
+	}
+	if userVersion == prereleaseSchemaVersionV5 {
+		canonical, err := migrateFavoriteKeys(tx)
+		if err != nil {
+			return err
+		}
+		targetVersion := legacyFavoritesPendingSchemaVersion
+		if canonical {
+			targetVersion = storeSchemaVersion
+		}
+		if err := setSchemaVersion(tx, targetVersion); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}
-	if err := ensureConfigColumns(tx); err != nil {
-		return err
+	if userVersion >= storeSchemaVersion {
+		return tx.Commit()
 	}
 	if err := createIndexes(tx); err != nil {
 		return err
@@ -426,6 +476,76 @@ CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_
 `
 	if _, err := tx.Exec(indexes); err != nil {
 		return fmt.Errorf("init indexes: %w", err)
+	}
+	return nil
+}
+
+// clearArchivedConfigSelection repairs databases written by builds that persisted the
+// split-brain pair archive=1,selected=1 when a selected config was archived through
+// SaveConfig. Every current write and read path treats an archived config as unselected
+// (writeConfigRow forces the flag to 0 and SelectedConfigID filters on archive = 0), but the
+// stored flag itself survived, so GetConfig and the list paths kept reporting the archived
+// row as selected and a later unarchived save silently applied it. The statement is
+// idempotent and runs on every open, never behind the version marker: a database that a v4
+// build dirtied while user_version already said 4 must still be repaired.
+func clearArchivedConfigSelection(tx *sql.Tx) error {
+	if _, err := tx.Exec(`UPDATE configs SET selected = 0 WHERE archive != 0 AND selected != 0`); err != nil {
+		return fmt.Errorf("clear archived config selection: %w", err)
+	}
+	return nil
+}
+
+// ensureArchiveSelectionTriggers installs the SQLite-level backstop for the archive/selection
+// invariant. This build's Go writers already force selected=0 for archived rows, but an older
+// build sharing the database does not: its unpatched SQL can archive a selected config with
+// UPDATE configs SET archive=1, or insert archive=1,selected=1 directly. The triggers clear
+// selected inside the same statement, so no reader — including the older build — ever observes
+// the split-brain pair. CREATE TRIGGER IF NOT EXISTS makes the call idempotent, and the
+// trigger bodies only modify selected (never rev or updated_at), so they cannot disturb the
+// revision CAS or RETURNING contracts.
+//
+// Recursion is not a concern: the body sets selected=0, which makes the WHEN clause false. Even
+// with PRAGMA recursive_triggers enabled the trigger can fire at most once more and then
+// immediately terminates.
+func ensureArchiveSelectionTriggers(tx *sql.Tx) error {
+	specs := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "configs_clear_selected_on_archive_insert",
+			ddl: `CREATE TRIGGER configs_clear_selected_on_archive_insert
+AFTER INSERT ON configs
+WHEN NEW.archive != 0 AND NEW.selected != 0
+BEGIN
+	UPDATE configs SET selected = 0 WHERE rowid = NEW.rowid;
+END`,
+		},
+		{
+			name: "configs_clear_selected_on_archive_update",
+			ddl: `CREATE TRIGGER configs_clear_selected_on_archive_update
+AFTER UPDATE OF archive, selected ON configs
+WHEN NEW.archive != 0 AND NEW.selected != 0
+BEGIN
+	UPDATE configs SET selected = 0 WHERE rowid = NEW.rowid;
+END`,
+		},
+	}
+	for _, spec := range specs {
+		var existingSQL sql.NullString
+		err := tx.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`, spec.name).Scan(&existingSQL)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("inspect trigger %s: %w", spec.name, err)
+		}
+		if err == nil && existingSQL.Valid && strings.Contains(existingSQL.String, "WHERE rowid = NEW.rowid") {
+			continue
+		}
+		if _, err := tx.Exec(`DROP TRIGGER IF EXISTS ` + spec.name); err != nil {
+			return fmt.Errorf("drop stale trigger %s: %w", spec.name, err)
+		}
+		if _, err := tx.Exec(spec.ddl); err != nil {
+			return fmt.Errorf("create trigger %s: %w", spec.name, err)
+		}
 	}
 	return nil
 }
@@ -1306,11 +1426,12 @@ func (s *Store) SavePreparedConfig(p *PreparedConfigSave) error {
 // and inserts/updates a pre-marshaled Config without changing the currently selected config.
 // A named proxy deleted while this save was being prepared is cleared inside the same
 // transaction (clearMissingConfigProxyTx), and p.Config.ProxyID comes back as persisted.
+// A failed save leaves the caller's Selected flag untouched; other fields such as Seq,
+// ProxyID and Rev may already have been staged for the attempted write.
 func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps map[string]ExpectedDepState) error {
 	if p == nil || p.Config == nil {
 		return errors.New("nil prepared config")
 	}
-	p.Config.Selected = false
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -1323,7 +1444,8 @@ func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps m
 	if err := assignPreparedConfigSeqTx(tx, p); err != nil {
 		return err
 	}
-	if err := execSaveConfig(tx, p, false); err != nil {
+	inserted, err := execSaveConfig(tx, p, false, false)
+	if err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1332,6 +1454,13 @@ func (s *Store) SavePreparedConfigWithDeps(p *PreparedConfigSave, expectedDeps m
 	// A config row carries the source URL, Xtream credentials and per-channel headers, so its
 	// WAL frames are credentials too.
 	s.tightenSidecarPermissions()
+	if p.Config.Archive || inserted {
+		// writeConfigRow persisted selected=0: an archived config is never selected, and a
+		// plain save never marks a newly inserted row selected. Publish that committed state
+		// onto the caller's copy only now that the transaction committed: a failed save
+		// (for example ErrConfigConflict) must leave Selected exactly as the caller passed it.
+		p.Config.Selected = false
+	}
 	return nil
 }
 
@@ -1348,13 +1477,25 @@ func (s *Store) SaveConfig(cfg *model.Config) error {
 	return nil
 }
 
-func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) error {
+// execSaveConfig writes the prepared config and reports whether the upsert created a new row.
+// Plain callers publish selected=false onto a newly inserted config after commit because
+// writeConfigRow persists a plain insert as selected=0, while forceSelected stages the
+// selection for SaveAndSelectConfig without mutating the caller's Config before commit.
+func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected, forceSelected bool) (bool, error) {
 	cfg := p.Config
 	// Both callers run this inside their write transaction, so the config row and the proxy
 	// lookup below are atomic with DeleteUserProxyWithRevs: a prepared save whose named proxy
 	// was deleted in the meantime is persisted (and handed back) following the global proxy.
 	if err := clearMissingConfigProxyTx(ex, cfg); err != nil {
-		return err
+		return false, err
+	}
+	// The selected count is only published after commit, so detect an insert here: an existing
+	// row keeps its stored selected flag on a plain save, a new row is persisted as selected=0.
+	var probe int
+	err := ex.QueryRow(`SELECT 1 FROM configs WHERE id = ?`, cfg.ID).Scan(&probe)
+	inserted := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !inserted {
+		return false, fmt.Errorf("inspect config %s: %w", cfg.ID, err)
 	}
 	// A newly inserted config must never reuse a revision number that was already issued.
 	// Replace restores delete rows but keep the persistent sequence, so allocating the
@@ -1364,7 +1505,7 @@ func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) er
 	// and keeps incrementing the stored row instead.
 	revSeq, err := configRevSeqValueTx(ex)
 	if err != nil {
-		return err
+		return false, err
 	}
 	insertRev := revSeq
 	if revSeq < math.MaxInt64 {
@@ -1374,16 +1515,19 @@ func execSaveConfig(ex sqlExecer, p *PreparedConfigSave, updateSelected bool) er
 		var currentRev int64
 		err := ex.QueryRow(`SELECT rev FROM configs WHERE id = ?`, cfg.ID).Scan(&currentRev)
 		if errors.Is(err, sql.ErrNoRows) || currentRev == math.MaxInt64 {
-			return errors.New("config revision exhausted")
+			return false, errors.New("config revision exhausted")
 		}
 		if err != nil {
-			return fmt.Errorf("read config %s revision: %w", cfg.ID, err)
+			return false, fmt.Errorf("read config %s revision: %w", cfg.ID, err)
 		}
 	}
-	return writeConfigRow(ex, p, updateSelected, insertRev, false)
+	if err := writeConfigRow(ex, p, updateSelected, insertRev, false, forceSelected); err != nil {
+		return false, err
+	}
+	return inserted, nil
 }
 
-func writeConfigRow(ex sqlExecer, p *PreparedConfigSave, updateSelected bool, revision int64, restore bool) error {
+func writeConfigRow(ex sqlExecer, p *PreparedConfigSave, updateSelected bool, revision int64, restore, forceSelected bool) error {
 	cfg := p.Config
 	const upsertConfig = `
 INSERT INTO configs (
@@ -1430,11 +1574,25 @@ INSERT INTO configs (
 	exp_date=excluded.exp_date,
 	merge_source_ids_json=excluded.merge_source_ids_json,
 	proxy_id=excluded.proxy_id,
-	selected=CASE WHEN ? THEN excluded.selected ELSE configs.selected END,
+	selected=CASE
+		WHEN excluded.archive != 0 THEN 0
+		WHEN ? THEN excluded.selected
+		ELSE configs.selected
+	END,
 	rev=CASE WHEN ? THEN excluded.rev ELSE configs.rev + 1 END,
 	updated_at=excluded.updated_at
 RETURNING rev;
 `
+	// An archived config is never selected, so even an insert must never persist the
+	// split-brain pair archive=1,selected=1. Selection is only written by a save that is
+	// allowed to change the active config (updateSelected); the ON CONFLICT arm enforces
+	// the same rule by clearing selection whenever the incoming row is archived, regardless
+	// of updateSelected. forceSelected stages SaveAndSelectConfig's selection for the SQL
+	// write without mutating the caller's Config before the transaction commits.
+	selectedVal := 0
+	if updateSelected && !cfg.Archive && (forceSelected || cfg.Selected) {
+		selectedVal = 1
+	}
 	var newRev int64
 	err := ex.QueryRow(upsertConfig,
 		cfg.ID, cfg.DisplayTitle(), string(cfg.Type), cfg.RemoteURL, cfg.Username, cfg.Password, cfg.EPGURL,
@@ -1443,7 +1601,7 @@ RETURNING rev;
 		cfg.ChannelCount, cfg.Seq, cfg.RefreshInterval, boolToInt(cfg.AutoRefresh), boolToInt(cfg.AutoRefreshPreview),
 		boolToInt(cfg.NoPreview), boolToInt(cfg.HideDelay), boolToInt(cfg.Archive), boolToInt(cfg.Invalid),
 		cfg.ExpDate, p.mergeIDsJSON, cfg.ProxyID, p.categoryMapJSON,
-		boolToInt(cfg.Selected), revision,
+		selectedVal, revision,
 		cfg.CreatedAt.Unix(), cfg.UpdatedAt.Unix(), updateSelected, restore,
 	).Scan(&newRev)
 	if err != nil {
@@ -1460,6 +1618,10 @@ RETURNING rev;
 			return err
 		}
 	}
+	// The persisted selected flag is deliberately not mirrored onto cfg here: callers publish
+	// the committed state (false for archived rows and plain inserts, true for select-saves)
+	// only after their outer transaction commits, so a rollback (for example
+	// ErrConfigConflict) leaves the caller's Selected untouched.
 	cfg.Rev = newRev
 	return nil
 }
@@ -1707,7 +1869,6 @@ func (s *Store) SavePreparedAndSelectConfigWithDeps(p *PreparedConfigSave, expec
 	if p.Config.Archive {
 		return errors.New("已归档的配置不能设为当前应用配置")
 	}
-	p.Config.Selected = true
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1724,7 +1885,9 @@ func (s *Store) SavePreparedAndSelectConfigWithDeps(p *PreparedConfigSave, expec
 	if err := clearOtherConfigSelectionsTx(tx, p.Config.ID); err != nil {
 		return err
 	}
-	if err := execSaveConfig(tx, p, true); err != nil {
+	// The selection is staged for the SQL write; the caller's Config learns about it only
+	// after commit, so a rejected save (ErrConfigConflict) leaves Selected untouched.
+	if _, err := execSaveConfig(tx, p, true, true); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1733,6 +1896,7 @@ func (s *Store) SavePreparedAndSelectConfigWithDeps(p *PreparedConfigSave, expec
 	// A config row carries the source URL, Xtream credentials and per-channel headers, so its
 	// WAL frames are credentials too.
 	s.tightenSidecarPermissions()
+	p.Config.Selected = !p.Config.Archive
 	return nil
 }
 
@@ -1745,7 +1909,6 @@ func (s *Store) SaveAndSelectConfig(cfg *model.Config) error {
 	if cfg.Archive {
 		return errors.New("已归档的配置不能设为当前应用配置")
 	}
-	cfg.Selected = true
 	p, err := PrepareConfigSave(cfg)
 	if err != nil {
 		return err

@@ -27,9 +27,9 @@ func TestASRDownloadRejectsTinyWeightResponse(t *testing.T) {
 	if _, err := DownloadASRModel(t.Context(), client, spec, root); err == nil || !strings.Contains(err.Error(), "模型权重文件") {
 		t.Fatalf("tiny weight with matching Content-Length: %v", err)
 	}
-	entries, err := os.ReadDir(root)
-	if err != nil || len(entries) != 0 {
-		t.Fatalf("failed install left entries %+v: %v", entries, err)
+	entries := asrModelDirEntries(t, root)
+	if len(entries) != 0 {
+		t.Fatalf("failed install left entries %+v", entries)
 	}
 }
 
