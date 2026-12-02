@@ -798,3 +798,81 @@ func diffKeys(a, b map[string]string) (missing, extra []string) {
 	sort.Strings(extra)
 	return missing, extra
 }
+
+func TestPlayerErrorAndRecoveryTranslationsAllLocales(t *testing.T) {
+	playerKeys := []string{
+		"直播流已中断 (EOF)",
+		"直播流持续卡顿，自动重连失败",
+		"直播流卡顿，正在自动重连...",
+		"直播流已结束，正在重新连接...",
+		"原生引擎异常，自动切换至增强引擎重试...",
+		"音画同步超时，已强制起播",
+	}
+	recoveryKeys := []string{"检测到本地数据库损坏，已隔离备份至 %s 并重建数据库", "成功: %d  失败: 0  共: 0"}
+	nine := []Lang{LangJa, LangDe, LangEs, LangPt, LangRu, LangAr, LangTh, LangTr, LangVi}
+
+	check := func(t *testing.T, lang Lang, key string) {
+		t.Helper()
+		got := TForLang(lang, key)
+		if strings.TrimSpace(got) == "" {
+			t.Errorf("%s: empty translation for %q", lang, key)
+			return
+		}
+		if lang != LangZhHans && got == key {
+			t.Errorf("%s: raw zh-Hans leaked for %q", lang, key)
+		}
+		if slices.Contains(nine, lang) {
+			if en, ok := dictEn[key]; ok && got == en {
+				t.Errorf("%s: fell back to English for %q", lang, key)
+			}
+		}
+	}
+
+	for _, opt := range SupportedLanguages() {
+		for _, key := range playerKeys {
+			check(t, opt.Code, key)
+		}
+		for _, key := range recoveryKeys {
+			check(t, opt.Code, key)
+		}
+	}
+
+	// The database-recovery notice is one complete template: the backup file
+	// name sits inside it, and the sentence must say the database was rebuilt
+	// (not the backup file) in every language.
+	const recoveryNotice = "检测到本地数据库损坏，已隔离备份至 %s 并重建数据库"
+	for _, opt := range SupportedLanguages() {
+		tmpl := TForLang(opt.Code, recoveryNotice)
+		if got := strings.Count(tmpl, "%s"); got != 1 {
+			t.Errorf("%s: recovery template %q has %d %%s verbs, want 1", opt.Code, tmpl, got)
+			continue
+		}
+		line := fmt.Sprintf(tmpl, "binggantv-corrupt.db")
+		if !strings.Contains(line, "binggantv-corrupt.db") || strings.Contains(line, "%!") {
+			t.Errorf("%s: formatted recovery notice %q is missing the file name or has a format error", opt.Code, line)
+		}
+	}
+
+	// scanSummaryText replaces the dictionary's two literal zeros with format
+	// verbs, so every locale must keep exactly two " 0" tokens and one %d.
+	for _, opt := range SupportedLanguages() {
+		tmpl := TForLang(opt.Code, "成功: %d  失败: 0  共: 0")
+		if got := strings.Count(tmpl, " 0"); got != 2 {
+			t.Errorf("%s: summary template %q has %d literal-zero tokens, want 2", opt.Code, tmpl, got)
+			continue
+		}
+		if got := strings.Count(tmpl, "%d"); got != 1 {
+			t.Errorf("%s: summary template %q has %d format verbs, want 1", opt.Code, tmpl, got)
+			continue
+		}
+		line := fmt.Sprintf(strings.Replace(tmpl, " 0", " %d", 2), 5, 2, 9)
+		for _, want := range []string{"5", "2", "9"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s: formatted summary %q is missing %s", opt.Code, line, want)
+			}
+		}
+		if strings.Contains(line, "%!") {
+			t.Errorf("%s: formatted summary %q has a format error", opt.Code, line)
+		}
+	}
+}

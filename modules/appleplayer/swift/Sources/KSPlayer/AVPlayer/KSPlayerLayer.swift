@@ -205,21 +205,71 @@ open class KSPlayerLayer: NSObject {
     }
 
     private var timer: Timer?
+    /// Serialises the generation against off-main `play()`/`pause()` calls;
+    /// timer mutation itself stays on the main thread.
+    private let timerGenerationLock = NSLock()
+    private var _timerGeneration: UInt64 = 0
+    /// Monotonic generation for the playback tick timer. Pause, stop and every
+    /// timer restart bump it, and a deferred `startPlaybackTimer()` whose
+    /// generation is stale must not start ticking: otherwise a start queued
+    /// from a background thread could outlive the pause/stop that followed it.
+    private func timerGeneration() -> UInt64 {
+        timerGenerationLock.withLock { _timerGeneration }
+    }
+
+    @discardableResult
+    private func bumpTimerGeneration() -> UInt64 {
+        timerGenerationLock.withLock {
+            _timerGeneration &+= 1
+            return _timerGeneration
+        }
+    }
 
     private func startPlaybackTimer() {
-        if timer == nil {
-            timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.player.isReadyToPlay else { return }
-                    self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
-                    if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
-                        // 一个兜底保护，正常不能走到这里
-                        self.state = .bufferFinished
+        let generation = bumpTimerGeneration()
+        runOnMainThread { [weak self] in
+            guard let self, self.timerGeneration() == generation else { return }
+            if self.timer == nil {
+                // `.scheduledTimer` adds the timer to the `.default` run-loop
+                // mode only, so it stopped firing while a tracking loop (drag,
+                // live resize, scrubbing) ran. Register in `.common` on the
+                // main run loop instead.
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.player.isReadyToPlay else { return }
+                        self.delegate?.player(layer: self, currentTime: self.player.currentPlaybackTime, totalTime: self.player.duration)
+                        if self.player.playbackState == .playing, self.player.loadState == .playable, self.state == .buffering {
+                            // 一个兜底保护，正常不能走到这里
+                            self.state = .bufferFinished
+                        }
                     }
                 }
+                RunLoop.main.add(timer, forMode: .common)
+                self.timer = timer
             }
+            self.timer?.fireDate = .distantPast
         }
-        timer?.fireDate = .distantPast
+    }
+
+    private func pausePlaybackTimer() {
+        let generation = bumpTimerGeneration()
+        runOnMainThread { [weak self] in
+            // A play queued or run after this pause owns the timer now; an
+            // off-main pause must not park it once the main thread drains.
+            guard let self, self.timerGeneration() == generation else { return }
+            self.timer?.fireDate = .distantFuture
+        }
+    }
+
+    private func stopPlaybackTimer() {
+        let generation = bumpTimerGeneration()
+        runOnMainThread { [weak self] in
+            // Same: a newer play has bumped the generation and may have
+            // restarted the timer before this queued stop runs.
+            guard let self, self.timerGeneration() == generation else { return }
+            self.timer?.invalidate()
+            self.timer = nil
+        }
     }
 
     private var urls = [URL]()
@@ -390,10 +440,18 @@ open class KSPlayerLayer: NSObject {
     open func play() {
         setPlaybackSleepPrevention(true)
         isAutoPlay = true
-        if state == .error || !hasStartedPreparing {
+        // A retry after a mid-stream error or a stopped layer must reopen the
+        // engine: `isReadyToPlay`/`loadState` still describe the failed item,
+        // and playing it would only republish a stale `.bufferFinished`.
+        let needsPrepare = state == .error || !hasStartedPreparing
+        if needsPrepare {
+            // Announce the pending prepare before the engine runs. A
+            // `prepareToPlay()` that synchronously reports `.error` or ready
+            // must win; the state below must not overwrite it afterwards.
+            state = .preparing
             prepareToPlay()
         }
-        if player.isReadyToPlay {
+        if !needsPrepare, player.isReadyToPlay {
             if state == .playedToTheEnd {
                 seekReadyPlayer(time: 0, autoPlay: false) { [weak self] finished in
                     if finished {
@@ -405,7 +463,12 @@ open class KSPlayerLayer: NSObject {
             }
             startPlaybackTimer()
         }
-        state = player.loadState == .playable ? .bufferFinished : .buffering
+        if !needsPrepare {
+            state = player.loadState == .playable ? .bufferFinished : .buffering
+        } else if state == .preparing {
+            // Only a still-pending prepare becomes buffering.
+            state = .buffering
+        }
         if options.registerRemoteControll {
             MPNowPlayingInfoCenter.default().playbackState = .playing
             MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentPlaybackTime
@@ -420,7 +483,7 @@ open class KSPlayerLayer: NSObject {
         isAutoPlay = false
         seekGeneration &+= 1
         player.pause()
-        timer?.fireDate = .distantFuture
+        pausePlaybackTimer()
         state = .paused
         if options.registerRemoteControll {
             MPNowPlayingInfoCenter.default().playbackState = .paused
@@ -439,8 +502,7 @@ open class KSPlayerLayer: NSObject {
         hasStartedPreparing = false
         seekGeneration &+= 1
         pendingSeekTime = nil
-        timer?.invalidate()
-        timer = nil
+        stopPlaybackTimer()
         #if os(macOS)
         if isPipActive {
             isPipActive = false
@@ -542,6 +604,9 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         // layer state (and the Go snapshot) follows.
         if player.playbackState == .paused {
             if state.isPlaying {
+                // Stop the 10 Hz time ticks an engine-driven pause would
+                // otherwise keep running for the rest of the session.
+                pausePlaybackTimer()
                 setPlaybackSleepPrevention(false)
                 state = .paused
             }
@@ -549,6 +614,10 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         }
         if player.playbackState == .playing, state == .paused {
             setPlaybackSleepPrevention(true)
+            // Resume restarts the ticks the engine-driven pause stopped.
+            if player.isReadyToPlay {
+                startPlaybackTimer()
+            }
             state = player.loadState == .playable ? .bufferFinished : .buffering
         }
         if player.loadState == .playable, startTime > 0 {
@@ -616,7 +685,7 @@ extension KSPlayerLayer: MediaPlayerDelegate {
             }
             KSLog(error as CustomStringConvertible)
             setPlaybackSleepPrevention(false)
-            timer?.fireDate = .distantFuture
+            pausePlaybackTimer()
             bufferedCount = 1
             // Deliver the error (message + HTTP status) before the `.error`
             // state transition, so the delegate never publishes a "failed"
@@ -635,7 +704,7 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         }
         state = .playedToTheEnd
         setPlaybackSleepPrevention(false)
-        timer?.fireDate = .distantFuture
+        pausePlaybackTimer()
         bufferedCount = 1
         runOnMainThread { [weak self] in
             guard let self else { return }

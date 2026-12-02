@@ -9,7 +9,6 @@ import (
 
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
-	"binggantv/internal/player"
 )
 
 type desktopNowPlaying interface {
@@ -708,14 +707,24 @@ func (s *desktopMediaPowerState) networkChanged(a *app, status mygo.NetworkStatu
 		return
 	}
 	s.online = status.Online
-	s.hooks.refreshNetwork()
+	// Tests and headless hosts may only populate the power/now-playing hooks.
+	// Like scheduleAfterFunc, a missing hook degrades to a no-op instead of a
+	// nil-call panic on every network transition.
+	if s.hooks.refreshNetwork != nil {
+		s.hooks.refreshNetwork()
+	}
 	if !s.online {
 		a.setBackgroundNotice(i18n.T(a.settings.language, "网络连接已断开"), true)
 		return
 	}
 	a.setBackgroundNotice(i18n.T(a.settings.language, "网络已恢复"), false)
+	// Match split-tile recovery: a permanent refusal (HTTP 401/403/404/410,
+	// unsupported protocol, proxy policy, local-origin refusal) cannot be
+	// fixed by another network connection, and an in-flight load owns its own
+	// error state. Only retry a failed live load that may be transient.
 	if !a.playerSleepProtected() && !a.playerExtra().playbackRecoveryDeferred && a.player.sessionActive && a.player.channel != nil &&
-		a.player.loadErr != "" && a.isDesktopLivePlayback(a.effectivePlayerDuration()) {
+		!a.player.loading && a.player.loadErr != "" && !permanentPlaybackRecoveryFailure(a.player.loadErr) &&
+		a.isDesktopLivePlayback(a.effectivePlayerDuration()) {
 		a.reconnectDesktopPlayer(false)
 	}
 	if !a.isDesktopPowerSuspended() {
@@ -731,7 +740,7 @@ func (a *app) reconnectFailedSplitSlotsAfterNetworkRecovery() {
 	for i := range s.slots {
 		slot := &s.slots[i]
 		if slot.channel == nil || slot.errMsg == "" || slot.loading || slot.powerPaused || splitSlotFinite(slot) ||
-			permanentSplitRecoveryFailure(slot.errMsg) {
+			permanentPlaybackRecoveryFailure(slot.errMsg) {
 			continue
 		}
 		slot.resetRetryBudget()
@@ -739,11 +748,54 @@ func (a *app) reconnectFailedSplitSlotsAfterNetworkRecovery() {
 	}
 }
 
-func permanentSplitRecoveryFailure(message string) bool {
+// permanentNetworkRecoveryHTTPMarkers matches explicit HTTP 401/403/404/410
+// client refusals (including bare "HTTP 403" from fusion audio relays and HLS
+// preselection). DNS lookup failures ("no such host", etc.) are deliberately
+// excluded here because an offline -> online network switch can reach a working
+// resolver on the new network.
+var permanentNetworkRecoveryHTTPMarkers = []string{
+	"server returned 401", "server returned 403", "server returned 404", "server returned 410",
+	"http error 401", "http error 403", "http error 404", "http error 410",
+	"http 401", "http 403", "http 404", "http 410",
+	"status 401", "status 403", "status 404", "status 410",
+	"status=401", "status=403", "status=404", "status=410",
+	"status: 401", "status: 403", "status: 404", "status: 410",
+	"401 unauthorized", "403 forbidden", "404 not found", "410 gone",
+}
+
+func containsHTTPStatusMarker(lowerText, marker string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(lowerText[offset:], marker)
+		if idx < 0 {
+			return false
+		}
+		end := offset + idx + len(marker)
+		if end == len(lowerText) || lowerText[end] < '0' || lowerText[end] > '9' {
+			return true
+		}
+		offset += idx + 1
+	}
+}
+
+// permanentPlaybackRecoveryFailure reports whether a stored playback error
+// describes a refusal that another network connection or automatic retry
+// cannot fix. Both the single player and split tiles share it so an offline ->
+// online transition never re-attempts a stream the origin already rejected,
+// while still allowing DNS failures from a previous network to recover.
+func permanentPlaybackRecoveryFailure(message string) bool {
+	if strings.TrimSpace(message) == "" {
+		return false
+	}
+	lower := strings.ToLower(message)
+	for _, marker := range permanentNetworkRecoveryHTTPMarkers {
+		if containsHTTPStatusMarker(lower, marker) {
+			return true
+		}
+	}
 	// Relay validation errors keep their original text inside the localized
 	// startup failure. The local-origin refusal itself is stored translated.
-	if player.PermanentPlaybackFailure(message) ||
-		strings.Contains(message, "不支持的流媒体协议或地址格式") ||
+	if strings.Contains(message, "不支持的流媒体协议或地址格式") ||
 		strings.Contains(message, "代理设置不支持非 HTTP/HTTPS 协议流（禁止回退直连）") {
 		return true
 	}

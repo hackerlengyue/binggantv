@@ -642,14 +642,10 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 					if ch[model.KeyTvgShift] == "" && globalShift != "" {
 						ch[model.KeyTvgShift] = globalShift
 					}
-					if logo := ch[model.KeyTvgLogo]; logo != "" {
-						if base != nil {
-							ch[model.KeyTvgLogo] = resolvePlaylistReference(logo, base)
-						} else if !IsValidHTTPURL(logo) {
-							if _, local := model.LocalFileURL(logo, nil); !local {
-								delete(ch, model.KeyTvgLogo)
-							}
-						}
+					if logo := sanitizePlaylistLogo(ch[model.KeyTvgLogo], base); logo != "" {
+						ch[model.KeyTvgLogo] = logo
+					} else {
+						delete(ch, model.KeyTvgLogo)
 					}
 					isAltRoute := hasInfo && attrScratch[keyKankanRouteMarker] == "1"
 					splitFusion := hasInfo && attrScratch[keyKankanSplitFusion] == "1" && len(routes) == 1 &&
@@ -1077,6 +1073,56 @@ func resolvePlaylistReference(raw string, base *url.URL) string {
 		return base.ResolveReference(ref).String()
 	}
 	return raw
+}
+
+// sanitizePlaylistLogo keeps only artwork references that are safe to persist: an
+// HTTP(S) image URL, or a local file reference belonging to this machine. Relative
+// references resolve against the playlist base; remote SMB shares, local paths in
+// an HTTP(S) playlist, other schemes, and control/backslash-laden values are dropped.
+// Without a base, local drive and POSIX paths are validated through model.LocalFileURL.
+func sanitizePlaylistLogo(logo string, base *url.URL) string {
+	logo = strings.TrimSpace(logo)
+	if logo == "" || strings.ContainsFunc(logo, isASCIIControl) {
+		return ""
+	}
+	fileBase := base != nil && base.Scheme == "file"
+	if base != nil && !fileBase {
+		// HTTP(S) references never use backslashes; a value that contains one
+		// (an SMB share or a drive path) must not resolve against a remote list.
+		if strings.ContainsRune(logo, '\\') {
+			return ""
+		}
+		resolved := resolvePlaylistReference(logo, base)
+		if !IsValidHTTPURL(resolved) || strings.ContainsRune(resolved, '\\') ||
+			strings.ContainsFunc(resolved, isASCIIControl) {
+			return ""
+		}
+		return resolved
+	}
+	if fileBase {
+		if IsValidHTTPURL(logo) && !strings.ContainsRune(logo, '\\') {
+			return logo
+		}
+		u, ok := model.LocalFileURL(logo, base)
+		if !ok || u.Host != "" {
+			return ""
+		}
+		return u.String()
+	}
+	// Without a base there is nothing to resolve against: accept an absolute
+	// HTTP(S) logo (URLs cannot contain backslashes) or a local drive/POSIX path
+	// that LocalFileURL validates. UNC shares resolve to a remote authority and
+	// are still rejected.
+	if IsValidHTTPURL(logo) {
+		if strings.ContainsRune(logo, '\\') {
+			return ""
+		}
+		return logo
+	}
+	if u, ok := model.LocalFileURL(logo, nil); ok && u.Host == "" {
+		return logo
+	}
+	return ""
 }
 
 type playlistRequestOptions struct {

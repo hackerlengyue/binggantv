@@ -4187,32 +4187,51 @@ func (a *app) refreshMissingPreviewsForActive() {
 		a.setInfoNotice(a.locText("已在设置中关闭预览图"))
 		return
 	}
-	a.previewPaused = false
+	// Report the suppressed refresh before touching previewPaused: returning early after
+	// unpausing would silently resume background preview fetching for a config that never
+	// shows previews.
 	if cfg.NoPreview {
 		a.setNotice(a.locText("当前配置已关闭预览图"), false)
 		return
 	}
+	a.previewPaused = false
 	type missingCandidate struct {
 		ch  model.Channel
 		key string
 	}
 	allHaveMsg := a.locText("当前列表频道均已有预览图")
+	noEligibleMsg := a.locText("暂无可用线路")
 	startedFmt := a.locText("已开始刷新 %d 个无预览频道...")
 	const maxBatch = 32
 	cfgSnap := shallowCloneConfig(cfg)
 	filter, cfgRev, netSig := a.selectedFilter, a.configRevs[cfg.ID], a.pagesProbeNetSignature()
+	// Snapshot the Channels page's other visibility filters on the UI thread so the scan
+	// below never spends its batch on channels the page is hiding: requestChannelProbeKeyed
+	// drops URL-less channels anyway, and probing banned or search-filtered channels would
+	// leave the visible ones without previews.
+	query := normalizedChannelQuery(a.searchQuery)
+	banned := groupSet(cfgSnap.BanCategoryList)
 	probeApp := &app{settings: a.settings, userProxies: slices.Clone(a.userProxies), uaSession: a.uaSession}
 	previewMgr := a.previewMgr
 	ctx := a.baseContext()
 	findMissing := func() {
 		missing := make([]missingCandidate, 0, min(len(cfgSnap.Channels), maxBatch))
+		eligible := 0
 		for _, ch := range cfgSnap.Channels {
 			if ctx.Err() != nil {
 				return
 			}
-			if filter != "" && ch.Group() != filter {
+			group := ch.Group()
+			if banned[group] || (filter != "" && group != filter) {
 				continue
 			}
+			if query != "" && !newPagesLoweredChannel(ch).matches(query) {
+				continue
+			}
+			if strings.TrimSpace(ch.URL()) == "" {
+				continue
+			}
+			eligible++
 			key := probeApp.channelProbeCacheKey(cfgSnap, ch)
 			if _, ok := previewMgr.GetThumbnail(key); ok {
 				continue
@@ -4224,6 +4243,7 @@ func (a *app) refreshMissingPreviewsForActive() {
 		}
 		a.dispatchTo(winScopeMain, func() {
 			if a.previewPaused || !a.settings.showPreview || a.selectedFilter != filter ||
+				normalizedChannelQuery(a.searchQuery) != query ||
 				a.activeConfigID != cfgSnap.ID || a.configRevs[cfgSnap.ID] != cfgRev || a.pagesProbeNetSignature() != netSig {
 				return
 			}
@@ -4235,7 +4255,11 @@ func (a *app) refreshMissingPreviewsForActive() {
 				a.requestChannelPreviewAndLatencyKeyed(curCfg, cand.ch, cand.key, true, false)
 			}
 			if len(missing) == 0 {
-				a.setNotice(allHaveMsg, false)
+				if eligible == 0 {
+					a.setNotice(noEligibleMsg, false)
+				} else {
+					a.setNotice(allHaveMsg, false)
+				}
 			} else {
 				a.setInfoNotice(fmt.Sprintf(startedFmt, len(missing)))
 			}
@@ -4681,6 +4705,11 @@ func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string)
 				cp.BanCategoryList[i] = newName
 			}
 		}
+		// categoryConfigHas also matches a category that only exists on channels, so a rename
+		// of such a group must publish the new name here: NormalizeDefaults only extracts
+		// categories when the list is empty, leaving the renamed group out of the toolbar
+		// filter, the category manager and 全部禁用.
+		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
 		cp.NormalizeDefaults()
 		return nil
 	}); err != nil {
@@ -4713,6 +4742,12 @@ func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
 		}
 		cp.CategoryList = slices.DeleteFunc(cp.CategoryList, func(s string) bool { return s == cat })
 		cp.BanCategoryList = slices.DeleteFunc(cp.BanCategoryList, func(s string) bool { return s == cat })
+		// The channels just reassigned to 未分类 must be reachable from the category list, or
+		// NormalizeDefaults (which only extracts categories when the list is empty) leaves the
+		// toolbar filter, the category manager and 全部禁用 unaware of them. The merge only
+		// adds groups actually present on channels, so deleting an empty category does not
+		// invent an empty 未分类 entry.
+		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
 		cp.NormalizeDefaults()
 		return nil
 	}); err != nil {

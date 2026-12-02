@@ -21,7 +21,13 @@ func MediaSubprocessProxyEnv(env []string, targetURL, proxyURL string, isHTTP, d
 	}
 	if isHTTP {
 		if proxy := strings.TrimSpace(proxyURL); proxy != "" {
-			return netx.SubprocessProxyEnv(env, proxy)
+			// Normalize so a bare "host:port" becomes a complete proxy URL for
+			// the subprocess environment.
+			parsed, err := ParseProxyURL("", proxy)
+			if err != nil {
+				return nil, noop, err
+			}
+			return netx.SubprocessProxyEnv(env, parsed.String())
 		}
 		if !disableSystemProxy {
 			if isLoopbackURL(targetURL) && !hasProxyEndpointEnv() {

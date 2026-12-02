@@ -585,33 +585,246 @@ check_native_module() {
 	check_native_links "$frameworks"
 }
 
+# otool_dependency_lines prints the libraries a Mach-O file links to, one per
+# line, tagged with the architecture slice that links them as "slice<TAB>path".
+# Every arch slice has its own unindented header (with an "(architecture ...)"
+# suffix on universal files); dependency lines are indented and end in
+# "(compatibility version ...)", so this inspects all slices and keeps paths
+# with spaces intact. otool's "is not an object file" note for resource files
+# is unindented and therefore ignored. Returns nonzero when otool itself fails,
+# so callers can fail closed in strict mode instead of mistaking a failed
+# inspection for a clean one.
+otool_dependency_lines() {
+	local file="$1" out
+	if ! out="$(otool -arch all -L "$file" 2>&1)"; then
+		printf '%s\n' "$out" >&2
+		return 1
+	fi
+	printf '%s\n' "$out" |
+		awk '
+			/^[^[:space:]]/ {
+				slice = "default"
+				if (match($0, / \(architecture [^)]*\):$/)) {
+					slice = substr($0, RSTART + 15, RLENGTH - 17)
+				}
+				next
+			}
+			/^[[:space:]]/ {
+				sub(/^[[:space:]]+/, "")
+				sub(/ \(compatibility version .*\)$/, "")
+				printf "%s\t%s\n", slice, $0
+			}
+		'
+}
+
+# otool_runpaths prints the LC_RPATH entries a Mach-O file declares as
+# "slice<TAB>path", one per line. The slice tag matters: dyld resolves an
+# @rpath dependency against the LC_RPATH entries of the slice that carries the
+# dependency, so pooling them across slices would accept a library the loader
+# cannot find. Only a "path ... (offset ...)" line that follows "cmd LC_RPATH"
+# is a runpath; other load commands carry "name ... (offset ...)" lines.
+# Returns nonzero when otool cannot inspect the file.
+otool_runpaths() {
+	local file="$1" out
+	if ! out="$(otool -arch all -l "$file" 2>&1)"; then
+		printf '%s\n' "$out" >&2
+		return 1
+	fi
+	printf '%s\n' "$out" |
+		awk '
+			/^[^[:space:]]/ {
+				if ($0 ~ /:$/) {
+					slice = "default"
+					if (match($0, / \(architecture [^)]*\):$/)) {
+						slice = substr($0, RSTART + 15, RLENGTH - 17)
+					}
+				}
+				cmd = ""
+				next
+			}
+			/^[[:space:]]+cmd / {
+				cmd = $0
+				sub(/^[[:space:]]+cmd /, "", cmd)
+				next
+			}
+			/^[[:space:]]+path .* \(offset [0-9]+\)$/ {
+				if (cmd != "LC_RPATH") next
+				rpath = $0
+				sub(/^[[:space:]]+path /, "", rpath)
+				sub(/ \(offset [0-9]+\)$/, "", rpath)
+				printf "%s\t%s\n", slice, rpath
+			}
+		'
+}
+
+# canonical_path prints the physical path of an existing regular file,
+# following symlinks the way dyld resolves them, or returns nonzero when it
+# does not exist or is not a regular file. Resolution is physical: the parent
+# directory is canonicalized with `cd -P`, which hands the whole path to
+# chdir(2), so a ".." after a symlink lands where the kernel (and dyld) looks
+# instead of being collapsed lexically. A logical `cd` would turn
+# Contents/Frameworks/sub/.. into Contents/Frameworks even when `sub` points
+# outside the bundle, and would then accept an in-bundle decoy. Symlink loops
+# are cut off so a crafted bundle cannot hang packaging. Directories, FIFOs,
+# sockets and devices never count as a bundled library: only a regular file
+# (`-f`) can satisfy a dependency.
+canonical_path() {
+	local path="$1" link dir base hops=0
+
+	while true; do
+		case "$path" in
+		"" | */) return 1 ;;
+		esac
+		[[ -L "$path" ]] || break
+		hops=$((hops + 1))
+		((hops <= 40)) || return 1
+		link="$(readlink "$path" 2>/dev/null)" || return 1
+		[[ -n "$link" ]] || return 1
+		dir="$(cd -P -- "$(dirname "$path")" 2>/dev/null && pwd -P)" || return 1
+		case "$link" in
+		/*) path="$link" ;;
+		*) path="$dir/$link" ;;
+		esac
+	done
+
+	dir="$(cd -P -- "$(dirname "$path")" 2>/dev/null && pwd -P)" || return 1
+	base="$(basename "$path")"
+	[[ "$base" != "." && "$base" != ".." && "$base" != "/" ]] || return 1
+	[[ -f "$dir/$base" && ! -L "$dir/$base" ]] || return 1
+	printf '%s/%s\n' "${dir%/}" "$base"
+}
+
+# path_within_bundle reports whether PATH is the bundle directory itself or
+# lies inside it; both paths must already be canonical.
+path_within_bundle() {
+	local path="$1" bundle="$2"
+	[[ -n "$path" && -n "$bundle" ]] || return 1
+	case "$path" in
+	"$bundle" | "$bundle"/*) return 0 ;;
+	esac
+	return 1
+}
+
+# expand_runpath prints the directory an LC_RPATH entry expands to for the
+# binary that declares it, or nothing for an entry dyld cannot expand.
+# BINARY_DIR is the directory of the declaring image: @loader_path is relative
+# to it, while @executable_path always means the main executable in
+# Contents/MacOS.
+expand_runpath() {
+	local runpath="$1" binary_dir="$2" app_bundle="$3"
+	case "$runpath" in
+	@loader_path) printf '%s\n' "$binary_dir" ;;
+	@loader_path/*) printf '%s\n' "$binary_dir/${runpath#@loader_path/}" ;;
+	@executable_path) printf '%s\n' "$app_bundle/Contents/MacOS" ;;
+	@executable_path/*) printf '%s\n' "$app_bundle/Contents/MacOS/${runpath#@executable_path/}" ;;
+	/*) printf '%s\n' "$runpath" ;;
+	esac
+}
+
+# runpath_resolves_in_bundle SLICE SUFFIX BINARY_DIR APP_BUNDLE APP_CANONICAL
+# RPATH_LINES reports whether joining SUFFIX to one of the LC_RPATH entries for
+# SLICE yields a canonical file inside the app bundle. RPATH_LINES is
+# otool_runpaths output; entries of other architecture slices do not count,
+# because dyld only searches the slice that carries the dependency.
+runpath_resolves_in_bundle() {
+	local slice="$1" suffix="$2" binary_dir="$3" app_bundle="$4" app_canonical="$5" rpath_lines="$6"
+	local entry_slice rpath expanded resolved
+
+	while IFS=$'\t' read -r entry_slice rpath; do
+		[[ -n "$rpath" ]] || continue
+		[[ "$entry_slice" == "$slice" ]] || continue
+		expanded="$(expand_runpath "$rpath" "$binary_dir" "$app_bundle")"
+		[[ -n "$expanded" ]] || continue
+		if resolved="$(canonical_path "$expanded/$suffix")" &&
+			path_within_bundle "$resolved" "$app_canonical"; then
+			return 0
+		fi
+	done <<< "$rpath_lines"
+	return 1
+}
+
+# rpath_dependency_in_bundle SLICE DEP FILE APP_BUNDLE APP_CANONICAL reports
+# whether an @rpath dependency resolves, the way dyld does, to a canonical file
+# inside the app bundle: the complete @rpath suffix is joined to every
+# LC_RPATH entry of the dependency's own matching architecture slice, and the
+# result must exist inside the bundle. Contents/Frameworks is deliberately not
+# searched on its own: a same-named file there only counts when an LC_RPATH
+# actually points at it. Returns 0 when resolved, 1 when not, and 2 when the
+# binary's LC_RPATH entries cannot be inspected.
+rpath_dependency_in_bundle() {
+	local slice="$1" dep="$2" file="$3" app_bundle="$4" app_canonical="$5"
+	local suffix runpaths
+
+	suffix="${dep#@rpath/}"
+	if ! runpaths="$(otool_runpaths "$file")"; then
+		return 2
+	fi
+	if runpath_resolves_in_bundle "$slice" "$suffix" "$(dirname "$file")" \
+		"$app_bundle" "$app_canonical" "$runpaths"; then
+		return 0
+	fi
+	return 1
+}
+
 # check_native_links warns when native code in the bundle depends on a library
 # that is neither in the bundle nor part of macOS. Such an app builds and runs
 # on the build machine but fails to load its player on a clean Mac.
 check_native_links() {
 	local frameworks="$1"
-	local file dep base name
-	command -v otool >/dev/null 2>&1 || return 0
+	local app_bundle app_canonical file deps dep slice status issues=0
+
+	if ! command -v otool >/dev/null 2>&1; then
+		if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
+			die "otool is required to verify Contents/Frameworks portability when REQUIRE_PORTABLE_BUNDLE=1"
+		fi
+		return 0
+	fi
+
+	# Contents/Frameworks is two levels below the app bundle; @executable_path
+	# expansion and the "stays inside the bundle" check both start there.
+	app_bundle="$(dirname "$(dirname "$frameworks")")"
+	app_canonical="$(cd -P -- "$app_bundle" 2>/dev/null && pwd -P)" || app_canonical=""
 
 	while IFS= read -r -d '' file; do
-		while IFS= read -r dep; do
+		if ! deps="$(otool_dependency_lines "$file")"; then
+			if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
+				die "otool failed on $(basename "$file"), so Contents/Frameworks portability cannot be verified (REQUIRE_PORTABLE_BUNDLE=1)"
+			fi
+			warn "otool failed on $(basename "$file"), so its dependencies are unknown and the bundle may not be portable"
+			issues=$((issues + 1))
+			continue
+		fi
+		while IFS=$'\t' read -r slice dep; do
 			case "$dep" in
 			"" | @executable_path/* | @loader_path/* | /usr/lib/* | /System/*) continue ;;
 			@rpath/*)
-				base="${dep#@rpath/}"
-				name="$(basename "$base")"
-				[[ -e "$frameworks/$base" ]] && continue
-				if [[ -n "$(find "$frameworks" -name "$name" -print -quit 2>/dev/null)" ]]; then
+				status=0
+				rpath_dependency_in_bundle "$slice" "$dep" "$file" "$app_bundle" "$app_canonical" || status=$?
+				if ((status == 0)); then
+					continue
+				fi
+				if ((status == 2)); then
+					if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
+						die "otool failed to inspect $(basename "$file")'s LC_RPATH entries, so $dep cannot be verified (REQUIRE_PORTABLE_BUNDLE=1)"
+					fi
+					warn "otool failed to inspect $(basename "$file")'s LC_RPATH entries, so $dep is unverified and the bundle may not be portable"
+					issues=$((issues + 1))
 					continue
 				fi
 				warn "$(basename "$file") needs $dep, which is not bundled in Contents/Frameworks"
+				issues=$((issues + 1))
 				;;
 			*)
 				warn "$(basename "$file") links to a library outside the bundle: $dep"
+				issues=$((issues + 1))
 				;;
 			esac
-		done < <(otool -L "$file" 2>/dev/null | tail -n +2 | awk '{print $1}')
+		done <<< "$deps"
 	done < <(find "$frameworks" -type f -print0 2>/dev/null)
+
+	if ((issues > 0)) && [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
+		die "$issues portability issue(s) in Contents/Frameworks; bundle the missing libraries or unset REQUIRE_PORTABLE_BUNDLE"
+	fi
 }
 
 plist_has() {
@@ -762,10 +975,26 @@ apply_bundle_metadata() {
 # libraries outside the macOS system paths (Homebrew ffmpeg, for example).
 # Such a binary only runs on Macs that happen to have those libraries.
 check_portability() {
-	local bin="$1" deps
-	command -v otool >/dev/null 2>&1 || return 0
-	# Each slice has its own unindented header; only dependency lines are indented.
-	deps="$(otool -arch all -L "$bin" 2>/dev/null | awk '/^[[:space:]]/ {print $1}' | grep -Ev '^(/usr/lib/|/System/)' | sort -u || true)"
+	local bin="$1" deps dep
+	if ! command -v otool >/dev/null 2>&1; then
+		if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
+			die "otool is required to verify $(basename "$bin") portability when REQUIRE_PORTABLE_BUNDLE=1"
+		fi
+		return 0
+	fi
+	# A failed inspection is not a clean binary: fail closed in strict mode and
+	# say the dependencies are unknown otherwise. otool's "is not an object
+	# file" note for resource files still exits zero, so it is not an error.
+	if ! deps="$(otool_dependency_lines "$bin")"; then
+		if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
+			die "$(basename "$bin") is not portable because otool failed to inspect it (REQUIRE_PORTABLE_BUNDLE=1)"
+		fi
+		warn "otool failed to inspect $(basename "$bin"), so its dependencies are unknown"
+		return 0
+	fi
+	# otool_dependency_lines tags each dependency with its architecture slice;
+	# portability only cares about the paths themselves.
+	deps="$(printf '%s\n' "$deps" | cut -f2- | grep -Ev '^(/usr/lib/|/System/|$)' | sort -u || true)"
 	[[ -n "$deps" ]] || return 0
 	if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
 		die "$(basename "$bin") is not portable because it links to non-system libraries:
@@ -773,7 +1002,9 @@ $(printf '%s\n' "$deps")
 Bundle a static build instead, or unset REQUIRE_PORTABLE_BUNDLE."
 	fi
 	warn "$(basename "$bin") links to non-system libraries, so it will only run on Macs that have them:"
-	printf '      %s\n' $deps >&2
+	while IFS= read -r dep; do
+		printf '      %s\n' "$dep" >&2
+	done <<< "$deps"
 	warn "For distribution, bundle a static ffmpeg/ffprobe build instead."
 }
 

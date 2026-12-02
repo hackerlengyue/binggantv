@@ -161,7 +161,13 @@ func (p *mp4Probe) boxHeader(remaining uint64) (kind [4]byte, header, size uint6
 	if size != 1 {
 		return [4]byte(p.buf[4:8]), 8, size
 	}
-	if remaining < 16 || !p.read(p.buf[8:16]) {
+	if remaining < 16 {
+		// Only eight bytes of a 64-bit box header fit. Report the bytes that
+		// were actually consumed so callers discard the remaining part of the
+		// header instead of reading past the truncated box.
+		return [4]byte(p.buf[4:8]), 8, 1
+	}
+	if !p.read(p.buf[8:16]) {
 		return kind, 0, 0
 	}
 	return [4]byte(p.buf[4:8]), 16, binary.BigEndian.Uint64(p.buf[8:16])

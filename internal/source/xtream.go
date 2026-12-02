@@ -277,7 +277,12 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	if baseURL, parseErr := url.Parse(base); parseErr == nil {
 		portalHost = baseURL.Hostname()
 	}
-	channels, usedCats, err := x.decodeLiveStreamsWithZone(streamsResp.Body, streamBase, outputExt, catMap, maxCatalogEntries, maxCatalogParsedBytes, catchupZone, portalHost)
+	// Relative stream_icon artwork belongs to the endpoint that served the catalog:
+	// server_info.url may name a different media host and always drops the panel's
+	// subpath, while "logos/one.png" from /panel/player_api.php means
+	// /panel/logos/one.png on the portal itself. base already excludes credentials.
+	logoBase := base + "/player_api.php"
+	channels, usedCats, err := x.decodeLiveStreamsWithZone(streamsResp.Body, streamBase, logoBase, outputExt, catMap, maxCatalogEntries, maxCatalogParsedBytes, catchupZone, portalHost)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +459,7 @@ func (x *XtreamClient) decodeLiveStreams(r io.Reader, streamBase, outputExt stri
 	if u, err := url.Parse(streamBase); err == nil {
 		portalHost = u.Hostname()
 	}
-	return x.decodeLiveStreamsWithZone(r, streamBase, outputExt, catMap, maxEntries, maxBytes, "", portalHost)
+	return x.decodeLiveStreamsWithZone(r, streamBase, streamBase, outputExt, catMap, maxEntries, maxBytes, "", portalHost)
 }
 
 // xtreamDirectSourcePivotsPortal rejects direct URLs on restricted hosts other
@@ -473,12 +478,80 @@ func xtreamDirectSourcePivotsPortal(portalHost, direct string) bool {
 		!sameLinkLocalMediaHost(host, portalHost)
 }
 
+// resolvePortalLogoURL normalizes portal-supplied artwork. An absolute HTTP(S)
+// image URL passes through; a relative reference resolves against the portal's
+// HTTP(S) base, treating a scheme-less portal address as HTTP. Local paths,
+// other schemes, and control/backslash-laden values are dropped so a provider
+// response can never smuggle a file or script URI into a channel. Embedded
+// portal credentials are never inherited into the resolved artwork URL.
+func resolvePortalLogoURL(baseRaw, rawLogo string) string {
+	logo := strings.TrimSpace(rawLogo)
+	if logo == "" || strings.ContainsRune(logo, '\\') || strings.IndexFunc(logo, unicode.IsControl) >= 0 {
+		return ""
+	}
+	if m3u.IsValidHTTPURL(logo) {
+		return logo
+	}
+	ref, err := url.Parse(logo)
+	if err != nil || ref.IsAbs() {
+		return ""
+	}
+	base, ok := portalLogoBaseURL(baseRaw)
+	if !ok {
+		return ""
+	}
+	resolved := base.ResolveReference(ref).String()
+	if !m3u.IsValidHTTPURL(resolved) || strings.ContainsRune(resolved, '\\') ||
+		strings.IndexFunc(resolved, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return resolved
+}
+
+// portalLogoBaseURL parses a configured portal address as the HTTP(S) base used
+// to resolve relative artwork. Scheme-less portal addresses (for example
+// "portal.example/c/") are treated as HTTP, a bare IPv6 address is bracketed,
+// and credentials embedded in the portal URL are stripped so a relative logo can
+// never inherit user:pass@ userinfo into persisted channel metadata.
+func portalLogoBaseURL(baseRaw string) (*url.URL, bool) {
+	raw := strings.TrimSpace(baseRaw)
+	if raw == "" {
+		return nil, false
+	}
+	// Reuse the portal address validator so host, port, scheme, and IPv6
+	// handling stay consistent with the rest of the Stalker/Xtream clients, and
+	// parse its normalized output instead of the raw text: reparsing the raw
+	// address would reject a bare IPv6 portal that normalizeHTTPServerURL
+	// accepts. The validator trims the path's trailing slash, so restore it when
+	// the caller wrote one: relative artwork must resolve under the configured
+	// portal path rather than its parent.
+	origin, path, err := normalizeHTTPServerURL(raw)
+	if err != nil {
+		return nil, false
+	}
+	pathPart := raw
+	if i := strings.IndexAny(pathPart, "?#"); i >= 0 {
+		pathPart = pathPart[:i]
+	}
+	if strings.HasSuffix(pathPart, "/") {
+		path += "/"
+	}
+	base, err := url.Parse(origin + path)
+	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
+		return nil, false
+	}
+	base.User = nil
+	return base, true
+}
+
 // decodeLiveStreamsWithZone incrementally decodes a get_live_streams JSON array while enforcing
 // strict entry-count, cumulative parsed-byte, and clean closing-token / EOF bounds.
-// portalHost identifies the configured portal for the direct_source guard.
+// streamBase builds the playable stream and catch-up URLs, logoBase resolves
+// relative stream_icon artwork (normally the catalog player_api.php address),
+// and portalHost identifies the configured portal for the direct_source guard.
 func (x *XtreamClient) decodeLiveStreamsWithZone(
 	r io.Reader,
-	streamBase, outputExt string,
+	streamBase, logoBase, outputExt string,
 	catMap map[string]string,
 	maxEntries int,
 	maxBytes int64,
@@ -579,7 +652,7 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		usedCats[group] = struct{}{}
 
 		epgID := xtreamText(item.Get("epg_channel_id"))
-		logo := xtreamText(item.Get("stream_icon"))
+		logo := resolvePortalLogoURL(logoBase, xtreamText(item.Get("stream_icon")))
 		archive := item.Get("tv_archive")
 		if archive.Type == ojson.String {
 			archive.Str = strings.TrimSpace(archive.Str)

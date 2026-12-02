@@ -1327,18 +1327,28 @@ func isProviderMetadataAddr(addr netip.Addr) bool {
 	}
 	switch {
 	case providerNAT64.Contains(addr), providerIPv4Compatible.Contains(addr), providerIPv4Translated.Contains(addr):
-		return isMetadataIPv4(b[12], b[13], b[14], b[15])
+		if isMetadataIPv4(b[12], b[13], b[14], b[15]) {
+			return true
+		}
 	case providerNAT64Local.Contains(addr):
 		// The local-use prefix may carry IPv4 in the low bits or after
 		// a /48, /56, /64 or /96 operator prefix (RFC 6052 and RFC 8215).
-		return isMetadataIPv4(b[12], b[13], b[14], b[15]) || isMetadataIPv4(b[6], b[7], b[9], b[10]) ||
-			(b[8] == 0 && (isMetadataIPv4(b[7], b[9], b[10], b[11]) || isMetadataIPv4(b[9], b[10], b[11], b[12])))
+		if isMetadataIPv4(b[12], b[13], b[14], b[15]) || isMetadataIPv4(b[6], b[7], b[9], b[10]) ||
+			(b[8] == 0 && (isMetadataIPv4(b[7], b[9], b[10], b[11]) || isMetadataIPv4(b[9], b[10], b[11], b[12]))) {
+			return true
+		}
 	case provider6To4.Contains(addr):
-		return isMetadataIPv4(b[2], b[3], b[4], b[5])
+		if isMetadataIPv4(b[2], b[3], b[4], b[5]) {
+			return true
+		}
 	case providerTeredo.Contains(addr):
-		return isMetadataIPv4(b[4], b[5], b[6], b[7]) || isMetadataIPv4(^b[12], ^b[13], ^b[14], ^b[15])
+		if isMetadataIPv4(b[4], b[5], b[6], b[7]) || isMetadataIPv4(^b[12], ^b[13], ^b[14], ^b[15]) {
+			return true
+		}
 	}
 	// ISATAP carries IPv4 after the 0000:5efe or 0200:5efe interface marker.
+	// The marker is independent of the routing prefix, so it is checked even
+	// when the address also sits under a transition prefix above.
 	return (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe &&
 		isMetadataIPv4(b[12], b[13], b[14], b[15])
 }

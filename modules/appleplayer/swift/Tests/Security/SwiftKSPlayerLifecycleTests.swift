@@ -75,6 +75,173 @@ struct SwiftKSPlayerLifecycleTests {
         #expect(!replicas.contains { $0 === currentItem })
     }
 
+    @Test func ksavPlayerRetryAfterMidStreamErrorFiresReadyToPlayAndRunsPendingSeek() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.disableFallbackPlayer = true
+        options.isAccurateSeek = true
+        options.firstPlayerTypeOverride = KSAVPlayer.self
+        let layer = KSPlayerLayer(url: fixture("silent.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let engine = try #require(layer.player as? KSAVPlayer)
+
+        layer.play()
+        try await waitFor("first readyToPlay") { engine.isReadyToPlay }
+        let firstItem = try #require(engine.player.currentItem)
+
+        layer.finish(player: engine, error: terminalHTTPError(404))
+        try #require(layer.state == .error)
+        #expect(engine.isReadyToPlay)
+
+        // A user retry after the mid-stream error must reopen the engine, not
+        // report the failed item as ready and finished.
+        layer.play()
+        #expect(!engine.isReadyToPlay, "Retry must clear the failed item's ready state")
+        #expect(layer.state != .bufferFinished)
+        let retryItem = try #require(engine.player.currentItem)
+        #expect(retryItem !== firstItem, "Retry must replace the failed item")
+        layer.seek(time: 1, autoPlay: false) { _ in }
+
+        try await waitFor("second readyToPlay") { engine.isReadyToPlay }
+        try await waitFor("pending seek applied") { abs(engine.player.currentTime().seconds - 1) < 0.25 }
+    }
+
+    @Test func mePlayerRetryAfterMidStreamErrorShutsDownPriorTracksAndResetsReadyState() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.disableFallbackPlayer = true
+        options.videoDisable = true
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        let layer = KSPlayerLayer(url: fixture("loop-subtitles.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let engine = try #require(layer.player as? KSMEPlayer)
+
+        layer.play()
+        try await waitFor("first readyToPlay") { engine.isReadyToPlay }
+        let item = try #require(Mirror(reflecting: engine).descendant("playerItem") as? MEPlayerItem)
+        let priorTracks = try #require(
+            Mirror(reflecting: item).descendant("allPlayerItemTracks") as? [any PlayerItemTrackProtocol]
+        )
+        try #require(!priorTracks.isEmpty)
+        try #require(priorTracks.allSatisfy { codecState(of: $0) != .closed })
+
+        layer.finish(player: engine, error: terminalHTTPError(404))
+        try #require(layer.state == .error)
+
+        layer.play()
+        #expect(!engine.isReadyToPlay, "Retry must clear the failed item's ready state")
+        try await waitFor("prior tracks shut down") {
+            priorTracks.allSatisfy { codecState(of: $0) == .closed }
+        }
+        try await waitFor("second readyToPlay") { engine.isReadyToPlay }
+    }
+
+    @Test func ksavPlayerFailedNotificationRetryKeepsAPendingPausedSeekPaused() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.disableFallbackPlayer = true
+        options.isAccurateSeek = true
+        options.firstPlayerTypeOverride = KSAVPlayer.self
+        let layer = KSPlayerLayer(url: fixture("silent.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let engine = try #require(layer.player as? KSAVPlayer)
+
+        layer.play()
+        try await waitFor("first readyToPlay") { engine.isReadyToPlay }
+        try await waitFor("playing") { engine.playbackState == .playing }
+        let firstItem = try #require(engine.player.currentItem)
+
+        // Drive the same notification AVFoundation posts for a real mid-stream
+        // failure, instead of calling the layer's finish delegate directly.
+        NotificationCenter.default.post(
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: firstItem,
+            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: terminalHTTPError(404)]
+        )
+        try await waitFor("error state") { layer.state == .error }
+        #expect(layer.player === engine)
+
+        // Retry, then queue a paused seek while the replacement is still
+        // opening. The stale `.playing` of the failed attempt used to make the
+        // replacement resume on its own once it became playable.
+        layer.prepareToPlay()
+        #expect(!engine.isReadyToPlay, "Retry must clear the failed item's ready state")
+        layer.seek(time: 1, autoPlay: false) { _ in }
+
+        try await waitFor("second readyToPlay") { engine.isReadyToPlay }
+        try await waitFor("pending seek applied") { abs(engine.player.currentTime().seconds - 1) < 0.25 }
+        #expect(!engine.isPlaying, "A paused pending seek must not start playback")
+        #expect(engine.player.rate == 0, "A paused pending seek must leave the player paused")
+    }
+
+    @Test func mePlayerRetryOpensEvenWhenTheFailedReaderIsBlockedOnAFullQueue() async throws {
+        let options = SmallFrameBufferOptions()
+        options.registerRemoteControll = false
+        options.disableFallbackPlayer = true
+        options.syncDecodeVideo = true
+        options.syncDecodeAudio = true
+        options.hardwareDecode = false
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        let layer = KSPlayerLayer(url: fixture("loop-subtitles.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let engine = try #require(layer.player as? KSMEPlayer)
+
+        layer.play()
+        try await waitFor("first readyToPlay") { engine.isReadyToPlay }
+        // Stop consuming frames so the demux thread blocks pushing into a full
+        // synchronous decode queue, like a failed reader that never returns.
+        layer.pause()
+
+        let firstItem = try #require(Mirror(reflecting: engine).descendant("playerItem") as? MEPlayerItem)
+        let priorTracks = try #require(
+            Mirror(reflecting: firstItem).descendant("allPlayerItemTracks") as? [any PlayerItemTrackProtocol]
+        )
+        try await waitFor("blocked producer") {
+            priorTracks.contains {
+                ($0.mediaType == .video || $0.mediaType == .audio) && $0.frameCount >= $0.frameMaxCount
+            }
+        }
+
+        // Fail the attempt while its serial operation queue is still blocked,
+        // then retry. Reusing the item would queue the reopen behind the
+        // blocked reader and never report ready again.
+        layer.finish(player: engine, error: terminalHTTPError(404))
+        try #require(layer.state == .error)
+        layer.play()
+        #expect(!engine.isReadyToPlay, "Retry must not reuse the blocked item")
+
+        let retryItem = try #require(Mirror(reflecting: engine).descendant("playerItem") as? MEPlayerItem)
+        #expect(retryItem !== firstItem, "Retry must install a fresh item")
+        try await waitFor("retry readyToPlay despite the blocked reader") { engine.isReadyToPlay }
+        #expect(layer.state != .error)
+    }
+
+    private func terminalHTTPError(_ status: Int) -> NSError {
+        let underlying = NSError(domain: "CoreMediaErrorDomain", code: -1,
+                                 userInfo: ["NSDescription": "HTTP \(status): unavailable"])
+        return NSError(domain: NSURLErrorDomain, code: NSURLErrorResourceUnavailable,
+                       userInfo: [NSUnderlyingErrorKey: underlying])
+    }
+
+    private func codecState(of track: any PlayerItemTrackProtocol) -> MECodecState? {
+        var mirror: Mirror? = Mirror(reflecting: track)
+        while let current = mirror {
+            if let state = current.descendant("_state") as? MECodecState {
+                return state
+            }
+            mirror = current.superclassMirror
+        }
+        return nil
+    }
+
+    private func waitFor(_ description: String, until matches: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !matches() {
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description)")
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     private func prepareLoopingPlayer(_ player: KSAVPlayer) async throws {
         player.prepareToPlay()
         player.play()
@@ -149,6 +316,13 @@ private final class FinishProbe: MediaPlayerDelegate {
     func changeBuffering(player _: some MediaPlayerProtocol, progress _: Int) {}
     func playBack(player _: some MediaPlayerProtocol, loopCount _: Int) {}
     func finish(player _: some MediaPlayerProtocol, error: Error?) { errors.append(error) }
+}
+
+private final class SmallFrameBufferOptions: KSOptions {
+    // A tiny frame queue fills between capacity-timer ticks, so the demux
+    // thread deterministically blocks inside a synchronous decode push.
+    override func videoFrameMaxCount(fps _: Float, naturalSize _: CGSize, isLive _: Bool) -> UInt8 { 4 }
+    override func audioFrameMaxCount(fps _: Float, channelCount _: Int) -> UInt8 { 4 }
 }
 
 private final class CapacityProbe: MEPlayerDelegate {

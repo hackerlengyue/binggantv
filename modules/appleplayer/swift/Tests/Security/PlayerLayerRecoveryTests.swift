@@ -31,10 +31,23 @@ private class RecordingPlayer: MediaPlayerProtocol {
     var preparations = 0
     var stopped = false
     var seeks: [TimeInterval] = []
+    var failureOnPrepare: Error?
+    var onPrepare: (@MainActor () -> Void)?
 
     required init(url: URL, options: KSOptions) {}
     func replace(url: URL, options: KSOptions) {}
-    func prepareToPlay() { preparations += 1 }
+    func prepareToPlay() {
+        preparations += 1
+        // The layer prepares from the main thread; delegate callbacks are
+        // `@MainActor`, which this nonisolated protocol witness cannot call
+        // without asserting that isolation.
+        MainActor.assumeIsolated {
+            if let failureOnPrepare {
+                delegate?.finish(player: self, error: failureOnPrepare)
+            }
+            onPrepare?()
+        }
+    }
     func shutdown() { stopped = true }
     func play() { playbackState = .playing }
     func pause() { playbackState = .paused }
@@ -57,6 +70,17 @@ private class RecordingPlayer: MediaPlayerProtocol {
 }
 
 private final class BackupPlayer: RecordingPlayer {}
+
+@MainActor
+private final class PlaybackTickProbe: KSPlayerLayerDelegate {
+    private(set) var timeUpdates = 0
+    private(set) var states: [KSPlayerState] = []
+
+    func player(layer _: KSPlayerLayer, state: KSPlayerState) { states.append(state) }
+    func player(layer _: KSPlayerLayer, currentTime _: TimeInterval, totalTime _: TimeInterval) { timeUpdates += 1 }
+    func player(layer _: KSPlayerLayer, finish _: Error?) {}
+    func player(layer _: KSPlayerLayer, bufferedCount _: Int, consumeTime _: TimeInterval) {}
+}
 
 @MainActor
 struct PlayerLayerRecoveryTests {
@@ -204,5 +228,233 @@ struct PlayerLayerRecoveryTests {
         #expect(layer.holdsSleepAssertion)
         layer.isPictureInPictureActive = false
         #expect(!layer.holdsSleepAssertion)
+    }
+
+    @Test func playbackTimerFollowsEngineDrivenPlayPauseInCommonModes() async throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let probe = PlaybackTickProbe()
+        layer.delegate = probe
+        let engine = try #require(layer.player as? RecordingPlayer)
+
+        layer.play()
+        engine.becomeReady()
+        try await waitFor("initial time ticks") { probe.timeUpdates > 0 }
+
+        // A pause issued by the PiP window or the system changes the engine's
+        // playback state without going through KSPlayerLayer.pause(). The tick
+        // timer must stop all the same.
+        engine.pause()
+        layer.changeLoadState(player: engine)
+        try #require(layer.state == .paused)
+        // A sentinel timer proves the main run loop is still servicing timers
+        // while playback ticks are frozen; otherwise the assertion below would
+        // also pass on a stalled run loop.
+        let sentinel = TimerTickBox()
+        let sentinelTimer = Timer(timeInterval: 0.02, repeats: true) { _ in sentinel.tick() }
+        RunLoop.main.add(sentinelTimer, forMode: .common)
+        defer { sentinelTimer.invalidate() }
+        try await waitFor("sentinel timer tick") { sentinel.count > 0 }
+        let pausedTicks = probe.timeUpdates
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(probe.timeUpdates == pausedTicks, "Engine-driven pause must stop time ticks")
+        #expect(sentinel.count > 1, "The run loop must keep servicing timers while paused")
+
+        // The matching engine-driven resume must restart them.
+        engine.play()
+        layer.changeLoadState(player: engine)
+        #expect(layer.state == .bufferFinished)
+        try await waitFor("time ticks after engine-driven resume") { probe.timeUpdates > pausedTicks }
+
+        // Ticks must also fire while only a custom common run-loop mode runs
+        // (drag, live resize, scrubbing); a `.default`-only timer would stall.
+        let resumedTicks = probe.timeUpdates
+        runTrackingMode { probe.timeUpdates > resumedTicks }
+        #expect(probe.timeUpdates > resumedTicks, "Time ticks must fire in custom common run-loop modes")
+    }
+
+    @Test func synchronousPreparationFailureIsNotOverwrittenByBuffering() throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let engine = try #require(layer.player as? RecordingPlayer)
+        engine.failureOnPrepare = terminalError(404)
+
+        layer.play()
+
+        // The engine reported the failure from inside prepareToPlay(); the
+        // `.buffering` fallback that follows must not overwrite the error.
+        #expect(layer.state == .error)
+        #expect(!engine.isPlaying)
+    }
+
+    @Test func synchronousPreparationReadyIsNotOverwrittenByBuffering() throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let engine = try #require(layer.player as? RecordingPlayer)
+        engine.onPrepare = { engine.becomeReady() }
+
+        layer.play()
+
+        // prepareToPlay() became ready (and started playback) synchronously;
+        // the still-pending prepare must not fall back to `.buffering`.
+        #expect(layer.state == .bufferFinished)
+        #expect(engine.isPlaying)
+    }
+
+    @Test func queuedTimerStartCannotOutliveAnImmediatePause() async throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let probe = PlaybackTickProbe()
+        layer.delegate = probe
+        let engine = try #require(layer.player as? RecordingPlayer)
+
+        layer.play()
+        engine.becomeReady()
+        try await waitFor("initial time ticks") { probe.timeUpdates > 0 }
+        layer.pause()
+        try #require(layer.state == .paused)
+        let pausedTicks = probe.timeUpdates
+
+        // play() from a background thread queues its timer start onto the main
+        // thread; the immediately following pause bumps the generation before
+        // that queued start can run. The stale start must be a no-op.
+        let layerBox = LayerBox(layer)
+        let playedAndPaused = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            layerBox.layer.play()
+            layerBox.layer.pause()
+            playedAndPaused.signal()
+        }
+        // Block the main thread so neither queued main-actor body can run
+        // between the play() and the pause().
+        try #require(playedAndPaused.wait(timeout: .now() + 20) == .success)
+
+        let sentinel = TimerTickBox()
+        let sentinelTimer = Timer(timeInterval: 0.02, repeats: true) { _ in sentinel.tick() }
+        RunLoop.main.add(sentinelTimer, forMode: .common)
+        defer { sentinelTimer.invalidate() }
+        try await waitFor("sentinel timer tick") { sentinel.count > 0 }
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(probe.timeUpdates == pausedTicks, "A queued timer start must not outlive the pause that followed it")
+        #expect(sentinel.count > 1, "The run loop must keep servicing timers")
+    }
+
+    @Test func queuedOffMainPauseCannotStopANewerMainThreadPlay() async throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let probe = PlaybackTickProbe()
+        layer.delegate = probe
+        let engine = try #require(layer.player as? RecordingPlayer)
+
+        layer.play()
+        engine.becomeReady()
+        try await waitFor("initial time ticks") { probe.timeUpdates > 0 }
+
+        // An off-main pause bumps the timer generation and queues its timer
+        // mutation onto the main actor. The main thread stays blocked, so the
+        // queued closure cannot run yet.
+        let layerBox = LayerBox(layer)
+        let paused = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            layerBox.layer.pause()
+            paused.signal()
+        }
+        try #require(paused.wait(timeout: .now() + 20) == .success)
+
+        // A newer main-thread play bumps the generation again and restarts the
+        // timer inline, before the older queued pause runs.
+        layer.play()
+        let sentinel = TimerTickBox()
+        let sentinelTimer = Timer(timeInterval: 0.02, repeats: true) { _ in sentinel.tick() }
+        RunLoop.main.add(sentinelTimer, forMode: .common)
+        defer { sentinelTimer.invalidate() }
+        try await waitFor("sentinel timer tick") { sentinel.count > 0 }
+        // Let the queued pause run. A single post-play tick would still pass a
+        // comparison against the pre-play count, so sample only after the
+        // stale mutation had its chance, then require the timer to keep
+        // ticking across a window several tick intervals long.
+        try await Task.sleep(for: .milliseconds(250))
+        let ticksBeforeWindow = probe.timeUpdates
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(probe.timeUpdates > ticksBeforeWindow, "A queued off-main pause must not park the newer play's timer")
+        #expect(sentinel.count > 1, "The run loop must keep servicing timers")
+    }
+
+    @Test func queuedOffMainStopCannotStopANewerMainThreadPlay() async throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let probe = PlaybackTickProbe()
+        layer.delegate = probe
+        let engine = try #require(layer.player as? RecordingPlayer)
+
+        layer.play()
+        engine.becomeReady()
+        try await waitFor("initial time ticks") { probe.timeUpdates > 0 }
+
+        let layerBox = LayerBox(layer)
+        let stopped = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            layerBox.layer.stop()
+            stopped.signal()
+        }
+        try #require(stopped.wait(timeout: .now() + 20) == .success)
+
+        // The newer play reopens the engine; becoming ready resumes playback
+        // and starts the timer inline, before the queued stop invalidates it.
+        layer.play()
+        engine.becomeReady()
+        let sentinel = TimerTickBox()
+        let sentinelTimer = Timer(timeInterval: 0.02, repeats: true) { _ in sentinel.tick() }
+        RunLoop.main.add(sentinelTimer, forMode: .common)
+        defer { sentinelTimer.invalidate() }
+        try await waitFor("sentinel timer tick") { sentinel.count > 0 }
+        // Drain the queued stop, then require the newer play's timer to keep
+        // ticking: an invalidated timer freezes the count for the whole window.
+        try await Task.sleep(for: .milliseconds(250))
+        let ticksBeforeWindow = probe.timeUpdates
+        try await Task.sleep(for: .milliseconds(350))
+        #expect(probe.timeUpdates > ticksBeforeWindow, "A queued off-main stop must not invalidate the newer play's timer")
+        #expect(sentinel.count > 1, "The run loop must keep servicing timers")
+    }
+
+    private func terminalError(_ status: Int) -> NSError {
+        let underlying = NSError(domain: "CoreMediaErrorDomain", code: -1,
+                                 userInfo: ["NSDescription": "HTTP \(status): unavailable"])
+        return NSError(domain: NSURLErrorDomain, code: NSURLErrorResourceUnavailable,
+                       userInfo: [NSUnderlyingErrorKey: underlying])
+    }
+
+    private func waitFor(_ description: String, until matches: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !matches() {
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description)")
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func runTrackingMode(until didTick: () -> Bool) {
+        let mode = CFRunLoopMode(rawValue: "PlayerLayerRecoveryTests.playbackTracking" as CFString)
+        CFRunLoopAddCommonMode(CFRunLoopGetMain(), mode)
+        let deadline = ContinuousClock.now + .seconds(20)
+        while !didTick(), ContinuousClock.now < deadline {
+            if CFRunLoopRunInMode(mode, 0.05, false) == .finished { break }
+        }
+    }
+}
+
+private final class TimerTickBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ticks = 0
+
+    var count: Int { lock.withLock { ticks } }
+
+    func tick() { lock.withLock { ticks += 1 } }
+}
+
+private final class LayerBox: @unchecked Sendable {
+    let layer: KSPlayerLayer
+
+    init(_ layer: KSPlayerLayer) {
+        self.layer = layer
     }
 }

@@ -703,6 +703,19 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         options.prepareTime = CACurrentMediaTime()
         runOnMainThread { [weak self] in
             guard let self else { return }
+            // A retry after a mid-stream error must forget the failed item's
+            // ready/loading state and any pending seek before the replacement
+            // item starts loading; otherwise the layer would report the new
+            // attempt as `.bufferFinished` and never fire `readyToPlay` again.
+            // The stale playback intent is reset first: a `.playing` left over
+            // from the failed item made the replacement start on its own even
+            // when the retry only issued a paused seek.
+            self.seekGeneration &+= 1
+            self.shouldSeekTo = 0
+            self.stateBeforeSeek = .idle
+            self.playbackState = .idle
+            self.isReadyToPlay = false
+            self.loadState = .idle
             self.bufferingProgress = 0
             let playerItem = AVPlayerItem(asset: self.urlAsset)
             if let peakBitRate = self.options.preferredPeakBitRate {

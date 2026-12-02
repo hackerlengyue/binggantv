@@ -9,6 +9,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import Libavformat
+import Libavutil
 #if canImport(UIKit)
 import UIKit
 #else
@@ -69,12 +70,26 @@ class SubtitleDecode: DecodeProtocol {
         let timestamp = packet.timestamp
         let start = (packet.timebase.cmtime(for: timestamp) - containerStartTime).seconds
             + TimeInterval(subtitle.start_display_time) / 1000.0
+        let timebase = packet.assetTrack.timebase
         var duration = 0.0
+        // Keep the cue's span in whole ticks. Converting the duration through
+        // `Double` truncated 1001 ms at 1/1000 to 1000 ticks, which made the
+        // accurate-seek filter drop a cue that was still on screen.
+        var durationTicks: Int64 = 0
         if subtitle.end_display_time != UInt32.max, subtitle.end_display_time >= subtitle.start_display_time {
             duration = TimeInterval(subtitle.end_display_time - subtitle.start_display_time) / 1000.0
+            if duration > 0 {
+                // `end_display_time` is the cue's end offset from the packet
+                // start, so it is also the frame's duration.
+                durationTicks = Self.ticks(fromMilliseconds: Int64(subtitle.end_display_time), timebase: timebase)
+            }
         }
         if duration == 0, packet.duration != 0 {
-            duration = packet.assetTrack.timebase.cmtime(for: packet.duration).seconds
+            duration = timebase.cmtime(for: packet.duration).seconds
+            durationTicks = addClamped(
+                packet.duration,
+                Self.ticks(fromMilliseconds: Int64(subtitle.start_display_time), timebase: timebase)
+            )
         }
         var parts = text(subtitle: subtitle)
         /// 不用preSubtitleFrame来进行更新end。而是插入一个空的字幕来更新字幕。
@@ -89,10 +104,21 @@ class SubtitleDecode: DecodeProtocol {
             } else {
                 part.end = start + duration
             }
-            let frame = SubtitleFrame(part: part, timebase: packet.assetTrack.timebase)
+            let frame = SubtitleFrame(part: part, timebase: timebase)
             frame.timestamp = timestamp
+            frame.duration = durationTicks
             completionHandler(.success(frame))
         }
+    }
+
+    /// Converts a millisecond cue offset to whole `timebase` ticks, keeping
+    /// exact integers where `Timebase.getPosition(from:)` truncates them.
+    /// Rounds up where the time base is coarser than a millisecond: 1,001 ms
+    /// at `1/100` is 100.1 ticks, and rounding it down to 100 made the
+    /// accurate-seek filter treat a cue still on screen at 1.0005 s as
+    /// expired.
+    private static func ticks(fromMilliseconds milliseconds: Int64, timebase: Timebase) -> Int64 {
+        av_rescale_q_rnd(milliseconds, AVRational(num: 1, den: 1000), timebase.rational, AV_ROUND_UP)
     }
 
     func doFlushCodec() {}

@@ -3,10 +3,17 @@ package model
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// errBookmarkURLMalformed is returned for a URL that cannot be parsed or whose
+// canonical form cannot be parsed again. It never repeats the input, which may
+// contain plaintext credentials.
+var errBookmarkURLMalformed = errors.New("网页地址无效：格式错误")
 
 // BrowserBookmark is one saved page of the built-in web sniffer browser (APTV Ch. 3.6 & 9.4.3).
 // Records are keyed by RecordID and ordered by Position; IsRemoved keeps a soft-deleted
@@ -28,8 +35,15 @@ type BrowserBookmark struct {
 // later request, and javascript:, data: and file: pages are rejected instead of being opened
 // with access to the app or the local disk. Backslashes are rejected because browsers treat
 // them as slashes while net/url does not, so "https://a.com\@b.com" would otherwise parse to a
-// different host than the browser visits. The returned string is the canonical u.String() form
-// with a lowercase scheme and host and no default HTTP(S) port.
+// different host than the browser visits. An explicit but empty port and ports outside
+// 1-65535 are rejected. Parse failures return a constant error instead of the *url.Error,
+// which repeats the raw input and could leak plaintext user:password credentials. The
+// returned string is the canonical u.String() form with a lowercase scheme and host (an
+// IPv6 zone identifier inside a bracketed literal keeps its case) and no default HTTP(S)
+// port. The canonical form is parsed once more before it is returned, so a URL whose
+// canonical spelling its own parser rejects (for example an IPv6 zone with non-ASCII
+// bytes, which u.String() escapes into a form the zone decoder refuses) is refused here
+// instead of failing when it is read back from storage or a backup.
 func ValidateBookmarkURL(raw string) (string, error) {
 	cleaned := strings.TrimSpace(stripDeepLinkControls(raw))
 	if cleaned == "" {
@@ -49,7 +63,9 @@ func ValidateBookmarkURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("网页地址无效：%w", err)
+		// Never wrap the *url.Error: its message quotes the raw input, which
+		// may contain plaintext user:password credentials.
+		return "", errBookmarkURLMalformed
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
@@ -58,19 +74,106 @@ func ValidateBookmarkURL(raw string) (string, error) {
 	if strings.TrimSpace(u.Hostname()) == "" {
 		return "", errors.New("网页地址缺少主机名")
 	}
+	// net/url accepts "example.com:" (no digits after the colon), ":0" and ports
+	// above 65535; none of them can address a real page, so reject them here.
+	if strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("网页地址端口无效")
+	}
+	if port := u.Port(); port != "" {
+		n, convErr := strconv.Atoi(port)
+		if convErr != nil || n < 1 || n > 65535 {
+			return "", errors.New("网页地址端口无效")
+		}
+	}
 	NormalizeURLSchemeHost(u)
-	return u.String(), nil
+	normalized := u.String()
+	// net/url accepts raw non-ASCII bytes in an IPv6 zone identifier but
+	// escapes them in the canonical form, which its own zone decoder then
+	// rejects. Require the canonical form to parse and validate again so a
+	// stored bookmark can always be loaded and re-saved.
+	if !canonicalURLRoundTrips(normalized) {
+		return "", errBookmarkURLMalformed
+	}
+	return normalized, nil
+}
+
+// canonicalURLRoundTrips reports whether the canonical u.String() form of an
+// already-validated URL parses again and is idempotent under re-validation.
+// Trailing whitespace exposed after dropping an empty fragment (for example
+// "https://example.com/?q=a #") would be trimmed on a second pass and alter the
+// query, so reject any canonical output that would change under trimming or
+// reparsing. A bracketed IPv6 literal must still be a real address and its zone
+// identifier, if any, must stay non-empty ASCII: net/url escapes the zone with
+// a stricter escaping mode than it uses to unescape it, so a zone such as "Ä"
+// produces a canonical form its own parser rejects ("invalid URL escape \"%C3\"").
+func canonicalURLRoundTrips(normalized string) bool {
+	if strings.TrimSpace(stripDeepLinkControls(normalized)) != normalized {
+		return false
+	}
+	reparsed, err := url.Parse(normalized)
+	if err != nil {
+		return false
+	}
+	NormalizeURLSchemeHost(reparsed)
+	if reparsed.String() != normalized {
+		return false
+	}
+	host := reparsed.Host
+	if !strings.HasPrefix(host, "[") {
+		return true
+	}
+	closeIdx := strings.IndexByte(host, ']')
+	if closeIdx < 0 {
+		return false
+	}
+	hostname := host[1:closeIdx]
+	zoneIdx := strings.IndexByte(hostname, '%')
+	if zoneIdx < 0 {
+		return true
+	}
+	zone := hostname[zoneIdx+1:]
+	if zone == "" {
+		return false
+	}
+	for i := 0; i < len(zone); i++ {
+		if zone[i] >= 0x80 {
+			return false
+		}
+	}
+	// net/url validates IP literals in current releases; parse explicitly so
+	// the zone contract does not depend on that implementation detail.
+	_, err = netip.ParseAddr(hostname)
+	return err == nil
 }
 
 // NormalizeURLSchemeHost lowercases the scheme and host and removes an explicit
 // default HTTP or HTTPS port. It leaves the path, query and fragment intact.
 func NormalizeURLSchemeHost(u *url.URL) {
 	u.Scheme = strings.ToLower(u.Scheme)
-	u.Host = strings.ToLower(u.Host)
+	u.Host = lowercaseURLHost(u.Host)
 	port := u.Port()
 	switch {
 	case u.Scheme == "http" && strings.TrimLeft(port, "0") == "80",
 		u.Scheme == "https" && strings.TrimLeft(port, "0") == "443":
 		u.Host = strings.TrimSuffix(u.Host, ":"+port)
 	}
+}
+
+// lowercaseURLHost lowercases a URL host, except for an IPv6 zone identifier
+// inside a bracketed literal: the zone names an interface on the host OS and
+// is case-sensitive on some platforms. A percent sign outside brackets is an
+// ordinary hostname byte (left over from an escaped "%25") and is lowercased
+// with the rest of the host.
+func lowercaseURLHost(host string) string {
+	if !strings.HasPrefix(host, "[") {
+		return strings.ToLower(host)
+	}
+	closeIdx := strings.IndexByte(host, ']')
+	if closeIdx < 0 {
+		return strings.ToLower(host)
+	}
+	if zoneIdx := strings.IndexByte(host[:closeIdx], '%'); zoneIdx >= 0 {
+		return strings.ToLower(host[:zoneIdx]) + host[zoneIdx:]
+	}
+	return strings.ToLower(host)
 }

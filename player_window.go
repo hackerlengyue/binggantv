@@ -1344,6 +1344,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
 	a.resetPlayerRouteControls()
+	a.restorePersistedChannelAudioTrack()
 	a.playerExtra().seekDragging = false
 	a.syncActiveRouteFusionOffset()
 	a.resetPlaybackFallbackState()
@@ -2549,6 +2550,15 @@ func (a *app) loadPlayerPlaybackRoutes(restarting, alreadyDetached bool, initial
 			}
 			a.player.activeRoute = next
 			a.playerExtra().routeFailoverHops++
+			// Every candidate starts with clean audio controls. A wrap back to
+			// the primary live route then re-applies its saved track; an
+			// alternate route must never inherit an ordinal restored for a
+			// previous candidate (route 0 can fail synchronously and hand the
+			// failover on to route 1) — Codex Lane 5 #3.
+			a.resetPlayerAudioTrackControls()
+			if next == 0 {
+				a.restorePersistedChannelAudioTrack()
+			}
 		}
 		route := a.player.activeRoute
 		failure := a.preparePlayerPlaybackAttempt(restarting, alreadyDetached, initial, switchedRoute)
@@ -2832,7 +2842,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		loadCtx, cancel := context.WithTimeout(a.baseContext(), time.Duration(timeoutSec+12)*time.Second)
 		a.player.loadCancel = cancel
 
-		audioTrackIndex, explicitAudioTrack := a.player.audioTrackIdx, a.player.audioTrackExplicit
+		audioTrackIndex, explicitAudioTrack, restoredAudioTrack := a.relayAudioTargetOrdinal()
 		opts := player.StreamOptions{
 			URL:                   playTarget,
 			Headers:               hdrs,
@@ -2954,6 +2964,38 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				resolvedProbeTarget = resolvedURL
 			}
 
+			// A restored per-channel preference is not an in-session choice:
+			// FFmpeg's optional `-map 0:a:<idx>?` silently drops the audio output
+			// when the ordinal does not exist, so confirm the track through the
+			// stream's own track list before the relay maps it. HLS variant
+			// preselection changes the input FFmpeg opens (the chosen variant or
+			// a mini-master instead of the master playlist), so the probe must
+			// follow that selection too: the master's aggregate list can confirm
+			// an ordinal the chosen variant lacks, muting the stream (Codex 6.2
+			// Lane 5 #1). Probe failures fall back to default audio instead of
+			// risking a muted stream (Codex Lane 5 #2). The UI state follows the
+			// track actually played.
+			relayAudioFellBack := false
+			probeUA := opts.UserAgent
+			probeHdrs := relayAudioProbeHeaders(opts.Headers, opts.Referer)
+			probeRelayAudio := func(probeCtx context.Context, target string) (*player.StreamMetrics, error) {
+				// Preselection can hand us a variant on another origin; the
+				// master playlist's origin-scoped headers must not follow it
+				// there (Codex 6.2 Lane 5 #1).
+				hdrs := relayAudioProbeHeadersForTarget(probeHdrs, opts.URL, target)
+				return player.ProbeStreamInfoWithProxyOpts(probeCtx, "", target, probeUA, hdrs, proxyURL, disableSysProxy, rtspTCP)
+			}
+			// The video leg of a fusion channel intentionally maps audio track 0
+			// because the companion leg carries the audio; only the companion's
+			// own validation may report the saved target as fallen back, or a
+			// track the companion confirms would be shown as the video leg's 0
+			// (Codex 6.2 Lane 5 #3).
+			if restoredAudioTrack {
+				relayAudioFellBack = validateRelayVideoAudioLeg(loadCtx, &opts, audioTrackIndex, fusionAudioURL, func(resolveCtx context.Context) (*player.HLSResolution, error) {
+					return player.ResolveHLSPreselect(resolveCtx, client, opts.URL, opts.PreferredDPI, probeHdrs, probeUA)
+				}, probeRelayAudio)
+			}
+
 			sess, err := relaySrv.StartSession(loadCtx, opts)
 			var audioSess *player.Session
 			var audioErr error
@@ -2969,6 +3011,23 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				aOpts.DeinterlaceDoubleRate = false
 				aOpts.AudioTrackIndex = audioTrackIndex
 				aOpts.ExplicitAudioTrack = explicitAudioTrack
+				// The companion is a different stream with its own track list:
+				// a restored preference must be confirmed against it separately.
+				// This is also the only leg whose outcome may mark the shared
+				// target as fallen back.
+				if restoredAudioTrack {
+					companionHdrs := relayAudioProbeHeaders(aOpts.Headers, aOpts.Referer)
+					if validateRestoredRelayAudioTrack(loadCtx, &aOpts, func(resolveCtx context.Context) (*player.HLSResolution, error) {
+						return player.ResolveHLSPreselect(resolveCtx, client, aOpts.URL, opts.PreferredDPI, companionHdrs, probeUA)
+					}, func(probeCtx context.Context, target string) (*player.StreamMetrics, error) {
+						// The companion is its own origin: scope its probe
+						// headers the same way as the primary leg.
+						hdrs := relayAudioProbeHeadersForTarget(companionHdrs, aOpts.URL, target)
+						return player.ProbeStreamInfoWithProxyOpts(probeCtx, "", target, probeUA, hdrs, proxyURL, disableSysProxy, rtspTCP)
+					}) {
+						relayAudioFellBack = true
+					}
+				}
 				audioSess, audioErr = relaySrv.StartSession(loadCtx, aOpts)
 				if audioErr == nil && audioSess.RelayMode == "hls-proxy" {
 					audioErr = checkFusionAudioRelay(loadCtx, audioSess.LocalURL)
@@ -3054,6 +3113,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 						return
 					}
 				}
+				a.applyRelayAudioStartupResult(relayAudioFellBack, audioTrackIndex)
 				a.attachVideoPlayer(vp, audioVP, sess, audioSess, resolvedProbeTarget, ua, mediaHdrs, proxyURL, hwDecode, rtspTCP, reqID)
 			})
 		}()
@@ -3286,9 +3346,15 @@ func (a *app) nativePlaybackEligible(isFile, splitFusion bool, stalkerCmd, fusio
 	if a.player.nativeFallbackToRelay || engine.RelayFallback || opts.TranscodeVideo || streamOptionsRequireRelay(opts) {
 		return false
 	}
+	// An in-session explicit selection needs the relay's FFmpeg track mapping.
+	// A restored per-channel preference is different: both native engines can
+	// switch audio tracks live once they publish their track list
+	// (syncNativeAudioTrack), so reopening a channel with a saved track must
+	// stay on native playback instead of being pinned to the relay.
+	audioTrackNeedsRelay := opts.ExplicitAudioTrack || (opts.AudioTrackIndex != 0 && !a.player.audioTrackRestored)
 	return fusionAudioURL == "" &&
 		player.ShouldUseNativeBackend(a.disableVideoOpen, a.isLiveUI(), splitFusion, isFile, stalkerCmd) &&
-		opts.AudioTrackIndex == 0 && !opts.ExplicitAudioTrack
+		!audioTrackNeedsRelay
 }
 
 // startNativePlayerPlayback opens one stream on the platform's in-process
@@ -3330,6 +3396,11 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		// Native engine selects HLS variants and applies audio delay in-process;
 		// keeping HLSPreselect/AudioDelayMs off avoids blocking the UI thread on
 		// upstream playlist pre-fetch or tripping FFmpeg-only proxy validation.
+		// Audio-track options are likewise the native surface's job: the loopback
+		// proxy is a byte pass-through, so a restored per-channel preference must
+		// not disqualify the proxy (or the native path) for this stream.
+		proxyOpts.AudioTrackIndex = 0
+		proxyOpts.ExplicitAudioTrack = false
 		proxyOpts.HLSPreselect = false
 		proxyOpts.AudioDelayMs = 0
 		proxyOpts.ForceTransmux = false
@@ -3860,7 +3931,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 		// not reopen the engine that just failed.
 		a.player.nativeFallbackToRelay = true
 		a.player.loadErr = errMsg
-		a.player.statusHint = a.trPlayer("播放出错：") + errMsg
+		a.player.statusHint = a.trPlayer("播放出错：") + a.trPlayer(errMsg)
 		a.handlePlaybackFailure(reqID)
 		return
 	}
@@ -5756,6 +5827,9 @@ func (a *app) exitCatchupToLive() {
 	a.playerExtra().catchupQueueProgressIDs = nil
 	a.resetPlaybackFallbackState()
 	a.resetPlayerRouteControls()
+	// Leaving catch-up returns to the channel's live stream: re-apply its saved
+	// audio track before the reload builds the stream options.
+	a.restorePersistedChannelAudioTrack()
 	a.player.autoNextHops = 0
 	a.player.playing = true
 	a.claimMainPlayerAudio()
@@ -7507,9 +7581,41 @@ func (a *app) resetPlayerRouteControls() {
 	ex.fusionCalDraftMs = 0
 	ex.fusionDriftMs = 0
 	ex.subAdjustMode = false
+	a.resetPlayerAudioTrackControls()
+	a.player.subTrackIdx = 0
+}
+
+// resetPlayerAudioTrackControls clears the audio-track selection and the saved
+// per-channel target. Every failover candidate calls it before it prepares, so
+// an alternate route never inherits an ordinal restored for another candidate.
+func (a *app) resetPlayerAudioTrackControls() {
 	a.player.audioTrackIdx = 0
 	a.player.audioTrackExplicit = false
-	a.player.subTrackIdx = 0
+	a.player.audioTrackRestored = false
+	a.player.audioTrackDesiredIdx = -1
+	a.player.audioTrackDesiredSet = false
+}
+
+// restorePersistedChannelAudioTrack re-applies the channel's saved audio track
+// ordinal after the route controls were reset for a transition back to primary
+// live playback. The restored preference is deliberately not marked explicit:
+// native engines apply it live, while a relay open validates it against the
+// stream's own track list before mapping it. Alternate routes, catch-up
+// sessions and DLNA-received media keep the in-session choice instead.
+func (a *app) restorePersistedChannelAudioTrack() {
+	ch := a.player.channel
+	if ch == nil || a.player.isDLNAReceived || a.player.lookback != nil || a.player.activeRoute != 0 {
+		return
+	}
+	idx, ok := a.persistedChannelAudioTrack(ch.Key())
+	if !ok || idx < 0 {
+		return
+	}
+	a.player.audioTrackIdx = idx
+	a.player.audioTrackExplicit = false
+	a.player.audioTrackRestored = true
+	a.player.audioTrackDesiredIdx = idx
+	a.player.audioTrackDesiredSet = true
 }
 
 func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailover bool) {
@@ -7549,6 +7655,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.player.lookback = nil
 	a.player.playing = true
 	a.resetPlayerRouteControls()
+	a.restorePersistedChannelAudioTrack()
 	a.playerExtra().seekDragging = false
 	a.player.epgDiagOpen = false
 	a.setPlayerWindowTitle(playerChannelWindowTitle(a.player.channel))
@@ -8594,7 +8701,7 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 		}
 		a.player.nativeFallbackToRelay = true
 		a.player.loadErr = errMsg
-		a.player.statusHint = a.trPlayer("播放出错：") + errMsg
+		a.player.statusHint = a.trPlayer("播放出错：") + a.trPlayer(errMsg)
 		a.handlePlaybackFailure(a.player.loadReqID)
 		return liveDur
 	}
@@ -10945,6 +11052,21 @@ func (a *app) renderSubtitleBubble(c *ui.Context, origText, transText string) {
 	a.renderSubtitleBubbleWithFullscreen(c, origText, transText, a.player.fullScreen)
 }
 
+// applySubtitleBg paints one subtitle line's background with the configured
+// background mode. Both the main and the bilingual Original line use it, so
+// the Original track honours "transparent" and "blur" like the main line.
+func (a *app) applySubtitleBg(box ui.Element, colorHex string, opacity float64) {
+	bg := ui.Hex(sanitizeHexColor(colorHex, "#000000")).
+		Alpha(float32(max(0, min(1, opacity))))
+	switch a.settings.subBgMode {
+	case "transparent":
+	case "blur":
+		box.Clip().Material(glass.Blur{Radius: 16}).Background(bg)
+	default:
+		box.Background(bg)
+	}
+}
+
 // renderSubtitleBubbleWithFullscreen also serves the windowed Settings preview.
 func (a *app) renderSubtitleBubbleWithFullscreen(c *ui.Context, origText, transText string, isFullscreen bool) {
 	mainSize, origSize := a.subtitleFontSizesForFullscreen(isFullscreen)
@@ -10968,15 +11090,7 @@ func (a *app) renderSubtitleBubbleWithFullscreen(c *ui.Context, origText, transT
 				return
 			}
 			mainLine := ui.Box(c.Key("sub-main-line")).Padding(4, 12).Radius(8)
-			bg := ui.Hex(sanitizeHexColor(a.settings.subBgColor, "#000000")).
-				Alpha(float32(max(0, min(1, a.settings.subBgOpacity))))
-			switch a.settings.subBgMode {
-			case "transparent":
-			case "blur":
-				mainLine.Clip().Material(glass.Blur{Radius: 16}).Background(bg)
-			default:
-				mainLine.Background(bg)
-			}
+			a.applySubtitleBg(mainLine, a.settings.subBgColor, a.settings.subBgOpacity)
 			mainLine.Children(func() {
 				styleLine(text, size, sanitizeHexColor(a.settings.subTextColor, "#FFFFFF"),
 					a.settings.subMainBold, a.settings.subOutlineWidth, sanitizeHexColor(a.settings.subOutlineColor, "#000000"))
@@ -10986,9 +11100,9 @@ func (a *app) renderSubtitleBubbleWithFullscreen(c *ui.Context, origText, transT
 			if origText == "" {
 				return
 			}
-			bg := ui.Hex(sanitizeHexColor(a.settings.subOrigBgColor, "#000000")).
-				Alpha(float32(max(0, min(1, a.settings.subOrigBgOpacity))))
-			ui.Box(c.Key("sub-original-line")).Padding(3, 10).Radius(8).Background(bg).Children(func() {
+			origLine := ui.Box(c.Key("sub-original-line")).Padding(3, 10).Radius(8)
+			a.applySubtitleBg(origLine, a.settings.subOrigBgColor, a.settings.subOrigBgOpacity)
+			origLine.Children(func() {
 				styleLine(origText, size, sanitizeHexColor(a.settings.subOrigTextColor, "#D4D4D8"),
 					a.settings.subOrigBold, a.settings.subOrigOutlineWidth, sanitizeHexColor(a.settings.subOrigOutlineColor, "#000000"))
 			})
@@ -12484,6 +12598,9 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 				a.resetPlayerRouteControls()
 				a.syncActiveRouteFusionOffset()
 				a.player.lookback = nil
+				// Switching back to the primary route re-applies the live
+				// channel's saved audio track.
+				a.restorePersistedChannelAudioTrack()
 				a.resetPlaybackFallbackState()
 				a.player.autoNextHops = 0
 				// Picking a route is an explicit request to play it, including

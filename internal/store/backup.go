@@ -373,9 +373,11 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 	ctx.merged = ctx.merged || strings.TrimSpace(ch[model.KeyMergeSourceID]) != ""
 	if ctx.merged && !ctx.allowLocal {
 		// Older merge snapshots copied artwork relative to a local member's playlist.
+		// Strip every local reference (file URL, POSIX/drive path, or UNC share) so a
+		// legacy merged config exports cleanly; tampered remote file:// artwork is
+		// still rejected by normalizeBackupChannelLogo below.
 		logo := ch[model.KeyTvgLogo]
-		scheme, _, _ := strings.Cut(strings.TrimSpace(logo), ":")
-		if strings.EqualFold(scheme, "file") && !hasControlChars(logo) && isBackupLocalMediaURL(strings.TrimSpace(logo)) {
+		if !hasControlChars(logo) && isBackupLocalMediaURL(strings.TrimSpace(logo)) {
 			delete(ch, model.KeyTvgLogo)
 		}
 	}

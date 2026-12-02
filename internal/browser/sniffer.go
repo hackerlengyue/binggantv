@@ -1237,6 +1237,16 @@ var cloudMetadataHosts = map[string]struct{}{
 
 // hostTierOf classifies the literal host of a parsed URL and reports whether the host is valid.
 func hostTierOf(u *url.URL) (hostTier, bool) {
+	return hostTierFor(u, true)
+}
+
+// pageHostTierOf classifies the initiating page without elevating privilege
+// from speculative transition/NAT64 embedded IPv4 encodings.
+func pageHostTierOf(u *url.URL) (hostTier, bool) {
+	return hostTierFor(u, false)
+}
+
+func hostTierFor(u *url.URL, conservativeTarget bool) (hostTier, bool) {
 	if u == nil {
 		return tierPublic, false
 	}
@@ -1266,7 +1276,10 @@ func hostTierOf(u *url.URL) (hostTier, bool) {
 	addr = addr.Unmap().WithZone("")
 	tier := addressHostTier(addr)
 	if addr.Is6() {
-		for _, embedded := range embeddedIPv4(addr) {
+		for _, embedded := range embeddedIPv4(addr, conservativeTarget) {
+			if !embedded.IsValid() {
+				continue
+			}
 			if innerTier := addressHostTier(embedded); tierRank(innerTier) > tierRank(tier) {
 				tier = innerTier
 			}
@@ -1293,12 +1306,40 @@ func addressHostTier(addr netip.Addr) hostTier {
 }
 
 // embeddedIPv4 extracts the IPv4 endpoints carried by a transition address.
-func embeddedIPv4(addr netip.Addr) [3]netip.Addr {
-	var embedded [3]netip.Addr
+// ISATAP lives in embedded[5] so the RFC 6052 prefix-length layouts of the
+// local-use NAT64 prefix have room for their own slots.
+func embeddedIPv4(addr netip.Addr, includeAmbiguousNAT64 bool) [6]netip.Addr {
+	var embedded [6]netip.Addr
 	b := addr.As16()
 	switch {
-	// Apply the low-32-bit check to local-use NAT64 while retaining its private minimum tier.
-	case nat64WellKnown.Contains(addr), nat64Local.Contains(addr), ipv4Translated.Contains(addr),
+	case nat64Local.Contains(addr):
+		// 64:ff9b:1::/48 is the local-use prefix. RFC 8215 allows it to be
+		// subdivided into a /48, /56, /64 or /96 network, each of which places
+		// the IPv4 address at a different offset (RFC 6052 section 2.2).
+		// Bytes 6-11 all zero identify the canonical /96 layout
+		// (64:ff9b:1::a.b.c.d). Keep the /96 interpretation when bytes 6-11 are
+		// all zero: otherwise every /96 address would trivially decode 0.0.0.0
+		// (/48) and 0.0.0.b[12] (/64) in 0/8 as loopback, breaking legitimate
+		// RFC 8215 /96 LAN/link-local classification (e.g. 64:ff9b:1::192.0.2.1
+		// and 64:ff9b:1::169.254.169.254). Only inspect the trailing 32 bits for
+		// an initiating page when canonical96 holds, so suffix bytes in a /48,
+		// /56, or /64 layout cannot elevate page privileges.
+		canonical96 := b[6]|b[7]|b[8]|b[9]|b[10]|b[11] == 0
+		if includeAmbiguousNAT64 || canonical96 {
+			embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+		}
+		if includeAmbiguousNAT64 && !canonical96 && b[8] == 0 {
+			// The translator's configured prefix length cannot be recovered
+			// from the address, and RFC 6052 permits a suffix after every
+			// layout. Read all three narrower layouts instead of guessing from
+			// suffix bytes: the u octet (b[8]) is the only mandatory zero, and
+			// an embedded loopback such as 0.0.1.0 must not slip through just
+			// because a later byte happens to be set.
+			embedded[1] = netip.AddrFrom4([4]byte{b[6], b[7], b[9], b[10]})
+			embedded[2] = netip.AddrFrom4([4]byte{b[7], b[9], b[10], b[11]})
+			embedded[3] = netip.AddrFrom4([4]byte{b[9], b[10], b[11], b[12]})
+		}
+	case nat64WellKnown.Contains(addr), ipv4Translated.Contains(addr),
 		ipv4Compatible.Contains(addr) && !addr.IsLoopback() && !addr.IsUnspecified():
 		embedded[0] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 	case sixToFour.Contains(addr):
@@ -1308,8 +1349,10 @@ func embeddedIPv4(addr netip.Addr) [3]netip.Addr {
 		embedded[1] = netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
 	}
 	// ISATAP's interface ID is independent of the routing prefix (RFC 5214).
-	if (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
-		embedded[2] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+	// Skip ISATAP reinterpretation for initiating pages under local-use NAT64
+	// so suffix bytes matching 0:5efe:<loopback> cannot elevate page privileges.
+	if (includeAmbiguousNAT64 || !nat64Local.Contains(addr)) && (b[8] == 0 || b[8] == 2) && b[9] == 0 && b[10] == 0x5e && b[11] == 0xfe {
+		embedded[5] = netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
 	}
 	return embedded
 }
@@ -1396,7 +1439,7 @@ func SniffTargetAllowed(pageURL, streamURL string) bool {
 		// Without a usable page address nothing local may be reached.
 		return false
 	}
-	pageTier, ok := hostTierOf(page)
+	pageTier, ok := pageHostTierOf(page)
 	return ok && tierRank(target) <= tierRank(pageTier)
 }
 

@@ -1,4 +1,6 @@
 import AVFoundation
+import Libavformat
+import Libavutil
 import Testing
 @testable import KSPlayer
 
@@ -51,6 +53,241 @@ struct LoopAndResumeSeekTests {
             }
             input.releaseRewind()
         }
+    }
+
+    @Test func seamlessLoopPreservesNextCycleSubtitlesWhileCurrentCycleSearches() throws {
+        let (assetTrack, track) = try makeSubtitleTrack()
+        defer { track.shutdown() }
+        track.decode()
+
+        // Loop 1's cue is decoded and waiting for the renderer.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 10, duration: 1, text: "loop one"))
+        let currentCycleFrame = try #require(track.outputRenderQueue.peek())
+        #expect(currentCycleFrame.part.text?.string == "loop one")
+
+        // EOF: the demuxer flags every track for the next cycle and rewinds
+        // while Loop 1's cue still waits for render.
+        track.isLoopModel = true
+        // Loop 2's first cue must not be decoded into (and sorted ahead of)
+        // Loop 1's queued cue.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 0, duration: 1, text: "loop two"))
+        #expect(track.outputRenderQueue.count == 1)
+        #expect(track.outputRenderQueue.peek() === currentCycleFrame)
+
+        // The renderer consumes Loop 1's cue; the loop callback then resets
+        // loop mode and drains the buffered next-cycle cue.
+        #expect(track.getOutputRender() === currentCycleFrame)
+        track.isLoopModel = false
+        let nextCycleFrame = try #require(track.getOutputRender())
+        #expect(nextCycleFrame.part.text?.string == "loop two")
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func syncDecodeLoopCompletesMultipleCyclesWithoutStalling(syncDecodeVideo: Bool, syncDecodeAudio: Bool) async throws {
+        let url = fixture("loop-subtitles.mp4")
+        let input = LoopInput(data: try Data(contentsOf: url))
+        let options = LoopOptions(input: input)
+        options.isLoopPlay = true
+        options.hardwareDecode = false
+        options.syncDecodeVideo = syncDecodeVideo
+        options.syncDecodeAudio = syncDecodeAudio
+        let item = MEPlayerItem(url: url, options: options)
+        defer {
+            item.shutdown()
+            input.releaseRewind()
+        }
+        let probe = PlaybackProbe()
+        item.delegate = probe
+        item.prepareToPlay()
+
+        // Generous deadline: three passes over the fixture, drained by hand.
+        // Every pass must render fresh frames whose timestamps restart, not
+        // just repeat the completion callback.
+        var videoTimestamps = [TimeInterval]()
+        var audioTimestamps = [TimeInterval]()
+        try await waitFor("three looped cycles") {
+            while let frame = item.getVideoOutputRender(force: true) {
+                videoTimestamps.append(frame.seconds)
+            }
+            while let frame = item.getAudioOutputRender() {
+                audioTimestamps.append(frame.seconds)
+            }
+            return probe.finishes >= 3
+        }
+        #expect(probe.finishes >= 3)
+
+        // A loop shows up as a large backwards jump between two consecutively
+        // rendered frames. The frame right after the jump is the new cycle's
+        // first frame, so it must restart near the first cycle's start.
+        let firstVideoTimestamp = try #require(videoTimestamps.first)
+        let videoResets = timelineResets(videoTimestamps)
+        #expect(videoResets.count >= 2, "each loop cycle must restart the video timeline")
+        for (index, reset) in videoResets.enumerated() {
+            #expect(
+                abs(reset - firstVideoTimestamp) < 0.5,
+                "video cycle \(index + 2) must restart the timeline (got \(reset), expected \(firstVideoTimestamp))"
+            )
+        }
+
+        let firstAudioTimestamp = try #require(audioTimestamps.first)
+        let audioResets = timelineResets(audioTimestamps)
+        #expect(audioResets.count >= 2, "each loop cycle must restart the audio timeline")
+        for (index, reset) in audioResets.enumerated() {
+            #expect(
+                abs(reset - firstAudioTimestamp) < 0.5,
+                "audio cycle \(index + 2) must restart the timeline (got \(reset), expected \(firstAudioTimestamp))"
+            )
+        }
+        // Every cycle must have rendered frames, not just completion callbacks.
+        #expect(videoTimestamps.count >= 3, "every cycle must render video frames")
+        #expect(audioTimestamps.count >= 3, "every cycle must render audio frames")
+    }
+
+    /// Returns the first timestamp after each backwards jump larger than a
+    /// second: a restart of the looped timeline.
+    private func timelineResets(_ timestamps: [TimeInterval]) -> [TimeInterval] {
+        zip(timestamps, timestamps.dropFirst()).compactMap { previous, next in
+            previous - next > 1 ? next : nil
+        }
+    }
+
+    @Test func seekDuringLoopHandoffDiscardsTheBufferedNextCyclePackets() throws {
+        let (assetTrack, track) = try makeSubtitleTrack()
+        defer { track.shutdown() }
+        track.decode()
+        track.isLoopModel = true
+        for index in 0 ..< 4 {
+            track.putPacket(packet: try subtitlePacket(assetTrack, at: Double(index), duration: 0.5, text: "old \(index)"))
+        }
+
+        let handoffReachedDecoder = DispatchSemaphore(value: 0)
+        let seekFlushed = DispatchSemaphore(value: 0)
+        let pauseState = NSLock()
+        var pausedOnce = false
+        track.loopHandoffWillDecode = { _ in
+            let shouldPause = pauseState.withLock { () -> Bool in
+                guard !pausedOnce else { return false }
+                pausedOnce = true
+                return true
+            }
+            guard shouldPause else { return }
+            handoffReachedDecoder.signal()
+            _ = seekFlushed.wait(timeout: .now() + 20)
+        }
+        defer { track.loopHandoffWillDecode = nil }
+
+        let trackBox = SubtitleTrackBox(track)
+        let handoffFinished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            trackBox.track.isLoopModel = false
+            handoffFinished.signal()
+        }
+
+        try #require(handoffReachedDecoder.wait(timeout: .now() + 20) == .success, "Handoff never reached the decoder")
+        // A seek replaces the timeline while the handoff is about to decode
+        // the old cycle's packets: none of them may reach the new queue.
+        track.flushDecodedFrames(seekTarget: 0)
+        seekFlushed.signal()
+        try #require(handoffFinished.wait(timeout: .now() + 20) == .success, "Handoff stalled after the seek")
+
+        #expect(track.outputRenderQueue.count == 0, "Old loop packets leaked into the seeked timeline")
+
+        // The new timeline still decodes normally.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 5, duration: 1, text: "new"))
+        let frame = try #require(track.getOutputRender())
+        #expect(frame.part.text?.string == "new")
+        #expect(track.outputRenderQueue.count == 0)
+    }
+
+    @Test func seekBeforeTheLoopHandoffTransitionKeepsTheSeeksFlush() throws {
+        let (assetTrack, track) = try makeSubtitleTrack()
+        defer { track.shutdown() }
+        track.decode()
+        let decoder = FlushCountingDecoder()
+        track.decoderMap[assetTrack.trackID] = decoder
+
+        // Buffer the next cycle's packets while the current cycle still
+        // renders.
+        track.isLoopModel = true
+        for index in 0 ..< 4 {
+            track.putPacket(packet: try subtitlePacket(assetTrack, at: Double(index), duration: 0.5, text: "old \(index)"))
+        }
+
+        let handoffReachedTransition = DispatchSemaphore(value: 0)
+        let seekFlushed = DispatchSemaphore(value: 0)
+        track.loopHandoffWillTransition = {
+            handoffReachedTransition.signal()
+            _ = seekFlushed.wait(timeout: .now() + 20)
+        }
+        defer { track.loopHandoffWillTransition = nil }
+
+        let trackBox = SubtitleTrackBox(track)
+        let handoffFinished = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            trackBox.track.isLoopModel = false
+            handoffFinished.signal()
+        }
+
+        try #require(handoffReachedTransition.wait(timeout: .now() + 20) == .success, "Handoff never reached the state transition")
+        // A seek lands after the handoff's generation check but before its
+        // `.flush` -> `.decoding` transition. The handoff must not consume
+        // the newer seek's flush.
+        track.flushDecodedFrames(seekTarget: 0)
+        seekFlushed.signal()
+        try #require(handoffFinished.wait(timeout: .now() + 20) == .success, "Handoff stalled after the seek")
+
+        #expect(codecState(of: track) == .flush, "The stale handoff must leave the newer seek's flush intact")
+        #expect(track.outputRenderQueue.count == 0, "Old loop packets leaked into the seeked timeline")
+
+        // The seeked timeline flushes the codec before its first packet
+        // reaches the decoder.
+        let flushesBefore = decoder.flushes
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 5, duration: 1, text: "new"))
+        #expect(decoder.flushes == flushesBefore + 1, "The seek's codec flush must still run for its first packet")
+        #expect(decoder.decodedPackets == 1)
+        #expect(codecState(of: track) == .decoding)
+    }
+
+    private func codecState(of track: SyncPlayerItemTrack<SubtitleFrame>) -> MECodecState? {
+        var mirror: Mirror? = Mirror(reflecting: track)
+        while let current = mirror {
+            if let state = current.descendant("_state") as? MECodecState {
+                return state
+            }
+            mirror = current.superclassMirror
+        }
+        return nil
+    }
+
+    private func makeSubtitleTrack(containerStart: TimeInterval = 0) throws -> (FFmpegAssetTrack, SyncPlayerItemTrack<SubtitleFrame>) {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let assetTrack = try #require(FFmpegAssetTrack(codecpar: parameters))
+        assetTrack.timebase = Timebase(num: 1, den: 1000)
+        assetTrack.startTime = CMTime(value: Int64((containerStart * 1000).rounded()), timescale: 1000)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        return (assetTrack, track)
+    }
+
+    private func subtitlePacket(_ assetTrack: FFmpegAssetTrack, at seconds: TimeInterval, duration: TimeInterval, text: String) throws -> Packet {
+        let packet = Packet()
+        let corePacket = try #require(packet.corePacket)
+        let payload = Array("\(text)\n".utf8)
+        try #require(av_new_packet(corePacket, Int32(payload.count)) == 0)
+        let data = try #require(corePacket.pointee.data)
+        payload.withUnsafeBufferPointer { bytes in
+            if let base = bytes.baseAddress {
+                data.update(from: base, count: bytes.count)
+            }
+        }
+        corePacket.pointee.pts = Int64((seconds * 1000).rounded())
+        corePacket.pointee.dts = corePacket.pointee.pts
+        corePacket.pointee.duration = Int64((duration * 1000).rounded())
+        packet.assetTrack = assetTrack
+        return packet
     }
 
     @Test func initialMPEGTSResumeUsesAByteOffset() async throws {
@@ -121,6 +358,37 @@ private final class PlaybackProbe: MEPlayerDelegate {
     func sourceDidFinished(_: MEPlayerItem) { finishes += 1 }
     func sourceDidFailed(_: MEPlayerItem, error: NSError) { Issue.record("Demux failed: \(error)") }
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64) {}
+}
+
+private final class SubtitleTrackBox: @unchecked Sendable {
+    let track: SyncPlayerItemTrack<SubtitleFrame>
+
+    init(_ track: SyncPlayerItemTrack<SubtitleFrame>) {
+        self.track = track
+    }
+}
+
+/// Records codec flushes/decodes without touching a real codec, so a test can
+/// tell whether a seek's `.flush` state reached the next packet.
+private final class FlushCountingDecoder: DecodeProtocol {
+    private let lock = NSLock()
+    private var flushCount = 0
+    private var decodeCount = 0
+
+    var flushes: Int { lock.withLock { flushCount } }
+    var decodedPackets: Int { lock.withLock { decodeCount } }
+
+    func decode() {}
+
+    func decodeFrame(from _: Packet, completionHandler _: @escaping (Result<MEFrame, Error>) -> Void) {
+        lock.withLock { decodeCount += 1 }
+    }
+
+    func doFlushCodec() {
+        lock.withLock { flushCount += 1 }
+    }
+
+    func shutdown() {}
 }
 
 private final class LoopOptions: KSOptions {

@@ -1212,6 +1212,41 @@ func (a *app) validateAddConfigHeaders() bool {
 	return false
 }
 
+// validateChannelFormExtras checks the optional header and proxy fields shared
+// by the Add Channel and Edit Channel forms, returning a localized error or "".
+func (a *app) validateChannelFormExtras(headers, httpProxy, socks5Proxy string) string {
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	if !validCustomHeaderLines(headers, false) {
+		return tr("自定义请求头 (每行 Key: Value)")
+	}
+	if hp := strings.TrimSpace(httpProxy); hp != "" {
+		if _, err := source.ParseProxyURL("HTTP", hp); err != nil {
+			return tr("代理配置无效：") + err.Error()
+		}
+	}
+	if s5 := strings.TrimSpace(socks5Proxy); s5 != "" {
+		if _, err := source.ParseProxyURL("SOCKS5", s5); err != nil {
+			return tr("代理配置无效：") + err.Error()
+		}
+	}
+	return ""
+}
+
+// validateChannelFormGroup checks a channel form's group name and returns the
+// trimmed value to store. Blank and the uncategorized default are allowed; any
+// other name must pass the category-name rules. The raw value is validated so
+// an embedded newline or carriage return is rejected instead of trimmed away.
+func (a *app) validateChannelFormGroup(raw string) (string, string) {
+	group := strings.TrimSpace(raw)
+	if group == "" || group == model.DefaultUncategorizedGroup {
+		return group, ""
+	}
+	if err := validateNewCategoryName(raw); err != nil {
+		return "", categoryMutationErrorText(a.settings.language, err)
+	}
+	return group, ""
+}
+
 func combineStandardHeaders(ua, ref, rawRest string) map[string]string {
 	hdrs := source.ParseCustomHeaders(rawRest)
 	setCI := func(k, v string) {
@@ -2013,6 +2048,7 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 			}
 			if err == nil {
 				a.preserveRenamedChannelASR("", expected.Channel, updated.Channel)
+				a.preserveRenamedChannelAudioTrack("", expected.Channel, updated.Channel)
 			}
 			formCurrent := a.editChModalOpen && a.editChOrigKey == origKey &&
 				a.editChannelModalGen() == editGen
@@ -4963,10 +4999,19 @@ func (a *app) submitSingleChannel() {
 		a.channelFormError = tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
 		return
 	}
+	if msg := a.validateChannelFormExtras(a.chFormHeaders, a.chFormHTTPProxy, a.chFormSOCKS5Proxy); msg != "" {
+		a.channelFormError = msg
+		return
+	}
+	group, groupErr := a.validateChannelFormGroup(a.chFormGroup)
+	if groupErr != "" {
+		a.channelFormError = groupErr
+		return
+	}
 	ch := model.Channel{
 		model.KeyURL:        rawURL,
 		model.KeyName:       strings.TrimSpace(a.chFormName),
-		model.KeyGroupTitle: strings.TrimSpace(a.chFormGroup),
+		model.KeyGroupTitle: group,
 		model.KeyTvgID:      strings.TrimSpace(a.chFormTvgID),
 		model.KeyTvgName:    strings.TrimSpace(a.chFormTvgName),
 		model.KeyTvgLogo:    strings.TrimSpace(a.chFormLogo),
@@ -5058,10 +5103,15 @@ func (a *app) submitFusionChannel() {
 	if name == "" {
 		name = tr("融合频道")
 	}
+	group, groupErr := a.validateChannelFormGroup(a.chFormGroup)
+	if groupErr != "" {
+		a.channelFormError = groupErr
+		return
+	}
 	ch := model.Channel{
 		model.KeyURL:         vid,
 		model.KeyName:        name,
-		model.KeyGroupTitle:  strings.TrimSpace(a.chFormGroup),
+		model.KeyGroupTitle:  group,
 		model.KeyIsFusion:    "1",
 		model.KeyFusionVideo: vid,
 		model.KeyFusionAudio: aud,
@@ -6009,6 +6059,27 @@ func (a *app) preserveRenamedChannelASR(cfgID string, previous, current model.Ch
 	}
 }
 
+// preserveRenamedChannelAudioTrack moves a legacy name-keyed audio track choice
+// onto the channel's stable entry key when the channel itself is renamed.
+func (a *app) preserveRenamedChannelAudioTrack(cfgID string, previous, current model.Channel) {
+	if previous == nil || current == nil || previous.Key() == current.Key() {
+		return
+	}
+	key := channelPreferenceEntryKey(cfgID, current)
+	if _, ok := a.channelAudioTrackMap[key]; ok {
+		return
+	}
+	idx, ok := a.channelAudioTrackMap[previous.Key()]
+	if !ok || idx < 0 {
+		return
+	}
+	if a.channelAudioTrackMap == nil {
+		a.channelAudioTrackMap = make(map[string]int)
+	}
+	a.channelAudioTrackMap[key] = idx
+	a.persistChannelPreferenceMap(kvKeyChannelAudioTrks, a.channelAudioTrackMap)
+}
+
 func preserveRenamedChannelCalibration(st *store.Store, cfgID string, previous, current model.Channel) {
 	if st == nil || previous == nil || current == nil {
 		return
@@ -6114,9 +6185,25 @@ func (a *app) saveEditedChannel() {
 		a.editChError = tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
 		return
 	}
+	if msg := a.validateChannelFormExtras(a.editChHeaders, a.editChHTTPProxy, a.editChSOCKS5Proxy); msg != "" {
+		a.editChError = msg
+		return
+	}
 	group := strings.TrimSpace(a.editChGroup)
 	if group == "" {
 		group = model.DefaultUncategorizedGroup
+	}
+	// Imported channels can carry a legacy group with a separator or quote. Only
+	// validate a group this edit actually changes, so renaming such a channel
+	// without touching its group still succeeds.
+	if group != model.DefaultUncategorizedGroup &&
+		(a.editChOrigSnap == nil || group != a.editChOrigSnap.Group()) {
+		validated, groupErr := a.validateChannelFormGroup(a.editChGroup)
+		if groupErr != "" {
+			a.editChError = groupErr
+			return
+		}
+		group = validated
 	}
 
 	if a.editChIsFav {
@@ -6200,6 +6287,7 @@ func (a *app) saveEditedChannel() {
 			a.rebuildFavoriteIndex()
 		}
 		a.preserveRenamedChannelASR("", expected.Channel, updated)
+		a.preserveRenamedChannelAudioTrack("", expected.Channel, updated)
 		preserveRenamedChannelCalibration(a.store, "", expected.Channel, updated)
 		a.favSelectedID = newKey
 		a.editChModalOpen = false
@@ -6330,6 +6418,7 @@ func (a *app) saveEditedChannel() {
 
 		if a.store == nil {
 			a.preserveRenamedChannelASR(cur.ID, cur.Channels[idx], ch)
+			a.preserveRenamedChannelAudioTrack(cur.ID, cur.Channels[idx], ch)
 			cp.Selected = cur.Selected
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
@@ -6346,6 +6435,7 @@ func (a *app) saveEditedChannel() {
 		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
 		if err == nil {
 			a.preserveRenamedChannelASR(cur.ID, cur.Channels[idx], ch)
+			a.preserveRenamedChannelAudioTrack(cur.ID, cur.Channels[idx], ch)
 			preserveRenamedChannelCalibration(a.store, cur.ID, cur.Channels[idx], ch)
 			cp.Selected = cur.Selected
 			cp.Rev = newRev
@@ -6647,6 +6737,7 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 			if target != nil && next != nil && next.Rev >= target.Rev {
 				if idx := findEntryIndex(next.Channels, w.entryID, false); idx >= 0 {
 					a.preserveRenamedChannelASR(w.cfgID, w.origSnap, next.Channels[idx])
+					a.preserveRenamedChannelAudioTrack(w.cfgID, w.origSnap, next.Channels[idx])
 				}
 				next.Selected, next.Seq = target.Selected, target.Seq
 				*target = *next

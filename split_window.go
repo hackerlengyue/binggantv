@@ -2617,13 +2617,26 @@ func (a *app) reapSplitSlotRuntimeFailures(s *splitWindowState, now time.Time, r
 			}
 		case slot.relaySess != nil && slot.vp != nil:
 			vp, sess := slot.vp, slot.relaySess
+			// Sample process-running BEFORE handleSplitRelayTerminal reads
+			// ExitErr/LiveEOFAfterEndList: if FFmpeg was still running before
+			// the check and publishes its exit status mid-poll, keepPolling
+			// stays true for one more tick; if it had already exited before the
+			// check, handleSplitRelayTerminal is guaranteed to see the final
+			// status published under sess.mu.
+			relayRunningBefore := splitRelayProcessRunning(sess)
 			if a.handleSplitRelayTerminal(i, slot, true) {
 				keepPolling = keepPolling || slot.startID != 0
 				continue
 			}
 			// An FFmpeg live session can advertise a positive duration once it
-			// writes ENDLIST. Let the decoder drain those segments before reloading.
-			keepPolling = true
+			// writes ENDLIST. Let the decoder drain those segments before reloading,
+			// and keep polling until FFmpeg had already published its exit status
+			// before handleSplitRelayTerminal checked it. Only once the finite tile
+			// has both ended and its relay process had exited before the check does
+			// the static idle card stop the 1 Hz health poll.
+			if !slot.relayEnded || relayRunningBefore {
+				keepPolling = true
+			}
 			if splitSlotFinite(slot) && !sess.LiveEOFAfterEndList() {
 				slot.liveProgress = splitLiveProgress{}
 				continue
@@ -2654,6 +2667,10 @@ func (a *app) reapSplitSlotRuntimeFailures(s *splitWindowState, now time.Time, r
 		keepPolling = a.reconnectSplitLiveSlot(i, slot, interruption) || keepPolling
 	}
 	return keepPolling
+}
+
+var splitRelayProcessRunning = func(s *player.Session) bool {
+	return s.RelayProcessRunning()
 }
 
 func (a *app) handleSplitRelayTerminal(idx int, slot *splitSlot, pollDue bool) bool {

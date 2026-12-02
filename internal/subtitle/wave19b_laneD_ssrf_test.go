@@ -47,3 +47,23 @@ func TestWave19bProviderMetadataAddressPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderMetadataRejectsISATAPUnderTransitionPrefixes(t *testing.T) {
+	for _, tc := range []struct{ name, ip string }{
+		{"6to4 ISATAP AWS", "2002:0808:0808::5efe:169.254.169.254"},
+		{"6to4 ISATAP Alibaba", "2002:0808:0808::5efe:100.100.100.200"},
+		{"Teredo ISATAP AWS", "2001:0:808:808:0:5efe:169.254.169.254"},
+		{"Teredo ISATAP Alibaba", "2001:0:808:808:0:5efe:100.100.100.200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if addr := netip.MustParseAddr(tc.ip); !isProviderMetadataAddr(addr) {
+				t.Errorf("metadata address %s was allowed", addr)
+			}
+		})
+	}
+	for _, ip := range []string{"2002:808:808::5efe:8.8.8.8", "2001:0:808:808:0:5efe:8.8.8.8"} {
+		if isProviderMetadataAddr(netip.MustParseAddr(ip)) {
+			t.Errorf("permitted transition address %s was blocked", ip)
+		}
+	}
+}

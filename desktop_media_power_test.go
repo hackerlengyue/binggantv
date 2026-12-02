@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo"
 
 	"binggantv/internal/epg"
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 )
@@ -413,6 +414,99 @@ func TestDesktopMediaPowerNetworkRecovery(t *testing.T) {
 	system.network(mygo.NetworkStatus{Online: true})
 	if a.player.playing || a.player.loadReqID != reqID {
 		t.Fatal("online transition retried finite playback")
+	}
+}
+
+func TestDesktopMediaPowerNetworkRecoverySkipsPermanentFailures(t *testing.T) {
+	tests := []struct {
+		name    string
+		errMsg  string
+		loading bool
+	}{
+		{name: "HTTP status 401", errMsg: "HTTP status 401"},
+		{name: "HTTP status 403", errMsg: "HTTP status 403"},
+		{name: "HTTP status 404", errMsg: "HTTP status 404"},
+		{name: "HTTP status 410", errMsg: "HTTP status 410"},
+		{name: "bare fusion HTTP 403", errMsg: "音轨中继返回 HTTP 403"},
+		{name: "bare HTTP 401", errMsg: "HTTP 401"},
+		{name: "bare HTTP 404", errMsg: "HTTP 404"},
+		{name: "bare HTTP 410", errMsg: "HTTP 410"},
+		{name: "unsupported protocol", errMsg: "Playback startup failed: 不支持的流媒体协议或地址格式"},
+		{name: "proxy protocol policy", errMsg: "Playback startup failed: 代理设置不支持非 HTTP/HTTPS 协议流（禁止回退直连）"},
+		{name: "local origin refusal", errMsg: i18n.T("日本語", remoteLocalPlaybackError)},
+		// A stale error on an in-flight load belongs to the load in progress;
+		// the offline -> online transition must not disrupt it.
+		{name: "in-flight load with stale error", errMsg: "connection reset by peer", loading: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, system := newDesktopMediaPowerTestApp(t)
+			openDesktopMediaPowerTestChannel(a, true)
+			a.enterTerminalPlaybackFailure(tt.errMsg)
+			a.player.loading = tt.loading
+			reqID := a.player.loadReqID
+			if a.player.playing || a.player.loadErr != tt.errMsg {
+				t.Fatalf("setup: playing=%t loadErr=%q", a.player.playing, a.player.loadErr)
+			}
+
+			system.network(mygo.NetworkStatus{Online: false})
+			system.network(mygo.NetworkStatus{Online: true})
+
+			if a.player.loadReqID != reqID {
+				t.Errorf("network recovery retried a permanent failure: loadReqID %d -> %d", reqID, a.player.loadReqID)
+			}
+			if a.player.playing {
+				t.Error("network recovery restarted playback for a permanent failure")
+			}
+			if a.player.loading != tt.loading {
+				t.Errorf("network recovery changed loading from %t to %t", tt.loading, a.player.loading)
+			}
+			if a.player.loadErr != tt.errMsg {
+				t.Errorf("network recovery changed loadErr from %q to %q", tt.errMsg, a.player.loadErr)
+			}
+		})
+	}
+}
+
+func TestDesktopMediaPowerNetworkRecoveryRetriesTransientFailures(t *testing.T) {
+	for _, errMsg := range []string{
+		"EOF",
+		"connection reset by peer",
+		"i/o timeout",
+		"dial tcp: lookup stream.lan: no such host",
+		"lookup stream.lan: name or service not known",
+		"lookup stream.lan: nodename nor servname provided",
+	} {
+		t.Run(errMsg, func(t *testing.T) {
+			a, system := newDesktopMediaPowerTestApp(t)
+			openDesktopMediaPowerTestChannel(a, true)
+			a.enterTerminalPlaybackFailure(errMsg)
+			reqID := a.player.loadReqID
+
+			system.network(mygo.NetworkStatus{Online: false})
+			system.network(mygo.NetworkStatus{Online: true})
+
+			if a.player.loadReqID == reqID {
+				t.Fatalf("transient failure %q was not retried on network recovery", errMsg)
+			}
+			if !a.player.playing || a.player.loadErr != "" {
+				t.Fatalf("transient retry left playing=%t loadErr=%q", a.player.playing, a.player.loadErr)
+			}
+		})
+	}
+}
+
+func TestDesktopMediaPowerNetworkChangedNilRefreshHook(t *testing.T) {
+	a := &app{settings: uiSettings{language: "简体中文"}}
+	state := &desktopMediaPowerState{hooks: desktopMediaPowerHooks{}, online: true}
+	desktopMediaPowerByApp.Store(a, state)
+	t.Cleanup(func() { desktopMediaPowerByApp.Delete(a) })
+
+	state.networkChanged(a, mygo.NetworkStatus{Online: false})
+	state.networkChanged(a, mygo.NetworkStatus{Online: true})
+
+	if !state.online || len(a.pendingToasts) != 2 {
+		t.Fatalf("nil refresh hook changed recovery behavior: online=%t toasts=%d", state.online, len(a.pendingToasts))
 	}
 }
 

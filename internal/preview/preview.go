@@ -2259,17 +2259,14 @@ func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen
 		return false
 	}
 	curGen := m.gen
-	if w, ok := m.warmups[key]; ok {
-		if w.started {
-			// A running worker captured its generation when it started and
-			// refuses to deliver under any other one. A request made after a
-			// cancel/clear must start a fresh promotion instead of attaching
-			// to a job whose outcome can only be "superseded".
-			if w.gen != curGen {
-				m.mu.Unlock()
-				return false
-			}
-		} else if w.gen != curGen {
+	// A running worker captured its generation when it started and refuses to
+	// deliver under any other one, but it may still be reading the disk long
+	// after a cancel/clear. A request made now must start a fresh promotion for
+	// the current generation instead of attaching to (or waiting on) a job
+	// whose outcome can only be "superseded"; the stale worker keeps its own
+	// callbacks and reports the supersession when it finishes.
+	if w, ok := m.warmups[key]; ok && !(w.started && w.gen != curGen) {
+		if w.gen != curGen {
 			// The queued job will now run under the current generation, so
 			// callbacks retained from before the generation bump must not
 			// inherit it: drop them and report the supersession to the old
@@ -2358,7 +2355,7 @@ func (m *Manager) pumpWarmupsLocked() {
 		}
 		w.started = true
 		m.warmupActive++
-		go m.runDiskWarmup(key, w.gen)
+		go m.runDiskWarmupJob(key, w, w.gen)
 	}
 }
 
@@ -2408,13 +2405,25 @@ func (m *Manager) invalidateStaleWarmupsLocked() []func(image.Image, bool) {
 	return stale
 }
 
-// runDiskWarmup loads one disk-cached thumbnail on a bounded worker and
+// runDiskWarmup loads one disk-cached thumbnail on a bounded worker. It is the
+// entry point for callers that are not draining the queue and delegates to
+// runDiskWarmupJob with no queued entry of its own.
+func (m *Manager) runDiskWarmup(key string, gen uint64) {
+	m.runDiskWarmupJob(key, nil, gen)
+}
+
+// runDiskWarmupJob loads one disk-cached thumbnail on a bounded worker and
 // notifies the coalesced callbacks. The generation captured when the promotion
 // was requested is validated before the disk is read, before the image may be
 // published into the memory cache, and before a wakeup fires: a promotion
 // queued before a cancel or memory-pressure clear must never restore an
 // evicted thumbnail to the memory cache. A missing or corrupt file is removed
 // from the disk mirror only when the read still refers to the current version.
+//
+// job is the thumbWarmup the worker was started for. When the entry was
+// replaced by a newer promotion for the same key after a generation bump, the
+// stale worker must leave the replacement in m.warmups and deliver only to its
+// own callbacks; deleting by key alone would strand the replacement's waiters.
 //
 // The callbacks run with no lock held: they are external UI code that may call
 // CancelAll, ClearCache or HandleMemoryPressure synchronously, and holding any
@@ -2424,7 +2433,7 @@ func (m *Manager) invalidateStaleWarmupsLocked() []func(image.Image, bool) {
 // delivery. A delivery that was already past its generation check may still be
 // handed to its callback after the clear returned; the UI-side bitmap cache
 // guards against showing it with its own generation counter.
-func (m *Manager) runDiskWarmup(key string, gen uint64) {
+func (m *Manager) runDiskWarmupJob(key string, job *thumbWarmup, gen uint64) {
 	if m.testWarmupBeforeLoad != nil {
 		m.testWarmupBeforeLoad()
 	}
@@ -2432,8 +2441,13 @@ func (m *Manager) runDiskWarmup(key string, gen uint64) {
 
 	m.mu.Lock()
 	current := m.gen == gen
-	w := m.warmups[key]
-	delete(m.warmups, key)
+	w := job
+	if w == nil {
+		w = m.warmups[key]
+	}
+	if w != nil && m.warmups[key] == w {
+		delete(m.warmups, key)
+	}
 	if m.warmupActive > 0 {
 		m.warmupActive--
 	}

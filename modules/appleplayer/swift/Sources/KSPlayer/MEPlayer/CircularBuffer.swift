@@ -230,6 +230,40 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         return result
     }
 
+    /// Removes every queued item matching `predicate`, keeping the remaining
+    /// items in their original (and, for sorted buffers, sort) order.
+    public func removeAll(where predicate: (Item) -> Bool) {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !destroyed, headIndex != tailIndex else { return }
+        var kept = [Item]()
+        var removed = false
+        for i in headIndex ..< tailIndex {
+            guard let item = _buffer[Int(i & mask)] else { continue }
+            if predicate(item) {
+                removed = true
+            } else {
+                kept.append(item)
+            }
+        }
+        guard removed else { return }
+        for i in headIndex ..< tailIndex {
+            _buffer[Int(i & mask)] = nil
+        }
+        for (offset, item) in kept.enumerated() {
+            // The buffer is power-of-two sized, so rewriting from 0 needs no
+            // mask and keeps the sorted order intact.
+            _buffer[offset] = item
+        }
+        headIndex = 0
+        tailIndex = UInt(kept.count)
+        publishCountLocked()
+        // Removing only frees space; wake producers waiting at the ceiling.
+        if waitingToPush > 0 {
+            condition.broadcast()
+        }
+    }
+
     public func flush() {
         condition.lock()
         defer { condition.unlock() }

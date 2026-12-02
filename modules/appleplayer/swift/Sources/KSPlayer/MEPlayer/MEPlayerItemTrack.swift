@@ -12,6 +12,11 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     init(mediaType: AVFoundation.AVMediaType, frameCapacity: UInt8, options: KSOptions)
     // 是否无缝循环
     var isLoopModel: Bool { get set }
+    /// Whether this track can hold the next loop cycle's packets while the
+    /// current cycle's frames still render. Only the queued (async) tracks
+    /// can; a synchronous track decodes straight into the shared render queue,
+    /// so a next-cycle packet would jump ahead of the current cycle's frames.
+    var supportsSeamlessLoop: Bool { get }
     var isEndOfFile: Bool { get set }
     var isDrained: Bool { get }
     var delegate: CodecCapacityDelegate? { get set }
@@ -24,6 +29,12 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     func shutdown()
 }
 
+private enum PacketDisposition {
+    case decode
+    case buffer
+    case drop
+}
+
 class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomStringConvertible {
     fileprivate var _seekTime = 0.0
     var seekTime: TimeInterval {
@@ -32,7 +43,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
     fileprivate let options: KSOptions
     fileprivate let decoderLock = NSRecursiveLock()
-    fileprivate var decoderMap = [Int32: DecodeProtocol]()
+    /// Per-stream decoders. Internal rather than private so a test can install
+    /// a spy decoder and observe the codec flush a seek schedules.
+    var decoderMap = [Int32: DecodeProtocol]()
     /// Guards track state and queue references. The decoder callbacks (VideoToolbox
     /// threads) read `state` while the decode thread may hold `decoderLock`
     /// around a session rebuild/invalidate, so scalar reads must not wait on
@@ -71,6 +84,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             _state = newValue
             if newValue == .finished {
                 _seekTime = 0
+                latestSubtitleStart = nil
             }
             stateLock.unlock()
         }
@@ -89,6 +103,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         _state = newState
         if newState == .finished {
             _seekTime = 0
+            latestSubtitleStart = nil
         }
         stateLock.unlock()
         return true
@@ -147,6 +162,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             if _isEndOfFile, _state == .decoding || _state == .flush {
                 _state = .finished
                 _seekTime = 0
+                latestSubtitleStart = nil
             }
         }
     }
@@ -157,10 +173,120 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     let mediaType: AVFoundation.AVMediaType
     let outputRenderQueue: CircularBuffer<Frame>
     fileprivate var _isLoopModel = false
+    /// Next loop cycle's packets, held while the current cycle's frames still
+    /// render. Sync decoding cannot swap packet queues the way
+    /// `AsyncPlayerItemTrack` does: decoding a next-cycle packet immediately
+    /// would interleave (and, because the render queue is time-sorted, put
+    /// ahead of) the current cycle's remaining frames. Guarded by `stateLock`.
+    private var loopPackets = [Packet]()
+    /// Bumped by every seek flush, shutdown and new loop cycle. A handoff
+    /// batch snapshots this and drops any of its packets that would otherwise
+    /// be decoded (or published) into a timeline that has already moved on.
+    /// Guarded by `stateLock`.
+    private var loopPacketsGeneration: UInt64 = 0
+    /// Cue-relative start of the newest subtitle cue observed in the current
+    /// seek/loop epoch. An open-ended cue that arrives out of order after a
+    /// newer cue already superseded it must not be revived: the newer cue may
+    /// itself be expired and dropped by the accurate-seek filter, leaving
+    /// nothing queued to retire the stale cue. Guarded by `stateLock`; reset
+    /// by every seek flush, loop cycle, shutdown and finish.
+    fileprivate var latestSubtitleStart: TimeInterval?
+    /// Test seam: called on the decoding thread before each buffered
+    /// next-cycle packet is decoded, so a test can interleave a seek with the
+    /// handoff.
+    var loopHandoffWillDecode: ((Int) -> Void)?
+    /// Test seam: called after the handoff's generation check and before the
+    /// `.flush` -> `.decoding` transition, so a test can interleave a seek
+    /// exactly in that window.
+    var loopHandoffWillTransition: (() -> Void)?
     var isLoopModel: Bool {
         get { stateLock.withLock { _isLoopModel } }
-        set { stateLock.withLock { _isLoopModel = newValue } }
+        set {
+            // Same lock order as every other decoder access: `decoderLock`
+            // first, then `stateLock`.
+            decoderLock.lock()
+            stateLock.lock()
+            guard _state != .closed, _isLoopModel != newValue else {
+                stateLock.unlock()
+                decoderLock.unlock()
+                return
+            }
+            _isLoopModel = newValue
+            // Both edges of a loop cycle start a new subtitle epoch.
+            latestSubtitleStart = nil
+            if newValue {
+                // A fresh cycle: nothing buffered for it yet, and any batch
+                // still draining from the previous handoff is now stale.
+                loopPacketsGeneration &+= 1
+                loopPackets.removeAll()
+                stateLock.unlock()
+                decoderLock.unlock()
+                return
+            }
+            let bufferedPackets = loopPackets
+            let batchGeneration = loopPacketsGeneration
+            loopPackets.removeAll()
+            let shouldDecode = _state == .decoding || _state == .flush
+            stateLock.unlock()
+            // The current cycle is over: its remaining frames must not render
+            // next to the next cycle's first frames (their timestamps restart).
+            // A seek that landed between the snapshot and now owns the queue,
+            // so never flush it out from under the new timeline.
+            guard loopBatchIsCurrent(batchGeneration) else {
+                decoderLock.unlock()
+                return
+            }
+            outputRenderQueue.flush()
+            if shouldDecode {
+                decoderMap.values.forEach { $0.doFlushCodec() }
+                guard loopBatchIsCurrent(batchGeneration) else {
+                    decoderLock.unlock()
+                    return
+                }
+                // A seek may bump `loopPacketsGeneration` and set `.flush`
+                // between the check above and this transition. Verify the
+                // generation and move `.flush` -> `.decoding` in one
+                // `stateLock` critical section: a superseded handoff must
+                // abort without touching `state`, or it consumes the newer
+                // seek's `.flush` and that seek's next packet skips the codec
+                // flush.
+                loopHandoffWillTransition?()
+                let resumed = stateLock.withLock { () -> Bool in
+                    guard _state != .closed, _state != .failed,
+                          loopPacketsGeneration == batchGeneration else { return false }
+                    if _state == .flush {
+                        _state = .decoding
+                    }
+                    return _state == .decoding
+                }
+                guard resumed else {
+                    decoderLock.unlock()
+                    return
+                }
+                // Decode the buffered next-cycle packets in order. New packets
+                // from the demuxer wait on `decoderLock`, so ordering holds.
+                for (index, packet) in bufferedPackets.enumerated() {
+                    guard loopBatchIsCurrent(batchGeneration), state == .decoding else { break }
+                    loopHandoffWillDecode?(index)
+                    // The handoff may have been superseded while the test seam
+                    // or another thread held this batch; re-check before the
+                    // packet reaches the render queue.
+                    guard loopBatchIsCurrent(batchGeneration), state == .decoding else { break }
+                    doDecode(packet: packet, loopBatchGeneration: batchGeneration)
+                }
+            }
+            decoderLock.unlock()
+        }
     }
+
+    /// Whether a loop-handoff batch may still decode and publish frames.
+    private func loopBatchIsCurrent(_ generation: UInt64?) -> Bool {
+        guard let generation else { return true }
+        return stateLock.withLock {
+            _state != .closed && _state != .failed && loopPacketsGeneration == generation
+        }
+    }
+    var supportsSeamlessLoop: Bool { false }
     var frameCount: Int { outputRenderQueue.count }
     var frameMaxCount: Int {
         outputRenderQueue.maxCount
@@ -204,12 +330,33 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         _seekTime = seekTarget
         _isEndOfFile = false
         _isLoopModel = false
+        // A seek replaces the timeline: next-cycle packets buffered for the
+        // old loop are meaningless now, and any handoff still draining them
+        // must stop. The subtitle watermark belongs to the old epoch too.
+        loopPackets.removeAll()
+        loopPacketsGeneration &+= 1
+        latestSubtitleStart = nil
         _state = .flush
         stateLock.unlock()
         outputRenderQueue.flush()
     }
 
     func putPacket(packet: Packet) {
+        let disposition: PacketDisposition = stateLock.withLock {
+            guard _state != .closed, _state != .failed else { return .drop }
+            guard _isLoopModel else { return .decode }
+            // Buffer the next cycle's packets instead of decoding them into
+            // the current cycle's render queue. Same hard ceiling idea as the
+            // async track's packet queue: drop the oldest rather than grow
+            // without bound while nothing renders.
+            let limit = max(256, outputRenderQueue.maxCount)
+            if loopPackets.count >= limit {
+                loopPackets.removeFirst()
+            }
+            loopPackets.append(packet)
+            return .buffer
+        }
+        guard disposition == .decode else { return }
         decoderLock.lock()
         defer { decoderLock.unlock() }
         if state == .flush {
@@ -248,30 +395,138 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         // Never skip on `.idle`: shutdown can race the first decode() and a
         // track left idle would later be started on a torn-down item.
         state = .closed
+        stateLock.withLock {
+            loopPackets.removeAll()
+            loopPacketsGeneration &+= 1
+            latestSubtitleStart = nil
+        }
         outputRenderQueue.shutdown()
         shutdownDecoders()
     }
 
-    private func shouldOutput(_ frame: MEFrame, isCurrent: () -> Bool) -> Bool {
+    private struct OutputDecision {
+        var shouldOutput: Bool
+        /// When non-nil, an open-ended subtitle cue that starts before this
+        /// (cue-relative) time was superseded before the seek target. It must
+        /// not stay queued: the replacement or clear frame that retired it may
+        /// itself end before the target and be discarded.
+        var supersededOpenCueStart: TimeInterval?
+    }
+
+    private func outputDecision(
+        for frame: MEFrame,
+        from assetTrack: FFmpegAssetTrack,
+        isCurrent: () -> Bool,
+        loopBatchGeneration: UInt64?
+    ) -> OutputDecision {
         stateLock.withLock {
-            guard _state != .flush, _state != .closed, isCurrent() else { return false }
+            guard _state != .flush, _state != .closed, isCurrent() else {
+                return OutputDecision(shouldOutput: false, supersededOpenCueStart: nil)
+            }
+            // A loop-handoff batch must not publish into a timeline that a
+            // seek or a new cycle replaced while it decoded. Checked here,
+            // under the same lock that guards the generation, because the
+            // `isCurrent` closure is not allowed to take `stateLock` again.
+            if let loopBatchGeneration, loopPacketsGeneration != loopBatchGeneration {
+                return OutputDecision(shouldOutput: false, supersededOpenCueStart: nil)
+            }
+            if let subtitleFrame = frame as? SubtitleFrame {
+                let cueStart = subtitleFrame.part.start
+                let isOpenEnded = subtitleFrame.part.end == .infinity
+                // Cue times are container-relative while the seek target is
+                // absolute.
+                let containerStart = assetTrack.startTime.seconds
+                let absoluteStart = containerStart.isFinite ? cueStart + containerStart : cueStart
+                // Enforce the epoch's superseded-open-cue watermark even after
+                // a future finite cue clears `_seekTime`: a late open-ended cue
+                // that started strictly before an already-observed cue at or
+                // before the seek target must not reappear. Same-timestamp cues
+                // (dual-line subtitles) use strict `<` and do not supersede.
+                if isOpenEnded, let latest = latestSubtitleStart, cueStart < latest {
+                    return OutputDecision(shouldOutput: false, supersededOpenCueStart: nil)
+                }
+                if _seekTime > 0 {
+                    let seekTime = _seekTime
+                    // Cues observed at or before the target advance the
+                    // watermark, including expired cues the accurate-seek
+                    // filter drops below: either way they clear every
+                    // open-ended cue that began earlier. A cue after the
+                    // target has not played yet and must not supersede one
+                    // that is still on screen at the target.
+                    if absoluteStart <= seekTime {
+                        if let latest = latestSubtitleStart {
+                            if cueStart > latest {
+                                latestSubtitleStart = cueStart
+                            }
+                        } else {
+                            latestSubtitleStart = cueStart
+                        }
+                    }
+                    var supersededOpenCueStart: TimeInterval?
+                    if absoluteStart < seekTime {
+                        supersededOpenCueStart = cueStart
+                    }
+                    // An open-ended cue (no duration in the container) never
+                    // expires on its own; the accurate-seek filter must not
+                    // drop it while it is still on screen. `_seekTime` stays
+                    // set so the next finite cue is still filtered.
+                    if isOpenEnded {
+                        return OutputDecision(shouldOutput: true, supersededOpenCueStart: supersededOpenCueStart)
+                    }
+                    // Compare the cue's exact end time instead of the end tick
+                    // count: on a coarse time base (e.g. 1/100) rescaling
+                    // 1,001 ms down to 100 ticks made a cue still on screen at
+                    // the seek target look expired.
+                    let absoluteEnd = containerStart.isFinite ? subtitleFrame.part.end + containerStart : subtitleFrame.part.end
+                    guard absoluteEnd >= seekTime else {
+                        return OutputDecision(shouldOutput: false, supersededOpenCueStart: supersededOpenCueStart)
+                    }
+                    _seekTime = 0
+                    return OutputDecision(shouldOutput: true, supersededOpenCueStart: supersededOpenCueStart)
+                }
+                return OutputDecision(shouldOutput: true, supersededOpenCueStart: nil)
+            }
             if _seekTime > 0 {
+                let seekTime = _seekTime
                 let (timestamp, overflow) = frame.timestamp.addingReportingOverflow(frame.duration)
-                guard !overflow, timestamp > 0, frame.timebase.cmtime(for: timestamp).seconds >= _seekTime else {
-                    return false
+                guard !overflow, timestamp > 0, frame.timebase.cmtime(for: timestamp).seconds >= seekTime else {
+                    return OutputDecision(shouldOutput: false, supersededOpenCueStart: nil)
                 }
                 _seekTime = 0
+                return OutputDecision(shouldOutput: true, supersededOpenCueStart: nil)
             }
-            return true
+            return OutputDecision(shouldOutput: true, supersededOpenCueStart: nil)
         }
     }
 
-    private func enqueue(_ frame: MEFrame, from assetTrack: FFmpegAssetTrack, isCurrent: () -> Bool) {
-        guard self.shouldOutput(frame, isCurrent: isCurrent) else { return }
+    private func enqueue(
+        _ frame: MEFrame,
+        from assetTrack: FFmpegAssetTrack,
+        isCurrent: () -> Bool,
+        loopBatchGeneration: UInt64? = nil
+    ) {
+        let decision = outputDecision(
+            for: frame,
+            from: assetTrack,
+            isCurrent: isCurrent,
+            loopBatchGeneration: loopBatchGeneration
+        )
+        if let supersededOpenCueStart = decision.supersededOpenCueStart {
+            // Retire the open-ended cue this frame replaced on the old
+            // timeline. Queue operations run outside `stateLock`: producers
+            // take the queue lock and then read `_state`, so nesting the two
+            // would invert the lock order.
+            outputRenderQueue.removeAll { item in
+                guard let cue = item as? SubtitleFrame else { return false }
+                return cue.part.end == .infinity && cue.part.start < supersededOpenCueStart
+            }
+        }
+        guard decision.shouldOutput else { return }
         if let frame = frame as? Frame {
             self.outputRenderQueue.push(frame) {
                 let state = self.state
                 return state != .flush && state != .closed && isCurrent()
+                    && (loopBatchGeneration.map { self.loopBatchIsCurrent($0) } ?? true)
                     && (assetTrack.mediaType != .audio || assetTrack.isEnabled)
             }
             // A container that declares no frame rate (0/0) must not
@@ -300,10 +555,12 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     /// Records one healthy hardware frame, including on the VT callback thread.
-    private func noteHardwareFrame(isCurrent: () -> Bool) {
+    private func noteHardwareFrame(isCurrent: () -> Bool, loopBatchGeneration: UInt64?) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard _state == .decoding, isCurrent(), vtFramesSinceRecovery < Self.vtFramesForStablePlayback else { return }
+        guard _state == .decoding, isCurrent(),
+              loopBatchGeneration.map({ loopPacketsGeneration == $0 }) ?? true,
+              vtFramesSinceRecovery < Self.vtFramesForStablePlayback else { return }
         vtFramesSinceRecovery += 1
         if vtFramesSinceRecovery == Self.vtFramesForStablePlayback {
             // Hardware has been fine for a while, so the next failure gets one
@@ -336,7 +593,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         bitrateLock.withLock { _bitrate }
     }
 
-    fileprivate func doDecode(packet: Packet) {
+    fileprivate func doDecode(packet: Packet, loopBatchGeneration: UInt64? = nil) {
         // Rolling one-second window over every packet. The old keyframe-gated
         // estimator only sampled between keyframes, so long-GOP live streams
         // reported 0 for seconds and then a full-GOP burst, and streams whose
@@ -367,7 +624,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 }
             }
         }
-        decodePacket(packet)
+        decodePacket(packet, loopBatchGeneration: loopBatchGeneration)
     }
 
     private func setBitrate(_ value: Double) {
@@ -375,7 +632,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     // Called with decoderLock held, including synchronous retries of this packet.
-    private func decodePacket(_ packet: Packet) {
+    private func decodePacket(_ packet: Packet, loopBatchGeneration: UInt64? = nil) {
         guard state == .decoding, let assetTrack = packet.assetTrack else { return }
         // A packet may already have been popped when a live audio switch
         // flushes the queue. Its disabled stream must not refill that queue.
@@ -406,9 +663,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 // hardware is healthy again. Runs on the VT callback thread, so
                 // it takes `stateLock` only.
                 if usesVideoToolbox {
-                    self.noteHardwareFrame(isCurrent: isCurrent)
+                    self.noteHardwareFrame(isCurrent: isCurrent, loopBatchGeneration: loopBatchGeneration)
                 }
-                self.enqueue(frame, from: assetTrack, isCurrent: isCurrent)
+                self.enqueue(frame, from: assetTrack, isCurrent: isCurrent, loopBatchGeneration: loopBatchGeneration)
             } catch {
                 KSLog("Decoder did Failed : \(error)")
                 guard usesVideoToolbox else {
@@ -434,14 +691,14 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                     // that hit kVTInvalidSessionErr mid-stream.
                     self.decoderMap[trackID] = replacement
                     KSLog("VideoCodec rebuilt VideoToolbox session after failure")
-                    self.decodePacket(packet)
+                    self.decodePacket(packet, loopBatchGeneration: loopBatchGeneration)
                 } else {
                     // Do not touch `self.options.hardwareDecode`: it is shared
                     // with every other track and later playbacks.
                     self.forceSoftwareDecode = true
                     self.decoderMap[trackID] = FFmpegDecode(assetTrack: packet.assetTrack, options: self.options, forceSoftware: true)
                     KSLog("VideoCodec switch to software decompression")
-                    self.decodePacket(packet)
+                    self.decodePacket(packet, loopBatchGeneration: loopBatchGeneration)
                 }
             }
         }
@@ -478,6 +735,9 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private var _packetQueue = CircularBuffer<Packet>(initialCapacity: 256, expanding: true, maxCapacity: 4096)
     var packetQueue: CircularBuffer<Packet> { stateLock.withLock { _packetQueue } }
     override var packetCount: Int { packetQueue.count }
+    // A dedicated packet queue can absorb the next cycle while the current
+    // cycle's frames render, so this track supports the seamless loop path.
+    override var supportsSeamlessLoop: Bool { true }
     override func signalEndOfFile() {
         let queue = stateLock.withLock {
             _isEndOfFile = true
@@ -501,6 +761,8 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
             }
             let queue = _packetQueue
             _isLoopModel = newValue
+            // Both edges of a loop cycle start a new subtitle epoch.
+            latestSubtitleStart = nil
             if newValue {
                 // Same hard packet-memory ceiling as `_packetQueue`.
                 loopPacketQueue = CircularBuffer<Packet>(initialCapacity: 256, expanding: true, maxCapacity: 4096)
@@ -626,6 +888,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                         if _state == .decoding, _isEndOfFile, _packetQueue === queue, queue.count == 0 {
                             _state = .finished
                             _seekTime = 0
+                            latestSubtitleStart = nil
                         }
                     }
                     continue

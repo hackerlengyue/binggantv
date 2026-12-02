@@ -346,7 +346,21 @@ func scanProxyURL(rawProxyURL string) (*url.URL, error) {
 // FFprobe candidate of a scan. Plain HTTP proxies need no bridge and are returned as-is.
 func startSharedScanProxyBridge(rawProxyURL string) (string, func(), error) {
 	rawProxyURL = strings.TrimSpace(rawProxyURL)
-	env, cleanup, err := netx.SubprocessProxyEnv(os.Environ(), rawProxyURL)
+	// Validate and normalize first: a bare "host:port" is a valid proxy, while a
+	// malformed one must fail the whole scan before any worker starts.
+	proxyURL, err := scanProxyURL(rawProxyURL)
+	if err != nil {
+		return "", nil, &ConfigurationError{
+			Reason: ConfigurationReasonInvalidProxy,
+			Detail: err.Error(),
+			Err:    err,
+		}
+	}
+	normalizedProxy := ""
+	if proxyURL != nil {
+		normalizedProxy = proxyURL.String()
+	}
+	env, cleanup, err := netx.SubprocessProxyEnv(os.Environ(), normalizedProxy)
 	if err != nil {
 		return "", nil, &ConfigurationError{
 			Reason: ConfigurationReasonInvalidProxy,
@@ -357,7 +371,7 @@ func startSharedScanProxyBridge(rawProxyURL string) (string, func(), error) {
 	if cleanup == nil {
 		cleanup = func() {}
 	}
-	localProxy := rawProxyURL
+	localProxy := normalizedProxy
 	for _, entry := range env {
 		name, value, ok := strings.Cut(entry, "=")
 		if ok && strings.EqualFold(name, "http_proxy") && value != "" {

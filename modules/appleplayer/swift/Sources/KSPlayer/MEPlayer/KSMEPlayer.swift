@@ -16,6 +16,8 @@ import AppKit
 public class KSMEPlayer: NSObject {
     private var loopCount = 1
     private var playerItem: MEPlayerItem
+    /// Kept so a retry can build a fresh item for the same source.
+    private var url: URL
     public var isHardwareDecoding: Bool { playerItem.isHardwareDecoding }
     public let audioOutput: AudioOutput
     private var options: KSOptions
@@ -142,6 +144,7 @@ public class KSMEPlayer: NSObject {
 
     public required init(url: URL, options: KSOptions) {
         KSOptions.setAudioSession()
+        self.url = url
         audioOutput = KSOptions.audioPlayerType.init()
         playerItem = MEPlayerItem(url: url, options: options)
         if options.videoDisable {
@@ -381,6 +384,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func replace(url: URL, options: KSOptions) {
         KSLog("replaceUrl \(self)")
         shutdown()
+        self.url = url
         playerItem = MEPlayerItem(url: url, options: options)
         if options.videoDisable {
             videoOutput = nil
@@ -479,8 +483,46 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func prepareToPlay() {
         KSLog("prepareToPlay \(self)")
         options.prepareTime = CACurrentMediaTime()
-        playerItem.prepareToPlay()
-        bufferingProgress = 0
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            // A retry after a mid-stream error or a shutdown retires the old
+            // item instead of reopening it. Its serial operation queue may
+            // still be blocked in a failed reader pushing into a full track
+            // queue, so reopening it would wait behind that reader forever.
+            // Replacing it also makes the `source === playerItem` identity
+            // checks reject every queued callback from the retired attempt.
+            if self.playerItem.hasStarted {
+                self.retirePlayerItemForRetry()
+            }
+            // Reset the playback intent before ready/loading state: a stale
+            // `.playing` used to make the replacement resume on its own even
+            // when the caller only issued a paused seek.
+            self.seekGeneration &+= 1
+            self.stateBeforeSeek = .idle
+            self.playbackState = .idle
+            self.isReadyToPlay = false
+            self.loadState = .idle
+            self.bufferingProgress = 0
+            self.playerItem.prepareToPlay()
+        }
+    }
+
+    /// Drops the current item and installs a pristine replacement, mirroring
+    /// `replace(url:options:)` without touching the video output.
+    private func retirePlayerItemForRetry() {
+        let retired = playerItem
+        retired.delegate = nil
+        // Assert the interrupt flag and wake every blocked track so the old
+        // reader cannot keep this item's queue busy.
+        retired.shutdown()
+        let replacement = MEPlayerItem(url: url, options: options)
+        replacement.delegate = self
+        replacement.setVideoPlaybackRate(playbackRate)
+        playerItem = replacement
+        audioOutput.flush()
+        audioOutput.renderSource = replacement
+        videoOutput?.renderSource = replacement
+        videoOutput?.options = options
     }
 
     public func play() {

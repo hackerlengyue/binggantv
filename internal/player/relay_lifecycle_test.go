@@ -19,6 +19,26 @@ import (
 	"binggantv/internal/source"
 )
 
+func TestSessionRelayProcessRunning(t *testing.T) {
+	var nilSess *Session
+	if nilSess.RelayProcessRunning() {
+		t.Fatal("nil session reported process running")
+	}
+	if (&Session{}).RelayProcessRunning() {
+		t.Fatal("session without cmdDone reported process running")
+	}
+	sess := &Session{cmdDone: make(chan struct{})}
+	if !sess.RelayProcessRunning() {
+		t.Fatal("live FFmpeg session should report process running before exit")
+	}
+	sess.mu.Lock()
+	sess.exited = true
+	sess.mu.Unlock()
+	if sess.RelayProcessRunning() {
+		t.Fatal("exited FFmpeg session should not report process running")
+	}
+}
+
 func TestSessionStopWaitsForAsyncTeardown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reaped := make(chan struct{})

@@ -2750,16 +2750,26 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 		}
 	}
 	if m.Item(a.locText("刷新预览图")).Chosen() {
-		if !a.settings.showPreview {
+		// cfg.NoPreview suppresses thumbnail capture even while previews are enabled in
+		// Settings (every Stalker config sets it), so the toast must not claim a preview
+		// refresh that requestChannelProbeKeyed will skip.
+		previewDisabled := !a.settings.showPreview || (cfg != nil && cfg.NoPreview)
+		if previewDisabled {
 			if a.settings.showDelay && (cfg == nil || !cfg.HideDelay) {
 				a.requestChannelLatencyOnlyKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch), true)
 				a.setInfoNotice(a.locText("测速中..."))
+			} else if cfg != nil && cfg.NoPreview {
+				a.setInfoNotice(a.locText("当前配置已关闭预览图"))
 			} else {
 				a.setInfoNotice(a.locText("已在设置中关闭预览图"))
 			}
 		} else {
 			a.requestChannelPreviewAndLatency(cfg, ch, true)
-			a.setInfoNotice(a.locText("正在刷新「") + ch.Name() + a.locText("」预览图与延迟..."))
+			if a.settings.showDelay && (cfg == nil || !cfg.HideDelay) {
+				a.setInfoNotice(a.locText("正在刷新「") + ch.Name() + a.locText("」预览图与延迟..."))
+			} else {
+				a.setInfoNotice(a.locText("刷新预览图") + " · " + ch.Name())
+			}
 		}
 	}
 	if m.Item(a.locText("拷贝频道链接")).Chosen() {

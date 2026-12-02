@@ -452,7 +452,10 @@ func ResolveHLSPreselect(
 	}
 	client = wrapSameOriginClientWithJar(client, nil, masterURL)
 	if !initialRestricted {
-		if !source.IsRestrictedDialGuarded(client) {
+		// A relayDialTransport is already a public-dial guard; wrapping it again
+		// through source.WithRestrictedDialGuard would unwrap only its direct
+		// half and lose the configured proxy policy.
+		if !source.IsRestrictedDialGuarded(client) && !isRelayDialGuarded(client) {
 			guarded := source.WithRestrictedDialGuard(client)
 			if guarded != client {
 				defer guarded.CloseIdleConnections()

@@ -419,6 +419,19 @@ func AddBatchChannels(cfg *model.Config, snippet string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if cfg.Type != model.ConfigTypeLocal && cfg.Type != model.ConfigTypeBlank {
+		// A remote config must not persist artwork paths that resolve on this
+		// machine: strip non-HTTP(S) logos from every added route.
+		for _, ch := range res.Channels {
+			stripNonHTTPChannelLogo(ch)
+			if subs := ch.SubChannels(); len(subs) > 0 {
+				for _, sub := range subs {
+					stripNonHTTPChannelLogo(sub)
+				}
+				ch.SetSubChannels(subs)
+			}
+		}
+	}
 	cfg.Channels = append(cfg.Channels, res.Channels...)
 	cfg.CategoryList = model.MergeCategoriesPreservingExisting(cfg.CategoryList, cfg.Channels)
 	cfg.NormalizeDefaults()

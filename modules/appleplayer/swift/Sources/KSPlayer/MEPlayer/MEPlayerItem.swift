@@ -281,6 +281,13 @@ extension MEPlayerItem {
         return closed
     }
 
+    /// Whether this item was already asked to open. A retry must replace such
+    /// an item instead of reopening it, because its serial operation queue can
+    /// still be blocked behind a failed reader.
+    var hasStarted: Bool {
+        condition.withLock { state != .idle }
+    }
+
     fileprivate func isIOInterrupted() -> Bool {
         flags.withLock { $0.ioInterruptRequested }
     }
@@ -391,6 +398,18 @@ extension MEPlayerItem {
         ioBytesRead = 0
         packetBytesRead = 0
         bytesLock.unlock()
+        // A retry after a mid-stream error reopens the source while the
+        // previous attempt's tracks still hold packets, frames and decoders.
+        // Detach them atomically here, on the serial open queue, and tear each
+        // one down so retrying never leaks the prior decode pipeline.
+        let previousTracks = condition.withLock { () -> [PlayerItemTrackProtocol] in
+            let previousTracks = allPlayerItemTracks
+            allPlayerItemTracks = []
+            isFirst = true
+            isSeek = false
+            return previousTracks
+        }
+        previousTracks.forEach { $0.shutdown() }
         assetTracks.forEach { $0.detachStream() }
         closeInput()
         guard !isClosed() else {
@@ -979,7 +998,17 @@ extension MEPlayerItem {
             let ioReachedEOF = io?.pointee.eof_reached == 1 && io?.pointee.error == 0
             if httpStatus.code == 0, readError == AVError.eof.code || ioReachedEOF {
                 let tracks = tracksSnapshot()
-                if options.isLoopPlay, tracks.allSatisfy({ !$0.isLoopModel }) {
+                // Only the queued (async) tracks can pre-buffer the next
+                // cycle while the current one renders. A synchronous track
+                // (e.g. an embedded subtitle track, or video/audio when
+                // `syncDecodeVideo`/`syncDecodeAudio` is on) would decode the
+                // next cycle's packets into the current cycle's render queue
+                // and corrupt it, or stall waiting for render space. Those
+                // fall back to the EOF + seek-to-start loop below.
+                if options.isLoopPlay,
+                   videoAudioTracks.allSatisfy(\.supportsSeamlessLoop),
+                   tracks.allSatisfy({ !$0.isLoopModel })
+                {
                     guard condition.withLock({ state == .reading || state == .paused }) else { return true }
                     tracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)

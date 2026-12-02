@@ -52,6 +52,7 @@ type Backend struct {
 	// acquire openMu before apiMu or mu, and apiMu before mu.
 	openMu                    sync.Mutex
 	activePlaylistEntries     []playlistEntryRange
+	untrackedOpen             bool // Open succeeded without a playlist entry ID (e.g. libmpv 0.35); guarded by openMu
 	awaitingCurrentFileLoaded bool // START_FILE matched this load; guarded by openMu
 	loadFileWithEntryID       func(handle uintptr, url string) (id int64, rc int32)
 
@@ -357,6 +358,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	}
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
+	b.untrackedOpen = false
 	b.awaitingCurrentFileLoaded = false
 	b.mu.Lock()
 	b.lastReq = req
@@ -404,6 +406,7 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		b.emitSnapshot()
 		return fmt.Errorf("mpv loadfile failed (%d)", rc)
 	}
+	b.untrackedOpen = len(b.activePlaylistEntries) == 0
 	b.mu.Lock()
 	b.loadSubmitted = true
 	b.mu.Unlock()
@@ -428,6 +431,7 @@ func (b *Backend) Stop() {
 	defer b.openMu.Unlock()
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
+	b.untrackedOpen = false
 	b.awaitingCurrentFileLoaded = false
 	b.mu.Lock()
 	b.stopped = true
@@ -456,10 +460,15 @@ func (b *Backend) Seek(posSec float64) {
 	}
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
+	// Only a seek libmpv accepts revives an ended backend. Clearing endedEOF
+	// after a rejected seek (mpv is idle after END_FILE(EOF)) would let the
+	// next stats poll turn "ended" into a spurious load failure.
+	if rc := b.command("seek", strconv.FormatFloat(seconds, 'f', 3, 64), "absolute"); rc < 0 {
+		return
+	}
 	b.mu.Lock()
 	b.endedEOF = false
 	b.mu.Unlock()
-	b.command("seek", strconv.FormatFloat(seconds, 'f', 3, 64), "absolute")
 }
 
 func (b *Backend) SetVolume(v float64) {

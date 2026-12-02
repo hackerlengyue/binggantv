@@ -103,9 +103,15 @@ const (
 )
 
 type browserTab struct {
-	id           string
-	title        string
-	url          string
+	id    string
+	title string
+	url   string
+	// committedURL is the URL of the document the tab's live WebView has actually committed.
+	// url may run ahead of it: browserLoadURL records the requested address before a
+	// cross-document load commits, while the outgoing document is still displayed (and can still
+	// report titles and URLs). Fragment detection and the outgoing-page URL sync compare against
+	// this field so they describe the document the user is looking at, not the one requested.
+	committedURL string
 	addressInput string
 	loading      bool
 	muted        bool
@@ -678,7 +684,7 @@ var browserNavStateOf = func(wv *mygo.WebView) (canGoBack, canGoForward bool) {
 
 // browserRefreshNavButtons refreshes a tab's cached back/forward flags when wv is still current.
 func (st *browserWindowState) browserRefreshNavButtons(tab *browserTab, wv *mygo.WebView, viewGen uint64) {
-	if tab == nil || wv == nil || wv.IsDestroyed() {
+	if tab == nil || !browserWebViewAlive(wv) {
 		return
 	}
 	back, forward := browserNavStateOf(wv)
@@ -1209,6 +1215,11 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		beginBrowserUserNavigationLocked(tab)
 		if page.Href == "" {
 			st.updateBrowserPageURLLocked(tab, observed.Href)
+			if observed.Href != "" {
+				// The drain ran in the live view, so the URL it observed is the committed
+				// document's.
+				tab.committedURL = observed.Href
+			}
 		}
 	}
 	if page.Href != "" {
@@ -1247,6 +1258,9 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		// URL updates clear the collector on a route change. Document and epoch
 		// changes also retire captures if the address stayed the same.
 		st.updateBrowserPageURLLocked(tab, page.Href)
+		// The page reported its own route while it was the live document, so the committed URL
+		// advances with it: a later fragment navigation must compare against the new route.
+		tab.committedURL = page.Href
 		tab.snifferPage = page
 	}
 	if tab.collector.RetireFrameEpochs(res.drain.FrameEpochs) {
@@ -1592,6 +1606,25 @@ func (a *app) browserNavigate(st *browserWindowState, tab *browserTab, input str
 	a.browserLoadURL(st, tab, normalized)
 }
 
+var browserWebViewAlive = func(wv *mygo.WebView) bool {
+	return wv != nil && !wv.IsDestroyed()
+}
+
+// stripBrowserFragment drops a URL's fragment, leaving the address of its document.
+func stripBrowserFragment(rawURL string) string {
+	base, _, _ := strings.Cut(rawURL, "#")
+	return base
+}
+
+// isSameDocumentFragmentNav reports whether navigating from prevURL to nextURL
+// only changes or re-targets the fragment on the same document (which emits no
+// commit/finish callbacks and keeps the current document in place).
+func isSameDocumentFragmentNav(prevURL, nextURL string) bool {
+	prevBase := stripBrowserFragment(prevURL)
+	nextBase, _, hasFrag := strings.Cut(nextURL, "#")
+	return hasFrag && prevBase != "" && prevBase == nextBase
+}
+
 // browserLoadURL loads a normalized URL into a tab, creating its web view on first navigation.
 func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL string) {
 	if tab == nil {
@@ -1604,23 +1637,51 @@ func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL str
 	}
 	hosted := st.hostWindow() != nil
 	st.mu.Lock()
+	// The fragment check describes the document the live view still shows. tab.url already holds
+	// the requested address, which a cross-document load has not committed yet.
+	prevURL := tab.committedURL
+	wv := tab.webView
+	hasLiveView := browserWebViewAlive(wv)
 	st.updateBrowserPageURLLocked(tab, normalized)
 	tab.addressInput = normalized
 	tab.attachErr = ""
 	tab.navStatus = ""
 	tab.loading = hosted
+	fragmentNav := hasLiveView && isSameDocumentFragmentNav(prevURL, normalized)
+	// Only clear a provisional reload guard immediately when no live outgoing document can be
+	// drained (headless or creating a fresh view) or when the load is a same-document fragment
+	// navigation that never emits commit/finish callbacks. Cross-document loads on an existing
+	// live view keep the guard until commit/finish so periodic drains cannot evaluate the outgoing
+	// document under the new navGen and refill the collector before the new document commits.
+	if !hosted || !hasLiveView || fragmentNav {
+		tab.snifferReloading = false
+	} else {
+		// Any cross-document or full reload on an existing live view replaces the
+		// outgoing document; arm the guard until commit/finish so periodic drains
+		// cannot evaluate the outgoing document under the new navGen even when
+		// starting from an idle committed page.
+		tab.snifferReloading = true
+	}
+	if !hasLiveView {
+		// No view survives, so no committed document exists until the replacement's first load
+		// commits.
+		tab.committedURL = ""
+	} else if fragmentNav {
+		// A fragment navigation keeps the document in place and never commits a new one, so the
+		// live document's URL now carries the new fragment: later fragment checks must match it.
+		tab.committedURL = normalized
+	}
 	beginBrowserUserNavigationLocked(tab)
 	tab.navGen++
 	tab.lastNavAt = time.Now()
 	tab.resetCrashBudgetLocked()
-	wv := tab.webView
 	if st.activeTabLocked() == tab {
 		st.clearBrowserFindLocked()
 		st.statusMsg, st.statusErr = "", false
 	}
 	st.mu.Unlock()
 	st.cancelBrowserDrainFor(tab)
-	if wv != nil && !wv.IsDestroyed() {
+	if hasLiveView {
 		st.stopBrowserFind(wv)
 		a.browserLoadWebView(st, tab, wv, normalized)
 		return
@@ -1780,11 +1841,27 @@ func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv
 		st.mu.Unlock()
 		return
 	}
+	// A cross-document load is in flight: tab.url already names the requested document, but the
+	// WebView still shows the committed one. Any URL the live page reports now belongs to that
+	// outgoing document (its own URL, a fragment on it, or a route it moved itself to), so it must
+	// neither replace the pending address nor settle the reload guard the incoming load owns: only
+	// that load's commit or finish may do so. A route change while tab.url and the committed URL
+	// already agree is the page moving itself, handled below.
+	if (tab.snifferReloading || tab.loading) &&
+		stripBrowserFragment(tab.url) != stripBrowserFragment(tab.committedURL) {
+		st.mu.Unlock()
+		return
+	}
 	if tab.url == liveURL {
 		st.mu.Unlock()
 		return
 	}
 	st.updateBrowserPageURLLocked(tab, liveURL)
+	// A page that moved itself will not commit a new document, so the advance also settles a
+	// provisional reload: leaving the guard set would gate the sniffer on a navigation that
+	// never reports finishing. The live view reported this URL, so it is the committed document.
+	tab.committedURL = liveURL
+	tab.snifferReloading = false
 	st.mu.Unlock()
 	st.browserRefreshNavButtons(tab, wv, viewGen)
 }
@@ -1911,6 +1988,7 @@ func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, 
 	// a later view builds a fresh one (BUG-117).
 	tab.snifferBridge = nil
 	tab.viewGen++
+	tab.committedURL = ""
 	tab.loading = false
 	tab.attachErr = "WebView2 未能在限定时间内启动完成，请选择重试重新启动。"
 	tab.navStatus = ""
@@ -1921,8 +1999,15 @@ func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, 
 	}
 }
 
+var browserLoadPageURL = func(wv *mygo.WebView, target string) error {
+	if wv == nil || wv.IsDestroyed() {
+		return nil
+	}
+	return wv.Page().LoadURL(target)
+}
+
 func (a *app) browserLoadWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebView, target string) {
-	if err := wv.Page().LoadURL(target); err != nil {
+	if err := browserLoadPageURL(wv, target); err != nil {
 		st.mu.Lock()
 		tab.loading = false
 		tab.snifferReloading = false
@@ -1942,6 +2027,8 @@ func browserAdoptWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebVi
 	gen := tab.viewGen
 	tab.loading = true
 	tab.attachErr = ""
+	// The new view starts empty: no document is committed in it until its first load lands.
+	tab.committedURL = ""
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
 	tab.snifferReloading = false
@@ -2049,7 +2136,7 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 			if notify {
 				msg = i18n.T(a.settings.language, "已拦截不安全的页面跳转")
 			}
-			a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, msg)
+			a.applyBrowserLoadFinishedOutcome(st, tab, wv, viewGen, epoch, msg, false)
 		})
 	})
 	page.OnDidNavigate(func(rawURL string) {
@@ -2148,7 +2235,7 @@ func (a *app) browserDidFailLoad(st *browserWindowState, tab *browserTab, wv *my
 			description := browserLoadErrorDescription(a.settings.language, &loadError)
 			msg = i18n.T(a.settings.language, "页面加载失败：") + description
 		}
-		if a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, msg) {
+		if a.applyBrowserLoadFinishedOutcome(st, tab, wv, viewGen, epoch, msg, false) {
 			st.browserRefreshNavButtons(tab, wv, viewGen)
 		}
 	})
@@ -2157,7 +2244,7 @@ func (a *app) browserDidFailLoad(st *browserWindowState, tab *browserTab, wv *my
 func (a *app) applyBrowserCancelledLoad(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, epoch uint64) bool {
 	// A superseded load can report its cancellation after the next load has
 	// already started, even when both requests use the same URL.
-	if browserPageIsLoading(wv) || !a.applyBrowserLoadFinished(st, tab, wv, viewGen, epoch, "") {
+	if browserPageIsLoading(wv) || !a.applyBrowserLoadFinishedOutcome(st, tab, wv, viewGen, epoch, "", false) {
 		return false
 	}
 	st.browserRefreshNavButtons(tab, wv, viewGen)
@@ -2230,6 +2317,7 @@ func (a *app) prepareBrowserCrashRecovery(st *browserWindowState, tab *browserTa
 	tab.webView = nil
 	tab.snifferBridge = nil
 	tab.viewGen++
+	tab.committedURL = ""
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
 	tab.snifferReloading = false
@@ -2267,6 +2355,8 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 	}
 	if trimmed := strings.TrimSpace(rawURL); trimmed != "" {
 		st.updateBrowserPageURLLocked(tab, trimmed)
+		// A commit replaces the document the view shows, so the committed URL follows it.
+		tab.committedURL = tab.url
 	}
 	tab.navGen++
 	tab.loading = true
@@ -2283,6 +2373,10 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 // load, when the tab still shows that page. A finish delivered after Stop, or queued before a
 // newer navigation, is ignored so it cannot end the newer page's loading state.
 func (a *app) applyBrowserLoadFinished(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, stopGen uint64, msg string) bool {
+	return a.applyBrowserLoadFinishedOutcome(st, tab, wv, viewGen, stopGen, msg, msg == "")
+}
+
+func (a *app) applyBrowserLoadFinishedOutcome(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, stopGen uint64, msg string, succeeded bool) bool {
 	if tab == nil {
 		return false
 	}
@@ -2292,6 +2386,12 @@ func (a *app) applyBrowserLoadFinished(st *browserWindowState, tab *browserTab, 
 		return false
 	}
 	tab.stopWebViewInitTimerLocked()
+	// Only a real successful load finish (never a cancelled -999 load, blocked
+	// navigation, or benign load error) may record tab.url as committedURL.
+	if succeeded && msg == "" && tab.url != "" &&
+		(tab.committedURL == "" || stripBrowserFragment(tab.url) == stripBrowserFragment(tab.committedURL)) {
+		tab.committedURL = tab.url
+	}
 	tab.loading = false
 	tab.snifferReloading = false
 	if msg != "" {
@@ -2341,6 +2441,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.snifferReloading = false
 	tab.snifferPage = browser.SnifferPage{}
 	tab.url = ""
+	tab.committedURL = ""
 	tab.addressInput = ""
 	tab.title = ""
 	tab.loading = false
@@ -2395,31 +2496,69 @@ func (a *app) browserHistoryStep(st *browserWindowState, tab *browserTab, forwar
 	}
 	st.beginBrowserUserNavigation(tab)
 	browserHistoryAction(wv, forward)
-	if live {
+	if !live {
+		// No live page can settle this step with a callback, so a provisional reload the step
+		// superseded must not keep gating the sniffer.
 		st.mu.Lock()
-		if st.viewCurrentLocked(tab, wv, viewGen) {
-			tab.stopHistoryTimerLocked()
-			var timer *time.Timer
-			timer = time.AfterFunc(browserHistoryRefreshDelay, func() {
-				a.dispatchTo(winScopeBrowser, func() {
-					st.mu.Lock()
-					if tab.historyTimer == timer {
-						tab.historyTimer = nil
-					}
-					current := st.viewCurrentLocked(tab, wv, viewGen)
-					st.mu.Unlock()
-					if !current {
-						return
-					}
-					a.browserSyncLivePageURL(st, tab, wv, viewGen)
-					st.browserRefreshNavButtons(tab, wv, viewGen)
-					st.wakeBrowserSniffer()
-				})
-			})
-			tab.historyTimer = timer
-		}
+		tab.snifferReloading = false
 		st.mu.Unlock()
+		return
 	}
+	st.mu.Lock()
+	if st.viewCurrentLocked(tab, wv, viewGen) {
+		tab.stopHistoryTimerLocked()
+		epoch := tab.stopGen
+		var timer *time.Timer
+		timer = time.AfterFunc(browserHistoryRefreshDelay, func() {
+			a.dispatchTo(winScopeBrowser, func() {
+				st.mu.Lock()
+				if tab.historyTimer == timer {
+					tab.historyTimer = nil
+				}
+				st.mu.Unlock()
+				a.applyBrowserHistorySettled(st, tab, wv, viewGen, epoch)
+			})
+		})
+		tab.historyTimer = timer
+	}
+	st.mu.Unlock()
+}
+
+// applyBrowserHistorySettled finishes a history step once its delayed refresh runs. A
+// same-document history entry reports no commit or finish, so a settled page means the step
+// superseded any provisional reload and sniffing must resume. A cross-document entry that is
+// still loading keeps the guard until its own commit or finish clears it, and an epoch that has
+// moved on belongs to a newer navigation (a reload started after the step), whose guard this
+// refresh must not touch.
+func (a *app) applyBrowserHistorySettled(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, epoch uint64) {
+	st.mu.Lock()
+	current := st.viewCurrentLocked(tab, wv, viewGen) && tab.stopGen == epoch
+	st.mu.Unlock()
+	if !current {
+		return
+	}
+	if browserPageIsLoading(wv) {
+		st.browserRefreshNavButtons(tab, wv, viewGen)
+		return
+	}
+	st.mu.Lock()
+	if !st.viewCurrentLocked(tab, wv, viewGen) || tab.stopGen != epoch {
+		st.mu.Unlock()
+		return
+	}
+	tab.snifferReloading = false
+	tab.loading = false
+	st.mu.Unlock()
+	liveURL := browserLivePageURL(wv)
+	st.mu.Lock()
+	stillCurrent := st.viewCurrentLocked(tab, wv, viewGen) && tab.stopGen == epoch
+	st.mu.Unlock()
+	if !stillCurrent {
+		return
+	}
+	a.browserSyncObservedURL(st, tab, wv, viewGen, liveURL)
+	st.browserRefreshNavButtons(tab, wv, viewGen)
+	st.wakeBrowserSniffer()
 }
 
 // browserHistoryAction performs one history step of a live page. It is a variable so tests can
@@ -2519,6 +2658,7 @@ func (a *app) browserStopLoading(st *browserWindowState, tab *browserTab) {
 		// (BUG-117); stopping a live page keeps the view and the bridge guarding its preload.
 		tab.snifferBridge = nil
 		tab.viewGen++
+		tab.committedURL = ""
 	}
 	st.mu.Unlock()
 	st.cancelBrowserDrainFor(tab)
@@ -3959,6 +4099,7 @@ func (a *app) renderBrowserContent(c *ui.Context, st *browserWindowState, tab *b
 		if tab.webView == wv {
 			tab.stopWebViewInitTimerLocked()
 			tab.webView = nil
+			tab.committedURL = ""
 			// A destroyed view cannot present its bridge any more, and the replacement below
 			// loads the same URL in a new document: rotate the capability with it (BUG-117).
 			tab.snifferBridge = nil

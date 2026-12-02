@@ -317,6 +317,50 @@ func TestDIYPFreshnessRequiresProgrammesInRequestedDay(t *testing.T) {
 	}
 }
 
+func TestDIYPFreshnessShiftedTodayRespectsMaxAgeAndSpansDays(t *testing.T) {
+	spec := SourceSpec{URL: "https://guide.example/diyp", Kind: formatDIYP}
+	ch := model.Channel{model.KeyName: "News", model.KeyTvgShift: "+2"}
+	now := time.Now().UTC()
+	dayStart := civilDayStart(now, time.UTC)
+	start, end := dayStart.Add(-2*time.Hour), addCivilDays(dayStart, 1).Add(-2*time.Hour)
+	providerYesterday := civilDayStart(start, time.UTC)
+	providerToday := civilDayStart(end.Add(-time.Nanosecond), time.UTC)
+	if providerYesterday.Equal(providerToday) {
+		t.Fatal("test no longer spans two provider civil days")
+	}
+	covering := []Programme{{Start: start, Stop: end}}
+	const maxAge = time.Hour
+
+	t.Run("stale shifted day does not suppress today refresh", func(t *testing.T) {
+		mgr := NewManager("", time.Hour)
+		key := diypCacheKey(spec, ch.Name(), providerYesterday)
+		mgr.storeDIYPSchedule(key, spec, providerYesterday, covering, diypLookupVersion{})
+		mgr.mu.Lock()
+		mgr.diyp[key].fetchedAt = now.Add(-2 * time.Hour)
+		mgr.mu.Unlock()
+		if mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, dayStart, now, maxAge) {
+			t.Error("a shifted-yesterday entry older than maxAge suppressed the foreground refresh")
+		}
+		// The same entry is fresh once the foreground window covers its age,
+		// proving the probe rejected only the TTL, not the shifted day itself.
+		if !mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, dayStart, now, 3*time.Hour) {
+			t.Error("a shifted schedule covering the requested interval was reported stale")
+		}
+	})
+
+	t.Run("fresh provider today satisfies shifted channel without yesterday", func(t *testing.T) {
+		mgr := NewManager("", time.Hour)
+		key := diypCacheKey(spec, ch.Name(), providerToday)
+		mgr.storeDIYPSchedule(key, spec, providerToday, covering, diypLookupVersion{})
+		if _, cached := mgr.diyp[diypCacheKey(spec, ch.Name(), providerYesterday)]; cached {
+			t.Fatal("test setup cached yesterday's provider schedule")
+		}
+		if !mgr.HasFreshCacheForChannel([]SourceSpec{spec}, ch, dayStart, now, maxAge) {
+			t.Error("a fresh provider-today schedule did not satisfy the shifted channel")
+		}
+	})
+}
+
 func TestParseAndFetchXtreamEPG(t *testing.T) {
 	title := base64.StdEncoding.EncodeToString([]byte("新闻联播"))
 	desc := base64.RawStdEncoding.EncodeToString([]byte("Evening news and sports"))

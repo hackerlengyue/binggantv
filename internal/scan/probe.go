@@ -483,7 +483,8 @@ func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *u
 
 	isHTTP := streamURL.Scheme == "http" || streamURL.Scheme == "https"
 	if p := strings.TrimSpace(probeOpts.proxyURL); p != "" {
-		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
+		parsedProxy, pErr := source.ParseProxyURL("", p)
+		if pErr != nil {
 			return ProbeMetadata{}, &ConfigurationError{
 				Reason: ConfigurationReasonInvalidProxy,
 				Detail: fmt.Sprintf("invalid scan proxy: %v", pErr),
@@ -498,6 +499,9 @@ func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *u
 				Detail: fmt.Sprintf("proxy routing is not supported for %s scan streams", streamURL.Scheme),
 			}
 		}
+		// Normalize so a bare "host:port" reaches the subprocess environment as a
+		// complete proxy URL.
+		probeOpts.proxyURL = parsedProxy.String()
 	}
 
 	var httpArgs []string

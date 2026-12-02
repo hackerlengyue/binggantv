@@ -246,7 +246,7 @@ libmpv_soname() {
 	LIBMPV_SONAME=""
 	LIBMPV_SONAME_KNOWN=0
 	if command -v readelf >/dev/null 2>&1; then
-		soname="$(readelf -d "$path" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n 1)"
+		soname="$(LC_ALL=C readelf -d "$path" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n 1)"
 	fi
 	if [[ -n "$soname" ]]; then
 		LIBMPV_SONAME="$soname"
@@ -260,6 +260,30 @@ libmpv_soname() {
 	esac
 }
 
+# check_libmpv_elf validates that LIBMPV_SO is a complete ELF64 little-endian
+# shared object for ARCH. check_helper_arch rejects non-ELF, ELF32, big-endian
+# and wrong-architecture files; a complete 64-byte header rejects truncated
+# files whose first bytes happen to look right; and e_type must be ET_DYN, so
+# a relocatable object or a position-dependent executable is refused instead of
+# being installed as a libmpv the player can never load.
+check_libmpv_elf() {
+	local helper="$1" path="$2" size header e_type
+	check_helper_arch "$helper" "$path"
+	size="$(LC_ALL=C wc -c < "$path" 2>/dev/null | tr -d '[:space:]')" ||
+		die "Cannot read $helper ($path) for ARCH=$ARCH"
+	[[ "$size" =~ ^[0-9]+$ ]] || die "Cannot determine the size of $helper ($path) for ARCH=$ARCH"
+	((size >= 64)) || die "$helper ($path) is only $size byte(s); required a complete ELF64 header (64 bytes) for ARCH=$ARCH"
+	header="$(LC_ALL=C od -An -v -tx1 -N 20 < "$path" | tr -d '[:space:]')" ||
+		die "Cannot read $helper ($path) for ARCH=$ARCH"
+	e_type="${header:32:4}"
+	case "$e_type" in
+	0300) ;; # e_type = ET_DYN (3), little-endian
+	*)
+		die "$helper ($path) is not a shared object (e_type bytes ${e_type:-00}, expected ET_DYN=3); required ARCH=$ARCH"
+		;;
+	esac
+}
+
 # resolve_libmpv_source validates LIBMPV_SO. Bundling is opt-in: without it
 # the package declares libmpv as a recommendation and the app falls back to
 # other engines when the system has none.
@@ -270,22 +294,11 @@ resolve_libmpv_source() {
 	[[ -n "$LIBMPV_SRC" ]] || return 0
 
 	[[ -f "$LIBMPV_SRC" ]] || die "LIBMPV_SO does not exist: $LIBMPV_SRC"
-	if command -v readelf >/dev/null 2>&1 && ! readelf -h "$LIBMPV_SRC" >/dev/null 2>&1; then
-		warn "LIBMPV_SO does not look like an ELF shared library: $LIBMPV_SRC"
-	fi
-	# Catch the common mistake of bundling a library built for another
-	# architecture: the package would install, but the player could not load it.
-	if command -v readelf >/dev/null 2>&1; then
-		local machine expect=""
-		machine="$(readelf -h "$LIBMPV_SRC" 2>/dev/null | sed -n 's/^ *Machine: *//p')"
-		case "$ARCH" in
-		amd64) expect="X86-64" ;;
-		arm64) expect="AArch64" ;;
-		esac
-		if [[ -n "$machine" && -n "$expect" && "$machine" != *"$expect"* ]]; then
-			warn "LIBMPV_SO is '$machine', which does not match ARCH=$ARCH"
-		fi
-	fi
+	# Catch the common mistake of bundling something that is not a Linux shared
+	# library, or a library built for another architecture: the package would
+	# install, but the player could not load it. Inspecting the ELF header bytes
+	# works on every host and locale and does not need readelf.
+	check_libmpv_elf LIBMPV_SO "$LIBMPV_SRC"
 	libmpv_soname "$LIBMPV_SRC"
 }
 

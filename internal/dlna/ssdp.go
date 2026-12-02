@@ -1249,7 +1249,16 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 		if ip.IsLoopback() {
 			return allowLoopback
 		}
-		return ip.IsPrivate() || !source.IsRestrictedMediaAddr(ip)
+		if ip.IsPrivate() {
+			// A private transition address can still carry a restricted IPv4
+			// host in an ISATAP interface ID (RFC 5214); apply the shared media
+			// guard to that embedded address before trusting the prefix.
+			if embedded, ok := dlnaISATAPEmbeddedIPv4(ip); ok {
+				return !source.IsRestrictedMediaAddr(embedded)
+			}
+			return true
+		}
+		return !source.IsRestrictedMediaAddr(ip)
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return allowLoopback
@@ -1259,6 +1268,21 @@ func dlnaHostAllowed(host string, allowLoopback bool) bool {
 	}
 	// A native resolver may interpret these spellings as IP literals.
 	return !legacyDLNAIPv4.MatchString(host) && !source.IsRestrictedMediaHost(host)
+}
+
+// dlnaISATAPEmbeddedIPv4 returns the IPv4 address carried after an ISATAP
+// interface marker (0000:5efe or 0200:5efe). The marker lives in the interface
+// identifier, so any routing prefix, including a ULA, can carry a restricted
+// IPv4 destination.
+func dlnaISATAPEmbeddedIPv4(ip netip.Addr) (netip.Addr, bool) {
+	if !ip.Is6() || ip.Is4In6() {
+		return netip.Addr{}, false
+	}
+	b := ip.As16()
+	if (b[8] != 0 && b[8] != 2) || b[9] != 0 || b[10] != 0x5e || b[11] != 0xfe {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 }
 
 func withDLNARedirectCheck(client *http.Client, allowed func(*url.URL) bool) http.Client {

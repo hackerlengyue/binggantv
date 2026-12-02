@@ -30,6 +30,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/net/http/httpguts"
+
 	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
 )
@@ -295,7 +297,7 @@ func applySniffRequestHeaders(req *http.Request, headers map[string]string, fall
 func sniffHeaderScopeDigest(headers map[string]string, fallbackUA string) string {
 	req := &http.Request{Header: make(http.Header)}
 	applySniffRequestHeaders(req, headers, fallbackUA)
-	lines := make([]string, 0, len(req.Header)+1)
+	lines := make([]string, 0, len(req.Header)+2)
 	for name, values := range req.Header {
 		canonical := strings.ToLower(strings.TrimSpace(name))
 		if canonical == "" {
@@ -315,7 +317,30 @@ func sniffHeaderScopeDigest(headers map[string]string, fallbackUA string) string
 		lines = append(lines, "host\x00"+host)
 	}
 	slices.Sort(lines)
-	sum := sha256.Sum256([]byte(strings.Join(lines, "\x02")))
+	// The synthetic prefix Range and a caller-supplied Range that happens to
+	// have the identical value put the same header on the wire, but only the
+	// synthetic one may be retried without Range. Their outcomes can therefore
+	// differ, so the two request policies must never share a cache entry.
+	//
+	// "Sniff-Range" is itself a valid header name, so the policy flag must be
+	// hashed outside the sorted caller-header entries: as one more line it could
+	// be impersonated by (or cancel out) a caller header literally named
+	// "Sniff-Range". Fixed section labels plus newline-terminated entries keep
+	// the two sections unambiguous, since no valid header name or value may
+	// contain a newline.
+	h := sha256.New()
+	h.Write([]byte("range-policy="))
+	if hasExplicitSniffRange(headers) {
+		h.Write([]byte("explicit\n"))
+	} else {
+		h.Write([]byte("synthetic\n"))
+	}
+	h.Write([]byte("headers\n"))
+	for _, line := range lines {
+		h.Write([]byte(line))
+		h.Write([]byte("\n"))
+	}
+	sum := h.Sum(nil)
 	return hex.EncodeToString(sum[:8])
 }
 
@@ -331,20 +356,78 @@ func (s *PlaylistSniffer) fetchOutcome(ctx context.Context, rawURL string, heade
 		return SniffOutcome{Kind: SniffOutcomeRejected, Cacheable: true, Detail: "仅支持 HTTP/HTTPS 地址嗅探"}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return SniffOutcome{Kind: SniffOutcomeRejected, Cacheable: true, Detail: "直播源地址格式不正确"}
+	// A caller-supplied Range must win: only a Range this function adds may be
+	// dropped for the one full-body retry below.
+	addedRange := !hasExplicitSniffRange(headers)
+	doFetch := func(includeRange bool) (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		applySniffRequestHeaders(req, headers, fallbackUA)
+		if !includeRange {
+			req.Header.Del("Range")
+		}
+		return doSourceRequest(s.httpClient(), req, false)
 	}
-	applySniffRequestHeaders(req, headers, fallbackUA)
 
-	resp, err := doSourceRequest(s.httpClient(), req, false)
+	resp, err := doFetch(true)
 	if err != nil {
 		return SniffOutcome{Kind: SniffOutcomeRejected, Cacheable: false, Detail: sniffRequestFailureDetail(err)}
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	for attempt := 0; ; attempt++ {
+		out, retry := sniffResponseOutcome(resp)
+		if !retry || !addedRange || attempt > 0 {
+			return out
+		}
+		// Some servers reject the prefix Range (416) or truncate a ranged gzip
+		// stream (206). Ask once for the complete representation instead. A
+		// failed retry must not overwrite resp with nil: the deferred cleanup
+		// and the loop above would dereference it.
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		resp = nil
+		retryResp, retryErr := doFetch(false)
+		if retryErr != nil {
+			return SniffOutcome{Kind: SniffOutcomeRejected, Cacheable: false, Detail: sniffRequestFailureDetail(retryErr)}
+		}
+		resp = retryResp
+	}
+}
 
+// hasExplicitSniffRange reports whether headers carry a Range field that
+// ApplyHeaders will put on the wire. Only a caller-supplied Range is preserved;
+// a Range added by applySniffRequestHeaders may be retried without.
+func hasExplicitSniffRange(headers map[string]string) bool {
+	for name, value := range headers {
+		if strings.EqualFold(strings.TrimSpace(name), "Range") &&
+			httpguts.ValidHeaderFieldName(name) && httpguts.ValidHeaderFieldValue(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// sniffResponseOutcome classifies one response. retry reports that the outcome
+// was caused by the sniffer's own prefix Range, so a full-body retry may help.
+func sniffResponseOutcome(resp *http.Response) (out SniffOutcome, retry bool) {
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	status := resp.StatusCode
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		return SniffOutcome{
+			Kind:        SniffOutcomeRejected,
+			Cacheable:   sniffStatusCacheable(status),
+			ContentType: contentType,
+			StatusCode:  status,
+			Detail:      fmt.Sprintf("服务器返回异常状态码 HTTP %d", status),
+		}, true
+	}
 	if status < 200 || status >= 300 {
 		return SniffOutcome{
 			Kind:        SniffOutcomeRejected,
@@ -352,7 +435,7 @@ func (s *PlaylistSniffer) fetchOutcome(ctx context.Context, rawURL string, heade
 			ContentType: contentType,
 			StatusCode:  status,
 			Detail:      fmt.Sprintf("服务器返回异常状态码 HTTP %d", status),
-		}
+		}, false
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
 		return SniffOutcome{
@@ -361,25 +444,31 @@ func (s *PlaylistSniffer) fetchOutcome(ctx context.Context, rawURL string, heade
 			ContentType: contentType,
 			StatusCode:  status,
 			Detail:      "响应内容解压失败",
-		}
+		}, status == http.StatusPartialContent
 	}
 
 	prefix, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSniffPrefixBytes))
-	out := ClassifyPrefix(contentType, prefix)
+	out = ClassifyPrefix(contentType, prefix)
 	out.StatusCode = status
 	if out.ContentType == "" {
 		out.ContentType = contentType
 	}
-	if readErr != nil && (len(prefix) == 0 || out.Kind == SniffOutcomeRejected) {
-		return SniffOutcome{
-			Kind:        SniffOutcomeRejected,
-			Cacheable:   false,
-			ContentType: contentType,
-			StatusCode:  status,
-			Detail:      "读取响应内容失败",
+	if readErr != nil {
+		// A ranged gzip stream that decodes a recognisable prefix before failing
+		// is still a truncated representation: without the retry the partial
+		// payload would be accepted and cached as a definitive classification.
+		truncatedRanged := status == http.StatusPartialContent && resp.Uncompressed
+		if len(prefix) == 0 || out.Kind == SniffOutcomeRejected || truncatedRanged {
+			return SniffOutcome{
+				Kind:        SniffOutcomeRejected,
+				Cacheable:   false,
+				ContentType: contentType,
+				StatusCode:  status,
+				Detail:      "读取响应内容失败",
+			}, truncatedRanged
 		}
 	}
-	return out
+	return out, false
 }
 
 // sniffRequestFailureDetail summarizes a failed sniffer request without echoing any

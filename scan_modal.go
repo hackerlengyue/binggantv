@@ -44,21 +44,23 @@ var scanStateMu sync.Mutex
 
 // scanStateSnapshot is the render-time view of the scanner, taken under scanStateMu.
 type scanStateSnapshot struct {
-	running   bool
-	err       string
-	phase     scan.Phase
-	total     int
-	completed int
-	found     int
-	results   []scan.Result
-	saving    bool
-	exporting bool
+	running    bool
+	cancelling bool
+	err        string
+	phase      scan.Phase
+	total      int
+	completed  int
+	found      int
+	results    []scan.Result
+	saving     bool
+	exporting  bool
 }
 
 func (a *app) snapshotScanState() scanStateSnapshot {
 	var s scanStateSnapshot
 	scanStateMu.Lock()
 	s.running = a.scanRunning
+	s.cancelling = scanCancelling[a]
 	s.err = a.scanErr
 	s.phase = a.scanPhase
 	s.total = a.scanTotal
@@ -73,6 +75,17 @@ func (a *app) snapshotScanState() scanStateSnapshot {
 	s.saving = a.isScanSaving()
 	return s
 }
+
+// scanCancelling marks an in-window Stop whose scan.Run has not finished winding down yet.
+// During that window a.scanRunning stays true, so the scanner still owns its progress and
+// completion, but no buffered hit may be published and the result actions stay disabled
+// until the final ordered results replace the partial slice. Guarded by scanStateMu.
+var scanCancelling = map[*app]bool{}
+
+// scanWorkerGen records the scanGen of a live startScanTool worker goroutine under
+// scanStateMu so cancelScanRun enters cancelling only when a completion dispatch is
+// guaranteed to arrive.
+var scanWorkerGen = map[*app]uint64{}
 
 // scanSeenIndexes maps each app to the candidate indexes already present in
 // a.scanResults. It is guarded by scanStateMu and reset whenever a scan starts or ends.
@@ -336,11 +349,38 @@ func (a *app) stopScanTool() {
 	a.cancelScanRun(true)
 }
 
+// cancelScanRun stops the scan tool. A close (closing == true) retires the window's
+// generation and drops the run immediately. An in-window Stop keeps the run current until
+// scan.Run returns its final ordered results: the scanner stays busy, late progress ticks
+// stop repainting, and the completion dispatch still reports every buffered hit plus the
+// cancellation notice. Repeated Stops are no-ops, so a second Escape cannot close the window
+// while the run is still winding down.
 func (a *app) cancelScanRun(closing bool) {
 	scanStateMu.Lock()
+	if !closing && scanCancelling[a] {
+		scanStateMu.Unlock()
+		return
+	}
 	cancel := a.scanCancel
 	a.scanCancel = nil
+	hasWorker := scanWorkerGen[a] != 0 && scanWorkerGen[a] == a.scanGen
+	if !closing && cancel != nil && hasWorker {
+		// scan.Run owns the final results and the completion dispatch; keep it running so
+		// hits still unflushed from the 80ms batch are published by that final slice instead
+		// of being dropped here.
+		scanCancelling[a] = true
+		scanStateMu.Unlock()
+		cancel()
+		a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)
+		a.invalidateWindowScope(winScopeScan | winScopeMain)
+		return
+	}
 	a.scanRunning = false
+	if a.scanPhase == scan.PhaseRunning {
+		a.scanPhase = scan.PhaseCancelled
+	}
+	delete(scanCancelling, a)
+	delete(scanWorkerGen, a)
 	a.resetScanSeenLocked()
 	if closing {
 		// Scan and save callbacks no longer own this window. A save keeps its slot
@@ -431,6 +471,8 @@ func (a *app) startScanTool() {
 	myGen := a.scanGen
 	a.scanCancel = cancel
 	a.scanRunning = true
+	scanWorkerGen[a] = myGen
+	delete(scanCancelling, a)
 	a.scanPhase = scan.PhaseRunning
 	a.scanTotal = 0
 	a.scanCompleted = 0
@@ -508,7 +550,10 @@ func (a *app) startScanTool() {
 				queued = false
 				batchMu.Unlock()
 				scanStateMu.Lock()
-				if a.scanGen != myGen || !a.scanRunning {
+				// During cancellation scan.Run still owns scanRunning and the final sorted
+				// results; a late batch must not republish hits or reset the taskbar/Dock
+				// progress cancelScanRun just cleared.
+				if a.scanGen != myGen || !a.scanRunning || scanCancelling[a] {
 					scanStateMu.Unlock()
 					return
 				}
@@ -563,6 +608,15 @@ func (a *app) startScanTool() {
 			}
 			notice := ""
 			scanStateMu.Lock()
+			// The run may have been stopped in-window, which keeps it current until this
+			// dispatch lands; only that run may clear the cancelling flag, a newer run owns
+			// its own entry.
+			if a.scanGen == myGen {
+				delete(scanCancelling, a)
+				if scanWorkerGen[a] == myGen {
+					delete(scanWorkerGen, a)
+				}
+			}
 			// Closing the scanner retires its generation before clearing scanModalOpen.
 			// Compare under the lock so headless dispatch can also complete inline.
 			if a.scanGen != myGen || a.scanWinGen != myWinGen {
@@ -936,7 +990,17 @@ func (a *app) renderScanModal(c *ui.Context) {
 	}
 	open := a.scanModalOpen
 	m := lobeModalKeyed(c, "modal-scan-tool", &open, func() {
-		ui.Column(c).Width(modalW).Height(modalH).Gap(8).Children(func() {
+		col := ui.Column(c).Width(modalW).Height(modalH).Gap(8)
+		if a.snapshotScanState().running {
+			// Match scanWindowView: Escape stops a running scan (and stays a no-op
+			// while cancellation is winding down) instead of letting the modal
+			// backdrop's generic Escape handler close the scanner. Backdrop clicks
+			// and the header close button still close the modal.
+			if col.OverlayShortcut(0, ui.KeyEscape) && !c.ShortcutRepeated() && !a.isScanSaving() {
+				a.cancelScanRun(false)
+			}
+		}
+		col.Children(func() {
 			saving := a.isScanSaving()
 			ui.Column(c).FillWidth().Gap(8).Shrink(0).Disabled(saving).Children(func() {
 				lobeModalHeader(c, i18n.T(a.settings.language, "扫源工具"), saving, "scan-close", i18n.T(a.settings.language, "关闭"), func() {
@@ -1009,7 +1073,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 			if snap.running {
 				if action.Button(c.Key("scan-cancel"), tr("停止扫描"), action.ButtonProps{
 					Variant: action.Default,
-				}).Clicked() {
+				}).Disabled(snap.cancelling).Clicked() {
 					a.cancelScanRun(false)
 				}
 			} else {

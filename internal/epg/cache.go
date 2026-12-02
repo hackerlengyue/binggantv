@@ -769,27 +769,38 @@ func (m *Manager) hasFreshDIYPScheduleForChannel(spec SourceSpec, ch model.Chann
 	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
 	dayStart := civilDayStart(day, day.Location())
 	start, end := dayStart.Add(-shift), addCivilDays(dayStart, 1).Add(-shift)
-	day = day.Add(-shift)
+	// The provider's day is the requester's day shifted by tvg-shift and can
+	// span two civil dates, exactly like lookupDIYP's request window.
+	firstDate := civilDayStart(start, start.Location())
+	lastDate := civilDayStart(end.Add(-time.Nanosecond), end.Location())
+	requestIsToday := sameCivilDay(dayStart, now)
 	specKey := diypSpecKey(spec)
-	window := diypScheduleTTL(day, now)
-	if sameCivilDay(day, now) && (maxAge <= 0 || maxAge < window) {
-		window = maxAge
-	}
 	for _, candidate := range diypChannelNames(ch) {
-		key := diypCacheKey(spec, candidate.value, day)
-		m.mu.Lock()
-		entry := m.diyp[key]
-		var hops map[string]string
-		fresh := false
-		if entry != nil && entry.specKey == specKey && sameCivilDay(entry.date, day) {
-			if now.Sub(entry.fetchedAt) < window {
-				hops = entry.nativeHops
-				fresh = true
+		for date := firstDate; !date.After(lastDate); date = addCivilDays(date, 1) {
+			window := diypScheduleTTL(date, now)
+			// The shifted provider day may be yesterday on the requester's
+			// clock while still being today's growing schedule, so the
+			// foreground interval caps its TTL too.
+			if (sameCivilDay(date, now) || requestIsToday) && (maxAge <= 0 || maxAge < window) {
+				window = maxAge
 			}
-		}
-		m.mu.Unlock()
-		if fresh && hasProgrammeInInterval(entry.programs, start, end) && warmHopsAllowed(spec, hops) {
-			return true
+			key := diypCacheKey(spec, candidate.value, date)
+			m.mu.Lock()
+			entry := m.diyp[key]
+			var hops map[string]string
+			var programs []Programme
+			fresh := false
+			if entry != nil && entry.specKey == specKey && sameCivilDay(entry.date, date) {
+				if now.Sub(entry.fetchedAt) < window {
+					hops = entry.nativeHops
+					programs = entry.programs
+					fresh = true
+				}
+			}
+			m.mu.Unlock()
+			if fresh && hasProgrammeInInterval(programs, start, end) && warmHopsAllowed(spec, hops) {
+				return true
+			}
 		}
 	}
 	return false

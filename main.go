@@ -1140,7 +1140,23 @@ type playerUIState struct {
 	pendingSeek              *playbackSeek
 	audioTrackIdx            int
 	audioTrackExplicit       bool
-	subTrackIdx              int
+	// audioTrackRestored marks a per-channel saved preference loaded on a
+	// primary live route. Unlike an in-session explicit selection, the native
+	// engines can apply it live once they publish their track list, so it must
+	// not pin playback to the FFmpeg relay.
+	audioTrackRestored bool
+	// audioTrackDesiredIdx is the restored or explicitly selected ordinal
+	// itself, kept apart from the active audioTrackIdx. An engine that publishes
+	// fewer tracks falls back in memory (the menus keep showing the track
+	// actually playing), but the saved ordinal survives so a later snapshot or
+	// handed-over engine that does publish it can still target it (Codex Lane 5
+	// #1 / 6.2 #4). A negative value means "no target".
+	audioTrackDesiredIdx int
+	// audioTrackDesiredSet arms audioTrackDesiredIdx. It keeps the zero value of
+	// a raw playerUIState from being mistaken for a saved ordinal-0 target by
+	// callers that never selected or restored a track.
+	audioTrackDesiredSet bool
+	subTrackIdx          int
 
 	// Stream probe telemetry & fusion calibration.
 	metrics     *player.StreamMetrics
@@ -1217,7 +1233,12 @@ type app struct {
 	storeRestoreMu        sync.RWMutex
 	uiStoreBarrierDepth   int // UI thread only, including barrier release
 	storeEpoch            atomic.Uint64
-	testBeforeStoreWrite  func()
+	// storeRestorePending marks the window between a restore's SQLite commit
+	// (worker goroutine) and the UI-thread reload that applies it. UI-thread
+	// writers must not copy the pre-restore in-memory state into the new
+	// snapshot, and refresh admission must wait for the reload.
+	storeRestorePending  atomic.Bool
+	testBeforeStoreWrite func()
 	// shutdownStoreWriteTimeout overrides shutdownStoreWriteWait for tests; zero
 	// means the package default.
 	shutdownStoreWriteTimeout time.Duration
@@ -1381,6 +1402,8 @@ type app struct {
 
 	// Async feedback flushed via standard ui.Context.AddToast.
 	busyMessage       string
+	refreshBusyGen    uint64             // UI-owned generation of the current refresh busy latch
+	refreshBusyCancel context.CancelFunc // cancels the refresh work that owns busyMessage
 	pendingToasts     []ui.Toast
 	scopedNotices     []scopedNotice
 	testSaveM3UDialog func(mygo.SaveDialogOptions) (string, error)
@@ -1567,6 +1590,14 @@ type app struct {
 	testOpenVideoURL         func(string) (*ui.VideoPlayer, error)
 	testVideoReady           func(*ui.VideoPlayer) bool
 	testLaunchExternalPlayer func(player.ExternalPlayerKind, string) error
+	// testBeforePreferenceWrite runs at the admission point of
+	// persistChannelPreferenceMap so a test can commit a backup restore in the
+	// window between the pre-lock pending check and the barrier acquisition.
+	testBeforePreferenceWrite func()
+	// testAfterRefreshAdmission runs after refreshConfigForEpochAsync admits a
+	// refresh and before it hydrates anything, so a test can commit a restore
+	// in that window.
+	testAfterRefreshAdmission func()
 
 	recentPlayed          []model.RecentlyPlay
 	userProxies           []model.UserProxy
@@ -1743,11 +1774,12 @@ func clampPlaybackVolume(v float64) float64 {
 
 func defaultPlayerState(s uiSettings) playerUIState {
 	st := playerUIState{
-		playing:    true,
-		volume:     clampPlaybackVolume(s.playbackVolume),
-		rateIdx:    2,
-		dlnaVolume: 50,
-		dlnaStatus: dlna.CastStatus{State: dlna.CastIdle},
+		playing:              true,
+		volume:               clampPlaybackVolume(s.playbackVolume),
+		rateIdx:              2,
+		dlnaVolume:           50,
+		dlnaStatus:           dlna.CastStatus{State: dlna.CastIdle},
+		audioTrackDesiredIdx: -1,
 	}
 	st.applyPreferences(s)
 	return st
@@ -2962,37 +2994,45 @@ func (a *app) updateChannelASRPreference(key, modelID string) bool {
 	return true
 }
 
-// channelAudioTrack returns the persisted per-channel audio track index.
+// playbackAudioTrackPreferenceKey returns the stable entry preference key for
+// the channel being played, falling back to the channel's own key.
+func (a *app) playbackAudioTrackPreferenceKey(chKey string) string {
+	ch := a.player.channel
+	if ch != nil && ch.Key() == chKey {
+		return channelPreferenceEntryKey(a.player.configID, ch)
+	}
+	return chKey
+}
+
+// persistedChannelAudioTrack returns the persisted per-channel audio track
+// index, preferring the stable entry key over a legacy name-based value.
 func (a *app) persistedChannelAudioTrack(chKey string) (int, bool) {
 	chKey = strings.TrimSpace(chKey)
 	if chKey == "" {
 		return 0, false
 	}
+	if idx, ok := a.channelAudioTrackMap[a.playbackAudioTrackPreferenceKey(chKey)]; ok {
+		return idx, true
+	}
 	idx, ok := a.channelAudioTrackMap[chKey]
 	return idx, ok
 }
 
-// setChannelAudioTrack persists a per-channel audio track index; a negative
-// index clears the override.
+// setPersistedChannelAudioTrack persists a per-channel audio track index; only
+// a real track ordinal (>= 0) is stored.
 func (a *app) setPersistedChannelAudioTrack(chKey string, idx int) {
 	chKey = strings.TrimSpace(chKey)
-	if chKey == "" {
+	if chKey == "" || idx < 0 {
+		return
+	}
+	preferenceKey := a.playbackAudioTrackPreferenceKey(chKey)
+	if existing, ok := a.channelAudioTrackMap[preferenceKey]; ok && existing == idx {
 		return
 	}
 	if a.channelAudioTrackMap == nil {
 		a.channelAudioTrackMap = make(map[string]int)
 	}
-	if idx < 0 {
-		if _, ok := a.channelAudioTrackMap[chKey]; !ok {
-			return
-		}
-		delete(a.channelAudioTrackMap, chKey)
-	} else {
-		if existing, ok := a.channelAudioTrackMap[chKey]; ok && existing == idx {
-			return
-		}
-		a.channelAudioTrackMap[chKey] = idx
-	}
+	a.channelAudioTrackMap[preferenceKey] = idx
 	a.persistChannelPreferenceMap(kvKeyChannelAudioTrks, a.channelAudioTrackMap)
 }
 
@@ -3002,11 +3042,39 @@ func (a *app) persistChannelPreferenceMap(key string, value any) {
 	if a.store == nil {
 		return
 	}
+	// The epoch is sampled before the gap flag on purpose: if the gap reads
+	// false, this load is ordered before a restore's commit+bump, so the value
+	// is the pre-restore epoch. A restore that commits before this writer owns
+	// the reader lock therefore always leaves expectedEpoch stale, even after
+	// applyRestoredBackupState cleared the gap flag (it clears the flag before
+	// modal reconciliation, not at the very end).
+	expectedEpoch := a.storeEpoch.Load()
+	// A restore commits on a worker goroutine; until applyRestoredBackupState
+	// reloads the in-memory maps on the UI thread they still describe the
+	// previous snapshot, and writing them would overwrite the restored rows.
+	if a.storeRestorePending.Load() {
+		return
+	}
+	if hook := a.testBeforePreferenceWrite; hook != nil {
+		hook()
+	}
 	finish, err := a.beginUIStoreBarrier("")
 	if err != nil {
 		return
 	}
 	defer finish()
+	// Admission above only observed the flag before the barrier. A restore that
+	// committed in between would otherwise let this writer wait-free acquire
+	// the reader lock after the commit and copy the stale pre-restore map over
+	// the freshly restored row. runTrackedBackupImport sets storeRestorePending
+	// before restoreBackup takes the write lock and commits, and the UI reload
+	// clears it, so a reader admitted after the commit observes the gap here.
+	// Once the UI reload has already cleared the flag, the captured epoch is
+	// the remaining proof that this writer belongs to the replaced snapshot
+	// (Codex Lane 5 #4 / 6.2 #6).
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+		return
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		log.Printf("kankan: 保存频道偏好失败: %v", err)
@@ -3966,6 +4034,18 @@ func (a *app) ensureConfigChannelsLoaded(id string) bool {
 	return a.ensureConfigChannelsLoadedErr(id) == nil
 }
 
+// errStoreRestorePending marks store reads/writes refused by the gap between a
+// backup restore's SQLite commit and the UI-thread reload that applies it.
+// Callers that were admitted before the restore abort silently instead of
+// reporting the old snapshot as a read failure.
+var errStoreRestorePending = &storeRestorePendingError{message: "store restore pending"}
+
+type storeRestorePendingError struct{ message string }
+
+func (e *storeRestorePendingError) Error() string { return e.message }
+
+func (e *storeRestorePendingError) Is(target error) bool { return target == errStoreRestorePending }
+
 // ensureConfigChannelsLoadedErr is ensureConfigChannelsLoaded with the store read
 // error kept: callers that are about to write the config must abort instead of
 // snapshotting a metadata-only summary whose Channels are still empty.
@@ -3992,6 +4072,14 @@ func (a *app) ensureConfigChannelsLoadedErr(id string) error {
 		return err
 	}
 	defer finish()
+	// The barrier's admission check and this read can straddle a restore that
+	// committed in between: the pre-restore in-memory config must not hydrate
+	// from the restored rows. The pending flag is set before the commit and
+	// cleared only by the UI reload, so it is visible here whenever the restore
+	// got ahead of this reader (Codex Lane 5 #5).
+	if a.storeRestorePending.Load() {
+		return &storeRestorePendingError{message: a.locText("正在导入...")}
+	}
 	fresh, err := a.store.GetConfig(id)
 	if err != nil {
 		return err
@@ -4061,7 +4149,17 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, scope configChann
 		return false
 	}
 	epoch, selected := a.selectionEpoch, a.activeConfigID
-	st, ctx, storeEpoch := a.store, a.baseContext(), a.storeEpoch.Load()
+	st, ctx := a.store, a.baseContext()
+	// Capture the epoch this loader may hydrate under before any restore could
+	// move it, then re-read the gap flag. The flag is set before the restore
+	// commits and bumps the epoch and is cleared only by the UI-thread reload,
+	// which cannot interleave with this UI-thread helper, so observing it false
+	// here proves the captured epoch still describes the in-memory configs.
+	storeEpoch := a.storeEpoch.Load()
+	if a.storeRestorePending.Load() {
+		a.endStoreWrite()
+		return false
+	}
 	go func() {
 		defer a.endStoreWrite()
 		for i := range jobs {
@@ -4079,7 +4177,12 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, scope configChann
 			}
 		}
 		a.dispatchConfigLoad(func() {
-			if a.isShuttingDown() || ctx.Err() != nil || a.store != st || a.storeEpoch.Load() != storeEpoch ||
+			// A restore that committed while the reads were in flight may have
+			// already published its rows; installing them under the pre-restore
+			// in-memory configs would mix two snapshots. The epoch check below
+			// covers a commit that bumped it; the explicit gap check covers the
+			// commit→UI-reload window before applyRestoredBackupState runs.
+			if a.isShuttingDown() || a.storeRestorePending.Load() || ctx.Err() != nil || a.store != st || a.storeEpoch.Load() != storeEpoch ||
 				(scope == configLoadForSelection && (a.selectionEpoch != epoch || a.activeConfigID != selected)) {
 				done(false, nil)
 				return
@@ -5703,7 +5806,10 @@ func (a *app) savePreparedRefreshForEpoch(st *store.Store, epoch uint64, prepare
 func (a *app) readConfigForEpoch(st *store.Store, epoch uint64, id string) (*model.Config, error) {
 	a.storeRestoreMu.RLock()
 	defer a.storeRestoreMu.RUnlock()
-	if a.storeEpoch.Load() != epoch || a.isShuttingDown() {
+	// storeRestorePending is set before the restore commits and cleared by the
+	// UI reload, so refusing while it is set keeps a reader admitted just
+	// before the gap from hydrating restored rows into pre-restore UI state.
+	if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || a.isShuttingDown() {
 		return nil, store.ErrConfigConflict
 	}
 	return st.GetConfig(id)
@@ -5885,6 +5991,50 @@ func (a *app) setRefreshBusyMessage(message string) {
 	a.setWindowProgress(winScopeMain, 0, state)
 }
 
+// beginRefreshBusy claims the refresh busy latch for one refresh operation and
+// returns its generation plus the context that cancels its work. A newer
+// operation supersedes the previous one: a stale callback sees a different
+// generation and can no longer clear the latch.
+func (a *app) beginRefreshBusy(parent context.Context, message string) (uint64, context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	a.refreshBusyGen++
+	gen := a.refreshBusyGen
+	if a.refreshBusyCancel != nil {
+		a.refreshBusyCancel()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	a.refreshBusyCancel = cancel
+	a.setRefreshBusyMessage(message)
+	return gen, ctx
+}
+
+// clearRefreshBusy releases the latch only for the generation that still owns
+// it; a stale completion must not clear a newer refresh's busy state.
+func (a *app) clearRefreshBusy(gen uint64) {
+	if a.refreshBusyGen != gen {
+		return
+	}
+	if a.refreshBusyCancel != nil {
+		a.refreshBusyCancel()
+		a.refreshBusyCancel = nil
+	}
+	a.setRefreshBusyMessage("")
+}
+
+// cancelActiveRefresh cancels in-flight refresh work and drops its latch. A
+// backup restore calls this: the pre-restore refresh belongs to the previous
+// store snapshot and must not leave its busy message on screen.
+func (a *app) cancelActiveRefresh() {
+	a.refreshBusyGen++
+	if a.refreshBusyCancel != nil {
+		a.refreshBusyCancel()
+		a.refreshBusyCancel = nil
+	}
+	a.setRefreshBusyMessage("")
+}
+
 // refreshConfigAsync refreshes the configuration presented by the current view.
 func (a *app) refreshConfigAsync(cfg *model.Config) {
 	a.refreshConfigForEpochAsync(cfg, configLoadForSelection, a.storeEpoch.Load())
@@ -5895,14 +6045,32 @@ func (a *app) refreshConfigInScopeAsync(cfg *model.Config, scope configChannelLo
 }
 
 func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelLoadScope, epoch uint64) {
+	// A restore commit is followed by a UI-thread reload: until it runs, the
+	// captured epoch and a.configs describe different snapshots, so a refresh
+	// admitted here would hydrate pre-restore configs under the new epoch.
+	if a.storeRestorePending.Load() {
+		return
+	}
 	if a.storeEpoch.Load() != epoch || !isConfigRefreshable(cfg) || a.busyMessage != "" {
+		return
+	}
+	gen, reqCtx := a.beginRefreshBusy(a.baseContext(), a.locText("刷新中")+" · "+cfg.DisplayTitle())
+	if hook := a.testAfterRefreshAdmission; hook != nil {
+		hook()
+	}
+	// The admission above raced a restore that may have committed since: the
+	// captured epoch now belongs to the restored store while a.configs still
+	// describes the previous one. Abort before hydrating or writing anything;
+	// the restore's own UI reload republishes the restored snapshot.
+	if a.storeRestorePending.Load() {
+		a.clearRefreshBusy(gen)
 		return
 	}
 	if a.hasDispatcher() && a.store != nil {
 		targets := append([]*model.Config{cfg}, a.mergeConfigMembers(cfg)...)
 		if a.loadConfigChannelsAsync(targets, scope, func(current bool, err error) {
-			a.setRefreshBusyMessage("")
-			if !current || a.storeEpoch.Load() != epoch {
+			a.clearRefreshBusy(gen)
+			if !current || a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch || a.refreshBusyGen != gen {
 				return
 			}
 			if err != nil {
@@ -5912,7 +6080,6 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 			// A newer SQLite snapshot can name a different set of merge members.
 			a.refreshConfigForEpochAsync(cfg, scope, epoch)
 		}) {
-			a.setRefreshBusyMessage(a.locText("刷新中") + " · " + cfg.DisplayTitle())
 			return
 		}
 	}
@@ -5920,6 +6087,12 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 	// refresh reconciliation never re-issues every channel's EntryID. A failed read
 	// aborts the refresh: snapshotting the summary could later persist an empty list.
 	if err := a.ensureConfigChannelsLoadedErr(cfg.ID); err != nil {
+		a.clearRefreshBusy(gen)
+		if errors.Is(err, errStoreRestorePending) {
+			// The restore's UI reload takes over; this refresh belongs to the
+			// pre-restore snapshot and must not report it as a read failure.
+			return
+		}
 		a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：读取配置失败：")+err.Error(), true)
 		return
 	}
@@ -5929,6 +6102,7 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 		var clientErr error
 		client, clientErr = a.httpClientForConfig(cfg)
 		if clientErr != nil {
+			a.clearRefreshBusy(gen)
 			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+clientErr.Error(), true)
 			return
 		}
@@ -5942,12 +6116,15 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 		// and saving that build would delete the member's channels from the merge
 		// (P0 #1b): abort instead of persisting a partial playlist.
 		if err := a.ensureMergeMembersLoaded(cfg); err != nil {
+			a.clearRefreshBusy(gen)
+			if errors.Is(err, errStoreRestorePending) {
+				return
+			}
 			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：读取配置失败：")+err.Error(), true)
 			return
 		}
 		memberJobs = a.mergeMemberRefreshJobs(cfg)
 	}
-	reqCtx := a.baseContext()
 	targetID := cfg.ID
 	targetTitle := cfg.DisplayTitle()
 	startRev := a.configRevs[targetID]
@@ -5967,11 +6144,11 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 
 	// The toolbar busy label carries the config's own title, which no dictionary can hold:
 	// the localized status word is composed with it instead of hardcoding the zh-Hans
-	// sentence the toolbar used to show in every language (BUG-176).
-	a.setRefreshBusyMessage(a.locText("刷新中") + " · " + targetTitle)
+	// sentence the toolbar used to show in every language (BUG-176). beginRefreshBusy
+	// already installed that message for this generation.
 
 	if !a.beginStoreWrite() {
-		a.setRefreshBusyMessage("")
+		a.clearRefreshBusy(gen)
 		return
 	}
 	go func() {
@@ -6033,7 +6210,7 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 		if reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
 			finishWrite()
 			a.dispatch(func() {
-				a.setRefreshBusyMessage("")
+				a.clearRefreshBusy(gen)
 			})
 			return
 		}
@@ -6047,8 +6224,12 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 		}
 		finishWrite()
 		a.dispatch(func() {
-			a.setRefreshBusyMessage("")
-			if a.storeEpoch.Load() != epoch || reqCtx.Err() != nil || errors.Is(err, context.Canceled) {
+			// Evaluate cancellation before clearRefreshBusy releases (and cancels)
+			// this generation's context; otherwise every success would look stale.
+			stale := a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || reqCtx.Err() != nil ||
+				errors.Is(err, context.Canceled) || a.refreshBusyGen != gen
+			a.clearRefreshBusy(gen)
+			if stale {
 				return
 			}
 			// Upstream member results land first so memory holds the same member
@@ -6442,7 +6623,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 	if ctx == nil {
 		ctx = a.baseContext()
 	}
-	if ctx.Err() != nil || a.busyMessage != "" || len(ids) == 0 {
+	if ctx.Err() != nil || a.busyMessage != "" || len(ids) == 0 || a.storeRestorePending.Load() {
 		return
 	}
 	want := make(map[string]bool, len(ids))
@@ -6472,6 +6653,11 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		// snapshotted, or a failed refresh could later persist an empty channel list.
 		// A failed store read aborts this config instead of snapshotting its summary.
 		if err := a.ensureConfigChannelsLoadedErr(c.ID); err != nil {
+			if errors.Is(err, errStoreRestorePending) {
+				// A restore overtook this refresh; its UI reload republishes the
+				// restored snapshot and this pre-restore batch has nothing to add.
+				return
+			}
 			notePreFailure(c.ID, fmt.Errorf("读取配置失败：%w", err))
 			continue
 		}
@@ -6520,17 +6706,25 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		return
 	}
 	var client *http.Client
+	message := fmt.Sprintf(a.locText("正在刷新 %d 个配置..."), totalJobs)
 	if isAuto {
-		a.setRefreshBusyMessage(fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), totalJobs))
-	} else {
-		a.setRefreshBusyMessage(fmt.Sprintf(a.locText("正在刷新 %d 个配置..."), totalJobs))
+		message = fmt.Sprintf(a.locText("正在自动刷新 %d 个配置..."), totalJobs)
+	}
+	gen, refreshCtx := a.beginRefreshBusy(ctx, message)
+	ctx = refreshCtx
+	// Same restore gap as the single-config path: a commit between the
+	// admission check at the top and here leaves `epoch` naming the previous
+	// snapshot while the store already holds the restored one.
+	if a.storeRestorePending.Load() {
+		a.clearRefreshBusy(gen)
+		return
 	}
 	st := a.store
 
 	// Stage 2 builds and commits merge configs strictly against successfully persisted upstream configs.
 	runMergeStage := func(succeeded, failed, skipped int) {
-		if a.storeEpoch.Load() != epoch || ctx.Err() != nil {
-			a.setRefreshBusyMessage("")
+		if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || ctx.Err() != nil {
+			a.clearRefreshBusy(gen)
 			return
 		}
 		var mergeJobs []batchRefreshJob
@@ -6545,6 +6739,10 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			// hydrated aborts this merge as failed; rebuilding from the remaining
 			// members would persist a partial playlist (P0 #1b).
 			if err := a.ensureMergeMembersLoaded(mCfg); err != nil {
+				if errors.Is(err, errStoreRestorePending) {
+					a.clearRefreshBusy(gen)
+					return
+				}
 				failed++
 				continue
 			}
@@ -6561,7 +6759,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			})
 		}
 		if len(mergeJobs) == 0 {
-			a.setRefreshBusyMessage("")
+			a.clearRefreshBusy(gen)
 			if !isAuto || failed > 0 {
 				if msg, isErr := a.formatBatchRefreshSummary(succeeded, failed, skipped); msg != "" {
 					if isAuto {
@@ -6578,7 +6776,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			committedCopy[i] = shallowCloneConfig(c)
 		}
 		if !a.beginStoreWrite() {
-			a.setRefreshBusyMessage("")
+			a.clearRefreshBusy(gen)
 			return
 		}
 		go func() {
@@ -6625,8 +6823,12 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 			}
 			finishWrite()
 			a.dispatch(func() {
-				a.setRefreshBusyMessage("")
-				if a.storeEpoch.Load() != epoch || ctx.Err() != nil {
+				// The pending-check must precede clearRefreshBusy: releasing the
+				// latch cancels ctx, which would otherwise mark this refresh stale.
+				stale := a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() ||
+					ctx.Err() != nil || a.refreshBusyGen != gen
+				a.clearRefreshBusy(gen)
+				if stale {
 					return
 				}
 				for _, r := range results {
@@ -6660,7 +6862,7 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 
 	// Stage 1 refreshes and commits all primary (non-merge) configs off the UI thread first.
 	if !a.beginStoreWrite() {
-		a.setRefreshBusyMessage("")
+		a.clearRefreshBusy(gen)
 		return
 	}
 	go func() {
@@ -6707,8 +6909,8 @@ func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string
 		}
 		finishWrite()
 		a.dispatch(func() {
-			if a.storeEpoch.Load() != epoch || ctx.Err() != nil {
-				a.setRefreshBusyMessage("")
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() || ctx.Err() != nil || a.refreshBusyGen != gen {
+				a.clearRefreshBusy(gen)
 				return
 			}
 			succeeded, failed, skipped := 0, 0, 0
@@ -8806,6 +9008,13 @@ func (echoes launchEchoes) consume(key launchEchoKey) bool {
 	return true
 }
 
+// dbRecoveredNotice is the startup notice for a quarantined corrupt database.
+// It is one complete format template so every locale can agree the database —
+// not the backup file — is what was rebuilt.
+func dbRecoveredNotice(lang, backupPath string) string {
+	return fmt.Sprintf(i18n.T(lang, "检测到本地数据库损坏，已隔离备份至 %s 并重建数据库"), filepath.Base(backupPath))
+}
+
 func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
@@ -8823,7 +9032,7 @@ func main() {
 
 	a := newAppWithStore(st)
 	if recoveredBackup != "" {
-		a.setNotice(i18n.T(a.settings.language, "检测到本地数据库损坏，已隔离备份至 ")+filepath.Base(recoveredBackup)+" 并重建", true)
+		a.setNotice(dbRecoveredNotice(a.settings.language, recoveredBackup), true)
 	}
 	wm := &windowManager{app: a}
 	a.onCollapsedChange = wm.syncSidebarMenu

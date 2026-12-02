@@ -31,6 +31,15 @@ func isSplitFusionRoute(ch model.Channel) bool {
 	return m3u.IsSupportedStreamURL(ch[model.KeyFusionVideo]) && m3u.IsSupportedStreamURL(ch[model.KeyFusionAudio])
 }
 
+// stripNonHTTPChannelLogo drops artwork that is not a network image: file URLs,
+// bare POSIX paths, Windows drive paths, UNC shares, and other schemes cannot
+// survive into a merged snapshot or a remote batch add.
+func stripNonHTTPChannelLogo(ch model.Channel) {
+	if logo := ch[model.KeyTvgLogo]; logo != "" && !m3u.IsValidHTTPURL(logo) {
+		delete(ch, model.KeyTvgLogo)
+	}
+}
+
 // SnapshotChannelWithSource materializes source-config headers, proxy/direct policy,
 // catchup defaults, and provider context onto both the primary channel and every alternate route
 // (SubChannels) so standalone snapshots like Favorites and Recently Played enforce identical policy.
@@ -110,10 +119,12 @@ func IsDetachedSourceSnapshot(src *model.Config, ch model.Channel) bool {
 // it once per config member so materializing thousands of channels does not re-parse and
 // re-sort the same playlist headers for every channel.
 type mergeSourceHeaders struct {
-	userAgent string
-	referer   string
-	headers   map[string]string
-	formatted string
+	userAgent      string
+	referer        string
+	clearUserAgent bool
+	clearReferer   bool
+	headers        map[string]string
+	formatted      string
 }
 
 func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
@@ -143,15 +154,23 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 		prep.headers[k] = v
 	}
 	for k, v := range prep.headers {
-		if v == "" {
-			continue
-		}
 		switch {
 		case strings.EqualFold(k, "User-Agent"):
-			prep.userAgent = v
+			// An empty source value is an explicit clear, not a header to emit:
+			// remember it so each channel can inherit the clear only when it has
+			// no User-Agent of its own.
+			if v == "" {
+				prep.clearUserAgent = true
+			} else {
+				prep.userAgent = v
+			}
 			delete(prep.headers, k)
 		case strings.EqualFold(k, "Referer"):
-			prep.referer = v
+			if v == "" {
+				prep.clearReferer = true
+			} else {
+				prep.referer = v
+			}
 			delete(prep.headers, k)
 		}
 	}
@@ -188,13 +207,17 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	if prep.referer != "" && strings.TrimSpace(cp[model.KeyHTTPReferrer]) == "" && !chHasHeader("Referer") {
 		cp[model.KeyHTTPReferrer] = prep.referer
 	}
-	if len(chHdrs) == 0 {
+	// A source-level clear is inherited only by channels that carry no User-Agent/Referer
+	// of their own; a channel's dedicated key or http-header entry always wins.
+	needClearUA := prep.clearUserAgent && strings.TrimSpace(cp[model.KeyHTTPUserAgent]) == "" && !chHasHeader("User-Agent")
+	needClearRef := prep.clearReferer && strings.TrimSpace(cp[model.KeyHTTPReferrer]) == "" && !chHasHeader("Referer")
+	if len(chHdrs) == 0 && !needClearUA && !needClearRef {
 		if prep.formatted != "" {
 			cp[model.KeyHTTPHeader] = prep.formatted
 		}
 		return
 	}
-	merged := make(map[string]string, len(prep.headers)+len(chHdrs))
+	merged := make(map[string]string, len(prep.headers)+len(chHdrs)+2)
 	deleteCI := func(name string) {
 		if name == "" {
 			return
@@ -218,6 +241,12 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	}
 	for k, v := range prep.headers {
 		setCI(k, v)
+	}
+	if needClearUA {
+		setCI("User-Agent", "")
+	}
+	if needClearRef {
+		setCI("Referer", "")
 	}
 	for k, v := range chHdrs {
 		setCI(k, v)
@@ -469,9 +498,7 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 		snapshot := func(raw model.Channel) model.Channel {
 			ch := materializeSourceContextWithHeaders(raw, src, prep)
 			// Local artwork belongs to the member playlist, including on alternate routes.
-			if scheme, _, ok := strings.Cut(strings.TrimSpace(ch[model.KeyTvgLogo]), ":"); ok && strings.EqualFold(scheme, "file") {
-				delete(ch, model.KeyTvgLogo)
-			}
+			stripNonHTTPChannelLogo(ch)
 			if src.ID != "" {
 				ch[model.KeyMergeSourceID] = src.ID
 			}

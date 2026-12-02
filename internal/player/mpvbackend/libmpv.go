@@ -149,7 +149,10 @@ func (b *Backend) configureEvents() {
 			group = trackMetadata
 		}
 		// MPV_FORMAT_NONE requests change notifications without copying a node tree.
-		if b.lib.observeProperty(b.handle, group, &cString(property)[0], 0) < 0 {
+		raw := cString(property)
+		rc := b.lib.observeProperty(b.handle, group, &raw[0], 0)
+		runtime.KeepAlive(raw)
+		if rc < 0 {
 			b.metadata.unobserved |= group
 		}
 	}
@@ -167,8 +170,15 @@ func (b *Backend) ownsPlaylistEntry(id int64) bool {
 }
 
 // redirectPlaylistEntry tracks the inserted entries and retires the redirected
-// entry. Ranges stay sorted and disjoint so adjacent IDs take one slot.
-func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) {
+// entry. Ranges stay sorted and disjoint so adjacent IDs take one slot. It
+// reports whether the redirect matched an entry this backend owns: a stale
+// event from an earlier Open must not disturb the current load's bookkeeping.
+func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) bool {
+	// Check ownership before the insertion below widens the range set, so the
+	// redirecting entry can only match an entry tracked before this event.
+	if !b.ownsPlaylistEntry(end.playlistEntryID) {
+		return false
+	}
 	ranges := b.activePlaylistEntries
 	first, count := end.playlistInsertID, int64(end.playlistInsertNumItems)
 	if first > 0 && count > 0 && first <= math.MaxInt64-(count-1) {
@@ -188,7 +198,8 @@ func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) {
 		ranges = merged
 	}
 
-	// The caller has already matched the redirected ID to this load.
+	// Ownership was verified against the pre-insertion ranges above, so the
+	// merged set still contains the redirected ID.
 	i := slices.IndexFunc(ranges, func(r playlistEntryRange) bool { return r.contains(end.playlistEntryID) })
 	entry := &ranges[i]
 	offset := end.playlistEntryID - entry.first
@@ -211,6 +222,7 @@ func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) {
 		ranges = slices.Delete(ranges, 0, excess)
 	}
 	b.activePlaylistEntries = ranges
+	return true
 }
 
 // drainEvents consumes the mpv event queue without blocking. It runs on the
@@ -256,10 +268,25 @@ func (b *Backend) drainEvents() bool {
 			b.metadata.dirty = allMetadata
 		case mpvEventIDEndFile:
 			b.awaitingCurrentFileLoaded = false
-			if event.data == nil || len(b.activePlaylistEntries) == 0 {
+			if event.data == nil {
 				continue
 			}
 			end := (*mpvEventEndFile)(event.data)
+			if len(b.activePlaylistEntries) == 0 {
+				// Older libmpv releases (e.g. 0.35.x) omit playlist_entry_id from
+				// loadfile, leaving activePlaylistEntries empty. On an empty
+				// playlist redirect, mark sawBusy so pollStats fails immediately
+				// when mpv is idle without falsely failing surviving siblings
+				// (where idle-active stays "no").
+				if b.untrackedOpen && end.reason == mpvEndFileReasonRedirect &&
+					(end.playlistInsertID <= 0 || end.playlistInsertNumItems <= 0) {
+					b.untrackedOpen = false
+					b.mu.Lock()
+					b.sawBusy = true
+					b.mu.Unlock()
+				}
+				continue
+			}
 			if !b.ownsPlaylistEntry(end.playlistEntryID) {
 				continue
 			}
@@ -269,7 +296,17 @@ func (b *Backend) drainEvents() bool {
 				b.endedEOF = true
 				b.mu.Unlock()
 			case mpvEndFileReasonRedirect:
-				b.redirectPlaylistEntry(end)
+				// A redirect that inserts no replacement retires our last
+				// tracked entry, and libmpv goes idle before the stats poll
+				// can confirm playback. Record the failure now instead of
+				// leaving "loading" until the load timeout expires.
+				if b.redirectPlaylistEntry(end) && len(b.activePlaylistEntries) == 0 {
+					b.mu.Lock()
+					if !b.endedEOF && b.lastError == "" {
+						b.lastError = loadFailureMessage
+					}
+					b.mu.Unlock()
+				}
 			case mpvEndFileReasonError:
 				// END_FILE carries an entry ID and error code. Log messages
 				// carry no entry ID and are queued separately.

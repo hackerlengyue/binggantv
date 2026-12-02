@@ -605,6 +605,18 @@ func DialSOCKS5(
 	dial func(ctx context.Context, network, addr string) (net.Conn, error),
 	socksAddr, username, password, targetAddr string,
 ) (net.Conn, error) {
+	// Validate the CONNECT destination before dialing the proxy or sending
+	// credentials: SOCKS5 cannot frame a domain longer than 255 bytes and
+	// cannot carry an IPv6 zone, so authenticating first would spend proxy
+	// credentials on a request that can never be sent. The errors stay
+	// constant so URL userinfo in a pasted target is never echoed.
+	target, targetErr := parseProxyConnectTarget(targetAddr)
+	if targetErr != nil {
+		return nil, targetErr
+	}
+	if !target.hasIP && len(target.host) > 255 {
+		return nil, errProxyConnectTargetHostTooLong
+	}
 	if dial == nil {
 		d := &net.Dialer{Timeout: 10 * time.Second}
 		dial = d.DialContext
@@ -664,6 +676,12 @@ func DialSOCKS5(
 		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
 			return nil, fmt.Errorf("SOCKS 响应异常：%w", err)
 		}
+		// RFC 1929 §2: the subnegotiation response must carry VER=0x01.
+		// Checking only the status byte would accept a non-conforming server
+		// (e.g. 0x00 0x00) and proceed to CONNECT.
+		if authResp[0] != 0x01 {
+			return nil, errors.New("SOCKS 响应异常")
+		}
 		if authResp[1] != 0x00 {
 			return nil, errors.New("SOCKS 认证失败（用户名或密码错误）")
 		}
@@ -672,20 +690,12 @@ func DialSOCKS5(
 	}
 
 	// 2. CONNECT command (prefer ATYP=0x03 domain to avoid local DNS leak).
-	host, portStr, err := net.SplitHostPort(targetAddr)
-	if err != nil || host == "" {
-		return nil, fmt.Errorf("无效目标地址：%s", targetAddr)
-	}
-	portNum, err := strconv.Atoi(portStr)
-	if err != nil || portNum <= 0 || portNum > 65535 {
-		return nil, fmt.Errorf("无效目标端口：%s", portStr)
-	}
-	reqBuf := make([]byte, 0, 7+len(host))
+	reqBuf := make([]byte, 0, 7+len(target.host))
 	reqBuf = append(reqBuf, 0x05, 0x01, 0x00)
-	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+	if target.hasIP {
 		// IPv4-mapped IPv6 targets travel as ATYP 0x01; some SOCKS servers
 		// reject the 16-byte mapped form under ATYP 0x04.
-		addr = addr.Unmap()
+		addr := target.ip.Unmap()
 		if addr.Is4() {
 			ip4 := addr.As4()
 			reqBuf = append(reqBuf, 0x01)
@@ -696,11 +706,14 @@ func DialSOCKS5(
 			reqBuf = append(reqBuf, ip6[:]...)
 		}
 	} else {
-		if len(host) > 255 {
-			return nil, errors.New("目标域名过长")
-		}
-		reqBuf = append(reqBuf, 0x03, byte(len(host)))
-		reqBuf = append(reqBuf, host...)
+		reqBuf = append(reqBuf, 0x03, byte(len(target.host)))
+		reqBuf = append(reqBuf, target.host...)
+	}
+	portNum, portErr := strconv.Atoi(target.port)
+	if portErr != nil {
+		// parseProxyConnectTarget already validated the port; keep the error
+		// constant in case that ever regresses.
+		return nil, errInvalidProxyConnectTarget
 	}
 	var portBytes [2]byte
 	binary.BigEndian.PutUint16(portBytes[:], uint16(portNum))
@@ -790,6 +803,93 @@ func proxyConnectivityTimedOut(ctx context.Context, err error) bool {
 	return proxyBridgeIsTimeout(err)
 }
 
+// errInvalidProxyConnectTarget is the single constant error for a malformed
+// CONNECT destination. The raw target is deliberately never interpolated: a
+// user may paste a URL carrying userinfo credentials, and the message reaches
+// logs and the UI.
+var errInvalidProxyConnectTarget = errors.New("无效目标地址")
+
+// errProxyConnectTargetHostTooLong rejects a domain SOCKS5 cannot frame.
+var errProxyConnectTargetHostTooLong = errors.New("目标域名过长")
+
+// proxyConnectTarget is a validated CONNECT destination.
+type proxyConnectTarget struct {
+	host  string
+	port  string
+	ip    netip.Addr
+	hasIP bool
+}
+
+// validProxyConnectPort reports whether port is a non-empty ASCII decimal
+// number in 1..65535. It runs before strconv.Atoi, which would otherwise
+// accept "+443" or "-1"; the raw spelling is later written verbatim into an
+// HTTP CONNECT request line.
+func validProxyConnectPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// parseProxyConnectTarget validates and normalizes a CONNECT destination.
+//
+// The bracket form of the raw target is inspected before normalization: a
+// target that starts with "[" must be a bracketed IPv6 literal ("[ipv6]" or
+// "[ipv6]:port"), so "[EXAMPLE.COM]" and "[127.0.0.1]:443" are rejected
+// instead of being silently treated as a hostname or IPv4 address. A bare
+// IPv6 literal without a port (e.g. "::1") keeps the historical :443 default;
+// net.JoinHostPort re-brackets it for the wire.
+func parseProxyConnectTarget(raw string) (proxyConnectTarget, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.IndexFunc(raw, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	}) >= 0 {
+		return proxyConnectTarget{}, errInvalidProxyConnectTarget
+	}
+	bracketed := raw[0] == '['
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		// No explicit port. A bare IPv6 literal also lands here because
+		// SplitHostPort refuses unbracketed colons.
+		host, port = stripHostBrackets(raw), "443"
+	}
+	if host == "" || !validProxyConnectPort(port) {
+		return proxyConnectTarget{}, errInvalidProxyConnectTarget
+	}
+	target := proxyConnectTarget{host: host, port: port}
+	addr, addrErr := netip.ParseAddr(host)
+	switch {
+	case bracketed:
+		// Brackets are reserved for IPv6 literals (RFC 3986 IP-literal).
+		if addrErr != nil || !addr.Is6() || addr.Is4In6() {
+			return proxyConnectTarget{}, errInvalidProxyConnectTarget
+		}
+	case addrErr != nil:
+		if strings.ContainsAny(host, ":/\\?#@[]%") {
+			// Reject colons, userinfo, path/query/fragment delimiters, stray
+			// brackets, and percent/zone fragments that cannot appear in a
+			// bare CONNECT hostname.
+			return proxyConnectTarget{}, errInvalidProxyConnectTarget
+		}
+		return target, nil
+	}
+	if addr.Zone() != "" {
+		// A zone names a client-local interface. SOCKS5 and HTTP CONNECT
+		// serialization cannot carry one, so dropping it would silently
+		// redirect the request to a different address.
+		return proxyConnectTarget{}, errInvalidProxyConnectTarget
+	}
+	target.ip = addr
+	target.hasIP = true
+	return target, nil
+}
+
 // TestProxyConnectivity probes an HTTP or SOCKS5 proxy by tunneling CONNECT to targetAddr
 // (default "www.apple.com:443" per APTV Ch. 6.4.4) and returning the measured round-trip duration.
 func TestProxyConnectivity(
@@ -802,17 +902,35 @@ func TestProxyConnectivity(
 	if cleanHost == "" || port <= 0 || port > 65535 {
 		return 0, errors.New("代理地址或端口无效")
 	}
-	targetAddr = strings.TrimSpace(targetAddr)
-	if targetAddr == "" {
-		targetAddr = "www.apple.com:443"
-	} else {
-		if strings.IndexFunc(targetAddr, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 {
-			return 0, fmt.Errorf("无效目标地址：%s", targetAddr)
-		}
-		if _, _, splitErr := net.SplitHostPort(targetAddr); splitErr != nil {
-			targetAddr = net.JoinHostPort(stripHostBrackets(targetAddr), "443")
-		}
+	proxyKind := strings.ToUpper(strings.TrimSpace(proxyType))
+	// Validate the probe destination before any proxy dial or authentication: a
+	// malformed target would otherwise burn proxy credentials and surface as a
+	// misleading "proxy unreachable" failure. parseProxyConnectTarget keeps the
+	// raw bracket form, so bogus targets like "[EXAMPLE.COM]" or
+	// "[127.0.0.1]:443" never reach CONNECT, and every error message stays
+	// constant so pasted URL userinfo can never be echoed back.
+	rawTarget := strings.TrimSpace(targetAddr)
+	if rawTarget == "" {
+		rawTarget = "www.apple.com:443"
 	}
+	target, targetErr := parseProxyConnectTarget(rawTarget)
+	if targetErr != nil {
+		return 0, targetErr
+	}
+	if !target.hasIP && len(target.host) > 255 && (proxyKind == "SOCKS5" || proxyKind == "SOCKS5H") {
+		// SOCKS5 frames a domain name with a single length byte, so an
+		// oversized name could never be sent; reject it before burning proxy
+		// credentials on authentication.
+		return 0, errProxyConnectTargetHostTooLong
+	}
+	wireHost := target.host
+	if target.hasIP {
+		// ::ffff:127.0.0.1 is an IPv4 address on the wire. Keeping the mapped
+		// form would leave it bracketed, and DialSOCKS5 rejects bracketed
+		// mapped addresses as non-IPv6 literals.
+		wireHost = target.ip.Unmap().String()
+	}
+	targetAddr = net.JoinHostPort(wireHost, target.port)
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 8*time.Second)
@@ -821,7 +939,7 @@ func TestProxyConnectivity(
 	proxyAddr := net.JoinHostPort(cleanHost, strconv.Itoa(port))
 	start := time.Now()
 
-	switch strings.ToUpper(strings.TrimSpace(proxyType)) {
+	switch proxyKind {
 	case "SOCKS5", "SOCKS5H":
 		conn, err := DialSOCKS5(ctx, nil, proxyAddr, username, password, targetAddr)
 		if err != nil {

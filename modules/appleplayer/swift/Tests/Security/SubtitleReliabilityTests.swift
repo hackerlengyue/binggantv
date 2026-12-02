@@ -1,4 +1,5 @@
 import AppKit
+import CoreMedia
 import Foundation
 import Libavformat
 import Libavutil
@@ -303,6 +304,244 @@ struct SubtitleReliabilityTests {
         #expect(cues == ["decoded subtitle"])
     }
 
+    @Test(arguments: [Int32(100), 25])
+    func accurateSeekKeepsAShortCueOnCoarseTimebases(timebaseDen: Int32) throws {
+        let (assetTrack, track) = try makeCoarseSubtitleTrack(timebaseDen: timebaseDen)
+        defer { track.shutdown() }
+        track.decode()
+        // The cue ends at 1,001 ms. Rescaling that end into the frame's time
+        // base truncates it to 100 ticks (1/100) or 25 ticks (1/25), so a
+        // filter that compares `timestamp + duration` against the target sees
+        // 1.0 s and drops a cue still on screen at 1.0005 s.
+        let frame = SubtitleFrame(
+            part: SubtitlePart(0, 1.001, "boundary"),
+            timebase: Timebase(num: 1, den: timebaseDen)
+        )
+        frame.timestamp = 0
+        frame.duration = av_rescale_q(1001, AVRational(num: 1, den: 1000), frame.timebase.rational)
+        track.decoderMap[assetTrack.trackID] = SyntheticSubtitleDecoder(frame: frame)
+        track.seek(time: 1.0005)
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 0, duration: 0, text: "boundary"))
+
+        let output = try #require(
+            track.getOutputRender(),
+            "A cue ending at 1,001 ms must survive a 1.0005 s seek on a 1/\(timebaseDen) time base"
+        )
+        #expect(output === frame)
+    }
+
+    @Test(arguments: [Int32(100), 25])
+    func accurateSeekDropsACueEndingBeforeTheTargetOnCoarseTimebases(timebaseDen: Int32) throws {
+        let (assetTrack, track) = try makeCoarseSubtitleTrack(timebaseDen: timebaseDen)
+        defer { track.shutdown() }
+        track.decode()
+        // Ends at exactly 1,000 ms: before the 1.0005 s target, so the exact
+        // end comparison must still drop it.
+        let frame = SubtitleFrame(
+            part: SubtitlePart(0, 1.0, "expired"),
+            timebase: Timebase(num: 1, den: timebaseDen)
+        )
+        frame.timestamp = 0
+        frame.duration = av_rescale_q(1000, AVRational(num: 1, den: 1000), frame.timebase.rational)
+        track.decoderMap[assetTrack.trackID] = SyntheticSubtitleDecoder(frame: frame)
+        track.seek(time: 1.0005)
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 0, duration: 0, text: "expired"))
+
+        #expect(track.outputRenderQueue.count == 0, "A cue ending at 1,000 ms must be dropped by a 1.0005 s seek")
+    }
+
+    private func makeCoarseSubtitleTrack(timebaseDen: Int32) throws -> (FFmpegAssetTrack, SyncPlayerItemTrack<SubtitleFrame>) {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let assetTrack = try #require(FFmpegAssetTrack(codecpar: parameters))
+        assetTrack.timebase = Timebase(num: 1, den: timebaseDen)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        return (assetTrack, track)
+    }
+
+    @Test func outOfOrderSubtitleCannotResurrectASupersededOpenEndedCue() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let assetTrack = try #require(FFmpegAssetTrack(codecpar: parameters))
+        assetTrack.timebase = Timebase(num: 1, den: 1000)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        defer { track.shutdown() }
+        track.decode()
+        track.seek(time: 10.0)
+
+        // The expired replacement at 5.0 decodes first. The accurate-seek
+        // filter discards it, but it still superseded every open-ended cue
+        // that began before 5.0.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 5.0, duration: 1.0, text: "replacement"))
+        #expect(track.outputRenderQueue.count == 0)
+
+        // The older open-ended cue decodes afterwards and must not be revived
+        // at the 10.0 s seek target.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 2.0, duration: 0, text: "stale open"))
+        #expect(track.outputRenderQueue.count == 0, "An out-of-order open-ended cue must not outlive its replacement")
+
+        // Even after a future finite cue at 12.0 s clears `_seekTime`, a late
+        // open-ended cue from before 5.0 s must still be rejected by the epoch
+        // watermark rather than reappearing at 10.0 s.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 12.0, duration: 1.0, text: "future cue"))
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 2.0, duration: 0, text: "late stale open"))
+        let visibleAt10 = track.outputRenderQueue.search { $0.part == 10.0 }
+        #expect(visibleAt10.isEmpty, "Superseded open-ended cue reappeared after a future finite cue cleared _seekTime")
+        let visibleAt12 = track.outputRenderQueue.search { $0.part == 12.5 }
+        #expect(visibleAt12.count == 1 && visibleAt12[0].part.text?.string == "future cue")
+
+        // A backward seek starts a new epoch: use an open-ended cue at 2.0 s
+        // (strictly below the old 5.0 s watermark) so a leaked watermark would
+        // drop it and fail this assertion.
+        track.seek(time: 2.5)
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 2.0, duration: 0, text: "open after backward seek"))
+        let frame = try #require(track.getOutputRender())
+        #expect(frame.part.text?.string == "open after backward seek")
+
+        // Simultaneous cues at the same timestamp are a dual-line subtitle,
+        // not a replacement: neither supersedes the other.
+        track.seek(time: 22.0)
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 21.0, duration: 0, text: "line one"))
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 21.0, duration: 0, text: "line two"))
+        let visible = track.outputRenderQueue.search { $0.part == 21.0 }
+        #expect(visible.count == 2, "Same-timestamp cues must not supersede each other")
+    }
+
+    @Test(arguments: [0.0, 100.0])
+    func accurateSeekKeepsActiveAndOpenEndedEmbeddedSubtitles(containerStart: TimeInterval) throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let assetTrack = try #require(FFmpegAssetTrack(codecpar: parameters))
+        assetTrack.timebase = Timebase(num: 1, den: 1000)
+        assetTrack.startTime = CMTime(value: Int64((containerStart * 1000).rounded()), timescale: 1000)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        defer { track.shutdown() }
+        track.decode()
+        track.seek(time: containerStart + 0.5)
+
+        // Ends before the seek target: discarded.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: containerStart + 0.1, duration: 0.2, text: "expired"))
+        #expect(track.outputRenderQueue.count == 0)
+
+        // No duration in the container: open ended and still on screen.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: containerStart + 0.2, duration: 0, text: "open"))
+        let openFrame = try #require(track.getOutputRender())
+        #expect(openFrame.part.end == .infinity)
+        #expect(openFrame.duration == 0)
+
+        // Spans the seek target: kept, with a frame duration that covers the
+        // whole cue so the seek filter can tell it is still active.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: containerStart + 0.1, duration: 0.8, text: "active"))
+        let activeFrame = try #require(track.getOutputRender())
+        #expect(activeFrame.duration == 800)
+        // Cue times are presented relative to the container start, while the
+        // seek filter compares absolute frame timestamps.
+        #expect(abs(activeFrame.part.start - 0.1) < 0.001)
+        #expect(abs(activeFrame.part.end - 0.9) < 0.001)
+        // `frame.seconds` is the packet's absolute start; the frame duration
+        // carries the cue's end for the seek filter.
+        #expect(activeFrame.seconds + Double(activeFrame.duration) / 1000 >= containerStart + 0.9 - 0.001)
+    }
+
+    @Test func accurateSeekKeepsACueEndingOneTickPastTheTarget() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let assetTrack = try #require(FFmpegAssetTrack(codecpar: parameters))
+        assetTrack.timebase = Timebase(num: 1, den: 1000)
+        // Start well past zero: a raw timestamp of 100,000 ticks cannot hide a
+        // milliseconds-to-ticks rounding error behind a zero timestamp.
+        assetTrack.startTime = CMTime(value: 100_000, timescale: 1000)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        defer { track.shutdown() }
+        track.decode()
+        // The 1,001-tick cue ends half a tick after the seek target. Rounding
+        // the duration through `Double` seconds truncated it to 1,000 ticks,
+        // which made the accurate-seek filter drop a cue still on screen.
+        track.seek(time: 100.0 + 1.0005)
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 100, duration: 1.001, text: "boundary"))
+
+        let frame = try #require(track.getOutputRender(), "A cue ending past the seek target must survive")
+        #expect(frame.timestamp == 100_000)
+        #expect(frame.duration == 1001)
+        #expect(frame.part.text?.string == "boundary")
+        #expect(abs(frame.part.end - 1.001) < 0.000_5)
+    }
+
+    @Test(arguments: ["none", "finite", "open-ended"])
+    func accurateSeekRetiresOnlyASupersededOpenEndedCue(supersedingCue: String) throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_SUBRIP
+        let assetTrack = try #require(FFmpegAssetTrack(codecpar: parameters))
+        assetTrack.timebase = Timebase(num: 1, den: 1000)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let track = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        defer { track.shutdown() }
+        track.decode()
+        track.seek(time: 0.5)
+
+        // The post-seek demuxer replays the cue that was on screen before the
+        // target. It never ended on its own, so the accurate-seek filter keeps
+        // it visible past the target.
+        track.putPacket(packet: try subtitlePacket(assetTrack, at: 0.1, duration: 0, text: "open"))
+        #expect(track.outputRenderQueue.peek()?.part.text?.string == "open")
+
+        switch supersedingCue {
+        case "finite":
+            // Ends at 0.45s, before the 0.5s target: the filter discards the
+            // frame, and the open-ended cue it cleared must be retired with it.
+            track.putPacket(packet: try subtitlePacket(assetTrack, at: 0.3, duration: 0.15, text: "replacement"))
+        case "open-ended":
+            track.putPacket(packet: try subtitlePacket(assetTrack, at: 0.3, duration: 0, text: "replacement"))
+        default:
+            break
+        }
+
+        // Emulates EmbeddedSubtitleView (Appleplayer.swift:127): the view asks
+        // the track for every queued cue containing the playback time.
+        let visible = track.outputRenderQueue.search { $0.part == 0.5 }
+            .compactMap { $0.part.text?.string }
+        switch supersedingCue {
+        case "finite":
+            #expect(visible.isEmpty, "An expired replacement must not leave the cleared cue visible")
+        case "open-ended":
+            #expect(visible == ["replacement"], "An open-ended replacement must replace the old cue")
+        default:
+            #expect(visible == ["open"], "An uncleared open-ended cue stays visible past the target")
+        }
+    }
+
+    private func subtitlePacket(_ assetTrack: FFmpegAssetTrack, at seconds: TimeInterval, duration: TimeInterval, text: String) throws -> Packet {
+        let packet = Packet()
+        let corePacket = try #require(packet.corePacket)
+        let payload = Array("\(text)\n".utf8)
+        try #require(av_new_packet(corePacket, Int32(payload.count)) == 0)
+        let data = try #require(corePacket.pointee.data)
+        payload.withUnsafeBufferPointer { bytes in
+            if let base = bytes.baseAddress {
+                data.update(from: base, count: bytes.count)
+            }
+        }
+        corePacket.pointee.pts = Int64((seconds * 1000).rounded())
+        corePacket.pointee.dts = corePacket.pointee.pts
+        corePacket.pointee.duration = Int64((duration * 1000).rounded())
+        packet.assetTrack = assetTrack
+        return packet
+    }
+
     private func frame(_ timestamp: Int) -> SubtitleFrame {
         let frame = SubtitleFrame(part: SubtitlePart(0, 1, ""), timebase: .defaultValue)
         frame.timestamp = Int64(timestamp)
@@ -326,6 +565,26 @@ struct SubtitleReliabilityTests {
 
 private final class SubtitleDeadlineBox<T>: @unchecked Sendable {
     var result: Result<T, Error>?
+}
+
+/// Emits one crafted cue for every packet, so a test can control the cue's
+/// exact end time independently of the track's time base.
+private final class SyntheticSubtitleDecoder: DecodeProtocol {
+    let frame: SubtitleFrame
+
+    init(frame: SubtitleFrame) {
+        self.frame = frame
+    }
+
+    func decode() {}
+
+    func decodeFrame(from _: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        completionHandler(.success(frame))
+    }
+
+    func doFlushCodec() {}
+
+    func shutdown() {}
 }
 
 extension SubtitleReliabilityTests {

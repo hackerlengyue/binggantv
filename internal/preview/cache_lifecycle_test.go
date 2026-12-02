@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -72,6 +73,132 @@ func TestSupersededWarmupPreservesReplacementDiskEntry(t *testing.T) {
 	img, ok := mgr.GetThumbnail(key)
 	if !ok || img.Bounds() != replacement.Bounds() {
 		t.Fatalf("replacement disk entry after old warmup = %v, %v", img, ok)
+	}
+}
+
+func TestDiskWarmupAfterCancelDuringInFlightStartsFreshPromotion(t *testing.T) {
+	for _, cancel := range []struct {
+		name string
+		run  func(*Manager)
+	}{
+		{"CancelAll", (*Manager).CancelAll},
+		{"HandleMemoryPressure", func(m *Manager) { m.HandleMemoryPressure() }},
+	} {
+		for _, request := range []string{"RequestDiskWarmup", "RequestThumbnail"} {
+			t.Run(cancel.name+"/"+request, func(t *testing.T) {
+				mgr := NewManager(t.TempDir(), "", 1, time.Second)
+				t.Cleanup(mgr.CancelAll)
+				mgr.WaitDiskIndexReady()
+				const key = "recover"
+				raw := makeRound54JPEGBytes(t, 2, 2, color.RGBA{R: 255, A: 255})
+				if err := os.WriteFile(mgr.diskPath(key), raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				mgr.refreshDiskKeys()
+
+				// Block both the stale worker and its replacement inside load.
+				// The stale worker must finish while the replacement is still
+				// registered and running, because only then does its cleanup
+				// exercise the pointer-identity check: a delete by key alone
+				// would evict the live replacement and strand its waiters.
+				started := make(chan int, 2)
+				releases := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+				var releaseOnce [2]sync.Once
+				release := func(call int) {
+					releaseOnce[call].Do(func() { close(releases[call]) })
+				}
+				defer release(0)
+				defer release(1)
+				var callMu sync.Mutex
+				calls := 0
+				mgr.testWarmupBeforeLoad = func() {
+					callMu.Lock()
+					calls++
+					call := calls - 1
+					callMu.Unlock()
+					if call >= len(releases) {
+						return
+					}
+					started <- call
+					<-releases[call]
+				}
+				waitStart := func(call int) {
+					t.Helper()
+					select {
+					case got := <-started:
+						if got != call {
+							t.Fatalf("worker %d started while waiting for worker %d", got, call)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatalf("worker %d never started", call)
+					}
+				}
+
+				stale := make(chan bool, 1)
+				if !mgr.startDiskWarmup(key, func(_ image.Image, ok bool) { stale <- ok }, false) {
+					t.Fatal("initial promotion was not scheduled")
+				}
+				waitStart(0)
+				cancel.run(mgr)
+
+				promoted := make(chan struct{}, 1)
+				switch request {
+				case "RequestDiskWarmup":
+					if !mgr.RequestDiskWarmup(key, func() { promoted <- struct{}{} }) {
+						t.Fatalf("RequestDiskWarmup after %s was dropped", cancel.name)
+					}
+				case "RequestThumbnail":
+					mgr.RequestThumbnail(t.Context(), ThumbnailRequest{Key: key, StreamURL: "http://example.test/live"}, func(res ThumbnailResult) {
+						if res.Err == nil && res.Image != nil {
+							promoted <- struct{}{}
+						}
+					})
+				}
+				waitStart(1)
+
+				// The replacement is now blocked inside load and owns
+				// m.warmups[key]. Keep it there while the stale worker runs.
+				mgr.mu.Lock()
+				replacement := mgr.warmups[key]
+				registered := replacement != nil && replacement.started && replacement.gen == mgr.gen
+				mgr.mu.Unlock()
+				if !registered {
+					t.Fatal("replacement promotion was not registered while it ran")
+				}
+
+				release(0)
+				select {
+				case ok := <-stale:
+					if ok {
+						t.Error("stale promotion delivered a successful result after the generation bump")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("stale promotion never reported its supersession")
+				}
+
+				// The stale worker's cleanup ran before its callback fired. It
+				// must leave the replacement registered.
+				mgr.mu.Lock()
+				current := mgr.warmups[key]
+				mgr.mu.Unlock()
+				if current != replacement {
+					t.Fatalf("stale promotion removed the replacement worker: m.warmups[%q] = %p, want %p", key, current, replacement)
+				}
+				if _, ok := mgr.GetMemoryThumbnail(key); ok {
+					t.Fatal("replacement published into the memory cache before it was released")
+				}
+
+				release(1)
+				select {
+				case <-promoted:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("replacement promotion did not deliver after %s", cancel.name)
+				}
+				if _, ok := mgr.GetMemoryThumbnail(key); !ok {
+					t.Error("replacement promotion did not publish into the memory cache")
+				}
+			})
+		}
 	}
 }
 

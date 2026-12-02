@@ -2459,6 +2459,11 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 
 func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary store.BackupRestoreSummary) {
 	a.cancelUIStatePersist()
+	// A refresh started against the pre-restore snapshot owns a busy latch and
+	// network work that no longer describes this store. Cancel both before the
+	// restored state is applied; its late callbacks compare generations and
+	// can never clear a newer refresh's busy message.
+	a.cancelActiveRefresh()
 	a.resetSettingsEPGURLDrafts()
 	prevActiveConfigID := a.activeConfigID
 	prevSettings := a.settings
@@ -2572,6 +2577,16 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.activeTab == "" {
 		a.activeTab = a.resolveStartupTab()
 	}
+	// The in-memory configs, settings, favorites and proxy catalog now describe
+	// the restored snapshot, and the restore already bumped storeEpoch under the
+	// write lock. Clear the gap before modal reconciliation so its legitimate
+	// channel hydration (ensureConfigChannelsLoaded) reads the restored rows
+	// instead of being refused and closing valid edit/detail dialogs or clearing
+	// a valid batch selection (Codex 6.2 Lane 5 #6). Writers admitted against
+	// the pre-restore snapshot are still rejected by their captured epoch in
+	// persistChannelPreferenceMap, so widening this window cannot copy stale
+	// in-memory state over the restored rows.
+	a.storeRestorePending.Store(false)
 	a.reconcileRestoredModalState(mode, prevActiveConfigID)
 	if a.uaSession != nil {
 		a.uaSession.Reset()
@@ -2767,7 +2782,18 @@ func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
 		}
-		accepted, summary, readErr, importErr := a.runTrackedBackupImport(st, paths[0], mode)
+		a.importBackupFromPathAsync(st, paths[0], mode, lang)
+	}()
+}
+
+// importBackupFromPathAsync runs the tracked restore on a worker goroutine and
+// publishes the restored snapshot on the UI thread. The dialog flow and tests
+// share it, so the commit→reload gap (storeRestorePending) is exercised by the
+// same code the app runs. lang is captured on the UI thread because the worker
+// must not read Settings concurrently with edits.
+func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string) {
+	go func() {
+		accepted, summary, readErr, importErr := a.runTrackedBackupImport(st, path, mode)
 		if !accepted {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
@@ -2775,14 +2801,14 @@ func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
 		if readErr != nil {
 			a.dispatchTo(winScopeSettings, func() {
 				a.backupBusy = false
-				a.setNotice(tr("读取备份文件失败：")+readErr.Error(), true)
+				a.setNotice(i18n.T(lang, "读取备份文件失败：")+readErr.Error(), true)
 			})
 			return
 		}
 		if importErr != nil {
 			a.dispatchTo(winScopeSettings, func() {
 				a.backupBusy = false
-				a.setNotice(tr("恢复备份失败：")+importErr.Error(), true)
+				a.setNotice(i18n.T(lang, "恢复备份失败：")+importErr.Error(), true)
 			})
 			return
 		}
@@ -2838,8 +2864,21 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 		a.resumeUIStatePersist(false)
 		return true, store.BackupRestoreSummary{}, rErr, nil
 	}
+	// The import runs on a worker goroutine, so the UI thread keeps running
+	// with the pre-restore in-memory maps until applyRestoredBackupState. Mark
+	// the gap before the commit so a UI-thread audio-track write or refresh
+	// admission cannot copy the old snapshot over the restored rows. Setting it
+	// before restoreBackup takes storeRestoreMu is what pairs with the
+	// under-lock rechecks in persistChannelPreferenceMap/readConfigForEpoch:
+	// pending.Store happens-before the write lock, the lock covers the commit
+	// and the epoch bump, and any reader admitted after the unlock therefore
+	// observes pending==true; a reader admitted before the lock finishes before
+	// the import, so the restored rows overwrite it. The flag stays set until
+	// the UI-thread reload clears it.
+	a.storeRestorePending.Store(true)
 	sum, iErr := a.restoreBackup(st, raw, mode)
 	if iErr != nil {
+		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
 		return true, sum, nil, iErr
 	}

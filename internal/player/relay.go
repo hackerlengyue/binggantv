@@ -314,6 +314,17 @@ func (s *Session) LiveEOFAfterEndList() bool {
 	return s.exited && s.exitErr == nil && !s.stopped && !s.isFinite && !s.hasKnownLength && s.endListWritten
 }
 
+// RelayProcessRunning reports whether this session owns a live FFmpeg subprocess
+// whose exit status (ExitErr / LiveEOFAfterEndList) has not yet been published.
+func (s *Session) RelayProcessRunning() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cmdDone != nil && !s.exited
+}
+
 func (s *Session) recordBytes(n int64) {
 	if n <= 0 {
 		return
@@ -1636,11 +1647,40 @@ func (t *relayDialTransport) CloseIdleConnections() {
 	}
 }
 
+// isRelayDialGuarded reports whether client's transport already carries the
+// relayDialTransport installed by guardRelayTransportToPublicDial, including
+// under retry or same-origin wrapper layers. Rebuilding a guard from an
+// already guarded client unwraps only its direct (proxy-free) half and would
+// silently drop the configured ProxyURL or system proxy.
+func isRelayDialGuarded(client *http.Client) bool {
+	if client == nil {
+		return false
+	}
+	transport := client.Transport
+	for depth := 0; transport != nil && depth < 16; depth++ {
+		if guard, ok := transport.(*relayDialTransport); ok {
+			return guard != nil
+		}
+		unwrapper, ok := transport.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			return false
+		}
+		transport = unwrapper.Unwrap()
+	}
+	return false
+}
+
 // guardRelayTransportToPublicDial protects direct connections for a public
 // initial origin. A configured proxy retains control of its own connections.
 func guardRelayTransportToPublicDial(client *http.Client, opts StreamOptions) {
+	// A second wrap would unwrap the existing guard and rebuild it from the
+	// proxy-free direct half, dropping the proxy policy the client was built
+	// with. Either guard already protects direct dials.
+	if client == nil || isRelayDialGuarded(client) || source.IsRestrictedDialGuarded(client) {
+		return
+	}
 	host := relayURLHostname(opts.URL)
-	if client == nil || isRelayRestrictedHost(host) {
+	if isRelayRestrictedHost(host) {
 		return
 	}
 	direct := baseHTTPTransport(client.Transport)
@@ -1792,6 +1832,58 @@ func canonicalOrigin(rawURL string) string {
 	return source.CanonicalOrigin(rawURL)
 }
 
+// canonicalRedirectOrigin returns a normalized "scheme://host:port" origin for
+// every scheme an RTSP 302 Location may adopt, using each scheme's default
+// port. source.CanonicalOrigin only understands HTTP(S), so using it here would
+// report an RTSP origin as uncanonicalizable and strip its credentials on every
+// same-origin redirect.
+func canonicalRedirectOrigin(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	var defaultPort string
+	switch scheme {
+	case "http":
+		defaultPort = "80"
+	case "https", "rtmps":
+		defaultPort = "443"
+	case "rtsp":
+		defaultPort = "554"
+	case "rtsps":
+		defaultPort = "322"
+	case "rtmp":
+		defaultPort = "1935"
+	default:
+		return ""
+	}
+	rawHost := strings.TrimSpace(u.Hostname())
+	hasTrailingDot := strings.HasSuffix(rawHost, ".")
+	host := source.NormalizeMediaHost(rawHost)
+	if host == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	} else if hasTrailingDot {
+		// Preserve DNS root trailing dot so search-relative "cam.example" and
+		// DNS-rooted "cam.example." are never treated as the same origin.
+		host += "."
+	}
+	port := u.Port()
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return ""
+		}
+		port = strconv.Itoa(p)
+	} else {
+		port = defaultPort
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
+}
+
 func isCredentialHeader(name string) bool {
 	return source.IsCredentialHeader(name)
 }
@@ -1836,13 +1928,19 @@ func scopeRTSPRedirect(origURL, redir string, opts StreamOptions) relayRedirectS
 	if !isRelayRedirectScheme(redir) || !m3u.IsSupportedStreamURL(redir) {
 		return scope
 	}
-	origOrigin, redirOrigin := canonicalOrigin(origURL), canonicalOrigin(redir)
+	// Redirect targets can be rtsp://, rtmps:// or rtmp:// as well as HTTP(S),
+	// so origin equality must compare those schemes and their default ports.
+	origOrigin, redirOrigin := canonicalRedirectOrigin(origURL), canonicalRedirectOrigin(redir)
 	// An origin either side cannot canonicalize can never be proven equal, so
 	// it is treated as cross-origin and loses its scoped credentials.
 	if origOrigin == "" || redirOrigin == "" || origOrigin != redirOrigin {
 		scope.Headers = stripOriginScopedHeaders(opts.Headers)
 		scope.Referer = ""
 		target.User = nil
+	} else if target.User == nil && orig != nil && orig.User != nil {
+		// An absolute same-origin Location may omit the userinfo the original
+		// input URL carried; those credentials still belong to this origin.
+		target.User = orig.User
 	}
 	scope.URL = target.String()
 	return scope
@@ -1905,6 +2003,26 @@ func readPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
 		}
 	}
 	return total, nil
+}
+
+// isPartialHLSPrefix reports whether sniffed is a truncated beginning of an HLS
+// playlist. A short range probe (for example AVPlayer's "Range: bytes=0-1") can
+// stop inside the UTF-8 BOM or after only a few bytes of "#EXTM3U"; only such a
+// prefix justifies fetching the same URI again without a Range header.
+func isPartialHLSPrefix(sniffed []byte) bool {
+	const playlistMagic = "#EXTM3U"
+	// One or two bytes of the UTF-8 BOM are indistinguishable from the start
+	// of a genuinely binary body without the rest of the manifest.
+	if len(sniffed) > 0 && len(sniffed) < len("\xef\xbb\xbf") && bytes.HasPrefix([]byte("\xef\xbb\xbf"), sniffed) {
+		return true
+	}
+	rest := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
+	if len(rest) == 0 {
+		return len(sniffed) < 16
+	}
+	// Up to the exact "#EXTM3U" token without a following delimiter may still
+	// be "#EXTM3Ufoo" or a real playlist cut off by a short range (e.g. bytes=0-6).
+	return len(rest) <= len(playlistMagic) && bytes.HasPrefix([]byte(playlistMagic), rest)
 }
 
 // wrapSameOriginClient clones base with a CheckRedirect policy that strips Authorization,
@@ -3759,7 +3877,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if n > 0 {
 			sniffed = head[:n]
 			trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
-			if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+			if netx.HasExtendedM3UHeader(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")), sErr == io.EOF && resp.StatusCode != http.StatusPartialContent) {
 				isPlaylist = true
 			} else if source.HasMPEGTransportStreamPrefix(sniffed) {
 				isPlaylist, sniffedTS = false, true
@@ -3774,6 +3892,36 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		} else if sErr != nil {
 			http.Error(w, sanitizedRelayError(sErr), http.StatusBadGateway)
 			return
+		}
+	}
+
+	// An uncompressed extensionless playlist cut off by a short range probe
+	// cannot be recognized from two bytes. Probe the same URI without a Range
+	// and adopt the full response only when it really is a manifest; otherwise
+	// the original 206 body stays the answer. An empty sniffed prefix means the
+	// body was never inspected (or was HEAD), so there is nothing to recover.
+	if len(sniffed) > 0 && !isPlaylist && !sniffedTS && resp.StatusCode == http.StatusPartialContent &&
+		!withoutRange && resp.Request != nil && resp.Request.Header.Get("Range") != "" && isPartialHLSPrefix(sniffed) {
+		fullResp, fullErr := fetch(upCtx, http.MethodGet, true)
+		if fullErr == nil && fullResp != nil && fullResp.StatusCode == http.StatusOK && fullResp.Header.Get("Content-Encoding") == "" && !partialHLSResponse(fullResp) {
+			// The probe must not share storage with sniffed: head still backs
+			// the original 206 prefix, which is written out verbatim when the
+			// probe does not confirm a manifest.
+			var probeBuf [512]byte
+			pn, pErr := readPrefix(fullResp.Body, probeBuf[:], 16)
+			if (pErr == nil || pErr == io.EOF) && netx.HasExtendedM3UHeader(bytes.TrimPrefix(probeBuf[:pn], []byte("\xef\xbb\xbf")), pErr == io.EOF) {
+				_ = resp.Body.Close()
+				resp = fullResp
+				ct = resp.Header.Get("Content-Type")
+				isPlaylist = true
+				playlistRetried = true
+				sniffed = append([]byte(nil), probeBuf[:pn]...)
+				sniffEOF = pErr == io.EOF
+			} else {
+				_ = fullResp.Body.Close()
+			}
+		} else if fullErr == nil && fullResp != nil {
+			_ = fullResp.Body.Close()
 		}
 	}
 

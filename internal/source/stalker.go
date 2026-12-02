@@ -666,7 +666,7 @@ func decodeStalkerChannelPage(
 			if xmltvID := xtreamText(item.Get("xmltv_id")); xmltvID != "" {
 				ch[model.KeyTvgID] = xmltvID
 			}
-			if logo := xtreamText(item.Get("logo")); logo != "" {
+			if logo := resolvePortalLogoURL(portalURL, xtreamText(item.Get("logo"))); logo != "" {
 				ch[model.KeyTvgLogo] = logo
 			}
 			if cid := xtreamText(item.Get("id")); cid != "" {
@@ -954,6 +954,9 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 		return nil, scrubURLError(err)
 	}
 	ApplyHeaders(req, s.Headers, stalkerMAG250UA)
+	// Portal catalogs must arrive complete: drop any caller Range and let the
+	// transport decode gzip so Content-Range is checked against the wire bytes.
+	requestCompleteResponse(req)
 	req.Header.Set("Cookie", mergeStalkerCookies(req.Header.Get("Cookie"), normalizeMAC(s.MAC)))
 	if strings.TrimSpace(req.Header.Get("X-User-Agent")) == "" {
 		req.Header.Set("X-User-Agent", "Model: MAG250; Link: WiFi")
@@ -975,6 +978,12 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if err := CheckCompleteResponseBody(resp); err != nil {
+		_ = resp.Body.Close()
+		// Invalid content, not auth: withSession must not discard the session and
+		// retry, and RefreshConfig keeps the previously saved channels.
+		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: err.Error(), Err: err}
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
 		_ = resp.Body.Close()

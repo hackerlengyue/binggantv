@@ -1557,11 +1557,7 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 	if m.browserWin != nil {
 		win := m.browserWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1618,11 +1614,7 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 	if m.splitWin != nil {
 		win := m.splitWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1835,11 +1827,7 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 	if m.playerInfoWin != nil {
 		win := m.playerInfoWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1881,11 +1869,7 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 	if m.playerEPGWin != nil {
 		win := m.playerEPGWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1927,11 +1911,7 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 	if m.playerCastWin != nil {
 		win := m.playerCastWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
