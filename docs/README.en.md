@@ -5,7 +5,7 @@
   <p>Cross-platform desktop IPTV player · Multi-source · Live AI subtitles · Casting & Split-view</p>
   <p>
     <a href="https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml"><img src="https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml/badge.svg" alt="Build" /></a>
-    <img src="https://img.shields.io/badge/version-0.1.2-f2b9c7?style=flat-square" alt="Version 0.1.2" />
+    <img src="https://img.shields.io/badge/version-0.1.3-f2b9c7?style=flat-square" alt="Version 0.1.3" />
     <a href="../LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="GPL-3.0 license" /></a>
     <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square" alt="Go 1.27.4" />
     <img src="https://img.shields.io/badge/MyGo-0.10.0-252525?style=flat-square" alt="MyGo 0.10.0" />

@@ -206,8 +206,8 @@ func TestWave15LaneCAppVersionFallback(t *testing.T) {
 	t.Cleanup(func() { mygo.App.SetVersion(previous) })
 	for _, version := range []string{"", "v", "dev", "vdev", "(devel)"} {
 		mygo.App.SetVersion(version)
-		if got := settingsAppVersion(); got != "0.1.2" {
-			t.Errorf("settingsAppVersion with %q = %q, want 0.1.2", version, got)
+		if got := settingsAppVersion(); got != "0.1.3" {
+			t.Errorf("settingsAppVersion with %q = %q, want 0.1.3", version, got)
 		}
 	}
 }
