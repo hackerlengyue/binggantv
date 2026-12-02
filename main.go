@@ -2709,7 +2709,14 @@ func (a *app) switchPrimaryTab(index int) bool {
 	return true
 }
 
+func (a *app) clearConfigsBatchDelete() {
+	a.configsBatchDeleteOpen = false
+	a.configsBatchDeleteIDs = nil
+	a.configsBatchDeleteTargets = nil
+}
+
 func (a *app) resetPrimaryTabSelection() {
+	a.clearConfigsBatchDelete()
 	a.resetChannelBatchViewState()
 	a.configsEditMode = false
 	clear(a.configsEditSelected)
@@ -4785,9 +4792,7 @@ func (a *app) closeModalsForDeletedConfig(id string) {
 		a.deleteConfirmCfgTitle = ""
 	}
 	if a.configsBatchDeleteOpen && slices.Contains(a.configsBatchDeleteIDs, id) {
-		a.configsBatchDeleteOpen = false
-		a.configsBatchDeleteIDs = nil
-		a.configsBatchDeleteTargets = nil
+		a.clearConfigsBatchDelete()
 	}
 	if v, ok := pagesExtraByApp.Load(a); ok {
 		extra := v.(*pagesExtraState)
@@ -8120,12 +8125,12 @@ func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, lab
 
 // renderToolbarToggleButton is the pressed-state variant used by batch selection.
 func (a *app) renderToolbarToggleButton(c *ui.Context, key, label, tooltip, hotkey string, icon *ui.SVG, active, disabled bool) bool {
-	btn := action.ActionIcon(c.Key(key), icon, action.ActionIconProps{
+	btn := lobeStyledActionIcon(c.Key(key), icon, action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 28,
 		GlyphSize: 15,
 		Active:    active,
-	}).Disabled(disabled).Label(label)
+	}, disabled).Label(label)
 	overlay.Tooltip(c, btn, tooltip, overlay.TooltipProps{Hotkey: hotkey})
 	return btn.Clicked()
 }
@@ -8444,10 +8449,10 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 			if allSelected {
 				selLbl = tr("取消全选")
 			}
-			if action.Button(c.Key("cfg-edit-sel-all"), selLbl, action.ButtonProps{
+			if lobeButton(c.Key("cfg-edit-sel-all"), selLbl, action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(len(visibleIDs) == 0).Clicked() {
+			}, len(visibleIDs) == 0).Clicked() {
 				if allSelected {
 					for _, id := range visibleIDs {
 						delete(a.configsEditSelected, id)
@@ -8462,10 +8467,10 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 			if selectedCount > 0 {
 				delLbl = fmt.Sprintf(tr("删除所选 (%d)"), selectedCount)
 			}
-			if action.Button(c.Key("cfg-edit-del-sel"), delLbl, action.ButtonProps{
+			if lobeButton(c.Key("cfg-edit-del-sel"), delLbl, action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(selectedCount == 0).TextColor(lobeTokens(c).Error).Clicked() {
+			}, selectedCount == 0).TextColor(lobeTokens(c).Error).Clicked() {
 				a.configsBatchDeleteIDs = slices.Clone(selectedVisible)
 				a.configsBatchDeleteTargets = a.captureConfigDeleteTargets(selectedVisible)
 				a.configsBatchDeleteOpen = true
@@ -8529,10 +8534,10 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 			}
 		})
 
-		if action.Button(c.Key("cfg-edit-toggle"), tr("编辑"), action.ButtonProps{
+		if lobeButton(c.Key("cfg-edit-toggle"), tr("编辑"), action.ButtonProps{
 			Variant: action.Filled,
 			Size:    theme.Small,
-		}).Disabled(len(a.configs) == 0).Clicked() {
+		}, len(a.configs) == 0).Clicked() {
 			a.configsEditMode = true
 			clear(a.configsEditSelected)
 			a.contentHeaderHandle.Focus(c)

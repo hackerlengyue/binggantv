@@ -2368,9 +2368,11 @@ func (a *app) renderConfigAdvancedSection(
 					requestInput(lobeInput(c.Key(keyPrefix+"-ref"), referer, tr("可选"), disabled, false))
 				})
 			})
+			headerError := tr("自定义请求头 (每行 Key: Value)")
+			invalidHeaders := formErr != nil && *formErr == headerError
 			ui.Field(c.Key(keyPrefix+"-f-hdr"), tr("自定义 Header"), func() {
-				requestInput(lobeTextArea(c.Key(keyPrefix+"-hdr"), headers, tr("每行一条 Name: Value 或 Name=Value"), 2, 4, disabled, false))
-			})
+				requestInput(lobeTextArea(c.Key(keyPrefix+"-hdr"), headers, tr("每行一条 Name: Value 或 Name=Value"), 2, 4, disabled, invalidHeaders))
+			}).Error(fieldError(invalidHeaders, headerError))
 			if epgURL != nil {
 				epgError := tr("专属 EPG 地址必须为有效的 http:// 或 https:// 地址")
 				invalidEPG := formErr != nil && *formErr == epgError
@@ -2405,10 +2407,10 @@ func (a *app) renderConfigAdvancedSection(
 								}
 							}
 						})
-						if action.Button(c.Key(keyPrefix+"-add-proxy"), tr("+ 添加代理"), action.ButtonProps{
+						if lobeButton(c.Key(keyPrefix+"-add-proxy"), tr("+ 添加代理"), action.ButtonProps{
 							Variant: action.Default,
 							Size:    theme.Middle,
-						}).Disabled(disabled).Clicked() {
+						}, disabled).Clicked() {
 							a.openNewProxySheet()
 							a.openSettingsWindow()
 						}
@@ -2614,8 +2616,8 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 	probe := a.addLinkProbeView()
 	a.renderConfigFormShell(c, "add-remote-scroll", maxBodyH, func() {
 		configFormColumns(c, winW, func() {
-			urlBad := a.formError != "" && !m3u.IsValidHTTPURL(strings.TrimSpace(a.formURL))
-			if a.formError != "" && !urlBad {
+			urlBad := a.formError == tr("请输入有效的 http:// 或 https:// 订阅地址")
+			if a.formError != "" && !urlBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
 				feedback.Alert(c.Key("add-rem-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
 			}
 			ui.Field(c.Key("f-remote-url"), tr("订阅地址 *"), func() {
@@ -2631,10 +2633,10 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 					if !a.addModalBusy && in.Submitted() {
 						a.submitRemoteConfig()
 					}
-					if action.Button(c.Key("form-remote-detect"), tr("检测链接"), action.ButtonProps{
+					if lobeButton(c.Key("form-remote-detect"), tr("检测链接"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Middle,
-					}).Disabled(a.addModalBusy || probe.checking).Clicked() {
+					}, a.addModalBusy || probe.checking).Clicked() {
 						a.detectRemoteLinkAsync()
 					}
 				})
@@ -2659,20 +2661,20 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 							}).Clicked() {
 								a.playSmartSingleStream()
 							}
-							if action.Button(c.Key("smart-add-save"), tr("存为单频道配置"), action.ButtonProps{
+							if lobeButton(c.Key("smart-add-save"), tr("存为单频道配置"), action.ButtonProps{
 								Variant: action.Primary,
 								Size:    theme.Small,
-							}).Disabled(a.addModalBusy).Clicked() {
+							}, a.addModalBusy).Clicked() {
 								a.saveSmartSingleStreamConfig()
 							}
 							// APTV Ch. 4.2: the user may override the sniffer and still
 							// import the address as a subscription. Disabled while a submit
 							// is in flight, so the button cannot queue a second import of
 							// the same address behind the first (BUG-018).
-							if action.Button(c.Key("smart-add-as-sub"), tr("继续按订阅添加"), action.ButtonProps{
+							if lobeButton(c.Key("smart-add-as-sub"), tr("继续按订阅添加"), action.ButtonProps{
 								Variant: action.Text,
 								Size:    theme.Small,
-							}).Disabled(a.addModalBusy).Clicked() {
+							}, a.addModalBusy).Clicked() {
 								a.submitRemoteConfigAsSubscription()
 							}
 						})
@@ -2723,10 +2725,10 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 					}).FillWidth().Padding(8, 10).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
 							convertToXtream("检测到 Xtream Codes 配置")
-							if action.Button(c.Key("keep-as-subscription"), tr("仍按订阅添加"), action.ButtonProps{
+							if lobeButton(c.Key("keep-as-subscription"), tr("仍按订阅添加"), action.ButtonProps{
 								Variant: action.Text,
 								Size:    theme.Small,
-							}).Disabled(a.addModalBusy).Clicked() {
+							}, a.addModalBusy).Clicked() {
 								// Same address, no Xtream conversion: import the response as a
 								// plain subscription exactly as a normal add would (APTV Ch. 4.2).
 								a.submitRemoteConfigAsSubscription()
@@ -2806,9 +2808,9 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 		if a.addModalBusy {
 			lbl = tr("正在验证...")
 		}
-		if action.Button(c.Key("submit-remote"), lbl, action.ButtonProps{
+		if lobeButton(c.Key("submit-remote"), lbl, action.ButtonProps{
 			Variant: action.Primary,
-		}).Disabled(a.addModalBusy).Clicked() {
+		}, a.addModalBusy).Clicked() {
 			a.submitRemoteConfig()
 		}
 	})
@@ -2833,9 +2835,9 @@ func (a *app) renderAddLocalPasteForm(c *ui.Context, maxBodyH float32) {
 			}).Error(tr(epgErr))
 		})
 	}, func() {
-		if action.Button(c.Key("local-pick-file"), tr("选择本地文件..."), action.ButtonProps{
+		if lobeButton(c.Key("local-pick-file"), tr("选择本地文件..."), action.ButtonProps{
 			Variant: action.Default,
-		}).Disabled(a.addModalBusy).Clicked() && validateOptionalEPGURL(a.formEPGURL) == "" {
+		}, a.addModalBusy).Clicked() && validateOptionalEPGURL(a.formEPGURL) == "" {
 			a.importLocalFileDialogAsync(true)
 		}
 		ui.Spacer(c)
@@ -2844,9 +2846,9 @@ func (a *app) renderAddLocalPasteForm(c *ui.Context, maxBodyH float32) {
 		if a.addModalBusy {
 			lbl = tr("正在解析...")
 		}
-		if action.Button(c.Key("submit-local-paste"), lbl, action.ButtonProps{
+		if lobeButton(c.Key("submit-local-paste"), lbl, action.ButtonProps{
 			Variant: action.Primary,
-		}).Disabled(a.addModalBusy).Clicked() {
+		}, a.addModalBusy).Clicked() {
 			a.submitLocalPasteConfig()
 		}
 	})
@@ -2915,14 +2917,25 @@ func (a *app) submitLocalPasteConfig() {
 	}()
 }
 
+// The advanced section owns its field errors while expanded. Keep the message
+// visible at form level if the user collapses it after a failed submit.
+func (a *app) advancedConfigFieldShowsError(message string, expanded bool) bool {
+	return expanded && (message == a.locText("专属 EPG 地址必须为有效的 http:// 或 https:// 地址") ||
+		message == a.locText("自定义请求头 (每行 Key: Value)"))
+}
+
 func (a *app) renderAddBlankForm(c *ui.Context, maxBodyH float32) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	winW, _ := c.Size()
 	a.renderConfigFormShell(c, "add-blank-scroll", maxBodyH, func() {
 		configFormColumns(c, winW, func() {
+			titleBad := a.formError == tr("配置名称不能为空")
+			if a.formError != "" && !titleBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+				feedback.Alert(c.Key("add-blank-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
+			}
 			ui.Field(c.Key("f-blank-title"), tr("配置名称 *"), func() {
-				clearOnChange(lobeInput(c.Key("form-blank-title"), &a.formTitle, tr("例如：自建频道"), false, false), &a.formError)
-			}).Error(a.formError)
+				clearOnChange(lobeInput(c.Key("form-blank-title"), &a.formTitle, tr("例如：自建频道"), false, titleBad), &a.formError)
+			}).Error(fieldError(titleBad, a.formError))
 		}, func() {
 			a.renderConfigDisplaySwitches(c, "add-blk", false, nil, nil,
 				true, &a.formNoPreview, &a.formAutoRefreshPreview, true, &a.formHideDelay,
@@ -2967,7 +2980,7 @@ func (a *app) renderAddMergeForm(c *ui.Context, maxBodyH float32) {
 			err := a.formError
 			sourceBad := err != "" && (err == tr("请至少选择一个配置进行聚合") ||
 				err == tr("所选来源配置在聚合期间已变更、归档或删除，请重试"))
-			if err != "" && !sourceBad {
+			if err != "" && !sourceBad && !a.advancedConfigFieldShowsError(err, a.formAdvancedOpen) {
 				feedback.Alert(c.Key("add-merge-error"), err, feedback.AlertProps{Type: feedback.Error})
 			}
 			ui.Field(c.Key("f-merge-title"), tr("配置名称"), func() {
@@ -2990,9 +3003,9 @@ func (a *app) renderAddMergeForm(c *ui.Context, maxBodyH float32) {
 		if a.addModalBusy {
 			lbl = tr("正在聚合...")
 		}
-		if action.Button(c.Key("submit-merge"), lbl, action.ButtonProps{
+		if lobeButton(c.Key("submit-merge"), lbl, action.ButtonProps{
 			Variant: action.Primary,
-		}).Disabled(a.addModalBusy).Clicked() {
+		}, a.addModalBusy).Clicked() {
 			a.submitMergeConfigAsync()
 		}
 	})
@@ -3112,19 +3125,19 @@ func (a *app) renderMergeSourcePicker(c *ui.Context, key, label, excludeID strin
 									})
 								})
 								if checked && len(*selected) > 1 {
-									action.ActionIcon(c.Key(key+"-up-"+cfg.ID), lucide.ArrowUp(), action.ActionIconProps{
+									lobeStyledActionIcon(c.Key(key+"-up-"+cfg.ID), lucide.ArrowUp(), action.ActionIconProps{
 										Variant: action.ActionIconBorderless,
 										Size:    theme.Small,
 										Title:   tr("上移"),
-									}).Disabled(disabled || idx == 0).Shrink(0).OnClick(func() {
+									}, disabled || idx == 0).Shrink(0).OnClick(func() {
 										(*selected)[idx-1], (*selected)[idx] = (*selected)[idx], (*selected)[idx-1]
 										*formErr = ""
 									})
-									action.ActionIcon(c.Key(key+"-down-"+cfg.ID), lucide.ArrowDown(), action.ActionIconProps{
+									lobeStyledActionIcon(c.Key(key+"-down-"+cfg.ID), lucide.ArrowDown(), action.ActionIconProps{
 										Variant: action.ActionIconBorderless,
 										Size:    theme.Small,
 										Title:   tr("下移"),
-									}).Disabled(disabled || idx == len(*selected)-1).Shrink(0).OnClick(func() {
+									}, disabled || idx == len(*selected)-1).Shrink(0).OnClick(func() {
 										(*selected)[idx+1], (*selected)[idx] = (*selected)[idx], (*selected)[idx+1]
 										*formErr = ""
 									})
@@ -3359,29 +3372,37 @@ func (a *app) renderAddXtreamForm(c *ui.Context, maxBodyH float32) {
 	a.renderConfigFormShell(c, "add-xt-scroll", maxBodyH, func() {
 		configFormColumns(c, winW, func() {
 			// Matches real APTV 06-xtream-top.png: Server, Username, Password first, optional Name last.
+			urlBad := a.formError == tr("请输入有效的 http:// 或 https:// 服务地址")
+			missing := a.formError == tr("请完整填写服务地址、用户名和密码")
+			urlInvalid := urlBad || missing && strings.TrimSpace(a.formURL) == ""
+			userMissing := missing && strings.TrimSpace(a.formUsername) == ""
+			passwordMissing := missing && strings.TrimSpace(a.formPassword) == ""
+			if a.formError != "" && !urlBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+				feedback.Alert(c.Key("add-xt-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
+			}
 			ui.Field(c.Key("f-xt-url"), tr("服务地址 *"), func() {
-				in := lobeInput(c.Key("form-xt-url"), &a.formURL, tr("http://域名或IP:端口"), a.addModalBusy, a.formError != "" && !m3u.IsValidHTTPURL(strings.TrimSpace(a.formURL)))
+				in := lobeInput(c.Key("form-xt-url"), &a.formURL, tr("http://域名或IP:端口"), a.addModalBusy, urlInvalid)
 				clearOnChange(in, &a.formError)
 				if !a.addModalBusy && in.Submitted() {
 					a.submitXtreamConfig()
 				}
-			}).Error(a.formError)
+			}).Invalid(urlInvalid).Error(fieldError(urlBad, a.formError))
 			configFormFieldRow(c, winW, func() {
 				ui.Field(c.Key("f-xt-user"), tr("用户名 *"), func() {
-					in := lobeInput(c.Key("form-xt-user"), &a.formUsername, "username", a.addModalBusy, a.formError != "" && strings.TrimSpace(a.formUsername) == "")
+					in := lobeInput(c.Key("form-xt-user"), &a.formUsername, "username", a.addModalBusy, userMissing)
 					clearOnChange(in, &a.formError)
 					if !a.addModalBusy && in.Submitted() {
 						a.submitXtreamConfig()
 					}
-				})
+				}).Invalid(userMissing)
 			}, func() {
 				ui.Field(c.Key("f-xt-pass"), tr("密码 *"), func() {
-					in := lobePasswordInput(c.Key("form-xt-pass"), &a.formPassword, "password", a.addModalBusy, a.formError != "" && strings.TrimSpace(a.formPassword) == "")
+					in := lobePasswordInput(c.Key("form-xt-pass"), &a.formPassword, "password", a.addModalBusy, passwordMissing)
 					clearOnChange(in, &a.formError)
 					if !a.addModalBusy && in.Submitted() {
 						a.submitXtreamConfig()
 					}
-				})
+				}).Invalid(passwordMissing)
 			})
 			ui.Field(c.Key("f-xt-title"), tr("配置名称"), func() {
 				clearOnChange(lobeInput(c.Key("form-xt-title"), &a.formTitle, tr("可选"), a.addModalBusy, false), &a.formError)
@@ -3400,9 +3421,9 @@ func (a *app) renderAddXtreamForm(c *ui.Context, maxBodyH float32) {
 		if a.addModalBusy {
 			lbl = tr("正在连接...")
 		}
-		if action.Button(c.Key("submit-xtream"), lbl, action.ButtonProps{
+		if lobeButton(c.Key("submit-xtream"), lbl, action.ButtonProps{
 			Variant: action.Primary,
-		}).Disabled(a.addModalBusy).Clicked() {
+		}, a.addModalBusy).Clicked() {
 			a.submitXtreamConfig()
 		}
 	})
@@ -3415,20 +3436,28 @@ func (a *app) renderAddStalkerForm(c *ui.Context, maxBodyH float32) {
 	a.renderConfigFormShell(c, "add-sp-scroll", maxBodyH, func() {
 		configFormColumns(c, winW, func() {
 			// Matches real APTV 07-stalker-top.png: Portal URL, MAC first, optional Name last.
+			urlBad := a.formError == tr("请输入有效的 http:// 或 https:// Portal 地址")
+			missing := a.formError == tr("请填写 Portal 地址和 MAC 地址")
+			macBad := a.formError == tr("请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
+			urlInvalid := urlBad || missing && strings.TrimSpace(a.formURL) == ""
+			macInvalid := macBad || missing && normalizeStalkerMAC(strings.TrimSpace(a.formMAC)) == ""
+			if a.formError != "" && !urlBad && !macBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+				feedback.Alert(c.Key("add-sp-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
+			}
 			ui.Field(c.Key("f-sp-url"), tr("Portal 地址 *"), func() {
-				in := lobeInput(c.Key("form-sp-url"), &a.formURL, "http://portal.example.com/c/", a.addModalBusy, a.formError != "" && !m3u.IsValidHTTPURL(strings.TrimSpace(a.formURL)))
+				in := lobeInput(c.Key("form-sp-url"), &a.formURL, "http://portal.example.com/c/", a.addModalBusy, urlInvalid)
 				clearOnChange(in, &a.formError)
 				if !a.addModalBusy && in.Submitted() {
 					a.submitStalkerConfig()
 				}
-			}).Error(a.formError)
+			}).Invalid(urlInvalid).Error(fieldError(urlBad, a.formError))
 			ui.Field(c.Key("f-sp-mac"), tr("MAC 地址 *"), func() {
-				in := lobeInput(c.Key("form-sp-mac"), &a.formMAC, "00:1A:79:XX:XX:XX", a.addModalBusy, a.formError != "" && strings.TrimSpace(a.formMAC) == "")
+				in := lobeInput(c.Key("form-sp-mac"), &a.formMAC, "00:1A:79:XX:XX:XX", a.addModalBusy, macInvalid)
 				clearOnChange(in, &a.formError)
 				if !a.addModalBusy && in.Submitted() {
 					a.submitStalkerConfig()
 				}
-			})
+			}).Invalid(macInvalid).Error(fieldError(macBad, a.formError))
 			ui.Field(c.Key("f-sp-title"), tr("配置名称"), func() {
 				clearOnChange(lobeInput(c.Key("form-sp-title"), &a.formTitle, tr("可选"), a.addModalBusy, false), &a.formError)
 			})
@@ -3448,9 +3477,9 @@ func (a *app) renderAddStalkerForm(c *ui.Context, maxBodyH float32) {
 		if a.addModalBusy {
 			lbl = tr("正在握手...")
 		}
-		if action.Button(c.Key("submit-stalker"), lbl, action.ButtonProps{
+		if lobeButton(c.Key("submit-stalker"), lbl, action.ButtonProps{
 			Variant: action.Primary,
-		}).Disabled(a.addModalBusy).Clicked() {
+		}, a.addModalBusy).Clicked() {
 			a.submitStalkerConfig()
 		}
 	})
@@ -3844,7 +3873,7 @@ func (a *app) renderEditConfigFormBody(c *ui.Context, maxBodyH float32) {
 			configFormColumns(c, winW, func() {
 				err := a.editCfgError
 				titleBad := err != "" && err == tr("配置名称不能为空")
-				epgBad := err != "" && err == tr("专属 EPG 地址必须为有效的 http:// 或 https:// 地址")
+				advancedBad := a.advancedConfigFieldShowsError(err, a.editCfgAdvancedOpen)
 				urlBad := err != "" && (err == tr("订阅地址必须为有效的 http:// 或 https:// 地址") ||
 					err == tr("服务地址必须为有效的 http:// 或 https:// 地址") ||
 					err == tr("Portal 地址必须为有效的 http:// 或 https:// 地址"))
@@ -3852,7 +3881,7 @@ func (a *app) renderEditConfigFormBody(c *ui.Context, maxBodyH float32) {
 					err == tr("请填写 Portal 地址和 MAC 地址"))
 				mergeBad := err != "" && (err == tr("请至少选择一个有效的来源配置") ||
 					err == tr("部分来源配置已被删除或归档，请重新选择"))
-				if credentialsMissing || err != "" && !titleBad && !epgBad && !urlBad && !mergeBad {
+				if credentialsMissing || err != "" && !titleBad && !advancedBad && !urlBad && !mergeBad {
 					feedback.Alert(c.Key("ecfg-error"), err, feedback.AlertProps{Type: feedback.Error})
 				}
 
@@ -3916,20 +3945,20 @@ func (a *app) renderEditConfigFormBody(c *ui.Context, maxBodyH float32) {
 			a.closeEditConfigModal()
 		}
 		if canRefresh {
-			if action.Button(c.Key("edit-cfg-save"), tr("保存修改"), action.ButtonProps{
+			if lobeButton(c.Key("edit-cfg-save"), tr("保存修改"), action.ButtonProps{
 				Variant: action.Default,
-			}).Disabled(savingCurrent).Clicked() {
+			}, savingCurrent).Clicked() {
 				a.saveEditedConfigWithRefresh(false)
 			}
-			if action.Button(c.Key("edit-cfg-save-refresh"), tr("保存并刷新"), action.ButtonProps{
+			if lobeButton(c.Key("edit-cfg-save-refresh"), tr("保存并刷新"), action.ButtonProps{
 				Variant: action.Primary,
-			}).Disabled(a.busyMessage != "" || savingCurrent).Clicked() {
+			}, a.busyMessage != "" || savingCurrent).Clicked() {
 				a.submitEditConfigPrimary()
 			}
 		} else {
-			if action.Button(c.Key("edit-cfg-save"), tr("保存修改"), action.ButtonProps{
+			if lobeButton(c.Key("edit-cfg-save"), tr("保存修改"), action.ButtonProps{
 				Variant: action.Primary,
-			}).Disabled(savingCurrent).Clicked() {
+			}, savingCurrent).Clicked() {
 				a.submitEditConfigPrimary()
 			}
 		}
@@ -4865,10 +4894,10 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 									if session.added[fav.Key] {
 										lobeTag(c.Key(btnKey), tr("完成"), "", display.TagFilled).Shrink(0)
 									} else {
-										action.Button(c.Key(btnKey), tr("添加"), action.ButtonProps{
+										lobeButton(c.Key(btnKey), tr("添加"), action.ButtonProps{
 											Variant: action.Primary,
 											Size:    theme.Small,
-										}).Disabled(a.channelModalBusy || writing).OnClick(func() {
+										}, a.channelModalBusy || writing).OnClick(func() {
 											a.submitFavoriteChannelWithCompletion(favCh, func() {
 												session.added[fav.Key] = true
 											})
@@ -4886,9 +4915,9 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 				if a.channelModalTab == 3 {
 					closeLabel = tr("关闭")
 				}
-				action.Button(c.Key("add-ch-close"), closeLabel, action.ButtonProps{
+				lobeButton(c.Key("add-ch-close"), closeLabel, action.ButtonProps{
 					Variant: action.Default,
-				}).Disabled(a.channelModalBusy).OnClick(a.closeAddChannelModal)
+				}, a.channelModalBusy).OnClick(a.closeAddChannelModal)
 
 				var key, label string
 				switch a.channelModalTab {
@@ -4903,9 +4932,9 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 					key, label = "submit-fusion-ch", tr("保存融合频道")
 				}
 				if key != "" {
-					action.Button(c.Key(key), label, action.ButtonProps{
+					lobeButton(c.Key(key), label, action.ButtonProps{
 						Variant: action.Primary,
-					}).Disabled(a.channelModalBusy || writing).OnClick(submit)
+					}, a.channelModalBusy || writing).OnClick(submit)
 				}
 			})
 		})
@@ -5480,10 +5509,10 @@ func (a *app) renderLANUploadModal(c *ui.Context) {
 			}
 		})
 		ui.Column(c).Width(modalClampedWidth(c, 460)).Gap(12).Children(func() {
-			lobeModalHeader(c, tr("局域网传源"), a.lanConfirmBusy, "lan-close", tr("停止并关闭"), func() {
-				if !a.lanConfirmBusy {
+			ui.Column(c).FillWidth().Gap(12).Shrink(0).Disabled(a.lanConfirmBusy).DimDisabled(false).Children(func() {
+				lobeModalHeader(c, tr("局域网传源"), a.lanConfirmBusy, "lan-close", tr("停止并关闭"), func() {
 					open = false
-				}
+				})
 			})
 
 			if a.lanError != "" {
@@ -5520,16 +5549,16 @@ func (a *app) renderLANUploadModal(c *ui.Context) {
 					if a.lanConfirmBusy {
 						confirmLabel = tr("正在导入...")
 					}
-					if action.Button(c.Key("lan-discard"), tr("忽略"), action.ButtonProps{
+					if lobeButton(c.Key("lan-discard"), tr("忽略"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
-					}).Disabled(a.lanConfirmBusy).Clicked() {
+					}, a.lanConfirmBusy).Clicked() {
 						a.discardPendingLANUpload()
 					}
-					if action.Button(c.Key("lan-confirm"), confirmLabel, action.ButtonProps{
+					if lobeButton(c.Key("lan-confirm"), confirmLabel, action.ButtonProps{
 						Variant: action.Primary,
 						Size:    theme.Small,
-					}).Disabled(a.lanConfirmBusy).Clicked() {
+					}, a.lanConfirmBusy).Clicked() {
 						a.confirmPendingLANUpload()
 					}
 				})
@@ -5751,9 +5780,9 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 				action.Button(c.Key("edit-ch-close"), tr("取消"), action.ButtonProps{
 					Variant: action.Default,
 				}).OnClick(closeModal)
-				if action.Button(c.Key("edit-ch-save"), tr("保存修改"), action.ButtonProps{
+				if lobeButton(c.Key("edit-ch-save"), tr("保存修改"), action.ButtonProps{
 					Variant: action.Primary,
-				}).Disabled(saving).Clicked() {
+				}, saving).Clicked() {
 					a.saveEditedChannel()
 				}
 			})

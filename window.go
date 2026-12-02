@@ -13,7 +13,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/i18n"
-	"binggantv/internal/subtitle"
 )
 
 const (
@@ -1380,17 +1379,36 @@ func (m *windowManager) openSplitFromMenu() {
 	m.openSplitWindow()
 }
 
+type secondaryWindowSurface interface {
+	SetTitle(string)
+	Restore()
+	Show()
+	Focus()
+	Invalidate()
+}
+
+// Use the same presentation path when a form, tool or Settings window is reused.
+var secondarySurfaceFor = func(w *mygo.Window) secondaryWindowSurface { return w }
+
+func (m *windowManager) presentSecondaryWindow(win *mygo.Window, title string) {
+	surface := secondarySurfaceFor(win)
+	surface.SetTitle(title)
+	surface.Restore()
+	surface.Show()
+	m.repaintDirtyWindow(win)
+	surface.Focus()
+	// Navigation can change the content even when the window was already
+	// focused and no hidden-window repaint was pending.
+	surface.Invalidate()
+}
+
 func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 	title := i18n.T(m.app.settings.language, "快速播放")
 	m.mu.Lock()
 	if m.quickWin != nil {
 		win := m.quickWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.quickWinGen++
@@ -1464,11 +1482,7 @@ func (m *windowManager) openScanWindow() *mygo.Window {
 	if m.scanWin != nil {
 		win := m.scanWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1646,11 +1660,7 @@ func (m *windowManager) openConfigFormWindow(title string) *mygo.Window {
 		win := m.configFormWin
 		m.configFormTitleKey = titleKey
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1719,11 +1729,7 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 	if m.settingsWin != nil {
 		win := m.settingsWin
 		m.mu.Unlock()
-		win.SetTitle(title)
-		win.Restore()
-		win.Show()
-		m.repaintDirtyWindow(win)
-		win.Focus()
+		m.presentSecondaryWindow(win, title)
 		return win
 	}
 	m.mu.Unlock()
@@ -1773,16 +1779,7 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	}
 	a := m.app
 	a.flushUIStatePersist(false)
-	a.resetConfirmOpen = false
-	// Replace-mode restore captures no path up front — the file dialog opens only
-	// from the confirm action — so disarming the flag fully cancels it.
-	a.backupReplaceConfirmOpen = false
-	a.asrDeleteConfirmOpen = false
-	a.asrDeleteConfirmSpec = subtitle.ASRModelSpec{}
-	a.asrDeleteConfirmName = ""
-	a.dangerConfirmKind = ""
-	a.updateLogModalOpen = false
-	a.faqModalOpen = false
+	a.clearSettingsConfirmationAndAboutState()
 	sheet := a.settingsSubSheet
 	if sheet != "" {
 		a.closeSettingsSubSheetState(sheet)

@@ -66,6 +66,9 @@ func (a *app) pageModalOpen() bool {
 
 // clearOrphanedBatchModals clears dialogs whose owning page or config is gone.
 func (a *app) clearOrphanedBatchModals(extra *pagesExtraState) {
+	if a.configsBatchDeleteOpen && (!a.settings.showConfigTab || a.activeTab != "configs") {
+		a.clearConfigsBatchDelete()
+	}
 	if !a.batchMoveModalOpen && !extra.batchDeleteConfirmOpen {
 		return
 	}
@@ -134,6 +137,8 @@ type pagesExtraState struct {
 	// The query the global search strip limits belong to, and its normalized form.
 	globalSearchQuerySeen string
 	globalSearchQueryNorm string
+	searchQueryRevision   uint64
+	favSearchQuerySeen    string
 
 	// Per-frame network fingerprint and the probe keys memoized under it.
 	probeNetSig string
@@ -2080,42 +2085,42 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		ui.Row(c.Key("home-batch-bar")).FillWidth().Shrink(0).Wrap().Padding(8, 16).AlignItems(ui.Center).Gap(8).
 			Background(tk.BgContainer).Children(func() {
 			ui.Text(c, fmt.Sprintf(a.locText("已选 %d / %d 个频道"), selectedCount, len(items))).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine().Grow(1)
-			if action.Button(c.Key("batch-sel-all"), a.locText("全选当前"), action.ButtonProps{
+			if lobeButton(c.Key("batch-sel-all"), a.locText("全选当前"), action.ButtonProps{
 				Variant: action.Filled,
 				Size:    theme.Small,
-			}).Disabled(len(items) == 0 || selectedCount == len(items)).Clicked() {
+			}, len(items) == 0 || selectedCount == len(items)).Clicked() {
 				a.setListedChannelSelection(items, false, true)
 			}
-			if action.Button(c.Key("batch-sel-none"), a.locText("取消全选"), action.ButtonProps{
+			if lobeButton(c.Key("batch-sel-none"), a.locText("取消全选"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(selectedCount == 0).Clicked() {
+			}, selectedCount == 0).Clicked() {
 				a.setListedChannelSelection(items, false, false)
 			}
-			if action.Button(c.Key("batch-sel-invert"), a.locText("反选"), action.ButtonProps{
+			if lobeButton(c.Key("batch-sel-invert"), a.locText("反选"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(len(items) == 0).Clicked() {
+			}, len(items) == 0).Clicked() {
 				a.invertListedChannelSelection(items, false)
 			}
-			if action.Button(c.Key("batch-export"), a.locText("导出 M3U"), action.ButtonProps{
+			if lobeButton(c.Key("batch-export"), a.locText("导出 M3U"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(selectedCount == 0).Clicked() {
+			}, selectedCount == 0).Clicked() {
 				a.exportSelectedChannelsM3UAsync(cfg, a.materializeSelectedChannels(items, false))
 			}
 			if isConfigWritable(cfg) {
-				if action.Button(c.Key("batch-move"), a.locText("移动分组..."), action.ButtonProps{
+				if lobeButton(c.Key("batch-move"), a.locText("移动分组..."), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
-				}).Disabled(selectedCount == 0).Clicked() {
+				}, selectedCount == 0).Clicked() {
 					a.batchMoveGroup = ""
 					a.batchMoveModalOpen = true
 				}
-				if action.Button(c.Key("batch-delete"), a.locText("删除选中"), action.ButtonProps{
+				if lobeButton(c.Key("batch-delete"), a.locText("删除选中"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
-				}).Disabled(selectedCount == 0).TextColor(tk.Error).Clicked() {
+				}, selectedCount == 0).TextColor(tk.Error).Clicked() {
 					ids := a.materializeSelectedIDs(items, false)
 					extra.batchDeleteConfirmOpen = true
 					extra.batchDeleteFav = false
@@ -2172,9 +2177,9 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 				}
 			})
 			ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
-				if action.Button(c.Key("batch-move-ok"), a.locText("移动"), action.ButtonProps{
+				if lobeButton(c.Key("batch-move-ok"), a.locText("移动"), action.ButtonProps{
 					Variant: action.Primary,
-				}).Disabled(selectedCount == 0).Clicked() {
+				}, selectedCount == 0).Clicked() {
 					moveSelected()
 				}
 			})
@@ -2242,6 +2247,13 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 	extra := a.pagesExtra()
 	extra.probeNetSig = a.pagesProbeNetSignature()
 
+	if extra.favSearchQuerySeen != a.favSearchQuery {
+		extra.favSearchQuerySeen = a.favSearchQuery
+		a.favGridState.ScrollTo(0, ui.Start)
+		a.favListGridState.ScrollTo(0, ui.Start)
+		a.favSimpleGridState.ScrollTo(0, ui.Start)
+	}
+
 	// A pending 删除选中 waits here for its explicit confirmation, so one stray click never
 	// unfavorites a batch.
 	if extra.batchDeleteConfirmOpen && extra.batchDeleteFav {
@@ -2280,36 +2292,36 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 		ui.Row(c.Key("fav-batch-bar")).FillWidth().Shrink(0).Wrap().Padding(8, 16).AlignItems(ui.Center).Gap(8).
 			Background(tk.BgContainer).Children(func() {
 			ui.Text(c, fmt.Sprintf(tr("已选 %d / %d 个频道"), selectedCount, len(items))).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine().Grow(1)
-			if action.Button(c.Key("fav-batch-sel-all"), tr("全选当前"), action.ButtonProps{
+			if lobeButton(c.Key("fav-batch-sel-all"), tr("全选当前"), action.ButtonProps{
 				Variant: action.Filled,
 				Size:    theme.Small,
-			}).Disabled(len(items) == 0 || selectedCount == len(items)).Clicked() {
+			}, len(items) == 0 || selectedCount == len(items)).Clicked() {
 				a.setListedChannelSelection(items, true, true)
 			}
-			if action.Button(c.Key("fav-batch-sel-none"), tr("取消全选"), action.ButtonProps{
+			if lobeButton(c.Key("fav-batch-sel-none"), tr("取消全选"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(selectedCount == 0).Clicked() {
+			}, selectedCount == 0).Clicked() {
 				a.setListedChannelSelection(items, true, false)
 			}
-			if action.Button(c.Key("fav-batch-sel-invert"), tr("反选"), action.ButtonProps{
+			if lobeButton(c.Key("fav-batch-sel-invert"), tr("反选"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(len(items) == 0).Clicked() {
+			}, len(items) == 0).Clicked() {
 				a.invertListedChannelSelection(items, true)
 			}
 			// APTV Ch. 1.4: export the chosen favorites, not the whole list. Favorites span
 			// configs, so there is no single config to resolve routes through.
-			if action.Button(c.Key("fav-batch-export"), tr("导出 M3U"), action.ButtonProps{
+			if lobeButton(c.Key("fav-batch-export"), tr("导出 M3U"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(selectedCount == 0).Clicked() {
+			}, selectedCount == 0).Clicked() {
 				a.exportSelectedChannelsM3UAsync(nil, a.materializeSelectedChannels(items, true))
 			}
-			if action.Button(c.Key("fav-batch-delete"), tr("删除选中"), action.ButtonProps{
+			if lobeButton(c.Key("fav-batch-delete"), tr("删除选中"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Disabled(selectedCount == 0).TextColor(tk.Error).Clicked() {
+			}, selectedCount == 0).TextColor(tk.Error).Clicked() {
 				keys := a.materializeSelectedIDs(items, true)
 				extra.batchDeleteConfirmOpen = true
 				extra.batchDeleteFav = true
@@ -2899,6 +2911,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 						}
 					} else {
 						*selectedID = eid
+						gs.Focus(c)
 						a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 					}
 				}
@@ -3026,6 +3039,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 		selectionDirty = true
 	}
 	if gv.Changed() {
+		gs.Focus(c)
 		if selIdx >= 0 && selIdx < len(items) {
 			*selectedID = itemIDs[selIdx]
 		} else {
@@ -3036,7 +3050,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 			selectionDirty = true
 		}
 	}
-	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
+	if (gv.Submitted() || !batchMode && gv.Focused() && gv.Shortcut(0, ui.KeySpace)) && selIdx >= 0 && selIdx < len(items) {
 		if batchMode {
 			eid := itemIDs[selIdx]
 			a.toggleChannelGridSelection(sel, gs, selIdx, eid)
@@ -3163,6 +3177,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 							}
 						} else {
 							*selectedID = eid
+							gs.Focus(c)
 							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 						}
 					}
@@ -3196,6 +3211,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 		selectionDirty = true
 	}
 	if gv.Changed() {
+		gs.Focus(c)
 		if selIdx >= 0 && selIdx < len(items) {
 			*selectedID = itemIDs[selIdx]
 		} else {
@@ -3206,7 +3222,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 			selectionDirty = true
 		}
 	}
-	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
+	if (gv.Submitted() || !batchMode && gv.Focused() && gv.Shortcut(0, ui.KeySpace)) && selIdx >= 0 && selIdx < len(items) {
 		if batchMode {
 			eid := itemIDs[selIdx]
 			a.toggleChannelGridSelection(sel, gs, selIdx, eid)
@@ -3320,6 +3336,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 							}
 						} else {
 							*selectedID = eid
+							gs.Focus(c)
 							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
 						}
 					}
@@ -3353,6 +3370,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 		selectionDirty = true
 	}
 	if gv.Changed() {
+		gs.Focus(c)
 		if selIdx >= 0 && selIdx < len(items) {
 			*selectedID = itemIDs[selIdx]
 		} else {
@@ -3363,7 +3381,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 			selectionDirty = true
 		}
 	}
-	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
+	if (gv.Submitted() || !batchMode && gv.Focused() && gv.Shortcut(0, ui.KeySpace)) && selIdx >= 0 && selIdx < len(items) {
 		if batchMode {
 			eid := itemIDs[selIdx]
 			a.toggleChannelGridSelection(sel, gs, selIdx, eid)
@@ -3789,6 +3807,8 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 								cb := choice.Checkbox(c.Key("cfg-esel-"+cfg.ID), &sel, "", choice.CheckboxProps{Size: 16}).
 									Label(tr("勾选") + " " + cfg.DisplayTitle())
 								if cb.Changed() {
+									extra.configsSelectedID = cfg.ID
+									ls.Focus(c)
 									if sel {
 										a.configsEditSelected[cfg.ID] = true
 									} else {
@@ -3888,7 +3908,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 				extra.configsSelectedID = ""
 			}
 		}
-		if lv.Submitted() && selIdx >= 0 && selIdx < len(visible) {
+		if (lv.Submitted() || a.configsEditMode && lv.Focused() && lv.Shortcut(0, ui.KeySpace)) && selIdx >= 0 && selIdx < len(visible) {
 			// Enter or a double click on the chosen row does what a double click on its card does:
 			// apply it, or tick it while the page edits several configs at once.
 			cfg := visible[selIdx]
@@ -4060,6 +4080,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 	extra.probeNetSig = a.pagesProbeNetSignature()
 	// A new query is a new result set: strip limits of the old one must not hide its hits.
 	if extra.globalSearchQuerySeen != a.globalSearchQuery {
+		extra.searchQueryRevision++
 		extra.globalSearchQuerySeen = a.globalSearchQuery
 		extra.globalSearchQueryNorm = strings.ToLower(strings.TrimSpace(a.globalSearchQuery))
 		a.searchStripLimit = nil
@@ -4103,6 +4124,11 @@ func (a *app) renderSearchPage(c *ui.Context) {
 
 	body := ui.Column(c.Key("search-results-scroll")).Grow(1).MinHeight(0).FillWidth().Gap(14)
 	state := ui.Local(body, "groups", func() ui.ListState { return ui.ListState{} })
+	revision := ui.Local(body, "query", func() uint64 { return 0 })
+	if *revision != extra.searchQueryRevision {
+		state.ScrollTo(0, ui.Start)
+		*revision = extra.searchQueryRevision
+	}
 	body.Children(func() {
 		ui.Column(c).FillWidth().Shrink(0).Padding(16, 20, 0, 20).Gap(8).Children(func() {
 			ui.Text(c, fmt.Sprintf(tr("找到 %d 个频道 · %d 个配置"), proj.totalHits, len(proj.groups))).
@@ -4146,6 +4172,11 @@ func (a *app) renderSearchPage(c *ui.Context) {
 
 				strip := ui.ScrollHorizontal(c.Key("sg-strip-" + cfg.ID)).FillWidth()
 				scroll := ui.Local(strip, "offset", func() ui.ScrollState { return ui.ScrollState{} })
+				revision := ui.Local(strip, "query", func() uint64 { return 0 })
+				if *revision != extra.searchQueryRevision {
+					scroll.X = 0
+					*revision = extra.searchQueryRevision
+				}
 				strip.TrackScroll(scroll).Children(func() {
 					ui.Row(c).Gap(10).Padding(2, 0, 10, 0).Children(func() {
 						const pitch = 206

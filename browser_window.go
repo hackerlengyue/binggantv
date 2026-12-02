@@ -463,6 +463,20 @@ func beginBrowserUserNavigationLocked(tab *browserTab) {
 	tab.stopGen++
 }
 
+// browserPageResumesStopLocked recognizes same-origin history navigation, including
+// a return to the stopped URL in a newer epoch of the same document.
+func browserPageResumesStopLocked(tab *browserTab, page browser.SnifferPage) bool {
+	if !tab.stopped || !browser.SameOrigin(page.Href, tab.stoppedURL) {
+		return false
+	}
+	previous := tab.snifferPage
+	sameDocument := previous.Document != "" && previous.Document == page.Document
+	if sameDocument && page.Epoch < previous.Epoch {
+		return false
+	}
+	return page.Href != tab.stoppedURL || sameDocument && page.Epoch > previous.Epoch
+}
+
 // browserNavigationEpoch opens a fresh epoch for history or swipe commits
 // that bypass OnWillNavigate after the user stopped the old page.
 func (st *browserWindowState) browserNavigationEpoch(tab *browserTab, wv *mygo.WebView, viewGen uint64, rawURL string) (uint64, bool) {
@@ -1076,7 +1090,7 @@ func (a *app) runBrowserDrainWith(st *browserWindowState, req browserDrainReques
 			pageChanged := false
 			st.mu.Lock()
 			if st.viewCurrentLocked(req.tab, req.webView, req.viewGen) {
-				if !req.tab.stopped && (page.Href != "" && req.tab.snifferPage != page ||
+				if browserPageResumesStopLocked(req.tab, page) || !req.tab.stopped && (page.Href != "" && req.tab.snifferPage != page ||
 					req.tab.snifferPage.Href == "" && req.tab.url != page.Href && browser.SnifferPageKey(page.Href) != "") {
 					pageChanged = true
 				} else if req.tab.title != req.title {
@@ -1127,7 +1141,9 @@ func (a *app) completeBrowserDrain(st *browserWindowState, res browserDrainResul
 	}
 	page := res.drain.Page
 	if page.Href == "" {
-		a.browserSyncLivePageURL(st, req.tab, req.webView, req.viewGen)
+		// Use the observation from this evaluation. A route change since then
+		// cannot vouch for a batch collected on the stopped page.
+		a.browserSyncObservedURL(st, req.tab, req.webView, req.viewGen, res.liveURL)
 	}
 	added, applied := a.applyBrowserDrainResult(st, res)
 	if applied && page.Href != "" && page.Href != req.pageURL {
@@ -1180,6 +1196,19 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		return 0, false
 	}
 	page := res.drain.Page
+	if tab.stopped {
+		observed := page
+		if observed.Href == "" {
+			observed.Href = res.liveURL
+		}
+		if !browserPageResumesStopLocked(tab, observed) {
+			return 0, false
+		}
+		beginBrowserUserNavigationLocked(tab)
+		if page.Href == "" {
+			st.updateBrowserPageURLLocked(tab, observed.Href)
+		}
+	}
 	if page.Href != "" {
 		previous := tab.snifferPage
 		sameDocument := previous.Document != "" && previous.Document == page.Document
@@ -1200,8 +1229,7 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		if !sameRoute {
 			pageKey := browser.SnifferPageKey(page.Href)
 			sameRoute = pageKey == browser.SnifferPageKey(tab.url)
-			if !sameRoute && (tab.stopped ||
-				(req.pageURL != tab.url && pageKey == browser.SnifferPageKey(req.pageURL)) ||
+			if !sameRoute && ((req.pageURL != tab.url && pageKey == browser.SnifferPageKey(req.pageURL)) ||
 				(tab.loading && sameDocument && page.Epoch == previous.Epoch)) {
 				return 0, false
 			}
@@ -1385,6 +1413,7 @@ func (a *app) browserActivateTab(st *browserWindowState, id string) {
 		}
 	}
 	if changed {
+		st.addressFocus = ""
 		st.statusMsg, st.statusErr = "", false
 	}
 	if changed && st.findOpen {
@@ -1484,6 +1513,9 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 	closed.stopHistoryTimerLocked()
 	wv := closed.webView
 	wasActive := st.activeTabLocked() == closed
+	if wasActive || st.addressFocus == closed.id {
+		st.addressFocus = ""
+	}
 	wake := false
 	closed.webView = nil
 	closed.snifferBridge = nil
@@ -1727,16 +1759,21 @@ func (a *app) browserOpenLinkInTab(st *browserWindowState, sourceTab *browserTab
 // browserSyncLivePageURL keeps tab.url (and addressInput when unfocused) aligned
 // with SPA pushState/replaceState route changes that do not fire OnDidNavigate.
 func (a *app) browserSyncLivePageURL(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64) {
-	if tab == nil {
-		return
-	}
-	liveURL := browserLivePageURL(wv)
-	if liveURL == "" || !shouldAllowBrowserNavigation(liveURL) || strings.EqualFold(liveURL, "about:blank") {
+	a.browserSyncObservedURL(st, tab, wv, viewGen, browserLivePageURL(wv))
+}
+
+func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, liveURL string) {
+	if tab == nil || liveURL == "" || !shouldAllowBrowserNavigation(liveURL) || strings.EqualFold(liveURL, "about:blank") {
 		return
 	}
 	st.mu.Lock()
-	if !st.viewCurrentLocked(tab, wv, viewGen) || tab.stopped ||
-		(tab.snifferPage.Href != "" && tab.snifferPage.Href == tab.url) {
+	if !st.viewCurrentLocked(tab, wv, viewGen) {
+		st.mu.Unlock()
+		return
+	}
+	if tab.stopped && browserPageResumesStopLocked(tab, browser.SnifferPage{Href: liveURL}) {
+		beginBrowserUserNavigationLocked(tab)
+	} else if tab.stopped || (tab.snifferPage.Href != "" && tab.snifferPage.Href == tab.url) {
 		st.mu.Unlock()
 		return
 	}
@@ -3414,6 +3451,9 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		}
 	})
 	focusAddress := func() {
+		if tab := st.activeTab(); tab != nil {
+			st.addressFocus = tab.id
+		}
 		st.addressHandle.SelectAll(c)
 	}
 	c.OnShortcut(ui.Cmd, ui.KeyL, focusAddress)
@@ -3828,14 +3868,26 @@ func (a *app) renderBrowserFindBar(c *ui.Context, st *browserWindowState, tab *b
 					}
 					a.browserCloseFind(st)
 				})
-				st.findHandle.OnShortcut(c, ui.Shift, ui.KeyEnter, func() {
-					a.browserRunFind(st, mygo.FindOptions{FindNext: true, Backward: true})
-				})
-				if in.Changed() {
-					a.browserScheduleFind(st, mygo.FindOptions{}, browserFindDebounce)
+				type browserFindSubmit struct {
+					pending  bool
+					backward bool
 				}
-				if in.Submitted() {
-					a.browserRunFind(st, mygo.FindOptions{FindNext: true})
+				submit := ui.Local(c.Root(), "bw-find-submit", func() browserFindSubmit { return browserFindSubmit{} })
+				in.OnTextKey(func(k ui.TextKey) bool {
+					if k.Key != ui.KeyEnter || k.Mods&^ui.Shift != 0 {
+						return false
+					}
+					submit.pending = true
+					submit.backward = k.Mods&ui.Shift != 0
+					return true
+				})
+				if submit.pending {
+					backward := submit.backward
+					submit.pending = false
+					submit.backward = false
+					a.browserRunFind(st, mygo.FindOptions{FindNext: true, Backward: backward})
+				} else if in.Changed() {
+					a.browserScheduleFind(st, mygo.FindOptions{}, browserFindDebounce)
 				}
 			})
 			if hasQuery && (matches > 0 || searched) {
@@ -4028,7 +4080,7 @@ func (a *app) renderBrowserHome(c *ui.Context, st *browserWindowState, tab *brow
 							}
 							for i := 0; i < visible; i++ {
 								bm := bookmarks[start+i]
-								chip := ui.ButtonBase(c.Key("bw-recent-bm-"+bm.RecordID)).Row().Grow(1).MinWidth(0).
+								chip := ui.ButtonBase(c.Key("bw-recent-bm-"+bm.RecordID)).Row().Basis(0).Grow(1).Shrink(1).MinWidth(0).
 									AlignItems(ui.Center).Gap(10).Padding(9, 12).Radius(10).
 									Cursor(ui.CursorPointer).Label(bm.Title)
 								chipBg, chipBorder := browserCardSurface(tk, chip.Hovered(), chip.Pressed())
@@ -4061,7 +4113,7 @@ func (a *app) renderBrowserHome(c *ui.Context, st *browserWindowState, tab *brow
 
 // renderBrowserPresetTile draws one shortcut card of the start page.
 func (a *app) renderBrowserPresetTile(c *ui.Context, st *browserWindowState, tab *browserTab, preset browser.PresetSite, tk *theme.Tokens) {
-	tile := ui.ButtonBase(c.Key("bw-preset-"+preset.ID)).Column().Grow(1).MinWidth(0).
+	tile := ui.ButtonBase(c.Key("bw-preset-"+preset.ID)).Column().Basis(0).Grow(1).Shrink(1).MinWidth(0).
 		AlignItems(ui.Start).Justify(ui.Center).Padding(12, 14).MinHeight(72).
 		Radius(14).Cursor(ui.CursorPointer).Label(preset.Name)
 	tileBg, tileBorder := browserCardSurface(tk, tile.Hovered(), tile.Pressed())
@@ -4200,7 +4252,7 @@ func (a *app) renderBrowserBookmarkError(c *ui.Context, st *browserWindowState, 
 // renderBrowserBookmarkRow draws one saved page with open and delete actions.
 func (a *app) renderBrowserBookmarkRow(c *ui.Context, st *browserWindowState, bm model.BrowserBookmark, tk *theme.Tokens, tr func(string) string) {
 	ui.Row(c.Key("bw-bm-row-" + bm.RecordID)).FillWidth().AlignItems(ui.Center).Gap(2).Children(func() {
-		open := ui.ButtonBase(c.Key("bw-bm-"+bm.RecordID)).Row().Grow(1).MinWidth(0).
+		open := ui.ButtonBase(c.Key("bw-bm-"+bm.RecordID)).Row().Basis(0).Grow(1).Shrink(1).MinWidth(0).
 			AlignItems(ui.Center).Gap(8).Padding(6, 8).Radius(tk.BorderRadius).
 			Cursor(ui.CursorPointer).Label(bm.Title)
 		switch {

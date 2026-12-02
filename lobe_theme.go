@@ -150,19 +150,30 @@ func titleBarEdgeInsets(c *ui.Context, bar ui.TitleBar, isLeadingPane bool) (lef
 
 // lobeActionIcon renders a compact Lobe ActionIcon (28x28) suitable for window titlebars and toolbars.
 func lobeActionIcon(c *ui.Context, svg *ui.SVG, title string, active, disabled bool) bool {
-	base := ui.ButtonBase(c).Disabled(disabled)
-	btn := action.StyleActionIcon(c, base, svg, action.ActionIconProps{
+	return lobeStyledActionIcon(c, svg, action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 28,
 		GlyphSize: 15,
 		Active:    active,
 		Title:     title,
-	})
-	if disabled {
+	}, disabled).Clicked()
+}
+
+func lobeStyledActionIcon(c *ui.Context, svg *ui.SVG, props action.ActionIconProps, disabled bool) ui.Element {
+	btn := action.StyleActionIcon(c, ui.ButtonBase(c).Disabled(disabled), svg, props)
+	if btn.IsDisabled() {
 		btn.Cursor(ui.CursorDefault).Background(ui.Transparent).Border(1, ui.Transparent).
 			TextColor(lobeTokens(c).TextTertiary)
 	}
-	return !disabled && btn.Clicked()
+	return btn
+}
+
+func lobeButton(c *ui.Context, label string, props action.ButtonProps, disabled bool) ui.Element {
+	btn := action.StyleButton(c, ui.ButtonBase(c).Disabled(disabled), label, props)
+	if btn.IsDisabled() {
+		btn.Cursor(ui.CursorDefault)
+	}
+	return btn
 }
 
 // lobeActionToggle renders a compact Lobe ActionIcon toggle bound to *on, returning true on click.
@@ -404,10 +415,10 @@ func lobeModalHeader(c *ui.Context, title string, busy bool, closeKey, closeLabe
 		if busy {
 			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center).Shrink(0)
 		}
-		if action.Button(c.Key(closeKey), closeLabel, action.ButtonProps{
+		if lobeButton(c.Key(closeKey), closeLabel, action.ButtonProps{
 			Variant: action.Text,
 			Size:    theme.Small,
-		}).Shrink(0).Clicked() {
+		}, false).Shrink(0).Clicked() {
 			onClose()
 		}
 	})

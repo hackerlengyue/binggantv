@@ -131,6 +131,7 @@ type playerExtraState struct {
 	playlistTrustedLocal       []bool
 	filterInputHandle          ui.Handle
 	filterFocused              bool
+	adjustFocusPending         bool
 	catchupEndedHandled        bool
 	catchupEndedReqID          uint64
 	catchupEndedVP             *ui.VideoPlayer
@@ -538,6 +539,7 @@ func (a *app) beginSubtitlePositionAdjust() {
 	ex := a.playerExtra()
 	x, y := a.floatingSubtitleCenter()
 	ex.subAdjustMode = true
+	ex.adjustFocusPending = true
 	ex.subAdjustDraftFullScreen = a.player.fullScreen
 	ex.subAdjustDraftX = x
 	ex.subAdjustDraftY = y
@@ -6088,6 +6090,7 @@ func (a *app) openFusionCalibration() {
 	ex.fusionCalOrigMs = a.player.audioOffsetM
 	ex.fusionCalSaveErr = ""
 	ex.fusionCalOpen = true
+	ex.adjustFocusPending = true
 	ex.fusionCalDraftMs = a.player.audioOffsetM
 	ex.fusionCalHoldAt = time.Time{}
 	ex.fusionCalHoldLast = time.Time{}
@@ -8781,6 +8784,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		}
 	}
 	rootEl := c.Root()
+	focusPlayer := func() { rootEl.Focus(ui.FocusOptions{PreventScroll: true}) }
 	rootEl.Direction(lobeLangDirection(a.settings.language)).Background(tk.BgContainer)
 	px, py, over := rootEl.PointerPosition()
 	active := c.WindowActive()
@@ -8815,14 +8819,20 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	// Text entry in the drawer filter and the DLNA sheet must never be hijacked
 	// by single-key player shortcuts (Space/M/H/F/-/= etc.).
 	blockPlayerHotkeys := func() bool {
-		return ex.fusionCalOpen || a.player.dlnaModalOpen || c.FocusTakesText() || isFilterFocused()
+		return menuWasOpen || ex.fusionCalOpen || a.player.dlnaModalOpen || c.FocusTakesText() || isFilterFocused()
 	}
 	adjustingSubtitle := func() bool { return ex.subAdjustMode }
 	// miniChrome is true only for the real mini window: a fullscreen mini-mode
 	// player regains the full desktop chrome (drawer hotkeys included).
 	miniChrome := func() bool { return a.player.miniMode && !a.player.fullScreen }
 
-	c.OnShortcut(0, ui.KeySpace, func() {
+	// Leave menu type-ahead, navigation and dismissal to the open popover.
+	onPlayerShortcut := func(mods ui.Modifiers, key ui.Key, fn func()) {
+		if !menuWasOpen {
+			c.OnShortcut(mods, key, fn)
+		}
+	}
+	onPlayerShortcut(0, ui.KeySpace, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -8845,10 +8855,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				a.switchPlayerChannel(dir, true)
 			}
 		}
-		c.OnShortcut(0, ui.KeyUp, func() { verticalArrow(-1) })
-		c.OnShortcut(0, ui.KeyDown, func() { verticalArrow(1) })
+		onPlayerShortcut(0, ui.KeyUp, func() { verticalArrow(-1) })
+		onPlayerShortcut(0, ui.KeyDown, func() { verticalArrow(1) })
 	}
-	c.OnShortcut(0, ui.KeyLeft, func() {
+	onPlayerShortcut(0, ui.KeyLeft, func() {
 		a.notePlayerInteraction()
 		if ex.fusionCalOpen {
 			// APTV Ch. 7.4: ← advances the audio (右画面快), → delays it.
@@ -8866,7 +8876,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.seekPlayerTo(max(0, a.currentPlayerPosition()-10*time.Second), d)
 		}
 	})
-	c.OnShortcut(0, ui.KeyRight, func() {
+	onPlayerShortcut(0, ui.KeyRight, func() {
 		a.notePlayerInteraction()
 		if ex.fusionCalOpen {
 			a.fusionCalibrationStep(1, c.Now(), c.ShortcutRepeated())
@@ -8883,7 +8893,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.seekPlayerTo(min(d, a.currentPlayerPosition()+10*time.Second), d)
 		}
 	})
-	c.OnShortcut(0, ui.KeyM, func() {
+	onPlayerShortcut(0, ui.KeyM, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -8896,7 +8906,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		a.applyPlayerAudio(false, true)
 		ex.gestureOSD.ShowMute(c.Now(), a.player.muted, tr)
 	})
-	c.OnShortcut(0, ui.KeyH, func() {
+	onPlayerShortcut(0, ui.KeyH, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -8921,8 +8931,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		}
 		a.togglePlayerFullScreen()
 	}
-	c.OnShortcut(0, ui.KeyF, toggleFullScreenShortcut)
-	c.OnShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
+	onPlayerShortcut(0, ui.KeyF, toggleFullScreenShortcut)
+	onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
 	plusHandler := func() {
 		if c.ShortcutRepeated() {
 			return
@@ -8940,11 +8950,11 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		a.applyPlayerAudio(true, unmuted)
 		ex.gestureOSD.ShowVolume(c.Now(), a.player.volume, a.player.muted, tr)
 	}
-	c.OnShortcut(0, ui.KeyEqual, plusHandler)
+	onPlayerShortcut(0, ui.KeyEqual, plusHandler)
 	// Shift+= is "+" on most layouts; register it explicitly so the volume-up
 	// shortcut works with the shifted key too.
-	c.OnShortcut(ui.Shift, ui.KeyEqual, plusHandler)
-	c.OnShortcut(0, ui.KeyMinus, func() {
+	onPlayerShortcut(ui.Shift, ui.KeyEqual, plusHandler)
+	onPlayerShortcut(0, ui.KeyMinus, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -8958,7 +8968,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		ex.gestureOSD.ShowVolume(c.Now(), a.player.volume, a.player.muted, tr)
 	})
 	if ex.fusionCalOpen || adjustingSubtitle() {
-		c.OnShortcut(0, ui.KeyEnter, func() {
+		onPlayerShortcut(0, ui.KeyEnter, func() {
 			if ex.fusionCalOpen {
 				a.saveFusionCalibrationOverlay()
 				return
@@ -8968,7 +8978,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			}
 		})
 	}
-	c.OnShortcut(0, ui.KeyEscape, func() {
+	onPlayerShortcut(0, ui.KeyEscape, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9006,7 +9016,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	shortcutBlocked := func() bool {
 		return blockPlayerHotkeys() || adjustingSubtitle() || ex.fusionCalOpen
 	}
-	c.OnShortcut(0, ui.KeyI, func() {
+	onPlayerShortcut(0, ui.KeyI, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9025,7 +9035,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.player.drawerOpen = true
 		}
 	})
-	c.OnShortcut(0, ui.KeyE, func() {
+	onPlayerShortcut(0, ui.KeyE, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9044,7 +9054,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.player.drawerOpen = true
 		}
 	})
-	c.OnShortcut(0, ui.KeyC, func() {
+	onPlayerShortcut(0, ui.KeyC, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9059,7 +9069,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			a.player.drawerOpen = true
 		}
 	})
-	c.OnShortcut(0, ui.KeyP, func() {
+	onPlayerShortcut(0, ui.KeyP, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9069,7 +9079,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		}
 		a.togglePlayerPiP()
 	})
-	c.OnShortcut(0, ui.KeyT, func() {
+	onPlayerShortcut(0, ui.KeyT, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9082,7 +9092,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			onPinChange(a.player.pinned)
 		}
 	})
-	c.OnShortcut(0, ui.KeyR, func() {
+	onPlayerShortcut(0, ui.KeyR, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -9290,7 +9300,14 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 	var topBarHovered bool
 	var hudShown bool
 	var hudShownW float32
-	ui.Box(c.Key("player-root")).Fill().Clip().Background(ui.Hex("#000000")).ObserveInput(func(ev ui.InputEvent) {
+	playerRoot := ui.Box(c.Key("player-root")).Fill().Clip().Background(ui.Hex("#000000"))
+	if ex.adjustFocusPending {
+		ex.adjustFocusPending = false
+		if (ex.fusionCalOpen || ex.subAdjustMode) && playerRoot.FocusWithin() {
+			focusPlayer()
+		}
+	}
+	playerRoot.ObserveInput(func(ev ui.InputEvent) {
 		switch ev.Kind {
 		case ui.InputKeyDown, ui.InputKeyUp, ui.InputText, ui.InputCommand:
 			if ev.Key == ui.KeyH {
@@ -9308,7 +9325,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		// 5% steps and shows the transient OSD. ObserveInput never sees scroll
 		// (MyGo delivers it only to HandleInput), so the root takes it here and
 		// leaves every other event to the regular pipeline.
-		if ev.Kind != ui.InputScroll || ev.Momentum {
+		if ev.Kind != ui.InputScroll || ev.Momentum || menuWasOpen {
 			return false
 		}
 		a.notePlayerInteraction()
@@ -9351,6 +9368,11 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				ex.fusionCalOpen || ex.subAdjustMode || menu || ex.seekDragging || draggingVolume
 		}
 		held := holdsChrome(menuWasOpen, ex.volumeDragging)
+		// A menu temporarily holds the chrome, and may itself issue a hide
+		// command as it closes. Clear manual hide only for playback/UI holds.
+		if !ready || holdsChrome(false, ex.volumeDragging) {
+			a.player.controlsHidden = false
+		}
 		input := playerChromeInput{ready: ready, held: held, hovered: ex.controlsHovered,
 			manual: a.player.controlsHidden, outside: ex.shortExitTimeout}
 		if remaining := ex.chrome.update(c.Now(), input); remaining > 0 {
@@ -9390,7 +9412,6 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				}
 			}
 		}
-		focusPlayer := func() { rootEl.Focus(ui.FocusOptions{PreventScroll: true}) }
 		canvasEl.Children(func() {
 			// Use the same frame clock for the idle deadline and the fade.
 			fade := float32(1)
@@ -9595,6 +9616,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 					hudShownW = hudW
 					hudOuter := ui.Box(c.Key("pw-info-hud")).Absolute().Top(barH + 14).Right(14).Width(hudW).
 						Radius(16).Clip().Material(glass.Blur{Radius: 24}).Opacity(fade)
+					shieldPlayerChrome(hudOuter)
 					hudHovered = hudOuter.Hovered()
 					hudOuter.Children(func() {
 						ui.Column(c).FillWidth().Padding(14, 16).Radius(16).Gap(10).
@@ -9842,6 +9864,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 					})
 				dockEl := ui.Row(c.Key("pw-overlay-dock")).Absolute().Bottom(16).Left(dockSideInset).Right(dockSideInset).
 					AlignItems(ui.Center).Gap(8).Direction(ui.LeftToRight).Opacity(fade)
+				shieldPlayerChrome(dockEl)
 				if dockEl.Hovered() {
 					dockHovered = true
 				}
@@ -9904,7 +9927,9 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								ui.Box(c).Size(1, 14).Shrink(0).Background(ui.RGBA(255, 255, 255, 0.14))
 							}
 							ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-								sl := aptvGlassSlider(c.Key("pw-seek"), &a.player.seekPos, 0, 1, tr("播放进度"), "")
+								sl := aptvGlassSlider(c.Key("pw-seek"), &a.player.seekPos, 0, 1, tr("播放进度"), "").KeepFocus()
+								canSeek := !ex.fusionCalOpen && !ex.subAdjustMode
+								sl.Disabled(!canSeek)
 								// Dragged, not Pressed: Pressed marks the slider clickable,
 								// which makes a focused slider swallow Enter/Space before
 								// the window's play/pause shortcut ever sees them.
@@ -9914,7 +9939,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									a.player.volumePopoverOpen = false
 								}
 								dragPos := time.Duration(a.player.seekPos * float64(effDur))
-								dragging := seekPressing
+								dragging := seekPressing && canSeek
 								if dragging {
 									// While the pointer is down the slider owns seekPos and
 									// the timestamp shows the drag target; the frame clock
@@ -9927,13 +9952,13 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 										ex.seekDragAt = time.Now()
 										a.seekPlayerTo(dragPos, effDur)
 									}
-								} else if sl.Changed() && attached {
+								} else if sl.Changed() && canSeek && attached {
 									ex.seekDragging = false
 									a.seekPlayerTo(dragPos, effDur)
 								}
 								if ex.seekDragging && !dragging {
 									ex.seekDragging = false
-									if attached {
+									if attached && canSeek {
 										a.seekPlayerTo(dragPos, effDur)
 									}
 								}
@@ -10122,16 +10147,17 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 									// APTV Ch. 8.5 & 8.6: translation controls are reachable
 									// mid-playback, without a trip through Settings.
 									m.Separator()
+									translationEnabled := a.player.subtitleMode == 3 || (a.player.subtitleMode != 2 && a.settings.enableSubTranslation)
 									transModeLabel := tr(a.settings.subTranslationMode)
-									if !a.settings.enableSubTranslation {
+									if !translationEnabled {
 										transModeLabel = tr("关闭")
 									}
 									m.Submenu(tr("翻译模式")+localeColon(a.settings.language)+transModeLabel, func(sm *ui.Menu) {
-										if sm.Item(tr("关闭")).Checked(!a.settings.enableSubTranslation).Chosen() {
+										if sm.Item(tr("关闭")).Checked(!translationEnabled).Chosen() {
 											a.setSubtitleTranslationEnabled(false, pos)
 										}
 										for _, mode := range []string{"双语", "仅译文"} {
-											if sm.Item(tr(mode)).Checked(a.settings.enableSubTranslation && a.settings.subTranslationMode == mode).Chosen() {
+											if sm.Item(tr(mode)).Checked(translationEnabled && a.settings.subTranslationMode == mode).Chosen() {
 												a.setSubtitleTranslationMode(mode, pos)
 											}
 										}
@@ -10346,7 +10372,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 								if m.Item(tr("迷你小窗 / 画中画")).Checked(a.player.miniMode || a.player.nativeSnap.PiPActive).Chosen() {
 									a.togglePlayerPiP()
 								}
-								hudHidden := a.player.controlsHidden || ex.chrome.hidden
+								hudHidden := ex.chrome.hidden
 								hudLbl := tr("隐藏控制栏 (H)")
 								if hudHidden {
 									hudLbl = tr("显示控制栏 (H)")
@@ -10493,6 +10519,7 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 				}
 				volBridge := ui.Box(c.Key("pw-vol-popover")).Absolute().Bottom(54).Right(dockSideInset).Width(rightPillW).
 					Padding(0, 0, 6, 0).Opacity(fade).KeepFocus()
+				shieldPlayerChrome(volBridge)
 				if volBridge.Hovered() || volBridge.Pressed() {
 					volPopHovered = true
 					dockHovered = true
@@ -10638,6 +10665,15 @@ func subtitleTrackMenuLabels(lang i18n.Lang, tracks []player.TrackItem, fallback
 	return labels
 }
 
+func (a *app) closePlayerCompanionWindows() {
+	a.dispatchMu.RLock()
+	closeCompanions := a.closePlayerCompanionsFn
+	a.dispatchMu.RUnlock()
+	if closeCompanions != nil {
+		closeCompanions()
+	}
+}
+
 func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, body func()) {
 	_ = applyAPTVTheme(c, true, "")
 	lobeApplyLangDirection(c, a.settings.language)
@@ -10653,12 +10689,7 @@ func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string
 				return
 			}
 		}
-		a.dispatchMu.RLock()
-		closeCompanions := a.closePlayerCompanionsFn
-		a.dispatchMu.RUnlock()
-		if closeCompanions != nil {
-			closeCompanions()
-		}
+		a.closePlayerCompanionWindows()
 	})
 	if ch := a.activeRouteChannel(); ch != nil && ch.Name() != "" {
 		title += " · " + ch.Name()
@@ -10705,8 +10736,9 @@ func (a *app) playerCastWindowView(c *ui.Context) {
 }
 
 func (a *app) openPlayerEPGSettings() {
-	a.closeSettingsSubSheetState(a.settingsSubSheet)
-	a.settingsCategoryID = "epg"
+	if a.dismissSettingsTransientsForNavigation() {
+		a.settingsCategoryID = "epg"
+	}
 	a.openSettingsWindow()
 }
 
@@ -10743,7 +10775,11 @@ func (a *app) renderPlayerCompanionPanel(c *ui.Context, routes []model.Channel, 
 		{Label: tr("频道")},
 	}
 	title := tabs[min(max(0, a.player.drawerTab), len(tabs)-1)].Label
-	ui.Column(c.Key("pw-drawer")).Absolute().Top(barH+4).Right(rightInset).Bottom(68).Width(panelW).
+	drawer := ui.Column(c.Key("pw-drawer"))
+	if a.player.drawerTab != 3 {
+		drawer.KeepFocus()
+	}
+	drawer.Absolute().Top(barH+4).Right(rightInset).Bottom(68).Width(panelW).
 		Radius(tk.BorderRadiusLG).Background(ui.RGBA(16, 20, 27, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.12)).
 		Padding(12).Gap(10).Clip().Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
@@ -10759,7 +10795,7 @@ func (a *app) renderPlayerCompanionPanel(c *ui.Context, routes []model.Channel, 
 			Items:   tabs[:],
 			Variant: nav.TabsRounded,
 			Size:    theme.Small,
-		}, nil)
+		}, nil).KeepFocus()
 		if a.player.drawerTab == 3 {
 			// The virtualized playlist owns its scrolling: wrapping it in a ScrollArea
 			// would build (and measure) every row, defeating the list's virtualization.
@@ -11213,6 +11249,15 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 	}
 }
 
+// Player chrome owns primary clicks on its padding and stops secondary presses
+// before MyGo looks up the canvas context menu along the ancestor chain.
+func shieldPlayerChrome(el ui.Element) ui.Element {
+	el.Clicked()
+	return el.HandleInput(func(ev ui.InputEvent) bool {
+		return ev.Kind == ui.InputPointerDown && ev.Button == 1
+	})
+}
+
 func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 	ex := a.playerExtra()
 	if !ex.fusionCalOpen || !isSplitFusionChannel(a.activeRouteChannel()) {
@@ -11227,7 +11272,7 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 	// The 42% black backdrop is deliberate: it is not pass-through, so a click
 	// on the dock or the drawer behind the card cannot move playback while the
 	// user is calibrating.
-	ui.Box(c.Key("pw-fusion-cal")).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
+	shieldPlayerChrome(ui.Box(c.Key("pw-fusion-cal"))).KeepFocus().Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
 		Background(ui.RGBA(0, 0, 0, 0.42)).Children(func() {
 		ui.Column(c).Width(cardW).Radius(18).Padding(16, 18).Gap(9).
 			Background(ui.RGBA(12, 16, 24, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.18)).Children(func() {
@@ -11297,7 +11342,7 @@ func (a *app) renderSubtitleAdjustBar(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
 	winW, _ := c.Size()
 	ui.Box(c).Absolute().Bottom(124).Left(12).Right(12).Center().PassThrough().Children(func() {
-		ui.Row(c.Key("pw-sub-adjust")).MaxWidthPercent(100).MinHeight(40).Radius(20).Padding(3, 6).
+		shieldPlayerChrome(ui.Row(c.Key("pw-sub-adjust"))).KeepFocus().MaxWidthPercent(100).MinHeight(40).Radius(20).Padding(3, 6).
 			AlignItems(ui.Center).Justify(ui.Center).Gap(2).Wrap().
 			Background(ui.RGBA(14, 18, 26, 0.88)).Border(1, ui.RGBA(255, 255, 255, 0.12)).Children(func() {
 			// The caption nudge cluster is a directional control, not prose: its

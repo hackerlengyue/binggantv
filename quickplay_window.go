@@ -295,7 +295,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 
 func quickPlayHistoryRowButton(c *ui.Context, label string, onClick, content func()) {
 	tk := lobeTokens(c)
-	row := ui.ButtonBase(c).Column().Grow(1).MinWidth(0).AlignItems(ui.Start).
+	row := ui.ButtonBase(c).Column().Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Stretch).
 		Padding(6).Gap(2).Radius(tk.BorderRadiusXS).Cursor(ui.CursorPointer).Label(label)
 	switch {
 	case row.Pressed():

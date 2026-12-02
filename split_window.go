@@ -1011,6 +1011,8 @@ func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) {
 				slot.aspectIdx = want
 			}
 			slot.nativeSurf.Render(c, "sp-native-"+id, want)
+			// MyGo routes pointer events over a native view through later sibling hits.
+			ui.Box(c).Absolute().Fill()
 			if splitNativeBuffering(slot) {
 				ui.Column(c).Absolute().Fill().Center().Children(func() {
 					splitTileSpinner(c)
@@ -1124,7 +1126,10 @@ func (a *app) renderSplitSlotOverlay(c *ui.Context, s *splitWindowState, idx int
 	isPlaying := splitSlotActivelyPlaying(slot) && !slot.loading
 	isIdle := splitSlotEnded(slot) || (slot.channel != nil && slot.vp == nil && slot.nativeSurf == nil && !slot.loading && slot.errMsg == "")
 
-	if isPlaying && !tileHovered && !tileFocused {
+	winW, _ := c.Size()
+	compact := splitSlotCompact(s.layoutMode, idx, winW)
+	badgeOnly := isPlaying && !tileHovered && !tileFocused
+	if badgeOnly {
 		ui.Row(c.Key("sp-badge-"+id)).Absolute().Left(8).Right(8).Bottom(8).MaxWidth(220).
 			Padding(3, 8).Gap(6).AlignItems(ui.Center).Radius(6).
 			Background(splitBadgePillFill).Children(func() {
@@ -1134,17 +1139,18 @@ func (a *app) renderSplitSlotOverlay(c *ui.Context, s *splitWindowState, idx int
 			ui.Text(c, slot.title).FontSize(11).FontWeight(500).
 				TextColor(splitGlassInk).SingleLine().Shrink(1).MinWidth(0)
 		})
-		return
+		if !compact {
+			return
+		}
+		// Keep the compact menu owner built to receive a native menu choice
+		// even if the pointer has already left the tile.
 	}
-
-	winW, _ := c.Size()
-	compact := splitSlotCompact(s.layoutMode, idx, winW)
 
 	swapTitle := fmt.Sprintf(tr("将画面 %d 换到主画面"), idx+1)
 	singleTitle := fmt.Sprintf(tr("在单屏播放画面 %d"), idx+1)
 	changeTitle := fmt.Sprintf(tr("更换画面 %d 的频道"), idx+1)
 
-	ui.Row(c.Key("sp-bar-"+id)).Absolute().Left(0).Right(0).Bottom(0).FillWidth().
+	ui.Row(c.Key("sp-bar-"+id)).Hidden(badgeOnly).Absolute().Left(0).Right(0).Bottom(0).FillWidth().
 		Padding(5, 8).Gap(4).AlignItems(ui.Center).
 		Background(splitGlassBarFill).Children(func() {
 		if isIdle {
@@ -1168,7 +1174,7 @@ func (a *app) renderSplitSlotOverlay(c *ui.Context, s *splitWindowState, idx int
 
 		if compact {
 			moreTitle := fmt.Sprintf(tr("画面 %d 更多操作"), idx+1)
-			more := splitGlassIcon(c, lucide.Ellipsis(), moreTitle, moreTitle, false, false)
+			more := splitGlassIcon(c, lucide.Ellipsis(), moreTitle, moreTitle, false, false).KeepFocus()
 			more.Menu(func(m *ui.Menu) {
 				if idx > 0 {
 					if m.Item(swapTitle).Chosen() {
@@ -1345,6 +1351,10 @@ func (a *app) renderSplitPicker(c *ui.Context, s *splitWindowState) {
 						s.pickerScrollReset = false
 					}
 					ls.Selected = &s.pickerSelected
+					if s.pickerFocusList {
+						ls.Choose(s.pickerSelected)
+						ls.ScrollIntoView(s.pickerSelected)
+					}
 					lv := ui.List(c.Key("sp-picker-list"), ls, len(entries))
 					lv.Bind(&s.pickerListHandle)
 					lv.ItemKey(func(i int) any { return entries[i].listKey() })
@@ -3372,7 +3382,8 @@ func (a *app) splitApplySettings(prev, cur uiSettings) {
 
 	decoderChanged := prev.hardwareDecode != cur.hardwareDecode ||
 		prev.autoDeinterlace != cur.autoDeinterlace ||
-		prev.deinterlaceDoubleRate != cur.deinterlaceDoubleRate
+		prev.deinterlaceDoubleRate != cur.deinterlaceDoubleRate ||
+		prev.forceAVSync != cur.forceAVSync
 	homePodChanged := prev.homePodMode != cur.homePodMode
 	if !decoderChanged && !homePodChanged {
 		return

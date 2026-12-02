@@ -2635,6 +2635,10 @@ func (a *app) importCustomLogoFromFile() {
 
 // runChannelLogoImport runs the blocking picker for scope and dispatches the chosen file back.
 func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
+	if strings.TrimSpace(scope.chName) == "" {
+		a.dispatch(func() { a.setNotice(scope.noNameNotice, true) })
+		return
+	}
 	paths, err := pickLogoFile(mygo.OpenDialogOptions{
 		Parent: a.mainWindow(),
 		Title:  scope.pickerTitle,
@@ -2649,10 +2653,6 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 		return
 	}
 	if len(paths) == 0 {
-		return
-	}
-	if scope.chName == "" {
-		a.dispatch(func() { a.setNotice(scope.noNameNotice, true) })
 		return
 	}
 	staged, dest, cleanup, applyErr := prepareCustomLogo(paths[0], scope.chName)
@@ -5163,6 +5163,8 @@ func (a *app) handleDeepLink(rawURL string) {
 		}
 		title := strings.TrimSpace(a.locText("深链解析失败："))
 		a.setNotice(strings.TrimRight(title, ":："), true)
+		a.focusMainWindow()
+		a.invalidateOtherWindows()
 		return
 	}
 	ua := deepLinkRequestHeaderValue(dl.UserAgent)
@@ -5220,9 +5222,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.catRenameOrig, a.catRenameNew, a.catModalError = "", "", ""
 	a.batchMoveModalOpen = false
 	a.batchMoveGroup = ""
-	a.configsBatchDeleteOpen = false
-	a.configsBatchDeleteIDs = nil
-	a.configsBatchDeleteTargets = nil
+	a.clearConfigsBatchDelete()
 	a.guideModalOpen = false
 	a.channelMenuOpenKey = ""
 	a.batchSelectMode = false
@@ -5272,6 +5272,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	// never chose, whose operator sees every request.
 	a.applyDeepLinkDisplayPrefill(dl)
 	a.setNotice(a.locText("已从深链预填配置表单"), false)
+	a.invalidateWindowScope(winScopeMain | winScopeSettings)
 }
 
 // deepLinkFormRefreshMins bounds mirror the 刷新间隔（分钟） field of the add-config form

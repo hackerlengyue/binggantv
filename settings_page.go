@@ -1576,6 +1576,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		}
 		// Turning off deinterlace or double-rate while playing should apply cleanly on reload.
 		if (a.settings.hardwareDecode != prevSettings.hardwareDecode ||
+			a.settings.forceAVSync != prevSettings.forceAVSync ||
 			(prevSettings.autoDeinterlace && !a.settings.autoDeinterlace) ||
 			(prevSettings.deinterlaceDoubleRate && !a.settings.deinterlaceDoubleRate)) &&
 			a.player.sessionActive && a.player.channel != nil {
@@ -1984,6 +1985,29 @@ func (a *app) dismissTopSettingsSheet() bool {
 	return false
 }
 
+func (a *app) clearSettingsConfirmationAndAboutState() {
+	a.resetConfirmOpen = false
+	// Replace-mode restore captures no path up front — the file dialog opens only
+	// from the confirm action — so disarming the flag fully cancels it.
+	a.backupReplaceConfirmOpen = false
+	a.asrDeleteConfirmOpen = false
+	a.asrDeleteConfirmSpec = subtitle.ASRModelSpec{}
+	a.asrDeleteConfirmName = ""
+	a.dangerConfirmKind = ""
+	a.updateLogModalOpen = false
+	a.faqModalOpen = false
+}
+
+// dismissSettingsTransientsForNavigation keeps an active model download visible.
+func (a *app) dismissSettingsTransientsForNavigation() bool {
+	a.clearSettingsConfirmationAndAboutState()
+	if a.settingsSubSheet == "asr" && a.asrDownloading {
+		return false
+	}
+	a.closeSettingsSubSheetState(a.settingsSubSheet)
+	return true
+}
+
 // closeSettingsSubSheetState clears one Settings sub-sheet together with the
 // in-flight work and drafts it holds, then closes it.
 func (a *app) closeSettingsSubSheetState(id string) {
@@ -2263,6 +2287,7 @@ func (a *app) performResetSettings() {
 		decoderChanged := a.settings.autoDeinterlace != prevDeint ||
 			a.settings.deinterlaceDoubleRate != prevDoubleRate ||
 			a.settings.hardwareDecode != prevHW ||
+			a.settings.forceAVSync != prevSettings.forceAVSync ||
 			(a.player.fusionEngine == nil && a.settings.homePodMode != prevHomePod) ||
 			(prevEnhanceActive && a.player.relaySess != nil)
 		if decoderChanged {
@@ -2488,6 +2513,8 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.player.configID = ""
 		a.player.channel = nil
 		a.player.playlist = nil
+		a.closePlayerCompanionWindows()
+		applyWindowClose(a.currentPlayerWindow())
 	}
 	if mode == store.BackupRestoreReplace {
 		a.clearSplitSlots()
@@ -2595,6 +2622,7 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		decoderChanged := a.settings.autoDeinterlace != prevDeint ||
 			a.settings.deinterlaceDoubleRate != prevDoubleRate ||
 			a.settings.hardwareDecode != prevHW ||
+			a.settings.forceAVSync != prevSettings.forceAVSync ||
 			(prevEnhanceActive && !a.settings.videoEnhanceEnabled && a.player.relaySess != nil)
 		if homePodNeedsRestart {
 			settingsHomePodRestart(a)
@@ -4171,7 +4199,9 @@ func (a *app) testUserProxyAsync(p model.UserProxy) {
 var proxyEditorOriginals sync.Map // map[*app]model.UserProxy, only while editing
 
 func (a *app) openNewProxySheet() {
-	a.resetConfirmOpen = false
+	if !a.dismissSettingsTransientsForNavigation() {
+		return
+	}
 	a.clearProxySheetState()
 	a.proxyFormType = "HTTP"
 	a.settingsCategoryID = "advanced"
@@ -4447,7 +4477,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 			a.syncSubtitleTranslator()
 		}
 		switch {
-		case a.settings.selectProxyID != "":
+		case a.settings.useCustomProxy && a.settings.selectProxyID != "":
 			// A named line owns the address: show host:port read-only (never expose raw
 			// credentials in Settings text).
 			if p, ok := a.userProxyByID(a.settings.selectProxyID); ok {
