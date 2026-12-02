@@ -30,8 +30,10 @@ const (
 // and renders RGBA frames into a MyGo ui.Bitmap through mpv's software render
 // API, so all Go-drawn HUD, subtitles and drawers float on top.
 type Backend struct {
-	lib    *mpvLib
-	handle uintptr
+	lib                   *mpvLib
+	releaseCA             func()
+	loopbackProxyDisabled bool // protected by openMu
+	handle                uintptr
 	// renderCtx is owned exclusively by renderLoop: it creates the context,
 	// renders with it, and frees it on stop. Keeping create/render/free on one
 	// goroutine satisfies the render API's threading contract even for old
@@ -159,11 +161,19 @@ func newBackend(lib *mpvLib) (*Backend, error) {
 		frameNotifyCh: make(chan struct{}, 1),
 	}
 
+	caFile, release := acquireTLSCAFile()
+	b.releaseCA = release
 	for _, opt := range baseOptions() {
 		b.setOption(opt.Name, opt.Value)
 	}
+	if caFile != "" {
+		b.setOption("tls-ca-file", caFile)
+	}
 	if rc := lib.initialize(handle); rc < 0 {
 		lib.terminateDestroy(handle)
+		if release != nil {
+			release()
+		}
 		return nil, fmt.Errorf("mpv_initialize failed (%d)", rc)
 	}
 
@@ -178,6 +188,9 @@ func newBackend(lib *mpvLib) (*Backend, error) {
 	if err := <-renderReady; err != nil {
 		<-b.renderDoneCh
 		lib.terminateDestroy(handle)
+		if release != nil {
+			release()
+		}
 		return nil, err
 	}
 	pollReady := make(chan struct{})
@@ -326,6 +339,21 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	b.apiMu.RUnlock()
 	if closed {
 		return errors.New("mpv backend closed")
+	}
+
+	// Use mpv's key/value-list operation so TLS options and any other lavf
+	// settings survive a warm reopen. A missing http_proxy AVOption permits
+	// FFmpeg to consult the environment; an explicitly empty one bypasses it.
+	bypass := player.IsLoopbackHTTPURL(filename)
+	if bypass != b.loopbackProxyDisabled {
+		action, value := "remove", "http_proxy"
+		if bypass {
+			action, value = "append", "http_proxy="
+		}
+		if rc := b.command("change-list", "stream-lavf-o", action, value); rc < 0 {
+			return fmt.Errorf("mpv could not configure the stream HTTP proxy (%d)", rc)
+		}
+		b.loopbackProxyDisabled = bypass
 	}
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
@@ -664,6 +692,9 @@ func (b *Backend) Close() error {
 		if b.handle != 0 {
 			b.lib.terminateDestroy(b.handle)
 			b.handle = 0
+		}
+		if b.releaseCA != nil {
+			b.releaseCA()
 		}
 		b.apiMu.Unlock()
 

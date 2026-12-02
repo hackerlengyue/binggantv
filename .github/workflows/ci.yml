@@ -153,7 +153,7 @@ jobs:
   windows:
     name: Windows amd64
     needs: test
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -183,9 +183,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "WiX installation failed with exit code $LASTEXITCODE" }
           "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      - name: Fetch pinned Windows player runtime
+        shell: pwsh
+        env:
+          LIBMPV_URL: 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z'
+          LIBMPV_SHA256: '273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452'
+          FFMPEG_URL: 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+          FFMPEG_SHA256: 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "player-$([guid]::NewGuid())"
+          ./scripts/package_windows.ps1 -FetchPlayerRuntimeTo $dest -FetchFFmpeg
+          "LIBMPV_DLL=$dest\libmpv-2.dll" >> $env:GITHUB_ENV
+          "FFMPEG_BIN=$dest\ffmpeg.exe" >> $env:GITHUB_ENV
+          "FFPROBE_BIN=$dest\ffprobe.exe" >> $env:GITHUB_ENV
+
       - name: Package Windows (amd64)
         shell: powershell
-        run: ./scripts/package_windows.ps1 -Arch amd64 -RequireMsi
+        run: >-
+          ./scripts/package_windows.ps1 -Arch amd64 -RequireMsi -LibmpvDll $env:LIBMPV_DLL -RequireLibmpv
+          -FFmpegBin $env:FFMPEG_BIN -FFprobeBin $env:FFPROBE_BIN
 
       - name: Verify per-user MSI install and uninstall
         shell: pwsh
@@ -194,6 +210,22 @@ jobs:
           $msi = (Resolve-Path -LiteralPath "dist/binggantv-$($manifest.version)-windows-amd64.msi").Path
           $exe = Join-Path $env:LOCALAPPDATA 'Programs\binggantv\binggantv.exe'
           $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "binggantv\$($manifest.name).lnk"
+          $installDir = Split-Path -Parent $exe
+          $payload = @('binggantv.exe', 'libmpv-2.dll', 'vulkan-1.dll', 'VulkanRT-License.txt', 'bin\ffmpeg.exe', 'bin\ffprobe.exe')
+          $files = @($payload | ForEach-Object { Join-Path $installDir $_ }) + @($shortcut)
+          $payloadHashes = @{}
+          $zip = [IO.Compression.ZipFile]::OpenRead([IO.Path]::ChangeExtension($msi, '.zip'))
+          try {
+            foreach ($name in $payload) {
+              $entry = $zip.GetEntry($name.Replace('\','/'))
+              if (-not $entry) { throw "Missing ZIP entry $name" }
+              $stream = $entry.Open()
+              try { $payloadHashes[$name] = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+              finally { $stream.Dispose() }
+            }
+          } finally {
+            $zip.Dispose()
+          }
           $classes = 'HKCU:\Software\Classes'
           $extensions = @($manifest.fileAssociations | ForEach-Object { $_.ext })
           $before = @{}
@@ -207,8 +239,21 @@ jobs:
           }
           Invoke-Msi '/i'
           try {
-            foreach ($file in $exe, $shortcut) {
+            foreach ($file in $files) {
               if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing installed file $file" }
+            }
+            foreach ($name in $payload) {
+              $installed = Get-FileHash -LiteralPath (Join-Path $installDir $name) -Algorithm SHA256
+              if ($installed.Hash -ne $payloadHashes[$name]) { throw "MSI and ZIP differ for $name" }
+            }
+            # Exercise the loader with only the installed DLL directory and System32.
+            $loaderFlags = [Runtime.InteropServices.DllImportSearchPath]'UseDllDirectoryForDependencies, System32'
+            $mpv = [Runtime.InteropServices.NativeLibrary]::Load((Join-Path $installDir 'libmpv-2.dll'), [object].Assembly, $loaderFlags)
+            try { [void][Runtime.InteropServices.NativeLibrary]::GetExport($mpv, 'mpv_create') }
+            finally { [Runtime.InteropServices.NativeLibrary]::Free($mpv) }
+            foreach ($helper in 'ffmpeg', 'ffprobe') {
+              & (Join-Path $installDir "bin\$helper.exe") -version | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "Installed $helper failed with exit code $LASTEXITCODE" }
             }
             $command = '"' + $exe + '" "%1"'
             foreach ($ext in $extensions) {
@@ -226,7 +271,7 @@ jobs:
           } finally {
             Invoke-Msi '/x'
           }
-          foreach ($file in $exe, $shortcut) {
+          foreach ($file in $files) {
             if (Test-Path -LiteralPath $file) { throw "Uninstall left $file" }
           }
           foreach ($handler in $handlers) {

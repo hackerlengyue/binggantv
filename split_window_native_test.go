@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -267,7 +268,7 @@ func splitNativeFakeRenders(f *fakeNativePlayerSurface) []fakeRenderCall {
 // TestSplitNativeTileOpensInProcessSurface covers the happy path: an eligible
 // live tile opens on the platform engine with the channel's HTTP identity and
 // the window's transport/decode switches, renders through the surface, and
-// never starts a relay session. The request itself comes from the shared APTV
+// uses a zero-FFmpeg proxy on Windows. The request comes from the shared APTV
 // Ch. 7.1 policy, so HomePod audio advance, the buffer clamp, and the main
 // player's rate all land on the tile exactly as they do in the single player.
 func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
@@ -300,9 +301,8 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	ch := splitNativeTestChannel("原生分屏一台", 1)
 	ch[model.KeyHTTPUserAgent] = "KankanNative/9.9"
 	ch[model.KeyHTTPReferrer] = "http://portal.test/"
-	// A cross-origin-safe header rides the direct native open; an origin-scoped
-	// credential would instead keep the tile on the relay (see the eligibility
-	// test), since split tiles have no native loopback proxy.
+	// A safe header can go directly to the engine on platforms that open
+	// remote HTTP themselves. On Windows the local relay owns it.
 	ch[model.KeyHTTPHeader] = "Accept-Language: zh-CN"
 
 	cfg := a.activeConfig()
@@ -319,7 +319,7 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if slot.nativeUnsub == nil {
 		t.Fatal("native surface subscription was not kept")
 	}
-	if slot.vp != nil || slot.relaySess != nil {
+	if slot.vp != nil || (slot.relaySess != nil) != (runtime.GOOS == "windows") {
 		t.Fatal("a native tile must not open the relay + ui/video pipeline")
 	}
 	if slot.loading || slot.errMsg != "" {
@@ -327,22 +327,28 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	}
 
 	req := splitNativeFakeOpen(fake)
-	if req.URL != ch.URL() {
-		t.Fatalf("Open URL = %q, want %q", req.URL, ch.URL())
-	}
 	// 自动 2 starts on full AVPlayer, which has no audio-delay control; the
 	// shared engine policy selects KSPlayer for the tile's HomePod delay.
 	if req.Engine != player.EngineKSPlayer {
 		t.Fatalf("Open engine = %q, want %q", req.Engine, player.EngineKSPlayer)
 	}
-	if req.UserAgent != "KankanNative/9.9" {
-		t.Fatalf("Open User-Agent = %q, want the channel UA", req.UserAgent)
-	}
-	if req.Referer != "http://portal.test/" {
-		t.Fatalf("Open Referer = %q, want the channel referer", req.Referer)
-	}
-	if req.Headers["Accept-Language"] != "zh-CN" {
-		t.Fatalf("Open headers = %#v, want Accept-Language: zh-CN", req.Headers)
+	if runtime.GOOS == "windows" {
+		if req.URL != slot.relaySess.LocalURL || req.UserAgent != "" || req.Referer != "" || len(req.Headers) != 0 {
+			t.Fatalf("expected a credential-free native relay open, got %+v", req)
+		}
+	} else {
+		if req.URL != ch.URL() {
+			t.Fatalf("Open URL = %q, want %q", req.URL, ch.URL())
+		}
+		if req.UserAgent != "KankanNative/9.9" {
+			t.Fatalf("Open User-Agent = %q, want the channel UA", req.UserAgent)
+		}
+		if req.Referer != "http://portal.test/" {
+			t.Fatalf("Open Referer = %q, want the channel referer", req.Referer)
+		}
+		if req.Headers["Accept-Language"] != "zh-CN" {
+			t.Fatalf("Open headers = %#v, want Accept-Language: zh-CN", req.Headers)
+		}
 	}
 	if !req.HardwareDecode || !req.SecondOpen || !req.AutoDeinterlace ||
 		!req.DeinterlaceDoubleRate || !req.RTSPOverTCP {
@@ -557,10 +563,7 @@ func TestSplitNativeFallsBackWhenSurfaceUnavailable(t *testing.T) {
 			calls++
 			return nil, errors.ErrUnsupported
 		})
-		// A nil relay makes the relay fallback stop before touching the network,
-		// so its own error proves the fallback branch ran.
-		a.relaySrv = nil
-
+		// The missing dispatcher stops the fallback before starting FFmpeg.
 		cfg := a.activeConfig()
 		a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("不支持频道", 21))
 
@@ -587,8 +590,6 @@ func TestSplitNativeFallsBackWhenSurfaceUnavailable(t *testing.T) {
 		installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
 			return fake, nil
 		})
-		a.relaySrv = nil
-
 		cfg := a.activeConfig()
 		a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("打开失败频道", 22))
 
@@ -619,10 +620,7 @@ func TestSplitNativeAsyncFailureFallsBackToRelayOnce(t *testing.T) {
 		fakes = append(fakes, f)
 		return f, nil
 	})
-	// No relay runtime: the fallback's relay start stops before touching the
-	// network and reports its own error, proving the legacy path ran.
-	a.relaySrv = nil
-
+	// The missing dispatcher stops the relay fallback before touching the network.
 	cfg := a.activeConfig()
 	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("异步失败频道", 71))
 	if len(fakes) != 1 {
@@ -797,14 +795,15 @@ func TestSplitNativeCoalescesSnapshotsOnUIThread(t *testing.T) {
 // TestSplitNativeEligibilityGates pins the conditions that keep a tile on the
 // relay pipeline: headless playback, a non-live UI, a FusionSync pair, a slot
 // that already fell back, and any channel whose HTTP identity the native
-// engines cannot reproduce — a custom proxy, a system-proxy bypass, or
-// origin-scoped credential headers (player.NeedsNativeProxyRelay).
+// engine cannot reproduce. Windows can carry that identity through a
+// native proxy session.
 func TestSplitNativeEligibilityGates(t *testing.T) {
 	a := splitNativeTestApp(t)
 	cfg := a.activeConfig()
 	ch := splitNativeTestChannel("门控频道", 51)
 	eligible := func(candidate model.Channel) bool {
-		return a.splitSlotNativeEligible(&splitSlot{}, cfg, candidate, candidate.URL())
+		opts, err := a.splitSlotStreamOptions(cfg, candidate, candidate.URL())
+		return err == nil && a.splitSlotNativeEligible(&splitSlot{}, candidate, opts, player.NeedsNativeProxyRelay(opts.URL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers))
 	}
 	if !eligible(ch) {
 		t.Fatal("a plain live channel must be eligible for the native engine")
@@ -834,7 +833,7 @@ func TestSplitNativeEligibilityGates(t *testing.T) {
 
 	proxied := ch.Clone()
 	proxied[model.KeySOCKS5Proxy] = "127.0.0.1:1080"
-	if eligible(proxied) {
+	if eligible(proxied) != (runtime.GOOS == "windows") {
 		t.Fatal("a channel with a custom proxy needs the relay's HTTP client")
 	}
 
@@ -846,21 +845,21 @@ func TestSplitNativeEligibilityGates(t *testing.T) {
 
 	// A tile that already left the native engine after an asynchronous failure
 	// stays on the relay: reopening it is how a broken stream would loop.
-	if a.splitSlotNativeEligible(&splitSlot{nativeFallbackToRelay: true}, cfg, ch, ch.URL()) {
+	if a.splitSlotNativeEligible(&splitSlot{nativeFallbackToRelay: true}, ch, player.StreamOptions{URL: ch.URL()}, false) {
 		t.Fatal("a tile that already fell back must not reopen natively")
 	}
 
 	// The default app follows the system proxy; a channel that must bypass it
 	// needs the relay's own HTTP client, which the native engines lack.
 	a.settings.useSystemHTTPProxy = false
-	if eligible(ch) {
+	if eligible(ch) != (runtime.GOOS == "windows") {
 		t.Fatal("a channel that must bypass the system proxy needs the relay")
 	}
 	a.settings.useSystemHTTPProxy = true
 
 	credentialed := ch.Clone()
 	credentialed[model.KeyHTTPHeader] = "Authorization: Bearer secret"
-	if eligible(credentialed) {
+	if eligible(credentialed) != (runtime.GOOS == "windows") {
 		t.Fatal("origin-scoped credential headers require the relay's scoped HTTP client")
 	}
 
@@ -875,7 +874,7 @@ func TestSplitNativeEligibilityGates(t *testing.T) {
 	// when nothing else vetoes it.
 	rtsp := ch.Clone()
 	rtsp[model.KeyURL] = "rtsp://example.test/live"
-	if !a.splitSlotNativeEligible(&splitSlot{}, cfg, rtsp, rtsp.URL()) {
+	if !eligible(rtsp) {
 		t.Fatal("a plain RTSP stream must stay eligible for the native engine")
 	}
 }
@@ -979,8 +978,15 @@ func TestSplitNativeWarmSurfaceReuseOnChannelChange(t *testing.T) {
 	if closed, stopped := splitNativeFakeClosed(surf.fakeNativePlayerSurface); closed || !stopped {
 		t.Fatalf("warm detach = closed:%t stopped:%t, want stopped but not closed", closed, stopped)
 	}
-	if req := splitNativeFakeOpen(surf.fakeNativePlayerSurface); req.URL != second.URL() {
-		t.Fatalf("reopened URL = %q, want %q", req.URL, second.URL())
+	wantURL := second.URL()
+	if runtime.GOOS == "windows" {
+		if slot.relaySess == nil {
+			t.Fatal("missing native proxy on channel change")
+		}
+		wantURL = slot.relaySess.LocalURL
+	}
+	if req := splitNativeFakeOpen(surf.fakeNativePlayerSurface); req.URL != wantURL {
+		t.Fatalf("reopened URL = %q, want %q", req.URL, wantURL)
 	}
 	if got := splitNativeFakeListeners(surf.fakeNativePlayerSurface); got != 1 {
 		t.Fatalf("listeners after the warm reopen = %d, want 1", got)

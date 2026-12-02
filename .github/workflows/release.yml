@@ -12,9 +12,13 @@ on:
         type: string
       bundle_ffmpeg:
         description: >-
-          Bundle ffmpeg/ffprobe into the packages. Requires pinned portable
-          archives for both macOS architectures, Linux, and Windows.
+          Bundle ffmpeg/ffprobe on macOS and Linux using repository archive pins.
+          Windows has a separate option below.
         required: false
+        type: boolean
+        default: false
+      omit_windows_ffmpeg:
+        description: "Omit ffmpeg and ffprobe from the Windows packages"
         type: boolean
         default: false
 
@@ -326,6 +330,8 @@ jobs:
     needs: [prepare, test]
     runs-on: windows-2025
     timeout-minutes: 30
+    env:
+      BUNDLE_FFMPEG: ${{ inputs.omit_windows_ffmpeg && '0' || '1' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -339,6 +345,28 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      - name: Vet and test on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit code $LASTEXITCODE" }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
+        env:
+          CGO_ENABLED: '0'
+          BUNDLE_FFMPEG: '0'
+
+      - name: Fetch pinned Windows player runtime
+        shell: pwsh
+        env:
+          LIBMPV_URL: ${{ vars.WINDOWS_LIBMPV_AMD64_URL || 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z' }}
+          LIBMPV_SHA256: ${{ vars.WINDOWS_LIBMPV_AMD64_SHA256 || '273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452' }}
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "player-$([guid]::NewGuid())"
+          ./scripts/package_windows.ps1 -FetchPlayerRuntimeTo $dest
+          "LIBMPV_DLL=$dest\libmpv-2.dll" >> $env:GITHUB_ENV
+
       - name: Install ffmpeg
         if: env.BUNDLE_FFMPEG == '1'
         shell: pwsh
@@ -346,6 +374,8 @@ jobs:
           FFMPEG_URL: ${{ vars.WINDOWS_FFMPEG_AMD64_URL }}
           FFMPEG_SHA256: ${{ vars.WINDOWS_FFMPEG_AMD64_SHA256 }}
         run: |
+          if (-not $env:FFMPEG_URL) { $env:FFMPEG_URL = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip' }
+          if (-not $env:FFMPEG_SHA256) { $env:FFMPEG_SHA256 = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd' }
           $dest = Join-Path $env:RUNNER_TEMP "ffmpeg-$([guid]::NewGuid())"
           $archive = "$dest.zip"
           try {
@@ -384,17 +414,6 @@ jobs:
           "FFMPEG_BIN=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "FFPROBE_BIN=$ffprobe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Vet and test on Windows
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          go vet ./...
-          if ($LASTEXITCODE -ne 0) { throw "go vet failed with exit code $LASTEXITCODE" }
-          go test -count=1 ./...
-          if ($LASTEXITCODE -ne 0) { throw "go test failed with exit code $LASTEXITCODE" }
-        env:
-          CGO_ENABLED: '0'
-
       - name: Install WiX
         shell: pwsh
         run: |
@@ -414,7 +433,7 @@ jobs:
             $params.FFmpegBin = $env:FFMPEG_BIN
             $params.FFprobeBin = $env:FFPROBE_BIN
           }
-          ./scripts/package_windows.ps1 @params
+          ./scripts/package_windows.ps1 -LibmpvDll $env:LIBMPV_DLL -RequireLibmpv @params
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7

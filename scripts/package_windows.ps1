@@ -18,7 +18,8 @@
     included in both the .msi and the .zip; without it the app falls back to
     its external-player engines, and this script says so. The DLL's PE header
     is checked against -Arch first, because Windows does not emulate another
-    architecture for a DLL that a native process loads.
+    architecture for a DLL that a native process loads. A libmpv build that imports
+    vulkan-1.dll needs the matching loader and VulkanRT-License.txt beside it.
 
     The portable .zip is written before the .msi, so a missing or failing WiX
     toolchain still leaves a complete portable build. By default a missing or
@@ -44,6 +45,17 @@
     Explicit libmpv-2.dll to bundle. Defaults to $env:LIBMPV_DLL, then
     vendor\libmpv-2.dll when that file exists. The DLL must match -Arch: its
     PE Machine field (0x8664 for amd64, 0xAA64 for arm64) is checked.
+
+.PARAMETER RequireLibmpv
+    Fail if no libmpv DLL can be resolved.
+
+.PARAMETER FetchPlayerRuntimeTo
+    Fetch the pinned amd64 player runtime into a new directory, then exit.
+    Supply its HTTPS archive URL and digest in LIBMPV_URL and LIBMPV_SHA256.
+
+.PARAMETER FetchFFmpeg
+    Also extract ffmpeg and ffprobe when fetching the player runtime. Supply
+    the portable essentials ZIP URL and digest in FFMPEG_URL and FFMPEG_SHA256.
 
 .PARAMETER OutputDir
     Output directory (default: dist).
@@ -80,6 +92,12 @@ param(
     [string]$FFprobeBin,
 
     [string]$LibmpvDll,
+
+    [switch]$RequireLibmpv,
+
+    [string]$FetchPlayerRuntimeTo,
+
+    [switch]$FetchFFmpeg,
 
     [string]$OutputDir,
 
@@ -182,7 +200,40 @@ function Get-PeOffset([long]$Rva, [long]$Size, $Sections, [long]$HeadersSize, [l
     throw "Unmapped PE import RVA $Rva"
 }
 
-# Machine and PE signature have already been verified by Get-PeMachine.
+# The regular and delay-load tables use different descriptor layouts. Both
+# terminate with an all-zero descriptor and contain ASCII DLL names by RVA.
+function Read-PeImportDirectory($reader, $sections, $headersSize, $imports, $size, [bool]$delayLoad) {
+    $stream = $reader.BaseStream
+    $stride = if ($delayLoad) { 32 } else { 20 }
+    $nameOffset = if ($delayLoad) { 4 } else { 12 }
+    if ($imports -eq 0 -and $size -eq 0) { return }
+    if ($imports -eq 0 -or $size -lt $stride) { throw 'Invalid PE import directory' }
+    for ($i = 0L; $i + $stride -le $size; $i += $stride) {
+        $stream.Position = Get-PeOffset ($imports + $i) $stride $sections $headersSize $stream.Length
+        $descriptor = $reader.ReadBytes($stride)
+        [long]$nameRva = [BitConverter]::ToUInt32($descriptor, $nameOffset)
+        if ($nameRva -eq 0) {
+            foreach ($b in $descriptor) { if ($b) { throw 'Missing PE import name' } }
+            return
+        }
+        if ($delayLoad -and [BitConverter]::ToUInt32($descriptor, 0) -ne 1) {
+            throw 'Expected RVA-based PE32+ delay imports'
+        }
+        $name = New-Object System.Text.StringBuilder
+        for ($n = 0; $n -le 255; $n++) {
+            $stream.Position = Get-PeOffset ($nameRva + $n) 1 $sections $headersSize $stream.Length
+            $b = $reader.ReadByte()
+            if ($b -eq 0) { break }
+            if ($b -lt 32 -or $b -gt 126) { throw 'Invalid PE import name' }
+            [void]$name.Append([char]$b)
+        }
+        if ($n -eq 0 -or $n -gt 255) { throw 'Invalid PE import name length' }
+        $name.ToString()
+    }
+    throw 'Unterminated PE import directory'
+}
+
+# Read the normal and delay-load PE import directories.
 function Get-PeImportNames([string]$FilePath) {
     $stream = [System.IO.File]::OpenRead($FilePath)
     try {
@@ -202,13 +253,8 @@ function Get-PeImportNames([string]$FilePath) {
         $stream.Position = $optional + 60
         $headersSize = $reader.ReadUInt32()
         $stream.Position = $optional + 108
-        if ($reader.ReadUInt32() -lt 2) { return }
-        if ($optionalSize -lt 128) { throw 'Truncated PE data directories' }
-        $stream.Position = $optional + 120
-        [long]$imports = $reader.ReadUInt32()
-        [long]$size = $reader.ReadUInt32()
-        if ($imports -eq 0 -and $size -eq 0) { return }
-        if ($imports -eq 0 -or $size -lt 20) { throw 'Invalid PE import directory' }
+        $directoryCount = $reader.ReadUInt32()
+        if ($optionalSize -lt 112 + 8L * $directoryCount) { throw 'Truncated PE data directories' }
         $sections = @(for ($i = 0; $i -lt $sectionCount; $i++) {
             $stream.Position = $optional + $optionalSize + 40 * $i + 12
             [pscustomobject]@{
@@ -217,29 +263,13 @@ function Get-PeImportNames([string]$FilePath) {
                 RawOffset = [long]$reader.ReadUInt32()
             }
         })
-        for ($i = 0L; $i + 20 -le $size; $i += 20) {
-            $stream.Position = Get-PeOffset ($imports + $i) 20 $sections $headersSize $stream.Length
-            $lookup = $reader.ReadUInt32()
-            $stamp = $reader.ReadUInt32()
-            $chain = $reader.ReadUInt32()
-            [long]$nameRva = $reader.ReadUInt32()
-            $thunks = $reader.ReadUInt32()
-            if ($nameRva -eq 0) {
-                if ($lookup -or $stamp -or $chain -or $thunks) { throw 'Missing PE import name' }
-                return
-            }
-            $name = New-Object System.Text.StringBuilder
-            for ($n = 0; $n -le 255; $n++) {
-                $stream.Position = Get-PeOffset ($nameRva + $n) 1 $sections $headersSize $stream.Length
-                $b = $reader.ReadByte()
-                if ($b -eq 0) { break }
-                if ($b -lt 32 -or $b -gt 126) { throw 'Invalid PE import name' }
-                [void]$name.Append([char]$b)
-            }
-            if ($n -eq 0 -or $n -gt 255) { throw 'Invalid PE import name length' }
-            $name.ToString()
+        foreach ($index in 1, 13) {
+            if ($index -ge $directoryCount) { continue }
+            $stream.Position = $optional + 112 + 8 * $index
+            [long]$imports = $reader.ReadUInt32()
+            [long]$size = $reader.ReadUInt32()
+            Read-PeImportDirectory $reader $sections $headersSize $imports $size ($index -eq 13)
         }
-        throw 'Unterminated PE import directory'
     } catch {
         throw "Cannot inspect imports of ${FilePath}: $_"
     } finally {
@@ -247,7 +277,7 @@ function Get-PeImportNames([string]$FilePath) {
     }
 }
 
-function Assert-StaticFFmpegHelper([string]$FilePath) {
+function Assert-SelfContainedPeBinary([string]$FilePath, [string[]]$BundledImports = @()) {
     $systemDlls = @(
         'kernel32', 'user32', 'gdi32', 'advapi32', 'ws2_32', 'wsock32', 'bcrypt', 'bcryptprimitives',
         'crypt32', 'cryptbase', 'cryptui', 'ole32', 'oleaut32', 'shell32', 'shlwapi', 'shfolder',
@@ -258,14 +288,57 @@ function Assert-StaticFFmpegHelper([string]$FilePath) {
         'imm32', 'dwmapi', 'uxtheme', 'powrprof', 'propsys', 'winhttp', 'wininet', 'normaliz',
         'wldap32', 'dnsapi', 'kernelbase', 'avrt', 'd3d9', 'd3d12', 'd2d1', 'dwrite',
         'mf', 'mfreadwrite', 'oleacc', 'shcore', 'combase', 'dsound', 'ksuser', 'evr',
-        'gdiplus', 'msimg32', 'usp10', 'windowscodecs', 'quartz', 'hid'
+        'gdiplus', 'msimg32', 'usp10', 'windowscodecs', 'quartz', 'hid', 'd3dcompiler_47', 'mmdevapi',
+        'wintrust', 'mswsock', 'wtsapi32', 'urlmon', 'credui', 'xinput1_4', 'dinput8'
     ) | ForEach-Object { "$_.dll" }
     $systemDlls += 'winspool.drv'
     foreach ($dll in (Get-PeImportNames $FilePath)) {
-        if ($systemDlls -notcontains $dll -and $dll -notmatch '^(api|ext)-ms-win-[a-z0-9-]+\.dll$') {
+        if ($BundledImports -notcontains $dll -and $systemDlls -notcontains $dll -and $dll -notmatch '^(api|ext)-ms-win-[a-z0-9-]+\.dll$') {
             throw "$FilePath imports non-system DLL $dll. Supply a self-contained static build."
         }
     }
+}
+
+# Extract only the requested regular files, after authenticating the entire archive.
+function Get-PinnedArchiveFiles([uri]$Url, [string]$Digest, [string]$Directory, [string[]]$Members) {
+    if ($Url.Scheme -ne 'https' -or $Digest -notmatch '\A[0-9a-fA-F]{64}\z') {
+        throw 'A pinned archive requires an HTTPS URL and a SHA-256 digest.'
+    }
+    $archive = Join-Path $Directory 'download.tmp'
+    try {
+        curl.exe --proto '=https' --proto-redir '=https' --globoff -fsSL -o $archive -- $Url.AbsoluteUri
+        if ($LASTEXITCODE -ne 0) { throw "Download failed: $Url" }
+        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $Digest) {
+            throw "SHA-256 verification failed: $Url"
+        }
+        & 7z.exe e '-y' "-o$Directory" $archive @Members
+        if ($LASTEXITCODE -ne 0) { throw "Extraction failed: $Url" }
+        foreach ($member in $Members) {
+            $file = Get-Item -LiteralPath (Join-Path $Directory ([IO.Path]::GetFileName($member)))
+            if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Expected a regular file for $member"
+            }
+        }
+    } finally {
+        [IO.File]::Delete($archive)
+    }
+}
+
+if ($FetchPlayerRuntimeTo) {
+    if ($Arch -ne 'amd64') { throw 'The pinned player runtime is built for amd64.' }
+    $dest = (New-Item -ItemType Directory -Path $FetchPlayerRuntimeTo).FullName
+    Get-PinnedArchiveFiles $env:LIBMPV_URL $env:LIBMPV_SHA256 $dest @('libmpv-2.dll')
+    if ((Get-PeImportNames (Join-Path $dest 'libmpv-2.dll')) -contains 'vulkan-1.dll') {
+        $runtime = 'VulkanRT-X64-1.4.363.0-Components'
+        Get-PinnedArchiveFiles "https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/$runtime.zip" `
+            'a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a' $dest `
+            @("$runtime/x64/vulkan-1.dll", "$runtime/VulkanRT-License.txt")
+    }
+    if ($FetchFFmpeg) {
+        Get-PinnedArchiveFiles $env:FFMPEG_URL $env:FFMPEG_SHA256 $dest @(
+            'ffmpeg-*-essentials_build/bin/ffmpeg.exe', 'ffmpeg-*-essentials_build/bin/ffprobe.exe')
+    }
+    return
 }
 
 # --- Manifest -------------------------------------------------------------
@@ -276,7 +349,7 @@ if (-not (Test-Path -LiteralPath $manifestPath)) {
 }
 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
-if (-not $Version) {
+if (-not $Version -and $manifest.PSObject.Properties['version']) {
     $Version = [string]$manifest.version
 }
 if (-not $Version) {
@@ -287,23 +360,26 @@ if (-not $Version) {
 # no bundle metadata, so without the -X flags below it knows no URL scheme and
 # no file extension, and deep links and "open with" stop working. They are read
 # from mygo.json so this build agrees with `mygo build`.
-$DisplayName = if ($manifest.name) { [string]$manifest.name } else { '饼干TV' }
-$BundleId = if ($manifest.identifier) { [string]$manifest.identifier } else { 'com.example.binggantv' }
+$DisplayName = if ($manifest.PSObject.Properties['name'] -and $manifest.name) { [string]$manifest.name } else { '饼干TV' }
+$BundleId = if ($manifest.PSObject.Properties['identifier'] -and $manifest.identifier) { [string]$manifest.identifier } else { 'com.example.binggantv' }
 $manifestUrlSchemes = @()
 if ($manifest.PSObject.Properties['urlSchemes'] -and $manifest.urlSchemes) {
     $manifestUrlSchemes = @($manifest.urlSchemes)
 }
 $UrlSchemes = $manifestUrlSchemes -join ','
 $extensionNames = [ordered]@{}
-foreach ($association in @($manifest.fileAssociations)) {
-    if ($association -and $association.ext) {
+$associations = if ($manifest.PSObject.Properties['fileAssociations']) { $manifest.fileAssociations }
+foreach ($association in $associations) {
+    if ($association -and $association.PSObject.Properties['ext'] -and $association.ext) {
         foreach ($rawExt in @($association.ext)) {
             $normExt = ([string]$rawExt).Trim().TrimStart('.').ToLowerInvariant()
             if ($normExt -notmatch '\A[a-z0-9]+\z') {
                 throw "Invalid file extension in mygo.json: $rawExt"
             }
             if (-not $extensionNames.Contains($normExt)) {
-                $extensionNames[$normExt] = [string]$association.name
+                $extensionNames[$normExt] = if ($association.PSObject.Properties['name'] -and $association.name) {
+                    [string]$association.name
+                } else { "$normExt file" }
             }
         }
     }
@@ -317,7 +393,7 @@ $BuildTags = 'mygo_nodownload,mygo_noinspector'
 
 # cmd/go recognizes quotes at the start of an entire linker argument.
 function ConvertTo-GoLinkerArgument([string]$Argument) {
-    if ($Argument -notmatch '[ \t\r\n]') { return $Argument }
+    if ($Argument -notmatch '[ \t\r\n''"]') { return $Argument }
     if (-not $Argument.Contains("'")) { return "'$Argument'" }
     if (-not $Argument.Contains('"')) { return '"' + $Argument + '"' }
     throw "Cannot quote MyGo linker argument: $Argument"
@@ -457,11 +533,16 @@ if ($LibmpvDll) {
         throw "libmpv DLL does not exist: $LibmpvDll"
     }
 }
+if ($RequireLibmpv -and -not $LibmpvDll) {
+    throw '-RequireLibmpv requires libmpv-2.dll. Pass -LibmpvDll or set LIBMPV_DLL.'
+}
 $hasLibmpv = [bool]$LibmpvDll
 
 # Ship native binaries for the selected target, including helpers discovered
 # via PATH or beside an explicit binary. Validate before dry-run or staging.
 $expectedMachine = if ($Arch -eq 'amd64') { 0x8664 } else { 0xAA64 }
+$vulkanDll = $null
+$vulkanLicense = $null
 foreach ($binary in @($FFmpegBin, $FFprobeBin, $LibmpvDll)) {
     if (-not $binary) { continue }
     $machine = Get-PeMachine $binary
@@ -471,10 +552,19 @@ foreach ($binary in @($FFmpegBin, $FFprobeBin, $LibmpvDll)) {
     if ($machine -ne $expectedMachine) {
         throw ("Bundled binary is built for another architecture (Machine 0x{0:X4}, expected 0x{1:X4} for windows/{2}): {3}" -f $machine, $expectedMachine, $Arch, $binary)
     }
-}
-
-foreach ($helper in @($FFmpegBin, $FFprobeBin)) {
-    if ($helper) { Assert-StaticFFmpegHelper $helper }
+    if ($binary -eq $LibmpvDll -and (Get-PeImportNames $binary) -contains 'vulkan-1.dll') {
+        $playerDir = [IO.Path]::GetDirectoryName($LibmpvDll)
+        $vulkanDll = Join-Path $playerDir 'vulkan-1.dll'
+        $vulkanLicense = Join-Path $playerDir 'VulkanRT-License.txt'
+        if (-not [IO.File]::Exists($vulkanDll) -or (Get-PeMachine $vulkanDll) -ne $expectedMachine) {
+            throw "libmpv requires a matching windows/$Arch vulkan-1.dll alongside $LibmpvDll"
+        }
+        if (-not [IO.File]::Exists($vulkanLicense)) { throw "Missing Vulkan runtime notice: $vulkanLicense" }
+        Assert-SelfContainedPeBinary $vulkanDll
+        Assert-SelfContainedPeBinary $LibmpvDll @('vulkan-1.dll')
+    } else {
+        Assert-SelfContainedPeBinary $binary
+    }
 }
 
 Write-Step "$AppName $Version - windows/$Arch"
@@ -497,6 +587,7 @@ if ($DryRun) {
     $stageExtras = @()
     if ($hasFFmpeg -or $hasFFprobe) { $stageExtras += 'bin\' }
     if ($hasLibmpv) { $stageExtras += 'libmpv-2.dll' }
+    if ($vulkanDll) { $stageExtras += 'vulkan-1.dll', 'VulkanRT-License.txt' }
     $stageSuffix = if ($stageExtras.Count -gt 0) { ', ' + ($stageExtras -join ', ') } else { '' }
     Write-Host "[dry-run] stage: $StageDir (binggantv.exe$stageSuffix)"
     if ($hasLibmpv) {
@@ -511,7 +602,7 @@ if ($DryRun) {
         return
     }
     Write-Host "[dry-run] write WiX v4 manifest: $WxsPath"
-    Write-Host "[dry-run] wix build -arch $WixArch -bindpath payload=$StageDir -pdbtype none -o $MsiPath $WxsPath  (skipped when wix is not installed; a failure only warns unless -RequireMsi)"
+    Write-Host "[dry-run] wix build -arch $WixArch -bindpath payload=$StageDir -bindpath icons=$BuildDir -pdbtype none -o $MsiPath $WxsPath  (skipped when wix is not installed; a failure only warns unless -RequireMsi)"
     Write-Host "[dry-run] write SHA256 checksums next to the .zip (and .msi when built)"
     return
 }
@@ -546,16 +637,23 @@ $previousEnv = @{
 }
 $resourcePath = Join-Path $Root "rsrc_windows_$Arch.syso"
 $resourceTemp = Join-Path $BuildDir "rsrc-$([guid]::NewGuid()).tmp"
+$mygoResource = Join-Path $Root "mygo_windows_$Arch.syso"
+$icoPath = Join-Path $BuildDir 'binggantv.ico'
 $linkedResource = $false
+# Keep another packager from mistaking an object still in use for a stale one.
+$resourceLock = [IO.File]::Open((Join-Path $BuildDir 'resources.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
 try {
+    if (Test-Path -LiteralPath $mygoResource) {
+        throw "Conflicting MyGo resource object: $mygoResource. Remove it before packaging."
+    }
     $env:CGO_ENABLED = '0'
     Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
     $generator = Join-Path $PSScriptRoot 'gen_winres_syso.go'
     $icon = Join-Path $Root 'resources/icon.png'
-    $generatorArgs = @($generator, $resourceTemp, $Arch, $Version, $DisplayName, $BundleId, $icon) |
+    $generatorArgs = @($generator, '-ico', $icoPath, $resourceTemp, $Arch, $Version, $DisplayName, $BundleId, $icon) |
         ForEach-Object { ConvertTo-WindowsCommandLineArgument $_ }
     Invoke-GoWithArguments ('run ' + ($generatorArgs -join ' '))
-    # Move without replacing an existing object from another build.
+    [System.IO.File]::Delete($resourcePath) # May remain after an interrupted build.
     [System.IO.File]::Move($resourceTemp, $resourcePath)
     $linkedResource = $true
 
@@ -573,6 +671,7 @@ try {
     }
     if ($linkedResource) { [System.IO.File]::Delete($resourcePath) }
     [System.IO.File]::Delete($resourceTemp)
+    $resourceLock.Dispose()
 }
 
 if (-not (Test-Path -LiteralPath $ExePath)) {
@@ -600,6 +699,11 @@ if ($hasFFmpeg -or $hasFFprobe) {
 if ($hasLibmpv) {
     [System.IO.File]::Copy($LibmpvDll, (Join-Path $StageDir 'libmpv-2.dll'), $true)
     Write-Step "Bundled libmpv: $LibmpvDll -> $StageDir\libmpv-2.dll"
+}
+
+if ($vulkanDll) {
+    [IO.File]::Copy($vulkanDll, (Join-Path $StageDir 'vulkan-1.dll'), $true)
+    [IO.File]::Copy($vulkanLicense, (Join-Path $StageDir 'VulkanRT-License.txt'), $true)
 }
 
 # --- Zip ------------------------------------------------------------------
@@ -695,6 +799,17 @@ if ($hasLibmpv) {
 "@
 }
 
+if ($hasLibmpv -and $vulkanDll) {
+    $libmpvComponent += @'
+      <Component Id="VulkanLoaderComponent" Guid="{841C587B-336C-450D-AFDD-41C0B9C37E66}">
+        <File Id="VulkanLoader" Source="!(bindpath.payload)\vulkan-1.dll" />
+        <File Id="VulkanLicense" Source="!(bindpath.payload)\VulkanRT-License.txt" />
+        <RegistryValue Root="HKCU" Key="Software\binggantv" Name="VulkanLoader"
+                       Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+'@
+}
+
 # ICE64 requires uninstall entries for the directories authored under the
 # user profile. RemoveFolder only removes empty directories, including the
 # Programs directory if it is no longer in use. BinFolder only exists when
@@ -780,6 +895,8 @@ $wxs = @'
     <SummaryInformation Codepage="936" Description="__DISPLAY_NAME__ IPTV player" Manufacturer="binggantv" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of __DISPLAY_NAME__ is already installed."
                   AllowSameVersionUpgrades="yes" />
+    <Icon Id="AppIcon" SourceFile="!(bindpath.icons)\binggantv.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <StandardDirectory Id="LocalAppDataFolder">
@@ -868,7 +985,7 @@ $wixCommand = Get-Command wix -ErrorAction SilentlyContinue
 if ($wixCommand) {
     Write-Step "Building MSI: $MsiPath"
     try {
-        Invoke-CommandStep 'wix' @('build', '-arch', $WixArch, '-bindpath', "payload=$StageDir", '-pdbtype', 'none', '-o', $MsiPath, $WxsPath)
+        Invoke-CommandStep 'wix' @('build', '-arch', $WixArch, '-bindpath', "payload=$StageDir", '-bindpath', "icons=$BuildDir", '-pdbtype', 'none', '-o', $MsiPath, $WxsPath)
     } catch {
         # WiX needs its extensions, a Windows SDK and a working .NET. A
         # portable-only run treats that as a warning, since the .zip is

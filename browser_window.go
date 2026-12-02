@@ -223,6 +223,8 @@ type browserWindowState struct {
 // browserStates keys per-window browser state by app, so this file needs no field on app.
 var browserStates sync.Map // map[*app]*browserWindowState
 
+var browserSurfaceFocus = focusBrowserNativeSurface
+
 func newBrowserTab() *browserTab {
 	return &browserTab{
 		id:         store.NewID("btab"),
@@ -1472,6 +1474,7 @@ func (a *app) browserStepTab(st *browserWindowState, delta int) {
 
 func (a *app) browserNewTabFocusAddress(st *browserWindowState) {
 	if tab := a.browserNewTab(st); tab != nil {
+		browserSurfaceFocus(st.hostWindow())
 		st.addressFocus = tab.id
 	}
 }
@@ -1890,12 +1893,19 @@ func (tab *browserTab) stopHistoryTimerLocked() {
 }
 
 func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64) {
+	// LoadURL bypasses OnWillNavigate. On Windows IsLoading becomes true in
+	// NavigationStarting, after the WebView2 controller exists.
+	loading := browserPageIsLoading(wv)
 	st.mu.Lock()
 	if !st.viewCurrentLocked(tab, wv, viewGen) || tab.initTimer == nil {
 		st.mu.Unlock()
 		return
 	}
 	tab.stopWebViewInitTimerLocked()
+	if loading {
+		st.mu.Unlock()
+		return
+	}
 	tab.webView = nil
 	// The WebView that carried this bridge is gone, so its capability secret must go with it:
 	// a later view builds a fresh one (BUG-117).
@@ -1977,6 +1987,23 @@ func markBrowserLoadingLocked(tab *browserTab) {
 	tab.attachErr = ""
 }
 
+// browserWillNavigate records controller readiness even when policy blocks the URL.
+func (st *browserWindowState) browserWillNavigate(tab *browserTab, wv *mygo.WebView, gen uint64, e *mygo.NavigateEvent) bool {
+	allowed := shouldAllowBrowserNavigation(e.URL)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.viewCurrentLocked(tab, wv, gen) {
+		tab.stopWebViewInitTimerLocked()
+		if allowed {
+			beginBrowserUserNavigationLocked(tab)
+			if e.UserInitiated {
+				tab.resetCrashBudgetLocked()
+			}
+		}
+	}
+	return allowed
+}
+
 // bindBrowserWebView wires page events back into the tab. Navigation and title updates come from
 // the page; a render-process crash auto-reloads the page (APTV Ch. 9.4.3). Every handler captures
 // the view, its generation and the navigation epoch when the event fires, so an event queued by
@@ -2000,17 +2027,7 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 		if e == nil {
 			return
 		}
-		if shouldAllowBrowserNavigation(e.URL) {
-			// The live page starts a navigation of its own (a link click): it ends a stop
-			// and opens a new epoch, so the page it opens accepts only its own callbacks.
-			st.mu.Lock()
-			if st.viewCurrentLocked(tab, wv, viewGen) {
-				beginBrowserUserNavigationLocked(tab)
-				if e.UserInitiated {
-					tab.resetCrashBudgetLocked()
-				}
-			}
-			st.mu.Unlock()
+		if st.browserWillNavigate(tab, wv, viewGen, e) {
 			return
 		}
 		// The page is untrusted: only plain web pages may take the main frame. Without this
@@ -2592,7 +2609,9 @@ func (a *app) browserOpenFind(st *browserWindowState) {
 	restore := !st.findOpen && strings.TrimSpace(st.findQuery) != ""
 	st.findOpen = true
 	st.findFocusPending = true
+	bw := st.hostWin
 	st.mu.Unlock()
+	browserSurfaceFocus(bw)
 	if restore {
 		a.browserRunFind(st, mygo.FindOptions{})
 	}
@@ -3451,6 +3470,7 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		}
 	})
 	focusAddress := func() {
+		browserSurfaceFocus(st.hostWindow())
 		if tab := st.activeTab(); tab != nil {
 			st.addressFocus = tab.id
 		}

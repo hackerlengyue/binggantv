@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1758,38 +1759,25 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 // platform's in-process native engine. Headless playback (disableVideoOpen) and
 // windows with no live UI keep the relay path; a FusionSync pair needs the
 // relay's audio/video fusion; a slot that already fell back after a native
-// failure must never reopen natively; and any channel whose HTTP identity the
-// native engines cannot reproduce keeps the relay pipeline, which owns that
-// HTTP client: a custom proxy, a system-proxy bypass, or origin-scoped
-// credential headers (see player.NeedsNativeProxyRelay). The relay path is the
-// behavior every one of those channels had before the native engine existed.
-func (a *app) splitSlotNativeEligible(slot *splitSlot, cfg *model.Config, ch model.Channel, rawURL string) bool {
+// failure must never reopen natively. Windows can open HTTP(S) on libmpv
+// through a slot-owned native proxy session.
+func (a *app) splitSlotNativeEligible(slot *splitSlot, ch model.Channel, opts player.StreamOptions, needsProxy bool) bool {
 	if a.disableVideoOpen || !a.isLiveUI() {
 		return false
 	}
 	if slot != nil && (slot.nativeFallbackToRelay || a.splitEngineDecision(slot.triedAltEngine).RelayFallback) {
 		return false
 	}
-	if isSplitFusionChannel(ch) || streamOptionsRequireRelay(player.StreamOptions{
-		URL:               rawURL,
-		RTSPRedirect:      a.settings.rtspRedirect,
-		OptimizeMulticast: a.settings.optimizeMulticast,
-	}) {
+	if isSplitFusionChannel(ch) || streamOptionsRequireRelay(opts) {
 		return false
 	}
-	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
-	if proxyErr != nil || proxyURL != "" {
-		return false
+	if needsProxy {
+		return runtime.GOOS == "windows" && a.relaySrv != nil
 	}
-	disableSystemProxy := a.disableSystemProxyForChannel(cfg, ch)
-	if disableSystemProxy {
-		return false
+	if runtime.GOOS == "windows" && player.IsLoopbackHTTPURL(opts.URL) {
+		return true
 	}
-	_, _, headers := a.resolveChannelHeaders(cfg, ch)
-	if player.NeedsNativeProxyRelay(rawURL, proxyURL, disableSystemProxy, headers) {
-		return false
-	}
-	return true
+	return opts.ProxyURL == "" && !opts.DisableSystemProxy
 }
 
 // tryStartSplitNativeSlot handles terminal origin refusals and attempts playback
@@ -1805,11 +1793,42 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		a.refuseSplitLocalOrigin(s, idx)
 		return true
 	}
-	if !a.splitSlotNativeEligible(slot, cfg, ch, rawURL) {
+	needsProxy := player.NeedsNativeProxyRelay(rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers)
+	if !a.splitSlotNativeEligible(slot, ch, opts, needsProxy) {
 		// The warm surface cannot play this relay-backed channel: close it so the
 		// relay's picture is what the tile renders.
 		a.releaseSplitSlotNativeSurface(slot)
 		return false
+	}
+	return a.openSplitNativeSlot(s, idx, rawURL, opts, needsProxy)
+}
+
+func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, needsProxy bool) bool {
+	slot := &s.slots[idx]
+	nativeURL, ua, ref, hdrs := rawURL, opts.UserAgent, opts.Referer, opts.Headers
+	var sess *player.Session
+	if needsProxy {
+		// The engine selects variants and applies these filters itself. With
+		// preselection off, session creation performs no upstream I/O on the UI thread.
+		proxyOpts := opts
+		proxyOpts.HLSPreselect = false
+		proxyOpts.AudioDelayMs = 0
+		proxyOpts.AutoDeinterlace = false
+		proxyOpts.DeinterlaceDoubleRate = false
+		proxyOpts.ForceAVSync = false
+		proxyOpts.ForceTransmux = false
+		var err error
+		sess, err = a.relaySrv.StartNativeProxySession(a.baseContext(), proxyOpts)
+		if err != nil {
+			return false
+		}
+		// Transfer ownership to the slot only after its surface opens.
+		defer func() {
+			if slot.relaySess != sess {
+				splitStopSessionFn(sess)
+			}
+		}()
+		nativeURL, ua, ref, hdrs = sess.LocalURL, "", "", nil
 	}
 	surf := slot.nativeSurf
 	if surf == nil {
@@ -1825,7 +1844,6 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		}
 		surf = created
 	}
-	ua, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
 	muted := a.slotMuted(idx)
 	if slot.claimAudioOnStart {
 		mainAudible := !a.player.muted && a.player.playing && a.activePlayerAttached()
@@ -1837,7 +1855,7 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 	// rate/volume clamps, and engine token (libmpv surfaces always plan mpv)
 	// cannot drift from the main player's.
 	req := player.PlanNativeOpenRequest(player.NativeOpenConfig{
-		PlayURL:               rawURL,
+		PlayURL:               nativeURL,
 		DefaultPlayer:         a.settings.defaultPlayer,
 		BackendKind:           surf.BackendKind(),
 		UserAgent:             ua,
@@ -1871,6 +1889,7 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		return false
 	}
 	slot.nativeSurf = surf
+	slot.relaySess = sess
 	slot.aspectIdx = req.AspectMode
 	slot.loading = false
 	slot.errMsg = ""
@@ -1886,7 +1905,11 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		slot.nativeUnsub = nil
 	}
 	if !opts.IsFinite && !(*slot.channel).IsMediaVOD() && a.hasDispatcher() && nativeHLSProbeCandidate(rawURL) {
-		slot.nativeHLSProbe = &nativeHLSProbe{client: opts.HTTPClient, url: rawURL, ua: ua, headers: hdrs, preferredDPI: opts.PreferredDPI}
+		client := opts.HTTPClient
+		if sess != nil {
+			client = http.DefaultClient
+		}
+		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: nativeURL, ua: ua, headers: hdrs, preferredDPI: opts.PreferredDPI}
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
 	a.syncDesktopDisplayAwake()

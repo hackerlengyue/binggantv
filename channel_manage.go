@@ -46,6 +46,7 @@ import (
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
+	"binggantv/internal/store/fileops"
 )
 
 // resolveUA evaluates User-Agent random expressions once per session (returning plain UAs verbatim).
@@ -2519,22 +2520,37 @@ func prepareCustomLogo(path, name string) (staged, dest string, cleanup func(), 
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return
 	}
-	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".import-")
+	tmp, err := os.MkdirTemp(dir, ".import-")
 	if err != nil {
 		return
 	}
-	cleanup = func() { _ = os.RemoveAll(tmp) }
-	staged, err = preview.ImportChannelLogo(name, path, tmp)
+	defer os.RemoveAll(tmp)
+	encoded, err := preview.ImportChannelLogo(name, path, tmp)
+	if err != nil {
+		return
+	}
+	// The importer chooses the canonical PNG name. Reserve a unique, unindexed
+	// filename beside the destination until the form accepts this import.
+	f, err := os.CreateTemp(dir, ".logo-stage-*")
+	if err != nil {
+		return
+	}
+	staged = f.Name()
+	cleanup = func() { _ = os.Remove(staged) }
+	if err = f.Close(); err == nil {
+		err = fileops.Retry(func() error { return os.Rename(encoded, staged) })
+	}
 	if err != nil {
 		cleanup()
 		return
 	}
-	dest = filepath.Join(dir, filepath.Base(staged))
+	dest = filepath.Join(dir, filepath.Base(encoded))
 	return
 }
 
 func (a *app) publishCustomLogo(staged, dest string) error {
-	if err := os.Rename(staged, dest); err != nil {
+	if err := fileops.Replace(staged, dest); err != nil {
+		_ = os.Remove(staged)
 		return err
 	}
 	// The logo index and the per-name bitmap cache were built before the new file existed;

@@ -75,6 +75,7 @@ func baseOptions() []option {
 		{Name: "demuxer-max-back-bytes", Value: "16MiB"},
 		{Name: "network-timeout", Value: "10"},
 		{Name: "tls-verify", Value: "yes"},
+		{Name: "http-proxy", Value: ""},
 		{Name: "sub-auto", Value: "no"},
 		// Start with mpv's own caption renderer off: the Go overlay draws
 		// sidecar and AI-translated captions, and burning a second copy into

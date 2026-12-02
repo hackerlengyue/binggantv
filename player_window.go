@@ -8763,7 +8763,12 @@ func (ex *playerExtraState) observeRelayLivePosition(now time.Time, reqID uint64
 	return false
 }
 
-func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
+type playerViewWindow struct {
+	setPinned      func(bool)
+	menuHandlesF11 bool
+}
+
+func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 	_ = applyAPTVTheme(c, true, "")
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
@@ -8932,7 +8937,10 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 		a.togglePlayerFullScreen()
 	}
 	onPlayerShortcut(0, ui.KeyF, toggleFullScreenShortcut)
-	onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
+	// A standalone player view has no native View menu to own F11.
+	if window == nil || !window.menuHandlesF11 {
+		onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
+	}
 	plusHandler := func() {
 		if c.ShortcutRepeated() {
 			return
@@ -9088,8 +9096,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 			return
 		}
 		a.player.pinned = !a.player.pinned
-		if onPinChange != nil {
-			onPinChange(a.player.pinned)
+		if window != nil && window.setPinned != nil {
+			window.setPinned(a.player.pinned)
 		}
 	})
 	onPlayerShortcut(0, ui.KeyR, func() {
@@ -10496,8 +10504,8 @@ func (a *app) playerView(c *ui.Context, onPinChange func(bool)) {
 							if aptvTopBarIcon(c.Key("pw-pin"), pinSvg, tr("窗口置顶"), a.player.pinned) {
 								focusPlayer()
 								a.player.pinned = !a.player.pinned
-								if onPinChange != nil {
-									onPinChange(a.player.pinned)
+								if window != nil && window.setPinned != nil {
+									window.setPinned(a.player.pinned)
 								}
 							}
 						}).Label(tr("播放器窗口操作")).Shrink(0)

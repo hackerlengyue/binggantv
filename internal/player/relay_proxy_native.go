@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"runtime"
 	"strings"
 
 	"binggantv/internal/parser/m3u"
@@ -103,7 +105,8 @@ func nativeProxyInputLabel(raw string) string {
 // NeedsNativeProxyRelay reports whether a native player must load rawURL
 // through RelayServer.StartNativeProxySession instead of opening it directly.
 //
-// Direct native playback is preferred: the backend opens the upstream itself
+// Windows uses the Go HTTP client for OS trust and system proxy resolution.
+// On other platforms direct native playback is preferred: the backend opens the upstream itself
 // with the configured User-Agent/Referer/Headers and no local hop. The proxy is
 // required only when rawURL is HTTP(S) and at least one of the following holds:
 //
@@ -123,14 +126,46 @@ func nativeProxyInputLabel(raw string) string {
 // return false because the HTTP proxy cannot carry them; those callers keep the
 // FFmpeg path.
 func NeedsNativeProxyRelay(rawURL, proxyURL string, disableSystemProxy bool, headers map[string]string) bool {
+	return needsNativeProxyRelayForOS(runtime.GOOS, rawURL, proxyURL, disableSystemProxy, headers)
+}
+
+// IsLoopbackHTTPURL recognizes literal loopback addresses and localhost without DNS.
+func IsLoopbackHTTPURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	return err == nil && isLoopbackHTTP(u)
+}
+
+func isLoopbackHTTP(u *url.URL) bool {
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := strings.TrimSuffix(u.Hostname(), ".")
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+// Both HTTP proxy sessions and transmuxed HLS sessions publish plain HTTP
+// endpoints on the relay's local listener.
+func isLoopbackRelayOutput(u *url.URL) bool {
+	return u != nil && u.Scheme == "http" && u.Port() != "" && isLoopbackHTTP(u) &&
+		(strings.HasPrefix(u.Path, "/proxy/") || strings.HasPrefix(u.Path, "/hls/"))
+}
+
+func needsNativeProxyRelayForOS(goos, rawURL, proxyURL string, disableSystemProxy bool, headers map[string]string) bool {
 	rawURL = strings.TrimSpace(rawURL)
 	if !isHTTPRelayInput(rawURL) {
 		return false
 	}
-	if strings.TrimSpace(proxyURL) != "" || disableSystemProxy {
+	u, _ := url.Parse(rawURL)
+	if goos == "windows" {
+		if !isLoopbackRelayOutput(u) {
+			return true
+		}
+		// The local hop already applied proxy policy. Still scope credentials
+		// for a local provider using a relay-shaped path.
+	} else if strings.TrimSpace(proxyURL) != "" || disableSystemProxy {
 		return true
 	}
-	if u, _ := url.Parse(rawURL); u != nil && u.User != nil {
+	if u != nil && u.User != nil {
 		return true
 	}
 	for name, value := range headers {

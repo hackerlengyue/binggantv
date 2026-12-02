@@ -390,7 +390,7 @@ printf '%s' "$APP_DISPLAY_NAME"
 	}
 }
 
-func wave15PEResources(t *testing.T, executable string) map[uint32][]byte {
+func wave15PEResources(t *testing.T, executable string) map[uint32]map[uint32][]byte {
 	t.Helper()
 	file, err := pe.Open(executable)
 	if err != nil {
@@ -414,24 +414,25 @@ func wave15PEResources(t *testing.T, executable string) map[uint32][]byte {
 		return binary.LittleEndian.Uint32(data[offset:])
 	}
 	const directory = 1 << 31
-	children := make(map[uint32][]byte)
+	children := make(map[uint32]map[uint32][]byte)
 	for i := range uint32(u16(14)) {
 		typ := u32(16 + 8*i)
 		idDir := u32(20+8*i) &^ directory
-		if u16(idDir+14) != 1 || u32(idDir+16) != 1 {
-			t.Fatalf("unexpected resource IDs for type %d", typ)
+		children[typ] = make(map[uint32][]byte)
+		for j := range uint32(u16(idDir + 14)) {
+			id := u32(idDir + 16 + 8*j)
+			langDir := u32(idDir+20+8*j) &^ directory
+			if u16(langDir+14) != 1 {
+				t.Fatalf("missing language for resource type %d", typ)
+			}
+			entry := u32(langDir + 20)
+			addr, size := u32(entry), u32(entry+4)
+			if addr < section.VirtualAddress || addr-section.VirtualAddress+size > uint32(len(data)) {
+				t.Fatalf("resource %d points outside .rsrc, RVA %#x size %#x", typ, addr, size)
+			}
+			offset := addr - section.VirtualAddress
+			children[typ][id] = data[offset : offset+size]
 		}
-		langDir := u32(idDir+20) &^ directory
-		if u16(langDir+14) != 1 {
-			t.Fatalf("missing language for resource type %d", typ)
-		}
-		entry := u32(langDir + 20)
-		addr, size := u32(entry), u32(entry+4)
-		if addr < section.VirtualAddress || addr-section.VirtualAddress+size > uint32(len(data)) {
-			t.Fatalf("resource %d points outside .rsrc, RVA %#x size %#x", typ, addr, size)
-		}
-		offset := addr - section.VirtualAddress
-		children[typ] = data[offset : offset+size]
 	}
 	return children
 }
@@ -475,7 +476,7 @@ func TestWave15LaneEA4WindowsResources(t *testing.T) {
 				t.Fatal(err)
 			}
 			section := coff.Section(".rsrc")
-			if coff.Machine != tc.machine || section == nil || len(section.Relocs) != 4 {
+			if coff.Machine != tc.machine || section == nil || len(section.Relocs) != 10 {
 				t.Errorf("invalid %s COFF resource headers", tc.arch)
 			}
 			if err := coff.Close(); err != nil {
@@ -493,19 +494,25 @@ func TestWave15LaneEA4WindowsResources(t *testing.T) {
 				t.Fatalf("link Windows resources: %v\n%s", err, out)
 			}
 			resources := wave15PEResources(t, path)
-			iconConfig, err := png.DecodeConfig(bytes.NewReader(resources[3]))
-			if err != nil || iconConfig.Width != 256 || iconConfig.Height != 256 {
-				t.Fatalf("Windows icon: %+v, %v", iconConfig, err)
+			group := resources[14][1]
+			sizes := []int{16, 24, 32, 48, 64, 128, 256}
+			if len(group) != 6+14*len(sizes) || binary.LittleEndian.Uint16(group[4:]) != uint16(len(sizes)) {
+				t.Fatalf("invalid Windows icon group: % x", group)
 			}
-			group := resources[14]
-			if len(group) != 20 || binary.LittleEndian.Uint16(group[18:]) != 1 ||
-				binary.LittleEndian.Uint32(group[14:]) != uint32(len(resources[3])) {
-				t.Errorf("Windows icon group does not reference the bundled PNG: % x", group)
+			for i, size := range sizes {
+				entry := group[6+i*14:]
+				id := binary.LittleEndian.Uint16(entry[12:])
+				icon := resources[3][uint32(id)]
+				config, err := png.DecodeConfig(bytes.NewReader(icon))
+				if err != nil || id != uint16(i+1) || config.Width != size || config.Height != size ||
+					entry[0] != byte(size) || entry[1] != byte(size) || binary.LittleEndian.Uint32(entry[8:]) != uint32(len(icon)) {
+					t.Fatalf("Windows icon %d: %+v, %v", id, config, err)
+				}
 			}
-			if manifest := resources[24]; !bytes.Contains(manifest, []byte(">PerMonitorV2</dpiAwareness>")) {
+			if manifest := resources[24][1]; !bytes.Contains(manifest, []byte(">PerMonitorV2</dpiAwareness>")) {
 				t.Errorf("Windows DPI manifest = %s", manifest)
 			}
-			info := resources[16]
+			info := resources[16][1]
 			for _, value := range []string{"VS_VERSION_INFO", "ProductName", name, "ProductVersion", version, identifier} {
 				if !bytes.Contains(info, wave15UTF16(value)) {
 					t.Errorf("Windows version resource is missing %q", value)
@@ -576,7 +583,7 @@ func TestWave15LaneEA4WindowsPackager(t *testing.T) {
 		})
 	}
 	resources := wave15PEResources(t, filepath.Join(dir, "build/windows-amd64/binggantv.exe"))
-	if !bytes.Contains(resources[16], wave15UTF16("本地 TV & Cinema")) {
+	if !bytes.Contains(resources[16][1], wave15UTF16("本地 TV & Cinema")) {
 		t.Error("packaged executable is missing the manifest display name")
 	}
 

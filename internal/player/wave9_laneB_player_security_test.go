@@ -171,7 +171,7 @@ func TestWave9B3NativeRelayScopesURLUserinfo(t *testing.T) {
 		{"non HTTP", "rtsp://user@tv.example/live", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := NeedsNativeProxyRelay(tc.raw, "", false, nil); got != tc.want {
+			if got := needsNativeProxyRelayForOS("linux", tc.raw, "", false, nil); got != tc.want {
 				t.Fatalf("NeedsNativeProxyRelay = %t, want %t", got, tc.want)
 			}
 		})

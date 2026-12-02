@@ -764,7 +764,7 @@ func TestNeedsNativeProxyRelay(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := NeedsNativeProxyRelay(tc.rawURL, tc.proxyURL, tc.disableSys, tc.headers); got != tc.want {
+			if got := needsNativeProxyRelayForOS("linux", tc.rawURL, tc.proxyURL, tc.disableSys, tc.headers); got != tc.want {
 				t.Fatalf("NeedsNativeProxyRelay(%q, %q, %v, %v) = %v, want %v",
 					tc.rawURL, tc.proxyURL, tc.disableSys, tc.headers, got, tc.want)
 			}

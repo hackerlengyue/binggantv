@@ -1158,6 +1158,7 @@ func (m *windowManager) handleQuickPlayMenuClick(win *mygo.Window) {
 		if mygo.App.IsReady() && bw != nil && !bw.IsDestroyed() {
 			bw.Focus()
 		}
+		browserSurfaceFocus(bw)
 		m.invalidateScope(winScopeBrowser)
 		return
 	}
@@ -1189,6 +1190,21 @@ func (m *windowManager) handleCloseWindowMenuClick(win *mygo.Window) {
 		}
 	}
 	applyWindowClose(target)
+}
+
+func (m *windowManager) toggleFocusedWindowFullScreen(win *mygo.Window) {
+	win = m.resolveMenuTargetWindow(win)
+	if win == nil || win.IsDestroyed() {
+		return
+	}
+	m.mu.Lock()
+	player := m.playerWin
+	m.mu.Unlock()
+	if win == player {
+		m.app.togglePlayerFullScreen()
+		return
+	}
+	win.ToggleFullScreen()
 }
 
 func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.MenuItem {
@@ -1295,6 +1311,20 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 		fileSub = append(fileSub, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
 	}
 
+	windowMenu := &mygo.MenuItem{Role: mygo.RoleWindowMenu}
+	fullScreen := &mygo.MenuItem{Role: mygo.RoleToggleFullScreen}
+	if goos != "darwin" {
+		// An explicit submenu retains MyGo's localized Window label and prevents
+		// its default Close role from taking the File menu's accelerator.
+		windowMenu.Submenu = []*mygo.MenuItem{{Role: mygo.RoleMinimize}}
+		fullScreen = &mygo.MenuItem{
+			Label:       strings.TrimSuffix(i18n.T(lang, "全屏 (F)"), " (F)"),
+			Accelerator: "F11",
+			Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+				m.toggleFocusedWindowFullScreen(win)
+			},
+		}
+	}
 	topMenus = append(topMenus,
 		&mygo.MenuItem{
 			Label:   i18n.T(lang, "文件"),
@@ -1306,10 +1336,10 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 			Submenu: []*mygo.MenuItem{
 				m.sidebarItem,
 				mygo.Separator(),
-				{Role: mygo.RoleToggleFullScreen},
+				fullScreen,
 			},
 		},
-		&mygo.MenuItem{Role: mygo.RoleWindowMenu},
+		windowMenu,
 	)
 	if goos != "darwin" {
 		topMenus = append(topMenus, &mygo.MenuItem{
@@ -1987,18 +2017,22 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 	m.mu.Unlock()
 
 	m.app.player.pinned = m.app.settings.floatPlayer
+	viewWindow := &playerViewWindow{
+		menuHandlesF11: runtime.GOOS != "darwin",
+		setPinned: func(pinned bool) {
+			m.mu.Lock()
+			pw := m.playerWin
+			m.mu.Unlock()
+			if pw != nil && !pw.IsDestroyed() {
+				pw.SetAlwaysOnTop(pinned)
+			}
+		},
+	}
 	win := mygo.NewWindow(playerWindowOptions(
 		i18n.T(m.app.settings.language, "饼干TV 播放器"),
 		m.app.player.pinned,
 		ui.View(m.app.localizedWindowView(func(c *ui.Context) {
-			m.app.playerView(c, func(pinned bool) {
-				m.mu.Lock()
-				pw := m.playerWin
-				m.mu.Unlock()
-				if pw != nil && !pw.IsDestroyed() {
-					pw.SetAlwaysOnTop(pinned)
-				}
-			})
+			m.app.playerView(c, viewWindow)
 		})),
 	))
 	// On macOS and Linux, fullscreen exit is asynchronous. MyGo keeps the
