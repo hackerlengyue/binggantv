@@ -1449,6 +1449,44 @@ func TestSeriesEpisodeListVirtualizesAndPlaysVisibleEpisode(t *testing.T) {
 	}
 }
 
+func TestSeriesEpisodeListSpacesPlotRowsWithDuplicateIDs(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "catalog", Type: model.ConfigTypeXtream}
+	a.setConfigs([]*model.Config{cfg})
+	st := a.vodSeries()
+	st.modalOpen, st.modalCfgID = true, cfg.ID
+	st.modalSeries = source.SeriesItem{SeriesID: "series", Name: "Short Series"}
+	entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+	entry.loaded = true
+	episodes := []source.SeriesEpisode{
+		{ID: "duplicate", EpisodeNum: 1, Title: "First", Plot: "First episode summary"},
+		{ID: "duplicate", EpisodeNum: 2, Title: "Second", Plot: "Second episode summary"},
+		{EpisodeNum: 3, Title: "Third", Plot: "Third episode summary"},
+		{EpisodeNum: 4, Title: "Fourth", Plot: "Fourth episode summary"},
+	}
+	entry.info = &source.SeriesInfoResult{Series: st.modalSeries, Seasons: []source.SeriesSeason{{SeasonNumber: 1, Episodes: episodes}}}
+	tt := ui.NewTester(a.renderSeriesPickerModal, 920, 720)
+	tt.Frame()
+	var first, prev ui.Rect
+	for i, ep := range episodes {
+		row, ok := tt.Find("播放 " + ep.Title)
+		if !ok || !tt.HasText(ep.Plot) {
+			t.Fatalf("missing row or plot for %q: %v", ep.Title, tt.Texts())
+		}
+		if i == 0 {
+			first = row
+		} else if gap := row.Y - (prev.Y + prev.H); gap != 4 {
+			t.Errorf("gap before %q = %v px, want 4", ep.Title, gap)
+		}
+		prev = row
+	}
+	tt.Scroll(first.X+first.W/2, first.Y+first.H/2, 0, 120)
+	if after, ok := tt.Find("播放 First"); !ok || after.Y != first.Y {
+		t.Fatalf("four plot rows scrolled: first row moved from %v to %v", first, after)
+	}
+}
+
 func TestVODCategoryPillsIncludeSelectionBeyondCap(t *testing.T) {
 	a := &app{settings: uiSettings{language: "简体中文"}, selectedFilter: "Category 200"}
 	entry := &vodCatalogCacheEntry{}

@@ -74,7 +74,7 @@ func TestSubtitleBridgeRebindsOnGenerationChange(t *testing.T) {
 	}
 }
 
-func TestNativeSubtitleBridgeActiveTextAndNextChange(t *testing.T) {
+func TestSubtitleNativeBridgeActiveTextAndNextChange(t *testing.T) {
 	cues := nativeSubtitleTestCues()
 	var b nativeSubtitleBridge
 
@@ -91,9 +91,10 @@ func TestNativeSubtitleBridgeActiveTextAndNextChange(t *testing.T) {
 		{"gap before third cue", 3 * time.Second, 0, "", 4 * time.Second, true},
 		{"inside third cue", 5 * time.Second, 0, "four", 6 * time.Second, true},
 		{"after last cue", 7 * time.Second, 0, "", 0, false},
-		{"positive offset shifts lookup", 4400 * time.Millisecond, 500, "four", 5500 * time.Millisecond, true},
-		{"negative offset shifts back", 5 * time.Second, -1500, "", 5500 * time.Millisecond, true},
-		{"negative offset lands in cue", 2500 * time.Millisecond, -1000, "two", 3 * time.Second, true},
+		{"positive offset delays start", 4400 * time.Millisecond, 500, "", 4500 * time.Millisecond, true},
+		{"positive offset delays end", 4500 * time.Millisecond, 500, "four", 6500 * time.Millisecond, true},
+		{"negative offset advances start", 2500 * time.Millisecond, -1000, "", 3 * time.Second, true},
+		{"negative offset advances end", 3 * time.Second, -1000, "four", 5 * time.Second, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

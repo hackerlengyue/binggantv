@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -528,6 +529,51 @@ func TestLoopSingleHandlesOneTerminalEOFAndEnablesWhenDurationArrives(t *testing
 	tester.Frame()
 	if surf.playing {
 		t.Fatal("the same terminal EOF replayed a second time")
+	}
+}
+
+func TestPlayerGearLoopMenuVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		local       bool
+		catchup     bool
+		durationSec float64
+		wantLoop    bool
+	}{
+		{name: "local file before duration arrives", local: true, wantLoop: true},
+		{name: "finite media", durationSec: 60, wantLoop: true},
+		{name: "live stream"},
+		{name: "catch-up with duration", catchup: true, durationSec: 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.enableAutoProbes, a.disableVideoOpen = true, true
+			a.player.nativeActive, a.player.sessionActive = true, true
+			a.player.nativeSurf = newFakeNativePlayerSurface(backendKindLibmpv)
+			a.player.loadReqID = 1
+			a.player.nativeSnap = player.BackendSnapshot{State: "paused", DurationSec: tc.durationSec}
+			a.player.isLocalFile = tc.local
+			if tc.catchup {
+				a.player.lookback = &player.LookBackSession{}
+			}
+			tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			if err := tt.Click("播放设置"); err != nil {
+				t.Fatal(err)
+			}
+			menu := tt.Menu()
+			if len(menu) == 0 {
+				t.Fatal("gear menu did not open")
+			}
+			for _, prefix := range []string{"循环模式", "A-B 循环"} {
+				found := false
+				for _, label := range menu {
+					found = found || strings.HasPrefix(label, prefix)
+				}
+				if found != tc.wantLoop {
+					t.Errorf("gear menu shows %q = %t, want %t: %v", prefix, found, tc.wantLoop, menu)
+				}
+			}
+		})
 	}
 }
 

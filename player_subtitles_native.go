@@ -214,8 +214,10 @@ func (b *nativeSubtitleBridge) ActiveText(cues []subtitle.Cue, gen uint64, pos t
 	if idx.Len() == 0 {
 		return "", 0, false
 	}
-	text = idx.ActiveText(pos, offsetMs)
-	nextChange, hasNext = idx.NextChangeAfter(pos, offsetMs)
+	// LiveCueIndex adds a lookup offset. A positive playback delay looks back.
+	lookupOffsetMs := -max(offsetMs, -math.MaxInt)
+	text = idx.ActiveText(pos, lookupOffsetMs)
+	nextChange, hasNext = idx.NextChangeAfter(pos, lookupOffsetMs)
 	return text, nextChange, hasNext
 }
 

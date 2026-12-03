@@ -1409,12 +1409,15 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 			listHost := ui.Column(c.Key(scope)).FillWidth()
 			listState := ui.Local(listHost, "episode-list", func() ui.ListState { return ui.ListState{} })
 			listHost.Children(func() {
-				height := min(float32(len(episodes))*56, max(120, min(300, winH-300)))
-				ui.List(c.Key("series-episodes-scroll"), listState, len(episodes)).FillWidth().Height(height).
+				height := min(float32(len(episodes))*60, max(120, min(300, winH-300)))
+				ui.List(c.Key("series-episodes-scroll"), listState, len(episodes)).FillWidth().Height(height).Gap(4).
 					ItemKey(func(i int) any {
 						ep := episodes[i]
 						if ep.ID != "" {
-							return ep.ID
+							return struct {
+								id    string
+								index int
+							}{ep.ID, i}
 						}
 						return fmt.Sprintf("s%d-e%d-%d", ep.Season, ep.EpisodeNum, i)
 					}).Rows(func(listRow ui.ListRow) {

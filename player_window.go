@@ -1613,9 +1613,10 @@ func (a *app) externalHandoffFallback() browserHandoffRouterFallback {
 }
 
 type playerStartPoint struct {
-	route              int
-	position, duration time.Duration
-	finite             bool
+	route               int
+	position, duration  time.Duration
+	finite              bool
+	replayFromBeginning bool
 }
 
 // openPlayerChannelBuiltin opens ch in the in-process player, replacing whatever
@@ -3025,7 +3026,8 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 
 	// Retain loaded sidecar cues while canceling subtitle work from the old player.
 	cues, subStatus := a.player.subCues, a.player.subStatus
-	preserveCues := restarting && len(cues) > 0 && a.player.subASRCancel == nil && !a.player.subFromEmbedded
+	preserveCues := a.hasImportedSubtitleCues() &&
+		(initial.replayFromBeginning || (restarting && a.player.subASRCancel == nil))
 	if !alreadyDetached {
 		a.stopPlayerPlaybackHandles(a.settings.clearVideoOnSwitch)
 	}
@@ -6974,6 +6976,7 @@ func (a *app) loadSidecarSubtitleFile(ctx context.Context, path string, reqID, s
 			return
 		}
 		a.stopPlayerSubtitles()
+		a.clearPlayerSubtitleOffset()
 		a.replacePlayerSubtitleCues(cues)
 		if a.player.subtitleMode == 0 || a.player.subtitleMode == 2 {
 			a.player.subtitleMode = 1
@@ -9798,8 +9801,7 @@ func (a *app) resetPlayerRouteControls() {
 	ex.subAdjustMode = false
 	a.resetPlayerAudioTrackControls()
 	a.player.subTrackIdx = 0
-	a.player.subOffsetMs = 0
-	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
+	a.clearPlayerSubtitleOffset()
 }
 
 // resetPlayerSessionVideoControls returns the picture geometry, color
@@ -11444,7 +11446,9 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 			a.player.pendingSeek = nil
 			a.player.resumeSec = 0
 			a.player.appliedResume = true
-			a.loadPlayerPlaybackAttempt(false, false, playerStartPoint{finite: a.isCurrentMediaFinite(liveDur)})
+			a.loadPlayerPlaybackAttempt(false, false, playerStartPoint{
+				finite: a.isCurrentMediaFinite(liveDur), replayFromBeginning: true,
+			})
 			return liveDur
 		} else {
 			c.After(150 * time.Millisecond)
@@ -13293,6 +13297,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 									sidecarSelected := a.hasImportedSubtitleCues() && (a.player.subtitleMode == 1 || a.player.subtitleMode == 3)
 									embeddedSelected := a.player.subtitleMode == 1 && !sidecarSelected
 									if m.Item(tr("关闭字幕")).Checked(a.player.subtitleMode == 0).Chosen() {
+										if a.player.subtitleMode != 0 {
+											a.clearPlayerSubtitleOffset()
+										}
 										a.player.subtitleMode = 0
 										applyLiveSubtitleTrack(a.activeNativeSurface(), subtitleTrackOffID)
 										a.stopPlayerSubtitles()
@@ -13301,7 +13308,11 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										lang := i18n.ResolveLanguage(a.settings.language)
 										labels := subtitleTrackMenuLabels(lang, a.player.metrics.SubtitleTracks, tr("内嵌字幕"))
 										for i, label := range labels {
-											if m.Item(label).Checked(embeddedSelected && a.player.subTrackIdx == i).Chosen() {
+											selected := embeddedSelected && a.player.subTrackIdx == i
+											if m.Item(label).Checked(selected).Chosen() {
+												if !selected {
+													a.clearPlayerSubtitleOffset()
+												}
 												a.player.subtitleMode = 1
 												a.player.subTrackIdx = i
 												a.stopPlayerSubtitles()
@@ -13314,6 +13325,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										}
 									} else {
 										if m.Item(tr("自动内嵌字幕")).Checked(embeddedSelected).Chosen() {
+											if !embeddedSelected {
+												a.clearPlayerSubtitleOffset()
+											}
 											a.player.subtitleMode = 1
 											a.stopPlayerSubtitles()
 										}
@@ -13345,6 +13359,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										a.importSidecarSubtitleAsync()
 									}
 									if m.Item(tr("AI 实时字幕")).Checked(a.player.subtitleMode == 2).Chosen() {
+										if a.player.subtitleMode != 2 {
+											a.clearPlayerSubtitleOffset()
+										}
 										if a.hasImportedSubtitleCues() {
 											a.stopPlayerSubtitles()
 										}
@@ -13352,7 +13369,11 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										applyLiveSubtitleTrack(a.activeNativeSurface(), subtitleTrackOffID)
 										a.startCurrentLiveSubtitleSession(pos)
 									}
-									if m.Item(tr("AI 双语翻译字幕")).Checked(a.player.subtitleMode == 3 && !sidecarSelected).Chosen() {
+									bilingualSelected := a.player.subtitleMode == 3 && !sidecarSelected
+									if m.Item(tr("AI 双语翻译字幕")).Checked(bilingualSelected).Chosen() {
+										if !bilingualSelected {
+											a.clearPlayerSubtitleOffset()
+										}
 										if a.hasImportedSubtitleCues() {
 											a.stopPlayerSubtitles()
 										}
@@ -13586,7 +13607,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								// Loop mode and A-B loop sit directly below 播放速度 and are
 								// only meaningful for finite media (live streams have their
 								// own continuous timeline).
-								if effDur > 0 || !a.isLiveUI() {
+								if (a.isCurrentMediaFinite(effDur) && a.player.lookback == nil) || !a.isLiveUI() {
 									loopMode := playerLoopMode(a.settings.loopMode)
 									loopLabels := map[string]string{"off": "关闭", "single": "单曲循环", "list": "列表循环"}
 									m.Submenu(tr("循环模式")+localeColon(a.settings.language)+tr(loopLabels[loopMode])+" (L)", func(lm *ui.Menu) {
@@ -16016,12 +16037,13 @@ func (a *app) playerSubtitleOffsetAvailable() bool {
 
 func (a *app) buildPlayerSubtitleOffsetSubmenu(m *ui.Menu, now time.Time) {
 	tr := i18n.Translator(a.settings.language)
+	avail := a.playerSubtitleOffsetAvailable()
 	title := tr("字幕偏移")
-	if a.player.subOffsetMs != 0 {
+	if avail && a.player.subOffsetMs != 0 {
 		title = fmt.Sprintf(tr("字幕偏移 (%s)"), formatPlayerSubOffsetSeconds(a.player.subOffsetMs))
 	}
 	m.Submenu(title, func(sm *ui.Menu) {
-		if !a.playerSubtitleOffsetAvailable() {
+		if !avail {
 			sm.Item(tr("此播放器不支持内嵌字幕偏移")).Disabled(true)
 			return
 		}
@@ -16052,13 +16074,17 @@ func (a *app) adjustPlayerSubtitleOffset(deltaMs int, now time.Time) {
 	a.playerExtra().gestureOSD.ShowSubtitleOffset(now, a.player.subOffsetMs, tr)
 }
 
+func (a *app) clearPlayerSubtitleOffset() {
+	a.player.subOffsetMs = 0
+	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
+}
+
 func (a *app) resetPlayerSubtitleOffset(now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	a.notePlayerInteraction()
-	a.player.subOffsetMs = 0
-	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
+	a.clearPlayerSubtitleOffset()
 	tr := i18n.Translator(a.settings.language)
 	a.playerExtra().gestureOSD.ShowSubtitleOffset(now, 0, tr)
 }

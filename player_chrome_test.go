@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -623,6 +625,111 @@ func (s *subtitleDelayTestSurface) SelectSubtitleTrack(trackID int) {
 	s.fakeNativePlayerSurface.SelectSubtitleTrack(trackID)
 }
 
+func TestPlayerSubtitleImportClearsOffset(t *testing.T) {
+	a := newTestAppWithStore(t)
+	surf := &subtitleDelayTestSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindLibmpv)}
+	a.player.nativeActive, a.player.nativeSurf = true, surf
+	a.player.loadReqID = 1
+	a.player.subtitleMode = 1
+	a.adjustPlayerSubtitleOffset(500, time.Now())
+
+	path := filepath.Join(t.TempDir(), "episode.srt")
+	if err := os.WriteFile(path, []byte("1\n00:00:01,000 --> 00:00:03,000\nImported caption\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, seq := a.beginSidecarImport()
+	a.loadSidecarSubtitleFile(ctx, path, a.player.loadReqID, seq)
+	if !a.hasImportedSubtitleCues() || a.player.subCues[0].Text != "Imported caption" || surf.subtitleTrack != subtitleTrackOffID {
+		t.Fatalf("sidecar import left cues %v and native track %d", a.player.subCues, surf.subtitleTrack)
+	}
+	if a.player.subOffsetMs != 0 || !slices.Equal(surf.delays, []int{500, 0}) {
+		t.Fatalf("sidecar import left offset %d and native delay writes %v", a.player.subOffsetMs, surf.delays)
+	}
+}
+
+func TestPlayerSubtitleMenuClearsOffsetOnSourceOrTrackChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, choice string
+		mode         int
+		sidecar      bool
+		auto         bool
+		wantMode     int
+		wantTrack    int
+		wantOffset   int
+	}{
+		{name: "different embedded track", choice: "Track Two", mode: 1, wantMode: 1, wantTrack: 1},
+		{name: "same embedded track", choice: "Track One", mode: 1, wantMode: 1, wantOffset: 500},
+		{name: "sidecar to same track index", choice: "Track One", mode: 1, sidecar: true, wantMode: 1},
+		{name: "off to automatic embedded", choice: "自动内嵌字幕", auto: true, wantMode: 1},
+		{name: "embedded to off", choice: "关闭字幕", mode: 1},
+		{name: "embedded to realtime", choice: "AI 实时字幕", mode: 1, wantMode: 2},
+		{name: "sidecar to bilingual realtime", choice: "AI 双语翻译字幕", mode: 3, sidecar: true, wantMode: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			surf := &subtitleDelayTestSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindLibmpv)}
+			a.player.nativeActive, a.player.nativeSurf, a.player.sessionActive = true, surf, true
+			a.player.loadReqID = 1
+			a.player.nativeSnap.State = "paused"
+			a.player.subtitleMode = tc.mode
+			if !tc.auto {
+				a.player.nativeSnap.SubtitleTracks = []player.BackendTrack{{ID: 10, Name: "Track One"}, {ID: 11, Name: "Track Two"}}
+				a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Title: "Track One"}, {Title: "Track Two"}}}
+			}
+			if tc.sidecar {
+				a.replacePlayerSubtitleCues([]subtitle.Cue{{Start: time.Second, End: 2 * time.Second, Text: "sidecar"}})
+			}
+			a.adjustPlayerSubtitleOffset(500, time.Now())
+
+			tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			if err := tt.Click("字幕设置"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.ChooseMenuItem(tc.choice); err != nil {
+				t.Fatal(err)
+			}
+			if a.player.subtitleMode != tc.wantMode || a.player.subTrackIdx != tc.wantTrack || a.hasImportedSubtitleCues() {
+				t.Fatalf("menu choice left mode %d, track index %d, and cues %v", a.player.subtitleMode, a.player.subTrackIdx, a.player.subCues)
+			}
+			if a.player.subOffsetMs != tc.wantOffset || surf.delays[len(surf.delays)-1] != tc.wantOffset ||
+				slices.Contains(surf.delays, 0) != (tc.wantOffset == 0) {
+				t.Fatalf("offset %d, native delays %v, want %d", a.player.subOffsetMs, surf.delays, tc.wantOffset)
+			}
+		})
+	}
+}
+
+func TestPlayerSubtitleOffsetLibmpvReplayFallback(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.disableVideoOpen = true
+	a.player.channel = model.Channel{model.KeyName: "Episode", model.KeyURL: "https://example.test/episode.mp4", model.KeyMediaMode: "vod"}
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindLibmpv)
+	a.player.loadReqID = 1
+	a.player.subtitleMode = 1
+	a.player.subOffsetMs = 500
+	a.player.nativeSnap = player.BackendSnapshot{State: "ended", DurationSec: 60, PositionSec: 60}
+	cues := []subtitle.Cue{{Start: time.Second, End: 2 * time.Second, Text: "caption", Translated: "字幕"}}
+	a.replacePlayerSubtitleCues(cues)
+
+	a.replayPlayerFromBeginning()
+	ex := a.playerExtra()
+	if ex.libmpvReplayPendingReqID != 1 {
+		t.Fatal("replay did not arm fallback after terminal EOF")
+	}
+	ex.libmpvReplayAt = time.Now().Add(-time.Second)
+	ui.NewTester(func(c *ui.Context) { a.updateNativePlaybackWatchdogs(c, ex, 60*time.Second) }, 100, 100)
+	if a.player.loadReqID != 2 || a.player.pendingSeek != nil || !a.player.appliedResume {
+		t.Fatalf("replay did not reload from the beginning: request %d, seek %v, applied resume %v",
+			a.player.loadReqID, a.player.pendingSeek, a.player.appliedResume)
+	}
+	if !a.hasImportedSubtitleCues() || !slices.Equal(a.player.subCues, cues) || a.player.subOffsetMs != 500 ||
+		a.player.subtitleMode != 1 {
+		t.Fatalf("replay lost the sidecar selection or timing: mode %d, cues %v, offset %d",
+			a.player.subtitleMode, a.player.subCues, a.player.subOffsetMs)
+	}
+}
+
 func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 	a := &app{settings: uiSettings{language: "简体中文"}}
 	surf := &subtitleDelayTestSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindLibmpv)}
@@ -651,6 +758,7 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 	if a.playerSubtitleOffsetAvailable() {
 		t.Fatal("embedded offset controls are enabled on a backend without a delay setter")
 	}
+	a.player.subOffsetMs = 500
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Box(c).Fill().ContextMenu(func(m *ui.Menu) { a.buildPlayerSubtitleOffsetSubmenu(m, c.Now()) })
 	}, 480, 300)
@@ -662,6 +770,11 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 	a.player.subCues = []subtitle.Cue{{Text: "sidecar"}}
 	if !a.playerSubtitleOffsetAvailable() {
 		t.Fatal("a Go-rendered sidecar should still have offset controls")
+	}
+	tt.CloseMenu()
+	tt.RightClickAt(120, 100)
+	if !slices.Contains(tt.Menu(), "字幕偏移 (+0.5s)") {
+		t.Fatalf("available offset submenu has no current value: %v", tt.Menu())
 	}
 }
 
