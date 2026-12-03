@@ -132,7 +132,7 @@ func NormalizeUAPreset(preset string) string {
 // or Unicode control rune, blocking CR/LF header injection and NUL truncation.
 func HasUAControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 			return true
 		}
 	}
@@ -146,7 +146,7 @@ func ValidateCustomUA(raw string) (string, error) {
 	if HasUAControlChar(raw) {
 		return "", ErrCustomUAControlChar
 	}
-	trimmed := strings.Trim(raw, " ")
+	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", ErrCustomUAEmpty
 	}

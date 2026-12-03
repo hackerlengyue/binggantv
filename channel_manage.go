@@ -40,6 +40,7 @@ import (
 	_ "golang.org/x/image/webp"
 	"golang.org/x/net/http/httpguts"
 
+	"binggantv/internal/browser"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -305,7 +306,13 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 			setCI(k, v)
 		}
 		if cu := strings.TrimSpace(ch[model.KeyHTTPUserAgent]); cu != "" {
-			ua = a.resolveUA(cu)
+			if ch[model.KeyHTTPUserAgentLiteral] == "1" {
+				if literal, err := browser.ValidateCustomUA(cu); err == nil {
+					ua = literal
+				}
+			} else {
+				ua = a.resolveUA(cu)
+			}
 		}
 		if cr := strings.TrimSpace(ch[model.KeyHTTPReferrer]); cr != "" {
 			referer = cr

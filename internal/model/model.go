@@ -352,12 +352,16 @@ func (ch Channel) RequestHeaderIdentity() string {
 			}
 		}
 	}
+	prefix := "hdr:"
 	if ua != "" {
 		// http-user-agent overrides a raw in-header User-Agent value, but not an
 		// explicit empty one: the empty assignment wins on the wire (it suppresses
 		// the default User-Agent), so it must keep its own fingerprint.
 		if cur, exists := hdrs["user-agent"]; !exists || cur != "" {
 			hdrs["user-agent"] = ua
+			if ch[KeyHTTPUserAgentLiteral] == "1" {
+				prefix = "hdr-literal-ua:"
+			}
 		}
 	}
 	if ref != "" {
@@ -368,7 +372,7 @@ func (ch Channel) RequestHeaderIdentity() string {
 	}
 	var keyScratch [8]string
 	keys := keyScratch[:0]
-	size := len("hdr:") - 1 // No newline before the first header.
+	size := len(prefix) - 1 // No newline before the first header.
 	for k, v := range hdrs {
 		keys = append(keys, k)
 		size += len(k) + len(": ") + len(v) + 1
@@ -376,7 +380,7 @@ func (ch Channel) RequestHeaderIdentity() string {
 	slices.Sort(keys)
 	var b strings.Builder
 	b.Grow(size)
-	b.WriteString("hdr:")
+	b.WriteString(prefix)
 	for i, k := range keys {
 		if i > 0 {
 			b.WriteByte('\n')

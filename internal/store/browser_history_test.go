@@ -1,10 +1,15 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"binggantv/internal/browser"
 )
 
 func TestSanitizeBrowserHistoryURLAndDisplayRedaction(t *testing.T) {
@@ -165,5 +170,139 @@ func TestBrowserHistoryCRUDDedupCapAndBackupExclusion(t *testing.T) {
 	list, _ = st.ListBrowserHistory(10)
 	if len(list) != 0 {
 		t.Fatalf("expected 0 rows after ClearBrowserHistory, got %d", len(list))
+	}
+}
+
+func TestBrowserHistoryReplacePreservesLocalPrefs(t *testing.T) {
+	dst, src := openHistoryTestStore(t), openHistoryTestStore(t)
+	if err := src.SetSetting("theme", "light"); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := map[string]string{
+		browser.UASettingKey:            `{"preset":"mobile_ios","custom":""}`,
+		browser.HistoryPausedSettingKey: "1",
+	}
+	for k, v := range local {
+		if err := dst.SetSetting(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dst.SetSetting("obsolete_setting", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.RecordBrowserHistory("https://local.example/watch", "Only on this device", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ImportBackup(backup, BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	local["theme"] = "light"
+	for k, want := range local {
+		v, ok, err := dst.GetSetting(k)
+		if err != nil || !ok || v != want {
+			t.Fatalf("replace setting %q = %q, %t, %v; want %q", k, v, ok, err, want)
+		}
+	}
+	if _, ok, err := dst.GetSetting("obsolete_setting"); err != nil || ok {
+		t.Fatalf("replace left an obsolete setting: %t, %v", ok, err)
+	}
+	rows, err := dst.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].URL != "https://local.example/watch" {
+		t.Fatalf("replace history = %+v, %v", rows, err)
+	}
+}
+
+func TestBrowserHistoryTimestampTiesAndPruning(t *testing.T) {
+	st := openHistoryTestStore(t)
+	at := time.Unix(1_800_000_000, 80)
+	for i := 0; i <= MaxBrowserHistory; i++ {
+		if err := st.RecordBrowserHistory(fmt.Sprintf("https://cap.example/%d", i), "", at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const url = "https://cap.example/fractional"
+	if err := st.RecordBrowserHistory(url, "Newest", at.Add(time.Nanosecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordBrowserHistory(url, "Stale", at); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.ListBrowserHistory(0)
+	if err != nil || len(rows) != MaxBrowserHistory {
+		t.Fatalf("pruned size = %d, %v", len(rows), err)
+	}
+	if top := rows[0]; top.URL != url || top.Title != "Newest" || top.VisitCount != 2 || !top.VisitedAt.Equal(at.Add(time.Nanosecond)) {
+		t.Fatalf("newest = %+v", top)
+	}
+	if rows[1].URL != "https://cap.example/500" || rows[len(rows)-1].URL != "https://cap.example/2" {
+		t.Fatalf("tie order: newest %s, oldest %s", rows[1].URL, rows[len(rows)-1].URL)
+	}
+}
+
+func TestBrowserHistoryOpensExistingV4Table(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`DROP TABLE browser_history;
+		CREATE TABLE browser_history (id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE,
+			title TEXT NOT NULL DEFAULT '', host TEXT NOT NULL DEFAULT '',
+			visit_count INTEGER NOT NULL DEFAULT 1, visited_at INTEGER NOT NULL);
+		INSERT INTO browser_history VALUES ('original', 'https://old.example/', 'Original', 'old.example', 2, 100);`); err != nil {
+		st.Close()
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if err := reopened.RecordBrowserHistory("https://old.example/", "", time.Unix(100, 1)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := reopened.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].ID != "original" ||
+		rows[0].VisitCount != 3 || !rows[0].VisitedAt.Equal(time.Unix(100, 1)) {
+		t.Fatalf("existing v4 history = %+v, %v", rows, err)
+	}
+	var version int
+	if err := reopened.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 4 {
+		t.Fatalf("version = %d, %v", version, err)
+	}
+}
+
+func TestBrowserHistoryDisplayUnicodeAndUserInfo(t *testing.T) {
+	got := RedactBrowserDisplayURL("//test-user:test-pass@example.com/path?q=a\u0085\u2028\u2029\u202eb&token=placeholder")
+	if got != "//example.com/path?q=ab" {
+		t.Fatalf("display URL = %q", got)
+	}
+}
+
+func TestBrowserHistoryGuardRollsBackVisitAndTitle(t *testing.T) {
+	st := openHistoryTestStore(t)
+	const addr = "https://guard.example/"
+	if err := st.RecordBrowserHistory(addr, "Original", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	guard := func() bool { calls++; return calls == 1 }
+	if err := st.RecordBrowserHistory(addr, "Pending", time.Now(), guard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("guarded visit error = %v", err)
+	}
+	calls = 0
+	if err := st.UpdateBrowserHistoryTitle(addr, "Pending", guard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("guarded title error = %v", err)
+	}
+	rows, err := st.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].Title != "Original" || rows[0].VisitCount != 1 {
+		t.Fatalf("guarded history = %+v, %v", rows, err)
 	}
 }

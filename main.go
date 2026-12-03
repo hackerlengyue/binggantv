@@ -1226,6 +1226,7 @@ type playerUIState struct {
 type app struct {
 	browserCreatingConfig bool
 	browserPendingAdds    []model.Channel
+	browserStoreQueue     browserStoreQueue
 	store                 *store.Store
 	storeWriteMu          sync.Mutex
 	storeWriteClosed      bool

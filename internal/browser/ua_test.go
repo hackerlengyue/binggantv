@@ -70,7 +70,7 @@ func TestValidateCustomUALiteralAndControlGuards(t *testing.T) {
 	}
 
 	// Empty and spaces-only rejected.
-	for _, raw := range []string{"", "   "} {
+	for _, raw := range []string{"", "   ", "\u00a0\u3000"} {
 		if _, err := ValidateCustomUA(raw); !errors.Is(err, ErrCustomUAEmpty) {
 			t.Fatalf("ValidateCustomUA(%q) err = %v, want ErrCustomUAEmpty", raw, err)
 		}
@@ -85,6 +85,8 @@ func TestValidateCustomUALiteralAndControlGuards(t *testing.T) {
 		"Mozilla\x7f/5.0",
 		"Mozilla\u0085/5.0",
 		"Mozilla\u009b/5.0",
+		"Mozilla\u2028/5.0",
+		"Mozilla\u2029/5.0",
 	}
 	for _, raw := range badInputs {
 		if _, err := ValidateCustomUA(raw); !errors.Is(err, ErrCustomUAControlChar) {
