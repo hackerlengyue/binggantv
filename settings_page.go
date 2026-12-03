@@ -6128,10 +6128,17 @@ func (a *app) renderAPTVSettingsLab(c *ui.Context) {
 	// Multi-view split screen (APTV Ch. 13.2): default layout and the split window entry.
 	lobeSettingsGroup(c.Key("fs-multiview"), tr("多画面分屏"), func() {
 		lobeSettingsRow(c, tr("分屏默认布局"), "", false, func() {
-			// APTV Ch. 14.1 SplitLayoutMode declares mainSub before grid: keep the picker
-			// order identical to the app's enum so the default reads first.
-			labels := []string{tr("主副分屏"), tr("四宫格 (2×2)")}
-			values := []string{"mainSub", "grid"}
+			// Toolbar order: 2 tiles, 1+3, 2x2, 3x2 and 3x3. splitLayoutLabels
+			// carries the same order as splitLayoutModes, so the picker can never
+			// drift from the toolbar switcher.
+			labels := make([]string, len(splitLayoutLabels))
+			for i := range splitLayoutLabels {
+				labels[i] = tr(splitLayoutLabels[i])
+			}
+			values := make([]string, 0, len(splitLayoutModes))
+			for _, mode := range splitLayoutModes {
+				values = append(values, mode)
+			}
 			cur := labels[0]
 			for i, v := range values {
 				if a.settings.splitLayoutMode == v {

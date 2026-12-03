@@ -92,11 +92,14 @@ type NativeOpenConfig struct {
 
 	QualityEnhance bool
 	FrameInterp    bool
-	AspectMode     int
-	AutoPlay       bool
-	Volume         float64
-	Muted          bool
-	Rate           float64
+	// LowMemoryProfile is set for dense split layouts (6/9 tiles). The plan
+	// forces enhancement off and carries the flag to the engine.
+	LowMemoryProfile bool
+	AspectMode       int
+	AutoPlay         bool
+	Volume           float64
+	Muted            bool
+	Rate             float64
 }
 
 // PlanNativeOpenRequest turns the app's playback settings into the single
@@ -137,8 +140,9 @@ func PlanNativeOpenRequest(cfg NativeOpenConfig) BackendOpenRequest {
 		DeinterlaceDoubleRate: cfg.DeinterlaceDoubleRate,
 		RTSPOverTCP:           cfg.RTSPOverTCP,
 		AudioDelayMs:          audioDelayMs,
-		QualityEnhance:        cfg.QualityEnhance,
-		FrameInterp:           cfg.FrameInterp,
+		QualityEnhance:        cfg.QualityEnhance && !cfg.LowMemoryProfile,
+		FrameInterp:           cfg.FrameInterp && !cfg.LowMemoryProfile,
+		LowMemoryProfile:      cfg.LowMemoryProfile,
 		AspectMode:            cfg.AspectMode,
 		AutoPlay:              cfg.AutoPlay,
 		Volume:                nativeClampValue(cfg.Volume, nativeVolumeMin, nativeVolumeMax, nativeVolumeDefault),
