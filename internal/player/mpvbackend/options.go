@@ -2,6 +2,7 @@ package mpvbackend
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -45,6 +46,10 @@ const (
 
 	qualityEnhanceFilter = "unsharp=5:5:0.6:3:3:0.3"
 	loadFailureMessage   = "stream failed to load (timeout or unsupported format)"
+
+	// maxVolumePercent is libmpv's volume ceiling with volume-max=200, which
+	// baseOptions installs so the app can offer a 200% software boost.
+	maxVolumePercent = 200.0
 )
 
 type option struct {
@@ -79,6 +84,9 @@ func baseOptions() []option {
 		{Name: "demuxer-max-bytes", Value: "64MiB"},
 		{Name: "demuxer-max-back-bytes", Value: "16MiB"},
 		{Name: "network-timeout", Value: "10"},
+		// Allow the UI's 200% volume boost. Clamping still happens in
+		// volumePercent so a persisted value can never exceed the ceiling.
+		{Name: "volume-max", Value: "200"},
 		{Name: "tls-verify", Value: "yes"},
 		{Name: "http-proxy", Value: ""},
 		{Name: "sub-auto", Value: "no"},
@@ -106,6 +114,12 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 	if req.LowMemoryProfile {
 		demuxerMax, demuxerBack, decoderThreads = "16MiB", "4MiB", "2"
 	}
+	transform := player.NormalizeVideoTransform(req.VideoTransform)
+	abA, abB := req.ABLoopA, req.ABLoopB
+	if !validABLoop(abA, abB) {
+		// A zero request means "no A-B loop"; mpv needs both endpoints reset.
+		abA, abB = -1, -1
+	}
 	opts := []option{
 		{Name: "hwdec", Value: hardwareDecodeValue(req.HardwareDecode)},
 		{Name: "user-agent", Value: userAgentValue(req.UserAgent)},
@@ -121,8 +135,16 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "vd-lavc-threads", Value: decoderThreads},
 		{Name: "deinterlace", Value: deinterlaceValue(req)},
 		{Name: "vf", Value: videoFilterChain(req)},
+		{Name: "video-rotate", Value: "no"},
+		{Name: "video-zoom", Value: videoZoomValue(transform)},
 		{Name: "video-aspect-override", Value: asp.Override},
 		{Name: "panscan", Value: secondsValue(asp.Panscan)},
+		// Both A-B endpoints are always reset on Open: mpv properties survive a
+		// loadfile, and a loop left over from the previous channel would trim the
+		// next one.
+		{Name: "loop-file", Value: loopFileValue(req.LoopFile)},
+		{Name: "ab-loop-a", Value: abLoopPropertyValue(abA)},
+		{Name: "ab-loop-b", Value: abLoopPropertyValue(abB)},
 		{Name: "aid", Value: "auto"},
 		{Name: "sid", Value: "auto"},
 		// A new channel starts with mpv's own caption renderer hidden, even
@@ -253,7 +275,32 @@ func volumePercent(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 100
 	}
-	return math.Min(1, math.Max(0, v)) * 100
+	return math.Min(maxVolumePercent, math.Max(0, v)*100)
+}
+
+// videoZoomValue converts a linear zoom factor (1.0 = fit) into mpv's
+// video-zoom, which is log2(zoom): 0 means no zoom, 1 doubles the picture.
+func videoZoomValue(t player.VideoTransform) string {
+	zoom := player.NormalizeVideoTransform(t).Zoom
+	return strconv.FormatFloat(math.Log2(zoom), 'f', 4, 64)
+}
+
+// loopFileValue is mpv's loop-file property: "inf" loops the current entry,
+// "no" disables looping.
+func loopFileValue(enabled bool) string {
+	if enabled {
+		return "inf"
+	}
+	return "no"
+}
+
+// abLoopPropertyValue formats one A-B loop endpoint. Negative values and
+// non-finite numbers mean "unset", which mpv spells "no".
+func abLoopPropertyValue(sec float64) string {
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
+		return "no"
+	}
+	return secondsValue(sec)
 }
 
 func rateValue(r float64) float64 {
@@ -352,7 +399,7 @@ func planAspect(mode int) aspectPlan {
 }
 
 func wantsDoubleRateDeinterlace(req player.BackendOpenRequest) bool {
-	return req.AutoDeinterlace && req.DeinterlaceDoubleRate
+	return req.AutoDeinterlace && req.DeinterlaceDoubleRate && !req.LowMemoryProfile
 }
 
 // deinterlaceValue is mpv's built-in deinterlace switch. When a double-rate
@@ -365,8 +412,8 @@ func deinterlaceValue(req player.BackendOpenRequest) string {
 	return "yes"
 }
 
-// videoFilterChain builds the vf chain. Ordering matters: deinterlace first,
-// then sharpening, so unsharp does not amplify combing artifacts.
+// videoFilterChain applies geometry and color to the pixels before the
+// software render API scales them and composites subtitles.
 func videoFilterChain(req player.BackendOpenRequest) string {
 	var filters []string
 	if wantsDoubleRateDeinterlace(req) {
@@ -374,6 +421,25 @@ func videoFilterChain(req player.BackendOpenRequest) string {
 	}
 	if req.QualityEnhance && !req.LowMemoryProfile {
 		filters = append(filters, qualityEnhanceFilter)
+	}
+	transform := player.NormalizeVideoTransform(req.VideoTransform)
+	if transform.FlipH {
+		filters = append(filters, "hflip")
+	}
+	if transform.FlipV {
+		filters = append(filters, "vflip")
+	}
+	switch transform.RotateDeg {
+	case 90:
+		filters = append(filters, "transpose=dir=clock")
+	case 180:
+		filters = append(filters, "hflip", "vflip")
+	case 270:
+		filters = append(filters, "transpose=dir=cclock")
+	}
+	if color := player.ClampVideoColor(req.VideoColor); !color.IsNeutral() {
+		filters = append(filters, fmt.Sprintf("eq=brightness=%.3f:contrast=%.3f:saturation=%.3f",
+			float64(color.Brightness)/200, 1+float64(color.Contrast)/100, 1+float64(color.Saturation)/100))
 	}
 	return strings.Join(filters, ",")
 }
@@ -796,4 +862,10 @@ func channelLayoutName(channels int, reported string) string {
 	default:
 		return strconv.Itoa(channels) + "ch"
 	}
+}
+
+// validABLoop reports whether a pair really arms a loop.
+func validABLoop(aSec, bSec float64) bool {
+	return aSec >= 0 && bSec > aSec && !math.IsNaN(aSec) && !math.IsNaN(bSec) &&
+		!math.IsInf(aSec, 0) && !math.IsInf(bSec, 0)
 }

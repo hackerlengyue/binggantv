@@ -176,7 +176,7 @@ func newBackend(lib *mpvLib) (*Backend, error) {
 		lib:           lib,
 		handle:        handle,
 		listeners:     make(map[uint64]func(player.BackendSnapshot)),
-		snapshot:      player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV},
+		snapshot:      player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV, VolumeBoostSupported: true},
 		renderWake:    make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
 		renderDoneCh:  make(chan struct{}),
@@ -409,6 +409,8 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		State:          "loading",
 		ActiveEngine:   player.EngineMPV,
 		HardwareDecode: req.HardwareDecode,
+		// libmpv amplifies through volume-max=200.
+		VolumeBoostSupported: true,
 	}
 	b.clearBitmap()
 	b.mu.Unlock()
@@ -655,7 +657,7 @@ func (b *Backend) Stop() {
 
 	b.mu.Lock()
 	b.clearBitmap()
-	b.snapshot = player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV}
+	b.snapshot = player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV, VolumeBoostSupported: true}
 	b.mu.Unlock()
 	b.emitSnapshot()
 	b.wakePoll()
@@ -820,6 +822,80 @@ func (b *Backend) SetFrameInterp(enabled bool) {
 	if enabled {
 		b.setProp("tscale", "oversample")
 	}
+	b.wakePoll()
+}
+
+// SetVideoTransform applies rotation, flips and zoom to the running picture.
+// The whole vf chain is rebuilt because the flips live there, and the render
+// loop is woken so the software renderer repaints even when the frame clock
+// would otherwise wait for the next decoded frame.
+func (b *Backend) SetVideoTransform(t player.VideoTransform) {
+	t = player.NormalizeVideoTransform(t)
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.mu.Lock()
+	req := b.lastReq
+	req.VideoTransform = t
+	b.lastReq = req
+	b.mu.Unlock()
+
+	b.setProp("video-zoom", videoZoomValue(t))
+	b.setProp("vf", videoFilterChain(req))
+	b.wakeRender()
+	b.wakePoll()
+}
+
+// SetVideoColor applies the equalizer to the software renderer's input.
+func (b *Backend) SetVideoColor(c player.VideoColor) {
+	c = player.ClampVideoColor(c)
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.mu.Lock()
+	req := b.lastReq
+	req.VideoColor = c
+	b.lastReq = req
+	b.mu.Unlock()
+
+	b.setProp("vf", videoFilterChain(req))
+	b.wakeRender()
+	b.wakePoll()
+}
+
+func (b *Backend) wakeRender() {
+	b.mu.Lock()
+	b.forceRender = true
+	b.mu.Unlock()
+	signalMPV(b.renderWake)
+}
+
+// SetLoopFile toggles single-item looping without reloading the stream.
+func (b *Backend) SetLoopFile(enabled bool) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.mu.Lock()
+	req := b.lastReq
+	req.LoopFile = enabled
+	b.lastReq = req
+	b.mu.Unlock()
+	b.setProp("loop-file", loopFileValue(enabled))
+	b.wakePoll()
+}
+
+// SetABLoop arms or clears the native A-B loop. A negative A or B <= A clears
+// both endpoints, matching the session-state contract.
+func (b *Backend) SetABLoop(aSec, bSec float64) {
+	if !validABLoop(aSec, bSec) {
+		aSec, bSec = -1, -1
+	}
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.mu.Lock()
+	req := b.lastReq
+	req.ABLoopA, req.ABLoopB = aSec, bSec
+	b.lastReq = req
+	b.mu.Unlock()
+	b.setProp("ab-loop-a", abLoopPropertyValue(aSec))
+	b.setProp("ab-loop-b", abLoopPropertyValue(bSec))
 	b.wakePoll()
 }
 
@@ -1016,6 +1092,7 @@ func sameSnapshot(a, b player.BackendSnapshot) bool {
 		a.HardwareDecode == b.HardwareDecode &&
 		a.PiPActive == b.PiPActive &&
 		a.PiPSupported == b.PiPSupported &&
+		a.VolumeBoostSupported == b.VolumeBoostSupported &&
 		slices.Equal(a.AudioTracks, b.AudioTracks) &&
 		slices.Equal(a.SubtitleTracks, b.SubtitleTracks)
 }
@@ -1434,7 +1511,7 @@ func (b *Backend) pollStats() {
 			EverStarted: everStarted,
 			LoadTimeout: loadTimeoutDuration(req.TimeoutSec),
 		}
-		snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
+		snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode, VolumeBoostSupported: true}
 		var cacheSpeed float64
 		var playingID int64
 		var siblingLoaded bool
@@ -1624,14 +1701,12 @@ func (b *Backend) pollStats() {
 }
 
 func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot {
-	// The display size (dw/dh) already includes the pixel aspect ratio, so an
-	// anamorphic 720x576 PAR 64:45 SD stream reports 1024x576; a quarter-turn
-	// rotation is applied as an axis swap so the rendered bitmap is upright.
+	// Filtered display dimensions include pixel aspect ratio and any pixel rotation.
 	videoW, videoH := frameDisplaySize(
-		b.getInt("video-params/dw"), b.getInt("video-params/dh"),
-		b.getInt("video-params/w"), b.getInt("video-params/h"),
+		b.getInt("video-out-params/dw", "video-params/dw"), b.getInt("video-out-params/dh", "video-params/dh"),
+		b.getInt("video-out-params/w", "video-params/w"), b.getInt("video-out-params/h", "video-params/h"),
 		b.getInt("width"), b.getInt("height"),
-		b.getInt("video-params/rotate"),
+		0,
 	)
 	snap := player.BackendSnapshot{
 		ActiveEngine:    player.EngineMPV,
@@ -1643,6 +1718,9 @@ func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot
 		AudioSampleRate: max(0, b.getInt("audio-params/samplerate")),
 		AudioLayout:     b.getStringProp("audio-params/hr-channels", "audio-channels"),
 		HardwareDecode:  hardwareDecode,
+		// metadata.read reuses this snapshot as the poll's base; keep the
+		// engine capability on it so the UI's 200% volume slider stays enabled.
+		VolumeBoostSupported: true,
 	}
 	if hwdec := b.getStringProp("hwdec-current"); hwdec != "" {
 		snap.HardwareDecode = hwdec != "no"

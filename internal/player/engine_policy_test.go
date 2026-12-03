@@ -65,6 +65,12 @@ func TestPlanNativeOpenRequestMapsEveryField(t *testing.T) {
 		Volume:                0.65,
 		Muted:                 true,
 		Rate:                  1.25,
+		AllowVolumeBoost:      true,
+		VideoTransform:        VideoTransform{RotateDeg: 90, FlipH: true, Zoom: 1.5},
+		VideoColor:            VideoColor{Brightness: 10, Contrast: -20, Saturation: 30},
+		LoopFile:              true,
+		ABLoopA:               12.5,
+		ABLoopB:               45,
 	}
 	want := BackendOpenRequest{
 		URL:                   "http://example.test/live/1.ts",
@@ -89,10 +95,93 @@ func TestPlanNativeOpenRequestMapsEveryField(t *testing.T) {
 		Volume:                0.65,
 		Muted:                 true,
 		Rate:                  1.25,
+		VideoTransform:        VideoTransform{RotateDeg: 90, FlipH: true, Zoom: 1.5},
+		VideoColor:            VideoColor{Brightness: 10, Contrast: -20, Saturation: 30},
+		LoopFile:              true,
+		ABLoopA:               12.5,
+		ABLoopB:               45,
 	}
 	got := PlanNativeOpenRequest(cfg)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("PlanNativeOpenRequest() =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestPlanNativeOpenRequestVolumeBoostClamp(t *testing.T) {
+	tests := []struct {
+		name  string
+		boost bool
+		in    float64
+		want  float64
+	}{
+		{"boost disabled clamps at full", false, 1.5, 1},
+		{"boost enabled passes 1.5", true, 1.5, 1.5},
+		{"boost enabled passes 2.0", true, 2.0, 2},
+		{"boost enabled clamps above 2.0", true, 2.5, 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PlanNativeOpenRequest(NativeOpenConfig{Volume: tc.in, AllowVolumeBoost: tc.boost}).Volume
+			if got != tc.want {
+				t.Fatalf("Volume(%v, boost=%v) = %v, want %v", tc.in, tc.boost, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPlanNativeOpenRequestNormalizesSessionControls(t *testing.T) {
+	req := PlanNativeOpenRequest(NativeOpenConfig{
+		VideoTransform: VideoTransform{RotateDeg: -90, Zoom: 9},
+		VideoColor:     VideoColor{Brightness: 400, Contrast: -400, Saturation: 25},
+		ABLoopA:        -5,
+		ABLoopB:        10,
+	})
+	if req.VideoTransform.RotateDeg != 270 || req.VideoTransform.Zoom != 3 {
+		t.Fatalf("VideoTransform = %+v, want rotation 270 zoom 3", req.VideoTransform)
+	}
+	if req.VideoColor != (VideoColor{Brightness: 100, Contrast: -100, Saturation: 25}) {
+		t.Fatalf("VideoColor = %+v, want clamped", req.VideoColor)
+	}
+	if req.ABLoopA != -1 || req.ABLoopB != 10 {
+		t.Fatalf("AB loop = (%v, %v), want (-1, 10)", req.ABLoopA, req.ABLoopB)
+	}
+}
+
+func TestVideoTransformAndColorNormalization(t *testing.T) {
+	tests := []struct {
+		in   VideoTransform
+		want VideoTransform
+	}{
+		{VideoTransform{}, VideoTransform{Zoom: 1}},
+		{VideoTransform{RotateDeg: 45}, VideoTransform{RotateDeg: 90, Zoom: 1}},
+		{VideoTransform{RotateDeg: 44}, VideoTransform{Zoom: 1}},
+		{VideoTransform{RotateDeg: -90}, VideoTransform{RotateDeg: 270, Zoom: 1}},
+		{VideoTransform{RotateDeg: 360}, VideoTransform{Zoom: 1}},
+		{VideoTransform{RotateDeg: 300}, VideoTransform{RotateDeg: 270, Zoom: 1}},
+		{VideoTransform{Zoom: 0.1}, VideoTransform{Zoom: 0.5}},
+		{VideoTransform{Zoom: 0.5}, VideoTransform{Zoom: 0.5}},
+		{VideoTransform{Zoom: 2.25}, VideoTransform{Zoom: 2.25}},
+		{VideoTransform{Zoom: 9}, VideoTransform{Zoom: 3}},
+		{VideoTransform{Zoom: math.NaN()}, VideoTransform{Zoom: 1}},
+		{VideoTransform{Zoom: math.Inf(1)}, VideoTransform{Zoom: 1}},
+		{VideoTransform{Zoom: -2}, VideoTransform{Zoom: 1}},
+	}
+	for _, tc := range tests {
+		if got := NormalizeVideoTransform(tc.in); got != tc.want {
+			t.Fatalf("NormalizeVideoTransform(%+v) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+	if !(VideoTransform{Zoom: 1}).IsNeutral() {
+		t.Fatal("unit transform must be neutral")
+	}
+	if (VideoTransform{RotateDeg: 90}).IsNeutral() {
+		t.Fatal("rotated transform must not be neutral")
+	}
+	if got := ClampVideoColor(VideoColor{Brightness: 200, Contrast: -200, Saturation: 7}); got != (VideoColor{Brightness: 100, Contrast: -100, Saturation: 7}) {
+		t.Fatalf("ClampVideoColor() = %+v", got)
+	}
+	if !(VideoColor{}).IsNeutral() || (VideoColor{Saturation: 1}).IsNeutral() {
+		t.Fatal("VideoColor.IsNeutral() mismatch")
 	}
 }
 

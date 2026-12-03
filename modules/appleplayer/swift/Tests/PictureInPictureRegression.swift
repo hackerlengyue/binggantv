@@ -59,7 +59,10 @@ struct PictureInPictureRegression {
                                   secondOpen: false, miniBufferSec: 0.2, autoDeinterlace: false,
                                   deinterlaceDoubleRate: false, rtspOverTCP: false, audioDelayMs: 0,
                                   qualityEnhance: false, frameInterp: false, aspectMode: 0, autoPlay: true,
-                                  volume: 0, muted: true, rate: 1)
+                                  volume: 0, muted: true, rate: 1,
+                                  videoRotateDeg: 0, videoFlipH: false, videoFlipV: false, videoZoom: 1,
+                                  videoBrightness: 0, videoContrast: 0, videoSaturation: 0,
+                                  loopFile: false, abLoopA: -1, abLoopB: -1)
         try player.open(req: request)
         try await waitFor("KSPlayer video readiness") {
             player.snapshot().piPSupported && player.snapshot().positionSec > 0

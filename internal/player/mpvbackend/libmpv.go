@@ -188,7 +188,7 @@ func (b *Backend) configureEvents() {
 		return
 	}
 	b.metadata.unobserved = 0
-	for _, property := range []string{"video-params", "width", "height", "video-codec", "audio-codec", "audio-codec-name", "audio-params", "audio-channels", "hwdec-current", "track-list"} {
+	for _, property := range []string{"video-out-params", "video-params", "width", "height", "video-codec", "audio-codec", "audio-codec-name", "audio-params", "audio-channels", "hwdec-current", "track-list"} {
 		group := uint64(staticMetadata)
 		if property == "track-list" {
 			group = trackMetadata

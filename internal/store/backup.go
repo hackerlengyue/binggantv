@@ -3234,6 +3234,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		subProvider subTextColor castUserAgent subMSRegion subTencentID subTencentRegion subLLMModel
 		launchPlaySource splitLayoutMode subDisplayMode subBgMode subBgColor subOutlineColor
 		subOrigTextColor subOrigBgColor subOrigOutlineColor selectProxyID themeColor
+		mouseWheelMode loopMode
 	`),
 	backupBool: strings.Fields(`
 		showChannelTab showFavoriteTab showConfigTab showSearchTab videoEnhanceEnabled videoEnhanceKeep
@@ -3245,7 +3246,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		floatPlayer enhancedSystemPlayer lookBackReplacePLTV subMSCustom subGoogleCustom
 		subLLMEnableCtx subBilingualSwap subFloating playOnLaunch enableSubPunctuation subMainBold
 		subOrigBold videoQualityEnhancement videoFrameInterpolation forceAVSync subDeepLCustom
-		subMTranCustom showBlankConfigTip addConfigAdvancedExpanded sidebarCollapsed checkUpdatesOnLaunch
+		subMTranCustom showBlankConfigTip addConfigAdvancedExpanded sidebarCollapsed checkUpdatesOnLaunch allowVolumeBoost
 	`),
 	backupNumber: strings.Fields(`
 		playTimeout miniBufferTime recentlyMax refreshInterval previewConcurrency previewTimeout
@@ -3278,6 +3279,8 @@ var backupUIStateEnums = map[string][]string{
 	"defaultPlayer":   {"自动", "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"},
 	"asrModelName":    {"未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语"},
 	"customProxyType": {"HTTP", "HTTPS", "SOCKS5", "SOCKS5H"},
+	"mouseWheelMode":  {"volume", "channel", "disabled"},
+	"loopMode":        {"off", "single", "list"},
 }
 
 var backupQuickPlayFields = backupSettingFields(map[backupSettingField][]string{
@@ -3999,6 +4002,27 @@ func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]st
 		}
 		if err := validateBackupSetting(key, settings[key]); err != nil {
 			return nil, nil, err
+		}
+	}
+	if raw, ok := settings[uiStateSettingKey]; ok && strings.TrimSpace(raw) != "" {
+		var fields map[string]jsontext.Value
+		if err := jsonv2.Unmarshal([]byte(raw), &fields); err != nil {
+			return nil, nil, err
+		}
+		if value := fields["playbackVolume"]; value.Kind() == jsontext.KindNumber {
+			volume, _ := strconv.ParseFloat(value.String(), 64) // validated above
+			ceiling := 1.0
+			if fields["allowVolumeBoost"].Kind() == jsontext.KindTrue {
+				ceiling = 2
+			}
+			if clamped := min(ceiling, max(0, volume)); clamped != volume {
+				fields["playbackVolume"] = jsontext.Value(strconv.FormatFloat(clamped, 'g', -1, 64))
+				data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
+				if err != nil {
+					return nil, nil, err
+				}
+				settings[uiStateSettingKey] = string(data)
+			}
 		}
 	}
 	return settings, keys, nil

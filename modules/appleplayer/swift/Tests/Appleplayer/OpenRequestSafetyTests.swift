@@ -80,6 +80,9 @@ struct OpenRequestSafetyTests {
                     timeoutSec: 0, forceAVSync: false, hardwareDecode: false, secondOpen: false,
                     miniBufferSec: 0.8, autoDeinterlace: false, deinterlaceDoubleRate: false,
                     rtspOverTCP: false, audioDelayMs: 0, qualityEnhance: false, frameInterp: false,
-                    aspectMode: 0, autoPlay: false, volume: volume, muted: false, rate: rate)
+                    aspectMode: 0, autoPlay: false, volume: volume, muted: false, rate: rate,
+                    videoRotateDeg: 0, videoFlipH: false, videoFlipV: false, videoZoom: 1,
+                    videoBrightness: 0, videoContrast: 0, videoSaturation: 0,
+                    loopFile: false, abLoopA: -1, abLoopB: -1)
     }
 }

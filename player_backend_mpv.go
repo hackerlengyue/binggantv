@@ -292,6 +292,34 @@ func (s *mpvNativeSurface) SetFrameInterp(enabled bool) {
 	s.backend.SetFrameInterp(enabled)
 }
 
+func (s *mpvNativeSurface) SetVideoTransform(t player.VideoTransform) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetVideoTransform(t)
+}
+
+func (s *mpvNativeSurface) SetVideoColor(c player.VideoColor) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetVideoColor(c)
+}
+
+func (s *mpvNativeSurface) SetLoopFile(enabled bool) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetLoopFile(enabled)
+}
+
+func (s *mpvNativeSurface) SetABLoop(aSec, bSec float64) {
+	if s == nil || s.backend == nil {
+		return
+	}
+	s.backend.SetABLoop(aSec, bSec)
+}
+
 // Snapshot implements player.PlaybackBackend.
 func (s *mpvNativeSurface) Snapshot() player.BackendSnapshot {
 	if s == nil || s.backend == nil {

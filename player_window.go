@@ -212,6 +212,7 @@ type playerExtraState struct {
 	keyWasDown                 bool
 	shortExitTimeout           bool
 	volumeDragging             bool
+	volumeUnityStop            bool
 	controlsHovered            bool
 	hoverEligible              bool
 
@@ -220,6 +221,25 @@ type playerExtraState struct {
 	controlsFade  playerControlsFadeState
 	gestureOSD    playerGestureOSD
 	wheelVolAccum playerWheelVolumeAccumulator
+	wheelChAccum  playerWheelChannelAccumulator
+
+	// Tier-2 player controls: numeric channel zap, the floating picture/color
+	// adjust card and the session-local A-B loop (seconds; negative A is
+	// unset). None of it is persisted.
+	channelZap           playerChannelZapBuffer
+	channelZapError      string
+	channelZapOK         bool
+	channelZapErrorUntil time.Time
+	videoAdjustOpen      bool
+	abLoopA              float64
+	abLoopB              float64
+	// Loop handoff bookkeeping: one replay/advance per loadReqID, so a stream
+	// that keeps reporting "ended" cannot spin the frame clock.
+	singleLoopReqID   uint64
+	singleLoopHandled bool
+	listLoopReqID     uint64
+	nativeLoopReqID   uint64
+	nativeLoopFile    bool
 	// A drawn menu builds on each pass until it is dismissed.
 	openMenuActive bool
 	gearMenuOpen   bool
@@ -539,7 +559,7 @@ func (a *app) playerExtra() *playerExtraState {
 	defer playerExtraMu.Unlock()
 	st := playerExtraByApp[wp]
 	if st == nil {
-		st = &playerExtraState{}
+		st = &playerExtraState{abLoopA: -1, abLoopB: -1}
 		playerExtraByApp[wp] = st
 		runtime.AddCleanup(a, func(key weak.Pointer[app]) {
 			playerExtraMu.Lock()
@@ -1639,6 +1659,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
 	a.resetPlayerRouteControls()
+	a.resetPlayerSessionVideoControls()
 	a.player.rateIdx = playerDefaultRateIdx
 	a.restorePersistedChannelAudioTrack()
 	a.playerExtra().seekDragging = false
@@ -1649,6 +1670,9 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.volumePopoverOpen = false
 	a.player.autoNextHops = 0
 	a.player.applyPreferences(a.settings)
+	if received != nil {
+		a.player.volume = clampPlaybackVolume(a.player.volume, false)
+	}
 	if received != nil && received.HasRenderingState {
 		a.player.volume = min(1, max(0, float64(received.Volume)/100.0))
 		a.player.muted = received.Muted
@@ -1980,6 +2004,7 @@ func (a *app) closePlayerSession() {
 		a.settings.playbackVolume = ex.volumePersistValue
 		a.saveUIState()
 	}
+	a.resetPlayerSessionVideoControls()
 	a.clearPlayerExtra()
 }
 
@@ -4198,6 +4223,11 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 	openCfg.Volume = a.player.volume
 	openCfg.Muted = a.player.muted
 	openCfg.Rate = rateValues[a.player.rateIdx%len(rateValues)]
+	openCfg.AllowVolumeBoost = a.settings.allowVolumeBoost
+	openCfg.VideoTransform = a.player.videoTransform
+	openCfg.VideoColor = a.player.videoColor
+	openCfg.LoopFile = playerLoopFileEnabled(a.settings.loopMode, opts.IsFinite, a.player.lookback != nil)
+	openCfg.ABLoopA, openCfg.ABLoopB = a.playerABLoopForOpen(opts.IsFinite)
 	req := player.PlanNativeOpenRequest(openCfg)
 	if err := openNativeSurfaceFromRequest(surf, req); err != nil {
 		if sess := a.player.relaySess; sess != nil {
@@ -4227,6 +4257,8 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 			client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay,
 		}
 	}
+	ex := a.playerExtra()
+	ex.nativeLoopReqID, ex.nativeLoopFile = reqID, req.LoopFile
 	a.attachNativePlayer(surf, reqID, opts.URL, opts.UserAgent, opts.Headers, proxyURL, opts.HardwareDecode, opts.RTSPOverTCP)
 	// The load context only bounded startup, so release its timer now.
 	cancel()
@@ -4295,8 +4327,11 @@ func (a *app) startNativeHLSProbe(ex *playerExtraState, surf nativePlayerSurface
 				ex.nativeHLS = nativeHLSLive
 				a.player.knownDuration = 0
 				a.player.pendingSeek = nil
+				a.applyPlayerLoopMode()
+				a.applyPlayerABLoop(-1, -1)
 				return
 			}
+			a.applyPlayerLoopMode()
 			if seek := a.player.pendingSeek; seek != nil && seek.needsApply {
 				if seek.probeHoldExpired(time.Now()) {
 					// The probe resolved after the bounded hold: the seek is
@@ -4630,7 +4665,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	}
 
 	rate := rateValues[a.player.rateIdx%len(rateValues)]
-	surf.SetVolume(a.player.volume)
+	surf.SetVolume(a.playerEngineVolume())
 	surf.SetMuted(a.player.muted)
 	surf.SetRate(rate)
 	if a.player.playing {
@@ -4715,6 +4750,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	}
 	a.player.nativeSnap = snap
 	a.maybeProbeNativeHLS(a.playerExtra())
+	a.applyPlayerLoopMode()
 	a.player.metrics = mergeBackendMetrics(a.player.metrics, snap)
 	a.syncNativeAudioTrack(surf, prev, snap)
 	// The engine's own controls — the KSPlayer floating panel on macOS and
@@ -5616,6 +5652,7 @@ func (a *app) resetPlayerEngineFallback() {
 	ex.seekDragging = false
 	ex.seekDragAt = time.Time{}
 	ex.wheelVolAccum.Reset()
+	ex.wheelChAccum.Reset()
 }
 
 func (a *app) handleNoVideoFrameEscalation(reqID uint64, reason string) {
@@ -7610,6 +7647,7 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 		return false
 	}
 	a.saveActivePlaybackProgress()
+	a.applyPlayerABLoop(-1, -1)
 	a.resetPlaybackFallbackState()
 	a.player.autoNextHops = 0
 	mode, template := ch.CatchupRule(cfgCatchup, cfgSource)
@@ -7740,6 +7778,7 @@ func (a *app) exitCatchupToLive() {
 	}
 	a.saveActivePlaybackProgress()
 	a.player.lookback = nil
+	a.applyPlayerABLoop(-1, -1)
 	a.playerExtra().catchupQueueProgressIDs = nil
 	a.resetPlaybackFallbackState()
 	a.resetPlayerRouteControls()
@@ -9307,7 +9346,7 @@ func (a *app) saveOrdinaryAudioForDLNA() {
 
 func (a *app) restoreOrdinaryAudioFromDLNA() {
 	if a.player.hasSavedOrdinaryAudio {
-		a.player.volume = a.player.savedOrdinaryVolume
+		a.player.volume = clampPlaybackVolume(a.player.savedOrdinaryVolume, a.settings.allowVolumeBoost)
 		a.player.muted = a.player.savedOrdinaryMuted
 		a.player.hasSavedOrdinaryAudio = false
 	}
@@ -9343,9 +9382,13 @@ func (a *app) applyPlayerAudio(volumeChanged, muteChanged bool) {
 	if muteChanged && !a.player.muted {
 		a.notifyMainPlayerUnmuted()
 	}
+	a.applyPlayerEngineAudio(volumeChanged, muteChanged)
+}
+
+func (a *app) applyPlayerEngineAudio(volumeChanged, muteChanged bool) {
 	if surf := a.activeNativeSurface(); surf != nil {
 		if volumeChanged {
-			surf.SetVolume(a.player.volume)
+			surf.SetVolume(a.playerEngineVolume())
 		}
 		if muteChanged {
 			surf.SetMuted(a.player.muted)
@@ -9360,7 +9403,8 @@ func (a *app) applyPlayerAudio(volumeChanged, muteChanged bool) {
 		audio = a.player.fusionAudioVideo
 	}
 	if volumeChanged {
-		audio.SetVolume(a.player.volume)
+		// The relay/ui.video path has no software gain stage.
+		audio.SetVolume(min(1, a.player.volume))
 	}
 	if muteChanged {
 		audio.SetMuted(a.player.muted)
@@ -9375,7 +9419,7 @@ func (a *app) reportDLNAReceivedAudio(volumeChanged, muteChanged bool) {
 	var volume *int
 	var muted *bool
 	if volumeChanged {
-		value := int(math.Round(a.player.volume * 100))
+		value := dlnaVolumePercent(a.player.volume)
 		volume = &value
 	}
 	if muteChanged {
@@ -9594,6 +9638,7 @@ func (a *app) startDLNAReceiver() {
 				}
 				pos := media.Position
 				if a.isCurrentDLNAReceivedMedia() && a.activePlayerAttached() {
+					a.clearPlayerABLoopOutside(pos)
 					a.seekPlayer(pos, a.effectivePlayerDuration(), false)
 				} else {
 					a.reportDLNAReceivedPosition(pos, a.player.knownDuration)
@@ -9717,6 +9762,276 @@ func (a *app) resetPlayerRouteControls() {
 	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
 }
 
+// resetPlayerSessionVideoControls returns the picture geometry, color
+// equalizer and A-B loop to neutral. They belong to one playback session, so a
+// channel switch or a closed player never leaves the next stream rotated,
+// tinted or trimmed by a loop the viewer armed for a different channel. The
+// warm native surface is reset too, because it survives channel switches.
+func (a *app) resetPlayerSessionVideoControls() {
+	a.player.videoTransform = neutralPlayerVideoTransform()
+	a.player.videoColor = player.VideoColor{}
+	ex := a.playerExtra()
+	ex.abLoopA, ex.abLoopB = -1, -1
+	ex.channelZap.Reset()
+	ex.channelZapError = ""
+	ex.channelZapOK = false
+	ex.videoAdjustOpen = false
+	ex.singleLoopHandled = false
+	ex.listLoopReqID = 0
+	if surf := a.player.nativeSurf; surf != nil {
+		surf.SetVideoTransform(a.player.videoTransform)
+		surf.SetVideoColor(player.VideoColor{})
+		surf.SetABLoop(-1, -1)
+	}
+}
+
+// playerVideoControlsAvailable reports whether the active picture path can
+// apply geometry/color adjustments. The relay fallback cannot, so its menu
+// entries are disabled with an explanatory tooltip.
+func (a *app) playerVideoControlsAvailable() bool {
+	return a.activeNativeSurface() != nil
+}
+
+func (a *app) playerVideoControlsMenuState(tr func(string) string) (available bool, tooltip string) {
+	if a.playerVideoControlsAvailable() {
+		return true, ""
+	}
+	return false, tr("需原生播放引擎")
+}
+
+// applyPlayerVideoTransform stores and applies a session-local transform.
+func (a *app) applyPlayerVideoTransform(t player.VideoTransform) {
+	t = player.NormalizeVideoTransform(t)
+	a.player.videoTransform = t
+	if surf := a.activeNativeSurface(); surf != nil {
+		surf.SetVideoTransform(t)
+	}
+}
+
+// applyPlayerVideoColor stores and applies a session-local color equalizer.
+func (a *app) applyPlayerVideoColor(c player.VideoColor) {
+	c = player.ClampVideoColor(c)
+	a.player.videoColor = c
+	if surf := a.activeNativeSurface(); surf != nil {
+		surf.SetVideoColor(c)
+	}
+}
+
+// resetPlayerPictureAdjustments clears only the picture geometry and color
+// equalizer, leaving the A-B loop alone ("重置全部" in the adjust card).
+func (a *app) resetPlayerPictureAdjustments() {
+	a.applyPlayerVideoTransform(neutralPlayerVideoTransform())
+	a.applyPlayerVideoColor(player.VideoColor{})
+}
+
+// applyPlayerABLoop arms or clears the A-B loop in both the session state and
+// the native engine. The relay fallback is handled by the frame clock.
+func (a *app) applyPlayerABLoop(aSec, bSec float64) {
+	ex := a.playerExtra()
+	armed := playerABLoopArmed(aSec, bSec)
+	if !armed {
+		if math.IsNaN(aSec) || math.IsInf(aSec, 0) || aSec < 0 {
+			aSec = -1
+		}
+		bSec = -1
+	}
+	ex.abLoopA, ex.abLoopB = aSec, bSec
+	if surf := a.activeNativeSurface(); surf != nil {
+		if !armed {
+			aSec, bSec = -1, -1
+		}
+		surf.SetABLoop(aSec, bSec)
+	}
+}
+
+func (a *app) playerABLoopForOpen(finite bool) (float64, float64) {
+	ex := a.playerExtra()
+	if finite && a.player.lookback == nil && playerABLoopArmed(ex.abLoopA, ex.abLoopB) {
+		return ex.abLoopA, ex.abLoopB
+	}
+	return -1, -1
+}
+
+func (a *app) playerABLoopAvailable() bool {
+	return a.player.lookback == nil && a.activePlayerAttached() && a.isCurrentMediaFinite(a.effectivePlayerDuration())
+}
+
+// setPlayerABLoopA stores the playhead as the loop start and drops an end that
+// would no longer follow it.
+func (a *app) setPlayerABLoopA() {
+	if !a.playerABLoopAvailable() {
+		return
+	}
+	ex := a.playerExtra()
+	pos := a.currentPlayerPosition().Seconds()
+	bSec := ex.abLoopB
+	if bSec <= pos {
+		bSec = -1
+	}
+	a.applyPlayerABLoop(pos, bSec)
+}
+
+// setPlayerABLoopB stores the playhead as the loop end. Without a start the
+// request is ignored, matching the A-then-B interaction the menu documents.
+func (a *app) setPlayerABLoopB() bool {
+	ex := a.playerExtra()
+	pos := a.currentPlayerPosition()
+	if !a.playerABLoopAvailable() || !playerABLoopArmed(ex.abLoopA, pos.Seconds()) {
+		return false
+	}
+	a.applyPlayerABLoop(ex.abLoopA, pos.Seconds())
+	// The playhead may already have passed B when the engine installs it.
+	a.seekPlayer(time.Duration(math.Round(ex.abLoopA*float64(time.Second))), a.effectivePlayerDuration(), false)
+	return true
+}
+
+// applyPlayerLoopMode pushes the persisted loop mode onto the active engine.
+// Single-item loop is only armed for finite, non-catch-up media; live streams
+// keep their own end-of-stream recovery, and catch-up queues advance through
+// their programme list.
+func (a *app) applyPlayerLoopMode() {
+	mode := playerLoopMode(a.settings.loopMode)
+	finite := a.isCurrentMediaFinite(a.effectivePlayerDuration())
+	enabled := playerLoopFileEnabled(mode, finite, a.player.lookback != nil)
+	if surf := a.activeNativeSurface(); surf != nil {
+		ex := a.playerExtra()
+		if ex.nativeLoopReqID != a.player.loadReqID || ex.nativeLoopFile != enabled {
+			ex.nativeLoopReqID, ex.nativeLoopFile = a.player.loadReqID, enabled
+			surf.SetLoopFile(enabled)
+		}
+	}
+}
+
+// playerVolumeCeiling is the highest volume the current path can honor: 200%
+// only when the user enabled the boost and the engine reports software gain.
+func (a *app) playerVolumeCeiling() float64 {
+	if a.settings.allowVolumeBoost && !a.player.isDLNAReceived &&
+		a.hasNativePlayer() && a.player.nativeSnap.VolumeBoostSupported {
+		return playerVolumeBoostMax
+	}
+	return 1
+}
+
+func (a *app) playerEngineVolume() float64 {
+	return clampPlaybackVolume(a.player.volume, a.settings.allowVolumeBoost && !a.player.isDLNAReceived)
+}
+
+func (a *app) applyPlayerWheelChannel(now time.Time, deltaY float32) {
+	if len(a.player.playlist) <= 1 {
+		return
+	}
+	wheel := &a.playerExtra().wheelChAccum
+	if dir := playerWheelChannelDirection(wheel.Apply(now, deltaY)); dir != 0 {
+		lastStep := wheel.lastStepAt
+		a.switchPlayerChannel(dir, true) // Honor the same reversal as the arrow keys.
+		wheel.lastStepAt = lastStep
+	}
+}
+
+// channelZapAllowed reports whether numeric channel entry may capture digits.
+func (a *app) channelZapAllowed() bool {
+	ex := a.playerExtra()
+	return a.player.sessionActive && !a.player.miniMode && len(a.player.playlist) > 1 &&
+		!ex.fusionCalOpen && !ex.subAdjustMode && !a.player.dlnaModalOpen &&
+		a.player.channel != nil
+}
+
+// commitPlayerChannelZap resolves the buffered digits and switches channels.
+// A miss leaves the "无对应频道" OSD visible for a moment without touching
+// playback.
+func (a *app) commitPlayerChannelZap(now time.Time, allowed bool) bool {
+	ex := a.playerExtra()
+	digits := ex.channelZap.digits
+	ex.channelZap.Reset()
+	if digits == "" || !allowed {
+		return false
+	}
+	idx, _, ok := resolveChannelZapTarget(a.player.playlist, digits)
+	if !ok {
+		ex.channelZapError = "无对应频道"
+		ex.channelZapErrorUntil = now.Add(1200 * time.Millisecond)
+		return false
+	}
+	ex.channelZapError = ""
+	ex.channelZapErrorUntil = time.Time{}
+	if idx == a.player.playlistIdx {
+		return false
+	}
+	a.switchPlayerChannelInternal(idx-a.player.playlistIdx, false, false)
+	return true
+}
+
+// stepPlayerSessionControls advances the per-frame Tier-2 playback state:
+// numeric zap commit, the relay fallback's Go-managed A-B loop and the
+// single/list end-of-media handoff. It reports whether it switched channels,
+// so the caller refreshes its stale player locals.
+func (a *app) stepPlayerSessionControls(c *ui.Context, ex *playerExtraState, now time.Time, zapAllowed bool) bool {
+	if ex.channelZap.Active() {
+		if !zapAllowed {
+			ex.channelZap.Reset()
+		} else if ex.channelZap.Due(now) {
+			if a.commitPlayerChannelZap(now, true) {
+				return true
+			}
+		} else {
+			// Keep the countdown bar and the commit deadline live.
+			c.After(min(playerPolishFrameInterval, ex.channelZap.Remaining(now)))
+		}
+	}
+	if !a.player.sessionActive || a.player.channel == nil || a.playerSleepProtected() {
+		return false
+	}
+	dur := a.effectivePlayerDuration()
+	finite := a.isCurrentMediaFinite(dur)
+	// The relay/ui.video fallback has no native A-B loop; the frame clock seeks
+	// back to A. Native engines (libmpv properties and the Swift timer) own it.
+	if a.hasCurrentAttachedVideo() && a.player.playing && finite && a.player.lookback == nil &&
+		playerABLoopArmed(ex.abLoopA, ex.abLoopB) {
+		c.After(100 * time.Millisecond)
+		if a.player.pendingSeek == nil && a.player.video.Position().Seconds() >= ex.abLoopB {
+			ended := a.player.video.Ended()
+			a.seekPlayer(time.Duration(math.Round(ex.abLoopA*float64(time.Second))), dur, false)
+			if ended {
+				a.player.video.Play()
+				if a.player.fusionAudioVideo != nil {
+					a.player.fusionAudioVideo.Play()
+				}
+			}
+			return false
+		}
+		if a.player.pendingSeek != nil {
+			return false
+		}
+	}
+	ended := a.activePlayerEnded()
+	if !ended {
+		ex.singleLoopHandled = false
+		return false
+	}
+	if !a.player.playing || !finite || a.player.lookback != nil {
+		return false
+	}
+	switch playerLoopMode(a.settings.loopMode) {
+	case "single":
+		if ex.singleLoopHandled && ex.singleLoopReqID == a.player.loadReqID {
+			return false
+		}
+		ex.singleLoopHandled = true
+		ex.singleLoopReqID = a.player.loadReqID
+		a.player.pendingSeek = nil
+		a.replayPlayerFromBeginning()
+		c.After(150 * time.Millisecond)
+	case "list":
+		if len(a.player.playlist) <= 1 || ex.listLoopReqID == a.player.loadReqID {
+			return false
+		}
+		ex.listLoopReqID = a.player.loadReqID
+		a.switchPlayerChannelInternal(1, false, true)
+		return true
+	}
+	return false
+}
+
 // resetPlayerAudioTrackControls clears the audio-track selection and the saved
 // per-channel target. Every failover candidate calls it before it prepares, so
 // an alternate route never inherits an ordinal restored for another candidate.
@@ -9795,6 +10110,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.player.lookback = nil
 	a.player.playing = true
 	a.resetPlayerRouteControls()
+	a.resetPlayerSessionVideoControls()
 	a.player.rateIdx = playerDefaultRateIdx
 	a.restorePersistedChannelAudioTrack()
 	a.playerExtra().seekDragging = false
@@ -10337,7 +10653,18 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 }
 
 func (a *app) seekPlayerTo(pos, dur time.Duration) {
+	a.clearPlayerABLoopOutside(pos)
 	a.seekPlayer(pos, dur, true)
+}
+
+// A user seek outside the armed range exits the loop. Internal loop seeks
+// use seekPlayer directly.
+func (a *app) clearPlayerABLoopOutside(pos time.Duration) {
+	ex := a.playerExtra()
+	sec := pos.Seconds()
+	if playerABLoopArmed(ex.abLoopA, ex.abLoopB) && (sec < ex.abLoopA || sec > ex.abLoopB) {
+		a.applyPlayerABLoop(-1, -1)
+	}
 }
 
 func (a *app) resumeSavedPlayback(pos, dur time.Duration, ready bool) time.Duration {
@@ -10405,6 +10732,9 @@ func (a *app) seekPlayer(pos, dur time.Duration, local bool) {
 
 var (
 	aptvCoral = ui.Hex("#FF2D55")
+	// aptvBoostAmber marks the 100%-200% volume boost range and the A-B loop
+	// markers, so neither reads as the ordinary coral playback accent.
+	aptvBoostAmber = ui.Hex("#F59E0B")
 	// Unified smoked Liquid Glass tokens shared by the top toolbar, Channel Info HUD,
 	// bottom 3-pill dock, and volume capsule. Paired with soft top/bottom cinema
 	// scrims so white ink stays WCAG-legible over bright frames without heavy black slabs.
@@ -10509,7 +10839,21 @@ func playerDisclosureChevron(c *ui.Context) *ui.SVG {
 	return lucide.ChevronRight()
 }
 
+// aptvSliderMarks decorates the glass slider track. Unity is the 0..1 position
+// of the 100% volume tick (0 disables it); ABStart/ABEnd/ABDuration draw the
+// A-B loop band and ticks on the seek track.
+type aptvSliderMarks struct {
+	Unity      float64
+	ABStart    float64
+	ABEnd      float64
+	ABDuration float64
+}
+
 func aptvGlassSlider(c *ui.Context, value *float64, lo, hi float64, label, tooltip string) ui.Element {
+	return aptvGlassSliderWithMarks(c, value, lo, hi, label, tooltip, aptvSliderMarks{})
+}
+
+func aptvGlassSliderWithMarks(c *ui.Context, value *float64, lo, hi float64, label, tooltip string, marks aptvSliderMarks) ui.Element {
 	const trackPad = float32(4)
 	const thumbW = float32(16)
 	const thumbH = float32(12)
@@ -10527,6 +10871,10 @@ func aptvGlassSlider(c *ui.Context, value *float64, lo, hi float64, label, toolt
 	// shortcuts, which would break Space-to-pause after a click.
 	_, _, pressing := s.Dragged()
 	hot := s.Hovered() || pressing
+	unity := float32(marks.Unity)
+	if unity <= 0 || unity >= 1 {
+		unity = 0
+	}
 	s.Draw(func(pt *ui.Painter, r ui.Rect) {
 		x0 := r.X + trackPad
 		w := max(float32(0), r.W-2*trackPad)
@@ -10534,7 +10882,28 @@ func aptvGlassSlider(c *ui.Context, value *float64, lo, hi float64, label, toolt
 		x := x0 + w*frac
 		pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: w, H: 4}, ui.RGBA(255, 255, 255, 0.28), 2)
 		if fillW := x - x0; fillW > 0 {
-			pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: fillW, H: 4}, aptvCoral, 2)
+			if unity > 0 && frac > unity {
+				// Fill below 100% stays coral; the boost range above it is
+				// amber, so 145% cannot be mistaken for an ordinary full volume.
+				pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: w * unity, H: 4}, aptvCoral, 2)
+				pt.Fill(ui.Rect{X: x0 + w*unity, Y: cy - 2, W: fillW - w*unity, H: 4}, aptvBoostAmber, 2)
+			} else {
+				pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: fillW, H: 4}, aptvCoral, 2)
+			}
+		}
+		if unity > 0 {
+			xu := x0 + w*unity
+			pt.Fill(ui.Rect{X: xu - 0.75, Y: cy - 6, W: 1.5, H: 12}, ui.RGBA(255, 255, 255, 0.72), 0.75)
+		}
+		if marks.ABDuration > 0 && marks.ABEnd > marks.ABStart {
+			aFrac := float32(polishClamp01(marks.ABStart / marks.ABDuration))
+			bFrac := float32(polishClamp01(marks.ABEnd / marks.ABDuration))
+			if bFrac > aFrac {
+				pt.Fill(ui.Rect{X: x0 + w*aFrac, Y: cy - 3, W: w * (bFrac - aFrac), H: 6}, aptvBoostAmber.Alpha(0.28), 3)
+			}
+			for _, f := range []float32{aFrac, bFrac} {
+				pt.Fill(ui.Rect{X: x0 + w*f - 1, Y: cy - 6, W: 2, H: 12}, aptvBoostAmber, 1)
+			}
 		}
 		tw, th := thumbW, thumbH
 		if hot {
@@ -11240,6 +11609,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	ex := a.playerExtra()
+	now := c.Now()
 	// Draw player menus in the window so dismissal (including Escape) has
 	// a build lifecycle, even on platforms with asynchronous native menus.
 	c.SetMenuPresentation(ui.PopoverMenus)
@@ -11416,7 +11786,10 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		if blockPlayerHotkeys() || adjustingSubtitle() {
 			return
 		}
-		a.player.volume = min(1, a.player.volume+0.05)
+		ceiling := a.playerVolumeCeiling()
+		next, nextUnityStop := keyboardVolumeStep(a.player.volume, ceiling, ex.volumeUnityStop)
+		ex.volumeUnityStop = nextUnityStop
+		a.player.volume = max(0, next)
 		unmuted := a.player.muted && !a.mainPlayerMutedBySplit()
 		if unmuted {
 			a.player.muted = false
@@ -11437,27 +11810,26 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		if blockPlayerHotkeys() || adjustingSubtitle() {
 			return
 		}
+		ex.volumeUnityStop = false
 		a.player.volume = max(0, a.player.volume-0.05)
 		a.reportDLNAReceivedAudio(true, false)
 		a.applyPlayerAudio(true, false)
 		ex.gestureOSD.ShowVolume(c.Now(), a.player.volume, a.player.muted, tr)
 	})
-	if ex.fusionCalOpen || adjustingSubtitle() {
-		onPlayerShortcut(0, ui.KeyEnter, func() {
-			if ex.fusionCalOpen {
-				a.saveFusionCalibrationOverlay()
-				return
-			}
-			if adjustingSubtitle() {
-				a.saveSubtitlePositionAdjust()
-			}
-		})
-	}
 	onPlayerShortcut(0, ui.KeyEscape, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
 		a.notePlayerInteraction()
+		// A buffered numeric channel entry owns Escape before every overlay:
+		// one Escape must cancel the zap without also closing a drawer or
+		// leaving fullscreen.
+		if ex.channelZap.Active() {
+			ex.channelZap.Reset()
+			ex.channelZapError = ""
+			ex.channelZapErrorUntil = time.Time{}
+			return
+		}
 		if ex.fusionCalOpen {
 			a.cancelFusionCalibrationOverlay()
 			return
@@ -11468,6 +11840,8 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		if a.player.volumePopoverOpen {
 			a.player.volumePopoverOpen = false
+		} else if ex.videoAdjustOpen {
+			ex.videoAdjustOpen = false
 		} else if isFilterFocused() && a.player.channelFilter != "" {
 			a.player.channelFilter = ""
 		} else if ex.isEPGSearchFocused(c) && ex.epgSearchQuery != "" {
@@ -11590,10 +11964,197 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		a.capturePlayerScreenshotAsync()
 	})
 
-	now := c.Now()
+	zapAllowed := func() bool {
+		return c.WindowActive() && !shortcutBlocked() && a.channelZapAllowed()
+	}
+	// Tier-2 numeric channel zap (0-9). Digits buffer for 1.5 s, then resolve
+	// against tvg-chno first and the 1-based playlist position second.
+	if zapAllowed() {
+		for i, key := range []ui.Key{ui.Key0, ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
+			digit := byte('0' + i)
+			onPlayerShortcut(0, key, func() {
+				if c.ShortcutRepeated() {
+					return
+				}
+				a.notePlayerInteraction()
+				if !zapAllowed() {
+					return
+				}
+				ex.channelZap.AppendDigit(digit, c.Now())
+				// Keep the countdown bar and commit clock live.
+				c.After(50 * time.Millisecond)
+			})
+		}
+		onPlayerShortcut(0, ui.KeyBackspace, func() {
+			if c.ShortcutRepeated() || !zapAllowed() || !ex.channelZap.Active() {
+				return
+			}
+			a.notePlayerInteraction()
+			ex.channelZap.Backspace(c.Now())
+			if ex.channelZap.Active() {
+				c.After(50 * time.Millisecond)
+			}
+		})
+	}
+	onPlayerShortcut(0, ui.KeyEnter, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		if ex.fusionCalOpen {
+			a.saveFusionCalibrationOverlay()
+			return
+		}
+		if adjustingSubtitle() {
+			a.saveSubtitlePositionAdjust()
+			return
+		}
+		if ex.channelZap.Active() {
+			a.notePlayerInteraction()
+			a.commitPlayerChannelZap(c.Now(), zapAllowed())
+		}
+	})
+
+	// Tier-2 picture controls. Shift variants are free in the player; the Alt
+	// zoom chords mirror the browser/editor convention.
+	rotateVideo := func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerVideoControlsAvailable() {
+			return
+		}
+		t := a.player.videoTransform
+		t.RotateDeg = (player.NormalizeVideoTransform(t).RotateDeg + 90) % 360
+		a.applyPlayerVideoTransform(t)
+	}
+	onPlayerShortcut(ui.Shift, ui.KeyR, rotateVideo)
+	onPlayerShortcut(ui.Shift, ui.KeyH, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerVideoControlsAvailable() {
+			return
+		}
+		t := a.player.videoTransform
+		t.FlipH = !t.FlipH
+		a.applyPlayerVideoTransform(t)
+	})
+	onPlayerShortcut(ui.Shift, ui.KeyV, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerVideoControlsAvailable() {
+			return
+		}
+		t := a.player.videoTransform
+		t.FlipV = !t.FlipV
+		a.applyPlayerVideoTransform(t)
+	})
+	zoomStep := func(delta float64) {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerVideoControlsAvailable() {
+			return
+		}
+		t := a.player.videoTransform
+		t.Zoom = player.NormalizeVideoTransform(t).Zoom + delta
+		a.applyPlayerVideoTransform(t)
+	}
+	onPlayerShortcut(ui.Alt, ui.KeyEqual, func() { zoomStep(0.05) })
+	onPlayerShortcut(ui.Alt, ui.KeyMinus, func() { zoomStep(-0.05) })
+	onPlayerShortcut(ui.Alt, ui.Key0, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerVideoControlsAvailable() {
+			return
+		}
+		t := a.player.videoTransform
+		t.Zoom = 1
+		a.applyPlayerVideoTransform(t)
+	})
+	onPlayerShortcut(ui.Shift, ui.KeyC, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerVideoControlsAvailable() || miniChrome() {
+			return
+		}
+		ex.videoAdjustOpen = !ex.videoAdjustOpen
+		a.player.volumePopoverOpen = false
+	})
+	// Loop mode (L) and A-B loop ([, ], \) are free in the player.
+	onPlayerShortcut(0, ui.KeyL, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() {
+			return
+		}
+		next := "off"
+		switch playerLoopMode(a.settings.loopMode) {
+		case "off":
+			next = "single"
+		case "single":
+			next = "list"
+		}
+		a.settings.loopMode = next
+		a.applyPlayerLoopMode()
+		_ = a.persistUIState()
+		loopLabels := map[string]string{"off": "关闭", "single": "单曲循环", "list": "列表循环"}
+		ex.gestureOSD.Show(playerGestureOSDSpeed, tr("循环模式")+localeColon(a.settings.language)+tr(loopLabels[next]), 0, c.Now())
+	})
+	onPlayerShortcut(0, ui.KeyBracketLeft, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || !a.playerABLoopAvailable() {
+			return
+		}
+		a.setPlayerABLoopA()
+		ex.gestureOSD.Show(playerGestureOSDSpeed, tr("已设置 A-B 起点 A"), 0, c.Now())
+	})
+	onPlayerShortcut(0, ui.KeyBracketRight, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if !shortcutBlocked() && a.setPlayerABLoopB() {
+			ex.gestureOSD.Show(playerGestureOSDSpeed, tr("已设置 A-B 终点 B"), 0, c.Now())
+		}
+	})
+	onPlayerShortcut(0, ui.KeyBackslash, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || ex.abLoopA < 0 {
+			return
+		}
+		a.applyPlayerABLoop(-1, -1)
+		ex.gestureOSD.Show(playerGestureOSDSpeed, tr("已清除 A-B 循环"), 0, c.Now())
+	})
+
 	vp := a.player.video
 	attached := a.activePlayerAttached()
 	pos := a.currentPlayerPositionAt(now)
+	// Tier-2 session controls: zap countdown, relay A-B loop and the finite
+	// end-of-media loop handoff. A list-loop switch replaces the player, so the
+	// frame clock's locals are refreshed before the watchdogs read them.
+	if a.stepPlayerSessionControls(c, ex, now, zapAllowed()) {
+		vp = a.player.video
+		attached = a.activePlayerAttached()
+		pos = a.currentPlayerPositionAt(now)
+	}
 	// APTV Ch. 7.4: tick the FusionSync dual-ready gate. While it holds, the
 	// loader counts down and the frame clock keeps the countdown live.
 	if attached && vp != nil && a.player.fusionAudioVideo != nil && a.playerExtra().fusionSyncHoldActive {
@@ -11722,7 +12283,6 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 					a.player.relaySess != nil && !a.isCurrentMediaFinite(0) &&
 					!ex.fusionSyncHoldActive {
 					relayStallObserved = true
-					now := c.Now()
 					if ex.observeRelayLivePosition(now, a.player.loadReqID, vp.Position()) {
 						if ex.liveStallReconnects >= 3 {
 							ex.liveStallSince = now
@@ -11864,8 +12424,16 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		if a.player.miniMode || a.player.drawerOpen || a.player.dlnaModalOpen || a.player.loadErr != "" {
 			return false
 		}
+		switch a.settings.mouseWheelMode {
+		case "disabled":
+			return false
+		case "channel":
+			a.applyPlayerWheelChannel(c.Now(), ev.DY)
+			return true
+		}
 		prevMuted := a.player.muted
-		vol, muted, changed := ex.wheelVolAccum.Apply(c.Now(), a.player.volume, prevMuted, ev.DY)
+		ceiling := a.playerVolumeCeiling()
+		vol, muted, changed := ex.wheelVolAccum.ApplyBoosted(c.Now(), a.player.volume, prevMuted, ev.DY, ceiling)
 		if !changed {
 			return true
 		}
@@ -11894,7 +12462,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		holdsChrome := func(menu, draggingVolume bool) bool {
 			return a.player.drawerOpen || a.player.dlnaModalOpen || a.player.volumePopoverOpen ||
-				ex.fusionCalOpen || ex.subAdjustMode || menu || ex.seekDragging || draggingVolume
+				ex.fusionCalOpen || ex.subAdjustMode || ex.videoAdjustOpen || menu || ex.seekDragging || draggingVolume
 		}
 		held := holdsChrome(menuWasOpen, ex.volumeDragging)
 		// A menu temporarily holds the chrome, and may itself issue a hide
@@ -12471,7 +13039,13 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								ui.Box(c).Size(1, 14).Shrink(0).Background(ui.RGBA(255, 255, 255, 0.14))
 							}
 							ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-								sl := aptvGlassSlider(c.Key("pw-seek"), &a.player.seekPos, 0, 1, tr("播放进度"), "").KeepFocus()
+								seekMarks := aptvSliderMarks{}
+								if playerABLoopArmed(ex.abLoopA, ex.abLoopB) && effDur > 0 {
+									seekMarks.ABStart = ex.abLoopA
+									seekMarks.ABEnd = ex.abLoopB
+									seekMarks.ABDuration = effDur.Seconds()
+								}
+								sl := aptvGlassSliderWithMarks(c.Key("pw-seek"), &a.player.seekPos, 0, 1, tr("播放进度"), "", seekMarks).KeepFocus()
 								canSeek := !ex.fusionCalOpen && !ex.subAdjustMode
 								sl.Disabled(!canSeek)
 								// Dragged, not Pressed: Pressed marks the slider clickable,
@@ -12836,6 +13410,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								a.player.volumePopoverOpen = false
 								ex.openMenuActive = true
 								aspectLabel := playerAspectLabel(a.settings.language, aspectLabels[min(max(a.player.aspectIdx, 0), len(aspectLabels)-1)])
+								videoOK, noNativeTip := a.playerVideoControlsMenuState(tr)
 								m.Submenu(tr("画面显示")+localeColon(a.settings.language)+aspectLabel, func(sm *ui.Menu) {
 									for i, lbl := range aspectLabels {
 										if sm.Item(playerAspectLabel(a.settings.language, lbl)).Checked(a.player.aspectIdx == i).Chosen() {
@@ -12844,6 +13419,33 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 												surf.SetAspectMode(i)
 											}
 										}
+									}
+									sm.Separator()
+									transform := player.NormalizeVideoTransform(a.player.videoTransform)
+									if sm.Item(tr("旋转 90° (Shift+R)")).Disabled(!videoOK).Tooltip(noNativeTip).Chosen() && videoOK {
+										transform.RotateDeg = (transform.RotateDeg + 90) % 360
+										a.applyPlayerVideoTransform(transform)
+									}
+									if sm.Item(tr("水平翻转 (Shift+H)")).Checked(transform.FlipH).Disabled(!videoOK).Tooltip(noNativeTip).Chosen() && videoOK {
+										transform.FlipH = !transform.FlipH
+										a.applyPlayerVideoTransform(transform)
+									}
+									if sm.Item(tr("垂直翻转 (Shift+V)")).Checked(transform.FlipV).Disabled(!videoOK).Tooltip(noNativeTip).Chosen() && videoOK {
+										transform.FlipV = !transform.FlipV
+										a.applyPlayerVideoTransform(transform)
+									}
+									zoomLabel := fmt.Sprintf("%d%%", int(math.Round(transform.Zoom*100)))
+									sm.Submenu(tr("画面缩放")+localeColon(a.settings.language)+zoomLabel, func(zm *ui.Menu) {
+										for _, preset := range playerZoomPresets {
+											if zm.Item(fmt.Sprintf("%d%%", int(math.Round(preset*100)))).Checked(math.Abs(transform.Zoom-preset) < 1e-9).Disabled(!videoOK).Tooltip(noNativeTip).Chosen() && videoOK {
+												transform.Zoom = preset
+												a.applyPlayerVideoTransform(transform)
+											}
+										}
+									}).Disabled(!videoOK).Tooltip(noNativeTip)
+									if sm.Item(tr("画面与色彩调节… (Shift+C)")).Disabled(!videoOK).Tooltip(noNativeTip).Chosen() && videoOK {
+										ex.videoAdjustOpen = true
+										a.player.volumePopoverOpen = false
 									}
 								})
 								audioLabel := tr("默认音轨")
@@ -12884,6 +13486,43 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										}
 									}
 								}).ID("playback-speed")
+								// Loop mode and A-B loop sit directly below 播放速度 and are
+								// only meaningful for finite media (live streams have their
+								// own continuous timeline).
+								if effDur > 0 || !a.isLiveUI() {
+									loopMode := playerLoopMode(a.settings.loopMode)
+									loopLabels := map[string]string{"off": "关闭", "single": "单曲循环", "list": "列表循环"}
+									m.Submenu(tr("循环模式")+localeColon(a.settings.language)+tr(loopLabels[loopMode])+" (L)", func(lm *ui.Menu) {
+										for _, mode := range []string{"off", "single", "list"} {
+											if lm.Item(tr(loopLabels[mode])).Checked(loopMode == mode).Chosen() {
+												a.settings.loopMode = mode
+												a.applyPlayerLoopMode()
+												_ = a.persistUIState()
+											}
+										}
+									})
+									abRange := playerABLoopRange(ex.abLoopA, ex.abLoopB)
+									abLabel := tr("A-B 循环")
+									if abRange != "" {
+										abLabel += localeColon(a.settings.language) + abRange
+									}
+									m.Submenu(abLabel, func(am *ui.Menu) {
+										canLoop := a.playerABLoopAvailable()
+										if am.Item(tr("设为起点 A ([)")).Disabled(!canLoop).Chosen() && canLoop {
+											a.setPlayerABLoopA()
+										}
+										if am.Item(tr("设为终点 B (])")).Disabled(!canLoop || ex.abLoopA < 0).Chosen() && canLoop && ex.abLoopA >= 0 {
+											a.setPlayerABLoopB()
+										}
+										if am.Item(tr("清除 A-B 循环 (\\)")).Disabled(ex.abLoopA < 0).Chosen() && ex.abLoopA >= 0 {
+											a.applyPlayerABLoop(-1, -1)
+										}
+										if abRange != "" {
+											am.Separator()
+											am.Item(abRange).Disabled(true)
+										}
+									})
+								}
 								a.buildPlayerSleepTimerSubmenu(m, now)
 								m.Separator()
 								if !miniChrome() || a.hasPlayerCompanionWindows() {
@@ -13142,7 +13781,16 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 						dockHovered = true
 					}
 					volPopEl.Children(func() {
-						volSl := aptvGlassSlider(c.Key("pw-vol"), &a.player.volume, 0, 1, tr("音量"), tr("音量"))
+						volMax := a.playerVolumeCeiling()
+						marks := aptvSliderMarks{}
+						if volMax > 1 {
+							marks.Unity = 1 / volMax
+						}
+						volTip := tr("音量")
+						if a.settings.allowVolumeBoost && a.hasNativePlayer() && !a.player.nativeSnap.VolumeBoostSupported {
+							volTip = tr("系统 AVPlayer 播放 HLS 时最高 100％，切换增强引擎支持 200％")
+						}
+						volSl := aptvGlassSliderWithMarks(c.Key("pw-vol"), &a.player.volume, 0, volMax, volTip, volTip, marks)
 						// Dragged, not Pressed: see the seek slider's note; a
 						// clickable focused slider would swallow Space/Enter.
 						_, _, volPressing := volSl.Dragged()
@@ -13154,6 +13802,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 							volDragging = true
 						}
 						if volSl.Changed() {
+							a.player.volume = min(volMax, max(0, a.player.volume))
 							unmuted := a.player.volume > 0 && a.player.muted && !a.mainPlayerMutedBySplit()
 							if unmuted {
 								a.player.muted = false
@@ -13161,14 +13810,27 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 							a.reportDLNAReceivedAudio(true, unmuted)
 							a.applyPlayerAudio(true, unmuted)
 						}
+						shownVol := clampPlaybackVolume(a.player.volume, volMax > 1)
+						ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(shownVol*100)))).
+							FontSize(10.5).FontWeight(600).Font("monospace").
+							TextColor(func() ui.Color {
+								if shownVol > 1+1e-9 {
+									return aptvBoostAmber
+								}
+								return ui.RGBA(255, 255, 255, 0.82)
+							}()).Shrink(0).SingleLine()
 					})
 				})
 			}
 
+			// Compact floating picture/color adjust card, built after the dock so
+			// its sliders stay above the glass pills.
+			if ex.videoAdjustOpen && paintControls && !a.player.miniMode && !a.player.drawerOpen {
+				a.renderPlayerVideoAdjustCard(c, dockSideInset, tr)
+			}
 			if seekActive {
 				dockHovered = true
-			}
-			// Dismiss the capsule whenever neither the trigger nor the bridge/capsule
+			} // Dismiss the capsule whenever neither the trigger nor the bridge/capsule
 			// owns hover and no volume drag is active. This includes the pointer
 			// leaving the window (it was inside on the previous frame), which used
 			// to keep the capsule stuck open; a companion drawer being open must not
@@ -13192,6 +13854,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			if a.player.drawerOpen && !miniChrome() {
 				// A drawer and the volume capsule never share the screen.
 				a.player.volumePopoverOpen = false
+				ex.videoAdjustOpen = false
 				a.renderPlayerCompanionPanel(c, routes, bar)
 			}
 			// Modal overlays paint last so nothing in the dock or the drawer can
@@ -13202,6 +13865,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				a.renderSubtitleAdjustBar(c)
 			}
 			a.renderFusionCalibrationOverlay(c)
+			// Numeric channel zap paints last: it is transient feedback that must
+			// stay readable over every other surface.
+			a.renderPlayerChannelZapOSD(c, barH, tr)
 		})
 	})
 

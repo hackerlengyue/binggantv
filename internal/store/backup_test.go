@@ -2132,3 +2132,55 @@ func TestBackupExportsLegacyOversizedVODMetadata(t *testing.T) {
 	}
 	check(src, long)
 }
+
+func TestBackupRestoreClampsPlaybackVolumeBeforePersisting(t *testing.T) {
+	for _, mode := range []BackupRestoreMode{BackupRestoreMerge, BackupRestoreReplace} {
+		for _, test := range []struct {
+			name, settings string
+			want           float64
+			invalid        bool
+		}{
+			{"legacy", `{"playbackVolume":1.75}`, 1, false},
+			{"off", `{"allowVolumeBoost":false,"playbackVolume":1.75}`, 1, false},
+			{"enabled", `{"allowVolumeBoost":true,"playbackVolume":1.75}`, 1.75, false},
+			{"upper", `{"allowVolumeBoost":true,"playbackVolume":3}`, 2, false},
+			{"lower", `{"allowVolumeBoost":true,"playbackVolume":-1}`, 0, false},
+			{"nonfinite", `{"allowVolumeBoost":true,"playbackVolume":1e999}`, 0, true},
+		} {
+			t.Run(string(mode)+"/"+test.name, func(t *testing.T) {
+				st, err := Open(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				raw, err := json.Marshal(BackupPayload{
+					Version: currentBackupVersion, ExportedAt: time.Now(),
+					Settings: map[string]string{uiStateSettingKey: test.settings},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = st.ImportBackup(raw, mode)
+				if test.invalid {
+					if err == nil {
+						t.Fatal("nonfinite playback volume was accepted")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved, ok, err := st.GetSetting(uiStateSettingKey)
+				if err != nil || !ok {
+					t.Fatalf("restored setting unavailable: %v", err)
+				}
+				var settings struct {
+					PlaybackVolume float64 `json:"playbackVolume"`
+				}
+				if err := json.Unmarshal([]byte(saved), &settings); err != nil || settings.PlaybackVolume != test.want {
+					t.Fatalf("saved %s, want playbackVolume %v (%v)", saved, test.want, err)
+				}
+			})
+		}
+	}
+}

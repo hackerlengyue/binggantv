@@ -9,6 +9,34 @@ private func replaceMedia(_ player: any MediaPlayerProtocol, with url: URL, opti
 @MainActor
 @Suite(.mediaFixture)
 struct SwiftKSPlayerLifecycleTests {
+    @Test func avPlayerInstallsGainForCurrentItemAndRetainsEarlyVolume() async throws {
+        let engine = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { engine.shutdown() }
+        var notified = false
+        engine.onSoftwareGainReady = { notified = true }
+        engine.softwareGain = 1.75
+        engine.prepareToPlay()
+        engine.replace(url: fixture("variants.mp4"), options: KSOptions())
+        engine.prepareToPlay()
+        try await waitFor("replacement audio mix") { engine.supportsSoftwareGain }
+        #expect(engine.player.currentItem?.audioMix?.inputParameters.isEmpty == false)
+        #expect(engine.softwareGain == 1.75)
+        #expect(notified)
+        engine.shutdown()
+        #expect(!engine.supportsSoftwareGain)
+    }
+
+    @Test func avPlayerDisablingLoopRestoresPauseAtEnd() async throws {
+        let options = KSOptions()
+        options.isLoopPlay = true
+        let engine = KSAVPlayer(url: fixture("silent.mp4"), options: options)
+        defer { engine.shutdown() }
+        engine.prepareToPlay()
+        try await waitFor("loop item") { engine.player.currentItem != nil }
+        engine.setLoopPlay(false)
+        #expect(engine.player.actionAtItemEnd == .pause)
+    }
+
     @Test(arguments: [false, true], [false, true])
     func synchronousProtocolReplacementKeepsTheNewAsset(useFFmpeg: Bool, offMain: Bool) async throws {
         let options = KSOptions()

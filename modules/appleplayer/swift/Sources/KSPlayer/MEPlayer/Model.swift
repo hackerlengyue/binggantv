@@ -458,6 +458,50 @@ public final class AudioFrame: PlaybackFrame {
         return pcmBuffer
     }
 
+    /// Scale the PCM planes before handing them to CoreMedia.
+    func applySoftwareGain(_ gain: Float) {
+        guard gain.isFinite, gain > 1.0001, let byteCount = sampleByteCount else { return }
+        for plane in data {
+            guard let plane else { continue }
+            switch commonFormat {
+            case .pcmFormatInt16:
+                let count = byteCount / MemoryLayout<Int16>.size
+                plane.withMemoryRebound(to: Int16.self, capacity: count) { samples in
+                    let peak = Double(Int16.max)
+                    for index in 0..<count {
+                        let sample = Float(Double(samples[index]) / peak)
+                        samples[index] = Int16((Double(softClipBoostSample(sample * gain)) * peak).rounded())
+                    }
+                }
+            case .pcmFormatInt32:
+                let count = byteCount / MemoryLayout<Int32>.size
+                plane.withMemoryRebound(to: Int32.self, capacity: count) { samples in
+                    let peak = Double(Int32.max)
+                    for index in 0..<count {
+                        let sample = Float(Double(samples[index]) / peak)
+                        samples[index] = Int32((Double(softClipBoostSample(sample * gain)) * peak).rounded())
+                    }
+                }
+            case .pcmFormatFloat32:
+                let count = byteCount / MemoryLayout<Float>.size
+                plane.withMemoryRebound(to: Float.self, capacity: count) { samples in
+                    for index in 0..<count {
+                        samples[index] = softClipBoostSample(samples[index] * gain)
+                    }
+                }
+            case .pcmFormatFloat64:
+                let count = byteCount / MemoryLayout<Double>.size
+                plane.withMemoryRebound(to: Double.self, capacity: count) { samples in
+                    for index in 0..<count {
+                        samples[index] = Double(softClipBoostSample(Float(samples[index]) * gain))
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
     public func toCMSampleBuffer() -> CMSampleBuffer? {
         guard let dataByteSize = sampleByteCount else { return nil }
         var outBlockListBuffer: CMBlockBuffer?

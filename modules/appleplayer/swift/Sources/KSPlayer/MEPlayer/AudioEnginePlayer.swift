@@ -154,8 +154,24 @@ public class AudioEnginePlayer: AudioOutput {
         set {
             engineLock.lock()
             defer { engineLock.unlock() }
-            desiredVolume = newValue
-            sourceNode?.volume = newValue
+            // Hardware volume is 0...1; levels above 100% travel through
+            // softwareGain and the render callback's soft clipper.
+            desiredVolume = min(1, max(0, newValue))
+            sourceNode?.volume = desiredVolume
+        }
+    }
+
+    /// softwareGain amplifies the PCM stream above the hardware volume ceiling.
+    /// It is safe to set from the UI thread; the render callback reads it under
+    /// the same lock as the format state.
+    public var softwareGain: Float {
+        get {
+            engineLock.withLock { renderState.currentSoftwareGain }
+        }
+        set {
+            engineLock.lock()
+            defer { engineLock.unlock() }
+            renderState.setSoftwareGain(newValue)
         }
     }
 
@@ -466,6 +482,8 @@ final class AudioEngineRenderState {
     // A short frame can be consumed and dequeued before the output unit's
     // post-render notification. Keep its clock sample until that notification.
     private var pendingClock: (frame: AudioFrame, readOffset: UInt32)?
+    /// Software gain for the 100%-200% boost, applied to copied Float32 samples.
+    private var softwareGain: Float = 1
     var prepareAudioFormat: ((AVAudioFormat, UInt64) -> Void)?
 
     deinit {
@@ -543,6 +561,18 @@ final class AudioEngineRenderState {
         os_unfair_lock_unlock(renderLock)
     }
 
+    var currentSoftwareGain: Float {
+        os_unfair_lock_lock(renderLock)
+        defer { os_unfair_lock_unlock(renderLock) }
+        return softwareGain
+    }
+
+    func setSoftwareGain(_ gain: Float) {
+        os_unfair_lock_lock(renderLock)
+        softwareGain = max(1, min(2, gain))
+        os_unfair_lock_unlock(renderLock)
+    }
+
     func flush(latency: TimeInterval) {
         os_unfair_lock_lock(renderLock)
         let oldRender = currentRender
@@ -574,6 +604,7 @@ final class AudioEngineRenderState {
             let expectedIsInterleaved = cachedIsInterleaved
             let expectedSampleSize = sampleSize
             let generation = renderGeneration
+            let gain = softwareGain
             let renderSource = render == nil ? source : nil
             os_unfair_lock_unlock(renderLock)
             guard expectedSampleSize > 0 else { break }
@@ -645,6 +676,15 @@ final class AudioEngineRenderState {
                     copied = available - available % Int(expectedSampleSize)
                     if copied > 0 {
                         output.copyMemory(from: source + Int(offset), byteCount: copied)
+                        if gain > 1.0001, expectedCommonFormat == .pcmFormatFloat32 {
+                            // Every plane (interleaved or not) is Float32; scale
+                            // only the samples just copied, never the whole buffer.
+                            let samples = output.assumingMemoryBound(to: Float.self)
+                            let count = copied / MemoryLayout<Float>.size
+                            for sampleIndex in 0..<count {
+                                samples[sampleIndex] = softClipBoostSample(samples[sampleIndex] * gain)
+                            }
+                        }
                         didCopySamples = true
                     }
                 }
@@ -695,6 +735,17 @@ final class AudioEngineRenderState {
             }
         }
     }
+}
+
+/// softClipBoostSample keeps the 200% software boost from clipping: samples
+/// below 0.95 pass through, louder peaks bend toward 1.0 with tanh.
+@inline(__always)
+func softClipBoostSample(_ value: Float) -> Float {
+    guard !value.isNaN else { return 0 }
+    let magnitude = abs(value)
+    guard magnitude > 0.95 else { return value }
+    let clipped = 0.95 + 0.05 * tanh((magnitude - 0.95) / 0.05)
+    return value < 0 ? -clipped : clipped
 }
 
 extension AVAudioEngine {

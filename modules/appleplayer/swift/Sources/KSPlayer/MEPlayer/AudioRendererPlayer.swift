@@ -32,8 +32,17 @@ public class AudioRendererPlayer: AudioOutput {
             renderer.volume
         }
         set {
-            renderer.volume = newValue
+            // The renderer's hardware volume tops out at 100%; louder levels
+            // come from softwareGain below.
+            renderer.volume = min(1, max(0, newValue))
         }
+    }
+
+    /// softwareGain scales PCM above the renderer's 100% volume ceiling. Reads
+    /// and writes are serialized with the enqueue path.
+    public var softwareGain: Float {
+        get { serializationQueue.sync { desiredSoftwareGain } }
+        set { serializationQueue.sync { desiredSoftwareGain = max(1, min(2, newValue)) } }
     }
 
     public var isMuted: Bool {
@@ -56,6 +65,7 @@ public class AudioRendererPlayer: AudioOutput {
     private let synchronizer = AVSampleBufferRenderSynchronizer()
     private let serializationQueue = DispatchQueue(label: "ks.player.serialization.queue")
     private var desiredRate: Float = 1
+    private var desiredSoftwareGain: Float = 1
     private var isPlaying = false
     private var needsAnchor = true
     private var pendingFrame: AudioFrame?
@@ -175,6 +185,7 @@ public class AudioRendererPlayer: AudioOutput {
                 frames = [merged]
             }
             for frame in frames {
+                frame.applySoftwareGain(desiredSoftwareGain)
                 guard let sampleBuffer = frame.toCMSampleBuffer() else { continue }
                 let channelCount = frame.channelCount
                 renderer.audioTimePitchAlgorithm = channelCount > 2 ? .spectral : .timeDomain
