@@ -3813,3 +3813,47 @@ func TestHDProbeConsumesManualPreviewRefresh(t *testing.T) {
 		t.Fatal("the HD capture left a duplicate manual refresh pending")
 	}
 }
+
+func TestRefreshManualPreviewIntentRetiredByPlaybackStart(t *testing.T) {
+	ch := model.Channel{model.KeyName: "Live", model.KeyURL: "https://example.test/live"}
+	a, cfg := newPreviewRefreshTestApp(t, ch)
+	a.disableVideoOpen = true
+	a.refreshAllPreviewsForActive()
+	key := a.channelProbeCacheKey(cfg, ch)
+	target := a.pagesExtra().manualPreviewTarget
+	if !a.hasManualPreviewKey(cfg, key) {
+		t.Fatal("refresh did not arm a capture")
+	}
+	a.openPlayerChannelBuiltin(cfg.ID, ch, cfg.Channels, nil, 0, true, nil, false, playerStartPoint{})
+	if a.hasManualPreviewKey(cfg, key) || target.current(a) {
+		t.Fatal("playback failed to retire the existing refresh and its queued callbacks")
+	}
+	a.refreshAllPreviewsForActive()
+	if !a.hasManualPreviewKey(cfg, key) {
+		t.Fatal("an explicit refresh during playback did not arm a new capture")
+	}
+}
+
+func TestRefreshForceChannelProbesRejectsCanceledDispatch(t *testing.T) {
+	ch := model.Channel{model.KeyName: "Live", model.KeyURL: "https://example.test/live"}
+	a, cfg := newPreviewRefreshTestApp(t, ch)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.appCtx = ctx
+	a.previewPaused = false
+	key := a.channelProbeCacheKey(cfg, ch)
+	seedPreviewRefreshTest(t, a, key)
+	a.previewMgr.SetLatency(key, preview.LatencyEntry{Reachable: true, DelayMs: 20})
+	jobs := make(chan func(), 1)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	a.forceChannelProbes(cfg, true, true)
+	publish := takeUICompletion(t, jobs)
+	cancel()
+	publish()
+	if len(a.pagesExtra().manualPreviewKeys) != 0 || a.previewMgr.IsMemoryThumbnailStale(key, time.Hour) {
+		t.Fatal("canceled scan changed preview state")
+	}
+	if _, ok := a.previewMgr.GetLatency(key); !ok {
+		t.Fatal("canceled scan invalidated a latency result")
+	}
+}

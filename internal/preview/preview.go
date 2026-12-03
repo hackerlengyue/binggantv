@@ -6418,6 +6418,14 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	return true
 }
 
+// PruneCanceledLatency removes manual jobs whose owners have canceled them,
+// so stale queue entries cannot block automatic probes.
+func (m *Manager) PruneCanceledLatency() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.prunePendingLatencyLocked()
+}
+
 func (m *Manager) prunePendingLatencyLocked() {
 	m.latPending = slices.DeleteFunc(m.latPending, func(job *latencyProbeJob) bool {
 		if m.latInFlight[job.key] != job {
@@ -6605,6 +6613,36 @@ func latencyProbePublicClient(client *http.Client, origin *url.URL) (*http.Clien
 }
 
 // ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
+// SupportsThumbnailInput reports whether a stream can be passed to the thumbnail decoder.
+func SupportsThumbnailInput(rawURL string) bool {
+	return validateFFmpegMediaInput(rawURL) == nil
+}
+
+// SupportsLatencyProbe reports whether the latency probe handles the stream's protocol.
+func SupportsLatencyProbe(rawURL string) bool {
+	_, _, scheme := latencyProbeTarget(rawURL)
+	switch scheme {
+	case "http", "https", "rtsp", "rtsps", "rtmp", "rtmps":
+		return true
+	}
+	return false
+}
+
+func latencyProbeTarget(rawURL string) (u *url.URL, host, scheme string) {
+	if strings.ContainsRune(rawURL, '\\') || isLocalMediaInput(rawURL) {
+		return nil, "", ""
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return nil, "", ""
+	}
+	host = source.NormalizeMediaHost(u.Hostname())
+	if host == "" {
+		return nil, "", ""
+	}
+	return u, host, strings.ToLower(u.Scheme)
+}
+
 func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua string, headers map[string]string) LatencyEntry {
 	return probeStreamLatency(ctx, client, rawURL, ua, headers, net.DefaultResolver.LookupNetIP, (&net.Dialer{}).DialContext)
 }
@@ -6620,18 +6658,7 @@ func probeStreamLatency(
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.ContainsRune(rawURL, '\\') || isLocalMediaInput(rawURL) {
-		return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-	}
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return LatencyEntry{Reachable: false, ProbedAt: time.Now()}
-	}
-	host := source.NormalizeMediaHost(u.Hostname())
-	if host == "" {
-		return LatencyEntry{ProbedAt: time.Now()}
-	}
-	scheme := strings.ToLower(u.Scheme)
+	u, host, scheme := latencyProbeTarget(rawURL)
 	switch scheme {
 	case "http", "https":
 		start := time.Now()

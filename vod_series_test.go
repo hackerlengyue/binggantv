@@ -509,10 +509,6 @@ func TestXtreamVODCrossOriginAndNonHTTPSchemeHeaderScoping(t *testing.T) {
 		t.Fatalf("non-HTTP target leaked Xtream portal credentials: ref=%q hdrs=%v", refRTSP, hdrsRTSP)
 	}
 
-	// Verify SeriesInfo metadata helper preserves non-empty fields without panicking.
-	if got := filterSeriesItems([]source.SeriesItem{{Name: "Arcane", CategoryName: "Anim", Cast: "Hailee"}}, "Anim", "hailee"); len(got) != 1 {
-		t.Fatalf("expected filterSeriesItems to match cast + category, got %+v", got)
-	}
 }
 
 func TestVODSeriesToolbarFilterIntegration(t *testing.T) {
@@ -1282,5 +1278,157 @@ func TestVODSeriesCachesBoundAndPrune(t *testing.T) {
 	a.trimDesktopMemoryCaches()
 	if len(st.vodByCfg) != 0 {
 		t.Fatal("desktop pressure left the VOD cache populated")
+	}
+}
+
+func TestVODCatalogProjectionCache(t *testing.T) {
+	entry := &vodCatalogCacheEntry{
+		items: []model.Channel{
+			{model.KeyEntryID: "film", model.KeyName: "Cinema", model.KeyVODYear: "2024", model.KeyGroupTitle: "Movies"},
+			{model.KeyEntryID: "doc", model.KeyName: "Ocean", model.KeyVODYear: "2024", model.KeyGroupTitle: "Documentaries"},
+		},
+		cats: []string{"Movies", "Documentaries"},
+	}
+	view := entry.catalogView()
+	first := view.project(entry.items, "", " 2024 ")
+	if len(first.items) != 2 || first.selectedIndex("doc") != 1 || first.selectedIndex("") != -1 {
+		t.Fatalf("year search or ID lookup failed: %+v", first)
+	}
+	if cached := entry.catalogView().project(entry.items, "", "2024"); cached != first {
+		t.Fatal("normalized query missed the cache")
+	}
+	filtered := view.project(entry.items, "Documentaries", "2024")
+	if filtered == first || len(filtered.items) != 1 || filtered.selectedIndex("doc") != 0 {
+		t.Fatalf("category change did not rebuild the index: %+v", filtered)
+	}
+	if projected := view.project(entry.items, "Documentaries", "cinema"); len(projected.items) != 0 {
+		t.Fatalf("query change returned stale matches: %+v", projected)
+	}
+	entry.gen++
+	entry.items = nil
+	entry.cats = nil
+	view = entry.catalogView()
+	if view.stats.totalVisible != "0" || len(view.project(entry.items, "", "2024").items) != 0 {
+		t.Fatal("catalog generation change retained the old index or counts")
+	}
+}
+
+func TestSeriesCatalogProjectionCache(t *testing.T) {
+	entry := &seriesCatalogCacheEntry{
+		items: []source.SeriesItem{
+			{SeriesID: "arcane", Name: "Arcane", CategoryName: "Animation", Cast: "Hailee"},
+			{SeriesID: "other", Name: "Arcane Extras", CategoryName: "Documentaries"},
+		},
+		cats: []string{"Animation", "Documentaries"},
+	}
+	view := entry.catalogView()
+	first := view.project(entry.items, "Animation", "Hailee")
+	if len(first.items) != 1 || first.selectedIndex("arcane") != 0 {
+		t.Fatalf("cast search or ID lookup failed: %+v", first)
+	}
+	if cached := entry.catalogView().project(entry.items, "Animation", "  hailee "); cached != first {
+		t.Fatal("normalized query missed the cache")
+	}
+	if len(view.project(entry.items, "Documentaries", "Hailee").items) != 0 {
+		t.Fatal("category change returned an old match")
+	}
+	if got := view.project(entry.items, "Documentaries", "arcane"); got.selectedIndex("other") != 0 {
+		t.Fatal("query change failed to find the new selection")
+	}
+	entry.gen++
+	entry.items = append(entry.items, source.SeriesItem{SeriesID: "new", Name: "Arcane Bonus", CategoryName: "Documentaries"})
+	view = entry.catalogView()
+	if view.stats.groupCounts["Documentaries"] != "2" || view.project(entry.items, "Documentaries", "arcane").selectedIndex("new") != 1 {
+		t.Fatal("generation change retained the old counts or ID index")
+	}
+}
+
+func TestVODProxyErrorRetiresPendingCatalogRequests(t *testing.T) {
+	a := &app{settings: uiSettings{useCustomProxy: true, customProxyType: "HTTP", customProxyAddr: "invalid proxy address"}}
+	t.Cleanup(a.shutdownVODSeries)
+	cfg := &model.Config{ID: "catalog", Type: model.ConfigTypeXtream}
+	item := source.SeriesItem{SeriesID: "series"}
+	vod, series, info := a.vodCacheEntryFor(cfg), a.seriesCacheEntryFor(cfg), a.seriesInfoCacheEntryFor(cfg, item.SeriesID)
+	st := a.vodSeries()
+	tests := []struct {
+		slot    string
+		gen     *uint64
+		loading *bool
+		err     *error
+		refresh func()
+	}{
+		{"vod:" + cfg.ID, &vod.gen, &vod.loading, &vod.err, func() { a.ensureVODLoaded(cfg, true) }},
+		{"series:" + cfg.ID, &series.gen, &series.loading, &series.err, func() { a.ensureSeriesLoaded(cfg, true) }},
+		{"info:" + seriesInfoCacheKey(cfg.ID, item.SeriesID), &info.gen, &info.loading, &info.err, func() { a.ensureSeriesInfoLoaded(cfg, item, true) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.slot, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			*tc.gen, *tc.loading = 1, true
+			st.registerCancel(tc.slot, cancel)
+			tc.refresh()
+			if ctx.Err() == nil || *tc.gen != 2 || *tc.loading || !errors.Is(*tc.err, errVODProxySetup) {
+				t.Fatalf("old request survived proxy failure: ctx=%v, gen=%d, loading=%t, err=%v", ctx.Err(), *tc.gen, *tc.loading, *tc.err)
+			}
+			st.cancelMu.Lock()
+			_, registered := st.cancels[tc.slot]
+			st.cancelMu.Unlock()
+			if registered {
+				t.Fatal("canceled request still owns its slot")
+			}
+		})
+	}
+}
+
+func TestSeriesEpisodeListVirtualizesAndPlaysVisibleEpisode(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.disableVideoOpen = true
+	cfg := &model.Config{ID: "catalog", Type: model.ConfigTypeXtream}
+	a.setConfigs([]*model.Config{cfg})
+	st := a.vodSeries()
+	st.modalOpen, st.modalCfgID = true, cfg.ID
+	st.modalSeries = source.SeriesItem{SeriesID: "series", Name: "Long Series"}
+	entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+	entry.loaded = true
+	episodes := make([]source.SeriesEpisode, 1000)
+	for i := range episodes {
+		title := fmt.Sprintf("Episode %04d", i+1)
+		episodes[i] = source.SeriesEpisode{
+			Season: 1, EpisodeNum: i + 1, Title: title,
+			Channel: model.Channel{model.KeyName: title, model.KeyURL: "https://example.test/" + title},
+		}
+	}
+	episodes[0].ID = "first"
+	entry.info = &source.SeriesInfoResult{Series: st.modalSeries, Seasons: []source.SeriesSeason{{SeasonNumber: 1, Episodes: episodes}}}
+	tester := ui.NewTester(a.renderSeriesPickerModal, 920, 720)
+	tester.Frame()
+	if !tester.HasText("Episode 0001") || tester.HasText("Episode 1000") || len(tester.Texts()) > 100 {
+		t.Fatalf("unexpected episode list size: %d labels", len(tester.Texts()))
+	}
+	if err := tester.Click("播放 Episode 0001"); err != nil {
+		t.Fatal(err)
+	}
+	if st.modalOpen || a.player.playlistIdx != 0 || a.player.channel.Name() != "Episode 0001" {
+		t.Fatal("virtual row did not play the visible episode")
+	}
+}
+
+func TestVODCategoryPillsIncludeSelectionBeyondCap(t *testing.T) {
+	a := &app{settings: uiSettings{language: "简体中文"}, selectedFilter: "Category 200"}
+	entry := &vodCatalogCacheEntry{}
+	for i := 1; i <= 200; i++ {
+		entry.cats = append(entry.cats, fmt.Sprintf("Category %03d", i))
+	}
+	stats := entry.catalogView().stats
+	tester := ui.NewTester(func(c *ui.Context) {
+		a.renderVODSeriesCategoryPills(c, "vod", stats)
+	}, 920, 160)
+	if !tester.HasText("Category 048") || tester.HasText("Category 049") || !tester.HasText("Category 200") {
+		t.Fatalf("unexpected category pills: %v", tester.Texts())
+	}
+	if len(stats.opts) != 201 {
+		t.Fatal("the toolbar no longer has the full category list")
 	}
 }

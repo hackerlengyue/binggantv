@@ -169,6 +169,14 @@ type playerChannelListKey struct {
 	first    *model.Channel
 }
 
+type playerEPGFilterKey struct {
+	result  *epg.LookupResult
+	length  int
+	day     string
+	allRows bool
+	query   string
+}
+
 type epgRowTimeLabels struct {
 	start string
 	meta  string
@@ -228,6 +236,7 @@ type playerExtraState struct {
 	// adjust card and the session-local A-B loop (seconds; negative A is
 	// unset). None of it is persisted.
 	channelZap           playerChannelZapBuffer
+	channelZapTarget     playerChannelZapTarget
 	channelZapError      string
 	channelZapOK         bool
 	channelZapErrorUntil time.Time
@@ -338,6 +347,7 @@ type playerExtraState struct {
 	externalHandoffSeq          uint64
 	testOffloadedExternalLaunch func(player.ExternalPlayerKind, string) error
 	playbackRecoveryDeferred    bool
+	routeSpeedCancel            context.CancelFunc
 
 	// Live playback stall detector: recovers when a live stream stops advancing
 	// mid-playback (e.g. upstream stall or dropped CDN segment).
@@ -378,6 +388,8 @@ type playerExtraState struct {
 	fusionCalHoldDir  int
 
 	// Cached EPG day strip & effective stops, rebuilt only when the lookup changes.
+	epgFilterKey       playerEPGFilterKey
+	epgFilteredIndices []int
 	epgCacheResult     *epg.LookupResult
 	epgCacheLen        int
 	epgCacheLang       i18n.Lang
@@ -1825,6 +1837,8 @@ func (a *app) clearLivePlayerEPG() {
 	ex.epgFetchedDay = ""
 	ex.epgSelectedDate = time.Time{}
 	ex.epgCacheResult = nil
+	ex.epgFilterKey = playerEPGFilterKey{}
+	ex.epgFilteredIndices = nil
 	ex.epgDays = nil
 	ex.epgEffStops = nil
 	ex.epgDayBuckets = nil
@@ -2078,6 +2092,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	a.cancelDesktopPlaybackResume()
 	a.stopPlayerDLNAReplayGuard()
 	ex := a.playerExtra()
+	a.cancelPlayerRoutesSpeedTest(ex)
 	ex.playbackRecoveryDeferred = false
 	// A handoff still waiting on this load is abandoned when the load is
 	// replaced or stopped: it will never confirm startup or fail terminally.
@@ -3210,6 +3225,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		// Release router/LAN bandwidth from in-flight background thumbnail or
 		// latency captures before opening a live stream (e.g. 4K udpxy).
 		a.previewMgr.CancelAll()
+		a.clearManualPreviewKeys()
 	}
 
 	var lookupProgressID, lookupLegacyProgressID string
@@ -9951,7 +9967,7 @@ func (a *app) commitPlayerChannelZap(now time.Time, allowed bool) bool {
 	if digits == "" || !allowed {
 		return false
 	}
-	idx, _, ok := resolveChannelZapTarget(a.player.playlist, digits)
+	idx, _, ok := ex.resolveChannelZapTarget(a.player.playlist, digits)
 	if !ok {
 		ex.channelZapError = "无对应频道"
 		ex.channelZapErrorUntil = now.Add(1200 * time.Millisecond)
@@ -15151,6 +15167,8 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 		}
 	}
 
+	ex.epgFilterKey = playerEPGFilterKey{}
+	ex.epgFilteredIndices = nil
 	ex.epgCacheResult = res
 	ex.epgCacheLen = len(progs)
 	ex.epgCacheLang = lang
@@ -15411,7 +15429,7 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle
 			dayTotalCount = len(progs)
 		}
 		if searchNorm != "" {
-			filteredIndices = filterEPGProgrammeIndices(progs, dayIndices, allRows, searchNorm)
+			filteredIndices = ex.filteredEPGProgrammeIndices(a.player.epgSelectedDay, progs, dayIndices, allRows, searchNorm)
 			rowCount = len(filteredIndices)
 		} else {
 			rowCount = dayTotalCount
@@ -15744,6 +15762,15 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle
 		})
 
 	})
+}
+
+func (ex *playerExtraState) filteredEPGProgrammeIndices(day string, progs []epg.Programme, dayIndices []int, allRows bool, query string) []int {
+	key := playerEPGFilterKey{result: ex.epgCacheResult, length: ex.epgCacheLen, day: day, allRows: allRows, query: query}
+	if ex.epgFilterKey != key {
+		ex.epgFilterKey = key
+		ex.epgFilteredIndices = filterEPGProgrammeIndices(progs, dayIndices, allRows, query)
+	}
+	return ex.epgFilteredIndices
 }
 
 // filterEPGProgrammeIndices filters the displayed day's programme indices by a
@@ -16262,7 +16289,25 @@ func (a *app) playerRouteProbeTarget(cfg *model.Config, ch model.Channel) player
 	return playerRouteProbe{channel: ch, url: streamURL, key: a.channelProbeCacheKeyForURL(cfg, ch, streamURL)}
 }
 
+func (a *app) cancelPlayerRoutesSpeedTest(ex *playerExtraState) {
+	if ex.routeSpeedCancel == nil {
+		return
+	}
+	ex.routeSpeedCancel()
+	ex.routeSpeedCancel = nil
+	if a.previewMgr != nil {
+		a.previewMgr.PruneCanceledLatency()
+	}
+}
+
 func (a *app) startPlayerRoutesSpeedTest(cfg *model.Config, targets []playerRouteProbe) {
+	ex := a.playerExtra()
+	a.cancelPlayerRoutesSpeedTest(ex)
+	if a.previewMgr == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(a.baseContext())
+	ex.routeSpeedCancel = cancel
 	unqueued := 0
 	for _, target := range targets {
 		if target.key == "" {
@@ -16270,7 +16315,7 @@ func (a *app) startPlayerRoutesSpeedTest(cfg *model.Config, targets []playerRout
 			continue
 		}
 		ua, ref, headers := a.probeHeadersForChannelURL(cfg, target.channel, target.url)
-		if !a.requestChannelLatency(cfg, target.channel, target.key, target.url, ua, ref, headers, true) {
+		if !a.requestChannelLatency(ctx, cfg, target.channel, target.key, target.url, ua, ref, headers, true) {
 			unqueued++
 		}
 	}
@@ -16478,9 +16523,18 @@ func (a *app) togglePlayerPiP() {
 
 func (ex *playerExtraState) invalidateChannelList() {
 	ex.playlistRev++
+	ex.channelZapTarget = playerChannelZapTarget{}
 	ex.chListCacheKey = playerChannelListKey{}
 	ex.chListVisible = nil
 	ex.chListSearch = nil
+}
+
+func (ex *playerExtraState) playlistCacheKey(playlist []model.Channel) playerChannelListKey {
+	key := playerChannelListKey{length: len(playlist), revision: ex.playlistRev}
+	if len(playlist) > 0 {
+		key.first = &playlist[0]
+	}
+	return key
 }
 
 // playerChannelListVisible returns the cached indices of the playlist channels
@@ -16490,10 +16544,7 @@ func (ex *playerExtraState) invalidateChannelList() {
 func (a *app) playerChannelListVisible() []int {
 	ex := a.playerExtra()
 	playlist := a.player.playlist
-	key := playerChannelListKey{length: len(playlist), revision: ex.playlistRev}
-	if len(playlist) > 0 {
-		key.first = &playlist[0]
-	}
+	key := ex.playlistCacheKey(playlist)
 	if key != ex.chListCacheKey {
 		ex.chListCacheKey = key
 		ex.chListVisible = nil

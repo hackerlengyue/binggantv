@@ -705,3 +705,30 @@ func TestPlayerEnterShortcutOnlyClaimsActiveModes(t *testing.T) {
 		t.Fatal("Enter did not save the subtitle position")
 	}
 }
+
+func TestPlayerChannelZapCachesHitsAndMissesForPlaylistRevision(t *testing.T) {
+	ex := &playerExtraState{}
+	playlist := []model.Channel{
+		{model.KeyTvgChno: "42", model.KeyName: "Original"},
+		{model.KeyName: "Second"},
+	}
+	check := func(digits string, wantIdx int, wantName string, wantOK bool) {
+		t.Helper()
+		idx, name, ok := ex.resolveChannelZapTarget(playlist, digits)
+		if idx != wantIdx || name != wantName || ok != wantOK {
+			t.Fatalf("zap %s = (%d, %q, %t), want (%d, %q, %t)", digits, idx, name, ok, wantIdx, wantName, wantOK)
+		}
+	}
+	check("42", 0, "Original", true)
+	playlist[0][model.KeyName] = "Renamed"
+	check("42", 0, "Original", true)
+	ex.invalidateChannelList()
+	check("42", 0, "Renamed", true)
+	check("57", 0, "", false)
+	playlist[1][model.KeyTvgChno] = "57"
+	check("57", 0, "", false)
+	playlist = append([]model.Channel(nil), playlist...)
+	check("57", 1, "Second", true)
+	playlist = playlist[:1]
+	check("57", 0, "", false)
+}

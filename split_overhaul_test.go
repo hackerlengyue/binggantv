@@ -1027,3 +1027,37 @@ func TestSplitPresetReferencesBaseChannelAndFavoritedMedia(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitPresetPopoverActionsShareTheirPresetRow(t *testing.T) {
+	a := &app{settings: uiSettings{language: "简体中文"}}
+	s := &splitWindowState{
+		presetsLoaded: true, presetMenuOpen: true,
+		presets: []splitPreset{{ID: "a", Name: "Layout A"}, {ID: "b", Name: "Layout B"}},
+	}
+	tester := ui.NewTester(func(c *ui.Context) {
+		anchor := ui.Button(c.Key("anchor"), "Presets")
+		a.renderSplitPresets(c, s, anchor)
+	}, 800, 600)
+	tester.Frame()
+	for _, p := range s.presets {
+		load, ok := tester.Find(p.Name)
+		if !ok || load.H == 0 {
+			t.Fatalf("preset %s load button is missing: %+v", p.ID, load)
+		}
+		lastX := load.X
+		for _, action := range []string{"覆盖", "重命名", "删除"} {
+			label := action + " " + p.Name
+			rect, found := tester.Find(label)
+			if !found || rect.H == 0 || rect.X <= lastX || rect.Y >= load.Y+load.H || rect.Y+rect.H <= load.Y {
+				t.Fatalf("%s bounds %+v are not beside the load button %+v", label, rect, load)
+			}
+			lastX = rect.X
+		}
+	}
+	if err := tester.Click("重命名 Layout B"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.presetModalOpen || s.presetModalID != "b" {
+		t.Fatal("second preset's rename button targeted the wrong row")
+	}
+}

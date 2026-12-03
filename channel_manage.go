@@ -3231,11 +3231,11 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 		}
 	}
 	if needLatency {
-		a.requestChannelLatency(cfg, ch, key, ch.URL(), ua, ref, hdrs, forceLatency)
+		a.requestChannelLatency(a.baseContext(), cfg, ch, key, ch.URL(), ua, ref, hdrs, forceLatency)
 	}
 }
 
-func (a *app) requestChannelLatency(cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool) bool {
+func (a *app) requestChannelLatency(ctx context.Context, cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool) bool {
 	client, err := a.httpClientForChannel(cfg, ch)
 	if err != nil {
 		return false
@@ -3250,9 +3250,9 @@ func (a *app) requestChannelLatency(cfg *model.Config, ch model.Channel, key, st
 		a.dispatchTo(winScopeMain|winScopePlayer, func() {})
 	}
 	if force {
-		return a.previewMgr.RefreshLatency(a.baseContext(), client, key, streamURL, ua, headers, onDone)
+		return a.previewMgr.RefreshLatency(ctx, client, key, streamURL, ua, headers, onDone)
 	}
-	a.previewMgr.RequestLatency(a.baseContext(), client, key, streamURL, ua, headers, onDone)
+	a.previewMgr.RequestLatency(ctx, client, key, streamURL, ua, headers, onDone)
 	return true
 }
 
@@ -5164,7 +5164,11 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 		})
 	}
 	if a.hasDispatcher() {
-		go scan()
+		done := a.beginShutdownWorker()
+		go func() {
+			defer done()
+			scan()
+		}()
 	} else {
 		scan()
 	}

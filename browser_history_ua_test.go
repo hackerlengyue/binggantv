@@ -817,3 +817,53 @@ func TestBrowserHistoryFiltersLegacyURLsByRedactedDisplay(t *testing.T) {
 		t.Fatalf("browser error status = %q, %t", msg, isErr)
 	}
 }
+
+func TestBrowserDrainRecordsNativeUAOnlyForCurrentPage(t *testing.T) {
+	st := newBrowserWindowState()
+	tab := st.activeTabLocked()
+	tab.webView = &mygo.WebView{}
+	tab.viewGen = 1
+	req := browserDrainRequest{tab: tab, webView: tab.webView, viewGen: 1}
+	st.recordBrowserDrainUA(req, "  Native WebView2 UA  ", true)
+	if tab.userAgent != "  Native WebView2 UA  " || st.windowsDefaultUA != "Native WebView2 UA" {
+		t.Fatalf("drain recorded tab UA %q and default UA %q", tab.userAgent, st.windowsDefaultUA)
+	}
+	st.recordBrowserDrainUA(req, "Later UA", true)
+	if st.windowsDefaultUA != "Native WebView2 UA" {
+		t.Fatal("later drain replaced the captured default")
+	}
+	st.windowsDefaultUA = ""
+	tab.uaGen++
+	st.recordBrowserDrainUA(req, "Stale UA", true)
+	if tab.userAgent != "Later UA" || st.windowsDefaultUA != "" {
+		t.Fatal("stale drain recorded a user agent after a UA change")
+	}
+	req.uaGen = tab.uaGen
+	st.recordBrowserDrainUA(req, "Non-Windows UA", false)
+	if tab.userAgent != "Non-Windows UA" || st.windowsDefaultUA != "" {
+		t.Fatal("non-Windows drain wrote the WebView2 default")
+	}
+}
+
+func TestBrowserUARecreationDefersBackgroundTabsAndClearsIndicators(t *testing.T) {
+	st := newBrowserWindowState()
+	active := st.activeTabLocked()
+	background := &browserTab{id: "background"}
+	st.tabs = append(st.tabs, background)
+	for _, tab := range []*browserTab{active, background} {
+		tab.url = "https://example.test/"
+		tab.committedURL = tab.url
+		tab.webView = &mygo.WebView{}
+		tab.viewGen = 1
+		tab.audible, tab.canGoBack, tab.canGoForward = true, true, true
+		st.mu.Lock()
+		target := st.detachBrowserViewForUALocked(tab, tab == active)
+		st.mu.Unlock()
+		if tab.webView != nil || tab.audible || tab.canGoBack || tab.canGoForward || tab.viewGen != 2 {
+			t.Fatalf("retired view left stale tab state: %+v", tab)
+		}
+		if (target != "") != (tab == active) || tab.url != "https://example.test/" {
+			t.Fatalf("active=%t, immediate target=%q, saved tab URL=%q", tab == active, target, tab.url)
+		}
+	}
+}

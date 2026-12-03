@@ -623,46 +623,46 @@ func (a *app) renderSplitPresets(c *ui.Context, s *splitWindowState, anchor ui.E
 						if row.Hovered() {
 							row.Background(splitPickerHoverFill)
 						}
-						load := ui.ButtonBase(c.Key("sp-preset-load-"+preset.ID)).Row().Grow(1).MinWidth(0).
-							Gap(8).AlignItems(ui.Center).Padding(2, 4).Radius(4).
-							Cursor(ui.CursorPointer).KeepFocus().Label(preset.Name)
-						load.Children(func() {
-							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								ui.Text(c, preset.Name).FontSize(12).FontWeight(500).TextColor(tk.Text).SingleLine()
-								ui.Text(c, fmt.Sprintf("%s · %d/%d", splitLayoutTag(tr, preset.LayoutMode), len(preset.Slots), splitLayoutSlotCount(preset.LayoutMode))).
-									FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
+						row.Children(func() {
+							load := ui.ButtonBase(c.Key("sp-preset-load-"+preset.ID)).Row().Grow(1).MinWidth(0).
+								Gap(8).AlignItems(ui.Center).Padding(2, 4).Radius(4).
+								Cursor(ui.CursorPointer).KeepFocus().Label(preset.Name)
+							load.Children(func() {
+								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+									ui.Text(c, preset.Name).FontSize(12).FontWeight(500).TextColor(tk.Text).SingleLine()
+									ui.Text(c, fmt.Sprintf("%s · %d/%d", splitLayoutTag(tr, preset.LayoutMode), len(preset.Slots), splitLayoutSlotCount(preset.LayoutMode))).
+										FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
+								})
 							})
-						})
-						if load.Clicked() {
-							a.loadSplitPresetByID(s, preset.ID)
-							return
-						}
-						overwriteLabel := tr("覆盖") + " " + preset.Name
-						if splitGlassIcon(c, lucide.Save(), overwriteLabel, tr("覆盖"), false, false).KeepFocus().Clicked() {
-							skipped, err := a.overwriteSplitPreset(s, preset.ID)
-							if err != nil {
-								a.setNoticeFor(winScopeSplit, tr(err.Error()), true)
-							} else {
-								a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已更新预设「%s」", preset.Name))
-								if skipped > 0 {
-									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已跳过 %d 个临时/本地画面", skipped))
+							if load.Clicked() {
+								a.loadSplitPresetByID(s, preset.ID)
+								return
+							}
+							overwriteLabel := tr("覆盖") + " " + preset.Name
+							if splitGlassIcon(c.Key("sp-preset-overwrite-"+preset.ID), lucide.Save(), overwriteLabel, tr("覆盖"), false, false).KeepFocus().Clicked() {
+								skipped, err := a.overwriteSplitPreset(s, preset.ID)
+								if err != nil {
+									a.setNoticeFor(winScopeSplit, tr(err.Error()), true)
+								} else {
+									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已更新预设「%s」", preset.Name))
+									if skipped > 0 {
+										a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已跳过 %d 个临时/本地画面", skipped))
+									}
 								}
 							}
-						}
-						renameLabel := tr("重命名") + " " + preset.Name
-						if splitGlassIcon(c, lucide.Pencil(), renameLabel, tr("重命名"), false, false).KeepFocus().Clicked() {
-							a.openSplitPresetRenameModal(s, preset.ID)
-						}
-						deleteLabel := tr("删除") + " " + preset.Name
-						if splitGlassIcon(c, lucide.Trash2(), deleteLabel, tr("删除"), false, true).KeepFocus().Clicked() {
-							if err := a.deleteSplitPreset(s, preset.ID); err != nil {
-								a.setNoticeFor(winScopeSplit, tr(err.Error()), true)
-							} else {
-								a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已删除预设「%s」", preset.Name))
+							renameLabel := tr("重命名") + " " + preset.Name
+							if splitGlassIcon(c.Key("sp-preset-rename-"+preset.ID), lucide.Pencil(), renameLabel, tr("重命名"), false, false).KeepFocus().Clicked() {
+								a.openSplitPresetRenameModal(s, preset.ID)
 							}
-							// The slice shrank; rebuild the list next frame.
-							return
-						}
+							deleteLabel := tr("删除") + " " + preset.Name
+							if splitGlassIcon(c.Key("sp-preset-delete-"+preset.ID), lucide.Trash2(), deleteLabel, tr("删除"), false, true).KeepFocus().Clicked() {
+								if err := a.deleteSplitPreset(s, preset.ID); err != nil {
+									a.setNoticeFor(winScopeSplit, tr(err.Error()), true)
+								} else {
+									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已删除预设「%s」", preset.Name))
+								}
+							}
+						})
 					}
 				})
 			}).FillWidth().MaxHeight(260)

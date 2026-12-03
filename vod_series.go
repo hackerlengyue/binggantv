@@ -66,6 +66,7 @@ type vodCatalogCacheEntry struct {
 	items     []model.Channel
 	cats      []string
 	gen       uint64
+	catalog   mediaCatalogView[model.Channel]
 }
 
 type seriesCatalogCacheEntry struct {
@@ -76,6 +77,7 @@ type seriesCatalogCacheEntry struct {
 	items     []source.SeriesItem
 	cats      []string
 	gen       uint64
+	catalog   mediaCatalogView[source.SeriesItem]
 }
 
 const maxSeriesInfoCacheEntries = 64
@@ -465,8 +467,12 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	if !force && (entry.loaded || entry.loading) {
 		return
 	}
+	st := a.vodSeries()
+	slot := "vod:" + cfg.ID
 	client, err := a.httpClientForConfig(cfg)
 	if err != nil {
+		entry.gen++
+		st.registerCancel(slot, nil)
 		entry.loading = false
 		entry.err = errVODProxySetup
 		return
@@ -482,9 +488,7 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
 	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cfgID := cfgSnap.ID
-	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
-	slot := "vod:" + cfgID
 	token := st.registerCancel(slot, cancel)
 
 	go func() {
@@ -512,6 +516,7 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 				cur.err = fetchErr
 				return
 			}
+			cur.gen++ // A view may have cached the old items during the refresh.
 			cur.loaded = true
 			cur.err = nil
 			if res != nil {
@@ -533,8 +538,12 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	if !force && (entry.loaded || entry.loading) {
 		return
 	}
+	st := a.vodSeries()
+	slot := "series:" + cfg.ID
 	client, err := a.httpClientForConfig(cfg)
 	if err != nil {
+		entry.gen++
+		st.registerCancel(slot, nil)
 		entry.loading = false
 		entry.err = errVODProxySetup
 		return
@@ -550,9 +559,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
 	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cfgID := cfgSnap.ID
-	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
-	slot := "series:" + cfgID
 	token := st.registerCancel(slot, cancel)
 
 	go func() {
@@ -580,6 +587,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 				cur.err = fetchErr
 				return
 			}
+			cur.gen++ // A view may have cached the old items during the refresh.
 			cur.loaded = true
 			cur.err = nil
 			if res != nil {
@@ -617,8 +625,13 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	if !force && (entry.loaded || entry.loading) {
 		return
 	}
+	st := a.vodSeries()
+	cacheKey := seriesInfoCacheKey(cfg.ID, item.SeriesID)
+	slot := "info:" + cacheKey
 	client, err := a.httpClientForConfig(cfg)
 	if err != nil {
+		entry.gen++
+		st.registerCancel(slot, nil)
 		entry.loading = false
 		entry.err = errVODProxySetup
 		return
@@ -633,11 +646,8 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	// custom headers, expanded dynamic UA expressions, and the config's
 	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
 	cfgSnap := a.withEffectiveRequestHeaders(cfg)
-	cacheKey := seriesInfoCacheKey(cfgSnap.ID, item.SeriesID)
 	itemSnap := item
-	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
-	slot := "info:" + cacheKey
 	token := st.registerCancel(slot, cancel)
 
 	go func() {
@@ -704,99 +714,135 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	}()
 }
 
-// effectiveHomeToolbarFilterStats supplies Live categories in Live mode and
-// VOD/Series categories when viewing VOD or Series on an Xtream/Stalker config.
-func (a *app) effectiveHomeToolbarFilterStats(cfg *model.Config) toolbarFilterStats {
-	if !a.isVODOrSeriesMode(cfg) {
-		return a.toolbarFilterStatsFor(cfg)
-	}
-	st := a.vodSeries()
-	opts := []filterTabOption{{value: "", label: model.FilterAllChannels}}
-	groupLabels := make(map[string]string)
-	counts := make(map[string]int)
-	var cats []string
-	total := 0
+// Each entry lives under its config ID. Keep one catalog index per generation
+// and the most recent filter result shared by the mode bar and the grid.
+type mediaCatalogView[T any] struct {
+	gen    uint64
+	rows   []mediaCatalogSearchRow
+	stats  toolbarFilterStats
+	result *mediaCatalogProjection[T]
+}
 
-	switch st.activeTab {
-	case homeModeVOD:
-		entry := a.vodCacheEntryFor(cfg)
-		cats = entry.cats
-		total = len(entry.items)
-		for _, ch := range entry.items {
-			counts[ch.Group()]++
-		}
-	case homeModeSeries:
-		entry := a.seriesCacheEntryFor(cfg)
-		cats = entry.cats
-		total = len(entry.items)
-		for _, it := range entry.items {
-			counts[it.CategoryName]++
-		}
-	}
+type mediaCatalogSearchRow struct {
+	id, category string
+	fields       [5]string
+}
 
-	groupCounts := make(map[string]string, len(cats))
-	seen := make(map[string]bool, len(cats))
+type mediaCatalogProjection[T any] struct {
+	category, query string
+	items           []T
+	indexByID       map[string]int
+}
+
+func (p *mediaCatalogProjection[T]) selectedIndex(id string) int {
+	if index, ok := p.indexByID[id]; id != "" && ok {
+		return index
+	}
+	return -1
+}
+
+func (v *mediaCatalogView[T]) prepare(gen uint64, items []T, cats []string, describe func(T) mediaCatalogSearchRow) {
+	if v.stats.opts != nil && v.gen == gen {
+		return
+	}
+	counts := make(map[string]int, len(cats))
+	rows := make([]mediaCatalogSearchRow, len(items))
+	for i, item := range items {
+		row := describe(item)
+		for field, value := range row.fields {
+			row.fields[field] = strings.ToLower(value)
+		}
+		rows[i] = row
+		counts[row.category]++
+	}
+	stats := toolbarFilterStats{
+		opts:         []filterTabOption{{value: "", label: model.FilterAllChannels}},
+		groupLabels:  make(map[string]string, len(cats)),
+		groupCounts:  make(map[string]string, len(cats)),
+		totalVisible: strconv.Itoa(len(items)),
+	}
 	for _, cat := range cats {
-		if cat == "" || seen[cat] {
+		if cat == "" || stats.groupLabels[cat] != "" {
 			continue
 		}
-		seen[cat] = true
-		opts = append(opts, filterTabOption{value: cat, label: cat, lowerLabel: strings.ToLower(cat)})
-		groupLabels[cat] = cat
-		groupCounts[cat] = strconv.Itoa(counts[cat])
+		stats.opts = append(stats.opts, filterTabOption{value: cat, label: cat, lowerLabel: strings.ToLower(cat)})
+		stats.groupLabels[cat] = cat
+		stats.groupCounts[cat] = strconv.Itoa(counts[cat])
 	}
-	return toolbarFilterStats{
-		opts:         opts,
-		groupLabels:  groupLabels,
-		groupCounts:  groupCounts,
-		totalVisible: strconv.Itoa(total),
-	}
+	*v = mediaCatalogView[T]{gen: gen, rows: rows, stats: stats}
 }
 
-func filterVODItems(items []model.Channel, category, rawQuery string) []model.Channel {
-	q := strings.ToLower(strings.TrimSpace(rawQuery))
-	if category == "" && q == "" {
-		return items
+func (v *mediaCatalogView[T]) project(items []T, category, rawQuery string) *mediaCatalogProjection[T] {
+	query := normalizedChannelQuery(rawQuery)
+	if p := v.result; p != nil && p.category == category && p.query == query {
+		return p
 	}
-	out := make([]model.Channel, 0, len(items))
-	for _, ch := range items {
-		if category != "" && ch.Group() != category {
+	p := &mediaCatalogProjection[T]{category: category, query: query, indexByID: make(map[string]int)}
+	unfiltered := category == "" && query == ""
+	if unfiltered {
+		p.items = items
+	}
+	for i, row := range v.rows {
+		if category != "" && row.category != category {
 			continue
 		}
-		if q != "" {
-			if !strings.Contains(strings.ToLower(ch.Name()), q) &&
-				!strings.Contains(strings.ToLower(ch.Group()), q) &&
-				!strings.Contains(strings.ToLower(ch[model.KeyVODYear]), q) {
+		if query != "" {
+			matches := false
+			for _, field := range row.fields {
+				if strings.Contains(field, query) {
+					matches = true
+					break
+				}
+			}
+			if !matches {
 				continue
 			}
 		}
-		out = append(out, ch)
+		index := i
+		if !unfiltered {
+			index = len(p.items)
+			p.items = append(p.items, items[i])
+		}
+		if _, exists := p.indexByID[row.id]; row.id != "" && !exists {
+			p.indexByID[row.id] = index
+		}
 	}
-	return out
+	v.result = p
+	return p
 }
 
-func filterSeriesItems(items []source.SeriesItem, category, rawQuery string) []source.SeriesItem {
-	q := strings.ToLower(strings.TrimSpace(rawQuery))
-	if category == "" && q == "" {
-		return items
-	}
-	out := make([]source.SeriesItem, 0, len(items))
-	for _, it := range items {
-		if category != "" && it.CategoryName != category {
-			continue
+func (entry *vodCatalogCacheEntry) catalogView() *mediaCatalogView[model.Channel] {
+	entry.catalog.prepare(entry.gen, entry.items, entry.cats, func(ch model.Channel) mediaCatalogSearchRow {
+		return mediaCatalogSearchRow{id: ch.EntryID(), category: ch.Group(), fields: [5]string{ch.Name(), ch.Group(), ch[model.KeyVODYear]}}
+	})
+	return &entry.catalog
+}
+
+func (entry *seriesCatalogCacheEntry) catalogView() *mediaCatalogView[source.SeriesItem] {
+	entry.catalog.prepare(entry.gen, entry.items, entry.cats, func(it source.SeriesItem) mediaCatalogSearchRow {
+		return mediaCatalogSearchRow{id: it.SeriesID, category: it.CategoryName, fields: [5]string{it.Name, it.CategoryName, it.Genre, it.Cast, it.ReleaseDate}}
+	})
+	return &entry.catalog
+}
+
+// effectiveHomeToolbarFilterStats supplies categories for the current media mode.
+func (a *app) effectiveHomeToolbarFilterStats(cfg *model.Config) toolbarFilterStats {
+	if a.isVODOrSeriesMode(cfg) {
+		switch a.vodSeries().activeTab {
+		case homeModeVOD:
+			return a.vodCacheEntryFor(cfg).catalogView().stats
+		case homeModeSeries:
+			return a.seriesCacheEntryFor(cfg).catalogView().stats
 		}
-		if q != "" {
-			if !strings.Contains(strings.ToLower(it.Name), q) &&
-				!strings.Contains(strings.ToLower(it.CategoryName), q) &&
-				!strings.Contains(strings.ToLower(it.Genre), q) &&
-				!strings.Contains(strings.ToLower(it.Cast), q) &&
-				!strings.Contains(strings.ToLower(it.ReleaseDate), q) {
-				continue
-			}
-		}
-		out = append(out, it)
 	}
-	return out
+	return a.toolbarFilterStatsFor(cfg)
+}
+
+func mediaCatalogFilter(stats toolbarFilterStats, selected string) string {
+	if len(stats.opts) > 1 && stats.groupLabels[selected] == "" {
+		return ""
+	}
+	return selected
 }
 
 func (a *app) renderVODSeriesModeBar(c *ui.Context, cfg *model.Config) {
@@ -828,7 +874,8 @@ func (a *app) renderVODSeriesModeBar(c *ui.Context, cfg *model.Config) {
 		if st.activeTab == homeModeVOD {
 			entry := a.vodCacheEntryFor(cfg)
 			if entry.loaded {
-				filtered := filterVODItems(entry.items, a.selectedFilter, a.searchQuery)
+				view := entry.catalogView()
+				filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
 				ui.Text(c, fmt.Sprintf(tr("共 %d 部"), len(filtered))).FontSize(12).TextColor(tk.TextDescription).SingleLine().Shrink(0)
 			}
 			if lobeButton(c.Key("vod-refresh-btn"), tr("刷新"), action.ButtonProps{
@@ -840,7 +887,8 @@ func (a *app) renderVODSeriesModeBar(c *ui.Context, cfg *model.Config) {
 		} else if st.activeTab == homeModeSeries {
 			entry := a.seriesCacheEntryFor(cfg)
 			if entry.loaded {
-				filtered := filterSeriesItems(entry.items, a.selectedFilter, a.searchQuery)
+				view := entry.catalogView()
+				filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
 				ui.Text(c, fmt.Sprintf(tr("共 %d 部"), len(filtered))).FontSize(12).TextColor(tk.TextDescription).SingleLine().Shrink(0)
 			}
 			if lobeButton(c.Key("series-refresh-btn"), tr("刷新"), action.ButtonProps{
@@ -854,26 +902,16 @@ func (a *app) renderVODSeriesModeBar(c *ui.Context, cfg *model.Config) {
 	layout.Divider(c, layout.DividerProps{})
 }
 
-func (a *app) renderVODSeriesCategoryPills(c *ui.Context, prefix string, cats []string) {
-	if len(cats) == 0 {
+func (a *app) renderVODSeriesCategoryPills(c *ui.Context, prefix string, stats toolbarFilterStats) {
+	if len(stats.opts) <= 1 {
 		return
 	}
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 
-	// Reset stale category filter if no longer present in the loaded catalog.
-	if a.selectedFilter != "" {
-		found := false
-		for _, cat := range cats {
-			if cat == a.selectedFilter {
-				found = true
-				break
-			}
-		}
-		if !found {
-			a.selectedFilter = ""
-		}
-	}
+	a.selectedFilter = mediaCatalogFilter(stats, a.selectedFilter)
+	const maxCategoryPills = 48
+	cats := stats.opts[1:min(len(stats.opts), 1+maxCategoryPills)]
 
 	ui.Row(c.Key(prefix+"-cat-bar")).FillWidth().Height(40).Shrink(0).Padding(0, 16).
 		AlignItems(ui.Center).Background(tk.BgContainer).Children(func() {
@@ -889,9 +927,10 @@ func (a *app) renderVODSeriesCategoryPills(c *ui.Context, prefix string, cats []
 				}).Shrink(0).Clicked() {
 					a.selectedFilter = ""
 				}
-				for _, cat := range cats {
+				selected := a.selectedFilter
+				renderPill := func(cat string) {
 					variant := action.Filled
-					if a.selectedFilter == cat {
+					if selected == cat {
 						variant = action.Primary
 					}
 					if action.Button(c.Key(prefix+"-cat-"+cat), cat, action.ButtonProps{
@@ -900,6 +939,14 @@ func (a *app) renderVODSeriesCategoryPills(c *ui.Context, prefix string, cats []
 					}).Shrink(0).Clicked() {
 						a.selectedFilter = cat
 					}
+				}
+				selectedShown := false
+				for _, cat := range cats {
+					renderPill(cat.value)
+					selectedShown = selectedShown || cat.value == selected
+				}
+				if selected != "" && !selectedShown {
+					renderPill(selected)
 				}
 			})
 		})
@@ -958,8 +1005,10 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 
-	a.renderVODSeriesCategoryPills(c, "vod", entry.cats)
-	items := filterVODItems(entry.items, a.selectedFilter, a.searchQuery)
+	view := entry.catalogView()
+	a.renderVODSeriesCategoryPills(c, "vod", view.stats)
+	projection := view.project(entry.items, a.selectedFilter, a.searchQuery)
+	items := projection.items
 	if len(items) == 0 {
 		msg := tr("暂无匹配点播")
 		if len(entry.items) == 0 {
@@ -973,13 +1022,7 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 
-	selIdx := -1
-	for i, ch := range items {
-		if ch.EntryID() == st.vodSelectedID {
-			selIdx = i
-			break
-		}
-	}
+	selIdx := projection.selectedIndex(st.vodSelectedID)
 	st.vodGridState.Key = func(i int) any { return items[i].EntryID() }
 	st.vodGridState.Label = func(i int) string { return items[i].Name() }
 	st.vodGridState.Selected = &selIdx
@@ -1109,8 +1152,10 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 
-	a.renderVODSeriesCategoryPills(c, "series", entry.cats)
-	items := filterSeriesItems(entry.items, a.selectedFilter, a.searchQuery)
+	view := entry.catalogView()
+	a.renderVODSeriesCategoryPills(c, "series", view.stats)
+	projection := view.project(entry.items, a.selectedFilter, a.searchQuery)
+	items := projection.items
 	if len(items) == 0 {
 		msg := tr("暂无匹配剧集")
 		if len(entry.items) == 0 {
@@ -1124,13 +1169,7 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 
-	selIdx := -1
-	for i, it := range items {
-		if it.SeriesID == st.seriesSelected {
-			selIdx = i
-			break
-		}
-	}
+	selIdx := projection.selectedIndex(st.seriesSelected)
 	st.seriesGridState.Key = func(i int) any { return items[i].SeriesID }
 	st.seriesGridState.Label = func(i int) string { return items[i].Name }
 	st.seriesGridState.Selected = &selIdx
@@ -1361,48 +1400,62 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 
 			activeSeason := seasons[st.modalSeasonIdx]
 
-			// Episode list for the selected season.
-			layout.ScrollArea(c.Key("series-episodes-scroll"), layout.ScrollAreaProps{}, func() {
-				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					for epIdx, ep := range activeSeason.Episodes {
-						row := ui.ButtonBase(c.Key(fmt.Sprintf("series-ep-%d-%d", activeSeason.SeasonNumber, epIdx))).
-							Row().FillWidth().Padding(9, 12).Radius(tk.BorderRadius).
-							AlignItems(ui.Center).Justify(ui.Start).Gap(10).
-							Cursor(ui.CursorPointer).Label(tr("播放") + " " + ep.Title)
-						switch {
-						case row.Pressed():
-							row.Background(tk.Fill)
-						case row.Hovered():
-							row.Background(tk.FillSecondary)
-						default:
-							row.Background(tk.FillQuaternary)
+			// Scope the scroll position to the series and season.
+			scope := struct {
+				cfgID, seriesID string
+				season          int
+			}{cfg.ID, st.modalSeries.SeriesID, activeSeason.SeasonNumber}
+			episodes := activeSeason.Episodes
+			listHost := ui.Column(c.Key(scope)).FillWidth()
+			listState := ui.Local(listHost, "episode-list", func() ui.ListState { return ui.ListState{} })
+			listHost.Children(func() {
+				height := min(float32(len(episodes))*56, max(120, min(300, winH-300)))
+				ui.List(c.Key("series-episodes-scroll"), listState, len(episodes)).FillWidth().Height(height).
+					ItemKey(func(i int) any {
+						ep := episodes[i]
+						if ep.ID != "" {
+							return ep.ID
 						}
-						row.Children(func() {
-							ui.Box(c).Padding(2, 7).Radius(tk.BorderRadiusXS).Background(tk.FillTertiary).Shrink(0).Children(func() {
-								ui.Text(c, fmt.Sprintf("E%02d", ep.EpisodeNum)).FontSize(11).Font("monospace").FontWeight(600).TextColor(tk.PrimaryText).SingleLine()
-							})
-							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								epTitle := strings.TrimSpace(ep.Title)
-								if epTitle == "" {
-									epTitle = fmt.Sprintf(tr("第 %d 集"), ep.EpisodeNum)
-								}
-								ui.Text(c, epTitle).FontSize(13).FontWeight(500).TextColor(tk.TextHeading).SingleLine()
-								if ep.Plot != "" && ep.Plot != series.Plot {
-									ui.Text(c, ep.Plot).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
-								}
-							})
-							if ep.Duration != "" {
-								ui.Text(c, ep.Duration).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
-							}
-							ui.Icon(c, lucide.Play()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
+						return fmt.Sprintf("s%d-e%d-%d", ep.Season, ep.EpisodeNum, i)
+					}).Rows(func(listRow ui.ListRow) {
+					epIdx := listRow.Index
+					ep := episodes[epIdx]
+					row := ui.ButtonBase(c.Key("play")).
+						Row().FillWidth().Padding(9, 12).Radius(tk.BorderRadius).
+						AlignItems(ui.Center).Justify(ui.Start).Gap(10).
+						Cursor(ui.CursorPointer).Label(tr("播放") + " " + ep.Title)
+					switch {
+					case row.Pressed():
+						row.Background(tk.Fill)
+					case row.Hovered():
+						row.Background(tk.FillSecondary)
+					default:
+						row.Background(tk.FillQuaternary)
+					}
+					row.Children(func() {
+						ui.Box(c).Padding(2, 7).Radius(tk.BorderRadiusXS).Background(tk.FillTertiary).Shrink(0).Children(func() {
+							ui.Text(c, fmt.Sprintf("E%02d", ep.EpisodeNum)).FontSize(11).Font("monospace").FontWeight(600).TextColor(tk.PrimaryText).SingleLine()
 						})
-						if row.Clicked() {
-							a.playSeriesEpisode(cfg.ID, activeSeason, epIdx)
-							return
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							epTitle := strings.TrimSpace(ep.Title)
+							if epTitle == "" {
+								epTitle = fmt.Sprintf(tr("第 %d 集"), ep.EpisodeNum)
+							}
+							ui.Text(c, epTitle).FontSize(13).FontWeight(500).TextColor(tk.TextHeading).SingleLine()
+							if ep.Plot != "" && ep.Plot != series.Plot {
+								ui.Text(c, ep.Plot).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
+							}
+						})
+						if ep.Duration != "" {
+							ui.Text(c, ep.Duration).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
 						}
+						ui.Icon(c, lucide.Play()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
+					})
+					if row.Clicked() {
+						a.playSeriesEpisode(cfg.ID, activeSeason, epIdx)
 					}
 				})
-			}).FillWidth().MaxHeight(max(120, min(300, winH-300)))
+			})
 		})
 	})
 	if dismissedByFreshInput(c, m, &st.modalOpen) {

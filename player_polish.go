@@ -927,6 +927,24 @@ func resolveChannelZapIndex(playlist []model.Channel, digits string) (idx int, o
 	return 0, false
 }
 
+type playerChannelZapTarget struct {
+	playlist playerChannelListKey
+	digits   string
+	idx      int
+	name     string
+	ok       bool
+}
+
+func (ex *playerExtraState) resolveChannelZapTarget(playlist []model.Channel, digits string) (idx int, name string, ok bool) {
+	key := ex.playlistCacheKey(playlist)
+	target := &ex.channelZapTarget
+	if target.playlist != key || target.digits != digits {
+		idx, name, ok = resolveChannelZapTarget(playlist, digits)
+		*target = playerChannelZapTarget{playlist: key, digits: digits, idx: idx, name: name, ok: ok}
+	}
+	return target.idx, target.name, target.ok
+}
+
 // resolveChannelZapTarget is resolveChannelZapIndex plus the matched channel's
 // display name for the OSD preview.
 func resolveChannelZapTarget(playlist []model.Channel, digits string) (idx int, name string, ok bool) {
@@ -1189,7 +1207,7 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 	preview := errorText
 	matched := false
 	if digits != "" {
-		if _, name, ok := resolveChannelZapTarget(a.player.playlist, digits); ok {
+		if _, name, ok := ex.resolveChannelZapTarget(a.player.playlist, digits); ok {
 			preview = name
 			matched = true
 		} else {

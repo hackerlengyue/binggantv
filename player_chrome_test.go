@@ -1170,3 +1170,82 @@ func TestCatchupAutoAdvanceResetsRouteControls(t *testing.T) {
 		t.Fatal("next catchup programme inherited the previous route controls")
 	}
 }
+
+func TestPlayerRoutesSpeedTestCancelsOnReplacementAndPlaybackStop(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.previewMgr = preview.NewManager("", "", 1, time.Second)
+	started := make(chan string, 3)
+	canceled := make(chan string, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		started <- r.URL.Path
+		<-r.Context().Done()
+		canceled <- r.URL.Path
+	}))
+	defer server.Close()
+	defer a.previewMgr.CancelAll()
+	take := func(ch <-chan string, want string) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			if got != want {
+				t.Fatalf("route = %q, want %q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s", want)
+		}
+	}
+	for i, path := range []string{"/first", "/second", "/third"} {
+		target := a.playerRouteProbeTarget(nil, model.Channel{model.KeyURL: server.URL + path})
+		a.startPlayerRoutesSpeedTest(nil, []playerRouteProbe{target})
+		take(started, path)
+		switch i {
+		case 1:
+			take(canceled, "/first")
+			a.stopPlayerPlaybackHandles(true)
+		case 2:
+			a.closePlayerSession()
+		}
+		if i != 0 {
+			take(canceled, path)
+			if a.previewMgr.LatencyPending(target.key) || a.playerExtra().routeSpeedCancel != nil {
+				t.Fatal("route test survived player teardown")
+			}
+			if _, ok := a.previewMgr.GetLatency(target.key); ok {
+				t.Fatal("canceled route probe published a result")
+			}
+		}
+	}
+}
+
+func TestPlayerEPGSearchCacheFollowsLookupAndDay(t *testing.T) {
+	a := &app{}
+	t.Cleanup(a.clearPlayerExtra)
+	progs := []epg.Programme{{Title: "Morning News"}, {Title: "Sports", Desc: "News bulletin"}}
+	a.player.epgResult = &epg.LookupResult{Programs: progs}
+	tr := i18n.Translator("en")
+	a.cachedEPGDays("2026-12-04", "en", tr)
+	ex := a.playerExtra()
+	filter := ex.filteredEPGProgrammeIndices
+	first := filter("2026-12-04", progs, []int{0}, false, "news")
+	if !slices.Equal(first, []int{0}) {
+		t.Fatalf("day search returned %v", first)
+	}
+	if again := filter("2026-12-04", progs, []int{0}, false, "news"); len(again) != 1 || &again[0] != &first[0] {
+		t.Fatal("same guide and search did not reuse indices")
+	}
+	if next := filter("2026-12-05", progs, []int{1}, false, "news"); !slices.Equal(next, []int{1}) {
+		t.Fatalf("day change returned %v", next)
+	}
+	if all := filter("2026-12-05", progs, nil, true, "news"); !slices.Equal(all, []int{0, 1}) {
+		t.Fatalf("all-row search returned %v", all)
+	}
+	if sports := filter("2026-12-05", progs, nil, true, "sports"); !slices.Equal(sports, []int{1}) {
+		t.Fatalf("query change returned %v", sports)
+	}
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{{Title: "Sports"}, {Title: "News"}}}
+	a.cachedEPGDays("2026-12-05", "en", tr)
+	if updated := filter("2026-12-05", a.player.epgResult.Programs, nil, true, "sports"); !slices.Equal(updated, []int{0}) {
+		t.Fatalf("lookup changes returned %v", updated)
+	}
+}

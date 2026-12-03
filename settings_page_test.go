@@ -27,6 +27,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
+	"binggantv/internal/preview"
 	"binggantv/internal/store"
 	"binggantv/internal/subtitle"
 )
@@ -3189,5 +3190,43 @@ func TestSettingsWebDAVPendingFlushSkipsUnscheduledValues(t *testing.T) {
 	a.shutdown()
 	if got := readWebDAVLocalSettings(t, st).Username; got != "saved-user" {
 		t.Fatalf("flushing with no pending timer changed the stored username to %q", got)
+	}
+}
+
+func TestBackupRestoreCancelsPreviewJobsWhenNetworkInputsChange(t *testing.T) {
+	for name, sel := range map[string]store.BackupSelection{
+		"configs":   {Configs: true},
+		"proxies":   {UserProxies: true},
+		"settings":  {Settings: true},
+		"favorites": {Favorites: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &app{settings: defaultUISettings(), previewMgr: preview.NewManager("", "", 1, time.Second)}
+			defer a.previewMgr.CancelAll()
+			a.thumbBitmaps = map[string]*ui.Bitmap{"old": nil}
+			started := make(chan struct{})
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				close(started)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})}
+			a.previewMgr.RequestLatency(t.Context(), client, "old", "http://127.0.0.1/old", "", nil, nil)
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("pre-restore probe did not start")
+			}
+
+			a.applyRestoredBackupStateWithSelection(store.BackupRestoreMerge, sel, store.BackupRestoreSummary{})
+			if sel.Favorites {
+				if !a.previewMgr.LatencyPending("old") || len(a.thumbBitmaps) != 1 {
+					t.Fatal("favorites-only restore disrupted existing previews")
+				}
+				a.previewMgr.CancelAll()
+			} else if a.previewMgr.LatencyPending("old") || len(a.thumbBitmaps) != 0 || a.thumbBitmapGen == 0 {
+				t.Fatal("pre-restore preview work or bitmap survived a change to its inputs")
+			}
+			waitPreviewRefreshTest(t, a)
+		})
 	}
 }

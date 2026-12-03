@@ -2908,3 +2908,46 @@ func TestExportSafeEPGURLsDropsCredentialKeysAndPaths(t *testing.T) {
 		t.Fatalf("exported guide URLs = %v, want only the public guide", got)
 	}
 }
+
+func TestHomeProjectionHasNoRetryForUnprobeableOrCoolingChannels(t *testing.T) {
+	unprobeable := model.Channel{model.KeyName: "Catalog only", model.KeyEntryID: "catalog", model.KeyStalkerCmd: "ffmpeg auto"}
+	cooling := model.Channel{model.KeyName: "Radio", model.KeyEntryID: "radio", model.KeyURL: "https://example.test/radio"}
+	a, cfg := newPreviewRefreshTestApp(t, unprobeable, cooling)
+	a.enableAutoProbes = true
+	a.previewPaused = false
+	extra := a.pagesExtra()
+	extra.homeFilterMask = homeFilterHD
+
+	key := a.channelProbeCacheKey(cfg, cooling)
+	a.previewMgr.RequestThumbnail(t.Context(), preview.ThumbnailRequest{Key: key, StreamURL: "-invalid", Force: true}, nil)
+	waitPreviewRefreshTest(t, a)
+	if busy, _ := a.previewMgr.IsPendingOrCooling(key); !busy {
+		t.Fatal("fixture did not enter the thumbnail cooldown")
+	}
+	rev := a.homeChannelsProjection(cfg).rev
+	if !extra.homeProjUntil.IsZero() || a.homeChannelsProjection(cfg).rev != rev {
+		t.Fatalf("idle projection scheduled another pass at %v", extra.homeProjUntil)
+	}
+}
+
+func TestHomeLargePlaylistProbeKeysSurviveLatencySort(t *testing.T) {
+	channels := make([]model.Channel, 10_000)
+	for i := range channels {
+		id := fmt.Sprintf("channel-%d", i)
+		channels[i] = model.Channel{model.KeyEntryID: id, model.KeyURL: "https://example.test/" + id}
+	}
+	a, cfg := newPreviewRefreshTestApp(t, channels...)
+	extra := a.pagesExtra()
+	extra.homeSortMode = homeSortLatency
+	a.homeChannelsProjection(cfg)
+	if got := len(extra.probeKeys); got != len(channels) {
+		t.Fatalf("cached %d keys, want %d", got, len(channels))
+	}
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, channels[len(channels)-1]), preview.LatencyEntry{Reachable: true, DelayMs: 1})
+	if first := a.homeChannelsProjection(cfg).items[0].EntryID(); first != channels[len(channels)-1].EntryID() {
+		t.Fatalf("latency sort placed %s first", first)
+	}
+	if got := len(extra.probeKeys); got != len(channels) {
+		t.Fatalf("retained %d keys after rebuilding projection, want %d", got, len(channels))
+	}
+}

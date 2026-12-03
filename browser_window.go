@@ -1505,6 +1505,17 @@ func (a *app) runBrowserDrain(st *browserWindowState, req browserDrainRequest) {
 	a.runBrowserDrainWith(st, req, browserDrainEval)
 }
 
+func (st *browserWindowState) recordBrowserDrainUA(req browserDrainRequest, ua string, windows bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.browserDrainCurrentLocked(req) {
+		req.tab.userAgent = ua
+		if windows && st.windowsDefaultUA == "" {
+			st.windowsDefaultUA = strings.TrimSpace(ua)
+		}
+	}
+}
+
 // runBrowserDrainWith is runBrowserDrain with the evaluation it uses, which tests replace.
 func (a *app) runBrowserDrainWith(st *browserWindowState, req browserDrainRequest, eval browserDrainEvalFunc) {
 	if !req.manual && !browserHostWindowActive(st.hostWindow()) {
@@ -1527,11 +1538,7 @@ func (a *app) runBrowserDrainWith(st *browserWindowState, req browserDrainReques
 	if req.userAgent == "" && req.webView != nil {
 		if ua := browserUserAgentOf(req.webView); ua != "" {
 			req.userAgent = ua
-			st.mu.Lock()
-			if st.browserDrainCurrentLocked(req) {
-				req.tab.userAgent = ua
-			}
-			st.mu.Unlock()
+			st.recordBrowserDrainUA(req, ua, runtime.GOOS == "windows")
 		}
 	}
 	evalCtx := ctx
@@ -4523,6 +4530,29 @@ func (st *browserWindowState) snapshotBrowserUAsLocked() []browserTabUA {
 	return tabs
 }
 
+// detachBrowserViewForUALocked drops state tied to the old controller and
+// returns the URL only if the active tab needs to recreate its controller now.
+func (st *browserWindowState) detachBrowserViewForUALocked(tab *browserTab, reloadNow bool) string {
+	st.prepareBrowserReloadLocked(tab, true)
+	tab.stopWebViewInitTimerLocked()
+	tab.stopHistoryTimerLocked()
+	tab.stopHistoryTitleTimerLocked()
+	st.pruneBrowserFindViewLocked(tab.webView)
+	tab.webView = nil
+	tab.snifferBridge = nil
+	tab.viewGen++
+	tab.committedURL = ""
+	tab.loading = false
+	tab.audible = false
+	tab.canGoBack = false
+	tab.canGoForward = false
+	clearBrowserProvisionalReloadLocked(tab)
+	if reloadNow {
+		return strings.TrimSpace(tab.url)
+	}
+	return ""
+}
+
 func (a *app) applyBrowserUATargets(st *browserWindowState, previous []browserTabUA) {
 	for _, old := range previous {
 		tab := old.tab
@@ -4557,19 +4587,9 @@ func (a *app) applyBrowserUATargets(st *browserWindowState, previous []browserTa
 		tab.uaReloadPending = live && strings.TrimSpace(tab.url) != ""
 		browserClearCollectedStreamsLocked(tab)
 		reloadNow := tab.uaReloadPending && tab == st.activeTabLocked()
-		target := tab.url
+		var target string
 		if recreate {
-			st.prepareBrowserReloadLocked(tab, true)
-			tab.stopWebViewInitTimerLocked()
-			tab.stopHistoryTimerLocked()
-			tab.stopHistoryTitleTimerLocked()
-			st.pruneBrowserFindViewLocked(wv)
-			tab.webView = nil
-			tab.snifferBridge = nil
-			tab.viewGen++
-			tab.committedURL = ""
-			tab.loading = false
-			clearBrowserProvisionalReloadLocked(tab)
+			target = st.detachBrowserViewForUALocked(tab, reloadNow)
 		}
 		st.mu.Unlock()
 		if recreate {

@@ -3735,6 +3735,10 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 	// settings changed.
 	if sel.Configs || sel.UserProxies || sel.Settings {
 		a.cancelActiveRefresh()
+		if a.previewMgr != nil {
+			a.previewMgr.CancelAll()
+		}
+		a.clearThumbBitmaps()
 	}
 	if sel.Settings {
 		a.resetSettingsEPGURLDrafts()

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -911,11 +912,18 @@ func (a *app) channelProbeCacheKeyCached(cfg *model.Config, ch model.Channel, en
 	if extra.probeKeys == nil {
 		extra.probeKeys = make(map[pagesProbeKey]string)
 	}
-	if len(extra.probeKeys) >= 4096 {
+	if len(extra.probeKeys) >= pagesProbeKeyLimit(cfg) {
 		clear(extra.probeKeys)
 	}
 	extra.probeKeys[key] = cached
 	return cached
+}
+
+func pagesProbeKeyLimit(cfg *model.Config) int {
+	if cfg == nil {
+		return 4096
+	}
+	return max(4096, len(cfg.Channels)+256)
 }
 
 func (a *app) probeUsesUAExpression(cfg *model.Config, ch model.Channel) bool {
@@ -1113,6 +1121,16 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 		return &extra.homeProj
 	}
 	items := cfg.Channels
+	var latencyProbeKeys []string
+	if sortMode == homeSortLatency {
+		latencyProbeKeys = make([]string, 0, len(items))
+	}
+	if netSig != "" && len(extra.probeKeys)+len(items) > pagesProbeKeyLimit(cfg) {
+		// Leave room for the full playlist while retaining this generation's keys.
+		maps.DeleteFunc(extra.probeKeys, func(k pagesProbeKey, _ string) bool {
+			return k.cfgID != cfg.ID || k.cfgRev != cfg.Rev || k.memRev != key.memRev || k.netSig != netSig
+		})
+	}
 	cloned := false
 	extra.homeProjUntil = time.Time{}
 	trackDeadline := func(deadline time.Time) {
@@ -1170,30 +1188,38 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 				}
 			}
 			if probeMask&homeFilterIPv6 != 0 {
-				var known bool
 				var deadline time.Time
-				ipv6, known, deadline = a.channelIPv6(ch, canProbe)
+				ipv6, _, deadline = a.channelIPv6(ch, canProbe)
 				trackDeadline(deadline)
-				if !known {
-					missing |= homeFilterIPv6
-				}
 			}
 			if canProbe && missing != 0 {
-				trackDeadline(now.Add(time.Second))
-				var request uint8
-				if missing&(homeFilterReachable|homeFilterHD) != 0 {
-					thumbBusy, latencyBusy := a.previewMgr.IsPendingOrCooling(probeKey)
-					if missing&homeFilterReachable != 0 && !latencyBusy && latencyBudget > 0 {
-						request |= homeFilterReachable
-						latencyBudget--
-					}
-					if missing&homeFilterHD != 0 && !thumbBusy && resolutionBudget > 0 {
-						request |= homeFilterHD
-						resolutionBudget--
-					}
+				thumbBusy, latencyBusy := a.previewMgr.IsPendingOrCooling(probeKey)
+				wantLatency := missing&homeFilterReachable != 0 && !latencyBusy && preview.SupportsLatencyProbe(ch.URL())
+				wantResolution := missing&homeFilterHD != 0 && !thumbBusy &&
+					preview.SupportsThumbnailInput(ch.URL())
+				if wantResolution {
+					// An existing frame can have no dimensions in the capture metadata.
+					// The automatic thumbnail path would only return that same frame.
+					_, cached := a.previewMgr.GetMemoryThumbnail(probeKey)
+					wantResolution = !cached
 				}
-				if request != 0 {
-					a.requestChannelProbeKeyed(cfg, ch, probeKey, false, false, false, false, request)
+				if wantLatency || wantResolution {
+					if _, err := a.resolveProxyURLForChannel(cfg, ch); err == nil {
+						// Automatic admissions may be rejected while the queue is full.
+						trackDeadline(now.Add(time.Second))
+						var request uint8
+						if wantLatency && latencyBudget > 0 {
+							request |= homeFilterReachable
+							latencyBudget--
+						}
+						if wantResolution && resolutionBudget > 0 {
+							request |= homeFilterHD
+							resolutionBudget--
+						}
+						if request != 0 {
+							a.requestChannelProbeKeyed(cfg, ch, probeKey, false, false, false, false, request)
+						}
+					}
 				}
 			}
 			if filterMask&homeFilterReachable != 0 && !reachable ||
@@ -1202,13 +1228,16 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 				continue
 			}
 			items = append(items, ch)
+			if sortMode == homeSortLatency {
+				latencyProbeKeys = append(latencyProbeKeys, probeKey)
+			}
 		}
 	}
 	if sortMode != homeSortDefault && len(items) > 1 {
 		if !cloned {
 			items = slices.Clone(items)
 		}
-		a.sortHomeProjectionItems(cfg, items, sortMode)
+		a.sortHomeProjectionItems(items, sortMode, latencyProbeKeys)
 	}
 	extra.projRev++
 	proj := buildChannelProjection(items, extra.projRev, false)
@@ -1287,7 +1316,7 @@ func isResolutionLabelHD(label string) bool {
 	return false
 }
 
-func (a *app) sortHomeProjectionItems(cfg *model.Config, items []model.Channel, sortMode string) {
+func (a *app) sortHomeProjectionItems(items []model.Channel, sortMode string, latencyProbeKeys []string) {
 	switch sortMode {
 	case homeSortName:
 		type nameSortEntry struct {
@@ -1335,8 +1364,7 @@ func (a *app) sortHomeProjectionItems(cfg *model.Config, items []model.Channel, 
 		}
 		entries := make([]latencySortEntry, len(items))
 		for i, ch := range items {
-			probeKey := a.channelProbeCacheKeyCached(cfg, ch, ch.EntryID())
-			tier, ms := a.channelLatencySortKey(probeKey)
+			tier, ms := a.channelLatencySortKey(latencyProbeKeys[i])
 			entries[i] = latencySortEntry{ch: ch, tier: tier, delayMs: ms}
 		}
 		slices.SortStableFunc(entries, func(x, y latencySortEntry) int {
@@ -4871,21 +4899,28 @@ func (a *app) forceChannelProbes(cfg *model.Config, wantPreviews, wantLatency bo
 	cfgSnap := shallowCloneConfig(cfg)
 	keyCalc := a.snapshotProbeApp()
 	mgr := keyCalc.previewMgr
-	netSig := a.pagesProbeNetSignature()
+	netSig := target.netSig
+	ctx := a.baseContext()
 	scan := func() {
 		keys := make([]string, 0, len(cfgSnap.Channels))
 		for _, ch := range cfgSnap.Channels {
+			if ctx.Err() != nil {
+				return
+			}
 			if k := keyCalc.channelProbeCacheKey(cfgSnap, ch); k != "" {
 				keys = append(keys, k)
 			}
 		}
-		if len(keys) == 0 {
+		if ctx.Err() != nil || len(keys) == 0 {
 			return
 		}
 		var invalidate func()
 		var armedKeys []string
 		if wantPreviews {
 			invalidate = mgr.PrepareThumbnailInvalidation(keys)
+			if ctx.Err() != nil {
+				return
+			}
 			// Uncached channels request captures normally. Limit the explicit
 			// recapture set for subscription refreshes.
 			const maxManualPreviewKeys = 2048
@@ -4896,7 +4931,7 @@ func (a *app) forceChannelProbes(cfg *model.Config, wantPreviews, wantLatency bo
 			latencyKeys = keys
 		}
 		a.dispatchTo(winScopeMain, func() {
-			if a.previewPaused || a.pagesProbeNetSignature() != netSig ||
+			if ctx.Err() != nil || a.previewPaused || a.pagesProbeNetSignature() != netSig ||
 				cfg.NoPreview != cfgSnap.NoPreview || len(cfg.Channels) != len(cfgSnap.Channels) ||
 				!a.applyManualPreviewInvalidation(target, mgr, invalidate, latencyKeys) {
 				return
@@ -4910,7 +4945,11 @@ func (a *app) forceChannelProbes(cfg *model.Config, wantPreviews, wantLatency bo
 		})
 	}
 	if a.hasDispatcher() && a.store != nil && !a.store.IsInMemory() {
-		go scan()
+		done := a.beginShutdownWorker()
+		go func() {
+			defer done()
+			scan()
+		}()
 	} else {
 		scan()
 	}
@@ -5195,10 +5234,8 @@ func (a *app) renderSearchHistoryPills(c *ui.Context, tk *theme.Tokens, tr func(
 			}
 		})
 		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
-			for i, term := range history {
-				term := term
-				idxStr := strconv.Itoa(i)
-				chip := ui.Row(c.Key("search-hist-chip-"+idxStr)).AlignItems(ui.Center).Gap(2).
+			for _, term := range history {
+				chip := ui.Row(c.Key("search-hist-chip-"+term)).AlignItems(ui.Center).Gap(2).
 					Padding(3, 6, 3, 10).Radius(999).Background(tk.FillTertiary).Border(1, tk.BorderSecondary)
 				chip.ContextMenu(func(m *ui.Menu) {
 					if m.Item(tr("移除此记录")).Chosen() {
@@ -5209,7 +5246,7 @@ func (a *app) renderSearchHistoryPills(c *ui.Context, tk *theme.Tokens, tr func(
 					}
 				})
 				chip.Children(func() {
-					pickBtn := ui.ButtonBase(c.Key("search-hist-pick-"+idxStr)).Padding(1, 2).Radius(4).
+					pickBtn := ui.ButtonBase(c.Key("pick")).Padding(1, 2).Radius(4).
 						Cursor(ui.CursorPointer).Label(term).MaxWidth(180).Clip()
 					pickBtn.Children(func() {
 						ui.Text(c, term).FontSize(12).FontWeight(500).TextColor(tk.TextHeading).SingleLine()
@@ -5218,7 +5255,7 @@ func (a *app) renderSearchHistoryPills(c *ui.Context, tk *theme.Tokens, tr func(
 						a.globalSearchQuery = term
 						a.recordGlobalSearchHistory(term)
 					}
-					delBtn := ui.ButtonBase(c.Key("search-hist-del-"+idxStr)).Size(18, 18).Radius(9).Center().Shrink(0).
+					delBtn := ui.ButtonBase(c.Key("del")).Size(18, 18).Radius(9).Center().Shrink(0).
 						Cursor(ui.CursorPointer).Label(tr("移除此记录") + " " + term).Tooltip(tr("移除此记录"))
 					if delBtn.Hovered() {
 						delBtn.Background(tk.FillSecondary)
