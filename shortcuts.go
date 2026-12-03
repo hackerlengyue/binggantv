@@ -473,19 +473,32 @@ func (r *shortcutRegistry) HasOverrides() bool {
 	return r != nil && len(r.overrides) > 0
 }
 
+// collapseShortcutCtrlToCmd normalizes modifiers and maps ui.Ctrl to ui.Cmd so
+// intra-scope conflict checks stay symmetric with validateBackupShortcutsSetting
+// across macOS (ui.Cmd != ui.Ctrl) and Windows/Linux (ui.Cmd == ui.Ctrl).
+func collapseShortcutCtrlToCmd(b ShortcutBinding) ShortcutBinding {
+	if b.IsEmpty() {
+		return ShortcutBinding{}
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	if mods&ui.Ctrl != 0 {
+		mods = (mods &^ ui.Ctrl) | ui.Cmd
+	}
+	return ShortcutBinding{Mods: mods, Key: b.Key}
+}
+
 // FindConflict checks whether binding is already bound to another action in scope.
 func (r *shortcutRegistry) FindConflict(scope ShortcutScope, binding ShortcutBinding, excludeActionID string) (ShortcutAction, bool) {
 	if binding.IsEmpty() {
 		return ShortcutAction{}, false
 	}
-	binding.Mods = normalizeShortcutModifiers(binding.Mods)
+	target := collapseShortcutCtrlToCmd(binding)
 	for _, act := range defaultShortcutCatalog {
 		if act.Scope != scope || act.ID == excludeActionID {
 			continue
 		}
 		eff := r.BindingFor(act.ID)
-		eff.Mods = normalizeShortcutModifiers(eff.Mods)
-		if !eff.IsEmpty() && eff == binding {
+		if !eff.IsEmpty() && collapseShortcutCtrlToCmd(eff) == target {
 			return act, true
 		}
 	}
@@ -533,13 +546,13 @@ func (r *shortcutRegistry) ReplaceBinding(actionID string, binding ShortcutBindi
 		return &ShortcutReservedError{Scope: act.Scope, Binding: binding, ReasonKey: reason}
 	}
 	if !binding.IsEmpty() {
+		target := collapseShortcutCtrlToCmd(binding)
 		for _, other := range defaultShortcutCatalog {
 			if other.Scope != act.Scope || other.ID == actionID {
 				continue
 			}
 			eff := r.BindingFor(other.ID)
-			eff.Mods = normalizeShortcutModifiers(eff.Mods)
-			if eff == binding {
+			if !eff.IsEmpty() && collapseShortcutCtrlToCmd(eff) == target {
 				r.setOverrideLocked(other, ShortcutBinding{})
 			}
 		}
@@ -664,7 +677,7 @@ func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 	// silently shadow a default that wasn't rebound/unbound.
 	for _, act := range defaultShortcutCatalog {
 		if _, hasOverride := candidate[act.ID]; !hasOverride && !act.Default.IsEmpty() {
-			usedByScope[act.Scope][act.Default] = act.ID
+			usedByScope[act.Scope][collapseShortcutCtrlToCmd(act.Default)] = act.ID
 		}
 	}
 	for _, act := range defaultShortcutCatalog {
@@ -676,10 +689,11 @@ func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 			r.setOverrideLocked(act, ShortcutBinding{})
 			continue
 		}
-		if _, taken := usedByScope[act.Scope][b]; taken {
+		collapsed := collapseShortcutCtrlToCmd(b)
+		if _, taken := usedByScope[act.Scope][collapsed]; taken {
 			continue
 		}
-		usedByScope[act.Scope][b] = act.ID
+		usedByScope[act.Scope][collapsed] = act.ID
 		r.setOverrideLocked(act, b)
 	}
 	return nil

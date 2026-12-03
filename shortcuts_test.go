@@ -694,6 +694,84 @@ func TestShortcutCrossPlatformCmdCtrlAliasingAndSuperCapture(t *testing.T) {
 	}
 }
 
+func TestShortcutRegistryCtrlCmdConflictSymmetryWithBackup(t *testing.T) {
+	// 1. SetBinding must report an intra-scope conflict for Ctrl+F against
+	// main.focus_search's default Cmd+F (even on macOS where ui.Cmd != ui.Ctrl)
+	// so persisted overrides can never fail ValidateBackupShortcutsSetting.
+	reg := newShortcutRegistry()
+	err := reg.SetBinding("main.refresh", ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyF})
+	var conflictErr *ShortcutConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("SetBinding(main.refresh, Ctrl+F) = %v, want *ShortcutConflictError against main.focus_search", err)
+	}
+	if conflictErr.ExistingActionID != "main.focus_search" {
+		t.Fatalf("conflict ExistingActionID = %q, want main.focus_search", conflictErr.ExistingActionID)
+	}
+
+	// 2. ReplaceBinding(main.refresh, Ctrl+F) must unbind main.focus_search,
+	// producing overrides that pass ValidateBackupShortcutsSetting and full
+	// SQLite ExportBackup -> ImportBackup round-trip.
+	st1, err := store.Open(filepath.Join(t.TempDir(), "sym_src.db"))
+	if err != nil {
+		t.Fatalf("store.Open src: %v", err)
+	}
+	t.Cleanup(func() { _ = st1.Close() })
+
+	a := newAppWithStore(st1)
+	if err := a.shortcutReg().ReplaceBinding("main.refresh", ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyF}); err != nil {
+		t.Fatalf("ReplaceBinding(main.refresh, Ctrl+F): %v", err)
+	}
+	if got := a.shortcutReg().BindingFor("main.focus_search"); !got.IsEmpty() {
+		t.Fatalf("expected main.focus_search unbound after Ctrl+F replace, got %q", got.String())
+	}
+	a.persistShortcuts()
+
+	encoded, err := a.shortcutReg().MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides: %v", err)
+	}
+	if err := store.ValidateBackupShortcutsSetting(encoded); err != nil {
+		t.Fatalf("persisted overrides %s rejected by ValidateBackupShortcutsSetting: %v", encoded, err)
+	}
+
+	backupRaw, err := st1.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup: %v", err)
+	}
+	st2, err := store.Open(filepath.Join(t.TempDir(), "sym_dst.db"))
+	if err != nil {
+		t.Fatalf("store.Open dst: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	if _, err := st2.ImportBackup(backupRaw, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup failed for Ctrl+F replace backup: %v", err)
+	}
+
+	// 3. ResetAction on main.focus_search restores Cmd+F and unbinds main.refresh (Ctrl+F).
+	if !a.shortcutReg().ResetAction("main.focus_search") {
+		t.Fatal("ResetAction(main.focus_search) returned false")
+	}
+	if got := a.shortcutReg().BindingFor("main.refresh"); !got.IsEmpty() {
+		t.Fatalf("expected main.refresh unbound when main.focus_search reset to Cmd+F, got %q", got.String())
+	}
+	encodedAfterReset, err := a.shortcutReg().MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides after reset: %v", err)
+	}
+	if err := store.ValidateBackupShortcutsSetting(encodedAfterReset); err != nil {
+		t.Fatalf("post-reset overrides %s rejected by ValidateBackupShortcutsSetting: %v", encodedAfterReset, err)
+	}
+
+	// 4. LoadOverridesJSON drops legacy/corrupt ctrl+f entries colliding with default cmd+f.
+	loaded := newShortcutRegistry()
+	if err := loaded.LoadOverridesJSON(`{"main.refresh":"ctrl+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON: %v", err)
+	}
+	if got := loaded.BindingFor("main.refresh").String(); got != "cmd+r" {
+		t.Fatalf("colliding ctrl+f override should be skipped on load, got main.refresh=%q", got)
+	}
+}
+
 func TestShortcutReboundToggleHUDExcludedFromWakeAndArabicBiDi(t *testing.T) {
 	// 1. Rebound player.toggle_hud key (G) is excluded from HUD wake, while old H wakes HUD.
 	a := newApp()
