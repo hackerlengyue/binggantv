@@ -424,7 +424,6 @@ final class ApplePlayerView: NSView, Player {
         currentOptions = options
 
         let layer = KSPlayerLayer(url: resolvedURL, isAutoPlay: req.autoPlay, options: options, delegate: self)
-        layer.managesDisplaySleep = false
         playerLayer = layer
         layer.setPlaybackWindow(window)
         bindAirPlayPickerPlayer()

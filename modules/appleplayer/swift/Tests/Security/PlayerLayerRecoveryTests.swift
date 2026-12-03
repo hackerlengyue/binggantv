@@ -1475,6 +1475,31 @@ struct PlayerLayerRecoveryTests {
         #expect(!layer.holdsSleepAssertion)
     }
 
+    @Test func screenLockAndAppHideReleaseDisplaySleepAssertion() throws {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        layer.setPlaybackWindow(window)
+        layer.play()
+        try #require(layer.holdsSleepAssertion)
+
+        // Hiding the app releases display sleep while not in PiP.
+        layer.setAppHiddenForDisplaySleep(true)
+        #expect(!layer.holdsSleepAssertion)
+        // Floating PiP remains visible when the app is hidden.
+        layer.isPictureInPictureActive = true
+        #expect(layer.holdsSleepAssertion)
+        // Locking the screen releases display sleep even during PiP.
+        layer.setScreenLockedForDisplaySleep(true)
+        #expect(!layer.holdsSleepAssertion)
+        layer.setScreenLockedForDisplaySleep(false)
+        #expect(layer.holdsSleepAssertion)
+        layer.isPictureInPictureActive = false
+        #expect(!layer.holdsSleepAssertion)
+        layer.setAppHiddenForDisplaySleep(false)
+        #expect(layer.holdsSleepAssertion)
+    }
+
     @Test func pictureInPictureKeepsDisplayAwakeWhenPlaybackWindowIsMinimized() throws {
         let layer = makeLayer(autoplay: false)
         defer { layer.stop() }

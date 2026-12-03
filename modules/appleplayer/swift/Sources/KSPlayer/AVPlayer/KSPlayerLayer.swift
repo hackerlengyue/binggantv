@@ -374,6 +374,8 @@ open class KSPlayerLayer: NSObject {
     private(set) var holdsSleepAssertion = false
     private var sleepPreventionRequested = false
     private var playbackWindowHidden = false
+    private var screenLocked = false
+    private var appHidden = false
     private weak var playbackWindow: NSWindow?
     @MainActor public var isPictureInPictureActive = false {
         didSet { updateDisplaySleepAssertion() }
@@ -419,6 +421,18 @@ open class KSPlayerLayer: NSObject {
         #endif
         #if !os(macOS)
         NotificationCenter.default.addObserver(self, selector: #selector(audioInterrupted), name: AVAudioSession.interruptionNotification, object: nil)
+        #else
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            self.appHidden = NSApp?.isHidden ?? false
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(appVisibilityChanged(_:)), name: NSApplication.didHideNotification, object: nil)
+            center.addObserver(self, selector: #selector(appVisibilityChanged(_:)), name: NSApplication.didUnhideNotification, object: nil)
+            let distributed = DistributedNotificationCenter.default()
+            distributed.addObserver(self, selector: #selector(screenLockChanged(_:)), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+            distributed.addObserver(self, selector: #selector(screenLockChanged(_:)), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+            self.updateDisplaySleepAssertion()
+        }
         #endif
     }
 
@@ -448,6 +462,9 @@ open class KSPlayerLayer: NSObject {
             player.pipController?.contentSource = nil
         }
         NotificationCenter.default.removeObserver(self)
+        #if os(macOS)
+        DistributedNotificationCenter.default().removeObserver(self)
+        #endif
         if options.registerRemoteControll {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             MPRemoteCommandCenter.shared().playCommand.removeTarget(nil)
@@ -531,11 +548,38 @@ open class KSPlayerLayer: NSObject {
         updateDisplaySleepAssertion()
     }
 
+    @objc private func appVisibilityChanged(_ notification: Notification) {
+        let hidden = notification.name == NSApplication.didHideNotification
+        runOnMainThread { [weak self] in
+            self?.setAppHiddenForDisplaySleep(hidden)
+        }
+    }
+
+    @objc private func screenLockChanged(_ notification: Notification) {
+        let locked = notification.name == Notification.Name("com.apple.screenIsLocked")
+        runOnMainThread { [weak self] in
+            self?.setScreenLockedForDisplaySleep(locked)
+        }
+    }
+
+    @MainActor
+    package func setAppHiddenForDisplaySleep(_ hidden: Bool) {
+        appHidden = hidden
+        updateDisplaySleepAssertion()
+    }
+
+    @MainActor
+    package func setScreenLockedForDisplaySleep(_ locked: Bool) {
+        screenLocked = locked
+        updateDisplaySleepAssertion()
+    }
+
     @MainActor
     package func updateDisplaySleepAssertion() {
-        let enabled = managesDisplaySleep && sleepPreventionRequested && (
-            !playbackWindowHidden || isPictureInPictureActive || isPipActive ||
-                player.pipController?.isPictureInPictureActive == true
+        let pipVisible = isPictureInPictureActive || isPipActive ||
+            player.pipController?.isPictureInPictureActive == true
+        let enabled = managesDisplaySleep && sleepPreventionRequested && !screenLocked && (
+            pipVisible || (!playbackWindowHidden && !appHidden)
         )
         guard enabled != holdsSleepAssertion else { return }
         if enabled {
