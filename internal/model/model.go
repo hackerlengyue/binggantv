@@ -1015,6 +1015,104 @@ func MergeCategoriesPreservingExisting(existing []string, channels []Channel) []
 	return out
 }
 
+// BuildCategoryOrderMap builds a 0-based explicit ordering map from a slice of category names.
+func BuildCategoryOrderMap(categories []string) map[string]int {
+	if len(categories) == 0 {
+		return nil
+	}
+	m := make(map[string]int, len(categories))
+	idx := 0
+	for _, raw := range categories {
+		cat := strings.TrimSpace(raw)
+		if cat == "" {
+			continue
+		}
+		if _, exists := m[cat]; exists {
+			continue
+		}
+		m[cat] = idx
+		idx++
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
+}
+
+// ApplyCategoryOrder returns a deduplicated copy of categories ordered by orderMap (ascending
+// rank) for mapped entries, with any unmapped entries appended in their original order.
+func ApplyCategoryOrder(categories []string, orderMap map[string]int) []string {
+	if len(categories) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(categories))
+	dedup := make([]string, 0, len(categories))
+	for _, raw := range categories {
+		cat := strings.TrimSpace(raw)
+		if cat == "" {
+			continue
+		}
+		if _, ok := seen[cat]; ok {
+			continue
+		}
+		seen[cat] = struct{}{}
+		dedup = append(dedup, cat)
+	}
+	if len(orderMap) == 0 || len(dedup) <= 1 {
+		return dedup
+	}
+	type rankedCat struct {
+		name string
+		rank int
+		orig int
+	}
+	mapped := make([]rankedCat, 0, len(dedup))
+	unmapped := make([]string, 0, len(dedup))
+	for i, cat := range dedup {
+		if rank, ok := orderMap[cat]; ok {
+			mapped = append(mapped, rankedCat{name: cat, rank: rank, orig: i})
+		} else {
+			unmapped = append(unmapped, cat)
+		}
+	}
+	if len(mapped) == 0 {
+		return dedup
+	}
+	slices.SortFunc(mapped, func(a, b rankedCat) int {
+		if a.rank != b.rank {
+			if a.rank < b.rank {
+				return -1
+			}
+			return 1
+		}
+		if a.orig < b.orig {
+			return -1
+		}
+		if a.orig > b.orig {
+			return 1
+		}
+		return 0
+	})
+	out := make([]string, 0, len(dedup))
+	for _, item := range mapped {
+		out = append(out, item.name)
+	}
+	return append(out, unmapped...)
+}
+
+// OrderedCategories returns the config's categories ordered according to CategoryMap when set,
+// falling back to CategoryList or channel-extracted categories in original order.
+func (c *Config) OrderedCategories() []string {
+	if c == nil {
+		return nil
+	}
+	base := c.CategoryList
+	if len(base) == 0 {
+		base = ExtractCategories(c.Channels)
+	}
+	return ApplyCategoryOrder(base, c.CategoryMap)
+}
+
 // NormalizeDefaults ensures required defaults and cached counts are consistent.
 // Existing already-normalized channel maps are not written to, allowing worker goroutines
 // to share read-only slices of previously normalized channels without data races.
@@ -1116,6 +1214,9 @@ func (c *Config) NormalizeDefaults() {
 			}
 			c.CategoryList = dedup
 		}
+	}
+	if len(c.CategoryMap) > 0 && len(c.CategoryList) > 1 {
+		c.CategoryList = ApplyCategoryOrder(c.CategoryList, c.CategoryMap)
 	}
 	now := time.Now()
 	if c.CreatedAt.IsZero() {

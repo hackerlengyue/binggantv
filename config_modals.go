@@ -2543,6 +2543,7 @@ func (a *app) renderModals(c *ui.Context) {
 	a.renderScanModal(c)
 	a.renderEditChannelModal(c)
 	a.renderCategoryManageModal(c)
+	a.renderFavoriteGroupModal(c)
 	a.renderChannelDetailModal(c)
 }
 

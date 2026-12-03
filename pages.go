@@ -55,8 +55,8 @@ func (a *app) pageModalOpen() bool {
 	extra := a.pagesExtra()
 	a.clearOrphanedBatchModals(extra)
 	if a.channelModalOpen || a.editChModalOpen || a.detailChModalOpen || a.catModalOpen ||
-		a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen || a.deleteConfirmOpen ||
-		a.lanModalOpen || extra.batchDeleteConfirmOpen {
+		a.favGroupModalOpen || a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen ||
+		a.deleteConfirmOpen || a.lanModalOpen || extra.batchDeleteConfirmOpen {
 		return true
 	}
 	if !a.hasConfigFormWindow() && (a.addModalOpen || a.editCfgModalOpen) {
@@ -72,6 +72,9 @@ func (a *app) pageModalOpen() bool {
 func (a *app) clearOrphanedBatchModals(extra *pagesExtraState) {
 	if a.configsBatchDeleteOpen && (!a.settings.showConfigTab || a.activeTab != "configs") {
 		a.clearConfigsBatchDelete()
+	}
+	if a.favGroupModalOpen && (!a.settings.showFavoriteTab || a.activeTab != "favorites") {
+		a.clearFavoriteGroupModal()
 	}
 	if !a.batchMoveModalOpen && !extra.batchDeleteConfirmOpen {
 		return
@@ -183,6 +186,7 @@ type pagesExtraState struct {
 	globalSearchQueryNorm string
 	searchQueryRevision   uint64
 	favSearchQuerySeen    string
+	favGroupFilterSeen    string
 
 	// Per-frame network fingerprint and the probe keys memoized under it.
 	probeNetSig string
@@ -458,11 +462,12 @@ type pagesHomeScrollScope struct {
 }
 
 type pagesFavProjectionKey struct {
-	rev   uint64
-	query string
-	count int
-	first string
-	last  string
+	rev         uint64
+	query       string
+	groupFilter string
+	count       int
+	first       string
+	last        string
 }
 
 type pagesSearchGroup struct {
@@ -1349,11 +1354,25 @@ func (a *app) sortHomeProjectionItems(cfg *model.Config, items []model.Channel, 
 }
 
 // favoritesChannelsProjection returns the Favorites page's filtered list, rebuilt only when the
-// favorites generation or the search text changes.
+// favorites generation, group filter, or search text changes.
 func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 	extra := a.pagesExtra()
+	groupFilter := a.favGroupFilter
+	if groupFilter != "" {
+		foundGroup := false
+		for _, fav := range a.favorites {
+			if favoriteGroupBucket(fav.Channel) == groupFilter {
+				foundGroup = true
+				break
+			}
+		}
+		if !foundGroup {
+			a.favGroupFilter = ""
+			groupFilter = ""
+		}
+	}
 	query := strings.TrimSpace(a.favSearchQuery)
-	key := pagesFavProjectionKey{rev: a.favoritesRev, query: query, count: len(a.favorites)}
+	key := pagesFavProjectionKey{rev: a.favoritesRev, query: query, groupFilter: groupFilter, count: len(a.favorites)}
 	if key.count > 0 {
 		key.first = a.favorites[0].Key
 		key.last = a.favorites[key.count-1].Key
@@ -1369,6 +1388,9 @@ func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 	items := make([]model.Channel, 0, len(a.favorites))
 	for i, fav := range a.favorites {
 		ch := fav.Channel
+		if groupFilter != "" && favoriteGroupBucket(ch) != groupFilter {
+			continue
+		}
 		if query != "" && !lowered[i].matches(query) {
 			continue
 		}
@@ -1755,9 +1777,10 @@ func (a *app) invertListedChannelSelection(items []model.Channel, isFavList bool
 // too when it holds the keyboard; both paths select the same listed set.
 func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, isFavList bool) {
 	pop := homeGroupPopover(c)
+	favPop := favGroupPopover(c)
 	if a.batchSelectMode && !c.FocusTakesText() {
 		c.OnWindowShortcut(ui.Cmd, ui.KeyA, func() {
-			if !a.batchSelectMode || a.pageModalOpen() || pop.open {
+			if !a.batchSelectMode || a.pageModalOpen() || pop.open || favPop.open {
 				return
 			}
 			a.setListedChannelSelection(items, isFavList, true)
@@ -1770,7 +1793,7 @@ func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, is
 		if c.ShortcutRepeated() {
 			return
 		}
-		if !a.batchSelectMode || a.pageModalOpen() || pop.open {
+		if !a.batchSelectMode || a.pageModalOpen() || pop.open || favPop.open {
 			return
 		}
 		a.batchSelectMode = false
@@ -2456,6 +2479,75 @@ func (a *app) openRecentlyPlayedAt(visibleRecent []model.RecentlyPlay, idx int) 
 	}()
 }
 
+// deleteRecentlyPlayedItem removes a single recently played entry from SQLite and in-memory state,
+// reloading from SQLite within the current store epoch so the capped strip backfills the next older row.
+func (a *app) deleteRecentlyPlayedItem(key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	const errorPrefix = "移除最近播放失败："
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return err
+	}
+	defer finish()
+	reloaded := false
+	if a.store != nil {
+		epoch := a.storeEpoch.Load()
+		if err := a.store.DeleteRecentlyPlayed(key); err != nil {
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			return err
+		}
+		maxRec := int(a.settings.recentlyMax)
+		if maxRec < 1 {
+			maxRec = 10
+		}
+		if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
+			if rec, reloadErr := a.store.ListRecentlyPlayed(maxRec); reloadErr == nil {
+				a.recentPlayed = rec
+				reloaded = true
+			}
+		}
+	}
+	if !reloaded {
+		next := make([]model.RecentlyPlay, 0, len(a.recentPlayed))
+		for _, r := range a.recentPlayed {
+			if r.Key == key {
+				continue
+			}
+			next = append(next, r)
+		}
+		a.recentPlayed = next
+	}
+	a.setNotice(a.locText("已移除最近播放记录"), false)
+	a.invalidateOtherWindows()
+	return nil
+}
+
+// buildRecentlyPlayedMenu populates the context menu for a single 最近播放 pill.
+func (a *app) buildRecentlyPlayedMenu(m *ui.Menu, rec model.RecentlyPlay, onPlay func()) {
+	if m.Item(a.locText("播放")).Chosen() {
+		if onPlay != nil {
+			onPlay()
+		}
+	}
+	cfg := a.findConfigByID(rec.ConfigID)
+	resolved := a.resolveRecentChannel(rec)
+	favLabel := a.locText("收藏")
+	if a.isChannelFavorited(cfg, resolved) {
+		favLabel = a.locText("取消收藏")
+	}
+	if m.Item(favLabel).Chosen() {
+		_ = a.toggleFavoriteFromConfig(cfg, resolved)
+	}
+	m.Separator()
+	if m.Item(a.locText("移除此条")).Chosen() {
+		_ = a.deleteRecentlyPlayedItem(rec.Key)
+	}
+}
+
 // renderRecentlyPlayedStrip renders the capped 最近播放 pills and the 清空 action.
 func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 	visibleRecent := a.recentPlayed
@@ -2473,11 +2565,18 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 		ui.ScrollHorizontal(c.Key("recent-strip-scroll")).Grow(1).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				for i, rec := range visibleRecent {
-					if action.Button(c.Key(rec.Key), rec.Channel.Name(), action.ButtonProps{
+					playRecent := func() {
+						a.openRecentlyPlayedAt(visibleRecent, i)
+					}
+					pill := action.Button(c.Key(rec.Key), rec.Channel.Name(), action.ButtonProps{
 						Variant: action.Filled,
 						Size:    theme.Small,
-					}).MaxWidth(160).Clip().Clicked() {
-						a.openRecentlyPlayedAt(visibleRecent, i)
+					}).MaxWidth(160).Clip()
+					pill.ContextMenu(func(m *ui.Menu) {
+						a.buildRecentlyPlayedMenu(m, rec, playRecent)
+					})
+					if pill.Clicked() {
+						playRecent()
 					}
 				}
 			})
@@ -2914,8 +3013,9 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 	extra.probeNetSig = a.pagesProbeNetSignature()
 	defer a.beginRemoteLogoRenderPass()()
 
-	if extra.favSearchQuerySeen != a.favSearchQuery {
+	if extra.favSearchQuerySeen != a.favSearchQuery || extra.favGroupFilterSeen != a.favGroupFilter {
 		extra.favSearchQuerySeen = a.favSearchQuery
+		extra.favGroupFilterSeen = a.favGroupFilter
 		a.favGridState.ScrollTo(0, ui.Start)
 		a.favListGridState.ScrollTo(0, ui.Start)
 		a.favSimpleGridState.ScrollTo(0, ui.Start)
@@ -3024,12 +3124,13 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 		a.favSelectedID = ""
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, tr("暂无匹配的收藏频道")).FontSize(14).TextColor(tk.TextDescription)
-			if len(a.favorites) > 0 && strings.TrimSpace(a.favSearchQuery) != "" {
+			if len(a.favorites) > 0 && (strings.TrimSpace(a.favSearchQuery) != "" || a.favGroupFilter != "") {
 				if action.Button(c.Key("fav-empty-reset-filter"), a.locText("重置"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Margin(4, 0, 0, 0).Clicked() {
 					a.favSearchQuery = ""
+					a.favGroupFilter = ""
 				}
 			}
 		})
@@ -3037,7 +3138,7 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 	}
 
 	a.renderChannelsWithMarquee(c, "", favProj, "fav", &a.favGridState, &a.favListGridState, &a.favSimpleGridState, &a.favSelectedID, true,
-		strings.TrimSpace(a.favSearchQuery) == "")
+		strings.TrimSpace(a.favSearchQuery) == "" && a.favGroupFilter == "")
 }
 
 func (a *app) renderChannelsByStyle(
@@ -3463,13 +3564,22 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 	}
 	if isFavList {
 		favSearching := strings.TrimSpace(a.favSearchQuery) != ""
+		favFiltered := favSearching || a.favGroupFilter != ""
 		favKey := itemSelectionID(ch, true)
 		favIdx := slices.IndexFunc(a.favorites, func(f model.Favorite) bool { return f.Key == favKey })
+		if m.Item(a.locText("修改分组...")).Chosen() {
+			a.openFavoriteGroupModal(favKey)
+		}
 		m.Submenu(a.locText("调整顺序"), func(sub *ui.Menu) {
-			if sub.Item(a.locText("上移")).Disabled(favSearching || favIdx <= 0).Chosen() {
+			if !favFiltered && idx > 0 && favIdx > 0 {
+				if sub.Item(a.locText("置顶")).Chosen() {
+					a.pinFavoriteToTop(favKey)
+				}
+			}
+			if sub.Item(a.locText("上移")).Disabled(favFiltered || favIdx <= 0).Chosen() {
 				a.moveFavoriteOrder(favKey, -1)
 			}
-			if sub.Item(a.locText("下移")).Disabled(favSearching || favIdx < 0 || favIdx >= len(a.favorites)-1).Chosen() {
+			if sub.Item(a.locText("下移")).Disabled(favFiltered || favIdx < 0 || favIdx >= len(a.favorites)-1).Chosen() {
 				a.moveFavoriteOrder(favKey, 1)
 			}
 		})
@@ -3477,6 +3587,13 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 		if entryID := strings.TrimSpace(ch[model.KeyEntryID]); entryID != "" {
 			chIdx := slices.IndexFunc(cfg.Channels, func(x model.Channel) bool { return x.EntryID() == entryID })
 			m.Submenu(a.locText("调整顺序"), func(sub *ui.Menu) {
+				if idx > 0 && channelMoveTarget(cfg, chIdx, -1) >= 0 {
+					if sub.Item(a.locText("置顶")).Chosen() {
+						if err := a.pinChannelToTopInConfig(cfg.ID, entryID); err != nil {
+							a.setNotice(a.locText(channelOrderErrorPrefix)+err.Error(), true)
+						}
+					}
+				}
 				if sub.Item(a.locText("上移")).Disabled(channelMoveTarget(cfg, chIdx, -1) < 0).Chosen() {
 					if err := a.moveChannelOrderInConfig(cfg.ID, entryID, -1); err != nil {
 						a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)

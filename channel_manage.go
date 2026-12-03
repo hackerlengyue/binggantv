@@ -3722,6 +3722,72 @@ func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
 	return err
 }
 
+// pinChannelToTopInConfig atomically moves a channel to the top of the visible list
+// inside a writable config via SQLite CAS, preserving relative order of all other channels
+// and keeping hidden banned-category channels before the first visible entry undisturbed.
+func (a *app) pinChannelToTopInConfig(cfgID, entryID string) error {
+	entryID = strings.TrimSpace(entryID)
+	if entryID == "" {
+		return nil
+	}
+	if a.storeRestorePending.Load() {
+		a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+		return errStoreRestorePending
+	}
+	cfg := a.findConfigByID(cfgID)
+	if cfg == nil {
+		return errors.New("目标配置不存在")
+	}
+	if !isConfigWritable(cfg) {
+		return errors.New(channelOrderReadOnly)
+	}
+	if !a.canReorderHomeChannels(cfg) {
+		return nil
+	}
+	pin := func(cp *model.Config) error {
+		if !isConfigWritable(cp) {
+			return errors.New(channelOrderReadOnly)
+		}
+		idx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == entryID })
+		if idx <= 0 {
+			return errChannelsUnchanged
+		}
+		firstVisible := 0
+		for firstVisible < len(cp.Channels) && slices.Contains(cp.BanCategoryList, cp.Channels[firstVisible].Group()) {
+			firstVisible++
+		}
+		if firstVisible >= len(cp.Channels) {
+			firstVisible = 0
+		}
+		if idx <= firstVisible {
+			return errChannelsUnchanged
+		}
+		cp.Channels = moveIndicesBefore(cp.Channels, []int{idx}, firstVisible)
+		return nil
+	}
+	if a.store != nil && a.hasDispatcher() {
+		a.mutateStoredChannels(cfgID, pin, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
+		return nil
+	}
+	finish, err := a.beginRestoreGuardedUIStoreWrite(channelOrderErrorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return err
+	}
+	defer finish()
+	err = a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		if err := pin(cp); err != nil {
+			return err
+		}
+		cp.NormalizeDefaults()
+		return nil
+	})
+	if errors.Is(err, errChannelsUnchanged) {
+		return nil
+	}
+	return err
+}
+
 func (a *app) exportSelectedChannelsM3UAsync(cfg *model.Config, channels []model.Channel) {
 	if len(channels) == 0 {
 		a.setNotice(a.locText("请先选择要导出的频道"), false)
@@ -3953,6 +4019,43 @@ func (a *app) persistFavoriteOrder(reorder func([]model.Favorite) []model.Favori
 	}
 	defer finish()
 	return publish(write(a.store, a.favorites))
+}
+
+// pinFavoriteToTop moves a favorite to index 0 while preserving the relative order of all
+// other favorites and persists seq to SQLite.
+func (a *app) pinFavoriteToTop(key string) {
+	if a.storeRestorePending.Load() {
+		a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+		return
+	}
+	idx := slices.IndexFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })
+	if idx <= 0 {
+		return
+	}
+	next := moveIndicesBefore(a.favorites, []int{idx}, 0)
+	keys := make([]string, len(next))
+	for i := range next {
+		keys[i] = next[i].Key
+	}
+	const errorPrefix = "保存收藏排序失败："
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return
+	}
+	defer finish()
+	if a.store != nil {
+		if err := a.store.ReorderFavorites(keys); err != nil {
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			return
+		}
+	}
+	for i := range next {
+		next[i].Seq = i
+	}
+	a.favorites = next
+	a.favoritesRev++
+	a.invalidateOtherWindows()
 }
 
 // moveIndicesBefore returns list with the items at positions from moved together, keeping
@@ -4936,10 +5039,11 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 	}
 	cfgSnap := shallowCloneConfig(cfg)
 	var favorites []model.Favorite
-	var filter, query string
+	var filter, query, favGroup string
 	var homeFilterMask uint8
 	if cfg == nil {
 		favorites = slices.Clone(a.favorites)
+		favGroup = a.favGroupFilter
 		query = normalizedChannelQuery(a.favSearchQuery)
 	} else {
 		filter = a.selectedFilter
@@ -4977,6 +5081,9 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 			var ch model.Channel
 			if cfgSnap == nil {
 				ch = favorites[i].Channel
+				if favGroup != "" && favoriteGroupBucket(ch) != favGroup {
+					continue
+				}
 			} else {
 				ch = cfgSnap.Channels[i]
 			}
@@ -5151,6 +5258,108 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 			}
 			a.invalidateOtherWindows()
 		}
+	})
+}
+
+// commitCategoryOrderCAS atomically saves a category ordering transformation to SQLite using
+// a revision-checked CAS update. On ErrConfigConflict (for example, a concurrent remote refresh
+// that added or removed categories), it reloads the latest persisted config and recomputes the
+// move against the fresh category list so newly arrived categories are never overwritten or lost.
+func (a *app) commitCategoryOrderCAS(cfg *model.Config, compute func(cats []string) ([]string, bool)) {
+	if cfg == nil || compute == nil {
+		return
+	}
+	const errorPrefix = "保存分类排序失败："
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return
+	}
+	defer finish()
+
+	reloaded := false
+	const maxAttempts = 4
+	for range maxAttempts {
+		cats := cfg.OrderedCategories()
+		nextCats, changed := compute(cats)
+		if !changed || len(nextCats) == 0 {
+			if reloaded {
+				a.bumpConfigRev(cfg.ID)
+				a.invalidateOtherWindows()
+			}
+			return
+		}
+		nextMap := model.BuildCategoryOrderMap(nextCats)
+		if a.store == nil {
+			cfg.CategoryList = nextCats
+			cfg.CategoryMap = nextMap
+			a.bumpConfigRev(cfg.ID)
+			a.invalidateOtherWindows()
+			return
+		}
+		newRev, err := a.store.UpdateConfigCategoryOrderCAS(cfg.ID, cfg.Rev, nextCats, nextMap)
+		if err == nil {
+			cfg.CategoryList = nextCats
+			cfg.CategoryMap = nextMap
+			cfg.Rev = newRev
+			a.bumpConfigRev(cfg.ID)
+			a.invalidateOtherWindows()
+			return
+		}
+		if !errors.Is(err, store.ErrConfigConflict) {
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			if reloaded {
+				a.invalidateOtherWindows()
+			}
+			return
+		}
+		fresh, getErr := a.store.GetConfig(cfg.ID)
+		if getErr != nil {
+			a.setNotice(a.locText(errorPrefix)+getErr.Error(), true)
+			return
+		}
+		fresh.NormalizeDefaults()
+		fresh.Selected = cfg.Selected
+		fresh.Seq = cfg.Seq
+		*cfg = *fresh
+		a.markConfigChannelsLoaded(cfg.ID)
+		a.bumpConfigRev(cfg.ID)
+		reloaded = true
+	}
+	a.setNotice(a.locText(errorPrefix)+store.ErrConfigConflict.Error(), true)
+	a.invalidateOtherWindows()
+}
+
+// moveCategoryOrder shifts cat up (delta < 0) or down (delta > 0) by one position in cfg's
+// category list and persists the explicit order in CategoryList + CategoryMap via CAS.
+func (a *app) moveCategoryOrder(cfg *model.Config, cat string, delta int) {
+	if cfg == nil || cat == "" || delta == 0 {
+		return
+	}
+	a.commitCategoryOrderCAS(cfg, func(cats []string) ([]string, bool) {
+		idx := slices.Index(cats, cat)
+		target := idx + delta
+		if idx < 0 || target < 0 || target >= len(cats) {
+			return nil, false
+		}
+		next := slices.Clone(cats)
+		next[idx], next[target] = next[target], next[idx]
+		return next, true
+	})
+}
+
+// pinCategoryToTop moves cat to position 0 of cfg's category list while preserving the relative
+// order of all other categories, persisting the explicit order in CategoryList + CategoryMap via CAS.
+func (a *app) pinCategoryToTop(cfg *model.Config, cat string) {
+	if cfg == nil || cat == "" {
+		return
+	}
+	a.commitCategoryOrderCAS(cfg, func(cats []string) ([]string, bool) {
+		idx := slices.Index(cats, cat)
+		if idx <= 0 {
+			return nil, false
+		}
+		return moveIndicesBefore(cats, []int{idx}, 0), true
 	})
 }
 
@@ -5478,6 +5687,9 @@ func (a *app) addCategoryToConfig(cfg *model.Config, name string) error {
 			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: name}
 		}
 		cp.CategoryList = append(cp.CategoryList, name)
+		if len(cp.CategoryMap) > 0 {
+			cp.CategoryMap = model.BuildCategoryOrderMap(cp.CategoryList)
+		}
 		return nil
 	})
 }
@@ -5530,6 +5742,23 @@ func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string)
 		// categories when the list is empty, leaving the renamed group out of the toolbar
 		// filter, the category manager and 全部禁用.
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+		if len(cp.CategoryMap) > 0 {
+			nextMap := make(map[string]int, len(cp.CategoryMap))
+			for k, v := range cp.CategoryMap {
+				if k == oldName || k == newName {
+					continue
+				}
+				nextMap[k] = v
+			}
+			if rank, ok := cp.CategoryMap[oldName]; ok {
+				nextMap[newName] = rank
+			}
+			if len(nextMap) == 0 {
+				cp.CategoryMap = nil
+			} else {
+				cp.CategoryMap = nextMap
+			}
+		}
 		cp.NormalizeDefaults()
 		return nil
 	}); err != nil {
@@ -5568,6 +5797,17 @@ func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
 		// adds groups actually present on channels, so deleting an empty category does not
 		// invent an empty 未分类 entry.
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+		if len(cp.CategoryMap) > 0 {
+			if _, ok := cp.CategoryMap[cat]; ok {
+				nextMap := make(map[string]int, len(cp.CategoryMap))
+				for k, v := range cp.CategoryMap {
+					if k != cat {
+						nextMap[k] = v
+					}
+				}
+				cp.CategoryMap = nextMap
+			}
+		}
 		cp.NormalizeDefaults()
 		return nil
 	}); err != nil {
@@ -5680,6 +5920,9 @@ func (a *app) addCategoryToConfigAsync(cfg *model.Config, name string, onDone fu
 			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: name}
 		}
 		cp.CategoryList = append(cp.CategoryList, name)
+		if len(cp.CategoryMap) > 0 {
+			cp.CategoryMap = model.BuildCategoryOrderMap(cp.CategoryList)
+		}
 		return nil
 	}, onDone)
 }
@@ -5747,6 +5990,18 @@ func (a *app) renameCategoryInConfigAsync(cfg *model.Config, oldName, newName st
 			}
 		}
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+		if len(cp.CategoryMap) > 0 {
+			nextMap := maps.Clone(cp.CategoryMap)
+			delete(nextMap, oldName)
+			delete(nextMap, newName)
+			if rank, ok := cp.CategoryMap[oldName]; ok {
+				nextMap[newName] = rank
+			}
+			if len(nextMap) == 0 {
+				nextMap = nil
+			}
+			cp.CategoryMap = nextMap
+		}
 		cp.NormalizeDefaults()
 		return nil
 	}, func(err error) {
@@ -5792,6 +6047,10 @@ func (a *app) deleteCategoryInConfigAsync(cfg *model.Config, cat string, onDone 
 		cp.CategoryList = slices.DeleteFunc(cp.CategoryList, func(s string) bool { return s == cat })
 		cp.BanCategoryList = slices.DeleteFunc(cp.BanCategoryList, func(s string) bool { return s == cat })
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+		if _, ok := cp.CategoryMap[cat]; ok {
+			cp.CategoryMap = maps.Clone(cp.CategoryMap)
+			delete(cp.CategoryMap, cat)
+		}
 		cp.NormalizeDefaults()
 		return nil
 	}, func(err error) {
@@ -5856,7 +6115,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 	// Keep the modal inside a 720×480 window: its width shrinks with the window, and the list
 	// shortens so the header, search, add row and buttons all stay on screen.
 	winW, winH := c.Size()
-	modalW := float32(480)
+	modalW := float32(520)
 	if winW > 0 {
 		modalW = min(modalW, max(float32(320), winW-48))
 	}
@@ -5923,10 +6182,7 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 				footer()
 				return
 			}
-			cats := cfg.CategoryList
-			if len(cats) == 0 {
-				cats = model.ExtractCategories(cfg.Channels)
-			}
+			cats := cfg.OrderedCategories()
 			counts := a.categoryChannelCounts(cfg)
 
 			// Search + quick bulk Enable/Disable controls (APTV 24-category-management.png).
@@ -6066,6 +6322,19 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 									ui.Text(c, cat).FontSize(13).FontWeight(500).TextColor(col).SingleLine()
 									ui.Text(c, fmt.Sprintf(a.locText("%d 个频道"), counts[cat])).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 								})
+								catIdx := slices.Index(cats, cat)
+								inDeleteConfirm := canEditCategory && extra.catDeleteConfirmName == cat
+								if !inDeleteConfirm && len(cats) > 1 {
+									if lobeActionIcon(c.Key("cat-pin-"+cat), lucide.Pin(), a.locText("置顶分类"), false, catIdx <= 0) {
+										a.pinCategoryToTop(cfg, cat)
+									}
+									if lobeActionIcon(c.Key("cat-up-"+cat), lucide.ChevronUp(), a.locText("上移"), false, q != "" || catIdx <= 0) {
+										a.moveCategoryOrder(cfg, cat, -1)
+									}
+									if lobeActionIcon(c.Key("cat-down-"+cat), lucide.ChevronDown(), a.locText("下移"), false, q != "" || catIdx < 0 || catIdx >= len(cats)-1) {
+										a.moveCategoryOrder(cfg, cat, 1)
+									}
+								}
 								if canEditCategory {
 									if extra.catDeleteConfirmName == cat {
 										// Deleting a category reassigns its channels, so it takes a
@@ -6123,6 +6392,212 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 		})
 	})
 	if dismissedByFreshInput(c, m, &a.catModalOpen) {
+		closeModal()
+	}
+}
+
+func (a *app) clearFavoriteGroupModal() {
+	a.favGroupModalOpen = false
+	a.favGroupModalKey = ""
+	a.favGroupModalName = ""
+	a.favGroupModalVal = ""
+	a.favGroupModalErr = ""
+	a.favGroupModalSnap = model.Favorite{}
+	a.favGroupModalHasSnap = false
+}
+
+func (a *app) openFavoriteGroupModal(favKey string) {
+	favKey = strings.TrimSpace(favKey)
+	if favKey == "" {
+		return
+	}
+	idx := slices.IndexFunc(a.favorites, func(f model.Favorite) bool { return f.Key == favKey })
+	if idx < 0 {
+		return
+	}
+	fav := a.favorites[idx]
+	curGroup := strings.TrimSpace(fav.Channel[model.KeyGroupTitle])
+	if curGroup == model.DefaultUncategorizedGroup {
+		curGroup = ""
+	}
+	a.favGroupModalKey = fav.Key
+	a.favGroupModalName = fav.Channel.Name()
+	a.favGroupModalVal = curGroup
+	a.favGroupModalErr = ""
+	a.favGroupModalSnap = model.Favorite{
+		Key:       fav.Key,
+		Channel:   fav.Channel.Clone(),
+		Seq:       fav.Seq,
+		CreatedAt: fav.CreatedAt,
+	}
+	a.favGroupModalHasSnap = true
+	a.favGroupModalOpen = true
+}
+
+func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
+	favKey = strings.TrimSpace(favKey)
+	if favKey == "" {
+		return store.ErrFavoriteNotFound
+	}
+	newGroup = strings.TrimSpace(newGroup)
+	const errorPrefix = "更新收藏分组失败："
+	if len(newGroup) > store.MaxBackupStringLen {
+		msg := fmt.Sprintf(a.locText("分组名称过长（最大 %d 字节）"), store.MaxBackupStringLen)
+		a.setNotice(a.locText(errorPrefix)+msg, true)
+		return store.ErrFavoriteGroupTooLong
+	}
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
+	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
+		return err
+	}
+	defer finish()
+
+	useSnap := a.favGroupModalHasSnap && a.favGroupModalKey == favKey
+	var persisted model.Favorite
+	hasPersisted := false
+	if a.store != nil {
+		if useSnap {
+			persisted, err = a.store.UpdateFavoriteGroupChecked(favKey, a.favGroupModalSnap, newGroup)
+		} else {
+			persisted, err = a.store.UpdateFavoriteGroup(favKey, newGroup)
+		}
+		if err != nil {
+			if errors.Is(err, store.ErrFavoriteConflict) || errors.Is(err, store.ErrFavoriteNotFound) {
+				_ = a.reloadFavoritesFromStore()
+			}
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			return err
+		}
+		hasPersisted = true
+	}
+
+	idx := slices.IndexFunc(a.favorites, func(f model.Favorite) bool { return f.Key == favKey })
+	if idx < 0 {
+		if !hasPersisted {
+			return store.ErrFavoriteNotFound
+		}
+		if favs, reloadErr := a.store.ListFavorites(); reloadErr == nil {
+			a.favorites = favs
+		}
+	} else {
+		if !hasPersisted && useSnap {
+			cur := a.favorites[idx]
+			if cur.Seq != a.favGroupModalSnap.Seq ||
+				(!a.favGroupModalSnap.CreatedAt.IsZero() && cur.CreatedAt.Unix() != a.favGroupModalSnap.CreatedAt.Unix()) ||
+				!maps.Equal(cur.Channel, a.favGroupModalSnap.Channel) {
+				a.setNotice(a.locText(errorPrefix)+store.ErrFavoriteConflict.Error(), true)
+				return store.ErrFavoriteConflict
+			}
+		}
+		next := slices.Clone(a.favorites)
+		if hasPersisted {
+			next[idx] = persisted
+		} else {
+			ch := next[idx].Channel.Clone()
+			if newGroup == "" {
+				delete(ch, model.KeyGroupTitle)
+			} else {
+				ch[model.KeyGroupTitle] = newGroup
+			}
+			next[idx].Channel = ch
+		}
+		a.favorites = next
+		if useSnap {
+			a.favGroupModalSnap = model.Favorite{
+				Key:       next[idx].Key,
+				Channel:   next[idx].Channel.Clone(),
+				Seq:       next[idx].Seq,
+				CreatedAt: next[idx].CreatedAt,
+			}
+		}
+	}
+	a.favoritesRev++
+	a.setNotice(a.locText("已更新收藏分组"), false)
+	a.invalidateOtherWindows()
+	return nil
+}
+
+func (a *app) renderFavoriteGroupModal(c *ui.Context) {
+	if !a.favGroupModalOpen {
+		return
+	}
+	tk := lobeTokens(c)
+	_, winH := c.Size()
+	maxChipsH := float32(180)
+	if winH > 0 {
+		maxChipsH = min(maxChipsH, max(float32(72), winH-300))
+	}
+	closeModal := a.clearFavoriteGroupModal
+	saveGroup := func() {
+		if err := a.updateFavoriteGroup(a.favGroupModalKey, a.favGroupModalVal); err != nil {
+			switch {
+			case errors.Is(err, store.ErrFavoriteGroupTooLong):
+				a.favGroupModalErr = fmt.Sprintf(a.locText("分组名称过长（最大 %d 字节）"), store.MaxBackupStringLen)
+			case errors.Is(err, errStoreRestorePending):
+				a.favGroupModalErr = a.locText("正在导入...")
+			default:
+				a.favGroupModalErr = err.Error()
+			}
+			return
+		}
+		closeModal()
+	}
+	opts, _ := a.favoriteGroupOptions()
+	var existingGroups []string
+	for _, opt := range opts {
+		if opt.value != "" && opt.value != favGroupUngroupedFilter {
+			existingGroups = append(existingGroups, opt.value)
+		}
+	}
+	m := lobeModalKeyed(c, "modal-fav-group", &a.favGroupModalOpen, func() {
+		ui.Column(c).Width(modalClampedWidth(c, 420)).Gap(12).Children(func() {
+			renderChannelModalTitle(c, a.locText("修改收藏分组"))
+			if a.favGroupModalName != "" {
+				ui.Text(c, a.favGroupModalName).FontSize(12.5).TextColor(tk.TextDescription).SingleLine()
+			}
+			in := lobeInput(c.Key("fav-group-input"), &a.favGroupModalVal, a.locText("输入分组名称（留空为未分组）"), false, a.favGroupModalErr != "")
+			clearOnChange(in, &a.favGroupModalErr)
+			in.AutoFocus()
+			if in.Submitted() {
+				saveGroup()
+			}
+			if len(existingGroups) > 0 {
+				ui.Column(c).FillWidth().Gap(6).Children(func() {
+					ui.Text(c, a.locText("已有分组")).FontSize(11.5).TextColor(tk.TextDescription)
+					layout.ScrollArea(c.Key("fav-group-chips-scroll"), layout.ScrollAreaProps{}, func() {
+						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+							for _, g := range existingGroups {
+								variant := action.Default
+								if strings.TrimSpace(a.favGroupModalVal) == g {
+									variant = action.Primary
+								}
+								if action.Button(c.Key("fav-grp-pick-"+g), g, action.ButtonProps{
+									Variant: variant,
+									Size:    theme.Small,
+								}).Clicked() {
+									a.favGroupModalVal = g
+									a.favGroupModalErr = ""
+								}
+							}
+						})
+					}).FillWidth().MaxHeight(maxChipsH)
+				})
+			}
+			if a.favGroupModalErr != "" {
+				ui.Text(c, a.favGroupModalErr).FontSize(12).TextColor(tk.Error)
+			}
+			renderChannelModalFooter(c, func() {
+				action.Button(c.Key("fav-group-cancel"), a.locText("取消"), action.ButtonProps{
+					Variant: action.Default,
+				}).OnClick(closeModal)
+				action.Button(c.Key("fav-group-save"), a.locText("保存"), action.ButtonProps{
+					Variant: action.Primary,
+				}).OnClick(saveGroup)
+			})
+		})
+	})
+	if dismissedByFreshInput(c, m, &a.favGroupModalOpen) {
 		closeModal()
 	}
 }
@@ -6390,6 +6865,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.detailChModalOpen = false
 	a.catModalOpen = false
 	a.catRenameOrig, a.catRenameNew, a.catModalError = "", "", ""
+	a.clearFavoriteGroupModal()
 	a.batchMoveModalOpen = false
 	a.batchMoveGroup = ""
 	a.clearConfigsBatchDelete()

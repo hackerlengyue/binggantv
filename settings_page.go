@@ -3432,6 +3432,7 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 	a.configsBatchDeleteTargets = nil
 	a.clearBatchDeleteConfirm(extra)
 	extra.catDeleteConfirmName = ""
+	a.clearFavoriteGroupModal()
 
 	proxy, proxyExists := a.userProxyByID(a.proxyEditID)
 	before, editing := proxyEditorOriginals.Load(a)
