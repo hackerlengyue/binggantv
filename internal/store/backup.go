@@ -154,15 +154,17 @@ type BackupPayload struct {
 	BlockedLegacyProgressOwners map[string]string `json:"blockedLegacyProgressOwners,omitempty"`
 }
 
-// BackupRestoreSummary reports the number of records restored by ImportBackup.
+// BackupRestoreSummary reports the number of records restored by ImportBackup
+// or found in a backup file by InspectBackupSummary.
 type BackupRestoreSummary struct {
-	Configs          int
-	Favorites        int
-	UserProxies      int
-	Settings         int
-	RecentlyPlayed   int
-	PlaybackProgress int
-	BrowserBookmarks int
+	Configs            int
+	Favorites          int
+	UserProxies        int
+	Settings           int
+	FusionCalibrations int
+	RecentlyPlayed     int
+	PlaybackProgress   int
+	BrowserBookmarks   int
 }
 
 // MarshalJSON normalizes nil collections to empty ones, so a payload built in memory never
@@ -237,10 +239,73 @@ func recoverBackupPanic(op string, err *error) {
 	}
 }
 
+// BackupSelection selects which of the 8 backup sections an export writes or a
+// restore applies. The zero value selects nothing; use AllBackupSections for
+// the complete v2 backup that ExportBackup and ImportBackup always produce.
+type BackupSelection struct {
+	Configs            bool
+	Favorites          bool
+	UserProxies        bool
+	Settings           bool
+	FusionCalibrations bool
+	RecentlyPlayed     bool
+	PlaybackProgress   bool
+	BrowserBookmarks   bool
+}
+
+// AllBackupSections selects all 8 backup sections.
+func AllBackupSections() BackupSelection {
+	return BackupSelection{
+		Configs:            true,
+		Favorites:          true,
+		UserProxies:        true,
+		Settings:           true,
+		FusionCalibrations: true,
+		RecentlyPlayed:     true,
+		PlaybackProgress:   true,
+		BrowserBookmarks:   true,
+	}
+}
+
+// Any reports whether at least one backup section is selected.
+func (sel BackupSelection) Any() bool {
+	return sel.Configs || sel.Favorites || sel.UserProxies || sel.Settings ||
+		sel.FusionCalibrations || sel.RecentlyPlayed || sel.PlaybackProgress ||
+		sel.BrowserBookmarks
+}
+
+// InspectBackupSummary validates a raw backup payload read-only and returns
+// per-section counts so callers can present non-empty sections before writing
+// to SQLite.
+func InspectBackupSummary(raw []byte) (summary BackupRestoreSummary, err error) {
+	defer recoverBackupPanic("inspect", &err)
+	prep, err := parseAndValidateBackup(raw)
+	if err != nil {
+		return BackupRestoreSummary{}, err
+	}
+	return BackupRestoreSummary{
+		Configs:            len(prep.configs),
+		Favorites:          len(prep.favorites),
+		UserProxies:        len(prep.proxies),
+		Settings:           len(prep.settingKeys),
+		FusionCalibrations: len(prep.calibrations),
+		RecentlyPlayed:     len(prep.recentlyPlayed),
+		PlaybackProgress:   len(prep.playbackProgress),
+		BrowserBookmarks:   len(prep.bookmarks),
+	}, nil
+}
+
 // ExportBackup reads all configs, favorites, user_proxies, kv_settings, fusion_calibration,
-// recently_play, and playback_progress rows inside a single read snapshot transaction and
-// returns an indented JSON backup payload.
+// recently_play, playback_progress, and browser_bookmarks rows inside a single read snapshot
+// transaction and returns an indented JSON backup payload.
 func (s *Store) ExportBackup() (data []byte, err error) {
+	return s.ExportBackupSelected(AllBackupSections())
+}
+
+// ExportBackupSelected is ExportBackup restricted to sel. Unselected sections
+// are still emitted in the v2 envelope (as [] or {}) so older readers keep
+// accepting the file; only the selected sections are queried and serialized.
+func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err error) {
 	defer recoverBackupPanic("export", &err)
 	if s == nil || s.db == nil {
 		return nil, errors.New("store is closed")
@@ -251,55 +316,86 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	}
 	defer tx.Rollback()
 
-	favorites, err := listFavoritesQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export favorites: %w", err)
-	}
-	proxies, err := listUserProxiesQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export user proxies: %w", err)
-	}
-	settings, err := listSettingsQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export settings: %w", err)
-	}
-	for key := range settings {
-		if !isBackupSettingKey(key) {
-			delete(settings, key)
+	favorites := []model.Favorite{}
+	if sel.Favorites {
+		favorites, err = listFavoritesQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export favorites: %w", err)
 		}
 	}
-	// A store written by the first WebDAV build still carries the sync credentials inside
-	// ui_state_v1. Strip them before the payload is serialized so an exported backup never
-	// contains the plaintext remote credential.
-	scrubLegacyWebDAVUIState(settings)
-	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
-		return nil, err
+	proxies := []model.UserProxy{}
+	if sel.UserProxies {
+		proxies, err = listUserProxiesQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export user proxies: %w", err)
+		}
 	}
-	if err := normalizeExportedBackupUIState(settings); err != nil {
-		return nil, err
+	settings := map[string]string{}
+	if sel.Settings {
+		settings, err = listSettingsQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export settings: %w", err)
+		}
+		for key := range settings {
+			if !isBackupSettingKey(key) {
+				delete(settings, key)
+			}
+		}
+		// A store written by the first WebDAV build still carries the sync credentials inside
+		// ui_state_v1. Strip them before the payload is serialized so an exported backup never
+		// contains the plaintext remote credential.
+		scrubLegacyWebDAVUIState(settings)
+		normProxies := proxies
+		if !sel.UserProxies {
+			// Load named proxies strictly to strip cached named-proxy credentials
+			// from ui_state_v1.customProxyAddr without serializing userProxies.
+			normProxies, err = listUserProxiesQuery(tx)
+			if err != nil {
+				return nil, fmt.Errorf("export settings proxy normalization: %w", err)
+			}
+		}
+		if err := normalizeBackupProxyAddr(settings, normProxies); err != nil {
+			return nil, err
+		}
+		if err := normalizeExportedBackupUIState(settings); err != nil {
+			return nil, err
+		}
 	}
-	calibrations, err := listFusionCalibrationsQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export fusion calibrations: %w", err)
+	calibrations := []model.FusionCalibration{}
+	if sel.FusionCalibrations {
+		calibrations, err = listFusionCalibrationsQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export fusion calibrations: %w", err)
+		}
 	}
 	budget := &backupChannelBudget{}
-	recentlyPlayed, err := listRecentlyPlayedQuery(tx, budget)
-	if err != nil {
-		return nil, fmt.Errorf("export recently played: %w", err)
+	recentlyPlayed := []model.RecentlyPlay{}
+	if sel.RecentlyPlayed {
+		recentlyPlayed, err = listRecentlyPlayedQuery(tx, budget)
+		if err != nil {
+			return nil, fmt.Errorf("export recently played: %w", err)
+		}
 	}
-	playbackProgress, err := listPlaybackProgressQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export playback progress: %w", err)
+	playbackProgress := []model.PlaybackProgress{}
+	var blockedOwners map[string]string
+	if sel.PlaybackProgress {
+		playbackProgress, err = listPlaybackProgressQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export playback progress: %w", err)
+		}
+		// Retained legacy ownership is bookkeeping, not a setting, but a restore into a fresh store
+		// needs it to recognize the legacy rows a pre-v2 merge kept in place.
+		blockedOwners, err = loadBlockedLegacyProgressOwnersTx(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export blocked legacy progress owners: %w", err)
+		}
 	}
-	bookmarks, err := listBrowserBookmarksQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export browser bookmarks: %w", err)
-	}
-	// Retained legacy ownership is bookkeeping, not a setting, but a restore into a fresh store
-	// needs it to recognize the legacy rows a pre-v2 merge kept in place.
-	blockedOwners, err := loadBlockedLegacyProgressOwnersTx(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export blocked legacy progress owners: %w", err)
+	bookmarks := []model.BrowserBookmark{}
+	if sel.BrowserBookmarks {
+		bookmarks, err = listBrowserBookmarksQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export browser bookmarks: %w", err)
+		}
 	}
 	payload := BackupPayload{
 		Version:                     currentBackupVersion,
@@ -322,11 +418,16 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	// The config section is emitted directly from the snapshot, one row at a time.
 	var buf bytes.Buffer
 	var rawSize int64
-	if err := tx.QueryRow(`SELECT coalesce(sum(octet_length(channels_json)),0) FROM configs`).Scan(&rawSize); err != nil {
-		return nil, err
+	if sel.Configs {
+		if err := tx.QueryRow(`SELECT coalesce(sum(octet_length(channels_json)),0) FROM configs`).Scan(&rawSize); err != nil {
+			return nil, err
+		}
 	}
 	buf.Grow(int(min(rawSize, 8<<20)))
 	configs := jsonv2.MarshalToFunc(func(enc *jsontext.Encoder, _ []*model.Config) error {
+		if !sel.Configs {
+			return writeEmptyBackupArray(enc)
+		}
 		return writeBackupConfigs(tx, enc, budget)
 	})
 	dst := &backupSizeWriter{dst: &buf}
@@ -523,6 +624,16 @@ func readBackupSettingValueTx(tx *sql.Tx, key string) (string, bool, error) {
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
 // transaction according to mode (BackupRestoreMerge or BackupRestoreReplace).
 func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary BackupRestoreSummary, err error) {
+	return s.ImportBackupSelected(raw, mode, AllBackupSections())
+}
+
+// ImportBackupSelected is ImportBackup restricted to sel. Sections outside sel
+// keep the destination's existing rows: Replace only clears selected tables.
+// When UserProxies is replaced while Configs/Favorites/RecentlyPlayed/Settings
+// stay unselected, dangling proxy references in untouched tables and ui_state_v1
+// are still scrubbed to preserve referential integrity. Internal bookkeeping
+// keys (__internal_*) follow the tables they govern rather than user Settings.
+func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel BackupSelection) (summary BackupRestoreSummary, err error) {
 	defer recoverBackupPanic("import", &err)
 	if s == nil || s.db == nil {
 		return BackupRestoreSummary{}, errors.New("store is closed")
@@ -549,7 +660,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	// the live ID of a *different* destination checkpoint; resolving the incoming ID pre-write
 	// and consulting this snapshot keeps the destination row from being overwritten or deleted.
 	var destinationProgressScan *progressOwnerScan
-	if mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion && len(prep.playbackProgress) > 0 {
+	if sel.PlaybackProgress && mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion && len(prep.playbackProgress) > 0 {
 		destinationProgressScan = newProgressOwnerScan()
 		if err := scanProgressSnapshotsInTx(tx, destinationProgressScan.noteSnapshot); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("scan destination progress ownership: %w", err)
@@ -560,35 +671,37 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	// receives a rev strictly greater than both its pre-restore rev and any pre-restore max rev.
 	// This guarantees any pre-restore in-flight SavePreparedConfigCAS fails with ErrConfigConflict.
 	existingRevByID := make(map[string]int64)
-	revRows, err := tx.Query(`SELECT id, rev FROM configs`)
-	if err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("read existing config revs: %w", err)
-	}
-	defer revRows.Close()
-	for revRows.Next() {
-		var id string
-		var rev int64
-		if err := revRows.Scan(&id, &rev); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("scan existing config rev: %w", err)
+	if sel.Configs {
+		revRows, err := tx.Query(`SELECT id, rev FROM configs`)
+		if err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("read existing config revs: %w", err)
 		}
-		existingRevByID[id] = rev
+		defer revRows.Close()
+		for revRows.Next() {
+			var id string
+			var rev int64
+			if err := revRows.Scan(&id, &rev); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("scan existing config rev: %w", err)
+			}
+			existingRevByID[id] = rev
+		}
+		if err := revRows.Close(); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("close existing config revs: %w", err)
+		}
+		if err := revRows.Err(); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("iterate existing config revs: %w", err)
+		}
 	}
-	if err := revRows.Close(); err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("close existing config revs: %w", err)
-	}
-	if err := revRows.Err(); err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("iterate existing config revs: %w", err)
-	}
-	// Read the persistent monotonic sequence before a replace-restore clears kv_settings.
-	// It already accounts for MAX(configs.rev), so every restored config can be allocated a
-	// revision strictly above any revision ever issued for the same ID.
+	// Read the persistent monotonic sequence before any writes or scrubs run.
+	// It already accounts for MAX(configs.rev), so every restored or scrubbed config receives
+	// a revision strictly above any revision ever issued for the same ID.
 	revSeq, err := configRevSeqValueTx(tx)
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("read config rev sequence: %w", err)
 	}
-	// Read the persisted settings revision before a replace-restore clears kv_settings, so a
-	// restore always advances it (never resets it backwards) and a stale in-memory snapshot
-	// from another Store handle keeps conflicting instead of matching by accident.
+	initialRevSeq := revSeq
+	// Read the persisted settings revision before any settings writes, so a restore that
+	// modifies kv_settings always advances it (never resets it backwards).
 	uiRev, err := readUIStateRevision(tx)
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("read settings revision: %w", err)
@@ -608,44 +721,81 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}
 
 	if mode == BackupRestoreReplace {
-		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?)`,
-			searchHistorySettingKey, WebDAVLocalSettingKey, browser.UASettingKey, browser.HistoryPausedSettingKey); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("clear kv_settings: %w", err)
+		tables := make([]string, 0, 7)
+		if sel.Configs {
+			tables = append(tables, "configs")
 		}
-		for _, table := range []string{
-			"configs",
-			"favorites",
-			"user_proxies",
-			"fusion_calibration",
-			"recently_play",
-			"playback_progress",
-			"browser_bookmarks",
-		} {
+		if sel.Favorites {
+			tables = append(tables, "favorites")
+		}
+		if sel.UserProxies {
+			tables = append(tables, "user_proxies")
+		}
+		if sel.FusionCalibrations {
+			tables = append(tables, "fusion_calibration")
+		}
+		if sel.RecentlyPlayed {
+			tables = append(tables, "recently_play")
+		}
+		if sel.PlaybackProgress {
+			tables = append(tables, "playback_progress")
+		}
+		if sel.BrowserBookmarks {
+			tables = append(tables, "browser_bookmarks")
+		}
+		for _, table := range tables {
 			if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("clear %s: %w", table, err)
 			}
 		}
-	}
-
-	for _, p := range prep.proxies {
-		if _, err := tx.Exec(
-			`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(id) DO UPDATE SET
-				name=excluded.name,
-				proxy_type=excluded.proxy_type,
-				host=excluded.host,
-				port=excluded.port,
-				username=excluded.username,
-				password=excluded.password,
-				seq=excluded.seq`,
-			p.ID, p.Name, p.Type, p.Host, p.Port, p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import user proxy: %w", err)
+		if sel.Settings {
+			// Clear all user-facing settings while preserving internal bookkeeping keys
+			// governed by other tables and device-local keys excluded from backups.
+			if _, err := tx.Exec(
+				`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				configRevSeqKey,
+				headerKeyMigrationVersionKey,
+				uiStateRevKey,
+				checkpointIdentityMigrationKey,
+				blockedLegacyProgressOwnersKey,
+				searchHistorySettingKey,
+				WebDAVLocalSettingKey,
+				browser.UASettingKey,
+				browser.HistoryPausedSettingKey,
+				lastUpdateCheckSettingKey,
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("clear kv_settings: %w", err)
+			}
+		}
+		if sel.PlaybackProgress {
+			if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, blockedLegacyProgressOwnersKey); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("clear blocked legacy progress owners: %w", err)
+			}
 		}
 	}
 
-	// Resolve proxy references after the upserts so Merge recognizes target-only proxies.
+	if sel.UserProxies {
+		for _, p := range prep.proxies {
+			if _, err := tx.Exec(
+				`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET
+					name=excluded.name,
+					proxy_type=excluded.proxy_type,
+					host=excluded.host,
+					port=excluded.port,
+					username=excluded.username,
+					password=excluded.password,
+					seq=excluded.seq`,
+				p.ID, p.Name, p.Type, p.Host, p.Port, p.Username, p.Password, p.Seq, p.CreatedAt.Unix(),
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import user proxy: %w", err)
+			}
+		}
+	}
+
+	// Resolve proxy references after user_proxies upserts so Merge and partial restores
+	// recognize existing destination proxies and scrub only truly missing IDs.
 	validProxyIDs, err := userProxyIDsTx(tx)
 	if err != nil {
 		return BackupRestoreSummary{}, err
@@ -660,7 +810,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	prep.scrubDanglingProxyReferences(keepProxyID)
 
 	hasExistingSelected := false
-	if mode == BackupRestoreMerge {
+	if sel.Configs && mode == BackupRestoreMerge {
 		var existingSelectedID string
 		err := tx.QueryRow(`SELECT id FROM configs WHERE archive = 0 AND selected != 0 ORDER BY seq ASC, created_at ASC LIMIT 1`).Scan(&existingSelectedID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -669,62 +819,66 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 		hasExistingSelected = existingSelectedID != ""
 	}
 
-	for _, p := range prep.configs {
-		updateSelected := mode == BackupRestoreReplace || !hasExistingSelected
-		if mode == BackupRestoreMerge && hasExistingSelected {
-			p.Config.Selected = false
+	if sel.Configs {
+		for _, p := range prep.configs {
+			updateSelected := mode == BackupRestoreReplace || !hasExistingSelected
+			if mode == BackupRestoreMerge && hasExistingSelected {
+				p.Config.Selected = false
+			}
+			baseRev := max(existingRevByID[p.Config.ID], revSeq, 0)
+			if baseRev == math.MaxInt64 {
+				return BackupRestoreSummary{}, errors.New("config revision exhausted")
+			}
+			nextRev := baseRev + 1
+			if err := execRestoreConfig(tx, p, updateSelected, nextRev); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import config: %w", err)
+			}
+			revSeq = p.Config.Rev
 		}
-		baseRev := max(existingRevByID[p.Config.ID], revSeq, 0)
-		if baseRev == math.MaxInt64 {
-			return BackupRestoreSummary{}, errors.New("config revision exhausted")
+		if _, err := reconcileSelectionTx(tx, false); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("reconcile config selection: %w", err)
 		}
-		nextRev := baseRev + 1
-		if err := execRestoreConfig(tx, p, updateSelected, nextRev); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import config: %w", err)
-		}
-		revSeq = p.Config.Rev
-	}
-	if _, err := reconcileSelectionTx(tx, false); err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("reconcile config selection: %w", err)
 	}
 
 	legacyFavorites := false
-	// Reserve every incoming favorite address before any relocation: moving an existing legacy
-	// occupant onto a key a later row of this same merge writes would destroy one record. The
-	// snapshot each address will receive is kept too, so a displaced occupant that is identical
-	// to that snapshot is recognized as the same favorite rather than rehomed twice.
-	reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
-	incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
-	for _, fav := range prep.favorites {
-		reservedFavoriteKeys[fav.key] = struct{}{}
-		incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
-	}
-	for _, fav := range prep.favorites {
-		legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
-		if mode == BackupRestoreMerge {
-			// A target store upgraded from an older build can still hold a legacy favorite
-			// (stored under a key its snapshot no longer recomputes to) in the slot this
-			// incoming favorite wants. Relocate that distinct record first so the upsert
-			// below cannot silently destroy it.
-			delete(reservedFavoriteKeys, fav.key)
-			delete(incomingFavoritesAt, fav.key)
-			relocated, err := preserveFavoriteLegacyOccupantTx(tx, &fav, reservedFavoriteKeys, incomingFavoritesAt)
+	if sel.Favorites {
+		// Reserve every incoming favorite address before any relocation: moving an existing legacy
+		// occupant onto a key a later row of this same merge writes would destroy one record. The
+		// snapshot each address will receive is kept too, so a displaced occupant that is identical
+		// to that snapshot is recognized as the same favorite rather than rehomed twice.
+		reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
+		incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
+		for _, fav := range prep.favorites {
 			reservedFavoriteKeys[fav.key] = struct{}{}
 			incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
-			if err != nil {
+		}
+		for _, fav := range prep.favorites {
+			legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
+			if mode == BackupRestoreMerge {
+				// A target store upgraded from an older build can still hold a legacy favorite
+				// (stored under a key its snapshot no longer recomputes to) in the slot this
+				// incoming favorite wants. Relocate that distinct record first so the upsert
+				// below cannot silently destroy it.
+				delete(reservedFavoriteKeys, fav.key)
+				delete(incomingFavoritesAt, fav.key)
+				relocated, err := preserveFavoriteLegacyOccupantTx(tx, &fav, reservedFavoriteKeys, incomingFavoritesAt)
+				reservedFavoriteKeys[fav.key] = struct{}{}
+				incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
+				}
+				legacyFavorites = legacyFavorites || relocated
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET
+					channel_json=excluded.channel_json,
+					seq=excluded.seq,
+					created_at=excluded.created_at`,
+				fav.key, fav.chJSON, fav.seq, fav.createdAt,
+			); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
 			}
-			legacyFavorites = legacyFavorites || relocated
-		}
-		if _, err := tx.Exec(
-			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET
-				channel_json=excluded.channel_json,
-				seq=excluded.seq,
-				created_at=excluded.created_at`,
-			fav.key, fav.chJSON, fav.seq, fav.createdAt,
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
 		}
 	}
 
@@ -745,12 +899,15 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			}
 		}
 	}
-	for _, k := range prep.settingKeys {
-		if _, err := tx.Exec(
-			`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-			k, prep.settings[k],
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
+	var nextUIVer uint64
+	if sel.Settings {
+		for _, k := range prep.settingKeys {
+			if _, err := tx.Exec(
+				`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+				k, prep.settings[k],
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
+			}
 		}
 	}
 	// Keep the device-local WebDAV value captured before applying the backup.
@@ -762,214 +919,155 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			return BackupRestoreSummary{}, fmt.Errorf("preserve local WebDAV settings: %w", err)
 		}
 	}
-	if err := scrubRestoredProxySelectionTx(tx); err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("scrub restored proxy selection: %w", err)
+	// The post-restore ui_state_v1 may name a proxy absent from user_proxies (either restored
+	// settings brought an unknown proxy ID, or Replace on UserProxies deleted the destination's
+	// selected proxy while Settings stayed unselected), or carry a cached address for a named
+	// proxy. Apply the normal UI-state write policy inside the same transaction.
+	uiProxyCleared := false
+	if sel.Settings || (mode == BackupRestoreReplace && sel.UserProxies) {
+		uiProxyCleared, err = scrubRestoredProxySelectionTx(tx)
+		if err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("scrub restored proxy selection: %w", err)
+		}
 	}
-	nextUIVer := uiRev + 1
-	if err := writeUIStateRevision(tx, nextUIVer); err != nil {
-		return BackupRestoreSummary{}, err
-	}
-
-	for _, cal := range prep.calibrations {
-		if _, err := tx.Exec(
-			`INSERT INTO fusion_calibration (channel_key, video_delay_ms, audio_delay_ms, updated_at)
-			 VALUES (?, ?, ?, ?)
-			 ON CONFLICT(channel_key) DO UPDATE SET
-				video_delay_ms=excluded.video_delay_ms,
-				audio_delay_ms=excluded.audio_delay_ms,
-				updated_at=excluded.updated_at`,
-			cal.ChannelKey, cal.VideoDelayMs, cal.AudioDelayMs, cal.UpdatedAt.Unix(),
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import fusion calibration: %w", err)
+	uiRevUpdated := sel.Settings || uiProxyCleared
+	if uiRevUpdated {
+		nextUIVer = uiRev + 1
+		if err := writeUIStateRevision(tx, nextUIVer); err != nil {
+			return BackupRestoreSummary{}, err
 		}
 	}
 
-	for _, rec := range prep.recentlyPlayed {
-		if _, err := tx.Exec(
-			`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET
-				config_id=excluded.config_id,
-				channel_json=excluded.channel_json,
-				seq=excluded.seq,
-				played_at=excluded.played_at`,
-			rec.key, rec.configID, rec.chJSON, rec.seq, rec.playedAt,
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import recently played: %w", err)
+	if sel.FusionCalibrations {
+		for _, cal := range prep.calibrations {
+			if _, err := tx.Exec(
+				`INSERT INTO fusion_calibration (channel_key, video_delay_ms, audio_delay_ms, updated_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(channel_key) DO UPDATE SET
+					video_delay_ms=excluded.video_delay_ms,
+					audio_delay_ms=excluded.audio_delay_ms,
+					updated_at=excluded.updated_at`,
+				cal.ChannelKey, cal.VideoDelayMs, cal.AudioDelayMs, cal.UpdatedAt.Unix(),
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import fusion calibration: %w", err)
+			}
 		}
 	}
 
-	if mode == BackupRestoreMerge {
-		// Ordinary snapshot writes and older releases can leave dangling bindings in target rows.
-		// Check after the upserts so a replaced row is only written once.
+	if sel.RecentlyPlayed {
+		for _, rec := range prep.recentlyPlayed {
+			if _, err := tx.Exec(
+				`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET
+					config_id=excluded.config_id,
+					channel_json=excluded.channel_json,
+					seq=excluded.seq,
+					played_at=excluded.played_at`,
+				rec.key, rec.configID, rec.chJSON, rec.seq, rec.playedAt,
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import recently played: %w", err)
+			}
+		}
+	}
+
+	// Scrub existing target rows whenever Merge touched proxy-bearing tables OR Replace
+	// modified UserProxies while any of Configs/Favorites/RecentlyPlayed stayed unselected.
+	if (mode == BackupRestoreMerge && (sel.Configs || sel.Favorites || sel.RecentlyPlayed || sel.UserProxies)) ||
+		(mode == BackupRestoreReplace && sel.UserProxies && (!sel.Configs || !sel.Favorites || !sel.RecentlyPlayed)) {
 		if err := scrubExistingBackupProxyReferences(tx, keepProxyID, &revSeq); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("scrub existing proxy references: %w", err)
 		}
 	}
-	// Preserve internal bookkeeping keys even after Replace clears kv_settings.
-	if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
-		return BackupRestoreSummary{}, err
-	}
-
-	// A pre-v2 backup may carry checkpoints written under the old header identity. Its own
-	// snapshots name each legacy checkpoint's current owner, so resolve the incoming IDs BEFORE
-	// writing any row: the destination may already store a different canonical checkpoint at
-	// the legacy address, and comparing timestamps there would overwrite or delete it.
-	var migrateProgressIDs map[string]struct{}
-	mergeProgressResolution := mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion
-	var incomingProgress incomingProgressResolution
-	var blockedLegacyOwners map[string]string
-	var destinationProgressRows map[string]progressRowValue
-	if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 {
-		// Both progress paths need the destination's retained legacy rows: a pre-v2 merge plans
-		// their relocation, and a current merge must not let a canonical checkpoint turn one of
-		// them into a stale legacy address.
-		blockedLegacyOwners, err = loadBlockedLegacyProgressOwnersTx(tx)
-		if err != nil {
+	// Maintain the monotonic __internal_config_rev_seq invariant whenever configs were
+	// restored or scrubbed, independently of whether user-facing Settings was selected.
+	if sel.Configs || revSeq != initialRevSeq {
+		if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
 			return BackupRestoreSummary{}, err
 		}
 	}
-	if prep.checkpointIdentityVersion < checkpointIdentityVersion {
-		migrateProgressIDs = make(map[string]struct{}, len(prep.playbackProgress))
-		for _, prog := range prep.playbackProgress {
-			migrateProgressIDs[prog.ID] = struct{}{}
+
+	if sel.PlaybackProgress {
+		// A pre-v2 backup may carry checkpoints written under the old header identity. Its own
+		// snapshots name each legacy checkpoint's current owner, so resolve the incoming IDs BEFORE
+		// writing any row: the destination may already store a different canonical checkpoint at
+		// the legacy address, and comparing timestamps there would overwrite or delete it.
+		var migrateProgressIDs map[string]struct{}
+		mergeProgressResolution := mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion
+		var incomingProgress incomingProgressResolution
+		var blockedLegacyOwners map[string]string
+		var destinationProgressRows map[string]progressRowValue
+		if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 {
+			// Both progress paths need the destination's retained legacy rows: a pre-v2 merge plans
+			// their relocation, and a current merge must not let a canonical checkpoint turn one of
+			// them into a stale legacy address.
+			blockedLegacyOwners, err = loadBlockedLegacyProgressOwnersTx(tx)
+			if err != nil {
+				return BackupRestoreSummary{}, err
+			}
 		}
-		preexisting, err := playbackProgressIDsTx(tx)
-		if err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("read existing playback progress: %w", err)
+		if prep.checkpointIdentityVersion < checkpointIdentityVersion {
+			migrateProgressIDs = make(map[string]struct{}, len(prep.playbackProgress))
+			for _, prog := range prep.playbackProgress {
+				migrateProgressIDs[prog.ID] = struct{}{}
+			}
+			preexisting, err := playbackProgressIDsTx(tx)
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("read existing playback progress: %w", err)
+			}
+			for id := range preexisting {
+				delete(migrateProgressIDs, id)
+			}
+			if mergeProgressResolution {
+				incomingProgress = resolveIncomingProgressMoves(prep)
+				involved := make(map[string]struct{}, len(prep.playbackProgress)*2)
+				for _, prog := range prep.playbackProgress {
+					involved[prog.ID] = struct{}{}
+					if target, ok := incomingProgress.moves[prog.ID]; ok {
+						involved[target] = struct{}{}
+					}
+				}
+				// Also include every destination-owned legacy relocation target reachable from an
+				// involved address, to closure: a legacy row's canonical address may itself hold a
+				// destination legacy row that has to move first. The planner must see that row (and
+				// any local checkpoint blocking it) before it can decide whether the first move is
+				// allowed. The seen-set doubles as the cycle guard.
+				for changed := true; changed; {
+					changed = false
+					for id := range involved {
+						target, ok := progressLegacyTarget(destinationProgressScan, blockedLegacyOwners, id)
+						if !ok {
+							continue
+						}
+						if _, seen := involved[target]; !seen {
+							involved[target] = struct{}{}
+							changed = true
+						}
+					}
+				}
+				destinationProgressRows, err = readPlaybackProgressRowsTx(tx, involved)
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("read destination playback progress: %w", err)
+				}
+			}
 		}
-		for id := range preexisting {
-			delete(migrateProgressIDs, id)
+		// A merge only accepts the retained ownership carried by the backup for a checkpoint that
+		// won its own slot. An incoming retained row older than the destination's canonical
+		// checkpoint leaves that newer row in place, and applying the backup's ownership would
+		// relabel the winner as a legacy address of another route. Redirected rows are excluded too:
+		// they already merged at their canonical target, which retires their legacy ownership.
+		var wonProgress map[string]struct{}
+		if mode == BackupRestoreMerge {
+			wonProgress = make(map[string]struct{}, len(prep.playbackProgress))
 		}
 		if mergeProgressResolution {
-			incomingProgress = resolveIncomingProgressMoves(prep)
-			involved := make(map[string]struct{}, len(prep.playbackProgress)*2)
-			for _, prog := range prep.playbackProgress {
-				involved[prog.ID] = struct{}{}
-				if target, ok := incomingProgress.moves[prog.ID]; ok {
-					involved[target] = struct{}{}
-				}
-			}
-			// Also include every destination-owned legacy relocation target reachable from an
-			// involved address, to closure: a legacy row's canonical address may itself hold a
-			// destination legacy row that has to move first. The planner must see that row (and
-			// any local checkpoint blocking it) before it can decide whether the first move is
-			// allowed. The seen-set doubles as the cycle guard.
-			for changed := true; changed; {
-				changed = false
-				for id := range involved {
-					target, ok := progressLegacyTarget(destinationProgressScan, blockedLegacyOwners, id)
-					if !ok {
-						continue
-					}
-					if _, seen := involved[target]; !seen {
-						involved[target] = struct{}{}
-						changed = true
-					}
-				}
-			}
-			destinationProgressRows, err = readPlaybackProgressRowsTx(tx, involved)
-			if err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("read destination playback progress: %w", err)
-			}
-		}
-	}
-	// A merge only accepts the retained ownership carried by the backup for a checkpoint that
-	// won its own slot. An incoming retained row older than the destination's canonical
-	// checkpoint leaves that newer row in place, and applying the backup's ownership would
-	// relabel the winner as a legacy address of another route. Redirected rows are excluded too:
-	// they already merged at their canonical target, which retires their legacy ownership.
-	var wonProgress map[string]struct{}
-	if mode == BackupRestoreMerge {
-		wonProgress = make(map[string]struct{}, len(prep.playbackProgress))
-	}
-	if mergeProgressResolution {
-		// Decide every incoming checkpoint's final address, and which destination rows must be
-		// relocated/vacated, against the pre-restore snapshot before writing anything. Deletions
-		// run first, then destination-owned legacy relocations merge into their canonical IDs,
-		// then incoming rows upsert by timestamp so a displaced destination row is never lost.
-		plan := planProgressRestoreMerge(
-			prep.playbackProgress, incomingProgress, destinationProgressScan, blockedLegacyOwners, destinationProgressRows,
-		)
-		for _, id := range plan.deletes {
-			if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
-			}
-		}
-		for _, reloc := range plan.relocations {
-			if _, err := tx.Exec(
-				`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(id) DO UPDATE SET
-					kind=excluded.kind,
-					position_sec=excluded.position_sec,
-					duration_sec=excluded.duration_sec,
-					updated_at=excluded.updated_at
-				 WHERE excluded.updated_at > playback_progress.updated_at`,
-				reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
-			); err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
-			}
-		}
-		for _, row := range plan.rows {
-			if row.skip {
-				continue
-			}
-			result, err := tx.Exec(
-				`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(id) DO UPDATE SET
-					kind=excluded.kind,
-					position_sec=excluded.position_sec,
-					duration_sec=excluded.duration_sec,
-					updated_at=excluded.updated_at
-				 WHERE excluded.updated_at > playback_progress.updated_at`,
-				row.target, row.prog.Kind, row.prog.PositionSec, row.prog.DurationSec, row.prog.UpdatedAt.Unix(),
+			// Decide every incoming checkpoint's final address, and which destination rows must be
+			// relocated/vacated, against the pre-restore snapshot before writing anything. Deletions
+			// run first, then destination-owned legacy relocations merge into their canonical IDs,
+			// then incoming rows upsert by timestamp so a displaced destination row is never lost.
+			plan := planProgressRestoreMerge(
+				prep.playbackProgress, incomingProgress, destinationProgressScan, blockedLegacyOwners, destinationProgressRows,
 			)
-			if err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
-			}
-			affected, err := result.RowsAffected()
-			if err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
-			}
-			// Ownership carried by the backup describes an incoming row at its own legacy
-			// address. A row that moved to its canonical target already realized that ownership,
-			// so only a row that stayed and won may keep it.
-			if affected > 0 && row.target == row.prog.ID {
-				wonProgress[row.prog.ID] = struct{}{}
-			}
-		}
-		if len(blockedLegacyOwners) > 0 || len(plan.retainLegacyOwners) > 0 {
-			nextOwners := make(map[string]string, len(blockedLegacyOwners)+len(plan.retainLegacyOwners))
-			for id, owner := range blockedLegacyOwners {
-				nextOwners[id] = owner
-			}
-			for _, id := range plan.deletes {
-				delete(nextOwners, id)
-			}
-			for id, owner := range plan.retainLegacyOwners {
-				nextOwners[id] = owner
-			}
-			if err := savePrunedAcyclicBlockedLegacyProgressOwnersTx(tx, nextOwners); err != nil {
-				return BackupRestoreSummary{}, err
-			}
-		}
-	} else {
-		ownersChanged := false
-		// Both sides can carry retained legacy ownership: the destination from an earlier
-		// blocked merge, the backup from exporting such a row. Plan every relocation together
-		// against the pre-write snapshot, because one side's target may be the other side's
-		// legacy row. The plan also hands back the incoming rows that must merge at a canonical
-		// address instead of being written at their legacy ID, so a replay never recreates the
-		// legacy copy of an already-relocated checkpoint.
-		redirects := make(map[string]string)
-		if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 &&
-			(len(blockedLegacyOwners) > 0 || len(prep.blockedLegacyProgressOwners) > 0) {
-			plan, err := planCurrentProgressMerge(tx, prep.playbackProgress, blockedLegacyOwners, prep.blockedLegacyProgressOwners)
-			if err != nil {
-				return BackupRestoreSummary{}, err
-			}
 			for _, id := range plan.deletes {
 				if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
 					return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
@@ -990,146 +1088,249 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 					return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
 				}
 			}
-			redirects = plan.redirects
-			ownersChanged = plan.ownersChanged
+			for _, row := range plan.rows {
+				if row.skip {
+					continue
+				}
+				result, err := tx.Exec(
+					`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						kind=excluded.kind,
+						position_sec=excluded.position_sec,
+						duration_sec=excluded.duration_sec,
+						updated_at=excluded.updated_at
+					 WHERE excluded.updated_at > playback_progress.updated_at`,
+					row.target, row.prog.Kind, row.prog.PositionSec, row.prog.DurationSec, row.prog.UpdatedAt.Unix(),
+				)
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+				}
+				affected, err := result.RowsAffected()
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+				}
+				// Ownership carried by the backup describes an incoming row at its own legacy
+				// address. A row that moved to its canonical target already realized that ownership,
+				// so only a row that stayed and won may keep it.
+				if affected > 0 && row.target == row.prog.ID {
+					wonProgress[row.prog.ID] = struct{}{}
+				}
+			}
+			if len(blockedLegacyOwners) > 0 || len(plan.retainLegacyOwners) > 0 {
+				nextOwners := make(map[string]string, len(blockedLegacyOwners)+len(plan.retainLegacyOwners))
+				for id, owner := range blockedLegacyOwners {
+					nextOwners[id] = owner
+				}
+				for _, id := range plan.deletes {
+					delete(nextOwners, id)
+				}
+				for id, owner := range plan.retainLegacyOwners {
+					nextOwners[id] = owner
+				}
+				if err := savePrunedAcyclicBlockedLegacyProgressOwnersTx(tx, nextOwners); err != nil {
+					return BackupRestoreSummary{}, err
+				}
+			}
+		} else {
+			ownersChanged := false
+			// Both sides can carry retained legacy ownership: the destination from an earlier
+			// blocked merge, the backup from exporting such a row. Plan every relocation together
+			// against the pre-write snapshot, because one side's target may be the other side's
+			// legacy row. The plan also hands back the incoming rows that must merge at a canonical
+			// address instead of being written at their legacy ID, so a replay never recreates the
+			// legacy copy of an already-relocated checkpoint.
+			redirects := make(map[string]string)
+			if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 &&
+				(len(blockedLegacyOwners) > 0 || len(prep.blockedLegacyProgressOwners) > 0) {
+				plan, err := planCurrentProgressMerge(tx, prep.playbackProgress, blockedLegacyOwners, prep.blockedLegacyProgressOwners)
+				if err != nil {
+					return BackupRestoreSummary{}, err
+				}
+				for _, id := range plan.deletes {
+					if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
+						return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
+					}
+				}
+				for _, reloc := range plan.relocations {
+					if _, err := tx.Exec(
+						`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+						 VALUES (?, ?, ?, ?, ?)
+						 ON CONFLICT(id) DO UPDATE SET
+							kind=excluded.kind,
+							position_sec=excluded.position_sec,
+							duration_sec=excluded.duration_sec,
+							updated_at=excluded.updated_at
+						 WHERE excluded.updated_at > playback_progress.updated_at`,
+						reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
+					); err != nil {
+						return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
+					}
+				}
+				redirects = plan.redirects
+				ownersChanged = plan.ownersChanged
+			}
+			for _, prog := range prep.playbackProgress {
+				// A current backup, or a replace restore whose destination table was just cleared,
+				// keeps the ordinary upsert (replace always overwrites; merge keeps the newer row).
+				targetID := prog.ID
+				if target, redirected := redirects[prog.ID]; redirected {
+					targetID = target
+				}
+				result, err := tx.Exec(
+					`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						kind=excluded.kind,
+						position_sec=excluded.position_sec,
+						duration_sec=excluded.duration_sec,
+						updated_at=excluded.updated_at
+					 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
+					targetID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
+					mode == BackupRestoreReplace,
+				)
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+				}
+				if mode != BackupRestoreMerge {
+					continue
+				}
+				affected, err := result.RowsAffected()
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+				}
+				if affected == 0 {
+					continue
+				}
+				if _, redirected := redirects[prog.ID]; redirected {
+					continue
+				}
+				wonProgress[prog.ID] = struct{}{}
+				// Only an actual row replacement retires the legacy ownership. A newer destination
+				// row keeps both its data and the recorded owner that describes it.
+				if _, retained := blockedLegacyOwners[prog.ID]; retained {
+					delete(blockedLegacyOwners, prog.ID)
+					ownersChanged = true
+				}
+			}
+			if ownersChanged {
+				if err := saveBlockedLegacyProgressOwnersTx(tx, blockedLegacyOwners); err != nil {
+					return BackupRestoreSummary{}, err
+				}
+			}
 		}
-		for _, prog := range prep.playbackProgress {
-			// A current backup, or a replace restore whose destination table was just cleared,
-			// keeps the ordinary upsert (replace always overwrites; merge keeps the newer row).
-			targetID := prog.ID
-			if target, redirected := redirects[prog.ID]; redirected {
-				targetID = target
+		// A pre-v2 merge already wrote every resolved checkpoint at its current ID, so there is
+		// nothing left for the post-write re-key. A replace restore still runs it: the restored
+		// catalogue is the destination catalogue now, and its snapshots name the current owner of
+		// every imported row. Checkpoints from a current (v2) export are left exactly as exported.
+		if !mergeProgressResolution && len(migrateProgressIDs) > 0 {
+			opts := progressMigrationOptions{
+				eligible: migrateProgressIDs,
+				// The inserted history has already been deduplicated; the dropped snapshots still
+				// nominate owners.
+				extraSnapshots: prep.historySnapshots,
+				// A restored local checkpoint may block a legacy move. Keep the known ownership so
+				// a later retry of this backup relocates the surviving row instead of duplicating it.
+				recordBlockedOwners: true,
 			}
-			result, err := tx.Exec(
-				`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(id) DO UPDATE SET
-					kind=excluded.kind,
-					position_sec=excluded.position_sec,
-					duration_sec=excluded.duration_sec,
-					updated_at=excluded.updated_at
-				 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
-				targetID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
-				mode == BackupRestoreReplace,
-			)
-			if err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
-			}
-			if mode != BackupRestoreMerge {
-				continue
-			}
-			affected, err := result.RowsAffected()
-			if err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
-			}
-			if affected == 0 {
-				continue
-			}
-			if _, redirected := redirects[prog.ID]; redirected {
-				continue
-			}
-			wonProgress[prog.ID] = struct{}{}
-			// Only an actual row replacement retires the legacy ownership. A newer destination
-			// row keeps both its data and the recorded owner that describes it.
-			if _, retained := blockedLegacyOwners[prog.ID]; retained {
-				delete(blockedLegacyOwners, prog.ID)
-				ownersChanged = true
+			if err := migratePlaybackProgressHeaderKeysFor(tx, opts); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("migrate restored playback progress: %w", err)
 			}
 		}
-		if ownersChanged {
-			if err := saveBlockedLegacyProgressOwnersTx(tx, blockedLegacyOwners); err != nil {
-				return BackupRestoreSummary{}, err
-			}
+		// Merge the retained legacy ownership carried by the backup once every progress row has
+		// reached its final address. The destination's own records (including the ownership a v1
+		// Replace migration derived from the restored rows) stay on conflict, and incoming records
+		// are accepted only for checkpoints that won their slot. Both sides are pruned to rows that
+		// really are network checkpoints in the restored table.
+		if err := applyRestoredBlockedLegacyProgressOwnersTx(tx, prep.blockedLegacyProgressOwners, wonProgress); err != nil {
+			return BackupRestoreSummary{}, err
+		}
+		// Record completion independently of the favorite schema version below: a restore that
+		// leaves legacy favorite keys must not make the next Open re-key these checkpoints again.
+		if err := recordCheckpointIdentityMigrationTx(tx); err != nil {
+			return BackupRestoreSummary{}, err
 		}
 	}
-	// A pre-v2 merge already wrote every resolved checkpoint at its current ID, so there is
-	// nothing left for the post-write re-key. A replace restore still runs it: the restored
-	// catalogue is the destination catalogue now, and its snapshots name the current owner of
-	// every imported row. Checkpoints from a current (v2) export are left exactly as exported.
-	if !mergeProgressResolution && len(migrateProgressIDs) > 0 {
-		opts := progressMigrationOptions{
-			eligible: migrateProgressIDs,
-			// The inserted history has already been deduplicated; the dropped snapshots still
-			// nominate owners.
-			extraSnapshots: prep.historySnapshots,
-			// A restored local checkpoint may block a legacy move. Keep the known ownership so
-			// a later retry of this backup relocates the surviving row instead of duplicating it.
-			recordBlockedOwners: true,
-		}
-		if err := migratePlaybackProgressHeaderKeysFor(tx, opts); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("migrate restored playback progress: %w", err)
-		}
-	}
-	// Merge the retained legacy ownership carried by the backup once every progress row has
-	// reached its final address. The destination's own records (including the ownership a v1
-	// Replace migration derived from the restored rows) stay on conflict, and incoming records
-	// are accepted only for checkpoints that won their slot. Both sides are pruned to rows that
-	// really are network checkpoints in the restored table.
-	if err := applyRestoredBlockedLegacyProgressOwnersTx(tx, prep.blockedLegacyProgressOwners, wonProgress); err != nil {
-		return BackupRestoreSummary{}, err
-	}
-	// Record completion independently of the favorite schema version below: a restore that
-	// leaves legacy favorite keys must not make the next Open re-key these checkpoints again.
-	if err := recordCheckpointIdentityMigrationTx(tx); err != nil {
-		return BackupRestoreSummary{}, err
-	}
-	if !legacyFavorites {
+	if (sel.Favorites || sel.RecentlyPlayed || sel.PlaybackProgress) && !legacyFavorites {
 		if err := recordHeaderKeyMigrationTx(tx); err != nil {
 			return BackupRestoreSummary{}, err
 		}
 	}
 
-	for _, b := range prep.bookmarks {
-		var iconUnix int64
-		if !b.IconModifiedAt.IsZero() {
-			iconUnix = b.IconModifiedAt.Unix()
+	if sel.BrowserBookmarks {
+		for _, b := range prep.bookmarks {
+			var iconUnix int64
+			if !b.IconModifiedAt.IsZero() {
+				iconUnix = b.IconModifiedAt.Unix()
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO browser_bookmarks (record_id, title, url, icon_url, position, is_removed, modified_at, icon_modified_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(record_id) DO UPDATE SET
+					title=excluded.title,
+					url=excluded.url,
+					icon_url=excluded.icon_url,
+					position=excluded.position,
+					is_removed=excluded.is_removed,
+					modified_at=excluded.modified_at,
+					icon_modified_at=excluded.icon_modified_at
+				 WHERE (excluded.modified_at, excluded.is_removed) >= (browser_bookmarks.modified_at, browser_bookmarks.is_removed)`,
+				b.RecordID, b.Title, b.URL, b.IconURL, b.Position, boolToInt(b.IsRemoved), b.ModifiedAt.Unix(), iconUnix,
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark: %w", err)
+			}
 		}
-		if _, err := tx.Exec(
-			`INSERT INTO browser_bookmarks (record_id, title, url, icon_url, position, is_removed, modified_at, icon_modified_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(record_id) DO UPDATE SET
-				title=excluded.title,
-				url=excluded.url,
-				icon_url=excluded.icon_url,
-				position=excluded.position,
-				is_removed=excluded.is_removed,
-				modified_at=excluded.modified_at,
-				icon_modified_at=excluded.icon_modified_at
-			 WHERE (excluded.modified_at, excluded.is_removed) >= (browser_bookmarks.modified_at, browser_bookmarks.is_removed)`,
-			b.RecordID, b.Title, b.URL, b.IconURL, b.Position, boolToInt(b.IsRemoved), b.ModifiedAt.Unix(), iconUnix,
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark: %w", err)
+		// A backup may carry the same page twice under different record IDs, or be merged into a
+		// store that already holds it, and several backups together can exceed the active cap.
+		// Re-apply the invariants UpsertBrowserBookmark enforces on every normal write inside the
+		// same transaction, so a restored store never exposes duplicate tiles or >100 bookmarks.
+		if err := reconcileBrowserBookmarksTx(tx); err != nil {
+			return BackupRestoreSummary{}, err
 		}
-	}
-	// A backup may carry the same page twice under different record IDs, or be merged into a
-	// store that already holds it, and several backups together can exceed the active cap.
-	// Re-apply the invariants UpsertBrowserBookmark enforces on every normal write inside the
-	// same transaction, so a restored store never exposes duplicate tiles or >100 bookmarks.
-	if err := reconcileBrowserBookmarksTx(tx); err != nil {
-		return BackupRestoreSummary{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("commit backup import: %w", err)
 	}
-	s.recordSettingsVersion(nextUIVer)
+	if uiRevUpdated {
+		s.recordSettingsVersion(nextUIVer)
+	}
 	// writeConfigRow persists every archived config as selected=0 and must not mutate the
 	// prepared snapshot before the transaction commits. Mirror that committed invariant onto
 	// the prepared configs now that the restore is durable.
-	for _, p := range prep.configs {
-		if p.Config.Archive {
-			p.Config.Selected = false
+	if sel.Configs {
+		for _, p := range prep.configs {
+			if p.Config.Archive {
+				p.Config.Selected = false
+			}
 		}
 	}
-	return BackupRestoreSummary{
-		Configs:          len(prep.configs),
-		Favorites:        len(prep.favorites),
-		UserProxies:      len(prep.proxies),
-		Settings:         len(prep.settingKeys),
-		RecentlyPlayed:   len(prep.recentlyPlayed),
-		PlaybackProgress: len(prep.playbackProgress),
-		BrowserBookmarks: len(prep.bookmarks),
-	}, nil
+	summary = BackupRestoreSummary{}
+	if sel.Configs {
+		summary.Configs = len(prep.configs)
+	}
+	if sel.Favorites {
+		summary.Favorites = len(prep.favorites)
+	}
+	if sel.UserProxies {
+		summary.UserProxies = len(prep.proxies)
+	}
+	if sel.Settings {
+		summary.Settings = len(prep.settingKeys)
+	}
+	if sel.FusionCalibrations {
+		summary.FusionCalibrations = len(prep.calibrations)
+	}
+	if sel.RecentlyPlayed {
+		summary.RecentlyPlayed = len(prep.recentlyPlayed)
+	}
+	if sel.PlaybackProgress {
+		summary.PlaybackProgress = len(prep.playbackProgress)
+	}
+	if sel.BrowserBookmarks {
+		summary.BrowserBookmarks = len(prep.bookmarks)
+	}
+	return summary, nil
 }
 
 // incomingProgressResolution carries the pre-v2 backup's unambiguous legacy->current moves
@@ -2380,21 +2581,23 @@ func mustDecodeChannel(chJSON string) model.Channel {
 
 // scrubRestoredProxySelectionTx applies the normal UI-state write policy
 // after the restore has written both its settings and the proxy catalogue.
-func scrubRestoredProxySelectionTx(tx *sql.Tx) error {
+func scrubRestoredProxySelectionTx(tx *sql.Tx) (bool, error) {
 	var raw string
 	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	updated, err := sanitizeProxyInUIStateTx(tx, raw)
 	if err != nil || updated == raw {
-		return err
+		return false, err
 	}
-	_, err = tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey)
-	return err
+	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // userProxyIDsTx returns the set of user_proxies IDs that exist inside the caller's transaction.
@@ -2987,6 +3190,10 @@ const (
 	// restore from another device must never overwrite or erase this device's
 	// credentials.
 	WebDAVLocalSettingKey = "webdav_sync_local_v1"
+
+	// lastUpdateCheckSettingKey stores the device-local timestamp of the last
+	// automatic update check. Excluded from backups and preserved across Replace.
+	lastUpdateCheckSettingKey = "last_update_check_v1"
 )
 
 func isBackupSettingKey(key string) bool {
@@ -3046,7 +3253,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		floatPlayer enhancedSystemPlayer lookBackReplacePLTV subMSCustom subGoogleCustom
 		subLLMEnableCtx subBilingualSwap subFloating playOnLaunch enableSubPunctuation subMainBold
 		subOrigBold videoQualityEnhancement videoFrameInterpolation forceAVSync subDeepLCustom
-		subMTranCustom showBlankConfigTip addConfigAdvancedExpanded sidebarCollapsed
+		subMTranCustom showBlankConfigTip addConfigAdvancedExpanded sidebarCollapsed checkUpdatesOnLaunch
 	`),
 	backupNumber: strings.Fields(`
 		playTimeout miniBufferTime recentlyMax refreshInterval previewConcurrency previewTimeout
@@ -4769,6 +4976,13 @@ func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
 		return nil, errors.New("备份备用线路格式无效")
 	}
 	return route, nil
+}
+
+func writeEmptyBackupArray(enc *jsontext.Encoder) error {
+	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
+		return err
+	}
+	return enc.WriteToken(jsontext.EndArray)
 }
 
 func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder, budget *backupChannelBudget) error {

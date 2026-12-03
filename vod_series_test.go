@@ -1016,7 +1016,7 @@ func TestSeriesPickerModalResetsOnContextSwitch(t *testing.T) {
 	assertReset("config deep link")
 
 	openModal()
-	a.reconcileRestoredModalState(store.BackupRestoreReplace, cfg.ID)
+	a.reconcileRestoredModalState(store.BackupRestoreReplace, store.AllBackupSections(), cfg.ID)
 	assertReset("backup restore")
 
 	openModal()

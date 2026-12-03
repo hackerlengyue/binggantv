@@ -56,7 +56,8 @@ func (a *app) pageModalOpen() bool {
 	a.clearOrphanedBatchModals(extra)
 	if a.channelModalOpen || a.editChModalOpen || a.detailChModalOpen || a.catModalOpen ||
 		a.favGroupModalOpen || a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen ||
-		a.deleteConfirmOpen || a.lanModalOpen || extra.batchDeleteConfirmOpen || a.vodSeriesModalOpen() {
+		a.deleteConfirmOpen || a.lanModalOpen || a.shareLinkOpen || extra.batchDeleteConfirmOpen ||
+		a.vodSeriesModalOpen() {
 		return true
 	}
 	if !a.hasConfigFormWindow() && (a.addModalOpen || a.editCfgModalOpen) {
@@ -3580,6 +3581,9 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 		mygo.Clipboard.WriteText(ch.URL())
 		a.setNotice(a.locText("已拷贝频道链接"), false)
 	}
+	if m.Item(a.locText("生成分享链接...")).Chosen() {
+		a.openShareChannelDeepLink(ch)
+	}
 	if isFavList {
 		favSearching := strings.TrimSpace(a.favSearchQuery) != ""
 		favFiltered := favSearching || a.favGroupFilter != ""
@@ -4549,6 +4553,12 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 						if cfg.RemoteURL != "" && m.Item(tr("拷贝链接")).Chosen() {
 							mygo.Clipboard.WriteText(cfg.RemoteURL)
 							a.setNotice(tr("已拷贝配置链接"), false)
+						}
+						switch cfg.Type {
+						case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker, model.ConfigTypeBlank:
+							if m.Item(tr("生成分享链接...")).Chosen() {
+								a.openShareConfigDeepLink(cfg)
+							}
 						}
 						if m.Item(tr("导出 M3U")).Chosen() {
 							a.exportConfigM3UAsync(cfg)

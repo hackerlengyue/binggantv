@@ -2560,7 +2560,7 @@ func TestFavoriteGroupModalGuardsCleanupAndRestoreProtection(t *testing.T) {
 	// reconcileRestoredModalState / applyRestoredBackupState clears favorite group modal state.
 	a.activeTab = "favorites"
 	a.openFavoriteGroupModal(favKey)
-	a.reconcileRestoredModalState(store.BackupRestoreMerge, a.activeConfigID)
+	a.reconcileRestoredModalState(store.BackupRestoreMerge, store.AllBackupSections(), a.activeConfigID)
 	if a.favGroupModalOpen || a.favGroupModalKey != "" || a.favGroupModalHasSnap {
 		t.Fatalf("reconcileRestoredModalState(merge) did not clear favGroupModal")
 	}

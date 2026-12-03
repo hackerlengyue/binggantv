@@ -49,6 +49,7 @@ import (
 	"binggantv/internal/source"
 	"binggantv/internal/store"
 	"binggantv/internal/subtitle"
+	"binggantv/internal/updater"
 )
 
 const (
@@ -188,8 +189,9 @@ type uiSettings struct {
 	subFloating      bool
 
 	// 启动播放 (APTV Ch. 13.1)
-	playOnLaunch     bool
-	launchPlaySource string // "recently" / "config" / "favorite"
+	playOnLaunch         bool
+	launchPlaySource     string // "recently" / "config" / "favorite"
+	checkUpdatesOnLaunch bool
 
 	// 分屏与字幕显示 (APTV Ch. 13.1)
 	splitLayoutMode           string // "grid2" / "mainSub" / "grid" / "grid6" / "grid9"
@@ -329,6 +331,7 @@ type persistedSettingsDTO struct {
 	SubFloating               bool     `json:"subFloating"`
 	PlayOnLaunch              bool     `json:"playOnLaunch,omitempty"`
 	LaunchPlaySource          string   `json:"launchPlaySource,omitempty"`
+	CheckUpdatesOnLaunch      bool     `json:"checkUpdatesOnLaunch,omitempty"`
 	SplitLayoutMode           string   `json:"splitLayoutMode,omitempty"`
 	SubDisplayMode            string   `json:"subDisplayMode,omitempty"`
 	SubMainFontSizeFullscreen float64  `json:"subMainFontSizeFullscreen,omitempty"`
@@ -633,6 +636,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		SubFloating:               s.subFloating,
 		PlayOnLaunch:              s.playOnLaunch,
 		LaunchPlaySource:          sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
+		CheckUpdatesOnLaunch:      s.checkUpdatesOnLaunch,
 		SplitLayoutMode:           sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9"),
 		SubDisplayMode:            sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
 		SubMainFontSizeFullscreen: sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
@@ -808,6 +812,7 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		subFloating:               d.SubFloating,
 		playOnLaunch:              d.PlayOnLaunch,
 		launchPlaySource:          sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
+		checkUpdatesOnLaunch:      d.CheckUpdatesOnLaunch,
 		splitLayoutMode:           sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9"),
 		subDisplayMode:            sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
 		subMainFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
@@ -952,6 +957,7 @@ func defaultUISettings() uiSettings {
 		// APTV Ch. 13.1 启动 / 分屏 / 字幕显示 factory defaults.
 		playOnLaunch:              false,
 		launchPlaySource:          "recently",
+		checkUpdatesOnLaunch:      false,
 		splitLayoutMode:           "mainSub",
 		subDisplayMode:            "平滑模式",
 		subMainFontSizeFullscreen: 40,
@@ -1451,16 +1457,43 @@ type app struct {
 	webdavLocalWriteMu sync.Mutex
 	// settingsOpsCtx scopes in-flight Settings probes and WebDAV sync work to the Settings
 	// window lifecycle, so closing Settings cancels a pull before it can commit a restore.
-	settingsOpsCtxMu     sync.Mutex
-	settingsOpsCtx       context.Context
-	settingsOpsCancel    context.CancelFunc
-	proxyTestGen         map[string]uint64
-	proxyTesting         map[string]bool
-	subTestGen           uint64
-	asrDeleteConfirmOpen bool
-	asrDeleteConfirmSpec subtitle.ASRModelSpec
-	asrDeleteConfirmName string
-	autoRefreshLastErrAt map[string]time.Time
+	settingsOpsCtxMu  sync.Mutex
+	settingsOpsCtx    context.Context
+	settingsOpsCancel context.CancelFunc
+	// Selective backup/restore scope. backupScopeSel zero value is treated as
+	// "all sections" until the user opens the scope sheet.
+	backupScopeOpen        bool
+	backupScopeAction      string // "export" or "restore"
+	backupScopeSel         store.BackupSelection
+	backupScopeCounts      store.BackupRestoreSummary
+	backupScopeHasCounts   bool
+	backupScopePendingPath string
+	backupScopePendingMode store.BackupRestoreMode
+	// Online GitHub Releases update check state (Settings → About).
+	updateCheckBusy             bool
+	updateCheckGen              uint64
+	updateCheckCancel           context.CancelFunc
+	updateCheckResult           *updater.Result
+	updateCheckErr              string
+	updateCheckLastAt           time.Time
+	updateCheckEndpoint         string // test-only loopback override; empty uses updater.DefaultEndpoint
+	startupUpdateCheckScheduled bool
+	startupUpdateTimer          *time.Timer
+	// aptv:// share-link modal.
+	shareLinkOpen          bool
+	shareLinkCfg           *model.Config
+	shareLinkChannel       model.Channel
+	shareLinkURL           string
+	shareLinkErr           string
+	shareLinkSecretCapable bool
+	shareIncludeSecrets    bool
+	proxyTestGen           map[string]uint64
+	proxyTesting           map[string]bool
+	subTestGen             uint64
+	asrDeleteConfirmOpen   bool
+	asrDeleteConfirmSpec   subtitle.ASRModelSpec
+	asrDeleteConfirmName   string
+	autoRefreshLastErrAt   map[string]time.Time
 
 	// Main window navigation: "home" / "favorites" / "configs" / "search"
 	activeTab              string
@@ -2666,6 +2699,7 @@ func (a *app) shutdown() {
 	a.cancelSettingsEPGReload()
 	a.cancelASRModelDownload()
 	a.shutdownVODSeries()
+	a.cancelUpdateCheck()
 	if v, ok := pagesExtraByApp.LoadAndDelete(a); ok {
 		if extra, ok := v.(*pagesExtraState); ok && extra != nil {
 			extra.resetLogoDecodes()
@@ -5963,6 +5997,9 @@ func (a *app) closeModalsForDeletedConfig(id string) {
 		a.detailChModalOpen = false
 		a.detailChCfgID = ""
 		a.detailCh = nil
+	}
+	if a.shareLinkCfg != nil && a.shareLinkCfg.ID == id {
+		a.closeShareLinkModal()
 	}
 	if a.deleteConfirmOpen && a.deleteConfirmTarget.id == id {
 		a.deleteConfirmOpen = false
@@ -11088,6 +11125,7 @@ func runMain() error {
 		// launch intent always wins.
 		if a.hasDispatcher() {
 			a.scheduleLaunchAutoPlay()
+			a.scheduleStartupUpdateCheck()
 		}
 	})
 	return runDesktopLifecycle(st, mygo.App.Run, func() {

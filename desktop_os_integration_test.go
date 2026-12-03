@@ -448,12 +448,12 @@ func TestDesktopOSDockMenuAndJumpListLocalization(t *testing.T) {
 
 	// About panel options follow the active language (English -> Cookie TV, Chinese -> 饼干TV).
 	wm.showAboutPanel()
-	if gotAbout == nil || gotAbout.ApplicationName != "Cookie TV" || gotAbout.ApplicationVersion != "0.1.3" || gotAbout.Copyright == "" {
+	if gotAbout == nil || gotAbout.ApplicationName != "Cookie TV" || gotAbout.ApplicationVersion != "0.1.4" || gotAbout.Copyright == "" {
 		t.Fatalf("unexpected English about panel options: %+v", gotAbout)
 	}
 	a.settings.language = "简体中文"
 	wm.showAboutPanel()
-	if gotAbout == nil || gotAbout.ApplicationName != "饼干TV" || gotAbout.ApplicationVersion != "0.1.3" || gotAbout.Copyright == "" {
+	if gotAbout == nil || gotAbout.ApplicationName != "饼干TV" || gotAbout.ApplicationVersion != "0.1.4" || gotAbout.Copyright == "" {
 		t.Fatalf("unexpected Chinese about panel options: %+v", gotAbout)
 	}
 }

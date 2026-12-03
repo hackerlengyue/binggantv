@@ -1888,6 +1888,7 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	// pull can neither merge into the store nor report into a window that is gone.
 	a.flushWebDAVLocalPersist()
 	a.cancelSettingsOperations()
+	a.cancelUpdateCheck()
 	a.clearSettingsConfirmationAndAboutState()
 	sheet := a.settingsSubSheet
 	if sheet != "" {
@@ -3205,6 +3206,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 		m.clearConfigFormWindowTransientState()
 	}
 	a.closeAddChannelModal()
+	a.closeShareLinkModal()
 	// Configs-page delete confirmation, plus the target captured when it opened.
 	a.deleteConfirmOpen = false
 	a.deleteConfirmTarget = configDeleteTarget{}
