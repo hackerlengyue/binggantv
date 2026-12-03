@@ -11609,7 +11609,7 @@ func (ex *playerExtraState) observeRelayLivePosition(now time.Time, reqID uint64
 
 type playerViewWindow struct {
 	setPinned      func(bool)
-	menuHandlesF11 bool
+	menuHandlesF11 func() bool
 }
 
 func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
@@ -11815,12 +11815,10 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		a.togglePlayerFullScreen()
 	}
 	onPlayerAction("player.toggle_fullscreen", toggleFullScreenShortcut)
-	// A standalone player view has no native View menu to own F11.
-	if (window == nil || !window.menuHandlesF11) && !a.shortcutReg().BindingFor("player.toggle_fullscreen").IsEmpty() {
-		f11 := ShortcutBinding{Key: ui.KeyF11}
-		if a.shortcutReg().BindingFor("player.toggle_fullscreen") != f11 && a.isShortcutBindingFreeInScope(ScopePlayer, f11) {
-			onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
-		}
+	// The native View menu can relinquish F11 when shortcuts change.
+	if (window == nil || window.menuHandlesF11 == nil || !window.menuHandlesF11()) &&
+		a.playerFullscreenF11Available() && a.shortcutReg().BindingFor("player.toggle_fullscreen") != (ShortcutBinding{Key: ui.KeyF11}) {
+		onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
 	}
 	plusHandler := func() {
 		if c.ShortcutRepeated() {
@@ -12510,6 +12508,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		} else if pointerMoved {
 			ex.hoverEligible = true
 		}
+		closeObscuredDockPopovers()
 		holdsChrome := func(menu, draggingVolume bool) bool {
 			return a.player.drawerOpen || a.player.dlnaModalOpen || a.player.volumePopoverOpen ||
 				ex.fusionCalOpen || ex.subAdjustMode || ex.videoAdjustOpen || menu || ex.seekDragging || draggingVolume

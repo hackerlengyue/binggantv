@@ -8,15 +8,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+)
+
+var (
+	screenshotShell32     = windows.NewLazySystemDLL("shell32.dll")
+	screenshotILCreate    = screenshotShell32.NewProc("ILCreateFromPathW")
+	screenshotILFree      = screenshotShell32.NewProc("ILFree")
+	screenshotSelectItems = screenshotShell32.NewProc("SHOpenFolderAndSelectItems")
 )
 
 func init() {
 	windowsSyncFileAssociations = syncWindowsFileAssociationCommands
 	windowsRecordURLSchemeOwner = recordWindowsURLSchemeOwner
+	selectScreenshotInExplorer = selectWindowsScreenshot
 	configureScreenshotRevealProcess = func(cmd *exec.Cmd) {
 		if len(cmd.Args) == 2 && strings.HasPrefix(cmd.Args[1], "/select,") {
 			cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -24,6 +35,31 @@ func init() {
 			}
 		}
 	}
+}
+
+func selectWindowsScreenshot(path string) bool {
+	file, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	switch windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED|windows.COINIT_DISABLE_OLE1DDE) {
+	case nil, syscall.Errno(windows.S_FALSE):
+		defer windows.CoUninitialize()
+	case syscall.Errno(windows.RPC_E_CHANGED_MODE):
+		// This thread already has a COM apartment.
+	default:
+		return false
+	}
+	pidl, _, _ := screenshotILCreate.Call(uintptr(unsafe.Pointer(file)))
+	if pidl == 0 {
+		return false
+	}
+	defer screenshotILFree.Call(pidl)
+	// A zero item count selects the item described by the absolute PIDL.
+	hr, _, _ := screenshotSelectItems.Call(pidl, 0, 0, 0)
+	return uint32(hr) == uint32(windows.S_OK)
 }
 
 func currentWindowsExecutable() string {

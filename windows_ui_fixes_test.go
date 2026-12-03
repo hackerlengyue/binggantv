@@ -65,7 +65,8 @@ func TestWindowsUIMenuAccelerators(t *testing.T) {
 	})
 	a.player.sessionActive = true
 	f11[0].Click(f11[0], m.playerWin)
-	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, &playerViewWindow{menuHandlesF11: true}) }, 960, 540)
+	win := &playerViewWindow{menuHandlesF11: func() bool { return m.menuOwnsPlayerF11("windows") }}
+	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, win) }, 960, 540)
 	view.Key(0, ui.KeyF11)
 	if toggles != 1 {
 		t.Fatalf("menu and player handled F11 %d times", toggles)

@@ -264,13 +264,43 @@ func ValidateScreenshotPNGFile(path string) error {
 	return nil
 }
 
-// PublishScreenshotPNG atomically links a validated private staging file to
-// its destination. The caller owns cleanup of the staging file.
+// PublishScreenshotPNG publishes a validated staging file without overwriting
+// an existing destination. The caller owns cleanup of the staging file.
 func PublishScreenshotPNG(ctx context.Context, stagedPath, destination string) error {
+	return publishScreenshotPNG(ctx, stagedPath, destination, os.Link)
+}
+
+func publishScreenshotPNG(ctx context.Context, stagedPath, destination string, link func(string, string) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Link(stagedPath, destination)
+	if err := link(stagedPath, destination); err == nil || errors.Is(err, os.ErrExist) {
+		return err
+	}
+
+	// Filesystems without hard links still support exclusive file creation.
+	// O_EXCL detects collisions even when the failed link couldn't report one.
+	src, err := os.Open(stagedPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dst, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if err == nil {
+		err = dst.Sync()
+	}
+	err = errors.Join(err, dst.Close(), ctx.Err())
+	if err != nil {
+		_ = os.Remove(destination)
+	}
+	return err
 }
 
 // RedactScreenshotError scrubs URLs, query tokens, and credential headers from

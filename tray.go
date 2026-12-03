@@ -248,25 +248,25 @@ func (m *windowManager) isTrayLive() bool {
 }
 
 func (m *windowManager) isMainWindowVisibleForTray() bool {
-	if m == nil {
+	if m == nil || m.trayMainHidden.Load() {
 		return false
 	}
-	if m.trayMainVisibleFn != nil {
-		return m.trayMainVisibleFn()
+	var visible, minimized bool
+	if m.trayMainStateFn != nil {
+		visible, minimized = m.trayMainStateFn()
+	} else {
+		m.mu.Lock()
+		win := m.mainWin
+		m.mu.Unlock()
+		if win == nil || win.IsDestroyed() {
+			return false
+		}
+		if !mygo.App.IsReady() {
+			return true
+		}
+		visible, minimized = win.IsVisible(), win.IsMinimized()
 	}
-	m.mu.Lock()
-	win := m.mainWin
-	m.mu.Unlock()
-	if win == nil || win.IsDestroyed() {
-		return false
-	}
-	if m.trayMainHidden.Load() {
-		return false
-	}
-	if mygo.App.IsReady() {
-		return win.IsVisible()
-	}
-	return true
+	return visible && !minimized
 }
 
 func (m *windowManager) currentTraySnapshot() trayMenuSnapshot {

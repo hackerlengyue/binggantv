@@ -275,15 +275,17 @@ type browserWindowState struct {
 	historyFiltered     []browserHistoryListItem
 
 	// Device-local User-Agent switcher & browser preference state (excluded from v2 backups).
-	uaPreset        string
-	uaCustom        string
-	uaDraftPreset   string
-	uaDraftCustom   string
-	uaDraftTabOnly  bool
-	uaDraftErr      string
-	uaPopoverOpen   bool
-	uaCustomHandle  ui.Handle
-	darwinDefaultUA string
+	uaPreset         string
+	uaCustom         string
+	uaDraftPreset    string
+	uaDraftCustom    string
+	uaDraftTabOnly   bool
+	uaDraftErr       string
+	uaPopoverOpen    bool
+	uaCustomHandle   ui.Handle
+	darwinDefaultUA  string
+	windowsDefaultUA string
+
 	prefsLoaded     bool
 	prefsLoading    bool
 	prefsLoadFailed bool
@@ -2607,6 +2609,18 @@ var browserLoadPageURL = func(wv *mygo.WebView, target string) error {
 	return wv.Page().LoadURL(target)
 }
 
+var browserViewIsLive = func(wv *mygo.WebView) bool {
+	return wv != nil && !wv.IsDestroyed()
+}
+
+var browserReloadView = func(wv *mygo.WebView, ignoreCache bool) {
+	if ignoreCache {
+		wv.Page().ReloadIgnoringCache()
+	} else {
+		wv.Page().Reload()
+	}
+}
+
 func (a *app) browserLoadWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebView, target string) {
 	if err := browserLoadPageURL(wv, target); err != nil {
 		st.mu.Lock()
@@ -2785,6 +2799,9 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 	page.OnDOMReady(func() {
 		epoch := st.browserCallbackEpoch(tab)
 		a.dispatchTo(winScopeBrowser, func() {
+			if runtime.GOOS == "windows" {
+				st.captureWindowsDefaultUA(tab, wv, viewGen)
+			}
 			st.mu.Lock()
 			current := st.callbackCurrentLocked(tab, wv, viewGen, epoch) && !tab.stopped
 			st.mu.Unlock()
@@ -3320,7 +3337,8 @@ func (a *app) browserReloadPage(st *browserWindowState, tab *browserTab, ignoreC
 	st.mu.Lock()
 	wv := tab.webView
 	pageURL := strings.TrimSpace(tab.url)
-	live := wv != nil && !wv.IsDestroyed()
+	live := browserViewIsLive(wv)
+	initialNavigation := tab.committedURL == "" && pageURL != ""
 	if live || pageURL != "" {
 		st.prepareBrowserReloadLocked(tab, live)
 	}
@@ -3328,10 +3346,12 @@ func (a *app) browserReloadPage(st *browserWindowState, tab *browserTab, ignoreC
 	if live {
 		st.cancelBrowserDrainFor(tab)
 		st.stopBrowserFind(wv)
-		if ignoreCache {
-			wv.Page().ReloadIgnoringCache()
+		if initialNavigation {
+			// Reload can still target the initial blank page while WebView2
+			// is starting up. Queue the requested navigation again.
+			a.browserLoadWebView(st, tab, wv, pageURL)
 		} else {
-			wv.Page().Reload()
+			browserReloadView(wv, ignoreCache)
 		}
 		return
 	}
@@ -4264,6 +4284,34 @@ func (st *browserWindowState) applyNativeBrowserUA(ua, defaultSuffix string, set
 	return ua
 }
 
+// Capture the native UA only from a current view with no override applied or
+// queued. WebView2 can return an empty UA until its controller is ready.
+func (st *browserWindowState) captureWindowsDefaultUA(tab *browserTab, wv *mygo.WebView, viewGen uint64) {
+	st.mu.Lock()
+	uaGen := tab.uaGen
+	canCapture := st.windowsDefaultUA == "" && tab.userAgent == "" && st.viewCurrentLocked(tab, wv, viewGen)
+	st.mu.Unlock()
+	if !canCapture {
+		return
+	}
+	ua := strings.TrimSpace(browserUserAgentOf(wv))
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.windowsDefaultUA == "" && tab.uaGen == uaGen && st.viewCurrentLocked(tab, wv, viewGen) {
+		st.windowsDefaultUA = ua
+	}
+}
+
+func (st *browserWindowState) windowsBrowserUA(requested string) (ua string, recreate bool) {
+	if requested != "" {
+		return requested, false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	// An empty SetUserAgent can leave the previous override in place.
+	return st.windowsDefaultUA, st.windowsDefaultUA == ""
+}
+
 // Browser database jobs run in admission order, even across a browser window reopen.
 type browserStoreQueue struct {
 	mu      sync.Mutex
@@ -4481,24 +4529,56 @@ func (a *app) applyBrowserUATargets(st *browserWindowState, previous []browserTa
 		st.mu.Lock()
 		ua, _ := st.effectiveTabUALocked(tab)
 		wv := tab.webView
+		viewGen := tab.viewGen
 		st.mu.Unlock()
 		if ua == old.ua {
 			continue
 		}
-		live := wv != nil && !wv.IsDestroyed()
-		if live {
+		live := browserViewIsLive(wv)
+		recreate := false
+		if live && runtime.GOOS == "windows" {
+			st.captureWindowsDefaultUA(tab, wv, viewGen)
+			ua, recreate = st.windowsBrowserUA(ua)
+			if !recreate {
+				browserSetViewUserAgent(wv, ua)
+			}
+		} else if live {
 			ua = st.applyNativeBrowserUA(ua, browserDesktopUASuffix(),
 				func(ua string) { browserSetViewUserAgent(wv, ua) },
 				func() string { return browserUserAgentOf(wv) })
 		}
 		st.mu.Lock()
+		if live && !st.viewCurrentLocked(tab, wv, viewGen) {
+			st.mu.Unlock()
+			continue
+		}
 		tab.userAgent = ua
 		tab.uaGen++
 		tab.uaReloadPending = live && strings.TrimSpace(tab.url) != ""
 		browserClearCollectedStreamsLocked(tab)
 		reloadNow := tab.uaReloadPending && tab == st.activeTabLocked()
+		target := tab.url
+		if recreate {
+			st.prepareBrowserReloadLocked(tab, true)
+			tab.stopWebViewInitTimerLocked()
+			tab.stopHistoryTimerLocked()
+			tab.stopHistoryTitleTimerLocked()
+			st.pruneBrowserFindViewLocked(wv)
+			tab.webView = nil
+			tab.snifferBridge = nil
+			tab.viewGen++
+			tab.committedURL = ""
+			tab.loading = false
+			clearBrowserProvisionalReloadLocked(tab)
+		}
 		st.mu.Unlock()
-		if reloadNow {
+		if recreate {
+			st.cancelBrowserDrainFor(tab)
+			wv.Destroy()
+			if target != "" {
+				a.browserEnsureWebView(st, tab, target)
+			}
+		} else if reloadNow {
 			a.browserReloadPage(st, tab, false)
 		}
 	}

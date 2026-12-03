@@ -65,6 +65,7 @@ func TestSanitizeScreenshotChannelName(t *testing.T) {
 		{name: "empty", raw: "", want: "CookieTV"},
 		{name: "spaces only", raw: "   \t\n ", want: "CookieTV"},
 		{name: "normal cjk", raw: "CCTV-1 综合高清", want: "CCTV-1_综合高清"},
+		{name: "Explorer delimiter", raw: "News, HD,,Live", want: "News_HD_Live"},
 		{name: "illegal path chars", raw: `News/HD:4K*2026?"<>|\live`, want: "News_HD_4K_2026_live"},
 		{name: "path traversal", raw: "../../etc/passwd", want: "etc_passwd"},
 		{name: "dots only", raw: "...", want: "CookieTV"},
@@ -623,24 +624,55 @@ func TestPlayerScreenshotRejectsInvalidFallbackWithoutDeletingExistingFile(t *te
 	}
 }
 
-func TestScreenshotRevealLauncherExitFailureSurfacesToast(t *testing.T) {
+func TestScreenshotShowItemsCommandEncodesFileURI(t *testing.T) {
+	cmd := screenshotShowItemsCommand(t.Context(), "/TV shots/频, #1%?.png")
+	want := []string{
+		"dbus-send", "--session", "--dest=org.freedesktop.FileManager1", "--type=method_call",
+		"--print-reply", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems",
+		"array:string:file:///TV%20shots/%E9%A2%91%2C%20%231%25%3F.png", "string:",
+	}
+	if !slices.Equal(cmd.Args, want) {
+		t.Fatalf("ShowItems command = %q, want %q", cmd.Args, want)
+	}
+}
+
+func TestScreenshotRevealLinuxSelectionAndFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("requires a POSIX launcher stub")
+		t.Skip("requires POSIX launcher stubs")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "xdg-open"), []byte("#!/bin/sh\nexit 23\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("PATH", dir)
 	oldGOOS := screenshotGOOS
 	screenshotGOOS = "linux"
 	t.Cleanup(func() { screenshotGOOS = oldGOOS })
-	err := revealScreenshotInFileManager(dir)
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 23 {
-		t.Fatalf("launcher error = %v, want exit 23", err)
+	frame := filepath.Join(dir, "TV.png")
+	if err := os.WriteFile(frame, makeScreenshotTestPNG(t), 0o600); err != nil {
+		t.Fatal(err)
 	}
+	dbus := filepath.Join(dir, "dbus-send")
+	if err := os.WriteFile(dbus, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := revealScreenshotInFileManager(frame); err != nil {
+		t.Fatalf("ShowItems succeeded but reveal failed: %v", err)
+	}
+	if err := os.WriteFile(dbus, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "xdg-open"), []byte("#!/bin/sh\nexit 23\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := revealScreenshotInFileManager(frame); err != nil {
+		t.Fatalf("reveal should return once the fallback starts: %v", err)
+	}
+}
 
+func TestScreenshotRevealLauncherStartFailureSurfacesToast(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	oldGOOS := screenshotGOOS
+	screenshotGOOS = "linux"
+	t.Cleanup(func() { screenshotGOOS = oldGOOS })
 	a := &app{}
 	a.settings.language = "English"
 	queue := make(chan func(), 1)

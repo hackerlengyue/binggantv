@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,6 +45,7 @@ var (
 
 	screenshotRequestSeq             atomic.Uint64
 	configureScreenshotRevealProcess = func(*exec.Cmd) {}
+	selectScreenshotInExplorer       = func(string) bool { return false }
 
 	screenshotCredentialPairRe = regexp.MustCompile(`(?i)\b(?:token|access_token|password|passwd|pass|pwd|key|apikey|api_key|auth|sig|signature|secret)=[^\s&;]+`)
 	screenshotUserInfoRe       = regexp.MustCompile(`[^\s/]+:[^\s/@]+@[^\s/]+`)
@@ -133,7 +135,7 @@ func sanitizeScreenshotChannelName(raw string) string {
 			continue
 		}
 		switch r {
-		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|', ',':
 			if b.Len() > 0 && !lastUnderscore {
 				b.WriteByte('_')
 				lastUnderscore = true
@@ -185,7 +187,7 @@ func isReservedWindowsScreenshotName(name string) bool {
 }
 
 // publishPlayerScreenshot takes the first available filename in the capture's
-// timestamp series. Linking makes the collision check and publication one operation.
+// timestamp series. Publication checks for collisions without overwriting files.
 func publishPlayerScreenshot(ctx context.Context, stagedPath, dir, channelName string, now time.Time) (string, error) {
 	stem := fmt.Sprintf("%s_%s", sanitizeScreenshotChannelName(channelName), now.Format(screenshotTimestampLayout))
 	for i := 0; i <= screenshotMaxCollision; i++ {
@@ -234,6 +236,10 @@ func screenshotRevealCommand(goos, absPath string, isDir bool) (string, []string
 		if isDir {
 			return explorer, []string{absPath}, nil
 		}
+		// Explorer splits /select arguments at commas even inside quotes.
+		if strings.ContainsRune(absPath, ',') {
+			return explorer, []string{filepath.Dir(absPath)}, nil
+		}
 		return explorer, []string{"/select," + absPath}, nil
 	default:
 		dir := absPath
@@ -249,8 +255,17 @@ func screenshotExplorerSelectionArg(selection string) string {
 	return `/select,"` + strings.TrimPrefix(selection, "/select,") + `"`
 }
 
-// revealScreenshotInFileManager reveals a saved screenshot file (or its parent
-// directory when the file was moved/deleted or on Linux) in the OS file manager.
+func screenshotShowItemsCommand(ctx context.Context, absPath string) *exec.Cmd {
+	uri := (&url.URL{Scheme: "file", Path: absPath}).String()
+	// dbus-send uses literal commas to delimit array entries.
+	uri = strings.ReplaceAll(uri, ",", "%2C")
+	return exec.CommandContext(ctx, "dbus-send", "--session", "--dest=org.freedesktop.FileManager1",
+		"--type=method_call", "--print-reply", "/org/freedesktop/FileManager1",
+		"org.freedesktop.FileManager1.ShowItems", "array:string:"+uri, "string:")
+}
+
+// revealScreenshotInFileManager selects a saved file when possible and opens
+// its parent directory when the file was moved or selection is unavailable.
 func revealScreenshotInFileManager(path string) error {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
@@ -284,17 +299,34 @@ func revealScreenshotInFileManager(path string) error {
 		isDir = info.IsDir()
 	}
 
+	if !isDir {
+		switch screenshotGOOS {
+		case "linux":
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err := screenshotShowItemsCommand(ctx, absPath).Run()
+			cancel()
+			if err == nil {
+				return nil
+			}
+		case "windows":
+			if selectScreenshotInExplorer(absPath) {
+				return nil
+			}
+		}
+	}
 	name, args, err := screenshotRevealCommand(screenshotGOOS, absPath, isDir)
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(name, args...)
-	if screenshotGOOS != "windows" {
+	if screenshotGOOS != "windows" && screenshotGOOS != "linux" {
 		return cmd.Run()
 	}
-	configureScreenshotRevealProcess(cmd)
-	// Explorer can hand the request off to an existing shell and return an
-	// exit status that does not indicate whether selection succeeded.
+	if screenshotGOOS == "windows" {
+		configureScreenshotRevealProcess(cmd)
+	}
+	// A file manager may remain in the foreground. Leave its stdio detached
+	// and reap it in the background after handing off the request.
 	if err := cmd.Start(); err != nil {
 		return err
 	}

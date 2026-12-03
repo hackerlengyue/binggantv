@@ -619,6 +619,85 @@ func TestMenuBarAcceleratorsReflectCustomShortcutsAndSuppressDuringRecording(t *
 	}
 }
 
+func TestPlayerF11FallbackTracksMainRebinding(t *testing.T) {
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			a := newApp()
+			wm := &windowManager{app: a}
+			win := &playerViewWindow{menuHandlesF11: func() bool { return wm.menuOwnsPlayerF11(goos) }}
+			playerView := ui.NewTester(func(c *ui.Context) { a.playerView(c, win) }, 960, 540)
+			mainView := ui.NewTester(a.view, 960, 640)
+			playerView.Frame()
+			mainView.Frame()
+			if findAppMenuItemWithAccel(wm.buildApplicationMenuItems("English", goos), "F11") == nil {
+				t.Fatal("View menu should initially own F11")
+			}
+			playerView.Key(0, ui.KeyF11)
+			if a.player.fullScreen {
+				t.Fatal("player handled F11 while the native menu owned it")
+			}
+
+			if err := a.shortcutReg().SetBinding("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyF11}); err != nil {
+				t.Fatal(err)
+			}
+			if findAppMenuItemWithAccel(wm.buildApplicationMenuItems("English", goos), "F11") != nil {
+				t.Fatal("global menu still intercepts F11 after rebinding in Main")
+			}
+			playerView.Frame()
+			mainView.Frame()
+			playerView.Key(0, ui.KeyF11)
+			if !a.player.fullScreen {
+				t.Fatal("player did not take over F11")
+			}
+			collapsed := a.collapsed
+			mainView.Key(0, ui.KeyF11)
+			if a.collapsed == collapsed {
+				t.Fatal("rebinding F11 did not toggle the sidebar in Main")
+			}
+		})
+	}
+}
+
+func TestMainMenuAcceleratorYieldsToPlayerShortcut(t *testing.T) {
+	a := newApp()
+	wm := &windowManager{app: a}
+	binding := ShortcutBinding{Mods: ui.Alt, Key: ui.KeyK}
+	if err := a.shortcutReg().SetBinding("main.toggle_sidebar", binding); err != nil {
+		t.Fatal(err)
+	}
+	sidebarAccelerator := func(goos string) string {
+		items := wm.buildApplicationMenuItems("English", goos)
+		return findAppMenuItemByID(items, "toggle-sidebar").Accelerator
+	}
+	if got := sidebarAccelerator("windows"); got != "Alt+K" {
+		t.Fatalf("noncolliding main menu accelerator = %q", got)
+	}
+	if err := a.shortcutReg().SetBinding("player.toggle_mute", binding); err != nil {
+		t.Fatal(err)
+	}
+	for _, goos := range []string{"windows", "linux"} {
+		if got := sidebarAccelerator(goos); got != "" {
+			t.Errorf("%s main menu still intercepts the Player binding: %q", goos, got)
+		}
+	}
+	if got := sidebarAccelerator("darwin"); got != "Alt+K" {
+		t.Fatalf("macOS sidebar accelerator = %q", got)
+	}
+
+	mainView := ui.NewTester(a.view, 960, 640)
+	collapsed := a.collapsed
+	mainView.Key(binding.Mods, binding.Key)
+	if a.collapsed == collapsed {
+		t.Fatal("main window lost its local sidebar binding")
+	}
+	playerView := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 540)
+	muted := a.player.muted
+	playerView.Key(binding.Mods, binding.Key)
+	if a.player.muted == muted {
+		t.Fatal("player window lost its local mute binding")
+	}
+}
+
 func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"

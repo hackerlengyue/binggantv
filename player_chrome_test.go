@@ -51,6 +51,57 @@ func TestPlayerChromeIdleWithoutPointer(t *testing.T) {
 	visible(true)
 }
 
+func TestPlayerChromeHUDShortcutClosesDockPopovers(t *testing.T) {
+	for _, popover := range []string{"video", "volume"} {
+		t.Run(popover, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.player.playing, a.player.nativeActive, a.player.sessionActive = true, true, true
+			a.player.loadReqID = 1
+			a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+			a.player.nativeSnap.State = "playing"
+			tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			tt.Frame()
+			ex := a.playerExtra()
+			ex.videoAdjustOpen = popover == "video"
+			a.player.volumePopoverOpen = popover == "volume"
+			tt.Frame()
+			if ex.chrome.hidden || !ex.videoAdjustOpen && !a.player.volumePopoverOpen {
+				t.Fatal("expected the open popover to hold the dock visible")
+			}
+			tt.Key(0, ui.KeyH)
+			tt.Frame()
+			if ex.videoAdjustOpen || a.player.volumePopoverOpen || !a.player.controlsHidden || !ex.chrome.hidden {
+				t.Fatalf("H state: video popover=%t, volume popover=%t, controls hidden=%t, chrome hidden=%t",
+					ex.videoAdjustOpen, a.player.volumePopoverOpen, a.player.controlsHidden, ex.chrome.hidden)
+			}
+
+			// Exercise a hide arriving after the build already checked popovers.
+			// MyGo's headless shortcut dispatch above commits between builds.
+			tt.Key(0, ui.KeyH)
+			ex.videoAdjustOpen = popover == "video"
+			a.player.volumePopoverOpen = popover == "volume"
+			a.player.channel = model.Channel{model.KeyName: "Test Channel"}
+			system := &desktopMediaPowerTestSystem{t: t}
+			hooks := system.hooks()
+			hideDuringBuild := true
+			hooks.playerHidden = func() bool {
+				if hideDuringBuild {
+					hideDuringBuild = false
+					a.player.controlsHidden = true
+				}
+				return false
+			}
+			desktopMediaPowerByApp.Store(a, &desktopMediaPowerState{hooks: hooks, started: true})
+			t.Cleanup(func() { desktopMediaPowerByApp.Delete(a) })
+			tt.Frame()
+			if hideDuringBuild || ex.videoAdjustOpen || a.player.volumePopoverOpen || !a.player.controlsHidden || !ex.chrome.hidden {
+				t.Fatalf("in-frame hide: pending=%t, video popover=%t, volume popover=%t, controls hidden=%t, chrome hidden=%t",
+					hideDuringBuild, ex.videoAdjustOpen, a.player.volumePopoverOpen, a.player.controlsHidden, ex.chrome.hidden)
+			}
+		})
+	}
+}
+
 func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	a := newTestAppWithStore(t)
 	a.player.playing, a.player.nativeActive, a.player.sessionActive = true, true, true

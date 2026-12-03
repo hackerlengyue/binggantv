@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/browser"
@@ -441,6 +442,91 @@ func TestBrowserDefaultUAColdSwitchAndCache(t *testing.T) {
 	}
 	if got := newBrowserWindowState().applyNativeBrowserUA("", suffix, set, func() string { return "" }); !strings.Contains(got, "Safari/") {
 		t.Fatalf("default UA when WebKit does not report one = %q", got)
+	}
+}
+
+func TestBrowserWindowsDefaultUACacheAndReset(t *testing.T) {
+	st := newBrowserWindowState()
+	tab := st.activeTabLocked()
+	wv := &mygo.WebView{}
+	tab.webView, tab.viewGen = wv, 1
+	oldGet := browserGetViewUserAgent
+	t.Cleanup(func() { browserGetViewUserAgent = oldGet })
+
+	const defaultUA = "WebView2/1.0"
+	const mobileUA = "Mobile/2.0"
+	currentUA := ""
+	reads := 0
+	browserGetViewUserAgent = func(*mygo.WebView) string {
+		reads++
+		return currentUA
+	}
+	st.captureWindowsDefaultUA(tab, wv, 1)
+	if ua, recreate := st.windowsBrowserUA(""); ua != "" || !recreate {
+		t.Fatalf("reset before controller startup = (%q, %t), want a fresh view", ua, recreate)
+	}
+	currentUA, tab.userAgent = mobileUA, mobileUA
+	st.captureWindowsDefaultUA(tab, wv, 1)
+	if reads != 1 {
+		t.Fatal("read UA from a view with an override")
+	}
+	if ua, recreate := st.windowsBrowserUA(mobileUA); ua != mobileUA || recreate {
+		t.Fatalf("override = (%q, %t)", ua, recreate)
+	}
+
+	currentUA, tab.userAgent, tab.viewGen = defaultUA, "", 2
+	st.captureWindowsDefaultUA(tab, wv, 1)
+	if reads != 1 {
+		t.Fatal("read UA for a stale view generation")
+	}
+	st.captureWindowsDefaultUA(tab, wv, 2)
+	currentUA = mobileUA
+	st.captureWindowsDefaultUA(tab, wv, 2)
+	if ua, recreate := st.windowsBrowserUA(""); ua != defaultUA || recreate || reads != 2 {
+		t.Fatalf("cached reset = (%q, %t), native reads = %d", ua, recreate, reads)
+	}
+}
+
+func TestBrowserReloadReissuesUncommittedNavigation(t *testing.T) {
+	st := newBrowserWindowState()
+	tab := st.activeTabLocked()
+	tab.webView = &mygo.WebView{}
+	tab.viewGen = 1
+	tab.url = "https://example.com/start"
+	tab.loading = true
+	origLoad := browserLoadPageURL
+	origLive := browserViewIsLive
+	origReload := browserReloadView
+	t.Cleanup(func() {
+		browserLoadPageURL = origLoad
+		browserViewIsLive = origLive
+		browserReloadView = origReload
+	})
+	browserViewIsLive = func(wv *mygo.WebView) bool { return wv != nil }
+	loads := 0
+	reloads := 0
+	browserReloadView = func(wv *mygo.WebView, ignoreCache bool) {
+		reloads++
+		if wv != tab.webView || !ignoreCache {
+			t.Errorf("native reload = (%p, bypass cache=%t)", wv, ignoreCache)
+		}
+	}
+	browserLoadPageURL = func(wv *mygo.WebView, target string) error {
+		loads++
+		if wv != tab.webView || target != tab.url {
+			t.Fatalf("reissued navigation = (%p, %q), want (%p, %q)", wv, target, tab.webView, tab.url)
+		}
+		return nil
+	}
+	a := &app{}
+	a.browserReloadPage(st, tab, true)
+	if loads != 1 || reloads != 0 || !tab.loading || tab.committedURL != "" {
+		t.Fatalf("initial reload: loads=%d, reloads=%d, loading=%t, committed=%q", loads, reloads, tab.loading, tab.committedURL)
+	}
+	tab.committedURL = tab.url
+	a.browserReloadPage(st, tab, true)
+	if loads != 1 || reloads != 1 {
+		t.Fatalf("committed reload: loads=%d, reloads=%d", loads, reloads)
 	}
 }
 

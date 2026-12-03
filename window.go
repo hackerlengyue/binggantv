@@ -462,7 +462,7 @@ type windowManager struct {
 	trayOSFn           func() string
 	trayReadyFn        func() bool
 	trayQuitFn         func()
-	trayMainVisibleFn  func() bool
+	trayMainStateFn    func() (visible, minimized bool)
 	trayHideMainFn     func()
 	trayRestoreMainFn  func()
 	trayShowPlayerFn   func()
@@ -1259,6 +1259,20 @@ func (m *windowManager) toggleFocusedWindowFullScreen(win *mygo.Window) {
 	win.ToggleFullScreen()
 }
 
+func (a *app) playerFullscreenF11Available() bool {
+	reg := a.shortcutReg()
+	_, taken := reg.FindConflict(ScopePlayer, ShortcutBinding{Key: ui.KeyF11}, "player.toggle_fullscreen")
+	return !taken && !reg.BindingFor("player.toggle_fullscreen").IsEmpty()
+}
+
+func (m *windowManager) menuOwnsPlayerF11(goos string) bool {
+	a := m.app
+	if goos == "darwin" || a == nil || a.shortcutRecordingID != "" || !a.playerFullscreenF11Available() {
+		return false
+	}
+	return a.isShortcutBindingFreeInScope(ScopeMain, ShortcutBinding{Key: ui.KeyF11})
+}
+
 func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.MenuItem {
 	m.mu.Lock()
 	hasMainWin := m.mainWin != nil
@@ -1272,6 +1286,15 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 		b := m.app.shortcutReg().BindingFor(actionID)
 		if !b.IsMenuAcceleratorEligible() {
 			return ""
+		}
+		if goos != "darwin" {
+			if _, taken := m.app.shortcutReg().FindConflict(ScopePlayer, b, ""); taken {
+				return ""
+			}
+			// F11 is also a Player fullscreen alias outside the registry.
+			if b == (ShortcutBinding{Key: ui.KeyF11}) && m.app.playerFullscreenF11Available() {
+				return ""
+			}
 		}
 		return b.MenuAccelerator()
 	}
@@ -1383,14 +1406,8 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 		// its default Close role from taking the File menu's accelerator.
 		windowMenu.Submenu = []*mygo.MenuItem{{Role: mygo.RoleMinimize}}
 		f11Accel := ""
-		if !recording && m.app != nil {
-			fsBinding := m.app.shortcutReg().BindingFor("player.toggle_fullscreen")
-			f11 := ShortcutBinding{Key: ui.KeyF11}
-			_, f11TakenInPlayer := m.app.shortcutReg().FindConflict(ScopePlayer, f11, "player.toggle_fullscreen")
-			_, f11TakenInMain := m.app.shortcutReg().FindConflict(ScopeMain, f11, "")
-			if !fsBinding.IsEmpty() && !f11TakenInPlayer && !f11TakenInMain {
-				f11Accel = "F11"
-			}
+		if m.menuOwnsPlayerF11(goos) {
+			f11Accel = "F11"
 		}
 		fullScreen = &mygo.MenuItem{
 			Label:       strings.TrimSuffix(i18n.T(lang, "全屏 (F)"), " (F)"),
@@ -2161,7 +2178,7 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 
 	m.app.player.pinned = m.app.settings.floatPlayer
 	viewWindow := &playerViewWindow{
-		menuHandlesF11: runtime.GOOS != "darwin",
+		menuHandlesF11: func() bool { return m.menuOwnsPlayerF11(runtime.GOOS) },
 		setPinned: func(pinned bool) {
 			m.mu.Lock()
 			pw := m.playerWin
@@ -3202,6 +3219,8 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		m.trayMainHidden.Store(true)
 		m.refreshTrayMenu(false)
 	})
+	win.OnMinimize(func() { m.refreshTrayMenu(false) })
+	win.OnRestore(func() { m.refreshTrayMenu(false) })
 
 	if m.sidebarItem != nil {
 		m.sidebarItem.SetEnabled(true)

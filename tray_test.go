@@ -125,8 +125,8 @@ func TestTrayLifecycleCreateDestroyToggle(t *testing.T) {
 			created = append(created, ad)
 			return ad, nil
 		},
-		trayOSFn:          func() string { return "windows" },
-		trayMainVisibleFn: func() bool { return true },
+		trayOSFn:        func() string { return "windows" },
+		trayMainStateFn: func() (bool, bool) { return true, false },
 	}
 	registerWindowManager(a, wm)
 	t.Cleanup(func() { unregisterWindowManager(a) })
@@ -194,7 +194,7 @@ func TestTrayMenuRebuildOnLanguageAndPlaybackState(t *testing.T) {
 			return adapter, nil
 		},
 		trayOSFn:           func() string { return "darwin" },
-		trayMainVisibleFn:  func() bool { return true },
+		trayMainStateFn:    func() (bool, bool) { return true, false },
 		trayQuitFn:         func() { quitCalled++ },
 		trayOpenSettingsFn: func() { settingsOpened++ },
 	}
@@ -315,7 +315,7 @@ func TestTrayCloseToTrayInterceptAndRealQuit(t *testing.T) {
 		},
 		trayOSFn: func() string { return "windows" },
 	}
-	wm.trayMainVisibleFn = func() bool { return mainVisible && !wm.trayMainHidden.Load() }
+	wm.trayMainStateFn = func() (bool, bool) { return mainVisible, false }
 	wm.syncTray()
 
 	// 1. Enabled + tray live + not quitting -> PreventDefault + Hide.
@@ -358,6 +358,46 @@ func TestTrayCloseToTrayInterceptAndRealQuit(t *testing.T) {
 	evNoTray := &mygo.CloseEvent{}
 	if wm.handleMainWindowCloseEvent(surf, evNoTray) || evNoTray.DefaultPrevented() {
 		t.Fatal("expected close NOT intercepted when tray is not live")
+	}
+}
+
+func TestTrayToggleRestoresMinimizedMainWindow(t *testing.T) {
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			a := newApp()
+			a.settings.language = "English"
+			adapter := &mockTrayAdapter{}
+			minimized := false
+			hides, restores := 0, 0
+			wm := &windowManager{
+				app:             a,
+				tray:            adapter,
+				trayOSFn:        func() string { return goos },
+				trayMainStateFn: func() (bool, bool) { return true, minimized },
+				trayHideMainFn:  func() { hides++ },
+				trayRestoreMainFn: func() {
+					restores++
+					minimized = false
+				},
+			}
+			checkLabel := func(want string) *mygo.MenuItem {
+				t.Helper()
+				item := findTrayMenuItem(adapter.currentMenu(), "tray-toggle-main")
+				if item == nil || item.Label != want {
+					t.Fatalf("tray menu item = %+v, want %q", item, want)
+				}
+				return item
+			}
+			wm.refreshTrayMenu(false)
+			checkLabel("Hide Main Window")
+			minimized = true
+			wm.refreshTrayMenu(false)
+			checkLabel("Show Main Window").Click(nil, nil)
+			if restores != 1 || hides != 0 {
+				t.Fatalf("tray actions: restores=%d, hides=%d", restores, hides)
+			}
+			checkLabel("Hide Main Window")
+		})
 	}
 }
 
@@ -477,7 +517,7 @@ func TestTrayDisableRestoresHiddenMainWindow(t *testing.T) {
 			return adapter, nil
 		},
 		trayOSFn:          func() string { return "windows" },
-		trayMainVisibleFn: func() bool { return false },
+		trayMainStateFn:   func() (bool, bool) { return false, false },
 		trayRestoreMainFn: func() { restored++ },
 	}
 	registerWindowManager(a, wm)
@@ -546,11 +586,11 @@ func TestTrayCallbacksGuardedDuringShutdownAndLockFreeSnapshot(t *testing.T) {
 			return adapter, nil
 		},
 		trayOSFn: func() string { return "windows" },
-		trayMainVisibleFn: func() bool {
+		trayMainStateFn: func() (bool, bool) {
 			// Acquiring trayMu via isTrayLive() inside snapshot proves refreshTrayMenu
 			// computes currentTraySnapshot() before locking trayMu (no lock nesting).
 			snapshotCheckedTrayMu = wm.isTrayLive()
-			return true
+			return true, false
 		},
 		trayHideMainFn:     func() { hideCalls++ },
 		trayRestoreMainFn:  func() { restoreCalls++ },
@@ -563,12 +603,12 @@ func TestTrayCallbacksGuardedDuringShutdownAndLockFreeSnapshot(t *testing.T) {
 		t.Fatal("expected tray adapter")
 	}
 
-	// Lock-free snapshot proof: calling refreshTrayMenu(true) invokes trayMainVisibleFn
+	// Lock-free snapshot proof: calling refreshTrayMenu(true) invokes trayMainStateFn
 	// which acquires trayMu without deadlocking.
 	snapshotCheckedTrayMu = false
 	wm.refreshTrayMenu(true)
 	if !snapshotCheckedTrayMu {
-		t.Fatal("expected trayMainVisibleFn to observe live tray without holding trayMu")
+		t.Fatal("expected trayMainStateFn to observe live tray without holding trayMu")
 	}
 
 	// Nil/empty mygoTrayAdapter double-Destroy is safe.

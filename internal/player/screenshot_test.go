@@ -29,6 +29,44 @@ func makeValidTestPNG(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+func TestPublishScreenshotPNGFallsBackToExclusiveCopy(t *testing.T) {
+	dir := t.TempDir()
+	staged := filepath.Join(dir, "staged.png")
+	dest := filepath.Join(dir, "output.png")
+	frame := makeValidTestPNG(t)
+	if err := os.WriteFile(staged, frame, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	linkUnsupported := func(string, string) error { return errors.ErrUnsupported }
+	if err := publishScreenshotPNG(t.Context(), staged, dest, linkUnsupported); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(dest); err != nil || !bytes.Equal(data, frame) {
+		t.Fatalf("copied screenshot differs from staging file: %v", err)
+	}
+	if err := os.WriteFile(dest, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, linkErr := range []error{errors.ErrUnsupported, os.ErrExist} {
+		link := func(string, string) error { return linkErr }
+		if err := publishScreenshotPNG(t.Context(), staged, dest, link); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("collision with link error %v: got %v, want os.ErrExist", linkErr, err)
+		}
+	}
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "existing" {
+		t.Fatalf("collision modified existing file: %q, %v", data, err)
+	}
+
+	incomplete := filepath.Join(dir, "incomplete.png")
+	if err := publishScreenshotPNG(t.Context(), dir, incomplete, linkUnsupported); err == nil {
+		t.Fatal("copying from a directory succeeded")
+	}
+	if _, err := os.Stat(incomplete); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed copy left a destination: %v", err)
+	}
+}
+
 func TestCaptureScreenshotWithFFmpegLocalFileProvenanceBlocked(t *testing.T) {
 	localFile := filepath.Join(t.TempDir(), "sample.mp4")
 	if err := os.WriteFile(localFile, []byte("not-a-real-mp4"), 0o644); err != nil {
