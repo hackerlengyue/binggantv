@@ -3044,21 +3044,64 @@ struct VolumeBoostPCMTests {
     @Test func tapScalesOnlyTheFramesReturnedByCoreAudio() throws {
         let gain = try #require(VolumeBoostGain())
         gain.value = 1.5
-        let state = VolumeBoostState(gain: gain)
+        let tap = try #require(VolumeBoostTap(gain: gain))
+        let storage = MTAudioProcessingTapGetStorage(tap.audioTap).assumingMemoryBound(to: TapStorage.self)
         let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                                sampleRate: 48_000, channels: 2, interleaved: true))
-        state.setFormat(format.streamDescription.pointee)
+        let intFormat = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                                  sampleRate: 48_000, channels: 2, interleaved: true))
         var samples: [Float] = [0.25, -0.25, 0.4, -0.4]
-        samples.withUnsafeMutableBytes { bytes in
-            var list = AudioBufferList(mNumberBuffers: 1, mBuffers:
-                AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
-            state.apply(to: &list, frames: 0)
-            state.apply(to: &list, frames: 1)
+        withExtendedLifetime(tap) {
+            samples.withUnsafeMutableBytes { bytes in
+                var list = AudioBufferList(mNumberBuffers: 1, mBuffers:
+                    AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
+                storage.pointee.setFormat(intFormat.streamDescription.pointee)
+                storage.pointee.apply(to: &list, frames: 2)
+                storage.pointee.setFormat(format.streamDescription.pointee)
+                storage.pointee.apply(to: &list, frames: 0)
+                storage.pointee.apply(to: &list, frames: 1)
+            }
         }
         #expect(samples == [0.375, -0.375, 0.4, -0.4])
         gain.value = .nan
         #expect(gain.value == 1)
         #expect(softClipBoostSample(.nan) == 0)
+    }
+
+    @Test func tapFinalizationReleasesGain() throws {
+        weak var retainedGain: VolumeBoostGain?
+        try autoreleasepool {
+            var gain = VolumeBoostGain()
+            let tap = try #require(gain.flatMap { VolumeBoostTap(gain: $0) })
+            retainedGain = gain
+            gain = nil
+            withExtendedLifetime(tap) {
+                #expect(retainedGain != nil)
+            }
+        }
+        #expect(retainedGain == nil)
+    }
+
+    @Test @MainActor func nonFiniteSoftwareGainReturnsToUnity() {
+        let engine = AudioEnginePlayer()
+        let renderer = AudioRendererPlayer()
+        let options = KSOptions()
+        options.videoDisable = true
+        let player = KSMEPlayer(url: fixture("unused.mp4"), options: options, audioOutput: renderer)
+        for gain: Float in [.nan, .infinity, -.infinity] {
+            engine.softwareGain = 2
+            engine.softwareGain = gain
+            #expect(engine.softwareGain == 1)
+
+            renderer.softwareGain = 2
+            renderer.softwareGain = gain
+            #expect(renderer.softwareGain == 1)
+
+            player.setSoftwareGain(2)
+            #expect(renderer.softwareGain == 2)
+            player.setSoftwareGain(gain)
+            #expect(renderer.softwareGain == 1)
+        }
     }
 
     @Test func boostsIntegerRendererPCM() throws {

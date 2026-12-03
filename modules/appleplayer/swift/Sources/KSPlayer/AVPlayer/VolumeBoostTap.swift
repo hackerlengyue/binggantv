@@ -11,37 +11,41 @@ import AudioGainAtomic
 import AVFoundation
 import Foundation
 
-/// BoostState is shared with the tap's C callbacks. It is retained by the tap
-/// (in its init callback) and by VolumeBoostTap, so a callback can never see a
-/// deallocated gain store.
+/// Each tap retains this owner until its finalize callback releases it.
 final class VolumeBoostGain {
-    private let storage: OpaquePointer
+    fileprivate let atomicPtr: OpaquePointer
 
     init?() {
-        guard let storage = audio_gain_create(Float(1).bitPattern) else { return nil }
-        self.storage = storage
+        guard let atomicPtr = audio_gain_create(Float(1).bitPattern) else { return nil }
+        self.atomicPtr = atomicPtr
     }
 
-    deinit { audio_gain_destroy(storage) }
+    deinit { audio_gain_destroy(atomicPtr) }
 
     var value: Float {
-        get { Float(bitPattern: audio_gain_load(storage)) }
+        get { Float(bitPattern: audio_gain_load(atomicPtr)) }
         set {
             let gain: Float = newValue.isFinite ? max(1, min(2, newValue)) : 1
-            audio_gain_store(storage, gain.bitPattern)
+            audio_gain_store(atomicPtr, gain.bitPattern)
         }
     }
 }
 
-final class VolumeBoostState {
-    private let gain: VolumeBoostGain
+struct TapStorage {
+    let atomicPtr: OpaquePointer
+    // Only finalize uses this retained reference. The process callback works
+    // entirely with trivial storage on the real-time thread.
+    let retainedGain: UnsafeMutableRawPointer
     // The tap calls prepare before processing and unprepare after processing.
     // Only this tap's callbacks read or write the format.
     private var isFloat32 = false
 
-    init(gain: VolumeBoostGain) { self.gain = gain }
+    init(gain: VolumeBoostGain) {
+        atomicPtr = gain.atomicPtr
+        retainedGain = Unmanaged.passRetained(gain).toOpaque()
+    }
 
-    func setFormat(_ format: AudioStreamBasicDescription) {
+    mutating func setFormat(_ format: AudioStreamBasicDescription) {
         isFloat32 = format.mFormatID == kAudioFormatLinearPCM
             && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
             && (format.mFormatFlags & kAudioFormatFlagIsPacked) != 0
@@ -52,7 +56,7 @@ final class VolumeBoostState {
     /// apply scales every Float32 sample in the buffer list by the current
     /// gain. Buffers of other formats are left untouched rather than misread.
     func apply(to bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
-        let gain = gain.value
+        let gain = Float(bitPattern: audio_gain_load(atomicPtr))
         guard frames > 0, gain > 1.0001, isFloat32 else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         for buffer in buffers {
@@ -74,10 +78,9 @@ final class VolumeBoostTap {
     let audioTap: MTAudioProcessingTap
 
     init?(gain: VolumeBoostGain) {
-        let state = VolumeBoostState(gain: gain)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
-            clientInfo: Unmanaged.passUnretained(state).toOpaque(),
+            clientInfo: Unmanaged.passUnretained(gain).toOpaque(),
             init: volumeBoostTapInit,
             finalize: volumeBoostTapFinalize,
             prepare: volumeBoostTapPrepare,
@@ -85,7 +88,7 @@ final class VolumeBoostTap {
             process: volumeBoostTapProcess
         )
         var tap: MTAudioProcessingTap?
-        let status = withExtendedLifetime(state) {
+        let status = withExtendedLifetime(gain) {
             MTAudioProcessingTapCreate(
                 kCFAllocatorDefault,
                 &callbacks,
@@ -96,32 +99,33 @@ final class VolumeBoostTap {
         guard status == noErr, let tap else { return nil }
         audioTap = tap
     }
-
 }
 
 private let volumeBoostTapInit: MTAudioProcessingTapInitCallback = { _, clientInfo, tapStorageOut in
     guard let clientInfo else { return }
-    let retained = Unmanaged<VolumeBoostState>.fromOpaque(clientInfo).retain()
-    tapStorageOut.pointee = retained.toOpaque()
+    let gain = Unmanaged<VolumeBoostGain>.fromOpaque(clientInfo).takeUnretainedValue()
+    let storage = UnsafeMutablePointer<TapStorage>.allocate(capacity: 1)
+    storage.initialize(to: TapStorage(gain: gain))
+    tapStorageOut.pointee = UnsafeMutableRawPointer(storage)
 }
 
 private let volumeBoostTapFinalize: MTAudioProcessingTapFinalizeCallback = { tap in
-    let storage = MTAudioProcessingTapGetStorage(tap)
-    Unmanaged<VolumeBoostState>.fromOpaque(storage).release()
+    let storage = MTAudioProcessingTapGetStorage(tap).assumingMemoryBound(to: TapStorage.self)
+    Unmanaged<VolumeBoostGain>.fromOpaque(storage.pointee.retainedGain).release()
+    storage.deinitialize(count: 1)
+    storage.deallocate()
 }
 
 private let volumeBoostTapPrepare: MTAudioProcessingTapPrepareCallback = { tap, _, processingFormat in
-    let storage = MTAudioProcessingTapGetStorage(tap)
-    let state = Unmanaged<VolumeBoostState>.fromOpaque(storage).takeUnretainedValue()
-    state.setFormat(processingFormat.pointee)
+    let storage = MTAudioProcessingTapGetStorage(tap).assumingMemoryBound(to: TapStorage.self)
+    storage.pointee.setFormat(processingFormat.pointee)
 }
 
 private let volumeBoostTapUnprepare: MTAudioProcessingTapUnprepareCallback = { _ in }
 
 private let volumeBoostTapProcess: MTAudioProcessingTapProcessCallback = {
     tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
-    let storage = MTAudioProcessingTapGetStorage(tap)
-    let state = Unmanaged<VolumeBoostState>.fromOpaque(storage).takeUnretainedValue()
+    let storage = MTAudioProcessingTapGetStorage(tap).assumingMemoryBound(to: TapStorage.self)
     let status = MTAudioProcessingTapGetSourceAudio(
         tap,
         numberFrames,
@@ -134,5 +138,5 @@ private let volumeBoostTapProcess: MTAudioProcessingTapProcessCallback = {
         numberFramesOut.pointee = 0
         return
     }
-    state.apply(to: bufferListInOut, frames: Int(numberFramesOut.pointee))
+    storage.pointee.apply(to: bufferListInOut, frames: Int(numberFramesOut.pointee))
 }

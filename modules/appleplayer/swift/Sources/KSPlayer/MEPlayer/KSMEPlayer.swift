@@ -451,7 +451,7 @@ extension KSMEPlayer: MediaPlayerProtocol {
     /// path (hardware volume stays <= 1.0). Outputs without a gain stage ignore
     /// it, which is also why the snapshot reports the capability.
     public func setSoftwareGain(_ gain: Float) {
-        let clamped = max(1, min(2, gain))
+        let clamped = gain.isFinite ? max(1, min(2, gain)) : 1
         if let engine = audioOutput as? AudioEnginePlayer {
             engine.softwareGain = clamped
         } else if let renderer = audioOutput as? AudioRendererPlayer {
@@ -821,7 +821,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
     public func thumbnailImageAtCurrentTime() async -> CGImage? {
         // Replacement installs and removes the video view on the main actor.
         dispatchPrecondition(condition: .onQueue(.main))
-        return videoOutput?.pixelBuffer?.cgImage()
+        guard let buffer = videoOutput?.pixelBuffer else { return nil }
+        return await buffer.cgImageOffMainActor()
     }
 
     public func enterBackground() {}

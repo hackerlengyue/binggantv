@@ -569,7 +569,7 @@ final class AudioEngineRenderState {
 
     func setSoftwareGain(_ gain: Float) {
         os_unfair_lock_lock(renderLock)
-        softwareGain = max(1, min(2, gain))
+        softwareGain = gain.isFinite ? max(1, min(2, gain)) : 1
         os_unfair_lock_unlock(renderLock)
     }
 

@@ -430,6 +430,40 @@ func newTierTwoZapTestApp() *app {
 	return a
 }
 
+func TestPlayerChannelZapOnlyAllowedDuringLivePlayback(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*app)
+	}{
+		{name: "live"},
+		{name: "movie", setup: func(a *app) {
+			a.player.channel[model.KeyMediaMode] = "vod"
+		}},
+		{name: "series episode on active route", setup: func(a *app) {
+			a.player.channel.SetSubChannels([]model.Channel{{
+				model.KeyURL: "https://example.test/series/user/pass/18.mp4", model.KeyMediaMode: "vod",
+			}})
+			a.player.activeRoute = 1
+		}},
+		{name: "local file", setup: func(a *app) {
+			a.player.isLocalFile = true
+		}},
+		{name: "catch-up", setup: func(a *app) {
+			a.player.lookback = &player.LookBackSession{}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTierTwoZapTestApp()
+			if tc.setup != nil {
+				tc.setup(a)
+			}
+			if got, want := a.channelZapAllowed(), tc.setup == nil; got != want {
+				t.Fatalf("channelZapAllowed() = %t, want %t", got, want)
+			}
+		})
+	}
+}
+
 func TestChannelZapTimeoutRespectsGuardsAndReportsSwitch(t *testing.T) {
 	base := time.Now()
 	for _, allowed := range []bool{false, true} {

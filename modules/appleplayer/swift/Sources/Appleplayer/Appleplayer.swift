@@ -198,8 +198,23 @@ final class EmbeddedSubtitleView: NSView {
 }
 
 @MainActor
+final class VideoHostView: NSView {
+    var reapplyTransform: (() -> Void)?
+
+    override func layout() {
+        super.layout()
+        reapplyTransform?()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        reapplyTransform?()
+    }
+}
+
+@MainActor
 final class ApplePlayerView: NSView, Player {
-    private let videoHostView = NSView(frame: .zero)
+    private let videoHostView = VideoHostView(frame: .zero)
     private(set) var playerLayer: KSPlayerLayer?
     private let embeddedSubtitles = EmbeddedSubtitleView(frame: .zero)
     private weak var selectedEmbeddedTrack: (any SubtitleInfo)?
@@ -305,11 +320,13 @@ final class ApplePlayerView: NSView, Player {
         videoHostView.wantsLayer = true
         videoHostView.layer?.backgroundColor = NSColor.black.cgColor
         videoHostView.layer?.masksToBounds = true
+        videoHostView.reapplyTransform = { [weak self] in self?.applyVideoLayerTransform() }
         addSubview(videoHostView)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        layoutVideoHost()
         playerLayer?.setPlaybackWindow(window)
         if let win = window {
             win.backgroundColor = .black
@@ -317,6 +334,11 @@ final class ApplePlayerView: NSView, Player {
             win.titleVisibility = .hidden
             applyChromeVisibility(to: win, hidden: chromeHidden, animated: false)
         }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        layoutVideoHost()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -339,9 +361,11 @@ final class ApplePlayerView: NSView, Player {
     deinit {
         // The run loop retains the timer; stop it when the Go side drops the
         // object without calling close.
-        pollTimer?.invalidate()
-        abLoopTimer?.invalidate()
-        runOnMainThread { [embeddedSubtitles] in embeddedSubtitles.clear() }
+        runOnMainThread { [pollTimer, abLoopTimer, embeddedSubtitles] in
+            pollTimer?.invalidate()
+            abLoopTimer?.invalidate()
+            embeddedSubtitles.clear()
+        }
     }
 
     // Never intercept pointer events so Go Liquid Glass overlays, double-click,

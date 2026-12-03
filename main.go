@@ -3472,7 +3472,7 @@ func (a *app) loadPersistedStateFromStore() {
 	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil {
 		a.recordCommittedUIState(raw, ok)
 		if ok && strings.TrimSpace(raw) != "" {
-			dto := a.toPersistedSettings()
+			dto := defaultUISettings().toDTO(a.sidebarWidth, a.collapsed)
 			if err := json.Unmarshal([]byte(raw), &dto); err == nil {
 				prevDef, prevB1 := dto.EPGDefaultURL, dto.EPGBackupURL1
 				a.applyPersistedSettings(dto)

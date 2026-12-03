@@ -2810,15 +2810,6 @@ func (m *windowManager) recordPlayerWindowStateOverride(bounds mygo.Rectangle, m
 	m.mu.Unlock()
 }
 
-func (m *windowManager) clearPlayerWindowStateOverride() {
-	m.mu.Lock()
-	m.playerStateOverride = mygo.WindowState{}
-	m.playerStateOverrideSet = false
-	m.playerStateOverrideClamped = mygo.Rectangle{}
-	m.playerStateOverrideHasClamped = false
-	m.mu.Unlock()
-}
-
 // persistPlayerWindowStateNow rewrites window-state.json with the recorded
 // override. MyGo saves only when its in-memory states are dirty; a close from a
 // minimized Mini window can leave them clean with the compact frame already on

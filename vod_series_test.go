@@ -15,12 +15,46 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
 )
+
+func TestVODSeriesAndLocalPlaybackSkipLiveEPGLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		url       string
+		alternate bool
+		local     bool
+	}{
+		{name: "movie", url: "https://example.test/movie/user/pass/18.mp4"},
+		{name: "series episode on active route", url: "https://example.test/series/user/pass/18.mp4", alternate: true},
+		{name: "local file", url: "file:///movie.mp4", local: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			a.epgMgr = epg.NewManager(t.TempDir(), time.Hour)
+			a.dispatchFn = func(fn func()) { fn() }
+			a.player.isLocalFile = tc.local
+			a.player.channel = model.Channel{model.KeyURL: tc.url}
+			if tc.alternate {
+				a.player.channel = model.Channel{model.KeyURL: "https://example.test/live/user/pass/18.ts"}
+				a.player.channel.SetSubChannels([]model.Channel{{model.KeyURL: tc.url, model.KeyMediaMode: "vod"}})
+				a.player.activeRoute = 1
+			} else if !tc.local {
+				a.player.channel[model.KeyMediaMode] = "vod"
+			}
+			reqID := a.player.epgReqID
+			a.loadPlayerEPGLookupAsync(time.Time{}, true)
+			if ex := a.playerExtra(); a.player.epgReqID != reqID || !ex.lastLiveEPGRequest.IsZero() {
+				t.Fatal("non-live playback entered the live EPG lookup")
+			}
+		})
+	}
+}
 
 // drainQueuedDispatch executes UI callbacks queued by background fetches on the
 // test goroutine, mimicking MyGo's single-threaded Window.Update loop.

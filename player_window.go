@@ -7267,7 +7267,11 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 	if (!a.settings.enableEPG && !forceRefresh && date.IsZero()) || a.epgMgr == nil || a.player.channel == nil || !a.hasDispatcher() {
 		return
 	}
-	if a.player.channel[model.KeySkipGlobalHeaders] == "1" {
+	activeCh := a.activeRouteChannel()
+	if activeCh == nil {
+		activeCh = a.player.channel
+	}
+	if a.player.isLocalFile || activeCh.IsMediaVOD() || a.player.channel[model.KeySkipGlobalHeaders] == "1" {
 		return
 	}
 	date = normalizePlayerEPGDate(date)
@@ -7276,10 +7280,6 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 	}
 	a.invalidatePendingEPG()
 	reqID := a.player.epgReqID
-	activeCh := a.activeRouteChannel()
-	if activeCh == nil {
-		activeCh = a.player.channel
-	}
 	ch := activeCh.Clone()
 	sources := a.buildPlayerEPGSources(ch, forceRefresh)
 	a.playerExtra().epgSourcesDIYPAvailable = playerEPGSourcesIncludeDIYP(sources)
@@ -9952,9 +9952,16 @@ func (a *app) applyPlayerWheelChannel(now time.Time, deltaY float32) {
 // channelZapAllowed reports whether numeric channel entry may capture digits.
 func (a *app) channelZapAllowed() bool {
 	ex := a.playerExtra()
-	return a.player.sessionActive && !a.player.miniMode && len(a.player.playlist) > 1 &&
-		!ex.fusionCalOpen && !ex.subAdjustMode && !a.player.dlnaModalOpen &&
-		a.player.channel != nil
+	if !a.player.sessionActive || a.player.miniMode || len(a.player.playlist) <= 1 ||
+		a.player.channel == nil || a.player.lookback != nil || a.player.isLocalFile {
+		return false
+	}
+	activeCh := a.activeRouteChannel()
+	if activeCh == nil {
+		activeCh = a.player.channel
+	}
+	return !activeCh.IsMediaVOD() &&
+		!ex.fusionCalOpen && !ex.subAdjustMode && !a.player.dlnaModalOpen
 }
 
 // commitPlayerChannelZap resolves the buffered digits and switches channels.

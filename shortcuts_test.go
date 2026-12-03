@@ -413,6 +413,31 @@ func TestShortcutSettingsKeyCaptureUI(t *testing.T) {
 	}
 }
 
+func TestDeepLinkCancelsShortcutRecordingBeforeFocusingWindow(t *testing.T) {
+	a := newApp()
+	a.startShortcutRecording("main.open_settings")
+	if a.shortcutRecordingID == "" {
+		t.Fatal("shortcut recorder did not start")
+	}
+	a.shortcutConflict = &ShortcutConflictError{Scope: ScopeMain, ExistingActionID: "main.open_split"}
+	a.shortcutConflictActionID = "main.open_settings"
+	a.shortcutError = "shortcut conflict"
+	a.shareLinkOpen = true
+	focused := false
+	a.focusMainFn = func() {
+		focused = true
+		if a.shortcutRecordingID != "" || a.shortcutConflict != nil ||
+			a.shortcutConflictActionID != "" || a.shortcutError != "" || a.shareLinkOpen {
+			t.Fatal("deep link focused the window with transient shortcut or share UI still active")
+		}
+	}
+
+	a.handleDeepLink("invalid deep link")
+	if !focused {
+		t.Fatal("deep link did not reach the window focus callback")
+	}
+}
+
 func TestShortcutRuntimeDispatchMainAndPlayer(t *testing.T) {
 	// 1. Main Window: rebind main.toggle_sidebar to Alt+K.
 	a := newApp()

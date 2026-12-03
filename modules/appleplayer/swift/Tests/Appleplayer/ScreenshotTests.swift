@@ -1,9 +1,61 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
+import KSPlayer
+import QuartzCore
 import Testing
 @testable import Appleplayer
 
 struct ScreenshotTests {
+    @Test func converts10BitBiPlanarPixelBuffer() async throws {
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            nil, 32, 24, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary, &buffer
+        )
+        try #require(status == kCVReturnSuccess)
+        let pixelBuffer = try #require(buffer)
+        try #require(CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess)
+        do {
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+            for plane in 0..<CVPixelBufferGetPlaneCount(pixelBuffer) {
+                let base = try #require(CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane))
+                let size = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane)
+                    * CVPixelBufferGetHeightOfPlane(pixelBuffer, plane)
+                // Mid-gray luma and neutral chroma in the high 10 bits.
+                base.initializeMemory(as: UInt16.self, repeating: 512 << 6, count: size / 2)
+            }
+        }
+        let image = try #require(pixelBuffer.cgImage())
+        #expect(image.width == 32)
+        #expect(image.height == 24)
+    }
+
+    @Test @MainActor func keepsVideoTransformAcrossLayoutAndBackingChanges() throws {
+        let view = ApplePlayerView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        view.setVideoTransform(rotateDeg: 90, flipH: true, flipV: false, zoom: 1.25)
+        let host = try #require(view.subviews.compactMap { $0 as? VideoHostView }.first)
+        let layer = try #require(host.layer)
+        let expected = layer.transform
+        #expect(!CATransform3DIsIdentity(expected))
+
+        layer.transform = CATransform3DIdentity
+        host.layout()
+        #expect(CATransform3DEqualToTransform(layer.transform, expected))
+
+        layer.transform = CATransform3DIdentity
+        host.viewDidChangeBackingProperties()
+        #expect(CATransform3DEqualToTransform(layer.transform, expected))
+
+        layer.transform = CATransform3DIdentity
+        view.viewDidChangeBackingProperties()
+        #expect(CATransform3DEqualToTransform(layer.transform, expected))
+
+        layer.transform = CATransform3DIdentity
+        view.layout()
+        #expect(CATransform3DEqualToTransform(layer.transform, expected))
+    }
+
     private static func makeTestCGImage(width: Int = 16, height: Int = 12) throws -> CGImage {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(

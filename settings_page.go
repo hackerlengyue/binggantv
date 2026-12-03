@@ -3395,6 +3395,8 @@ func (a *app) performResetSettings() {
 	a.clearShortcutSettingsUIState()
 	a.shortcutReg().ResetAll()
 	prevSettings := a.settings
+	hadEmbedded := a.player.subFromEmbedded
+	prevSubSel := prevSettings.subtitleSelection
 	prevPlayerVol := a.player.volume
 	prevHomePod := a.settings.homePodMode
 	prevDeint := a.settings.autoDeinterlace
@@ -3475,6 +3477,8 @@ func (a *app) performResetSettings() {
 			(prevEnhanceActive && a.player.relaySess != nil)
 		if decoderChanged {
 			a.restartPlayerPlayback()
+		} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() && (hadEmbedded || prevSubSel == "关闭") && a.embeddedSubtitleTrackCount() > 0 {
+			a.restartSettingsEmbeddedSubtitles()
 		}
 	}
 	if a.player.volume != prevPlayerVol {

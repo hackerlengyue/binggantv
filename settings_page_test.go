@@ -85,6 +85,26 @@ func TestSettingsSubtitleAutoReenablesNativeTrackWithoutProbeMetrics(t *testing.
 	}
 }
 
+func TestResetSettingsRestartsEmbeddedSubtitles(t *testing.T) {
+	for _, selection := range []string{"关闭", "自动"} {
+		t.Run(selection, func(t *testing.T) {
+			a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
+			a.settings.subtitleSelection = selection
+			a.player.subFromEmbedded = selection == "自动"
+			surface.subtitleTrack = -1
+			cancelled := false
+			a.player.subEmbedCancel = func() { cancelled = true }
+
+			a.performResetSettings()
+
+			if !cancelled || a.player.subtitleMode != 1 || surface.subtitleTrack != 7 {
+				t.Fatalf("after reset: cancelled=%t, mode=%d, track=%d; want true, 1, 7",
+					cancelled, a.player.subtitleMode, surface.subtitleTrack)
+			}
+		})
+	}
+}
+
 // TestSettingsSubtitleAutoClampsNativeOnlyTrackIndex checks the menu index is
 // clamped against the engine's own track list when ffprobe metrics are nil;
 // clamping only against metrics left an out-of-range index in place.
@@ -505,6 +525,31 @@ func TestSettingsRestoreIgnoresDetachedNativeSubtitleSnapshot(t *testing.T) {
 	}
 	if got := extractCalls.Load(); got != 0 {
 		t.Fatalf("backup restore invoked the embedded-subtitle extractor %d time(s) from a detached native snapshot", got)
+	}
+}
+
+func TestSettingsMergeRestoreClearsOmittedBooleans(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.showTrayIcon = true
+	a.settings.allowVolumeBoost, a.settings.minimizeToTray = true, true
+	source := openMemoryStore(t)
+	if err := source.SetSetting(kvKeyUIState, `{"showTrayIcon":true}`); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := source.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := a.restoreBackup(a.store, raw, store.BackupRestoreMerge)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a.applyRestoredBackupState(store.BackupRestoreMerge, summary)
+
+	if a.settings.allowVolumeBoost || a.settings.minimizeToTray {
+		t.Fatalf("merge restore kept stale settings: allowVolumeBoost=%t, minimizeToTray=%t",
+			a.settings.allowVolumeBoost, a.settings.minimizeToTray)
 	}
 }
 
@@ -2670,6 +2715,7 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
 	a.settings.language = "简体中文"
+	a.settings.showTrayIcon = true
 	a.settings.webdavEndpointURL = ts.URL + "/dav/"
 	a.settings.webdavUsername = "alice"
 	a.settings.webdavPassword = "webdav-roundtrip-secret"
@@ -2697,6 +2743,9 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	if err := st.RecordRecentlyPlayed("", legacy, 10); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.persistUIState(); err != nil {
+		t.Fatal(err)
+	}
 
 	a.uploadWebDAVBackupAsync()
 	runJob()
@@ -2712,6 +2761,12 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	if !strings.Contains(string(uploaded), "cloud-a") {
 		t.Fatalf("uploaded payload does not contain the exported config: %s", uploaded)
 	}
+	if !strings.Contains(string(uploaded), `"ui_state_v1"`) {
+		t.Fatal("uploaded backup did not contain a UI settings record")
+	}
+	if strings.Contains(string(uploaded), "allowVolumeBoost") || strings.Contains(string(uploaded), "minimizeToTray") {
+		t.Fatal("false preferences should be omitted from the backup")
+	}
 
 	// A config created after the upload must survive the merge pull.
 	if err := a.saveAndActivateConfig(&model.Config{ID: "local-b", Title: "Local B", Type: model.ConfigTypeBlank}, true); err != nil {
@@ -2721,10 +2776,15 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	savedUser := a.settings.webdavUsername
 	savedPass := a.settings.webdavPassword
 	savedRemote := a.settings.webdavRemotePath
+	a.settings.allowVolumeBoost, a.settings.minimizeToTray = true, true
 	a.pullWebDAVMergeAsync()
 	runJob()
 	if a.backupBusy {
 		t.Fatal("pull busy state was not cleared")
+	}
+	if a.settings.allowVolumeBoost || a.settings.minimizeToTray {
+		t.Fatalf("WebDAV pull kept stale settings: allowVolumeBoost=%t, minimizeToTray=%t",
+			a.settings.allowVolumeBoost, a.settings.minimizeToTray)
 	}
 	for _, id := range []string{"cloud-a", "local-b"} {
 		if a.findConfigByID(id) == nil {

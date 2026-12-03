@@ -42,7 +42,7 @@ public class AudioRendererPlayer: AudioOutput {
     /// and writes are serialized with the enqueue path.
     public var softwareGain: Float {
         get { serializationQueue.sync { desiredSoftwareGain } }
-        set { serializationQueue.sync { desiredSoftwareGain = max(1, min(2, newValue)) } }
+        set { serializationQueue.sync { desiredSoftwareGain = newValue.isFinite ? max(1, min(2, newValue)) : 1 } }
     }
 
     public var isMuted: Bool {

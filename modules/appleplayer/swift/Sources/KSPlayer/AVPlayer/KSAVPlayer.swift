@@ -151,6 +151,7 @@ public class KSAVPlayer {
     )
 
     private var cancellable: AnyCancellable?
+    private var screenshotOutput: (item: AVPlayerItem, output: AVPlayerItemVideoOutput)?
     private var options: KSOptions {
         didSet {
             player.currentItem?.preferredForwardBufferDuration = options.preferredForwardBufferDuration
@@ -379,6 +380,11 @@ public class KSAVPlayer {
         loopStatusObservation?.invalidate()
         playerLooper?.disableLooping()
         cancellable?.cancel()
+        if let screenshotOutput {
+            runOnMainThread {
+                screenshotOutput.item.remove(screenshotOutput.output)
+            }
+        }
         NotificationCenter.default.removeObserver(self)
         let pendingSeekCompletion = seekState.withLock { state -> ((Bool) -> Void)? in
             state.epoch &+= 1
@@ -612,6 +618,7 @@ extension KSAVPlayer {
     }
 
     private func replaceCurrentItem(playerItem: AVPlayerItem?) {
+        detachScreenshotOutput()
         let hadLooper = playerLooper != nil
         loopCountObservation?.invalidate()
         loopCountObservation = nil
@@ -672,6 +679,9 @@ extension KSAVPlayer {
     }
 
     private func observer(playerItem: AVPlayerItem?) {
+        if let screenshotOutput, screenshotOutput.item !== playerItem {
+            detachScreenshotOutput()
+        }
         removeItemObservers()
         mediaPlayerTracks.removeAll()
         alternateAudioTracks.removeAll()
@@ -734,13 +744,52 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
 
     @MainActor
     public func thumbnailImageAtCurrentTime() async -> CGImage? {
-        guard let playerItem = player.currentItem, isReadyToPlay else {
+        guard let item = player.currentItem, isReadyToPlay, !Task.isCancelled else {
             return nil
         }
-        return await withCheckedContinuation { continuation in
-            urlAsset.thumbnailImage(currentTime: playerItem.currentTime()) { result in
-                continuation.resume(returning: result)
+
+        let output: AVPlayerItemVideoOutput
+        if let screenshotOutput, screenshotOutput.item === item {
+            output = screenshotOutput.output
+        } else {
+            detachScreenshotOutput()
+            output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            ])
+            item.add(output)
+            screenshotOutput = (item, output)
+        }
+
+        // The first request can arrive before the newly attached output has a
+        // frame. Give playback a few frame intervals to supply one for live HLS.
+        for attempt in 0...15 {
+            guard !Task.isCancelled, player.currentItem === item else { return nil }
+            if let buffer = output.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: nil),
+               let image = await buffer.cgImageOffMainActor() {
+                return player.currentItem === item ? image : nil
             }
+            guard !Task.isCancelled, player.currentItem === item else { return nil }
+            if player.rate == 0 || attempt == 15 { break }
+            do {
+                try await Task.sleep(for: .milliseconds(20))
+            } catch {
+                return nil
+            }
+        }
+
+        let time = item.currentTime()
+        guard time.isNumeric else { return nil }
+        let generator = item.asset.createImageGenerator()
+        generator.appliesPreferredTrackTransform = true
+        let result = try? await generator.image(at: time)
+        guard !Task.isCancelled, player.currentItem === item else { return nil }
+        return result?.image
+    }
+
+    private func detachScreenshotOutput() {
+        if let screenshotOutput {
+            screenshotOutput.item.remove(screenshotOutput.output)
+            self.screenshotOutput = nil
         }
     }
 

@@ -6,6 +6,7 @@
 //
 
 import AVFoundation
+import CoreImage
 import CoreVideo
 import Foundation
 import Libavutil
@@ -14,6 +15,9 @@ import VideoToolbox
 #if canImport(UIKit)
 import UIKit
 #endif
+
+private let pixelBufferImageContext = CIContext()
+private let pixelBufferImageColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
 
 public protocol PixelBufferProtocol: AnyObject {
     var width: Int { get }
@@ -34,6 +38,21 @@ public protocol PixelBufferProtocol: AnyObject {
     func widthOfPlane(at planeIndex: Int) -> Int
     func heightOfPlane(at planeIndex: Int) -> Int
     func matche(formatDescription: CMVideoFormatDescription) -> Bool
+}
+
+extension PixelBufferProtocol {
+    func cgImageOffMainActor() async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let conversion = Task.detached(priority: .userInitiated) { [self] in
+            Task.isCancelled ? nil : cgImage()
+        }
+        return await withTaskCancellationHandler {
+            let image = await conversion.value
+            return Task.isCancelled ? nil : image
+        } onCancel: {
+            conversion.cancel()
+        }
+    }
 }
 
 extension PixelBufferProtocol {
@@ -169,8 +188,14 @@ extension CVPixelBuffer: PixelBufferProtocol {
 
     public func cgImage() -> CGImage? {
         var cgImage: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(self, options: nil, imageOut: &cgImage)
-        return cgImage
+        let status = VTCreateCGImageFromCVPixelBuffer(self, options: nil, imageOut: &cgImage)
+        if status == noErr, let cgImage {
+            return cgImage
+        }
+        let image = CIImage(cvPixelBuffer: self)
+        return pixelBufferImageContext.createCGImage(
+            image, from: image.extent, format: .RGBA8, colorSpace: pixelBufferImageColorSpace
+        )
     }
 
     public func widthOfPlane(at planeIndex: Int) -> Int {

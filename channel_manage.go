@@ -6835,6 +6835,7 @@ func (a *app) handleDeepLink(rawURL string) {
 		return
 	}
 	a.closeShareLinkModal()
+	a.clearShortcutSettingsUIState()
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
 		// The parser can reject the target before returning a play action.
