@@ -900,7 +900,7 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 		{
 			model.KeyName: "Split", model.KeyIsFusion: "1",
 			model.KeyFusionVideo: server.URL + "/video.m3u8", model.KeyFusionAudio: server.URL + "/audio.m3u8",
-			model.KeyHTTPUserAgent: "RouteLatencyTest/1", model.KeyHTTPReferrer: server.URL + "/watch",
+			model.KeyHTTPUserAgent: "RouteLatencyTest/1", model.KeyHTTPHeader: "Referer: " + server.URL + "/watch",
 		},
 	}
 	a.player.channel = routes[0].Clone()
@@ -1048,5 +1048,74 @@ func TestPlayerEPGCompanionEscapeClearsThenCloses(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	if closed != 1 {
 		t.Fatalf("second physical Escape closed %d times", closed)
+	}
+}
+
+func TestPlayerSleepTimerRearmedOnWakeAndExpiresOnRender(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	s := a.desktopMediaPower()
+	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 720, 420)
+	now := view.Now()
+	s.hooks.now = func() time.Time { return now }
+
+	a.setPlayerSleepTimer(30*time.Minute, now)
+	a.player.playing = true
+	s.suspended = true
+	now = now.Add(25 * time.Minute)
+	s.wake(a)
+	if system.cancelledTimers != 1 || system.resumeDelay != 5*time.Minute {
+		t.Fatalf("wake scheduled %v after %d cancels, want 5m after one cancel", system.resumeDelay, system.cancelledTimers)
+	}
+	view.Frame()
+	view.Advance(30 * time.Minute)
+	if a.player.playing || a.playerSleepTimerActive() {
+		t.Fatal("render at the wall-clock deadline left the sleep timer armed")
+	}
+}
+
+func TestPlayerRouteProbeUsesResolvedStalkerMedia(t *testing.T) {
+	a := newApp()
+	cfg := &model.Config{ID: "portal", Type: model.ConfigTypeStalker, RemoteURL: "https://portal.example.test"}
+	active := model.Channel{model.KeyName: "Episode", model.KeyStalkerCmd: "/media/ep.mp4", model.KeyStalkerMediaType: "series"}
+	a.player.channel = active
+	a.player.activeProbeURL = "https://media.example.test/episode.mp4"
+	target := a.playerRouteProbeTarget(cfg, active)
+	if target.url != a.player.activeProbeURL || target.key == "" || target.key == a.channelProbeCacheKey(cfg, active) {
+		t.Fatalf("resolved Stalker target = %+v", target)
+	}
+	other := model.Channel{model.KeyURL: "https://portal.example.test/placeholder", model.KeyStalkerCmd: "ffmpeg /live/2"}
+	if target := a.playerRouteProbeTarget(cfg, other); target.key != "" || target.url != "" {
+		t.Fatalf("unresolved route produced a probe target: %+v", target)
+	}
+}
+
+func TestCatchupAutoAdvanceResetsRouteControls(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	ch := model.Channel{
+		model.KeyURL:           "https://example.test/live.m3u8",
+		model.KeyCatchup:       "append",
+		model.KeyCatchupSource: "?start={utc}",
+	}
+	now := time.Now()
+	a.player.sessionActive = true
+	a.player.channel = ch
+	a.player.lookback = &player.LookBackSession{
+		ProgramStart: now.Add(-3 * time.Hour),
+		ProgramEnd:   now.Add(-2 * time.Hour),
+		FollowingPrograms: []player.LookBackProgram{{
+			Title: "Next", Start: now.Add(-2 * time.Hour), End: now.Add(-time.Hour),
+		}},
+	}
+	a.player.subOffsetMs = 800
+	a.player.subTrackIdx = 2
+	a.player.audioTrackIdx = 2
+	a.playerExtra().subAdjustMode = true
+	a.handleCatchupPlaybackEnded()
+	if a.player.lookback == nil || a.player.lookback.ProgramTitle != "Next" {
+		t.Fatal("catchup did not advance to the next programme")
+	}
+	if a.player.subOffsetMs != 0 || a.player.subTrackIdx != 0 || a.player.audioTrackIdx != 0 || a.playerExtra().subAdjustMode {
+		t.Fatal("next catchup programme inherited the previous route controls")
 	}
 }

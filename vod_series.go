@@ -231,6 +231,23 @@ func (a *app) resetVODSeriesOnConfigSwitch() {
 	a.resetSeriesModal()
 }
 
+func (a *app) resetVODSeriesOnRestore() {
+	if v, ok := vodSeriesStateByApp.Load(a); ok {
+		st := v.(*vodSeriesAppState)
+		st.cancelAllRequests()
+		clear(st.vodByCfg)
+		clear(st.seriesByCfg)
+		clear(st.seriesInfoByKey)
+		st.vodSelectedID = ""
+		st.seriesSelected = ""
+		if !a.configSupportsVODSeries(a.activeConfig()) {
+			st.activeTab = homeModeLive
+			st.lastTab = homeModeLive
+		}
+		a.resetSeriesModal()
+	}
+}
+
 func (a *app) shutdownVODSeries() {
 	if v, ok := vodSeriesStateByApp.LoadAndDelete(a); ok {
 		if st, ok := v.(*vodSeriesAppState); ok && st != nil {
@@ -394,6 +411,7 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	}
 	entry.gen++
 	gen := entry.gen
+	epoch := a.storeEpoch.Load()
 	entry.loading = true
 	entry.err = nil
 
@@ -420,7 +438,7 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 			res, fetchErr = source.FetchStalkerVOD(ctx, client, cfgSnap)
 		}
 		a.dispatchTo(winScopeMain, func() {
-			if a.isShuttingDown() {
+			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
 			cur := a.vodSeries().vodByCfg[cfgID]
@@ -461,6 +479,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	}
 	entry.gen++
 	gen := entry.gen
+	epoch := a.storeEpoch.Load()
 	entry.loading = true
 	entry.err = nil
 
@@ -487,7 +506,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 			res, fetchErr = source.FetchStalkerSeries(ctx, client, cfgSnap)
 		}
 		a.dispatchTo(winScopeMain, func() {
-			if a.isShuttingDown() {
+			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
 			cur := a.vodSeries().seriesByCfg[cfgID]
@@ -525,8 +544,7 @@ func (a *app) openSeriesModal(cfg *model.Config, item source.SeriesItem) {
 }
 
 func (a *app) closeSeriesModal() {
-	st := a.vodSeries()
-	st.modalOpen = false
+	a.resetSeriesModal()
 }
 
 func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, force bool) {
@@ -545,6 +563,7 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	}
 	entry.gen++
 	gen := entry.gen
+	epoch := a.storeEpoch.Load()
 	entry.loading = true
 	entry.err = nil
 
@@ -571,7 +590,7 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 			res, fetchErr = source.FetchStalkerSeriesInfo(ctx, client, cfgSnap, itemSnap)
 		}
 		a.dispatchTo(winScopeMain, func() {
-			if a.isShuttingDown() {
+			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
 			cur := a.vodSeries().seriesInfoByKey[cacheKey]
@@ -1167,7 +1186,8 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 		series = entry.info.Series
 	}
 
-	lobeModalKeyed(c, "modal-series-picker", &st.modalOpen, func() {
+	_, winH := c.Size()
+	m := lobeModalKeyed(c, "modal-series-picker", &st.modalOpen, func() {
 		modalW := modalClampedWidth(c, 640)
 		ui.Column(c).Width(modalW).Gap(12).Children(func() {
 			title := strings.TrimSpace(series.Name)
@@ -1212,7 +1232,7 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 						ui.Text(c, tr("演员：")+series.Cast).FontSize(12).TextColor(tk.TextSecondary)
 					}
 					if series.Plot != "" {
-						ui.Text(c, series.Plot).FontSize(12.5).TextColor(tk.Text)
+						ui.Text(c, series.Plot).FontSize(12.5).TextColor(tk.Text).MaxLines(3)
 					}
 				})
 			})
@@ -1296,7 +1316,7 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 						}
 						row.Children(func() {
 							ui.Box(c).Padding(2, 7).Radius(tk.BorderRadiusXS).Background(tk.FillTertiary).Shrink(0).Children(func() {
-								ui.Text(c, fmt.Sprintf("E%02d", ep.EpisodeNum)).FontSize(11).Font("monospace").FontWeight(600).TextColor(tk.Primary).SingleLine()
+								ui.Text(c, fmt.Sprintf("E%02d", ep.EpisodeNum)).FontSize(11).Font("monospace").FontWeight(600).TextColor(tk.PrimaryText).SingleLine()
 							})
 							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 								epTitle := strings.TrimSpace(ep.Title)
@@ -1319,7 +1339,10 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 						}
 					}
 				})
-			}).FillWidth().MaxHeight(300)
+			}).FillWidth().MaxHeight(max(120, min(300, winH-300)))
 		})
 	})
+	if dismissedByFreshInput(c, m, &st.modalOpen) {
+		a.closeSeriesModal()
+	}
 }

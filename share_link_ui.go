@@ -229,7 +229,7 @@ func (a *app) renderShareLinkModal(c *ui.Context) {
 			})
 		})
 	})
-	if m.Dismissed() || !open {
+	if dismissedByFreshInput(c, m, &open) || !open {
 		a.closeShareLinkModal()
 	}
 }

@@ -1870,3 +1870,52 @@ func TestPlayerSleepTimerStopsDLNACast(t *testing.T) {
 		})
 	}
 }
+
+func TestPlayerOSDsRespectReducedMotionAndAvoidHUD(t *testing.T) {
+	a := newApp()
+	ex := a.playerExtra()
+	builds := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		builds++
+		now := c.Now()
+		a.stepPlayerSessionControls(c, ex, now, true)
+		occupied := playerGestureOSDOverlays{hudWidth: 260, buffering: true}
+		renderPlayerGestureOSD(c, 32, &ex.gestureOSD, now, occupied)
+		a.renderPlayerChannelZapOSD(c, 32, polishTestIdentity, occupied)
+	}, 540, 300)
+	view.SetPreferences(ui.Preferences{ReduceMotion: true})
+	ex.gestureOSD.ShowMute(view.Now(), true, polishTestIdentity)
+	ex.channelZap.digits, ex.channelZap.updatedAt = "99", view.Now()
+	view.Frame()
+	for _, label := range []string{"静音", "99"} {
+		r, ok := view.Find(label)
+		if !ok || r.X+r.W > 540-260 || r.Y < 32+54 {
+			t.Errorf("OSD %q draws over HUD or buffering: %v, found %t", label, r, ok)
+		}
+	}
+	before := builds
+	view.Advance(playerGestureOSDDuration - time.Millisecond)
+	if builds != before {
+		t.Fatalf("reduced-motion overlays requested %d intermediate frames", builds-before)
+	}
+	view.Advance(time.Millisecond)
+	if builds != before+1 || view.HasText("静音") {
+		t.Fatal("gesture OSD did not expire on its scheduled frame")
+	}
+	view.Advance(playerChannelZapCommitDelay - playerGestureOSDDuration)
+	if ex.channelZap.Active() || builds != before+2 {
+		t.Fatal("countdown did not commit on its scheduled frame")
+	}
+}
+
+func TestPlayerVideoAdjustClampsToShortWindow(t *testing.T) {
+	a := newApp()
+	view := ui.NewTester(func(c *ui.Context) {
+		a.renderPlayerVideoAdjustCard(c, 16, 34, polishTestIdentity)
+	}, 360, 280)
+	view.Frame()
+	title, ok := view.Find("画面与色彩调节")
+	if !ok || title.Y < 34 {
+		t.Fatalf("picture controls title is clipped above the title bar: %v, found %t", title, ok)
+	}
+}

@@ -2466,6 +2466,9 @@ func (a *app) openRecentlyPlayedAt(visibleRecent []model.RecentlyPlay, idx int) 
 		if a.playbackIntentGen.Load() != gen || a.player.loadReqID != startLoadReqID {
 			return
 		}
+		if !slices.ContainsFunc(a.recentPlayed, func(rec model.RecentlyPlay) bool { return rec.Key == recs[idx].Key }) {
+			return
+		}
 		for id, fresh := range hydrated {
 			if snap, ok := snaps[id]; ok && snap.cfg != nil {
 				a.installConfigChannels(id, snap.cfg.Rev, fresh)
@@ -2529,6 +2532,7 @@ func (a *app) deleteRecentlyPlayedItem(key string) error {
 		}
 		a.recentPlayed = next
 	}
+	a.noteLaunchIntent()
 	a.setNotice(a.locText("已移除最近播放记录"), false)
 	a.invalidateOtherWindows()
 	return nil
@@ -2616,6 +2620,7 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 				}
 			}
 			a.recentPlayed = nil
+			a.noteLaunchIntent()
 			a.setNotice(a.locText("已清空最近播放记录"), false)
 			a.invalidateOtherWindows()
 		}

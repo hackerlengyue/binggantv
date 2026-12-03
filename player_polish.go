@@ -31,6 +31,7 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
+	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -670,6 +671,17 @@ type playerGestureOSDOverlays struct {
 	buffering bool
 }
 
+func (o playerGestureOSDOverlays) position(c *ui.Context, topOffset float32) (top, left, right float32) {
+	top, left, right = topOffset+10, 14, 14
+	if winW, _ := c.Size(); o.hudWidth > 0 && winW < 2*o.hudWidth+300 {
+		right += o.hudWidth + 8
+	}
+	if o.buffering {
+		top += 54
+	}
+	return top, left, right
+}
+
 // renderPlayerGestureOSD paints the top gesture pill. It is a no-op
 // once the OSD expires. The fades request animation frames and the plateau
 // requests one wakeup at the start of fade-out.
@@ -683,30 +695,30 @@ func renderPlayerGestureOSD(c *ui.Context, topOffset float32, osd *playerGesture
 		return
 	}
 	elapsed := now.Sub(osd.startedAt)
-	fadeOutStart := playerGestureOSDDuration - playerGestureOSDFadeOut
-	switch {
-	case elapsed < playerGestureOSDFadeIn:
-		c.After(min(playerPolishFrameInterval, playerGestureOSDFadeIn-elapsed))
-	case elapsed < fadeOutStart:
-		c.After(fadeOutStart - elapsed)
-	default:
-		c.After(min(playerPolishFrameInterval, playerGestureOSDDuration-elapsed))
+	alpha := float32(1)
+	if c.Preferences().ReduceMotion {
+		c.After(playerGestureOSDDuration - elapsed)
+	} else {
+		fadeOutStart := playerGestureOSDDuration - playerGestureOSDFadeOut
+		switch {
+		case elapsed < playerGestureOSDFadeIn:
+			c.After(min(playerPolishFrameInterval, playerGestureOSDFadeIn-elapsed))
+		case elapsed < fadeOutStart:
+			c.After(fadeOutStart - elapsed)
+		default:
+			c.After(min(playerPolishFrameInterval, playerGestureOSDDuration-elapsed))
+		}
+		alpha = osd.Opacity(now)
+		if alpha <= playerControlsFadeSkipThreshold {
+			return
+		}
 	}
-	alpha := osd.Opacity(now)
-	if alpha <= playerControlsFadeSkipThreshold {
-		return
-	}
-	left, right := float32(14), float32(14)
+	var occupied playerGestureOSDOverlays
 	if len(overlays) > 0 {
-		occupied := overlays[0]
-		if winW, _ := c.Size(); occupied.hudWidth > 0 && winW < 2*occupied.hudWidth+300 {
-			right += occupied.hudWidth + 8
-		}
-		if occupied.buffering {
-			topOffset += 54
-		}
+		occupied = overlays[0]
 	}
-	ui.Box(c).Absolute().Top(topOffset + 10).Left(left).Right(right).Center().
+	top, left, right := occupied.position(c, topOffset)
+	ui.Box(c).Absolute().Top(top).Left(left).Right(right).Center().
 		PassThrough().Opacity(alpha).Children(func() {
 		ui.Box(c.Key("pw-gesture-osd")).MaxWidthPercent(100).MaxWidth(280).Radius(16).Clip().Material(glass.Blur{Radius: 14}).Children(func() {
 			ui.Row(c).Height(30).Radius(15).Padding(0, 12).Gap(8).AlignItems(ui.Center).
@@ -1161,20 +1173,18 @@ func nextPlayerZoomPreset(zoom float64) float64 {
 // digits, the resolved channel preview (or "无对应频道") and a countdown bar.
 // A failed commit lingers for a moment after the buffer was cleared so the
 // viewer sees why nothing switched.
-func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr func(string) string) {
+func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr func(string) string, overlays playerGestureOSDOverlays) {
 	ex := a.playerExtra()
 	now := c.Now()
 	digits := ex.channelZap.digits
 	errorText := ""
 	if digits == "" {
-		if ex.channelZapError == "" || now.After(ex.channelZapErrorUntil) {
+		if ex.channelZapError == "" || !now.Before(ex.channelZapErrorUntil) {
 			ex.channelZapError = ""
 			return
 		}
 		errorText = tr(ex.channelZapError)
-		c.After(min(200*time.Millisecond, ex.channelZapErrorUntil.Sub(now)))
-	} else {
-		c.After(min(playerPolishFrameInterval, ex.channelZap.Remaining(now)))
+		c.After(ex.channelZapErrorUntil.Sub(now))
 	}
 	preview := errorText
 	matched := false
@@ -1190,9 +1200,10 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 	if errorText != "" || (!matched && digits != "") {
 		glassFill = ui.RGBA(42, 16, 22, 0.82)
 	}
-	ui.Box(c).Absolute().Top(topOffset + 10).Left(0).Right(0).Center().PassThrough().
+	top, left, right := overlays.position(c, topOffset)
+	ui.Box(c).Absolute().Top(top).Left(left).Right(right).Center().PassThrough().
 		Children(func() {
-			ui.Box(c.Key("pw-channel-zap")).Radius(16).Clip().Material(glass.Blur{Radius: 16}).Children(func() {
+			ui.Box(c.Key("pw-channel-zap")).MaxWidthPercent(100).Radius(16).Clip().Material(glass.Blur{Radius: 16}).Children(func() {
 				ui.Row(c).Padding(8, 14).Radius(16).Gap(12).AlignItems(ui.Center).
 					Background(glassFill).Border(1, ui.RGBA(255, 255, 255, 0.16)).
 					Role(ui.RoleStatus).Children(func() {
@@ -1202,7 +1213,7 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 					}
 					ui.Text(c, shownDigits).FontSize(22).FontWeight(700).Font("monospace").
 						TextColor(ui.Hex("#FFFFFF")).Shrink(0).SingleLine()
-					ui.Column(c).Gap(4).MaxWidth(200).Children(func() {
+					ui.Column(c).Gap(4).MaxWidth(200).MinWidth(0).Shrink(1).Children(func() {
 						ui.Text(c, preview).FontSize(11.5).FontWeight(500).
 							TextColor(func() ui.Color {
 								if errorText != "" || !matched {
@@ -1211,7 +1222,11 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 								return ui.RGBA(255, 255, 255, 0.78)
 							}()).SingleLine().Shrink(1).MinWidth(0)
 						if digits != "" {
-							renderPlayerPolishMeter(c, 96, 3, ex.channelZap.CountdownRatio(now), aptvBoostAmber)
+							progress := 1.0
+							if !c.Preferences().ReduceMotion {
+								progress = ex.channelZap.CountdownRatio(now)
+							}
+							renderPlayerPolishMeter(c, 96, 3, progress, aptvBoostAmber)
 						}
 					})
 				})
@@ -1223,78 +1238,82 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 // above the bottom-right dock. Zoom, brightness, contrast and saturation are
 // live (they reach the native engine on every drag frame); the rotate/flip
 // toggles mirror the gear menu.
-func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset float32, tr func(string) string) {
+func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset, barH float32, tr func(string) string) {
 	ex := a.playerExtra()
-	ui.Box(c.Key("pw-video-adjust")).Absolute().Bottom(54).Right(dockSideInset).Width(292).
+	winW, winH := c.Size()
+	cardW := min(292, winW-dockSideInset-12)
+	ui.Box(c.Key("pw-video-adjust")).Absolute().Bottom(54).Right(dockSideInset).Width(cardW).
 		KeepFocus().Children(func() {
 		ui.Box(c).Radius(18).Clip().Material(glass.Blur{Radius: 20}).Children(func() {
-			ui.Column(c).Padding(12, 14).Radius(18).Gap(8).
-				Background(ui.RGBA(18, 22, 28, 0.86)).Border(1, ui.RGBA(255, 255, 255, 0.16)).
-				Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Text(c, tr("画面与色彩调节")).FontSize(12.5).FontWeight(600).
-							TextColor(ui.Hex("#FFFFFF")).Grow(1).SingleLine()
-						closeBtn := aptvGlassIcon(c.Key("pw-adjust-close"), lucide.X(), tr("关闭"), "", tr("关闭"), false)
-						if closeBtn.Clicked() {
-							ex.videoAdjustOpen = false
-						}
-					})
-					transform := player.NormalizeVideoTransform(a.player.videoTransform)
-					zoom := transform.Zoom
-					zoomSlider := aptvGlassSlider(c.Key("pw-adjust-zoom"), &zoom, 0.5, 3.0, tr("缩放"), "")
-					if zoomSlider.Changed() {
-						transform.Zoom = zoom
-						a.applyPlayerVideoTransform(transform)
-					}
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Text(c, tr("缩放")).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
-						ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(transform.Zoom*100)))).FontSize(10.5).
-							Font("monospace").TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
-					})
-					color := player.ClampVideoColor(a.player.videoColor)
-					applyColorSlider := func(key, label string, value *int) {
-						v := float64(*value)
-						sl := aptvGlassSlider(c.Key(key), &v, -100, 100, tr(label), "")
-						if sl.Changed() {
-							color = player.ClampVideoColor(a.player.videoColor)
-							*value = max(-100, min(100, int(math.Round(v))))
-							switch key {
-							case "pw-adjust-brightness":
-								color.Brightness = *value
-							case "pw-adjust-contrast":
-								color.Contrast = *value
-							case "pw-adjust-saturation":
-								color.Saturation = *value
+			layout.ScrollArea(c.Key("pw-video-adjust-scroll"), layout.ScrollAreaProps{}, func() {
+				ui.Column(c).Padding(12, 14).Radius(18).Gap(8).
+					Background(ui.RGBA(18, 22, 28, 0.86)).Border(1, ui.RGBA(255, 255, 255, 0.16)).
+					Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+							ui.Text(c, tr("画面与色彩调节")).FontSize(12.5).FontWeight(600).
+								TextColor(ui.Hex("#FFFFFF")).Grow(1).SingleLine()
+							closeBtn := aptvGlassIcon(c.Key("pw-adjust-close"), lucide.X(), tr("关闭"), "", tr("关闭"), false)
+							if closeBtn.Clicked() {
+								ex.videoAdjustOpen = false
 							}
-							a.applyPlayerVideoColor(color)
+						})
+						transform := player.NormalizeVideoTransform(a.player.videoTransform)
+						zoom := transform.Zoom
+						zoomSlider := aptvGlassSlider(c.Key("pw-adjust-zoom"), &zoom, 0.5, 3.0, tr("缩放"), "")
+						if zoomSlider.Changed() {
+							transform.Zoom = zoom
+							a.applyPlayerVideoTransform(transform)
 						}
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							ui.Text(c, tr(label)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
-							ui.Text(c, fmt.Sprintf("%+d", *value)).FontSize(10.5).Font("monospace").
-								TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
+							ui.Text(c, tr("缩放")).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
+							ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(transform.Zoom*100)))).FontSize(10.5).
+								Font("monospace").TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
 						})
-					}
-					applyColorSlider("pw-adjust-brightness", "亮度", &a.player.videoColor.Brightness)
-					applyColorSlider("pw-adjust-contrast", "对比度", &a.player.videoColor.Contrast)
-					applyColorSlider("pw-adjust-saturation", "饱和度", &a.player.videoColor.Saturation)
-					ui.Row(c).FillWidth().Gap(6).Children(func() {
-						if playerCinemaActionPill(c, tr("旋转 90°"), transform.RotateDeg != 0) {
-							transform.RotateDeg = (transform.RotateDeg + 90) % 360
-							a.applyPlayerVideoTransform(transform)
+						color := player.ClampVideoColor(a.player.videoColor)
+						applyColorSlider := func(key, label string, value *int) {
+							v := float64(*value)
+							sl := aptvGlassSlider(c.Key(key), &v, -100, 100, tr(label), "")
+							if sl.Changed() {
+								color = player.ClampVideoColor(a.player.videoColor)
+								*value = max(-100, min(100, int(math.Round(v))))
+								switch key {
+								case "pw-adjust-brightness":
+									color.Brightness = *value
+								case "pw-adjust-contrast":
+									color.Contrast = *value
+								case "pw-adjust-saturation":
+									color.Saturation = *value
+								}
+								a.applyPlayerVideoColor(color)
+							}
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+								ui.Text(c, tr(label)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
+								ui.Text(c, fmt.Sprintf("%+d", *value)).FontSize(10.5).Font("monospace").
+									TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
+							})
 						}
-						if playerCinemaActionPill(c, tr("水平翻转"), transform.FlipH) {
-							transform.FlipH = !transform.FlipH
-							a.applyPlayerVideoTransform(transform)
-						}
-						if playerCinemaActionPill(c, tr("垂直翻转"), transform.FlipV) {
-							transform.FlipV = !transform.FlipV
-							a.applyPlayerVideoTransform(transform)
+						applyColorSlider("pw-adjust-brightness", "亮度", &a.player.videoColor.Brightness)
+						applyColorSlider("pw-adjust-contrast", "对比度", &a.player.videoColor.Contrast)
+						applyColorSlider("pw-adjust-saturation", "饱和度", &a.player.videoColor.Saturation)
+						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+							if playerCinemaActionPill(c.Key("pw-adjust-rotate"), tr("旋转 90°"), transform.RotateDeg != 0).Padding(6, 10).Clicked() {
+								transform.RotateDeg = (transform.RotateDeg + 90) % 360
+								a.applyPlayerVideoTransform(transform)
+							}
+							if playerCinemaActionPill(c.Key("pw-adjust-flip-h"), tr("水平翻转"), transform.FlipH).Padding(6, 10).Clicked() {
+								transform.FlipH = !transform.FlipH
+								a.applyPlayerVideoTransform(transform)
+							}
+							if playerCinemaActionPill(c.Key("pw-adjust-flip-v"), tr("垂直翻转"), transform.FlipV).Padding(6, 10).Clicked() {
+								transform.FlipV = !transform.FlipV
+								a.applyPlayerVideoTransform(transform)
+							}
+						})
+						if playerCinemaActionPill(c.Key("pw-adjust-reset"), tr("重置全部"), false).Clicked() {
+							a.resetPlayerPictureAdjustments()
 						}
 					})
-					if playerCinemaActionPill(c, tr("重置全部"), false) {
-						a.resetPlayerPictureAdjustments()
-					}
-				})
+			}).FillWidth().MaxHeight(max(120, winH-barH-84))
 		})
 	})
 }

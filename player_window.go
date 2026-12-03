@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net/http"
 	"net/netip"
@@ -7840,6 +7841,7 @@ func (a *app) handleCatchupPlaybackEnded() {
 				}), mode, template)
 			}
 			a.player.lookback = next
+			a.resetPlayerRouteControls()
 			a.resetPlaybackFallbackState()
 			a.player.autoNextHops = 0
 			a.player.seekPos = 0
@@ -9977,8 +9979,11 @@ func (a *app) stepPlayerSessionControls(c *ui.Context, ex *playerExtraState, now
 				return true
 			}
 		} else {
-			// Keep the countdown bar and the commit deadline live.
-			c.After(min(playerPolishFrameInterval, ex.channelZap.Remaining(now)))
+			remaining := ex.channelZap.Remaining(now)
+			if !c.Preferences().ReduceMotion {
+				remaining = min(playerPolishFrameInterval, remaining)
+			}
+			c.After(remaining)
 		}
 	}
 	if !a.player.sessionActive || a.player.channel == nil || a.playerSleepProtected() {
@@ -10919,7 +10924,7 @@ func aptvGlassSliderWithMarks(c *ui.Context, value *float64, lo, hi float64, lab
 	return s
 }
 
-func playerCinemaActionPill(c *ui.Context, label string, primary bool) bool {
+func playerCinemaActionPill(c *ui.Context, label string, primary bool) ui.Element {
 	btn := ui.ButtonBase(c).Row().Center().
 		Padding(8, 16).Radius(18).Cursor(ui.CursorPointer).Label(label)
 	if primary {
@@ -10944,7 +10949,7 @@ func playerCinemaActionPill(c *ui.Context, label string, primary bool) bool {
 	btn.Children(func() {
 		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
 	})
-	return btn.Clicked()
+	return btn
 }
 
 func playerCinemaBluePill(c *ui.Context, label string, active, disabled bool) ui.Element {
@@ -11613,6 +11618,15 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 	tr := i18n.Translator(a.settings.language)
 	ex := a.playerExtra()
 	now := c.Now()
+	sleepTimerExpired := a.checkPlayerSleepTimer(now)
+	closeObscuredDockPopovers := func() {
+		if a.player.miniMode || a.player.controlsHidden || a.player.drawerOpen ||
+			a.player.dlnaModalOpen || ex.subAdjustMode || ex.fusionCalOpen {
+			ex.videoAdjustOpen = false
+			a.player.volumePopoverOpen = false
+		}
+	}
+	closeObscuredDockPopovers()
 	// Draw player menus in the window so dismissal (including Escape) has
 	// a build lifecycle, even on platforms with asynchronous native menus.
 	c.SetMenuPresentation(ui.PopoverMenus)
@@ -12513,10 +12527,11 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		if hideChrome {
 			ex.hoverEligible = false
 		}
-		if rem, ok := a.playerSleepTimerRemaining(now); ok && rem > 0 {
-			if !hideChrome || a.player.loadErr != "" || a.player.drawerOpen {
-				c.After(min(rem, time.Second))
-			} else {
+		if !sleepTimerExpired {
+			if rem, ok := a.playerSleepTimerRemaining(now); ok && rem > 0 {
+				if !hideChrome || a.player.loadErr != "" || a.player.drawerOpen {
+					rem = min(rem, time.Second)
+				}
 				c.After(rem)
 			}
 		}
@@ -12554,7 +12569,12 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			// Use the same frame clock for the idle deadline and the fade.
 			fade := float32(1)
 			paintControls := !hideChrome
-			if a.activePlayerAttached() {
+			if c.Preferences().ReduceMotion {
+				ex.controlsFade = playerControlsFadeState{}
+				if hideChrome {
+					fade = 0
+				}
+			} else if a.activePlayerAttached() {
 				var animating bool
 				fade, animating = ex.controlsFade.Opacity(c.Now(), hideChrome)
 				if animating {
@@ -12646,7 +12666,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 							TextColor(ui.RGBA(255, 255, 255, 0.94)).SingleLine()
 						ui.Text(c, formatPlayerErrorSummary(a.player.loadErr, tr)).FontSize(12).
 							TextColor(ui.RGBA(255, 255, 255, 0.48)).MaxWidth(360).MaxLines(2).TextAlign(ui.Center)
-						if playerCinemaActionPill(c.Key("pw-retry"), tr("重新连接"), true) {
+						if playerCinemaActionPill(c.Key("pw-retry"), tr("重新连接"), true).Clicked() {
 							a.reconnectPlayerPlayback()
 						}
 					default:
@@ -12959,9 +12979,8 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			// Subtitle overlay (sits cleanly above the bottom Liquid Glass 3-pill dock).
 			a.renderPlayerSubtitleOverlay(c, pos, paintControls)
 			// Transient wheel-volume / speed / delay pill (Phase 3 gesture OSD).
-			renderPlayerGestureOSD(c, barH+8, &ex.gestureOSD, c.Now(), playerGestureOSDOverlays{
-				hudWidth: hudShownW, buffering: bufferingAtTop,
-			})
+			osdOverlays := playerGestureOSDOverlays{hudWidth: hudShownW, buffering: bufferingAtTop}
+			renderPlayerGestureOSD(c, barH+8, &ex.gestureOSD, now, osdOverlays)
 
 			// Floating horizontal Volume Capsule Popover above bottom-right pill (APTV 26-player-controls.png).
 			// The transparent hover bridge starts exactly at the dock's top edge, and
@@ -13199,7 +13218,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								volIcon = lucide.Volume1()
 							}
 							volBtn := aptvGlassIcon(c.Key("pw-mute"), volIcon, tr("静音"), tr("音量"), tr("音量"), a.player.muted)
-							if !a.player.drawerOpen && pointerInside && volBtn.Hovered() && (pointerMoved || ex.hoverEligible || a.player.volumePopoverOpen) {
+							if !ex.videoAdjustOpen && !a.player.drawerOpen && pointerInside && volBtn.Hovered() && (pointerMoved || ex.hoverEligible || a.player.volumePopoverOpen) {
 								volBtnHovered = true
 								if !a.player.miniMode && !a.player.drawerOpen {
 									a.player.volumePopoverOpen = true
@@ -13209,6 +13228,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								focusPlayer()
 								a.notePlayerInteraction()
 								a.player.muted = !a.player.muted
+								ex.videoAdjustOpen = false
 								if !a.player.miniMode {
 									a.player.volumePopoverOpen = true
 								}
@@ -13792,14 +13812,15 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 
 			// Built after the dock so the bridge (and capsule) own the pointer where they overlap the
 			// dock's top edge: hovering Mute opens the capsule and traveling straight up into it keeps it.
-			if a.player.volumePopoverOpen && paintControls && !a.player.miniMode && !a.player.drawerOpen {
+			closeObscuredDockPopovers()
+			if a.player.volumePopoverOpen && !ex.videoAdjustOpen && paintControls {
 				// Cover the Mute button's top edge while letting clicks reach the dock.
 				volSeam := ui.Box(c.Key("pw-vol-seam")).Absolute().Bottom(46).Right(dockSideInset).Width(rightPillW).Height(10).PassThrough()
 				if _, _, over := volSeam.PointerPosition(); over {
 					volPopHovered = true
 					dockHovered = true
 				}
-				volBridge := ui.Box(c.Key("pw-vol-popover")).Absolute().Bottom(54).Right(dockSideInset).Width(rightPillW).
+				volBridge := ui.Box(c.Key("pw-vol-popover")).Absolute().Bottom(54).Right(dockSideInset).Width(max(rightPillW, 156)).
 					Padding(0, 0, 6, 0).Opacity(fade).KeepFocus()
 				shieldPlayerChrome(volBridge)
 				if volBridge.Hovered() || volBridge.Pressed() {
@@ -13807,7 +13828,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 					dockHovered = true
 				}
 				volBridge.Children(func() {
-					volPopEl := ui.Row(c).FillWidth().Height(34).Radius(17).Padding(0, 12).AlignItems(ui.Center).
+					volPopEl := ui.Row(c).FillWidth().Height(34).Radius(17).Padding(0, 12).Gap(6).AlignItems(ui.Center).
 						Material(glass.Glass{Style: glass.Clear, Tint: aptvGlassTint}).
 						Border(1, aptvCinemaGlassBorder)
 					if volPopEl.Hovered() || volPopEl.Pressed() {
@@ -13824,26 +13845,28 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 						if a.settings.allowVolumeBoost && a.hasNativePlayer() && !a.player.nativeSnap.VolumeBoostSupported {
 							volTip = tr("系统 AVPlayer 播放 HLS 时最高 100％，切换增强引擎支持 200％")
 						}
-						volSl := aptvGlassSliderWithMarks(c.Key("pw-vol"), &a.player.volume, 0, volMax, volTip, volTip, marks)
-						// Dragged, not Pressed: see the seek slider's note; a
-						// clickable focused slider would swallow Space/Enter.
-						_, _, volPressing := volSl.Dragged()
-						if volSl.Hovered() || volPressing {
-							volPopHovered = true
-							dockHovered = true
-						}
-						if volPressing {
-							volDragging = true
-						}
-						if volSl.Changed() {
-							a.player.volume = min(volMax, max(0, a.player.volume))
-							unmuted := a.player.volume > 0 && a.player.muted && !a.mainPlayerMutedBySplit()
-							if unmuted {
-								a.player.muted = false
+						ui.Box(c).Grow(1).MinWidth(0).Children(func() {
+							volSl := aptvGlassSliderWithMarks(c.Key("pw-vol"), &a.player.volume, 0, volMax, volTip, volTip, marks)
+							// Dragged, not Pressed: see the seek slider's note; a
+							// clickable focused slider would swallow Space/Enter.
+							_, _, volPressing := volSl.Dragged()
+							if volSl.Hovered() || volPressing {
+								volPopHovered = true
+								dockHovered = true
 							}
-							a.reportDLNAReceivedAudio(true, unmuted)
-							a.applyPlayerAudio(true, unmuted)
-						}
+							if volPressing {
+								volDragging = true
+							}
+							if volSl.Changed() {
+								a.player.volume = min(volMax, max(0, a.player.volume))
+								unmuted := a.player.volume > 0 && a.player.muted && !a.mainPlayerMutedBySplit()
+								if unmuted {
+									a.player.muted = false
+								}
+								a.reportDLNAReceivedAudio(true, unmuted)
+								a.applyPlayerAudio(true, unmuted)
+							}
+						})
 						shownVol := clampPlaybackVolume(a.player.volume, volMax > 1)
 						ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(shownVol*100)))).
 							FontSize(10.5).FontWeight(600).Font("monospace").
@@ -13859,8 +13882,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 
 			// Compact floating picture/color adjust card, built after the dock so
 			// its sliders stay above the glass pills.
-			if ex.videoAdjustOpen && paintControls && !a.player.miniMode && !a.player.drawerOpen {
-				a.renderPlayerVideoAdjustCard(c, dockSideInset, tr)
+			if ex.videoAdjustOpen && paintControls {
+				a.player.volumePopoverOpen = false
+				a.renderPlayerVideoAdjustCard(c, dockSideInset, barH, tr)
 			}
 			if seekActive {
 				dockHovered = true
@@ -13886,9 +13910,6 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			// Non-blocking floating companion panel inside pw-canvas (below transparent top bar, above bottom controls).
 			// Never render in-window drawers inside the compact mini window.
 			if a.player.drawerOpen && !miniChrome() {
-				// A drawer and the volume capsule never share the screen.
-				a.player.volumePopoverOpen = false
-				ex.videoAdjustOpen = false
 				a.renderPlayerCompanionPanel(c, routes, bar)
 			}
 			// Modal overlays paint last so nothing in the dock or the drawer can
@@ -13901,7 +13922,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.renderFusionCalibrationOverlay(c)
 			// Numeric channel zap paints last: it is transient feedback that must
 			// stay readable over every other surface.
-			a.renderPlayerChannelZapOSD(c, barH, tr)
+			a.renderPlayerChannelZapOSD(c, barH, tr, osdOverlays)
 		})
 	})
 
@@ -16226,6 +16247,14 @@ func (a *app) playerRouteProbeTarget(cfg *model.Config, ch model.Channel) player
 		// A split Fusion route's video input is its primary latency target.
 		streamURL = videoURL
 	}
+	if cmd, _, _, _, _ := a.stalkerParamsForChannel(cfg, ch); cmd != "" {
+		// Catalog URLs can be placeholders. Only the active route has a
+		// playback-resolved URL available for a latency probe.
+		if a.player.lookback != nil || !maps.Equal(ch, a.activeRouteChannel()) {
+			return playerRouteProbe{}
+		}
+		streamURL = strings.TrimSpace(a.player.activeProbeURL)
+	}
 	if streamURL == "" {
 		return playerRouteProbe{}
 	}
@@ -16239,8 +16268,8 @@ func (a *app) startPlayerRoutesSpeedTest(cfg *model.Config, targets []playerRout
 			unqueued++
 			continue
 		}
-		ua, _, headers := a.probeHeadersForChannelURL(cfg, target.channel, target.url)
-		if !a.requestChannelLatency(cfg, target.channel, target.key, target.url, ua, headers, true) {
+		ua, ref, headers := a.probeHeadersForChannelURL(cfg, target.channel, target.url)
+		if !a.requestChannelLatency(cfg, target.channel, target.key, target.url, ua, ref, headers, true) {
 			unqueued++
 		}
 	}

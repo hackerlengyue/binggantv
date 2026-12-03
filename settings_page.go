@@ -2460,7 +2460,8 @@ func (a *app) settingsWindowView(c *ui.Context) {
 					ui.Column(c).FillWidth().Padding(8, 10, 10, 10).Children(func() {
 						if lobeSettingsNavRow(c, "set-nav-"+item.id, item.icon, ui.Hex(item.badgeHex),
 							tr(item.title), "", false, item.danger) {
-							// Real APTV behavior: clicking 恢复所有设置 directly opens confirmation dialog.
+							// Clicking 恢复所有设置 opens the confirmation directly.
+							a.clearShortcutSettingsUIState()
 							a.resetConfirmOpen = true
 						}
 					})
@@ -3510,7 +3511,9 @@ func selectionFromBackupSummary(s store.BackupRestoreSummary) store.BackupSelect
 
 // openBackupExportScope opens the 8-section picker before exporting a backup.
 func (a *app) openBackupExportScope() {
-	a.clearPendingBackupRestore()
+	a.clearSettingsConfirmationAndAboutState()
+	a.closeSettingsSubSheetState(a.settingsSubSheet)
+	a.clearShortcutSettingsUIState()
 	if !a.backupScopeSel.Any() {
 		a.backupScopeSel = store.AllBackupSections()
 	}
@@ -3522,6 +3525,9 @@ func (a *app) openBackupExportScope() {
 // openBackupRestoreScope opens the 8-section picker populated with inspected
 // counts from a selected backup file, pre-selecting only non-empty sections.
 func (a *app) openBackupRestoreScope(path string, mode store.BackupRestoreMode, counts store.BackupRestoreSummary) {
+	a.clearSettingsConfirmationAndAboutState()
+	a.closeSettingsSubSheetState(a.settingsSubSheet)
+	a.clearShortcutSettingsUIState()
 	a.backupScopePendingPath = path
 	a.backupScopePendingMode = mode
 	a.backupScopeCounts = counts
@@ -3586,9 +3592,7 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, sel stor
 	a.clearBatchDeleteConfirm(extra)
 	extra.catDeleteConfirmName = ""
 	a.clearFavoriteGroupModal()
-	// The restored snapshot may have replaced configs/accounts while the Series
-	// picker was open; its captured cfgID/SeriesItem belong to the old snapshot.
-	a.resetSeriesModal()
+	a.resetVODSeriesOnRestore()
 
 	proxy, proxyExists := a.userProxyByID(a.proxyEditID)
 	before, editing := proxyEditorOriginals.Load(a)
@@ -7323,6 +7327,7 @@ func (a *app) renderBackupScopeModal(c *ui.Context) {
 	}
 	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
+	_, winH := c.Size()
 	open := a.backupScopeOpen
 	isRestore := a.backupScopeAction == "restore" && a.backupScopeHasCounts
 	isMergeRestore := isRestore && a.backupScopePendingMode == store.BackupRestoreMerge
@@ -7367,7 +7372,7 @@ func (a *app) renderBackupScopeModal(c *ui.Context) {
 							lobeSettingsSwitchRowDisabled(c, it.key, tr(it.label), desc, it.val, i > 0, disabled)
 						}
 					})
-				}).FillWidth().MaxHeight(340)
+				}).FillWidth().MaxHeight(max(140, min(340, winH-240)))
 			})
 			anySelected := a.backupScopeSel.Any()
 			if !anySelected {
@@ -8161,7 +8166,7 @@ func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
 						ui.Text(c, tr(act.Label)).FontSize(13.5).FontWeight(500).TextColor(tk.Text).SingleLine()
 						if overridden {
 							ui.Box(c).Padding(1, 6).Radius(4).Background(tk.PrimaryBg).Children(func() {
-								ui.Text(c, tr("已自定义")).FontSize(10.5).FontWeight(500).TextColor(tk.Primary).SingleLine()
+								ui.Text(c, tr("已自定义")).FontSize(10.5).FontWeight(500).TextColor(tk.PrimaryText).SingleLine()
 							})
 						}
 					})
@@ -8171,38 +8176,44 @@ func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
 							rec := ui.Box(c.Key("shortcut-rec-"+actionID)).
 								Padding(5, 10).MinWidth(120).Radius(6).
 								Background(tk.PrimaryBg).Border(1.5, tk.Primary).
-								Focusable().Bind(&a.shortcutCaptureHandle).Focus().InputMethod(false).
-								HandleInput(func(ev ui.InputEvent) bool {
-									switch ev.Kind {
-									case ui.InputKeyDown:
-										if ev.Repeat {
-											return true
-										}
-										if ev.Key == ui.KeyUnknown {
-											// Bare modifier key held while composing chord.
-											return true
-										}
-										if isUnsupportedShortcutCaptureModsForOS(shortcutRuntimeOS(), ev.Mods) {
-											a.rejectUnsupportedShortcutCapture()
-											return true
-										}
-										mods := normalizeShortcutModifiers(ev.Mods)
-										if ev.Key == ui.KeyEscape && mods == 0 {
-											a.clearShortcutSettingsUIState()
-											return true
-										}
-										a.applyCapturedShortcut(actionID, ShortcutBinding{Mods: mods, Key: ev.Key})
+								Role(ui.RoleTextField).Label(tr("请按下快捷键…")).
+								Focusable().Bind(&a.shortcutCaptureHandle).InputMethod(false)
+							if !a.settingsConfirmationOpen() {
+								rec.Focus()
+							}
+							rec.HandleInput(func(ev ui.InputEvent) bool {
+								if a.settingsConfirmationOpen() {
+									return false
+								}
+								switch ev.Kind {
+								case ui.InputKeyDown:
+									if ev.Repeat {
 										return true
-									case ui.InputText:
-										return true
-									default:
-										return false
 									}
-								}).
+									if ev.Key == ui.KeyUnknown {
+										// Bare modifier key held while composing chord.
+										return true
+									}
+									if isUnsupportedShortcutCaptureModsForOS(shortcutRuntimeOS(), ev.Mods) {
+										a.rejectUnsupportedShortcutCapture()
+										return true
+									}
+									mods := normalizeShortcutModifiers(ev.Mods)
+									if ev.Key == ui.KeyEscape && mods == 0 {
+										a.clearShortcutSettingsUIState()
+										return true
+									}
+									a.applyCapturedShortcut(actionID, ShortcutBinding{Mods: mods, Key: ev.Key})
+									return true
+								case ui.InputText:
+									return true
+								default:
+									return false
+								}
+							}).
 								Children(func() {
-									ui.Text(c, tr("请按下快捷键…")).FontSize(12).FontWeight(600).TextColor(tk.Primary).SingleLine()
+									ui.Text(c, tr("请按下快捷键…")).FontSize(12).FontWeight(600).TextColor(tk.PrimaryText).SingleLine()
 								})
-							_ = rec
 						} else {
 							badgeLabel := binding.DisplayString()
 							if badgeLabel == "" {

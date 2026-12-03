@@ -193,7 +193,8 @@ func (a *app) channelProbeCacheKeyForURL(cfg *model.Config, ch model.Channel, st
 	}
 	isRTSP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(streamURL)), "rtsp://")
 	rtspTCP := isRTSP && a.settings.rtspOverTCP
-	if proxySig == "" && ref == "" && len(hdrs) == 0 && ua == a.resolveUA("") && !rtspTCP {
+	targetChanged := streamURL != ch.URL()
+	if !targetChanged && proxySig == "" && ref == "" && len(hdrs) == 0 && ua == a.resolveUA("") && !rtspTCP {
 		return base
 	}
 	h := sha256.New()
@@ -205,6 +206,10 @@ func (a *app) channelProbeCacheKeyForURL(cfg *model.Config, ch model.Channel, st
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(ref))
 	_, _ = h.Write([]byte{0})
+	if targetChanged {
+		_, _ = h.Write([]byte(streamURL))
+		_, _ = h.Write([]byte{0})
+	}
 	if rtspTCP {
 		_, _ = h.Write([]byte("rtsp-tcp"))
 	}
@@ -3116,7 +3121,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	needThumb := (allowPreview && (a.settings.showPreview || forcePreview) || capabilityMask&homeFilterHD != 0) &&
 		(cfg == nil || !cfg.NoPreview)
 	needRefresh := false
-	manualRefresh := allowPreview && needThumb && a.hasManualPreviewKey(cfg, key)
+	manualRefresh := needThumb && a.hasManualPreviewKey(cfg, key)
 	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
 	if manualRefresh && !forcePreview {
 		// Bypass the old cached frame. Keep the intent through a rejected or
@@ -3226,14 +3231,20 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 		}
 	}
 	if needLatency {
-		a.requestChannelLatency(cfg, ch, key, ch.URL(), ua, hdrs, forceLatency)
+		a.requestChannelLatency(cfg, ch, key, ch.URL(), ua, ref, hdrs, forceLatency)
 	}
 }
 
-func (a *app) requestChannelLatency(cfg *model.Config, ch model.Channel, key, streamURL, ua string, headers map[string]string, force bool) bool {
+func (a *app) requestChannelLatency(cfg *model.Config, ch model.Channel, key, streamURL, ua, referer string, headers map[string]string, force bool) bool {
 	client, err := a.httpClientForChannel(cfg, ch)
 	if err != nil {
 		return false
+	}
+	if referer != "" {
+		probeHeaders := make(map[string]string, len(headers)+1)
+		maps.Copy(probeHeaders, headers)
+		probeHeaders["Referer"] = referer
+		headers = probeHeaders
 	}
 	onDone := func(_ preview.LatencyEntry) {
 		a.dispatchTo(winScopeMain|winScopePlayer, func() {})
@@ -4034,38 +4045,13 @@ func (a *app) persistFavoriteOrder(reorder func([]model.Favorite) []model.Favori
 // pinFavoriteToTop moves a favorite to index 0 while preserving the relative order of all
 // other favorites and persists seq to SQLite.
 func (a *app) pinFavoriteToTop(key string) {
-	if a.storeRestorePending.Load() {
-		a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
-		return
-	}
-	idx := slices.IndexFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })
-	if idx <= 0 {
-		return
-	}
-	next := moveIndicesBefore(a.favorites, []int{idx}, 0)
-	keys := make([]string, len(next))
-	for i := range next {
-		keys[i] = next[i].Key
-	}
-	const errorPrefix = "保存收藏排序失败："
-	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
-	if err != nil {
-		a.noticeChannelStoreWriteRefusal(err)
-		return
-	}
-	defer finish()
-	if a.store != nil {
-		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return
+	a.persistFavoriteOrder(func(current []model.Favorite) []model.Favorite {
+		idx := slices.IndexFunc(current, func(f model.Favorite) bool { return f.Key == key })
+		if idx <= 0 {
+			return current
 		}
-	}
-	for i := range next {
-		next[i].Seq = i
-	}
-	a.favorites = next
-	a.favoritesRev++
-	a.invalidateOtherWindows()
+		return moveIndicesBefore(current, []int{idx}, 0)
+	})
 }
 
 // moveIndicesBefore returns list with the items at positions from moved together, keeping
@@ -6473,6 +6459,44 @@ func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
 		a.setNotice(a.locText(errorPrefix)+msg, true)
 		return store.ErrFavoriteGroupTooLong
 	}
+	useSnap := a.favGroupModalHasSnap && a.favGroupModalKey == favKey
+	snap := a.favGroupModalSnap
+	update := func(st *store.Store) (model.Favorite, error) {
+		if useSnap {
+			return st.UpdateFavoriteGroupChecked(favKey, snap, newGroup)
+		}
+		return st.UpdateFavoriteGroup(favKey, newGroup)
+	}
+	if a.store != nil && a.hasDispatcher() {
+		if a.storeRestorePending.Load() {
+			a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+			return errStoreRestorePending
+		}
+		a.runSerializedStoreMutation(func(st *store.Store) func() {
+			_, err := update(st)
+			var favs []model.Favorite
+			var reloadErr error
+			reload := err == nil || errors.Is(err, store.ErrFavoriteConflict) || errors.Is(err, store.ErrFavoriteNotFound)
+			if reload {
+				favs, reloadErr = st.ListFavorites()
+			}
+			return func() {
+				if reload && reloadErr == nil {
+					a.favorites = favs
+					a.favoritesRev++
+					a.rebuildFavoriteIndex()
+					a.invalidateOtherWindows()
+				}
+				if err := errors.Join(err, reloadErr); err != nil {
+					a.setNotice(a.locText(errorPrefix)+channelStoreErrorText(a.settings.language, err), true)
+					return
+				}
+				a.setNotice(a.locText("已更新收藏分组"), false)
+			}
+		})
+		return nil
+	}
+
 	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
 	if err != nil {
 		a.noticeChannelStoreWriteRefusal(err)
@@ -6480,15 +6504,10 @@ func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
 	}
 	defer finish()
 
-	useSnap := a.favGroupModalHasSnap && a.favGroupModalKey == favKey
 	var persisted model.Favorite
 	hasPersisted := false
 	if a.store != nil {
-		if useSnap {
-			persisted, err = a.store.UpdateFavoriteGroupChecked(favKey, a.favGroupModalSnap, newGroup)
-		} else {
-			persisted, err = a.store.UpdateFavoriteGroup(favKey, newGroup)
-		}
+		persisted, err = update(a.store)
 		if err != nil {
 			if errors.Is(err, store.ErrFavoriteConflict) || errors.Is(err, store.ErrFavoriteNotFound) {
 				_ = a.reloadFavoritesFromStore()

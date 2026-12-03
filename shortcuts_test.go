@@ -856,3 +856,25 @@ func TestShortcutReboundToggleHUDExcludedFromWakeAndArabicBiDi(t *testing.T) {
 		t.Fatalf("expected Arabic RTL shortcut badge wrapped in LTR BiDi isolate %q, texts=%v", wantBadge, ttSettings.Texts())
 	}
 }
+
+func TestSettingsResetDismissesShortcutRecorder(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settingsCategoryID = "shortcuts"
+	a.startShortcutRecording("player.toggle_mute")
+	view := ui.NewTester(a.settingsWindowView, 1000, 960)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleTextField, "请按下快捷键…"); !ok {
+		t.Fatal("shortcut recorder has no accessible field label")
+	}
+	if err := view.Click("恢复所有设置"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.resetConfirmOpen || a.shortcutRecordingID != "" {
+		t.Fatal("settings reset left the shortcut recorder active")
+	}
+	view.Key(0, ui.KeyEscape)
+	if a.resetConfirmOpen {
+		t.Fatal("Escape did not dismiss the confirmation")
+	}
+}

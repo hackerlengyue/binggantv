@@ -63,7 +63,7 @@ const (
 	splitNarrowToolbarWidth    = 860
 	// splitLayoutMenuWidth is the width below which the five-option layout switcher collapses
 	// into a compact dropdown so the audio readout, presets, mute and clear controls fit.
-	splitLayoutMenuWidth = 960
+	splitLayoutMenuWidth = 1040
 )
 
 // FocusBind tokens for split toolbar controls so clicking or activating them clears focus
@@ -972,7 +972,8 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 	padL = max(max(padL, bar.Left)+8, 14)
 	padR = max(max(padR, bar.Right)+8, 14)
 	winW, _ := c.Size()
-	narrow := winW < splitNarrowToolbarWidth
+	availW := winW - padL - padR
+	narrow := availW < splitNarrowToolbarWidth
 	gap := float32(10)
 	if narrow {
 		gap = 6
@@ -995,7 +996,7 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 		// splitLayoutMenuWidth they collapse into one dropdown so the audio
 		// readout, presets, mute and clear controls never clip (BUG-066 class).
 		currentLayout := splitLayoutModeIndex(s.layoutMode)
-		if winW < splitLayoutMenuWidth {
+		if availW < splitLayoutMenuWidth {
 			layoutBtn := ui.ButtonBase(c.Key("sp-layout-menu")).Row().Height(24).Padding(0, 8).
 				Radius(999).Gap(5).AlignItems(ui.Center).Shrink(0).KeepFocus().
 				Label(tr("分屏布局")).Tooltip(tr("分屏布局") + " (L)")
@@ -1068,7 +1069,7 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 		if splitLayoutSlotCount(s.layoutMode) >= 6 {
 			// Subtle non-blocking badge: the high-density layout automatically
 			// trades enhancement filters and decoder memory for stability.
-			ui.Box(c.Key("sp-lowmem")).Size(24, 24).Radius(6).Center().
+			ui.Box(c.Key("sp-lowmem")).Size(24, 24).Radius(6).Center().Shrink(0).
 				Background(ui.RGBA(96, 165, 250, 0.12)).Label(tr("低内存解码模式已启用")).
 				Tooltip(tr("低内存解码模式已启用")).Children(func() {
 				ui.Icon(c, lucide.MemoryStick()).FontSize(13).TextColor(splitGlassActiveInk)
@@ -1076,7 +1077,7 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 		}
 		if n := splitRelaySessionCount(s); n >= 4 {
 			warning := i18n.Tf(a.settings.language, "增强转发会话：%d（CPU 占用可能较高）", n)
-			ui.Box(c.Key("sp-relay-warn")).Size(24, 24).Radius(6).Center().
+			ui.Box(c.Key("sp-relay-warn")).Size(24, 24).Radius(6).Center().Shrink(0).
 				Background(ui.RGBA(245, 158, 11, 0.14)).Label(warning).Tooltip(warning).
 				Children(func() {
 					ui.Icon(c, lucide.TriangleAlert()).FontSize(13).TextColor(splitMuteActiveIcon)
@@ -1092,14 +1093,10 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 			Radius(999).Gap(5).AlignItems(ui.Center).KeepFocus().
 			FocusBind(&s.toolbarFocus, splitFocusReadout).
 			Label(readoutText).Tooltip(tr("发声") + " (1–9)").Disabled(populated == 0)
-		// Narrow windows hold a long locale's toolbar together by giving the readout the only
+		// Keep long translations inside the toolbar by giving the readout the only
 		// flexible width in the row: it keeps its words and its Label, and gives up letters and
 		// then the whole word under pressure instead of pushing 清空全部 past the edge (BUG-066).
-		if narrow {
-			readoutBtn.MinWidth(0).Shrink(1)
-		} else {
-			readoutBtn.Shrink(0)
-		}
+		readoutBtn.MinWidth(0).Shrink(1)
 		if populated > 0 {
 			readoutBtn.Cursor(ui.CursorPointer)
 		}

@@ -1901,6 +1901,10 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 	m.mu.Unlock()
 	m.trackWindowVisibility(win)
 
+	win.OnBlur(func() {
+		m.app.clearShortcutSettingsUIState()
+		win.Invalidate()
+	})
 	win.OnClosed(func() {
 		m.mu.Lock()
 		closedSettings := m.settingsWin == win

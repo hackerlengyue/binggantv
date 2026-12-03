@@ -3154,3 +3154,27 @@ func TestBackupPickerIgnoresCompletionAfterSettingsClose(t *testing.T) {
 		t.Fatal("stale Settings picker completion changed the UI")
 	}
 }
+
+func TestBackupScopeClearsCompetingSettingsModals(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		a := newApp()
+		a.settingsSubSheet = "translator"
+		a.resetConfirmOpen = true
+		a.backupReplaceConfirmOpen = true
+		a.updateLogModalOpen = true
+		a.faqModalOpen = true
+		a.startShortcutRecording("player.toggle_mute")
+		if restore {
+			a.openBackupRestoreScope("selected.json", store.BackupRestoreReplace, store.BackupRestoreSummary{Configs: 1})
+			if a.backupScopePendingPath != "selected.json" || !a.backupScopeSel.Configs {
+				t.Fatal("restore scope lost the selected backup")
+			}
+		} else {
+			a.openBackupExportScope()
+		}
+		if !a.backupScopeOpen || a.settingsConfirmationOpen() || a.settingsSubSheet != "" ||
+			a.updateLogModalOpen || a.faqModalOpen || a.shortcutRecordingID != "" {
+			t.Fatalf("backup scope stacked on competing Settings UI (restore=%t)", restore)
+		}
+	}
+}

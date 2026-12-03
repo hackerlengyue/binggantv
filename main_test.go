@@ -3770,3 +3770,18 @@ func TestFavoritesPreviewRefreshRejectsObsoleteGroupAndTab(t *testing.T) {
 		})
 	}
 }
+
+func TestHDProbeConsumesManualPreviewRefresh(t *testing.T) {
+	ch := model.Channel{model.KeyURL: "preview-fixture://manual-hd"}
+	a, cfg := newPreviewRefreshTestApp(t, ch)
+	key := a.channelProbeCacheKey(cfg, ch)
+	a.armManualPreviewKeys(a.beginManualPreviewRefresh(cfg), []string{key})
+	completions := make(chan func(), 2)
+	a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
+
+	a.requestChannelProbeKeyed(cfg, ch, key, false, false, false, false, homeFilterHD)
+	takeUICompletion(t, completions)()
+	if a.hasManualPreviewKey(cfg, key) {
+		t.Fatal("the HD capture left a duplicate manual refresh pending")
+	}
+}

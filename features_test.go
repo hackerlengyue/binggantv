@@ -991,13 +991,12 @@ func TestRecentlyPlayedAsyncResolutionUsesSingleIndexAndGuardsIntent(t *testing.
 	a.disableVideoOpen = true
 	dispatchCh := make(chan func(), 16)
 	a.dispatchFn = func(fn func()) { dispatchCh <- fn }
+	a.recentPlayed = recs
 
 	a.openRecentlyPlayedAt(recs, 0)
 	// Simulate store epoch change before worker completion publishes -> must NOT open stale player.
 	a.storeEpoch.Add(1)
-	drainDispatchUntil(t, dispatchCh, 2*time.Second, func() bool {
-		return len(dispatchCh) == 0
-	})
+	takeUICompletion(t, dispatchCh)()
 	if a.player.sessionActive {
 		t.Fatal("stale recent launch opened player after storeEpoch changed")
 	}
@@ -1479,7 +1478,8 @@ func TestRecentlyPlayedLaunchYieldsToLaterExternalLaunch(t *testing.T) {
 	a.dispatchFn = func(fn func()) { jobs <- fn }
 	old := model.Channel{model.KeyName: "Earlier", model.KeyURL: "https://example.com/earlier.m3u8"}
 	later := model.Channel{model.KeyName: "Later", model.KeyURL: "https://example.com/later.m3u8", model.KeySourceDirectProxy: "1"}
-	a.openRecentlyPlayedAt([]model.RecentlyPlay{{Channel: old}}, 0)
+	a.recentPlayed = []model.RecentlyPlay{{Key: old.Key(), Channel: old}}
+	a.openRecentlyPlayedAt(a.recentPlayed, 0)
 	publish := takeUICompletion(t, jobs)
 	reqID := a.player.loadReqID
 	var target string
@@ -2801,5 +2801,60 @@ func TestDeleteRecentlyPlayedItemBackfillsFromStore(t *testing.T) {
 		t.Fatalf("unexpected backfilled order: got [%s, %s, %s], want [%s, %s, %s]",
 			a.recentPlayed[0].Key, a.recentPlayed[1].Key, a.recentPlayed[2].Key,
 			allRows[0].Key, allRows[2].Key, allRows[3].Key)
+	}
+}
+
+func TestDeletingRecentEntryRetiresQueuedPlayback(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	ch := model.Channel{model.KeyURL: "https://example.test/recent.m3u8"}
+	a.recentPlayed = []model.RecentlyPlay{{Key: ch.Key(), Channel: ch}}
+	jobs := make(chan func(), 8)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	a.openRecentlyPlayedAt(a.recentPlayed, 0)
+	publish := takeUICompletion(t, jobs)
+
+	if err := a.deleteRecentlyPlayedItem(ch.Key()); err != nil {
+		t.Fatal(err)
+	}
+	publish()
+	if a.player.sessionActive || len(a.recentPlayed) != 0 {
+		t.Fatal("queued playback reopened a deleted history entry")
+	}
+}
+
+func TestFavoritePinAndGroupEditFollowQueuedToggle(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	pinned := model.Channel{model.KeyName: "Pin", model.KeyURL: "https://example.test/pinned"}
+	added := model.Channel{model.KeyName: "Add", model.KeyURL: "https://example.test/added"}
+	if err := a.toggleFavoriteFromConfig(nil, pinned); err != nil {
+		t.Fatal(err)
+	}
+	key := a.favorites[0].Key
+	jobs := make(chan func(), 8)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+
+	if err := a.toggleFavoriteFromConfig(nil, added); err != nil {
+		t.Fatal(err)
+	}
+	toggleComplete := takeUICompletion(t, jobs)
+	// The queued toggle put Add first in SQLite, while the UI still has Pin first.
+	a.pinFavoriteToTop(key)
+	// Edit from the latest committed row after the reorder.
+	if err := a.updateFavoriteGroup(key, "Updated"); err != nil {
+		t.Fatal(err)
+	}
+	toggleComplete()
+	takeUICompletion(t, jobs)()
+	takeUICompletion(t, jobs)()
+	favs, err := st.ListFavorites()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range [][]model.Favorite{favs, a.favorites} {
+		if len(got) != 2 || got[0].Key != key || got[0].Channel.Group() != "Updated" || got[1].Channel.URL() != added.URL() {
+			t.Fatalf("favorite order and group after queued writes: %+v", got)
+		}
 	}
 }

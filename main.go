@@ -9642,8 +9642,13 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 					if scopeIsCurrent {
 						scopeBtn.Border(1, tk.Border)
 					}
+					narrow := a.isNarrowContentBar(c)
 					scopeBtn.Children(func() {
-						ui.Text(c, scopeLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().Shrink(0)
+						if narrow {
+							ui.Icon(c, lucide.Filter()).FontSize(14).TextColor(tk.TextHeading).Shrink(0)
+						} else {
+							ui.Text(c, scopeLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().Shrink(0)
+						}
 						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
 					})
 					scopeBtn.Menu(func(m *ui.Menu) {
@@ -10387,7 +10392,9 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 				clear(a.configsEditSelected)
 			}
 		}).Label(tr("编辑配置操作")).Shrink(1)
-		a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
+		if !a.isNarrowContentBar(c) {
+			a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
+		}
 		return
 	}
 

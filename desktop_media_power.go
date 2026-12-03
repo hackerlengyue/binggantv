@@ -799,7 +799,9 @@ func (s *desktopMediaPowerState) wake(a *app) {
 		return
 	}
 	s.suspended = false
-	a.checkPlayerSleepTimer(s.now())
+	if !a.checkPlayerSleepTimer(s.now()) && a.playerSleepTimerActive() {
+		a.armPlayerSleepTimer(a.playerExtra().sleepTimerDeadline)
+	}
 	a.syncDesktopDisplayAwake()
 	if a.splitHasPowerPausedSlots() {
 		resume := &desktopSplitResume{}

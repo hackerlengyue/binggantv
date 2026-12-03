@@ -1146,3 +1146,84 @@ func TestVODAndStoreErrorsUseLocaleAtRender(t *testing.T) {
 		t.Fatalf("cached catalog error did not retranslate: %v", tt.Texts())
 	}
 }
+
+func TestVODSeriesRestoreDropsCachesAndRejectsQueuedFetches(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer srv.Close()
+	a := newApp()
+	defer a.shutdown()
+	jobs := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	cfg := &model.Config{
+		ID: "same-config", Type: model.ConfigTypeXtream, RemoteURL: srv.URL,
+		Username: "u", Password: "p",
+	}
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	item := source.SeriesItem{SeriesID: "1", Name: "Before restore"}
+	a.ensureVODLoaded(cfg, false)
+	a.ensureSeriesLoaded(cfg, false)
+	a.openSeriesModal(cfg, item)
+	st := a.vodSeries()
+	st.activeTab = homeModeSeries
+	st.vodSelectedID = "movie"
+	st.seriesSelected = item.SeriesID
+	queued := []func(){takeUICompletion(t, jobs), takeUICompletion(t, jobs), takeUICompletion(t, jobs)}
+	cancelled := false
+	st.registerCancel("old-request", func() { cancelled = true })
+
+	a.storeEpoch.Add(1)
+	a.setConfigs([]*model.Config{{ID: cfg.ID, Type: model.ConfigTypeRemote}})
+	a.reconcileRestoredModalState(store.BackupRestoreMerge, store.AllBackupSections(), cfg.ID)
+	if !cancelled || st.modalOpen || st.activeTab != homeModeLive ||
+		st.vodSelectedID != "" || st.seriesSelected != "" ||
+		len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
+		t.Fatalf("old source state survived restore: %+v, cancelled=%v", st, cancelled)
+	}
+
+	// A source with the same ID can start new requests at generation 1.
+	vod := a.vodCacheEntryFor(cfg)
+	series := a.seriesCacheEntryFor(cfg)
+	info := a.seriesInfoCacheEntryFor(cfg, item.SeriesID)
+	vod.gen, series.gen, info.gen = 1, 1, 1
+	vod.loading, series.loading, info.loading = true, true, true
+	for _, complete := range queued {
+		complete()
+	}
+	if !vod.loading || !series.loading || !info.loading {
+		t.Fatal("a pre-restore callback overwrote a new catalog request")
+	}
+}
+
+func TestSeriesPickerAndShareLinkRequireFreshEscape(t *testing.T) {
+	a := newApp()
+	cfg := &model.Config{ID: "series", Type: model.ConfigTypeXtream}
+	a.setConfigs([]*model.Config{cfg})
+	st := a.vodSeries()
+	st.modalOpen = true
+	st.modalCfgID = cfg.ID
+	st.modalSeries = source.SeriesItem{SeriesID: "1", Name: "Series"}
+	seriesView := ui.NewTester(a.renderSeriesPickerModal, 600, 440)
+	seriesView.KeyRepeat(0, ui.KeyEscape)
+	if !st.modalOpen {
+		t.Fatal("held Escape dismissed the series picker")
+	}
+	seriesView.Key(0, ui.KeyEscape)
+	if st.modalOpen || st.modalCfgID != "" {
+		t.Fatal("fresh Escape did not clear the series picker")
+	}
+
+	a.shareLinkOpen = true
+	a.shareLinkURL = "aptv://test"
+	shareView := ui.NewTester(a.renderShareLinkModal, 600, 440)
+	shareView.KeyRepeat(0, ui.KeyEscape)
+	if !a.shareLinkOpen || a.shareLinkURL == "" {
+		t.Fatal("held Escape dismissed the share link")
+	}
+	shareView.Key(0, ui.KeyEscape)
+	if a.shareLinkOpen || a.shareLinkURL != "" {
+		t.Fatal("fresh Escape did not clear the share link")
+	}
+}

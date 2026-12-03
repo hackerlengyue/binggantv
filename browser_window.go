@@ -6937,8 +6937,9 @@ func browserPopover(c *ui.Context, key string, anchor ui.Element, open *bool, tk
 	}
 	ui.Overlay(c, func() {
 		panel := ui.Box(c.Key(key)).Role(ui.RolePopup).
-			AttachTo(anchor, ui.AnchorBottomStart, ui.AnchorTopStart).
+			AttachTo(anchor, ui.AnchorBottomEnd, ui.AnchorTopEnd).
 			Background(tk.BgContainer).Border(1, tk.Border).Radius(tk.BorderRadius)
+		tk.Elevate(panel, theme.BoxShadowSecondary)
 		_ = panel.Pressed() // Give the popup surface its own pointer target.
 		panel.Children(content)
 		if panel.PressedOutside() {
