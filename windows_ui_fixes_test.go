@@ -76,6 +76,18 @@ func TestWindowsUIMenuAccelerators(t *testing.T) {
 	}
 }
 
+func wave20LaneBBrowser(t *testing.T) (*app, *browserWindowState, *browserTab) {
+	t.Helper()
+	a := &app{settings: defaultUISettings()}
+	a.settings.language = "en"
+	st := a.browserState()
+	tab := a.browserEnsureTab(st)
+	tab.url = "https://example.test/watch"
+	tab.addressInput = tab.url
+	t.Cleanup(a.closeBrowserRuntime)
+	return a, st, tab
+}
+
 func TestWindowsUIBrowserKeyboardFocus(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

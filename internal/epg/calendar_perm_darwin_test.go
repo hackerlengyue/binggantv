@@ -6,9 +6,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func wave5SetTempDir(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Setenv("TMP", dir)
+		t.Setenv("TEMP", dir)
+		return
+	}
+	t.Setenv("TMPDIR", dir)
+}
 
 func TestWave5CalendarDarwinACLTextIsPrivate(t *testing.T) {
 	const ownerUID uint32 = 501

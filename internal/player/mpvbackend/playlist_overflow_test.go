@@ -4,9 +4,85 @@ package mpvbackend
 
 import (
 	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
+
+	"binggantv/internal/player"
 )
+
+type fakeMPVEventQueue struct {
+	mu     sync.Mutex
+	events []*mpvEvent
+	wakeID uintptr
+}
+
+func (q *fakeMPVEventQueue) setWakeupCallback(_, _, id uintptr) {
+	q.mu.Lock()
+	q.wakeID = id
+	q.mu.Unlock()
+}
+
+func (q *fakeMPVEventQueue) push(event *mpvEvent, wake bool) {
+	q.mu.Lock()
+	q.events = append(q.events, event)
+	id := q.wakeID
+	q.mu.Unlock()
+	if wake && id != 0 {
+		dispatchMPVWakeup(id)
+	}
+}
+
+func (q *fakeMPVEventQueue) waitEvent(uintptr, float64) unsafe.Pointer {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.events) == 0 {
+		return nil
+	}
+	event := q.events[0]
+	q.events = q.events[1:]
+	return unsafe.Pointer(event)
+}
+
+func wave6TestLib(q *fakeMPVEventQueue, props map[string][]byte) *mpvLib {
+	return &mpvLib{
+		create:            func() uintptr { return 1 },
+		initialize:        func(uintptr) int32 { return 0 },
+		terminateDestroy:  func(uintptr) {},
+		setOptionString:   func(uintptr, *byte, *byte) int32 { return 0 },
+		setPropertyString: func(uintptr, *byte, *byte) int32 { return 0 },
+		getPropertyString: func(_ uintptr, name *byte) unsafe.Pointer {
+			if value := props[goStringFromC(unsafe.Pointer(name))]; len(value) != 0 {
+				return unsafe.Pointer(&value[0])
+			}
+			return nil
+		},
+		free:              func(unsafe.Pointer) {},
+		command:           func(uintptr, **byte) int32 { return 0 },
+		setWakeupCallback: q.setWakeupCallback,
+		waitEvent:         q.waitEvent,
+		renderContextCreate: func(ctx *uintptr, _ uintptr, _ unsafe.Pointer) int32 {
+			*ctx = 1
+			return 0
+		},
+		renderSetUpdateCallback: func(uintptr, uintptr, uintptr) {},
+		renderContextFree:       func(uintptr) {},
+	}
+}
+
+func wave6Open(t *testing.T, b *Backend) {
+	t.Helper()
+	if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/stream", TimeoutSec: 60}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wave3LaneIBackend(props map[string][]byte, entryID int64) (*Backend, *fakeMPVEventQueue) {
+	q := &fakeMPVEventQueue{}
+	b := &Backend{handle: 1, lib: wave6TestLib(q, props)}
+	b.loadFileWithEntryID = func(uintptr, string) (int64, int32) { return entryID, 0 }
+	return b, q
+}
 
 func TestPlaylistQueueOverflowRecoversFinalKeepOpenEOF(t *testing.T) {
 	for _, native := range []bool{false, true} {

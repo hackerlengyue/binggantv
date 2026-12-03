@@ -154,6 +154,19 @@ func TestQuickPlayRoutingEditClearsCompletedPlaylist(t *testing.T) {
 	}
 }
 
+func round70TestApp(t *testing.T, surf player.BackendSnapshot) (*app, *fakeNativePlayerSurface, uint64) {
+	t.Helper()
+	a := &app{settings: uiSettings{language: "简体中文"}}
+	fake := newFakeNativePlayerSurface("round70-fake")
+	a.player.nativeSurf = fake
+	a.player.nativeActive = true
+	a.player.nativeSnap = surf
+	a.player.loadReqID = 7
+	a.player.sessionActive = true
+	t.Cleanup(a.clearPlayerExtra)
+	return a, fake, a.player.loadReqID
+}
+
 func TestNativeAudioMenuUsesUILanguage(t *testing.T) {
 	a, _, _ := round70TestApp(t, player.BackendSnapshot{State: "playing", AudioTracks: []player.BackendTrack{
 		{Language: "eng", Name: "eng", Codec: "aac"}, {}, {Language: "fra", Name: "Director commentary"},

@@ -15,6 +15,14 @@ import (
 
 const previewProxyFixtureIP = "203.0.113.42"
 
+func unexpectedLatencyProbeDial(t *testing.T) func(context.Context, string, string) (net.Conn, error) {
+	t.Helper()
+	return func(_ context.Context, network, addr string) (net.Conn, error) {
+		t.Fatalf("unexpected direct dial(%q, %q)", network, addr)
+		return nil, nil
+	}
+}
+
 func probeWithFixtureDNS(t *testing.T, client *http.Client, rawURL string) LatencyEntry {
 	t.Helper()
 	lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {

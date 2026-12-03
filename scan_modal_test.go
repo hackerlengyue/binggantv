@@ -11,6 +11,12 @@ import (
 	"binggantv/internal/model"
 )
 
+func laneCDispatchQueue(a *app) <-chan func() {
+	jobs := make(chan func(), 16)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	return jobs
+}
+
 func TestLaneCScanPreservesUserAgentTemplate(t *testing.T) {
 	const expr = "Scan/RANDOM(16)"
 	for _, origin := range []string{"modal", "global setting", "global header"} {

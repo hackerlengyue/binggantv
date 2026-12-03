@@ -1889,6 +1889,30 @@ struct PlaybackCorrectnessTests {
         #expect(videoTime >= 2.8)
     }
 
+    private func makeWave34HLSFixture(in directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixture("muxed.ts"), to: directory.appendingPathComponent("muxed.ts"))
+        let playlist = """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:1
+        #EXTINF:1,
+        muxed.ts
+        #EXT-X-ENDLIST
+        """
+        for name in ["low", "high"] {
+            try playlist.write(to: directory.appendingPathComponent("\(name).m3u8"), atomically: true, encoding: .utf8)
+        }
+        let master = directory.appendingPathComponent("master.m3u8")
+        try """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=100000
+        low.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=250000
+        high.m3u8
+        """.write(to: master, atomically: true, encoding: .utf8)
+        return master
+    }
+
     @Test func manualAudioSurvivesABRVideoSwitch() async throws {
         let options = AdaptationOptions()
         options.hardwareDecode = false

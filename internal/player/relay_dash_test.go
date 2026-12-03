@@ -22,6 +22,15 @@ import (
 	"binggantv/internal/source"
 )
 
+func ffmpegArg(t *testing.T, args []string, flag string) string {
+	t.Helper()
+	if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+		return args[i+1]
+	}
+	t.Fatalf("missing %s in %v", flag, args)
+	return ""
+}
+
 func TestFFmpegProbesDynamicDASHInputs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the FFmpeg fixture uses a POSIX shell")
