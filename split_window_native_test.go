@@ -300,7 +300,6 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	a.player.rateIdx = 4 // rateValues[4] = 1.5
 	a.player.audioOffsetM = 260
 	a.player.qualityEnhance = true
-	a.player.frameInterp = true
 
 	ch := splitNativeTestChannel("原生分屏一台", 1)
 	ch[model.KeyHTTPUserAgent] = "KankanNative/9.9"
@@ -382,7 +381,7 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if req.PreferredDPI != "low" || req.TimeoutSec != 3 || !req.ForceAVSync {
 		t.Fatalf("quality, timeout, or A/V sync settings were not forwarded: %+v", req)
 	}
-	if !req.QualityEnhance || !req.FrameInterp {
+	if !req.QualityEnhance || req.FrameInterp {
 		t.Fatalf("video filters not forwarded: %+v", req)
 	}
 	if got := splitNativeFakeVolume(fake); got != 0.35 {
@@ -1421,5 +1420,45 @@ func TestSplitRelayHealthPollParksPausedAndHeldTiles(t *testing.T) {
 	running = false
 	if a.reapSplitSlotRuntimeFailures(s, now.Add(3*time.Second), true) {
 		t.Fatal("once relay process has exited cleanly, held tile must stop polling")
+	}
+}
+
+func TestSplitAuto2SystemRetryAcceptsTrustedLocalRoute(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.settings.defaultPlayer = "自动 2"
+	a.settings.useSystemHTTPProxy = true
+	ch := model.Channel{model.KeyURL: "file:///tmp/local.mp4"}
+	if runtime.GOOS == "windows" {
+		ch[model.KeyURL] = "file:///C:/local.mp4"
+	}
+	slot := &a.splitState().slots[0]
+	*slot = splitSlot{channel: &ch}
+	if a.splitSlotEngineRetryable(slot, "ffmpeg-hls") {
+		t.Fatal("untrusted local route must stay blocked")
+	}
+	slot.trustedLocalFile = true
+	fake := newFakeNativePlayerSurface("split")
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) { return fake, nil })
+	if !a.trySplitSlotEngineFallback(0, "ffmpeg-hls") || slot.nativeSurf != fake || !slot.triedAltEngine {
+		t.Fatalf("trusted local route did not attach on the System retry: %q", slot.errMsg)
+	}
+}
+
+func TestSplitVideoEnhancementsFollowRouteOptions(t *testing.T) {
+	a := splitNativeTestApp(t)
+	a.player.qualityEnhance = true
+	a.player.frameInterp = true
+	ch := splitNativeTestChannel("Enhanced", 52)
+	opts, err := a.splitSlotStreamOptions(nil, ch, ch.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opts.QualityEnhance || !opts.FrameInterp || a.splitSlotNativeEligible(&splitSlot{}, ch, opts, false) {
+		t.Fatalf("split options should request both filters and route interpolation through FFmpeg: %+v", opts)
+	}
+	opts.FrameInterp = false
+	cfg := a.splitNativeOpenConfig(a.splitState(), 0, newFakeNativePlayerSurface("split"), ch.URL(), opts)
+	if !cfg.QualityEnhance || cfg.FrameInterp {
+		t.Fatalf("native request diverged from the tested route options: %+v", cfg)
 	}
 }

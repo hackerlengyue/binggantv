@@ -10098,6 +10098,8 @@ func (c *desktopLaunchCoordinator) onOpenURL(rawURL string) {
 	var intentGen uint64
 	if desktopPlayLinkTarget(rawURL) {
 		intentGen = c.app.nextLaunchIntent()
+	} else {
+		c.app.launchIntentHandled.Store(true)
 	}
 	c.runOrQueue(func() {
 		if intentGen != 0 && c.app.playbackIntentGen.Load() != intentGen {

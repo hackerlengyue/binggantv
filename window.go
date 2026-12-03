@@ -1914,7 +1914,8 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	win := mygo.NewWindow(mygo.WindowOptions{
+	var win *mygo.Window
+	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                380,
 		Height:               580,
@@ -1925,7 +1926,13 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 		TitleBarHeight:       platformTitleBarHeight(),
 		TrafficLightPosition: platformTrafficLightPosition(),
 		BackgroundColor:      "#000000",
-		Content:              ui.View(m.app.localizedWindowView(m.app.playerInfoWindowView)),
+		Content: ui.View(m.app.localizedWindowView(func(c *ui.Context) {
+			m.app.playerInfoWindowView(c, func() {
+				if win != nil {
+					win.Close()
+				}
+			})
+		})),
 	})
 	// Field + listeners first: a native call here would settleShow the window
 	// and fire OnShow/first frame while m.playerInfoWin is still nil.
@@ -1956,7 +1963,8 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	win := mygo.NewWindow(mygo.WindowOptions{
+	var win *mygo.Window
+	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                380,
 		Height:               640,
@@ -1967,7 +1975,13 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 		TitleBarHeight:       platformTitleBarHeight(),
 		TrafficLightPosition: platformTrafficLightPosition(),
 		BackgroundColor:      "#000000",
-		Content:              ui.View(m.app.localizedWindowView(m.app.playerEPGWindowView)),
+		Content: ui.View(m.app.localizedWindowView(func(c *ui.Context) {
+			m.app.playerEPGWindowView(c, func() {
+				if win != nil {
+					win.Close()
+				}
+			})
+		})),
 	})
 	// Field + listeners first: a native call here would settleShow the window
 	// and fire OnShow/first frame while m.playerEPGWin is still nil.
@@ -1998,7 +2012,8 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	win := mygo.NewWindow(mygo.WindowOptions{
+	var win *mygo.Window
+	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                420,
 		Height:               540,
@@ -2009,7 +2024,13 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 		TitleBarHeight:       platformTitleBarHeight(),
 		TrafficLightPosition: platformTrafficLightPosition(),
 		BackgroundColor:      "#000000",
-		Content:              ui.View(m.app.localizedWindowView(m.app.playerCastWindowView)),
+		Content: ui.View(m.app.localizedWindowView(func(c *ui.Context) {
+			m.app.playerCastWindowView(c, func() {
+				if win != nil {
+					win.Close()
+				}
+			})
+		})),
 	})
 	// Field + listeners first: a native call here would settleShow the window
 	// and fire OnShow/first frame while m.playerCastWin is still nil.

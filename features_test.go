@@ -1488,3 +1488,41 @@ func TestRecentlyPlayedLaunchYieldsToLaterExternalLaunch(t *testing.T) {
 		t.Fatal("older Recently Played result launched after the external player")
 	}
 }
+
+func TestDLNABrowserHandoffRequiresRelayAndKeepsProxyClient(t *testing.T) {
+	a := newTestAppWithStore(t)
+	ch := model.Channel{model.KeyURL: "http://example.test/video"}
+	a.player.channel = ch
+	a.player.playlist = []model.Channel{ch}
+	a.dispatchFn = func(fn func()) { fn() }
+	a.settings.useSystemHTTPProxy = false
+	a.setBrowserHandoffCookies(ch, newBrowserPlaybackCookieJar([]mygo.Cookie{
+		{Name: "session", Value: "value", Domain: "example.test", Path: "/"},
+	}))
+	a.castToDLNADeviceAsync(dlna.Device{})
+	if a.player.dlnaCastReqID != 0 || a.player.dlnaStatus.Error == "" {
+		t.Fatal("direct cast should require enhanced relay without consulting the renderer")
+	}
+
+	a.player.playlist[0][model.KeyHTTPProxy] = "127.0.0.1:8080"
+	a.player.dlnaEnhanced = true
+	next, err := a.resolveDLNANextPreload(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !next.requiresRelay || next.proxyURL == "" || next.relayOptions.ProxyURL != "" || !clientHasBrowserHandoffCookies(next.relayOptions.HTTPClient) {
+		t.Fatalf("cast did not preserve the proxied cookie transport: %+v", next.relayOptions)
+	}
+}
+
+func TestDLNAActiveLiveSeekWindowSurvivesFailedReplacement(t *testing.T) {
+	a := &app{}
+	a.dlnaCastSeek.pending = map[uint64]dlnaCastSeekMeta{1: {}}
+	a.commitDLNACastPendingSeekMetadata(1, 10)
+	a.player.dlnaCastReqID = 2
+	a.dlnaCastSeek.pending[2] = dlnaCastSeekMeta{finite: true, duration: time.Hour}
+	a.discardDLNACastPendingSeekMetadata(2)
+	if seek, dur := a.activeDLNACastSeekWindow(true, time.Hour); seek || dur != 0 {
+		t.Fatalf("active live cast inherited local VOD seek window, seek=%v duration=%v", seek, dur)
+	}
+}

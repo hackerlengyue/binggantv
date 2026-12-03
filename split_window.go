@@ -2273,8 +2273,8 @@ func (a *app) splitNativeOpenConfig(s *splitWindowState, idx int, surf nativePla
 		DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
 		RTSPOverTCP:           a.settings.rtspOverTCP,
 		HomePodMode:           a.settings.homePodMode,
-		QualityEnhance:        a.player.qualityEnhance,
-		FrameInterp:           a.player.frameInterp,
+		QualityEnhance:        opts.QualityEnhance,
+		FrameInterp:           opts.FrameInterp,
 		AspectMode:            splitAspectIndex(a.settings.defaultAspect),
 		AutoPlay:              true,
 		Volume:                a.splitNativeVolume(),
@@ -2844,6 +2844,8 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 		AudioDelayMs:          audioDelay,
 		HardwareDecode:        a.settings.hardwareDecode,
 		AutoDeinterlace:       a.settings.autoDeinterlace,
+		QualityEnhance:        a.player.qualityEnhance,
+		FrameInterp:           a.player.frameInterp,
 		DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
 		RTSPRedirect:          a.settings.rtspRedirect,
 		RTSPOverTCP:           a.settings.rtspOverTCP,
@@ -2963,9 +2965,16 @@ func (a *app) splitSlotSystemWouldRepeatFFmpeg(slot *splitSlot) bool {
 	if slot == nil || slot.channel == nil {
 		return true
 	}
-	opts, err := a.splitSlotStreamOptions(a.findConfigByID(slot.configID), slot.routeChannel(), rawURL)
+	ch := slot.routeChannel()
+	opts, err := a.splitSlotStreamOptionsForRoute(a.findConfigByID(slot.configID), ch, rawURL, slot)
 	if err != nil {
 		return true
+	}
+	// A local route always uses FFmpeg if it reaches the relay. A System
+	// retry can still open it directly on an eligible native surface.
+	if opts.AllowLocalFile {
+		needsProxy, _ := a.splitSlotNativeProxyPlan(runtime.GOOS, "", "", rawURL, opts)
+		return !a.splitSlotNativeEligible(slot, ch, opts, needsProxy)
 	}
 	opts.ForceTransmux = false
 	opts.TranscodeVideo = false

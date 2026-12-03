@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,7 +145,7 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 
 	for _, tc := range []struct {
 		title string
-		view  func(*ui.Context)
+		view  func(*ui.Context, func())
 	}{
 		{"频道信息", a.playerInfoWindowView},
 		{"节目单", a.playerEPGWindowView},
@@ -150,7 +154,10 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			const width = 380
 			bar := ui.TitleBar{Height: 48, Left: 78, Right: 96, Bottom: 32}
-			view := ui.NewTester(tc.view, width, 540)
+			closed := 0
+			view := ui.NewTester(func(c *ui.Context) {
+				tc.view(c, func() { closed++ })
+			}, width, 540)
 			view.SetTitleBar(bar)
 			bounds, ok := view.Find(tc.title + " · CCTV-1 综合")
 			if !ok || bounds.X < bar.Left || bounds.X+bounds.W > width-bar.Right ||
@@ -159,6 +166,11 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 			}
 			if _, duplicate := view.Find(tc.title); duplicate {
 				t.Fatalf("duplicate body title %q", tc.title)
+			}
+			view.Key(0, ui.KeyEscape)
+			view.KeyRepeat(0, ui.KeyEscape)
+			if closed != 1 {
+				t.Fatalf("Escape closed the companion %d times, want 1", closed)
 			}
 		})
 	}
@@ -188,7 +200,7 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 	const width = 380
 	view := ui.NewTester(func(c *ui.Context) {
 		applyAPTVTheme(c, true, "深色")
-		a.playerEPGWindowView(c)
+		a.playerEPGWindowView(c, nil)
 	}, width, 640)
 	view.Frame()
 	view.Frame()
@@ -244,5 +256,157 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 		if _, ok2 := view.Find("查看节目单来源详情"); !ok2 && len(view.Texts()) == 0 {
 			t.Fatalf("diagnostics view failed to render after toggle; texts=%q", view.Texts())
 		}
+	}
+}
+
+func TestPlayerEPGSourceClassification(t *testing.T) {
+	for _, tc := range []struct {
+		path, kind string
+		diyp       bool
+	}{
+		{"/guide.XML.XZ/?token=1", "", false},
+		{"/xmltv.php?token=1", "", false},
+		{"/notxmltv.php", "", true},
+		{"/guide.xml.xz", "diyp", true},
+		{"/guide", "xmltv", false},
+	} {
+		t.Run(tc.path+tc.kind, func(t *testing.T) {
+			spec := epg.SourceSpec{URL: "https://example.test" + tc.path, Kind: tc.kind}
+			if got := playerEPGSpecIsDIYP(spec); got != tc.diyp {
+				t.Fatalf("DIYP=%v, want %v", got, tc.diyp)
+			}
+		})
+	}
+}
+
+func TestOpenEndedEPGCatchupFollowsLive(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.disableVideoOpen = true
+	ch := model.Channel{model.KeyURL: "https://example.test/channel/index.m3u8", model.KeyCatchup: "flussonic"}
+	a.player.channel = ch
+	prog := epg.Programme{Start: time.Now().Add(-time.Minute)}
+	if !a.startCatchupPlaybackWithEffectiveStop(prog, time.Time{}) {
+		t.Fatal("channel should support Flussonic catchup")
+	}
+	session := a.player.lookback
+	if !session.FollowsLiveTimeline || !session.ProgramEnd.IsZero() || !strings.Contains(session.CatchupURL, "timeshift_abs-") {
+		t.Fatalf("open-ended programme got a closed archive: %+v", session)
+	}
+	closed := lookBackProgram(prog, prog.Start.Add(30*time.Second))
+	if u, ok := closed.CatchupURL(ch, "", "", false); !ok || strings.Contains(u, "timeshift_abs-") {
+		t.Fatalf("inferred closed programme should produce a finite archive, got %q", u)
+	}
+}
+
+func TestOpenEndedEPGCatchupUsesNowForConcreteEndURL(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.disableVideoOpen = true
+	start := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	prog := epg.Programme{Title: "Open Live Show", Start: start}
+
+	t.Run("utcend template", func(t *testing.T) {
+		ch := model.Channel{
+			model.KeyURL:           "https://example.test/live/ch.m3u8",
+			model.KeyCatchup:       "append",
+			model.KeyCatchupSource: "?start={utc:timestamp}&end={utcend:timestamp}",
+		}
+		a.player.channel = ch
+		before := time.Now().UTC().Truncate(time.Second)
+		if !a.startCatchupPlaybackWithEffectiveStop(prog, time.Time{}) {
+			t.Fatal("channel should support append catchup")
+		}
+		copyURL, ok := lookBackProgram(prog, time.Time{}).CatchupURL(ch, "", "", false)
+		after := time.Now().UTC().Add(time.Second)
+		if !ok {
+			t.Fatal("copy-link CatchupURL failed")
+		}
+		session := a.player.lookback
+		if !session.FollowsLiveTimeline || !session.ProgramEnd.IsZero() {
+			t.Fatalf("expected open-ended live-following session, got %+v", session)
+		}
+		for label, raw := range map[string]string{"playback": session.CatchupURL, "copy": copyURL} {
+			parsed, err := url.Parse(raw)
+			if err != nil {
+				t.Fatalf("%s URL parse: %v", label, err)
+			}
+			endUnix, err := strconv.ParseInt(parsed.Query().Get("end"), 10, 64)
+			if err != nil {
+				t.Fatalf("%s URL missing integer end: %q", label, raw)
+			}
+			if endUnix < before.Unix() || endUnix > after.Unix() {
+				t.Fatalf("%s URL end=%d outside [%d, %d] (got %q)", label, endUnix, before.Unix(), after.Unix(), raw)
+			}
+		}
+	})
+
+	t.Run("default PLTV playseek", func(t *testing.T) {
+		ch := model.Channel{model.KeyURL: "https://example.test/PLTV/888/224/1/index.m3u8"}
+		a.player.channel = ch
+		before := time.Now().UTC().Truncate(time.Second)
+		if !a.startCatchupPlaybackWithEffectiveStop(prog, time.Time{}) {
+			t.Fatal("channel should support default PLTV catchup")
+		}
+		copyURL, ok := lookBackProgram(prog, time.Time{}).CatchupURL(ch, "", "", false)
+		after := time.Now().UTC().Add(time.Second)
+		if !ok {
+			t.Fatal("copy-link CatchupURL failed")
+		}
+		session := a.player.lookback
+		if !session.FollowsLiveTimeline || !session.ProgramEnd.IsZero() {
+			t.Fatalf("expected open-ended live-following session, got %+v", session)
+		}
+		for label, raw := range map[string]string{"playback": session.CatchupURL, "copy": copyURL} {
+			parsed, err := url.Parse(raw)
+			if err != nil {
+				t.Fatalf("%s URL parse: %v", label, err)
+			}
+			_, endPart, hasDash := strings.Cut(parsed.Query().Get("playseek"), "-")
+			if !hasDash {
+				t.Fatalf("%s URL missing playseek range: %q", label, raw)
+			}
+			endTime, err := time.ParseInLocation("20060102150405", endPart, start.Location())
+			if err != nil {
+				t.Fatalf("%s URL invalid playseek end %q: %v", label, endPart, err)
+			}
+			if endTime.Before(before) || endTime.After(after) {
+				t.Fatalf("%s URL playseek end=%v outside [%v, %v] (got %q)", label, endTime, before, after, raw)
+			}
+		}
+	})
+}
+
+func TestReturnToLiveButtonAdvancesPlaybackIntent(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.disableVideoOpen = true
+	ch := model.Channel{
+		model.KeyName: "CCTV-1",
+		model.KeyURL:  "https://example.test/PLTV/888/224/1/index.m3u8",
+	}
+	ch.EnsureKey()
+	a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+	now := time.Now()
+	a.startCatchupPlayback(epg.Programme{Title: "News", Start: now.Add(-15 * time.Minute), Stop: now.Add(15 * time.Minute)})
+	if a.player.lookback == nil {
+		t.Fatal("expected catchup session before clicking 返回直播")
+	}
+
+	beforeGen := a.playbackIntentGen.Load()
+	staleCtx, staleCancel := context.WithCancel(context.Background())
+	a.setLaunchFileCancel(beforeGen, staleCancel)
+	t.Cleanup(staleCancel)
+
+	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	if !pt.HasText("返回直播") {
+		t.Fatalf("expected 返回直播 button in catchup mode, texts=%q", pt.Texts())
+	}
+	if err := pt.Click("返回直播"); err != nil {
+		t.Fatalf("click 返回直播: %v", err)
+	}
+	if a.player.lookback != nil {
+		t.Fatal("expected lookback session cleared after clicking 返回直播")
+	}
+	if a.playbackIntentGen.Load() <= beforeGen || staleCtx.Err() == nil {
+		t.Fatalf("clicking 返回直播 did not advance playback intent: before=%d after=%d staleErr=%v",
+			beforeGen, a.playbackIntentGen.Load(), staleCtx.Err())
 	}
 }
