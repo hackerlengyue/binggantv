@@ -269,7 +269,11 @@ func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSo
 	hasEnd := !end.IsZero() && end.After(start)
 	ended := hasEnd && !end.After(now)
 	if !hasEnd {
-		end = start.Add(time.Hour)
+		if now.After(start) {
+			end = now
+		} else {
+			end = start.Add(time.Hour)
+		}
 	}
 	end = end.In(start.Location())
 	durationSec := max(60, int64(end.Sub(start).Seconds()))

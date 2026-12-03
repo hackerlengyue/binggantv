@@ -1856,6 +1856,9 @@ func (a *app) cancelDLNACommands() {
 
 // closePlayerSession tears down active media player, relay, probe, EPG, subtitle, and DLNA scan handles.
 func (a *app) closePlayerSession() {
+	// Explicit player close invalidates pending async playback intents (such as
+	// an in-flight Quick Play probe) so they cannot reopen a closed player.
+	a.noteLaunchIntent()
 	a.setReceivedTransportState("STOPPED")
 	a.clearBrowserHandoffCookies()
 	a.player.sessionActive = false
@@ -3911,7 +3914,15 @@ func (a *app) deferNativePlayerProxyLookup(ctx context.Context, reqID uint64, ta
 		}
 		proxy, err := lookup(target)
 		a.dispatchTo(winScopePlayer, func() {
-			if ctx.Err() == context.Canceled || a.player.loadReqID != reqID || a.isShuttingDown() || a.playerWakeReconnectPending() {
+			if ctx.Err() == context.Canceled || a.player.loadReqID != reqID || a.isShuttingDown() {
+				return
+			}
+			if a.playerWakeReconnectPending() {
+				a.player.loading = false
+				if cancel := a.player.loadCancel; cancel != nil {
+					a.player.loadCancel = nil
+					cancel()
+				}
 				return
 			}
 			finish(err != nil || proxy != "")
@@ -12455,6 +12466,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 							if a.player.lookback != nil {
 								if playerCinemaBluePill(c.Key("pw-back-live"), tr("返回直播"), true, false).Clicked() {
 									focusPlayer()
+									a.noteLaunchIntent()
 									a.exitCatchupToLive()
 								}
 							}

@@ -965,7 +965,11 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 		a.quickPlayError = failurePrefix + scrubModalErrorCredentials(clientErr.Error())
 		return
 	}
-	intentGen := a.nextLaunchIntent()
+	// Snapshot the current playback intent instead of claiming one up front:
+	// an extensionless URL that classifies as a playlist or fails probing must
+	// not cancel an in-flight local-file open. A confirmed single stream claims
+	// the new intent through playQuickRecord -> openPlayerChannelWithProvenance.
+	intentGen := a.playbackIntentGen.Load()
 	sniffer := a.playlistSnifferForChannelRequest(probeCh, raw, client)
 	ctx, cancel := context.WithCancel(a.baseContext())
 	registerQuickProbe(a, probeSeq, cancel)

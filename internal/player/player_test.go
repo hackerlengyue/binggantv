@@ -348,3 +348,42 @@ func TestFlussonicArchivePreservesProviderQuery(t *testing.T) {
 		t.Fatalf("archive query changed provider fields or failed to replace the window: %s", got)
 	}
 }
+
+func TestOpenEndedCatchupURLUsesCurrentTimeForConcreteEnd(t *testing.T) {
+	start := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC)
+	now := start.Add(12 * time.Minute)
+	var openEnd time.Time
+
+	chTpl := model.Channel{
+		model.KeyURL:           "http://tv.example/live/ch.m3u8",
+		model.KeyCatchup:       "append",
+		model.KeyCatchupSource: "?start={utc:timestamp}&end={utcend:timestamp}&dur=${duration}",
+	}
+	gotTpl, ok := buildCatchupURLAt(chTpl, "", "", start, openEnd, now, false)
+	wantTpl := "http://tv.example/live/ch.m3u8?start=" + strconv.FormatInt(start.Unix(), 10) +
+		"&end=" + strconv.FormatInt(now.Unix(), 10) + "&dur=720"
+	if !ok || gotTpl != wantTpl {
+		t.Fatalf("open-ended template URL = %q, %v; want %q", gotTpl, ok, wantTpl)
+	}
+
+	chPLTV := model.Channel{
+		model.KeyURL: "http://tv.example/PLTV/888/224/1/index.m3u8",
+	}
+	gotPLTV, ok := buildCatchupURLAt(chPLTV, "", "", start, openEnd, now, false)
+	const wantPLTV = "http://tv.example/PLTV/888/224/1/index.m3u8?playseek=20260510140000-20260510141200"
+	if !ok || gotPLTV != wantPLTV {
+		t.Fatalf("open-ended PLTV URL = %q, %v; want %q", gotPLTV, ok, wantPLTV)
+	}
+
+	chFluss := model.Channel{
+		model.KeyURL:     "http://cdn.example/ch3/index.m3u8",
+		model.KeyCatchup: "flussonic",
+	}
+	gotFluss, ok := buildCatchupURLAt(chFluss, "", "", start, openEnd, now, false)
+	if !ok || !strings.Contains(gotFluss, "/ch3/timeshift_abs-1778421600.m3u8") {
+		t.Fatalf("open-ended Flussonic URL = %q, %v; want open timeshift_abs", gotFluss, ok)
+	}
+	if IsFiniteCatchup(chFluss, "", "", start, openEnd, now, true) {
+		t.Fatal("open-ended Flussonic catchup must not be classified as finite")
+	}
+}

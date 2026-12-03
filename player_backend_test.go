@@ -662,3 +662,55 @@ func TestNativePlayerDarwinProxyLookupChecksCurrentLoad(t *testing.T) {
 		})
 	}
 }
+
+func TestNativePlayerDarwinProxyLookupClearsLoadingOnWakeReconnect(t *testing.T) {
+	a, _ := newDesktopMediaPowerTestApp(t)
+	a.player.loadReqID = 1
+	a.player.loading = true
+	queued := make(chan func(), 1)
+	a.dispatchFn = func(fn func()) { queued <- fn }
+	resolving := make(chan string, 1)
+	release := make(chan struct{})
+	completed := false
+	ctx, cancel := context.WithCancel(context.Background())
+	a.player.loadCancel = cancel
+	defer cancel()
+
+	const target = "http://example.test/live"
+	a.deferNativePlayerProxyLookup(ctx, 1, target, func(raw string) (string, error) {
+		resolving <- raw
+		<-release
+		return "", nil
+	}, func(bool) {
+		completed = true
+	})
+	select {
+	case raw := <-resolving:
+		if raw != target {
+			t.Fatalf("lookup got target %q, want %q", raw, target)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy lookup did not start")
+	}
+	// Park this load under a pending wake-reconnect while the PAC lookup is in flight.
+	a.desktopMediaPower().resume = &desktopPlaybackResume{loadReqID: 1}
+	close(release)
+	select {
+	case finish := <-queued:
+		finish()
+	case <-time.After(3 * time.Second):
+		t.Fatal("proxy lookup did not publish a continuation")
+	}
+	if completed {
+		t.Fatal("wake-parked proxy lookup should not invoke finish")
+	}
+	if a.player.loading {
+		t.Fatal("wake-parked proxy lookup left a.player.loading = true")
+	}
+	if a.player.loadCancel != nil {
+		t.Fatal("wake-parked proxy lookup left a.player.loadCancel non-nil")
+	}
+	if ctx.Err() != context.Canceled {
+		t.Fatalf("wake-parked proxy lookup did not cancel load context: err=%v", ctx.Err())
+	}
+}

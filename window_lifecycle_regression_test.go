@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -388,5 +389,165 @@ func TestEnhancedEngineRetryReclaimsSplitAudio(t *testing.T) {
 	a.retryWithEnhancedEngine()
 	if a.player.muted || !splitNativeFakeMuted(tile) {
 		t.Fatal("enhanced retry did not reclaim main player audio")
+	}
+}
+
+func TestQuickPlaySniffDoesNotCancelPendingLocalFileUntilPlayable(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		contentType  string
+		body         string
+		wantPlayable bool
+	}{
+		{
+			name:        "playlist",
+			status:      http.StatusOK,
+			contentType: "audio/x-mpegurl",
+			body:        "#EXTM3U\n#EXTINF:-1,CCTV-1\nhttps://example.test/cctv1.m3u8\n",
+		},
+		{
+			name:        "rejected",
+			status:      http.StatusNotFound,
+			contentType: "text/html",
+			body:        "<html>not media</html>",
+		},
+		{
+			name:         "single stream",
+			status:       http.StatusOK,
+			contentType:  "application/vnd.apple.mpegurl",
+			body:         "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment.ts\n",
+			wantPlayable: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.disableVideoOpen = true
+			a.settings.useSystemHTTPProxy = false
+
+			localGen := a.nextLaunchIntent()
+			localCtx, localCancel := context.WithCancel(context.Background())
+			a.setLaunchFileCancel(localGen, localCancel)
+			t.Cleanup(localCancel)
+
+			probeStarted := make(chan struct{}, 1)
+			releaseProbe := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case probeStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseProbe:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			queued := make(chan func(), 16)
+			a.dispatchFn = func(fn func()) { queued <- fn }
+			a.quickPlayURL = srv.URL + "/watch"
+			a.sniffQuickPlayURLAsync(a.quickPlayURL)
+
+			select {
+			case <-probeStarted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Quick Play did not start the link probe")
+			}
+			if localCtx.Err() != nil || a.playbackIntentGen.Load() != localGen {
+				t.Fatalf("Quick Play cancelled pending local file before classification: err=%v gen=%d want=%d",
+					localCtx.Err(), a.playbackIntentGen.Load(), localGen)
+			}
+
+			close(releaseProbe)
+			drainDispatchUntil(t, queued, 3*time.Second, func() bool {
+				return !a.quickLinkProbeSnapshot().checking
+			})
+
+			if tc.wantPlayable {
+				if localCtx.Err() == nil || a.playbackIntentGen.Load() <= localGen {
+					t.Fatalf("confirmed single stream did not claim playback intent: localErr=%v gen=%d prev=%d",
+						localCtx.Err(), a.playbackIntentGen.Load(), localGen)
+				}
+				if a.player.channel == nil || a.player.channel.URL() != a.quickPlayURL {
+					t.Fatalf("confirmed single stream did not start playback: channel=%+v", a.player.channel)
+				}
+			} else {
+				if localCtx.Err() != nil || a.playbackIntentGen.Load() != localGen {
+					t.Fatalf("non-playable Quick Play outcome cancelled pending local file: localErr=%v gen=%d want=%d",
+						localCtx.Err(), a.playbackIntentGen.Load(), localGen)
+				}
+				if a.player.channel != nil {
+					t.Fatalf("non-playable Quick Play outcome opened player: channel=%+v", a.player.channel)
+				}
+				if tc.name == "playlist" && a.quickLinkProbeSnapshot().kind != source.SniffOutcomePlaylist {
+					t.Fatalf("expected playlist probe outcome, got %+v err=%q", a.quickLinkProbeSnapshot(), a.quickPlayError)
+				}
+				if tc.name == "rejected" && a.quickPlayError == "" {
+					t.Fatalf("expected rejected probe error, got probe=%+v", a.quickLinkProbeSnapshot())
+				}
+			}
+		})
+	}
+}
+
+func TestQuickPlaySniffDoesNotReopenClosedPlayer(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.disableVideoOpen = true
+	a.settings.useSystemHTTPProxy = false
+
+	existing := model.Channel{model.KeyName: "Existing", model.KeyURL: "https://example.test/existing.m3u8"}
+	existing.EnsureKey()
+	a.openChannelInPlayerFromConfig("", existing, []model.Channel{existing}, 0)
+	if !a.player.sessionActive {
+		t.Fatal("expected active player session before close")
+	}
+
+	probeStarted := make(chan struct{}, 1)
+	releaseProbe := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case probeStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseProbe:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment.ts\n")
+	}))
+	defer srv.Close()
+
+	queued := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { queued <- fn }
+	a.quickPlayURL = srv.URL + "/watch"
+	a.sniffQuickPlayURLAsync(a.quickPlayURL)
+
+	select {
+	case <-probeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Quick Play did not start the link probe")
+	}
+
+	genBeforeClose := a.playbackIntentGen.Load()
+	a.closePlayerSession()
+	if a.playbackIntentGen.Load() <= genBeforeClose {
+		t.Fatalf("closePlayerSession did not advance playbackIntentGen: before=%d after=%d",
+			genBeforeClose, a.playbackIntentGen.Load())
+	}
+
+	close(releaseProbe)
+	drainDispatchUntil(t, queued, 3*time.Second, func() bool {
+		return !a.quickLinkProbeSnapshot().checking
+	})
+	if a.player.sessionActive || (a.player.channel != nil && a.player.channel.URL() == a.quickPlayURL) {
+		t.Fatalf("pending Quick Play probe reopened closed player: sessionActive=%v channel=%+v",
+			a.player.sessionActive, a.player.channel)
 	}
 }
