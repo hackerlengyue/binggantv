@@ -3596,13 +3596,27 @@ var splitRelayProcessRunning = func(s *player.Session) bool {
 	return s.RelayProcessRunning()
 }
 
+func (a *app) pollHiddenSplitRelayTerminals(s *splitWindowState) {
+	for i := range s.slots {
+		slot := &s.slots[i]
+		if splitRelayPollCandidate(slot) {
+			a.handleSplitRelayTerminal(i, slot, true)
+		}
+	}
+}
+
+func splitRelayPollCandidate(slot *splitSlot) bool {
+	return slot.channel != nil && slot.startID != 0 && slot.vp != nil && !slot.loading &&
+		slot.errMsg == "" && !slot.powerPaused && !slot.zoomPaused && !slot.relayEnded
+}
+
 func (a *app) handleSplitRelayTerminal(idx int, slot *splitSlot, pollDue bool) bool {
 	vp := slot.vp
 	if err := vp.Err(); err != nil {
 		a.failSplitRelaySlot(idx, slot, i18n.T(a.settings.language, "播放出错：")+err.Error())
 		return true
 	}
-	ended := vp.Ended()
+	ended := vp.Ended() || ((splitSlotFinite(slot) || slot.relaySess.LiveEOFAfterEndList()) && relayVideoDurationElapsed(vp))
 	endedChanged := ended != slot.relayEnded
 	slot.relayEnded = ended
 	if pollDue || (ended && endedChanged) {
@@ -4069,7 +4083,7 @@ func splitSlotEnded(slot *splitSlot) bool {
 		return false
 	}
 	if slot.vp != nil {
-		return slot.vp.Ended()
+		return slot.relayEnded || slot.vp.Ended()
 	}
 	return slot.nativeSurf != nil && slot.nativeSnap.State == "ended"
 }

@@ -375,7 +375,7 @@ func (t *providerMetadataGuardTransport) RoundTrip(req *http.Request) (*http.Res
 		}
 	}
 	originalHost := req.URL.Host
-	retryable := req.Body == nil || req.Body == http.NoBody
+	bodyless := req.Body == nil || req.Body == http.NoBody
 	requestCtx := req.Context()
 	var lastErr error
 	attempted := false
@@ -386,7 +386,8 @@ func (t *providerMetadataGuardTransport) RoundTrip(req *http.Request) (*http.Res
 		}
 		pinned := t.pinnedTransportFor(proxy, scheme, host, port, ip)
 		if pinned == nil {
-			return reject(errProviderMetadataEndpoint)
+			lastErr = errProviderMetadataEndpoint
+			break
 		}
 		// net/http dials with a context detached from the request
 		// (context.WithoutCancel), which keeps values but drops cancellation and
@@ -401,13 +402,30 @@ func (t *providerMetadataGuardTransport) RoundTrip(req *http.Request) (*http.Res
 			// the HTTP Host header keeps the origin authority.
 			attempt.Host = originalHost
 		}
+		if pinned.Proxy != nil {
+			// WriteProxy normally builds the absolute target from Request.Host.
+			// Keep that header for the origin and send the validated IP in the URI.
+			path := attempt.URL.EscapedPath()
+			if path == "" {
+				path = "/"
+			}
+			attempt.URL.Opaque = "//" + attempt.URL.Host + path
+		}
+		if attempted && req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			attempt.Body = body
+		}
 		attempted = true
 		resp, err := pinned.RoundTrip(attempt)
 		if err == nil {
 			return resp, nil
 		}
 		lastErr = err
-		if !retryable {
+		var dialErr providerTunnelDialError
+		if !errors.As(err, &dialErr) || (!bodyless && req.GetBody == nil) {
 			break
 		}
 	}
@@ -425,11 +443,9 @@ func (t *providerMetadataGuardTransport) RoundTrip(req *http.Request) (*http.Res
 }
 
 // pinnedTransportFor returns the connection stack pinned to one proxy, one
-// validated destination IP and one port. The stack speaks to the proxy itself:
-// it opens the proxy socket (with its own TLS handshake for an https:// proxy)
-// and then CONNECTs to the numeric address, so the proxy never resolves the
-// provider hostname. For an HTTPS origin the inner TLS handshake still uses the
-// original hostname as SNI, and the HTTP Host header is preserved by RoundTrip.
+// validated destination IP and one port. HTTP forward proxies get a numeric
+// absolute-form URL. CONNECT and SOCKS5 tunnels dial the numeric address and
+// keep the origin hostname for TLS SNI. RoundTrip preserves the Host header.
 func (t *providerMetadataGuardTransport) pinnedTransportFor(proxy *url.URL, scheme, host, port string, ip netip.Addr) *http.Transport {
 	base := source.BaseHTTPTransport(t.base)
 	if base == nil {
@@ -448,7 +464,10 @@ func (t *providerMetadataGuardTransport) pinnedTransportFor(proxy *url.URL, sche
 	tr.DialTLS = nil
 	tr.DialTLSContext = nil
 	useTLS := scheme == "https"
-	if useTLS {
+	proxyScheme := strings.ToLower(proxy.Scheme)
+	if !useTLS && (proxyScheme == "http" || proxyScheme == "https") {
+		tr.Proxy = http.ProxyURL(proxy)
+	} else if useTLS {
 		tr.DialTLSContext = t.tunnelDialer(proxy, host, port, ip, true)
 		tr.TLSClientConfig = cloneASRTLSConfig(base.TLSClientConfig, host)
 		// A cleartext fallback would bypass the pinned tunnel.
@@ -480,13 +499,23 @@ func (t *providerMetadataGuardTransport) pinnedTransportFor(proxy *url.URL, sche
 	return tr
 }
 
+// providerTunnelDialError marks failure before the origin request was sent.
+type providerTunnelDialError struct{ err error }
+
+func (e providerTunnelDialError) Error() string { return e.err.Error() }
+func (e providerTunnelDialError) Unwrap() error { return e.err }
+
 func (t *providerMetadataGuardTransport) tunnelDialer(proxy *url.URL, host, port string, ip netip.Addr, useTLS bool) func(context.Context, string, string) (net.Conn, error) {
 	expected := net.JoinHostPort(ip.String(), port)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if addr != expected {
 			return nil, errProviderMetadataEndpoint
 		}
-		return t.dialPinnedTunnel(ctx, proxy, host, ip, port, useTLS)
+		conn, err := t.dialPinnedTunnel(ctx, proxy, host, ip, port, useTLS)
+		if err != nil {
+			return nil, providerTunnelDialError{err: err}
+		}
+		return conn, nil
 	}
 }
 

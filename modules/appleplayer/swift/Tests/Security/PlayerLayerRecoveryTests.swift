@@ -1466,6 +1466,15 @@ struct PlayerLayerRecoveryTests {
         #expect(!layer.holdsSleepAssertion)
     }
 
+    @Test func hostManagedDisplaySleepSkipsLayerAssertionEvenInPictureInPicture() {
+        let layer = makeLayer(autoplay: false)
+        defer { layer.stop() }
+        layer.managesDisplaySleep = false
+        layer.play()
+        layer.isPictureInPictureActive = true
+        #expect(!layer.holdsSleepAssertion)
+    }
+
     @Test func pictureInPictureKeepsDisplayAwakeWhenPlaybackWindowIsMinimized() throws {
         let layer = makeLayer(autoplay: false)
         defer { layer.stop() }

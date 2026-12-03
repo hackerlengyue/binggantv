@@ -1517,3 +1517,35 @@ func TestPlayerEPGSearchCacheFollowsLookupAndDay(t *testing.T) {
 		t.Fatalf("lookup changes returned %v", updated)
 	}
 }
+
+type aspectFitTestWindow struct {
+	fakeMiniModeWindow
+	minimized bool
+}
+
+func (w *aspectFitTestWindow) IsMinimized() bool { return w.minimized }
+
+func TestPlayerAspectFitRejectsMinimizedAndIconicBounds(t *testing.T) {
+	normal := mygo.Rectangle{X: 100, Y: 100, Width: 1024, Height: 768}
+	for _, tc := range []struct {
+		name      string
+		bounds    mygo.Rectangle
+		minimized bool
+		wantCalls int
+	}{
+		{name: "windowed", bounds: normal, wantCalls: 1},
+		{name: "minimized", bounds: normal, minimized: true},
+		{name: "iconic", bounds: mygo.Rectangle{X: -32000, Width: 1024, Height: 768}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: tc.bounds}, minimized: tc.minimized}
+			fitPlayerWindowBoundsToVideo(win, func(r mygo.Rectangle) mygo.Rectangle { return r }, 16.0/9.0)
+			if win.setBoundsCalls != tc.wantCalls {
+				t.Fatalf("SetBounds calls = %d, want %d", win.setBoundsCalls, tc.wantCalls)
+			}
+			if tc.wantCalls == 1 && win.bounds.Height != 576 {
+				t.Fatalf("fitted height = %d, want 576", win.bounds.Height)
+			}
+		})
+	}
+}

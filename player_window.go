@@ -2151,6 +2151,9 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	a.player.videoStartPos = 0
 	a.player.failoverHandled = false
 	a.player.appliedResume = false
+	if s := a.desktopMediaPower(); s != nil {
+		s.syncHiddenRelayPoll(a)
+	}
 }
 
 func (a *app) closeActiveVideosAndRelays() {
@@ -5283,7 +5286,7 @@ func (a *app) attachVideoPlayerWithAudioHeaders(
 ) {
 	defer a.syncDesktopPlaybackState()
 	// A native→relay fallback must never leave a live native engine painting
-	// under the ui/video player. Keep the surface warm (P0-1) and halt it.
+	// under the ui/video player. Keep the surface warm and halt it.
 	a.detachNativePlayback()
 	a.closeActiveVideosAndRelays()
 	{
@@ -5536,6 +5539,70 @@ func (a *app) shouldShowPlayerBufferingOverlay() bool {
 
 func (a *app) shouldScheduleNativePlayerTick() bool {
 	return a.player.playing && !a.playerSleepProtected() && !a.activePlayerEnded() && a.player.loadErr == ""
+}
+
+// pollPlayerRelayFailure applies the current load's recovery policy on the UI thread.
+func (a *app) pollPlayerRelayFailure(vp *ui.VideoPlayer, ended bool) bool {
+	var audioErr error
+	if audio := a.player.fusionAudioVideo; audio != nil {
+		audioErr = audio.Err()
+	}
+	if audioErr == nil {
+		audioErr = a.player.fusionAudioRelaySess.ExitErr()
+	}
+	vErr, exitErr := vp.Err(), a.player.relaySess.ExitErr()
+	liveEnded := ended && a.player.lookback == nil && !a.player.isLocalFile &&
+		a.player.relaySess != nil &&
+		(a.player.relaySess.LiveEOFAfterEndList() || !a.isCurrentMediaFinite(vp.Duration()))
+	if audioErr == nil && vErr == nil && exitErr == nil && !liveEnded {
+		return false
+	}
+	if !a.player.playing || a.playerSleepProtected() {
+		a.playerExtra().playbackRecoveryDeferred = true
+		return true
+	}
+	if audioErr != nil {
+		a.failFusionAudioPlayback(a.player.loadReqID, "融合音轨播放失败", audioErr)
+		return true
+	}
+	switch {
+	case vErr != nil:
+		a.player.loadErr = vErr.Error()
+		a.player.statusHint = a.trPlayer("播放出错：") + vErr.Error()
+	case exitErr != nil:
+		a.player.loadErr = a.trPlayer("增强引擎异常退出：") + exitErr.Error()
+		a.player.statusHint = a.player.loadErr
+	case liveEnded:
+		a.player.loadErr = "直播流已中断 (EOF)"
+		a.player.statusHint = a.player.loadErr
+	}
+	a.handlePlaybackFailure(a.player.loadReqID)
+	return true
+}
+
+func (a *app) pollHiddenPlayerRelayTerminal() {
+	vp := a.player.video
+	ended := a.desktopPlayerEnded() || (a.player.relaySess.LiveEOFAfterEndList() && relayVideoDurationElapsed(vp))
+	if a.pollPlayerRelayFailure(vp, ended) {
+		return
+	}
+	ex := a.playerExtra()
+	if !ended {
+		ex.singleLoopHandled = false
+		return
+	}
+	if a.player.lookback != nil {
+		if !ex.catchupEndedHandled || ex.catchupEndedReqID != a.player.loadReqID || ex.catchupEndedVP != vp {
+			ex.catchupEndedHandled = true
+			ex.catchupEndedReqID = a.player.loadReqID
+			ex.catchupEndedVP = vp
+			a.handleCatchupPlaybackEnded()
+		}
+		return
+	}
+	if a.isCurrentMediaFinite(a.effectivePlayerDuration()) {
+		a.stepPlayerEndLoop(ex)
+	}
 }
 
 func (a *app) shouldScheduleRelayPlayerTick(vp *ui.VideoPlayer, liveDur time.Duration) bool {
@@ -10064,25 +10131,33 @@ func (a *app) stepPlayerSessionControls(c *ui.Context, ex *playerExtraState, now
 	if !a.player.playing || !finite || a.player.lookback != nil {
 		return false
 	}
+	switched, replayed := a.stepPlayerEndLoop(ex)
+	if replayed {
+		c.After(150 * time.Millisecond)
+	}
+	return switched
+}
+
+func (a *app) stepPlayerEndLoop(ex *playerExtraState) (switched, replayed bool) {
 	switch playerLoopMode(a.settings.loopMode) {
 	case "single":
 		if ex.singleLoopHandled && ex.singleLoopReqID == a.player.loadReqID {
-			return false
+			return false, false
 		}
 		ex.singleLoopHandled = true
 		ex.singleLoopReqID = a.player.loadReqID
 		a.player.pendingSeek = nil
 		a.replayPlayerFromBeginning()
-		c.After(150 * time.Millisecond)
+		return false, true
 	case "list":
 		if len(a.player.playlist) <= 1 || ex.listLoopReqID == a.player.loadReqID {
-			return false
+			return false, false
 		}
 		ex.listLoopReqID = a.player.loadReqID
 		a.switchPlayerChannelInternal(1, false, true)
-		return true
+		return true, false
 	}
-	return false
+	return false, false
 }
 
 // resetPlayerAudioTrackControls clears the audio-track selection and the saved
@@ -12262,37 +12337,11 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		liveDur = a.updateNativePlaybackWatchdogs(c, ex, pos)
 		pos = a.currentPlayerPositionAt(now)
 	} else if attached {
-		var audioErr error
-		if audio := a.player.fusionAudioVideo; audio != nil {
-			audioErr = audio.Err()
-		}
-		if audioErr == nil {
-			audioErr = a.player.fusionAudioRelaySess.ExitErr()
-		}
-		vErr, exitErr := vp.Err(), a.player.relaySess.ExitErr()
-		liveEnded := vp.Ended() && a.player.lookback == nil && !a.player.isLocalFile &&
-			a.player.relaySess != nil &&
-			(a.player.relaySess.LiveEOFAfterEndList() || !a.isCurrentMediaFinite(vp.Duration()))
-		canRecover := a.player.playing && !a.playerSleepProtected()
-		switch {
-		case !canRecover && (audioErr != nil || vErr != nil || exitErr != nil || liveEnded):
-			ex.playbackRecoveryDeferred = true
-		case audioErr != nil:
-			a.failFusionAudioPlayback(a.player.loadReqID, "融合音轨播放失败", audioErr)
-			vp = nil
-		case vErr != nil:
-			a.player.loadErr = vErr.Error()
-			a.player.statusHint = a.trPlayer("播放出错：") + vErr.Error()
-			a.handlePlaybackFailure(a.player.loadReqID)
-		case exitErr != nil:
-			a.player.loadErr = a.trPlayer("增强引擎异常退出：") + exitErr.Error()
-			a.player.statusHint = a.player.loadErr
-			a.handlePlaybackFailure(a.player.loadReqID)
-		case liveEnded:
-			a.player.loadErr = "直播流已中断 (EOF)"
-			a.player.statusHint = a.player.loadErr
-			a.handlePlaybackFailure(a.player.loadReqID)
-		default:
+		if a.pollPlayerRelayFailure(vp, vp.Ended()) {
+			vp = a.player.video
+			attached = a.hasCurrentAttachedVideo()
+		} else {
+			canRecover := a.player.playing && !a.playerSleepProtected()
 			action := player.LookBackNearEndNone
 			if canRecover && a.player.lookback != nil {
 				// The boundary check uses the decoder's real playhead, not the
@@ -16514,15 +16563,27 @@ func (a *app) fitPlayerWindowToVideoAspect(videoW, videoH int) {
 		return
 	}
 	win := a.currentPlayerWindow()
-	if win == nil || win.IsDestroyed() || win.IsFullScreen() || win.IsMaximized() {
+	if win == nil || win.IsDestroyed() {
 		return
 	}
-	ratio := float64(videoW) / float64(videoH)
+	fitPlayerWindowBoundsToVideo(win, a.clampBoundsToWorkArea, float64(videoW)/float64(videoH))
+}
+
+func fitPlayerWindowBoundsToVideo(win interface {
+	IsFullScreen() bool
+	IsMaximized() bool
+	IsMinimized() bool
+	Bounds() mygo.Rectangle
+	SetBounds(mygo.Rectangle)
+}, clamp func(mygo.Rectangle) mygo.Rectangle, ratio float64) {
+	if win.IsFullScreen() || win.IsMaximized() || win.IsMinimized() {
+		return
+	}
 	if ratio < 0.5 || ratio > 3.0 {
 		return
 	}
 	bounds := win.Bounds()
-	if bounds.Width < 320 || bounds.Height < 200 {
+	if !playerWindowBoundsUsable(bounds) || bounds.Width < 320 || bounds.Height < 200 {
 		return
 	}
 	curRatio := float64(bounds.Width) / float64(bounds.Height)
@@ -16542,8 +16603,10 @@ func (a *app) fitPlayerWindowToVideoAspect(videoW, videoH int) {
 	// Keep the resized window fully on a display work area: centering the new
 	// height can push the titlebar under the menu bar or off-screen on a
 	// secondary display.
-	bounds = a.clampBoundsToWorkArea(bounds)
-	win.SetBounds(bounds)
+	bounds = clamp(bounds)
+	if playerWindowBoundsUsable(bounds) {
+		win.SetBounds(bounds)
+	}
 }
 
 func (a *app) togglePlayerFullScreen() {

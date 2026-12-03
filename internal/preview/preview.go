@@ -6612,7 +6612,6 @@ func latencyProbePublicClient(client *http.Client, origin *url.URL) (*http.Clien
 	return guarded, guarded.CloseIdleConnections
 }
 
-// ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
 // SupportsThumbnailInput reports whether a stream can be passed to the thumbnail decoder.
 func SupportsThumbnailInput(rawURL string) bool {
 	return validateFFmpegMediaInput(rawURL) == nil
@@ -6643,6 +6642,7 @@ func latencyProbeTarget(rawURL string) (u *url.URL, host, scheme string) {
 	return u, host, strings.ToLower(u.Scheme)
 }
 
+// ProbeStreamLatency measures TTFB (HTTP/HTTPS) or TCP handshake latency (RTSP/RTMP) in milliseconds.
 func ProbeStreamLatency(ctx context.Context, client *http.Client, rawURL, ua string, headers map[string]string) LatencyEntry {
 	return probeStreamLatency(ctx, client, rawURL, ua, headers, net.DefaultResolver.LookupNetIP, (&net.Dialer{}).DialContext)
 }

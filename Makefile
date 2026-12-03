@@ -67,6 +67,8 @@ build-all:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$(CROSS_BUILD_DIR)/linux-arm64/binggantv" .
 	WINDOWS_RESOURCE_LOCK="$(WINDOWS_RESOURCE_LOCK)" ./scripts/with_windows_resource_lock.sh \
 		env CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o "$(CROSS_BUILD_DIR)/windows-amd64/binggantv.exe" .
+	WINDOWS_RESOURCE_LOCK="$(WINDOWS_RESOURCE_LOCK)" ./scripts/with_windows_resource_lock.sh \
+		env CGO_ENABLED=0 GOOS=windows GOARCH=arm64 $(GO) build -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o "$(CROSS_BUILD_DIR)/windows-arm64/binggantv.exe" .
 
 package-macos:
 	ARCH="$(MACOS_ARCH)" \

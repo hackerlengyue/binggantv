@@ -259,6 +259,44 @@ esac
 	}
 }
 
+func TestCaptureScreenshotFFmpegKeepsRefererInsideProxy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX FFmpeg stub")
+	}
+	dir := t.TempDir()
+	argsLog, fixture := filepath.Join(dir, "args"), filepath.Join(dir, "fixture.png")
+	if err := os.WriteFile(fixture, makeValidTestPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHOT_ARGS_LOG", argsLog)
+	t.Setenv("SHOT_FIXTURE", fixture)
+	script := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+printf '%s\n' "$@" > "$SHOT_ARGS_LOG"
+for last; do :; done
+/bin/cp "$SHOT_FIXTURE" "$last"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// This loopback input alone would allow direct FFmpeg access.
+	const target = "http://127.0.0.1:18080/frame.mp4"
+	const referer = "https://player.example.test/watch?session=screenshot-fixture"
+	if err := CaptureScreenshotWithFFmpeg(t.Context(), ScreenshotFallbackOptions{
+		FFmpegPath: script, URL: target, Referer: referer, DisableSystemProxy: true,
+	}, filepath.Join(dir, "shot.png")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := string(data)
+	if !strings.Contains(args, "/proxy/") || strings.Contains(args, target) || strings.Contains(args, referer) {
+		t.Fatalf("FFmpeg should receive the local proxy URL without Referer, args = %q", args)
+	}
+}
+
 func TestCaptureScreenshotFFmpegRejectsUnsupportedInputBeforeLaunching(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires a POSIX FFmpeg stub")

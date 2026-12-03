@@ -47,8 +47,9 @@ type Backend struct {
 	// holds RLock, and Close holds Lock while it destroys the handle. This is
 	// what makes concurrent Set*/Seek/Open calls safe against Close (no
 	// use-after-free).
-	apiMu  sync.RWMutex
-	closed bool
+	apiMu        sync.RWMutex
+	closed       bool
+	screenshotWG sync.WaitGroup // registration is guarded by apiMu
 
 	// openMu serializes Open with controls and event handling. Events stay
 	// queued until Open has looked up the new playlist entry ID. When nested,
@@ -1031,6 +1032,7 @@ func (b *Backend) Close() error {
 		b.mu.Unlock()
 		b.apiMu.Unlock()
 		b.openMu.Unlock()
+		b.screenshotWG.Wait()
 		// Both goroutines may be inside libmpv right now; they exit on stopCh.
 		// The render goroutine frees its render context on the way out, so the
 		// handle is only destroyed once no mpv_render_* call can be in flight.
@@ -1745,15 +1747,18 @@ func (b *Backend) CaptureScreenshot(ctx context.Context, outputPath string) erro
 	}
 	b.apiMu.RLock()
 	closed := b.closed || b.handle == 0
-	b.apiMu.RUnlock()
 	if closed {
+		b.apiMu.RUnlock()
 		return errors.New("mpv backend closed")
 	}
 	b.mu.Lock()
 	stopped := b.stopped
 	b.mu.Unlock()
 	if stopped {
+		b.apiMu.RUnlock()
 		return errors.New("mpv backend stopped")
 	}
-	return captureMPVScreenshot(ctx, outputPath, b.command)
+	b.screenshotWG.Add(1)
+	b.apiMu.RUnlock()
+	return captureMPVScreenshot(ctx, outputPath, b.command, b.screenshotWG.Done)
 }

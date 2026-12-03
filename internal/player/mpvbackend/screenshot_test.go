@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -26,7 +27,7 @@ func TestCaptureMPVScreenshotSubtitlesModeSuccess(t *testing.T) {
 			return -1
 		}
 		return 0
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("captureMPVScreenshot failed: %v", err)
 	}
@@ -56,7 +57,7 @@ func TestCaptureMPVScreenshotFallsBackToVideoOnError(t *testing.T) {
 			return -1
 		}
 		return 0
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("expected fallback to video mode to succeed, got: %v", err)
 	}
@@ -83,7 +84,7 @@ func TestCaptureMPVScreenshotFallsBackToVideoOnEmptyOutput(t *testing.T) {
 		}
 		_ = os.WriteFile(parts[1], pixels, 0o600)
 		return 0
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("expected fallback after empty subtitles file, got: %v", err)
 	}
@@ -99,7 +100,7 @@ func TestCaptureMPVScreenshotCleansUpEmptyFileOnFailure(t *testing.T) {
 	err := captureMPVScreenshot(context.Background(), outPath, func(parts ...string) int32 {
 		_ = os.WriteFile(parts[1], nil, 0o600)
 		return 0
-	})
+	}, nil)
 	if err == nil {
 		t.Fatal("expected error for empty output")
 	}
@@ -116,7 +117,7 @@ func TestCaptureMPVScreenshotRespectsCanceledContextAndEmptyPath(t *testing.T) {
 	err := captureMPVScreenshot(ctx, filepath.Join(t.TempDir(), "shot.png"), func(parts ...string) int32 {
 		called = true
 		return 0
-	})
+	}, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
@@ -127,7 +128,7 @@ func TestCaptureMPVScreenshotRespectsCanceledContextAndEmptyPath(t *testing.T) {
 	if err := captureMPVScreenshot(context.Background(), "   ", func(parts ...string) int32 {
 		called = true
 		return 0
-	}); err == nil {
+	}, nil); err == nil {
 		t.Fatal("expected error for empty output path")
 	}
 	if called {
@@ -144,7 +145,7 @@ func mpvScreenshotTestPNG(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-func TestCaptureMPVScreenshotReturnsWhileNativeCommandIsBlocked(t *testing.T) {
+func TestCaptureMPVScreenshotTracksCleanupAfterCallerCancellation(t *testing.T) {
 	root := t.TempDir()
 	appStage := filepath.Join(root, ".kankan-shot-cancel")
 	output := filepath.Join(appStage, "shot.png")
@@ -152,29 +153,23 @@ func TestCaptureMPVScreenshotReturnsWhileNativeCommandIsBlocked(t *testing.T) {
 	defer cancel()
 	started := make(chan string, 1)
 	release := make(chan struct{})
-	returning := make(chan struct{})
-	defer func() {
-		close(release)
-		select {
-		case <-returning:
-		case <-time.After(3 * time.Second):
-			t.Error("native stub did not return")
-		}
-	}()
+	cleaned := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	done := make(chan error, 1)
 	go func() {
 		done <- captureMPVScreenshot(ctx, output, func(parts ...string) int32 {
 			started <- parts[1]
 			<-release
-			close(returning)
 			return -1
-		})
+		}, func() { close(cleaned) })
 	}()
 
+	var stageFile string
 	select {
-	case path := <-started:
-		if path == output || filepath.Dir(filepath.Dir(path)) != root {
-			t.Errorf("native command was not staged alongside the app stage: %q", path)
+	case stageFile = <-started:
+		if stageFile == output || filepath.Dir(filepath.Dir(stageFile)) != root {
+			t.Errorf("native command was not staged alongside the app stage: %q", stageFile)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("mpv command never started")
@@ -190,6 +185,20 @@ func TestCaptureMPVScreenshotReturnsWhileNativeCommandIsBlocked(t *testing.T) {
 	}
 	if err := os.RemoveAll(appStage); err != nil {
 		t.Fatalf("removing the app stage while mpv is blocked: %v", err)
+	}
+	select {
+	case <-cleaned:
+		t.Fatal("screenshot worker was released while native command still owned the stage")
+	default:
+	}
+	unblock()
+	select {
+	case <-cleaned:
+		if _, err := os.Stat(filepath.Dir(stageFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("worker completed before deleting its stage: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("screenshot worker did not finish cleanup")
 	}
 }
 

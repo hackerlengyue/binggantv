@@ -2364,7 +2364,11 @@ func (a *app) syncSubtitleTranslator() {
 
 func (a *app) acquireCastSleepLock(castReqID uint64) {
 	if a.castSleepRelease == nil && a.isLiveUI() {
-		a.castSleepRelease = mygo.Power.KeepRunning("DLNA 增强投屏中继")
+		var power desktopPower = mygo.Power
+		if s := a.desktopMediaPower(); s != nil {
+			power = s.hooks.power
+		}
+		a.castSleepRelease = power.KeepAwake("binggantv DLNA enhanced cast relay", false)
 	}
 	if a.castSleepRelease != nil {
 		a.castSleepCastReqID = castReqID
@@ -11200,6 +11204,7 @@ func runMain() error {
 	var cleanupOS, cleanupMediaPower func()
 	cleanupDesktop := sync.OnceFunc(func() {
 		wm.closeDispatch()
+		a.releaseCastSleepLock()
 		a.flushUIStatePersist(false)
 		if cleanupOS != nil {
 			cleanupOS()

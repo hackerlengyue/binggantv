@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
@@ -561,5 +562,189 @@ func TestDesktopMediaPowerNilAfterFuncHooksWake(t *testing.T) {
 	state.cancelResume()
 	if state.resume != nil || state.splitResume != nil {
 		t.Fatal("cancelResume left a reconnect queued")
+	}
+}
+
+type systemOnlyTestPower struct {
+	desktopMediaPowerTestSystem
+	allowDisplay bool
+	displayAwake int
+}
+
+func (s *systemOnlyTestPower) KeepAwake(reason string, display bool) func() {
+	s.t.Helper()
+	if reason != desktopWakeLockReason && reason != "binggantv DLNA enhanced cast relay" {
+		s.t.Fatalf("unexpected wake assertion reason %q", reason)
+	}
+	if display {
+		if !s.allowDisplay || reason != desktopWakeLockReason {
+			s.t.Fatalf("KeepAwake(%q) requested display sleep prevention", reason)
+		}
+		s.displayAwake++
+		return func() { s.displayAwake-- }
+	}
+	s.awake++
+	s.acquired++
+	return func() {
+		s.awake--
+		s.released++
+	}
+}
+
+func TestCastSleepLockUsesSystemAssertion(t *testing.T) {
+	a := &app{enableAutoProbes: true}
+	system := &systemOnlyTestPower{desktopMediaPowerTestSystem: desktopMediaPowerTestSystem{t: t}}
+	hooks := system.hooks()
+	hooks.power = system
+	t.Cleanup(a.initDesktopMediaAndPowerWithHooks(hooks, func(fn func()) { fn() }))
+	a.acquireCastSleepLock(1)
+	a.acquireCastSleepLock(2)
+	a.releaseCastSleepLockFor(1)
+	if system.awake != 1 || system.acquired != 1 {
+		t.Fatalf("replacing a cast should retain one assertion, got %+v", system)
+	}
+	a.releaseCastSleepLock()
+	a.releaseCastSleepLock()
+	if system.awake != 0 || system.released != 1 || a.castSleepCastReqID != 0 {
+		t.Fatal("cast teardown did not release the assertion exactly once")
+	}
+}
+
+type desktopFiniteRelayDecoder struct{ zeroDurationVODDecoder }
+
+func (*desktopFiniteRelayDecoder) Duration() time.Duration { return time.Hour }
+
+func TestDesktopMediaPowerHiddenRelayPoll(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		name := "player"
+		if split {
+			name = "split"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := &app{}
+			vp, err := ui.NewVideoPlayer(&desktopFiniteRelayDecoder{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer vp.Close()
+			ch := model.Channel{model.KeyName: "Film", model.KeyURL: "https://example.test/film.m3u8", model.KeyMediaMode: "vod"}
+			system := &systemOnlyTestPower{desktopMediaPowerTestSystem: desktopMediaPowerTestSystem{t: t}}
+			hooks := system.hooks()
+			hooks.power = system
+			system.allowDisplay = true
+			hide := func() {
+				if split {
+					a.notifyDesktopSplitWindowHidden(true)
+				} else {
+					a.notifyDesktopPlayerWindowHidden(true)
+				}
+			}
+			show := func() {
+				if split {
+					a.notifyDesktopSplitWindowHidden(false)
+				} else {
+					a.notifyDesktopPlayerWindowHidden(false)
+				}
+			}
+			stop := a.initDesktopMediaAndPowerWithHooks(hooks, func(fn func()) { fn() })
+			defer stop()
+			if split {
+				defer a.closeSplitRuntime()
+				a.splitState().slots[0] = splitSlot{channel: &ch, vp: vp, startID: 1, relaySess: &player.Session{}}
+			} else {
+				a.player.channel, a.player.sessionActive, a.player.playing = ch, true, true
+				a.player.loadReqID, a.player.videoReqID, a.player.video = 1, 1, vp
+			}
+			a.syncDesktopPlaybackState()
+			if system.resumeTimer != nil || system.displayAwake != 1 {
+				t.Fatal("visible relay should keep the display awake without an off-frame timer")
+			}
+			hide()
+			stale := system.resumeTimer
+			if stale == nil || system.resumeDelay != time.Second || system.awake != 1 || system.displayAwake != 0 {
+				t.Fatal("hidden relay should arm a one-second timer and keep only the system awake")
+			}
+			show()
+			stale()
+			if system.resumeTimer != nil || system.displayAwake != 1 {
+				t.Fatal("restore failed to cancel the timer or rejected its replacement")
+			}
+			hide()
+			if split {
+				a.splitState().slots[0].zoomPaused = true
+			} else {
+				a.player.playing = false
+			}
+			a.syncDesktopPlaybackState()
+			if system.resumeTimer != nil || system.awake != 0 {
+				t.Fatal("paused relay retained a timer or a wake assertion")
+			}
+			if split {
+				a.splitState().slots[0].zoomPaused = false
+			} else {
+				a.player.playing = true
+			}
+			a.syncDesktopPlaybackState()
+			tick := system.resumeTimer
+			if tick == nil || system.awake != 1 {
+				t.Fatal("resuming hidden playback failed to rearm the timer and power assertion")
+			}
+			vp.Seek(time.Hour)
+			if vp.Ended() {
+				t.Fatal("fixture should report elapsed duration before the frame observes EOF")
+			}
+			tick()
+			if system.awake != 0 || a.desktopMediaPower().hiddenRelayPoll != nil {
+				t.Fatal("off-frame EOF retained the wake assertion or rescheduled the timer")
+			}
+			if split {
+				if !a.splitState().slots[0].relayEnded {
+					t.Fatal("split tile did not record EOF")
+				}
+			} else if got := system.latest().State; got != mygo.PlaybackStopped {
+				t.Fatalf("Now Playing state after EOF = %v, want stopped", got)
+			}
+		})
+	}
+}
+
+func TestDesktopMediaPowerAppHideAndScreenLockOverrideNativePiP(t *testing.T) {
+	a := &app{}
+	system := &systemOnlyTestPower{desktopMediaPowerTestSystem: desktopMediaPowerTestSystem{t: t}, allowDisplay: true}
+	hooks := system.hooks()
+	hooks.power = system
+	var appHidden func(bool)
+	hooks.onAppHidden = func(fn func(bool)) func() {
+		appHidden = fn
+		return func() { appHidden = nil }
+	}
+	stop := a.initDesktopMediaAndPowerWithHooks(hooks, func(fn func()) { fn() })
+	defer stop()
+	ch := model.Channel{model.KeyName: "Native", model.KeyURL: "https://example.test/stream"}
+	a.player.channel, a.player.sessionActive, a.player.playing = ch, true, true
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", PiPActive: true}
+	a.notifyDesktopPlayerWindowHidden(true)
+	if system.displayAwake != 1 {
+		t.Fatal("visible PiP did not request a display assertion")
+	}
+	appHidden(true)
+	if system.displayAwake != 0 || system.awake != 1 || system.resumeTimer != nil {
+		t.Fatal("hiding the app should leave only the system assertion and no relay timer")
+	}
+	s := a.desktopMediaPower()
+	s.lockScreen(a)
+	appHidden(false)
+	if system.displayAwake != 0 || system.awake != 1 {
+		t.Fatal("unhiding the app while locked acquired a display assertion")
+	}
+	s.unlockScreen(a)
+	if system.displayAwake != 1 || system.awake != 0 {
+		t.Fatal("unlock did not restore the display assertion for PiP")
+	}
+	stop()
+	if appHidden != nil || system.displayAwake != 0 || system.awake != 0 {
+		t.Fatal("shutdown retained an app visibility callback or wake assertion")
 	}
 }

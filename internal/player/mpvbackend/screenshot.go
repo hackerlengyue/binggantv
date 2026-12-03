@@ -14,7 +14,12 @@ import (
 // captureMPVScreenshot races the synchronous libmpv command against context
 // cancellation. The command worker retains its private staging directory
 // until libmpv returns, including when the caller has already moved on.
-func captureMPVScreenshot(ctx context.Context, outputPath string, runCmd func(parts ...string) int32) error {
+func captureMPVScreenshot(ctx context.Context, outputPath string, runCmd func(parts ...string) int32, done func()) error {
+	defer func() {
+		if done != nil {
+			done()
+		}
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -43,7 +48,12 @@ func captureMPVScreenshot(ctx context.Context, outputPath string, runCmd func(pa
 	}
 
 	result := make(chan error, 1)
+	workerDone := done
+	done = nil // The stage now belongs to the worker, even if the caller cancels.
 	go func() {
+		if workerDone != nil {
+			defer workerDone()
+		}
 		err := runMPVScreenshot(ctx, stage, outPath, runCmd)
 		_ = os.RemoveAll(stage)
 		result <- err

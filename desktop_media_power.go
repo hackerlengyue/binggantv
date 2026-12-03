@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
@@ -18,6 +19,9 @@ type desktopNowPlaying interface {
 }
 
 const desktopWakeLockReason = "binggantv video playback"
+
+// Platforms with whole-app hiding can subscribe to its visibility changes.
+var observeDesktopAppHidden func(func(bool)) func()
 
 // desktopMediaSwitchGuardWindow rejects timeline-specific OS media commands
 // (MediaSeek) that arrive immediately after a live channel switch. MyGo
@@ -63,6 +67,7 @@ type desktopMediaPowerHooks struct {
 	power          desktopPower
 	network        desktopNetwork
 	refreshNetwork func()
+	onAppHidden    func(func(bool)) func()
 	afterFunc      func(time.Duration, func()) func()
 	// playerHidden / splitHidden report whether the player or split window is
 	// minimized or hidden. Nil uses the live window; tests inject them.
@@ -100,6 +105,10 @@ type desktopSplitResume struct {
 	cancel func()
 }
 
+type desktopHiddenRelayPoll struct {
+	cancel func()
+}
+
 type desktopMediaPowerState struct {
 	hooks       desktopMediaPowerHooks
 	started     bool
@@ -124,10 +133,12 @@ type desktopMediaPowerState struct {
 	wakeDisplay  bool
 	suspended    bool
 	screenLocked bool
+	appHidden    bool
 	resume       *desktopPlaybackResume
 	// splitResume tracks the delayed reconnect of split tiles paused for sleep.
-	splitResume *desktopSplitResume
-	online      bool
+	splitResume     *desktopSplitResume
+	hiddenRelayPoll *desktopHiddenRelayPoll
+	online          bool
 
 	// Now Playing labels are rebuilt from config and EPG lookups; playerView
 	// publishes every frame, so they are cached per load / guide / programme.
@@ -184,6 +195,7 @@ func defaultDesktopMediaPowerHooks(a *app) desktopMediaPowerHooks {
 		power:             mygo.Power,
 		network:           mygo.Network,
 		refreshNetwork:    refresh,
+		onAppHidden:       observeDesktopAppHidden,
 		wakeReason:        desktopWakeLockReason,
 		now:               time.Now,
 		switchGuardWindow: desktopMediaSwitchGuardWindow,
@@ -259,6 +271,13 @@ func (a *app) initDesktopMediaAndPowerWithHooks(hooks desktopMediaPowerHooks, wh
 						state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.unlockScreen(a) })
 					}),
 				)
+			}
+			if hooks.onAppHidden != nil {
+				state.unsubscribe = append(state.unsubscribe, hooks.onAppHidden(func(hidden bool) {
+					state.appHidden = hidden
+					state.hiddenCheckedAt, state.splitHiddenCheckedAt = time.Time{}, time.Time{}
+					a.syncDesktopDisplayAwake()
+				}))
 			}
 			a.syncDesktopPlaybackState()
 		})
@@ -448,7 +467,7 @@ func (a *app) publishDesktopNowPlaying(seeked bool) {
 		info.rate = rateValues[idx]
 	}
 	switch {
-	case a.player.loadErr != "" || a.activePlayerEnded():
+	case a.player.loadErr != "" || a.desktopPlayerEnded():
 		info.state = mygo.PlaybackStopped
 	case a.player.playing && !a.player.loading && !a.activePlayerBuffering() &&
 		(!a.hasNativePlayer() || a.activePlayerPlaying()) &&
@@ -547,7 +566,81 @@ func (s *desktopMediaPowerState) nowPlayingProgrammeTitle(a *app, now time.Time)
 
 func (a *app) desktopPlayerActivelyPlaying() bool {
 	return a.player.sessionActive && a.player.channel != nil && a.player.playing &&
-		a.player.loadErr == "" && !a.activePlayerEnded()
+		a.player.loadErr == "" && !a.desktopPlayerEnded()
+}
+
+// VideoPlayer caches the system decoder's terminal state on frame builds. The
+// engine's position is live off-frame, so check known finite media at its end.
+func relayVideoDurationElapsed(vp *ui.VideoPlayer) bool {
+	duration := vp.Duration()
+	return duration > 0 && vp.Ready() && !vp.Buffering() && vp.Position() >= duration
+}
+
+func (a *app) desktopPlayerEnded() bool {
+	return a.activePlayerEnded() ||
+		(!a.hasNativePlayer() && a.hasCurrentAttachedVideo() && a.player.pendingSeek == nil &&
+			a.isCurrentMediaFinite(0) && relayVideoDurationElapsed(a.player.video))
+}
+
+func (a *app) hiddenPlayerRelayPollCandidate(s *desktopMediaPowerState) bool {
+	return a.player.sessionActive && a.player.channel != nil && a.player.playing && a.player.loadErr == "" &&
+		!a.playerSleepProtected() && !a.hasNativePlayer() && a.hasCurrentAttachedVideo() &&
+		!a.playerExtra().fusionSyncHoldActive && a.desktopPlayerWindowHidden(s)
+}
+
+func (s *desktopMediaPowerState) needsHiddenRelayPoll(a *app) bool {
+	if !s.started || s.suspended || a.isShuttingDown() {
+		return false
+	}
+	if a.hiddenPlayerRelayPollCandidate(s) && a.player.video.Playing() && !a.desktopPlayerEnded() {
+		return true
+	}
+	if split, ok := a.lookupSplitState(); ok && a.desktopSplitWindowHidden(s) {
+		for i := range split.slots {
+			slot := &split.slots[i]
+			if splitRelayPollCandidate(slot) && slot.vp.Playing() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *desktopMediaPowerState) stopHiddenRelayPoll() {
+	if poll := s.hiddenRelayPoll; poll != nil {
+		s.hiddenRelayPoll = nil
+		poll.cancel()
+	}
+}
+
+// A one-shot timer keeps at most one check queued and stops as soon as the
+// last eligible window is restored or its playback stops.
+func (s *desktopMediaPowerState) syncHiddenRelayPoll(a *app) {
+	if !s.needsHiddenRelayPoll(a) {
+		s.stopHiddenRelayPoll()
+		return
+	}
+	if s.hiddenRelayPoll != nil {
+		return
+	}
+	poll := &desktopHiddenRelayPoll{}
+	s.hiddenRelayPoll = poll
+	poll.cancel = s.scheduleAfterFunc(time.Second, func() {
+		a.dispatchQuiet(func() windowScope {
+			if a.desktopMediaPower() != s || s.hiddenRelayPoll != poll || a.isShuttingDown() {
+				return winScopeNone
+			}
+			s.hiddenRelayPoll = nil
+			if a.hiddenPlayerRelayPollCandidate(s) {
+				a.pollHiddenPlayerRelayTerminal()
+			}
+			if split, ok := a.lookupSplitState(); ok && !s.suspended && a.desktopSplitWindowHidden(s) {
+				a.pollHiddenSplitRelayTerminals(split)
+			}
+			a.syncDesktopPlaybackState()
+			return winScopeNone
+		})
+	})
 }
 
 // desktopWakeRequirement decides the wake assertion the current playback
@@ -561,7 +654,7 @@ func (a *app) desktopWakeRequirement(s *desktopMediaPowerState) (keep, display b
 	if !splitPlaying && !playerPlaying {
 		return false, false
 	}
-	if s != nil && s.screenLocked {
+	if s != nil && (s.screenLocked || s.appHidden) {
 		return true, false
 	}
 	if splitPlaying && !a.desktopSplitWindowHidden(s) {
@@ -577,6 +670,9 @@ func (a *app) desktopWakeRequirement(s *desktopMediaPowerState) (keep, display b
 // or hidden. The platform query is throttled to once a second because the
 // player publishes playback state every frame.
 func (a *app) desktopPlayerWindowHidden(s *desktopMediaPowerState) bool {
+	if s.appHidden {
+		return true
+	}
 	if s.hooks.playerHidden != nil {
 		return s.hooks.playerHidden()
 	}
@@ -600,6 +696,9 @@ func (a *app) desktopPlayerWindowHidden(s *desktopMediaPowerState) bool {
 // desktopSplitWindowHidden reports whether the multi-view split window is
 // minimized or hidden.
 func (a *app) desktopSplitWindowHidden(s *desktopMediaPowerState) bool {
+	if s.appHidden {
+		return true
+	}
 	if s.hooks.splitHidden != nil {
 		return s.hooks.splitHidden()
 	}
@@ -669,6 +768,7 @@ func (a *app) syncDesktopDisplayAwake() {
 	if s == nil || !s.started {
 		return
 	}
+	s.syncHiddenRelayPoll(a)
 	keep, display := a.desktopWakeRequirement(s)
 	if s.suspended || !keep {
 		s.releaseWakeLock()
@@ -765,6 +865,7 @@ func (s *desktopMediaPowerState) suspend(a *app) {
 	reconnectOnWake := a.playerWakeReconnectPending()
 	s.cancelResume()
 	s.suspended = true
+	s.stopHiddenRelayPoll()
 	s.releaseWakeLock()
 	live := a.isDesktopLivePlayback(a.effectivePlayerDuration())
 	// A live EOF can arrive just before suspend, before the frame watchdog
@@ -972,6 +1073,7 @@ func (a *app) shutdownDesktopMediaAndPower() {
 	}
 	s := value.(*desktopMediaPowerState)
 	s.cancelResume()
+	s.stopHiddenRelayPoll()
 	s.releaseWakeLock()
 	s.clearNowPlaying()
 	for _, off := range s.unsubscribe {

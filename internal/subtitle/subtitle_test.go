@@ -1363,30 +1363,12 @@ func TestProviderMetadataGuardPinsProxiedTarget(t *testing.T) {
 		}
 	})
 
-	t.Run("http", func(t *testing.T) {
-		rawProxy, seen, _ := serveProxy(t, false)
-		guard := newGuard(t, rawProxy, resolver)
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/translate?x=1", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := guard.RoundTrip(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		got := <-seen
-		if got.err != nil || got.connectTarget != "203.0.113.10:80" || got.httpHost != host || got.path != "/translate" {
-			t.Fatalf("proxied request = %+v", got)
-		}
-	})
-
 	t.Run("mapped IPv6 answer is normalized", func(t *testing.T) {
-		rawProxy, seen, _ := serveProxy(t, false)
+		rawProxy, seen, _ := serveProxy(t, true)
 		guard := newGuard(t, rawProxy, func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("::ffff:203.0.113.10")}, nil
 		})
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/translate", nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/translate", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1396,17 +1378,17 @@ func TestProviderMetadataGuardPinsProxiedTarget(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		got := <-seen
-		if got.err != nil || got.connectTarget != "203.0.113.10:80" {
+		if got.err != nil || got.connectTarget != "203.0.113.10:443" {
 			t.Fatalf("mapped IPv6 CONNECT target = %+v, want the IPv4 form", got)
 		}
 	})
 
 	t.Run("zoned IPv6 answer is normalized", func(t *testing.T) {
-		rawProxy, seen, _ := serveProxy(t, false)
+		rawProxy, seen, _ := serveProxy(t, true)
 		guard := newGuard(t, rawProxy, func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("2001:4860:4860::8888%eth0")}, nil
 		})
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/translate", nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/translate", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1416,7 +1398,7 @@ func TestProviderMetadataGuardPinsProxiedTarget(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		got := <-seen
-		if got.err != nil || got.connectTarget != "[2001:4860:4860::8888]:80" {
+		if got.err != nil || got.connectTarget != "[2001:4860:4860::8888]:443" {
 			t.Fatalf("zoned IPv6 CONNECT target = %+v, want the zone stripped", got)
 		}
 	})
@@ -1585,7 +1567,7 @@ func TestProviderMetadataGuardCancellationAbortsStalledTunnel(t *testing.T) {
 		},
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/translate", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/translate", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

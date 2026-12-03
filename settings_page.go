@@ -3856,7 +3856,7 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 	}
 	if sel.Settings || closePlayer {
 		// A restore can replace the subtitle preferences under a live session: stop the
-		// running ASR capture and cancel in-flight translation/extraction (Codex #2 P0-5).
+		// running ASR capture and cancel in-flight translation/extraction.
 		a.resetSubtitlePipelines()
 	}
 	if sel.Favorites || sel.UserProxies {
@@ -6885,7 +6885,9 @@ func (a *app) downloadASRModelAsync(target subtitle.ASRModelSpec, force bool) {
 		})
 		offMu.Unlock()
 	}
+	done := a.beginShutdownWorker()
 	go func() {
+		defer done()
 		defer func() {
 			if offClose != nil {
 				offClose()

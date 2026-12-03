@@ -368,6 +368,9 @@ open class KSPlayerLayer: NSObject {
     // Pause changes playback intent even before this engine has been opened.
     private var hasStartedPreparing = false
     #if os(macOS)
+    @MainActor package var managesDisplaySleep = true {
+        didSet { updateDisplaySleepAssertion() }
+    }
     private(set) var holdsSleepAssertion = false
     private var sleepPreventionRequested = false
     private var playbackWindowHidden = false
@@ -530,7 +533,7 @@ open class KSPlayerLayer: NSObject {
 
     @MainActor
     package func updateDisplaySleepAssertion() {
-        let enabled = sleepPreventionRequested && (
+        let enabled = managesDisplaySleep && sleepPreventionRequested && (
             !playbackWindowHidden || isPictureInPictureActive || isPipActive ||
                 player.pipController?.isPictureInPictureActive == true
         )

@@ -1575,8 +1575,8 @@ func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 		Title:                title,
 		Width:                640,
 		Height:               700,
-		MinWidth:             480,
-		MinHeight:            520,
+		MinWidth:             windowStateMinSizes["quick-play-window"].width,
+		MinHeight:            windowStateMinSizes["quick-play-window"].height,
 		StateKey:             "quick-play-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -1624,8 +1624,8 @@ func scanWindowOptions(title string, content mygo.Content) mygo.WindowOptions {
 		Title:           title,
 		Width:           900,
 		Height:          600,
-		MinWidth:        680,
-		MinHeight:       440,
+		MinWidth:        windowStateMinSizes["scan-window"].width,
+		MinHeight:       windowStateMinSizes["scan-window"].height,
 		StateKey:        "scan-window",
 		AutoHideMenuBar: true,
 		BackgroundColor: "light-dark(#f8f8f8, #000000)",
@@ -1694,8 +1694,8 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 		Title:                title,
 		Width:                1120,
 		Height:               740,
-		MinWidth:             780,
-		MinHeight:            520,
+		MinWidth:             windowStateMinSizes["browser-window"].width,
+		MinHeight:            windowStateMinSizes["browser-window"].height,
 		StateKey:             "browser-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -1756,8 +1756,8 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 		Title:                title,
 		Width:                1160,
 		Height:               700,
-		MinWidth:             760,
-		MinHeight:            460,
+		MinWidth:             windowStateMinSizes["split-window"].width,
+		MinHeight:            windowStateMinSizes["split-window"].height,
 		StateKey:             "split-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -1906,8 +1906,8 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 		Title:                title,
 		Width:                820,
 		Height:               660,
-		MinWidth:             700,
-		MinHeight:            520,
+		MinWidth:             windowStateMinSizes["settings-window"].width,
+		MinHeight:            windowStateMinSizes["settings-window"].height,
 		StateKey:             "settings-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -1994,8 +1994,8 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 		Title:                title,
 		Width:                380,
 		Height:               580,
-		MinWidth:             320,
-		MinHeight:            400,
+		MinWidth:             windowStateMinSizes["player-info-window"].width,
+		MinHeight:            windowStateMinSizes["player-info-window"].height,
 		StateKey:             "player-info-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -2043,8 +2043,8 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 		Title:                title,
 		Width:                380,
 		Height:               640,
-		MinWidth:             320,
-		MinHeight:            420,
+		MinWidth:             windowStateMinSizes["player-epg-window"].width,
+		MinHeight:            windowStateMinSizes["player-epg-window"].height,
 		StateKey:             "player-epg-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -2092,8 +2092,8 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 		Title:                title,
 		Width:                420,
 		Height:               540,
-		MinWidth:             360,
-		MinHeight:            400,
+		MinWidth:             windowStateMinSizes["player-cast-window"].width,
+		MinHeight:            windowStateMinSizes["player-cast-window"].height,
 		StateKey:             "player-cast-window",
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
 		TitleBarHeight:       platformTitleBarHeight(),
@@ -2149,7 +2149,7 @@ func playerWindowOptions(title string, pinned bool, content mygo.Content) mygo.W
 		Height:            playerWindowHeight,
 		MinWidth:          playerWindowMinWidth,
 		MinHeight:         playerWindowMinHeight,
-		StateKey:          "player-window",
+		StateKey:          playerWindowStateKey,
 		HideWindowButtons: runtime.GOOS == "windows" || runtime.GOOS == "linux",
 		AutoHideMenuBar:   true,
 		TitleBarStyle:     mygo.TitleBarHidden,
@@ -2632,7 +2632,7 @@ var playerWindowBoundsApplier func(w *mygo.Window, bounds mygo.Rectangle, pinned
 // a window is minimized (its origin sits near -32000). Persisting such a frame
 // would shrink or displace the player on its next open.
 func playerWindowBoundsUsable(b mygo.Rectangle) bool {
-	if b.Width < 1 || b.Height < 1 || b.Width > 32767 || b.Height > 32767 {
+	if b.Width <= 1 || b.Height <= 1 || b.Width > 32767 || b.Height > 32767 {
 		return false
 	}
 	return b.X > -30000 && b.Y > -30000
@@ -2725,6 +2725,20 @@ func mergePlayerWindowStateOverride(
 	return merged
 }
 
+var windowStateMinSizes = map[string]struct{ width, height int }{
+	"main-window":        {minWindowWidth, minWindowHeight},
+	playerWindowStateKey: {playerWindowMinWidth, playerWindowMinHeight},
+	"split-window":       {760, 460},
+	"browser-window":     {780, 520},
+	"settings-window":    {700, 520},
+	"quick-play-window":  {480, 520},
+	"scan-window":        {680, 440},
+	"config-form-window": {configFormMinWidth, configFormMinHeight},
+	"player-info-window": {320, 400},
+	"player-epg-window":  {320, 420},
+	"player-cast-window": {360, 400},
+}
+
 func (s playerWindowStateStore) LoadWindowStates() (map[string]mygo.WindowState, error) {
 	path, err := s.windowStatePath()
 	if err != nil {
@@ -2740,6 +2754,19 @@ func (s playerWindowStateStore) LoadWindowStates() (map[string]mygo.WindowState,
 	var states map[string]mygo.WindowState
 	if err := json.Unmarshal(data, &states); err != nil {
 		return nil, err // a damaged file is ignored and replaced by the next save
+	}
+	for key, ws := range states {
+		if !playerWindowBoundsUsable(mygo.Rectangle{X: ws.X, Y: ws.Y, Width: ws.Width, Height: ws.Height}) {
+			delete(states, key)
+			continue
+		}
+		minSize := windowStateMinSizes[key]
+		if ws.Width < minSize.width || ws.Height < minSize.height {
+			ws.Width = max(ws.Width, minSize.width)
+			ws.Height = max(ws.Height, minSize.height)
+			ws.PixelX, ws.PixelY, ws.PixelWidth, ws.PixelHeight = 0, 0, 0, 0
+			states[key] = ws
+		}
 	}
 	if s.manager != nil {
 		if ws, ok := states[playerWindowStateKey]; ok && windowStateIsUsableNormal(ws) {
@@ -2760,6 +2787,23 @@ func (s playerWindowStateStore) SaveWindowStates(states map[string]mygo.WindowSt
 		override, ok := s.manager.playerStateOverride, s.manager.playerStateOverrideSet
 		clamped, hasClamped := s.manager.playerStateOverrideClamped, s.manager.playerStateOverrideHasClamped
 		inMiniOrFromMini := s.manager.playerFullScreenFromMini || (s.manager.app != nil && s.manager.app.player.miniMode)
+		if !ok && inMiniOrFromMini {
+			bounds := s.manager.playerMiniSavedBounds
+			if s.manager.playerMiniHasBounds && playerWindowBoundsUsable(bounds) {
+				override = mygo.WindowState{
+					X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: bounds.Height,
+					Maximized: s.manager.playerMiniWasMaximized,
+				}
+				if last := s.manager.playerLastNormalState; s.manager.playerLastNormalStateSet && windowStateMatchesRect(last, bounds) {
+					override.PixelX, override.PixelY = last.PixelX, last.PixelY
+					override.PixelWidth, override.PixelHeight = last.PixelWidth, last.PixelHeight
+				}
+				ok = true
+			} else if s.manager.playerLastNormalStateSet {
+				override, ok = s.manager.playerLastNormalState, true
+				override.FullScreen = false
+			}
+		}
 		if !ok && !inMiniOrFromMini {
 			if ws, hasWS := states[playerWindowStateKey]; hasWS && windowStateIsUsableNormal(ws) {
 				s.manager.playerLastNormalState = ws
