@@ -128,6 +128,7 @@ func TestSettingsPreviewControlUsesSharedLimit(t *testing.T) {
 }
 
 func TestSettingsTranslationSwitchesNativeSubtitleRenderer(t *testing.T) {
+	pinEmbeddedSubtitleExtraction(t, true, nil)
 	a := newApp()
 	a.settingsCategoryID = "ai"
 	a.player.sessionActive = true

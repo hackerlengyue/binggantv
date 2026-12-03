@@ -13,6 +13,7 @@ import (
 )
 
 func TestWave33LaneCEmbeddedSubtitleDiscovery(t *testing.T) {
+	pinEmbeddedSubtitleExtraction(t, true, nil)
 	for _, first := range []string{"snapshot", "probe"} {
 		t.Run(first, func(t *testing.T) {
 			a, surf, req := round70TestApp(t, player.BackendSnapshot{State: "loading"})

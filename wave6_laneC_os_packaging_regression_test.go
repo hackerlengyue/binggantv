@@ -466,6 +466,7 @@ $WixDir = Join-Path $Root 'wix'
 $WxsPath = Join-Path $WixDir 'fixture.wxs'
 $Version = ''
 $MsiVersion = '1.2.3'
+$UrlHandlerExe = 'fixture-handler.exe'
 $hasFFmpeg = $hasFFprobe = $hasLibmpv = $false
 function Write-Step([string]$Message) {}
 `

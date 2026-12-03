@@ -230,7 +230,9 @@ func TestWave5LaneDStableBackupReopensPrimary(t *testing.T) {
 			}
 			t.Cleanup(vp.Close)
 			a.attachVideoPlayer(vp, nil, &player.Session{}, nil, backup.URL(), "", nil, "", false, false, a.player.loadReqID)
-			ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			tester := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			tester.Advance(time.Second)
+			tester.Frame()
 			a.player.loadErr = failed.Error
 			a.handlePlaybackFailure(a.player.loadReqID)
 			if a.player.activeRoute != 0 || a.player.loadErr != "" {

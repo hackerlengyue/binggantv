@@ -339,7 +339,7 @@ func TestReview10TombstoneStampDetectsReplacement(t *testing.T) {
 
 	// Replace the rejected file with a distinct file of the same size and
 	// modification time. Only the file identity can tell them apart.
-	if err := os.Remove(path); err != nil {
+	if err := os.Rename(path, path+".old"); err != nil {
 		t.Fatal(err)
 	}
 	review9BWrite(t, path, bytes.Repeat([]byte{'x'}, len(raw)))

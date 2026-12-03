@@ -233,6 +233,7 @@ var dictEnExtra3 = map[string]string{
 	"小时":     "h",
 	"天":      "days",
 	"连接失败":   "Connection failed",
+	"播放失败：":  "Playback failed: ",
 	"播放失败":   "Playback failed",
 	"网络错误":   "Network error",
 	"已保存":    "Saved",

@@ -195,6 +195,9 @@ func TestWindowsPackagerBOMAndWiXManifestValid(t *testing.T) {
 	copy(dll[64:], "PE\x00\x00")
 	binary.LittleEndian.PutUint16(dll[68:], 0x8664)
 	script := filepath.Join(scripts, "package_windows.ps1")
+	// Capture the generated manifest before the packager removes its private work directory.
+	raw = bytes.Replace(raw, []byte(`Write-Step "Wrote WiX manifest: $WxsPath"`),
+		[]byte(`Copy-Item -LiteralPath $WxsPath -Destination (Join-Path $Root 'fixture.wxs')`), 1)
 	for name, data := range map[string][]byte{
 		script:                             raw,
 		filepath.Join(dir, "mygo.json"):    manifest,
@@ -244,7 +247,7 @@ func TestWindowsPackagerBOMAndWiXManifestValid(t *testing.T) {
 			t.Errorf("ZIP payload %s: %v", name, err)
 		}
 	}
-	wxs, err := os.ReadFile(filepath.Join(dir, "build", "wix-amd64", "binggantv.wxs"))
+	wxs, err := os.ReadFile(filepath.Join(dir, "fixture.wxs"))
 	if err != nil {
 		t.Fatal(err)
 	}

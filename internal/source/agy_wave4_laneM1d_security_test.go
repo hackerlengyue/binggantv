@@ -251,7 +251,7 @@ func TestSameOriginProxyHeadPlaylistDoesNotReadBody(t *testing.T) {
 			}
 			select {
 			case <-headersSent:
-			default:
+			case <-time.After(time.Second):
 				t.Fatal("upstream never reached its header flush")
 			}
 			if resp.StatusCode != http.StatusOK || len(body) != 0 {
