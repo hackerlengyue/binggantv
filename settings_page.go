@@ -2419,6 +2419,19 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
 			a.resetNativeFallbackForSettingsChange()
 		}
+		if a.settings.allowVolumeBoost != prevSettings.allowVolumeBoost {
+			// Turning the boost off pulls a boosted volume back to 100% on the
+			// live engine and in the persisted preference.
+			if !a.settings.allowVolumeBoost && a.player.volume > 1 {
+				a.player.volume = 1
+				a.settings.playbackVolume = min(a.settings.playbackVolume, 1)
+			}
+			a.reportDLNAReceivedAudio(true, false)
+			a.applyPlayerAudio(true, false)
+		}
+		if a.settings.loopMode != prevSettings.loopMode {
+			a.applyPlayerLoopMode()
+		}
 		// Turning off deinterlace or double-rate while playing should apply cleanly on reload.
 		if (a.settings.hardwareDecode != prevSettings.hardwareDecode ||
 			a.settings.forceAVSync != prevSettings.forceAVSync ||
@@ -2805,7 +2818,10 @@ func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed
 		prev.playbackVolume != cur.playbackVolume ||
 		prev.videoQualityEnhancement != cur.videoQualityEnhancement ||
 		prev.videoFrameInterpolation != cur.videoFrameInterpolation ||
-		prev.forceAVSync != cur.forceAVSync {
+		prev.forceAVSync != cur.forceAVSync ||
+		prev.allowVolumeBoost != cur.allowVolumeBoost ||
+		prev.mouseWheelMode != cur.mouseWheelMode ||
+		prev.loopMode != cur.loopMode {
 		scope |= winScopePlayer | winScopeSplit
 	}
 	if scope == winScopeNone {
@@ -4687,6 +4703,13 @@ func (a *app) renderAPTVSettingsVideo(c *ui.Context) {
 		lobeSettingsRow(c, tr("默认画面比例"), tr("打开频道时默认使用的画面缩放比例"), true, func() {
 			lobeSelectTranslated(c, "set-aspect", &a.settings.defaultAspect, []string{"自动", "16:9", "铺满", "4:3"}, tr, 164, false)
 		})
+		lobeSettingsRow(c, tr("播放器滚轮行为"), tr("在播放画面上滚动滚轮时的操作"), true, func() {
+			lobeSelectOptions(c.Key("set-wheel-mode"), &a.settings.mouseWheelMode, []field.SelectOption{
+				{Value: "volume", Label: tr("调节音量")},
+				{Value: "channel", Label: tr("切换频道")},
+				{Value: "disabled", Label: tr("禁用")},
+			}, 164, false)
+		})
 	})
 
 	lobeSettingsGroup(c.Key("fs-sub"), tr("字幕"), func() {
@@ -4723,6 +4746,7 @@ func (a *app) renderAPTVSettingsVideo(c *ui.Context) {
 		// APTV Ch. 5.9.2 强制音画同步: adds +genpts and a resample/async audio filter in FFmpeg.
 		lobeSettingsSwitchRowWithLabel(c, "set-force-avsync", tr("强制音画同步"), tr("强制以音频为基准对齐时间戳，改善音画不同步"), tr("切换强制音画同步"), &a.settings.forceAVSync, true, false)
 		lobeSettingsSwitchRow(c, "set-second-open", tr("起播秒开"), tr("减少起播探测耗时以加快频道打开速度"), &a.settings.secondOpen, true)
+		lobeSettingsSwitchRow(c, "set-volume-boost", tr("允许音量增益（最高 200％）"), tr("允许播放器音量超过 100％，系统 AVPlayer 播放 HLS 时仍为 100％"), &a.settings.allowVolumeBoost, true)
 		lobeSettingsSwitchRow(c, "set-clear-switch", tr("换台黑屏"), tr("切换频道时先清空上一帧画面"), &a.settings.clearVideoOnSwitch, true)
 		lobeSettingsSwitchRow(c, "set-auto-next", tr("自动下一频道"), tr("当前频道播放失败时自动切台"), &a.settings.autoPlayNext, true)
 		lobeSettingsSwitchRow(c, "set-show-info", tr("显示频道信息卡"), tr("切台或呼出控制栏时显示频道规格浮窗"), &a.settings.showChannelInfo, true)

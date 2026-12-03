@@ -39,7 +39,24 @@ private func clampedRate(_ rate: Double) -> Double {
 
 private func clampedVolume(_ volume: Double) -> Double {
     guard volume.isFinite else { return 1.0 }
-    return max(0.0, min(1.0, volume))
+    return max(0.0, min(2.0, volume))
+}
+
+/// clampedZoom keeps the free zoom inside the engine's supported 50%-300%.
+private func clampedZoom(_ zoom: Double) -> Double {
+    guard zoom.isFinite, zoom > 0 else { return 1.0 }
+    return max(0.5, min(3.0, zoom))
+}
+
+/// clampedPercent bounds one color-equalizer component to -100...+100.
+private func clampedPercent(_ value: Int) -> Int {
+    max(-100, min(100, value))
+}
+
+/// normalizedRotation snaps a quarter turn into {0, 90, 180, 270}.
+private func normalizedRotation(_ degrees: Int) -> Int {
+    let normalized = ((degrees % 360) + 360) % 360
+    return Int((Double(normalized) / 90.0).rounded()) % 4 * 90
 }
 
 /// Telemetry counters can contain negative sentinels or exceed the snapshot's range.
@@ -185,6 +202,25 @@ final class ApplePlayerView: NSView, Player {
     private var qualityEnhance: Bool = false
     private var frameInterp: Bool = false
 
+    /// Session-local picture geometry and color equalizer. They are applied to
+    /// `videoHostView.layer` / `contentFilters` and never persisted.
+    private var videoRotateDeg = 0
+    private var videoFlipH = false
+    private var videoFlipV = false
+    private var videoZoom = 1.0
+    private var videoBrightness = 0
+    private var videoContrast = 0
+    private var videoSaturation = 0
+    /// Loop and A-B loop state, mirrored from Go. The A-B timer is armed only
+    /// while a range exists and playback is running.
+    private var loopFileEnabled = false
+    private var abLoopA: Double = -1
+    private var abLoopB: Double = -1
+    private var abLoopTimer: Timer?
+    private var abLoopLastSeekAt: TimeInterval = 0
+    /// Bookkeeping for the AVPlayer HLS boost limitation in the snapshot.
+    private var volumeBoostSupported = false
+
     private var pollTimer: Timer?
     private var nextListenerID: UInt64 = 1
     private var listeners: [UInt64: @Sendable (PlayerSnapshot) -> Void] = [:]
@@ -278,6 +314,7 @@ final class ApplePlayerView: NSView, Player {
         // The run loop retains the timer; stop it when the Go side drops the
         // object without calling close.
         pollTimer?.invalidate()
+        abLoopTimer?.invalidate()
         runOnMainThread { [embeddedSubtitles] in embeddedSubtitles.clear() }
     }
 
@@ -309,6 +346,22 @@ final class ApplePlayerView: NSView, Player {
         audioDelayMs = req.audioDelayMs
         qualityEnhance = req.qualityEnhance
         frameInterp = req.frameInterp
+        videoRotateDeg = normalizedRotation(req.videoRotateDeg)
+        videoFlipH = req.videoFlipH
+        videoFlipV = req.videoFlipV
+        videoZoom = clampedZoom(req.videoZoom)
+        videoBrightness = clampedPercent(req.videoBrightness)
+        videoContrast = clampedPercent(req.videoContrast)
+        videoSaturation = clampedPercent(req.videoSaturation)
+        loopFileEnabled = req.loopFile
+        if req.abLoopA.isFinite, req.abLoopB.isFinite, req.abLoopA >= 0, req.abLoopB > req.abLoopA {
+            abLoopA = req.abLoopA
+            abLoopB = req.abLoopB
+        } else {
+            abLoopA = -1
+            abLoopB = -1
+        }
+        updateVolumeBoostSupport()
         lastError = ""
         lastHTTPStatus = 0
         currentPosition = 0
@@ -326,7 +379,8 @@ final class ApplePlayerView: NSView, Player {
         bindAirPlayPickerPlayer()
         attachCurrentPlayerView()
         applyPlaybackSettings()
-        applyQualityEnhance()
+        applyVideoFilters()
+        updateABLoopTimer()
         startPolling()
         emitSnapshot()
     }
@@ -375,9 +429,7 @@ final class ApplePlayerView: NSView, Player {
 
     func setVolume(v: Double) {
         desiredVolume = clampedVolume(v)
-        if let player = playerLayer?.player {
-            player.playbackVolume = Float(desiredVolume)
-        }
+        applyVolume()
     }
 
     func setMuted(m: Bool) {
@@ -472,11 +524,47 @@ final class ApplePlayerView: NSView, Player {
 
     func setQualityEnhance(enabled: Bool) {
         qualityEnhance = enabled
-        applyQualityEnhance()
+        applyVideoFilters()
     }
 
     func setFrameInterp(enabled: Bool) {
         frameInterp = enabled
+    }
+
+    func setVideoTransform(rotateDeg: Int, flipH: Bool, flipV: Bool, zoom: Double) {
+        videoRotateDeg = normalizedRotation(rotateDeg)
+        videoFlipH = flipH
+        videoFlipV = flipV
+        videoZoom = clampedZoom(zoom)
+        layoutVideoHost()
+    }
+
+    func setVideoColor(brightness: Int, contrast: Int, saturation: Int) {
+        videoBrightness = clampedPercent(brightness)
+        videoContrast = clampedPercent(contrast)
+        videoSaturation = clampedPercent(saturation)
+        applyVideoFilters()
+    }
+
+    func setLoopFile(enabled: Bool) {
+        loopFileEnabled = enabled
+        guard let options = currentOptions, let player = playerLayer?.player else { return }
+        options.isLoopPlay = enabled
+        // The AVPlayer looper is created when the item is installed. A live
+        // enable relies on moviePlayDidEnd seeking back to zero; a live disable
+        // must stop an existing looper or it would keep repeating.
+        (player as? KSAVPlayer)?.setLoopPlay(enabled)
+    }
+
+    func setABLoop(aSec: Double, bSec: Double) {
+        if aSec.isFinite, bSec.isFinite, aSec >= 0, bSec > aSec {
+            abLoopA = aSec
+            abLoopB = bSec
+        } else {
+            abLoopA = -1
+            abLoopB = -1
+        }
+        updateABLoopTimer()
     }
 
     func togglePictureInPicture() throws {
@@ -781,6 +869,7 @@ final class ApplePlayerView: NSView, Player {
         options.autoSelectEmbedSubtitle = false
         options.videoDelay = -Double(req.audioDelayMs) / 1000.0
         options.startPlayRate = Float(desiredRate)
+        options.isLoopPlay = req.loopFile
         options.canStartPictureInPictureAutomaticallyFromInline = false
 
         let minBuf = req.miniBufferSec > 0 ? req.miniBufferSec : 0.8
@@ -953,7 +1042,7 @@ final class ApplePlayerView: NSView, Player {
 
     private func applyPlaybackSettings() {
         guard let player = playerLayer?.player else { return }
-        player.playbackVolume = Float(desiredVolume)
+        applyVolume()
         player.isMuted = desiredMuted
         player.playbackRate = Float(desiredRate)
         // AirPlay video is only possible through the full AVPlayer engine:
@@ -966,6 +1055,53 @@ final class ApplePlayerView: NSView, Player {
             player.usesExternalPlaybackWhileExternalScreenIsActive = true
         }
         applyAspectMode()
+        layoutVideoHost()
+    }
+
+    /// applyVolume splits the requested level into hardware volume (0...1) and
+    /// software gain (1...2). KSPlayer's audio outputs implement the gain in
+    /// their PCM path; a progressive AVPlayer uses an MTAudioProcessingTap.
+    /// AVPlayer HLS cannot amplify and stays at 100%.
+    private func applyVolume() {
+        guard let player = playerLayer?.player else { return }
+        updateVolumeBoostSupport()
+        let hardware = Float(min(1.0, desiredVolume))
+        let gain = Float(max(1.0, desiredVolume))
+        if let me = player as? KSMEPlayer {
+            player.playbackVolume = hardware
+            me.setSoftwareGain(gain)
+        } else if let av = player as? KSAVPlayer {
+            player.playbackVolume = hardware
+            av.softwareGain = volumeBoostSupported ? gain : 1.0
+        } else {
+            player.playbackVolume = hardware
+        }
+    }
+
+    /// updateVolumeBoostSupport records whether the active engine can reach
+    /// 200% right now. KSPlayer always can; AVPlayer only for non-HLS media
+    /// whose MTAudioProcessingTap was installed.
+    private func updateVolumeBoostSupport() {
+        guard let player = playerLayer?.player else {
+            volumeBoostSupported = false
+            return
+        }
+        if player is KSMEPlayer {
+            volumeBoostSupported = true
+        } else if let av = player as? KSAVPlayer {
+            volumeBoostSupported = av.supportsSoftwareGain && !isHLSStream
+        } else {
+            volumeBoostSupported = false
+        }
+    }
+
+    /// isHLSStream classifies the current request as Apple HLS. AVPlayer
+    /// bypasses MTAudioProcessingTap on HLS, so 200% must degrade to 100%.
+    private var isHLSStream: Bool {
+        if currentOptions?.formatName == "hls" { return true }
+        guard let raw = currentRequest?.url else { return false }
+        let ext = URL(string: raw)?.pathExtension.lowercased() ?? ""
+        return ext == "m3u8" || ext == "m3u"
     }
 
     private func applyAspectMode() {
@@ -1039,36 +1175,119 @@ final class ApplePlayerView: NSView, Player {
         if embeddedSubtitles.superview === self, embeddedSubtitles.frame != targetFrame {
             embeddedSubtitles.frame = targetFrame
         }
-        if videoHostView.frame != targetFrame {
-            videoHostView.frame = targetFrame
+        // A 90°/270° layer rotates its own frame, so swap the host's width and
+        // height: the unrotated host is portrait and the rotated picture fills
+        // the same landscape box without clipping. The parent clips the
+        // overhang while the layer transform animates.
+        var hostFrame = targetFrame
+        if videoRotateDeg == 90 || videoRotateDeg == 270, targetFrame.width > 0, targetFrame.height > 0 {
+            let cx = targetFrame.midX
+            let cy = targetFrame.midY
+            let w = targetFrame.height
+            let h = targetFrame.width
+            hostFrame = CGRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h)
+        }
+        if videoHostView.frame != hostFrame {
+            videoHostView.frame = hostFrame
         }
         if let view = playerLayer?.player.view, view.superview === videoHostView, view.frame != videoHostView.bounds {
             view.frame = videoHostView.bounds
         }
+        applyVideoLayerTransform()
         applyAspectMode()
     }
 
-    private func applyQualityEnhance() {
+    /// applyVideoLayerTransform composes the zoom/flip scale and the quarter
+    /// rotation around the layer's center anchor. `embeddedSubtitles` is a
+    /// sibling of `videoHostView`, so captions stay upright and untransformed.
+    private func applyVideoLayerTransform() {
+        videoHostView.wantsLayer = true
+        guard let layer = videoHostView.layer else { return }
+        var transform = CATransform3DIdentity
+        if videoRotateDeg != 0 {
+            transform = CATransform3DRotate(
+                transform,
+                -CGFloat(videoRotateDeg) * .pi / 180,
+                0, 0, 1
+            )
+        }
+        let sx = CGFloat(videoZoom * (videoFlipH ? -1 : 1))
+        let sy = CGFloat(videoZoom * (videoFlipV ? -1 : 1))
+        transform = CATransform3DScale(transform, sx, sy, 1)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = transform
+        CATransaction.commit()
+    }
+
+    /// applyVideoFilters composes every Core Image effect the player supports:
+    /// the optional sharpen pass, and a single CIColorControls that carries both
+    /// the quality-enhancement baseline and the user's equalizer. When nothing
+    /// is active it clears contentFilters so a neutral stream pays no CI/HDR
+    /// conversion cost at all.
+    private func applyVideoFilters() {
         videoHostView.wantsLayer = true
         // NSView.contentFilters is the AppKit-sanctioned way to run Core Image
         // over a layer-backed view and its subviews; assigning layer.filters
         // alone needs layerUsesCoreImageFilters and silently does nothing
         // otherwise.
-        guard qualityEnhance else {
+        let colorActive = videoBrightness != 0 || videoContrast != 0 || videoSaturation != 0
+        guard qualityEnhance || colorActive else {
             videoHostView.contentFilters = []
             return
         }
         var filters: [CIFilter] = []
-        if let sharpen = CIFilter(name: "CISharpenLuminance") {
+        if qualityEnhance, let sharpen = CIFilter(name: "CISharpenLuminance") {
             sharpen.setValue(0.45, forKey: kCIInputSharpnessKey)
             filters.append(sharpen)
         }
         if let color = CIFilter(name: "CIColorControls") {
-            color.setValue(1.06, forKey: kCIInputContrastKey)
-            color.setValue(1.05, forKey: kCIInputSaturationKey)
+            let brightness = Float(videoBrightness) / 100.0 * 0.5
+            let contrastBase = qualityEnhance ? 1.06 : 1.0
+            let contrast = contrastBase * max(0.25, min(2.0, 1.0 + Float(videoContrast) / 100.0 * 0.75))
+            let saturationBase = qualityEnhance ? 1.05 : 1.0
+            let saturation = saturationBase * max(0.0, min(2.0, 1.0 + Float(videoSaturation) / 100.0))
+            color.setValue(brightness, forKey: kCIInputBrightnessKey)
+            color.setValue(contrast, forKey: kCIInputContrastKey)
+            color.setValue(saturation, forKey: kCIInputSaturationKey)
             filters.append(color)
         }
         videoHostView.contentFilters = filters
+    }
+
+    // MARK: - A-B loop
+
+    /// updateABLoopTimer keeps the 50 ms A-B poll armed only while a valid
+    /// range exists and the engine is actually playing.
+    private func updateABLoopTimer() {
+        guard abLoopB > abLoopA, abLoopA >= 0, stateString == "playing", playerLayer != nil else {
+            abLoopTimer?.invalidate()
+            abLoopTimer = nil
+            return
+        }
+        guard abLoopTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stepABLoop()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        abLoopTimer = timer
+    }
+
+    private func stepABLoop() {
+        guard abLoopB > abLoopA, abLoopA >= 0, stateString == "playing", let layer = playerLayer else {
+            updateABLoopTimer()
+            return
+        }
+        let position = layer.player.currentPlaybackTime
+        guard position.isFinite, position >= abLoopB else { return }
+        // A seek takes a moment to land; re-seeking every 50 ms would flood the
+        // engine, so the position is only pulled back once per 300 ms.
+        let now = CACurrentMediaTime()
+        guard now - abLoopLastSeekAt >= 0.3 else { return }
+        abLoopLastSeekAt = now
+        seek(posSec: abLoopA)
     }
 
     private func startPolling() {
@@ -1093,6 +1312,12 @@ final class ApplePlayerView: NSView, Player {
         embeddedSubtitles.removeFromSuperview()
         desiredPlaying = false
         stopPolling()
+        abLoopTimer?.invalidate()
+        abLoopTimer = nil
+        abLoopA = -1
+        abLoopB = -1
+        abLoopLastSeekAt = 0
+        volumeBoostSupported = false
         pipActiveCancellable?.cancel()
         pipActiveCancellable = nil
         airPlayPicker?.player = nil
@@ -1156,7 +1381,8 @@ final class ApplePlayerView: NSView, Player {
                 audioTracks: [],
                 subtitleTracks: [],
                 dynamicRange: "",
-                httpStatus: lastHTTPStatus
+                httpStatus: lastHTTPStatus,
+                volumeBoostSupported: false
             )
         }
 
@@ -1468,6 +1694,7 @@ final class ApplePlayerView: NSView, Player {
             pipActive = controller?.isPictureInPictureActive ?? false
             pipSupported = pipActive || controller?.isPictureInPicturePossible == true
         }
+        updateVolumeBoostSupport()
 
         return PlayerSnapshot(
             state: stateString,
@@ -1493,7 +1720,8 @@ final class ApplePlayerView: NSView, Player {
             audioTracks: mappedAudioTracks,
             subtitleTracks: mappedSubtitleTracks,
             dynamicRange: dynamicRange,
-            httpStatus: lastHTTPStatus
+            httpStatus: lastHTTPStatus,
+            volumeBoostSupported: volumeBoostSupported
         )
     }
 
@@ -1675,6 +1903,7 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
         default:
             break
         }
+        updateABLoopTimer()
         emitSnapshot()
         if layer === playerLayer,
            (state == .paused && stateString == "paused") || (state == .playedToTheEnd && stateString == "ended")
@@ -1694,6 +1923,8 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
     func player(layer: KSPlayerLayer, finish error: Error?) {
         guard layer === playerLayer else { return }
         desiredPlaying = false
+        abLoopTimer?.invalidate()
+        abLoopTimer = nil
         if let error {
             let described = describePlaybackError(error, player: layer.player)
             lastError = described.message

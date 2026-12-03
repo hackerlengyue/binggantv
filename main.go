@@ -218,6 +218,11 @@ type uiSettings struct {
 	videoFrameInterpolation bool
 	forceAVSync             bool
 
+	// Tier-2 player controls (portable preferences).
+	allowVolumeBoost bool   // 200% volume boost ceiling
+	mouseWheelMode   string // "volume" / "channel" / "disabled"
+	loopMode         string // "off" / "single" / "list"
+
 	// APTV Ch. 13.1 global proxy selection, translation provider overrides & UX flags.
 	selectProxyID             string // saved model.UserProxy ID used as the global proxy
 	subDeepLCustom            bool
@@ -341,6 +346,9 @@ type persistedSettingsDTO struct {
 	VideoQualityEnhancement   bool     `json:"videoQualityEnhancement,omitempty"`
 	VideoFrameInterpolation   bool     `json:"videoFrameInterpolation,omitempty"`
 	ForceAVSync               bool     `json:"forceAVSync,omitempty"`
+	AllowVolumeBoost          bool     `json:"allowVolumeBoost,omitempty"`
+	MouseWheelMode            string   `json:"mouseWheelMode,omitempty"`
+	LoopMode                  string   `json:"loopMode,omitempty"`
 	SelectProxyID             string   `json:"selectProxyID,omitempty"`
 	SubDeepLCustom            bool     `json:"subDeepLCustom,omitempty"`
 	SubMTranCustom            bool     `json:"subMTranCustom,omitempty"`
@@ -529,7 +537,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 	subMainBold := s.subMainBold
 	subOrigBgOpacity := sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
 	subOrigOutlineWidth := sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
-	playbackVolume := sanitizeFloat64(s.playbackVolume, def.playbackVolume, 0, 1)
+	playbackVolume := sanitizeFloat64(s.playbackVolume, def.playbackVolume, 0, playerVolumeBoostMax)
 	showBlankConfigTip := s.showBlankConfigTip
 	return persistedSettingsDTO{
 		Appearance:                s.appearance,
@@ -645,6 +653,9 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		VideoQualityEnhancement:   s.videoQualityEnhancement,
 		VideoFrameInterpolation:   s.videoFrameInterpolation,
 		ForceAVSync:               s.forceAVSync,
+		AllowVolumeBoost:          s.allowVolumeBoost,
+		MouseWheelMode:            sanitizeEnum(s.mouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled"),
+		LoopMode:                  sanitizeEnum(s.loopMode, def.loopMode, "off", "single", "list"),
 		SelectProxyID:             strings.TrimSpace(s.selectProxyID),
 		SubDeepLCustom:            s.subDeepLCustom,
 		SubMTranCustom:            s.subMTranCustom,
@@ -703,7 +714,13 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 	}
 	playbackVolume := def.playbackVolume
 	if d.PlaybackVolume != nil {
-		playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, 1)
+		// A restored volume above 100% only survives when that device opted
+		// into the boost ceiling; otherwise it is clamped back to full volume.
+		maxVol := 1.0
+		if d.AllowVolumeBoost {
+			maxVol = playerVolumeBoostMax
+		}
+		playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, maxVol)
 	}
 	allowedSubTargetLangs := append(slices.Clone(subtitleTargetLanguageOptions), "繁體中文")
 	s := uiSettings{
@@ -820,6 +837,9 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		videoQualityEnhancement:   d.VideoQualityEnhancement,
 		videoFrameInterpolation:   d.VideoFrameInterpolation,
 		forceAVSync:               d.ForceAVSync,
+		allowVolumeBoost:          d.AllowVolumeBoost,
+		mouseWheelMode:            sanitizeEnum(d.MouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled"),
+		loopMode:                  sanitizeEnum(d.LoopMode, def.loopMode, "off", "single", "list"),
 		selectProxyID:             strings.TrimSpace(d.SelectProxyID),
 		subDeepLCustom:            d.SubDeepLCustom,
 		subMTranCustom:            d.SubMTranCustom,
@@ -965,6 +985,9 @@ func defaultUISettings() uiSettings {
 		videoQualityEnhancement: false,
 		videoFrameInterpolation: false,
 		forceAVSync:             false,
+		allowVolumeBoost:        false,
+		mouseWheelMode:          "volume",
+		loopMode:                "off",
 
 		// APTV Ch. 13.1 proxy, translation & UX flag defaults.
 		selectProxyID:             "",
@@ -1085,6 +1108,12 @@ type playerUIState struct {
 	frameInterp       bool
 	dlnaModalOpen     bool
 	statusHint        string
+
+	// Session-local picture controls. Reset to neutral on every channel switch
+	// and on close, so one rotated camera stream never leaks into the next
+	// channel. They are deliberately absent from ui_state_v1.
+	videoTransform player.VideoTransform
+	videoColor     player.VideoColor
 
 	// Active native video, fusion audio, & relay playback runtime.
 	video                *ui.VideoPlayer
@@ -1796,16 +1825,18 @@ func defaultDemoConfigs() ([]*model.Config, []model.Favorite) {
 // preference is unset or invalid.
 const defaultPlaybackVolume = 1.0
 
-// clampPlaybackVolume normalizes the persisted playback volume to [0,1],
-// falling back to full volume for unset or invalid values.
-func clampPlaybackVolume(v float64) float64 {
-	return sanitizeFloat64(v, defaultPlaybackVolume, 0, 1)
+// clampPlaybackVolume normalizes the persisted playback volume to [0,1], or
+// [0,2] when the volume-boost preference is enabled, falling back to full
+// volume for unset or invalid values.
+func clampPlaybackVolume(v float64, allowBoost bool) float64 {
+	return clampPlayerVolume(v, allowBoost)
 }
 
 func defaultPlayerState(s uiSettings) playerUIState {
 	st := playerUIState{
 		playing:              true,
-		volume:               clampPlaybackVolume(s.playbackVolume),
+		volume:               clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost),
+		videoTransform:       neutralPlayerVideoTransform(),
 		rateIdx:              2,
 		dlnaVolume:           50,
 		dlnaStatus:           dlna.CastStatus{State: dlna.CastIdle},
@@ -1835,7 +1866,11 @@ func (p *playerUIState) applyPreferences(s uiSettings) {
 	// session keeps the volume the user set there; applyPreferences also runs
 	// on every channel switch, which must not reset it.
 	if !p.sessionActive {
-		p.volume = clampPlaybackVolume(s.playbackVolume)
+		p.volume = clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost)
+	} else if !s.allowVolumeBoost && p.volume > 1 {
+		// Turning the boost preference off mid-session must not leave the
+		// engine above 100% where a later Open would silently clamp.
+		p.volume = 1
 	}
 	if s.subtitleSelection == "关闭" {
 		p.subtitleMode = 0

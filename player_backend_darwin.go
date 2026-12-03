@@ -258,6 +258,42 @@ func (s *appleNativeSurface) SetFrameInterp(enabled bool) {
 	s.engine.SetFrameInterp(enabled)
 }
 
+// SetVideoTransform implements player.PlaybackBackend. The Swift side clamps
+// and normalizes the values again, so this is a thin bridge.
+func (s *appleNativeSurface) SetVideoTransform(t player.VideoTransform) {
+	if !s.usable() {
+		return
+	}
+	t = player.NormalizeVideoTransform(t)
+	s.engine.SetVideoTransform(t.RotateDeg, t.FlipH, t.FlipV, t.Zoom)
+}
+
+// SetVideoColor implements player.PlaybackBackend.
+func (s *appleNativeSurface) SetVideoColor(c player.VideoColor) {
+	if !s.usable() {
+		return
+	}
+	c = player.ClampVideoColor(c)
+	s.engine.SetVideoColor(c.Brightness, c.Contrast, c.Saturation)
+}
+
+// SetLoopFile implements player.PlaybackBackend.
+func (s *appleNativeSurface) SetLoopFile(enabled bool) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetLoopFile(enabled)
+}
+
+// SetABLoop implements player.PlaybackBackend. A negative A or B <= A clears
+// the loop on the Swift side as well.
+func (s *appleNativeSurface) SetABLoop(aSec, bSec float64) {
+	if !s.usable() {
+		return
+	}
+	s.engine.SetABLoop(aSec, bSec)
+}
+
 // Snapshot implements player.PlaybackBackend. A closed surface answers the
 // zero snapshot without a native round trip.
 func (s *appleNativeSurface) Snapshot() player.BackendSnapshot {

@@ -45,7 +45,10 @@ struct AVKitPiPSleepAssertionTests {
             timeoutSec: 0, forceAVSync: false, hardwareDecode: false, secondOpen: false,
             miniBufferSec: 0.8, autoDeinterlace: false, deinterlaceDoubleRate: false,
             rtspOverTCP: false, audioDelayMs: 0, qualityEnhance: false, frameInterp: false,
-            aspectMode: 0, autoPlay: false, volume: 1, muted: false, rate: 1
+            aspectMode: 0, autoPlay: false, volume: 1, muted: false, rate: 1,
+            videoRotateDeg: 0, videoFlipH: false, videoFlipV: false, videoZoom: 1,
+            videoBrightness: 0, videoContrast: 0, videoSaturation: 0,
+            loopFile: false, abLoopA: -1, abLoopB: -1
         ))
         let layer = try #require(view.playerLayer)
         let engine = TestAVPlayer(url: layer.url, options: layer.options)

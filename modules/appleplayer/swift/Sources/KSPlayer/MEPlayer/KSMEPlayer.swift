@@ -425,6 +425,18 @@ extension KSMEPlayer: MediaPlayerProtocol {
         }
     }
 
+    /// setSoftwareGain applies the 100%-200% boost in the audio output's PCM
+    /// path (hardware volume stays <= 1.0). Outputs without a gain stage ignore
+    /// it, which is also why the snapshot reports the capability.
+    public func setSoftwareGain(_ gain: Float) {
+        let clamped = max(1, min(2, gain))
+        if let engine = audioOutput as? AudioEnginePlayer {
+            engine.softwareGain = clamped
+        } else if let renderer = audioOutput as? AudioRendererPlayer {
+            renderer.softwareGain = clamped
+        }
+    }
+
     public var isPlaying: Bool { playbackState == .playing }
 
     @MainActor

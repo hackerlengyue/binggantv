@@ -35,16 +35,21 @@ type fakeNativePlayerSurface struct {
 	paused  bool
 	stopped bool
 
-	seekPos       float64
-	volume        float64
-	muted         bool
-	rate          float64
-	aspectMode    int
-	audioDelayMs  int
-	audioTrack    int
-	subtitleTrack int
-	quality       bool
-	frameInterp   bool
+	seekPos        float64
+	volume         float64
+	muted          bool
+	rate           float64
+	aspectMode     int
+	audioDelayMs   int
+	audioTrack     int
+	subtitleTrack  int
+	quality        bool
+	frameInterp    bool
+	videoTransform player.VideoTransform
+	videoColor     player.VideoColor
+	loopFile       bool
+	abLoopA        float64
+	abLoopB        float64
 
 	snapshot  player.BackendSnapshot
 	listeners map[uint64]func(player.BackendSnapshot)
@@ -190,6 +195,30 @@ func (f *fakeNativePlayerSurface) SetFrameInterp(enabled bool) {
 	f.mu.Unlock()
 }
 
+func (f *fakeNativePlayerSurface) SetVideoTransform(t player.VideoTransform) {
+	f.mu.Lock()
+	f.videoTransform = player.NormalizeVideoTransform(t)
+	f.mu.Unlock()
+}
+
+func (f *fakeNativePlayerSurface) SetVideoColor(c player.VideoColor) {
+	f.mu.Lock()
+	f.videoColor = player.ClampVideoColor(c)
+	f.mu.Unlock()
+}
+
+func (f *fakeNativePlayerSurface) SetLoopFile(enabled bool) {
+	f.mu.Lock()
+	f.loopFile = enabled
+	f.mu.Unlock()
+}
+
+func (f *fakeNativePlayerSurface) SetABLoop(aSec, bSec float64) {
+	f.mu.Lock()
+	f.abLoopA, f.abLoopB = aSec, bSec
+	f.mu.Unlock()
+}
+
 func (f *fakeNativePlayerSurface) Snapshot() player.BackendSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -263,6 +292,11 @@ func TestPlayerBackendAppleOpenRequestConversion(t *testing.T) {
 		Volume:                0.65,
 		Muted:                 true,
 		Rate:                  1.25,
+		VideoTransform:        player.VideoTransform{RotateDeg: 90, FlipH: true, Zoom: 1.5},
+		VideoColor:            player.VideoColor{Brightness: 10, Contrast: -20, Saturation: 30},
+		LoopFile:              true,
+		ABLoopA:               12.5,
+		ABLoopB:               45,
 	}
 	want := appleplayer.OpenRequest{
 		URL:                   "http://example.test/live/index.m3u8",
@@ -284,6 +318,15 @@ func TestPlayerBackendAppleOpenRequestConversion(t *testing.T) {
 		Volume:                0.65,
 		Muted:                 true,
 		Rate:                  1.25,
+		VideoRotateDeg:        90,
+		VideoFlipH:            true,
+		VideoZoom:             1.5,
+		VideoBrightness:       10,
+		VideoContrast:         -20,
+		VideoSaturation:       30,
+		LoopFile:              true,
+		ABLoopA:               12.5,
+		ABLoopB:               45,
 	}
 	got := appleOpenRequestFromBackend(req)
 	if !reflect.DeepEqual(got, want) {
@@ -309,28 +352,29 @@ func TestPlayerBackendAppleOpenRequestConversionWithoutHeaders(t *testing.T) {
 
 func TestPlayerBackendAppleSnapshotConversion(t *testing.T) {
 	src := appleplayer.PlayerSnapshot{
-		State:             "playing",
-		ActiveEngine:      player.EngineAVPlayer,
-		Error:             "",
-		PositionSec:       12.5,
-		DurationSec:       3600,
-		BufferingProgress: 87.5,
-		Width:             1920,
-		Height:            1080,
-		FPS:               59.94,
-		BitrateBps:        8_000_000,
-		BytesRead:         1 << 30,
-		DroppedFrames:     3,
-		VideoCodec:        "h264",
-		AudioCodec:        "aac",
-		AudioChannels:     2,
-		AudioSampleRate:   48000,
-		AudioLayout:       "stereo",
-		HardwareDecode:    true,
-		PiPActive:         true,
-		PiPSupported:      true,
-		DynamicRange:      "HDR10",
-		HTTPStatus:        404,
+		State:                "playing",
+		ActiveEngine:         player.EngineAVPlayer,
+		Error:                "",
+		PositionSec:          12.5,
+		DurationSec:          3600,
+		BufferingProgress:    87.5,
+		Width:                1920,
+		Height:               1080,
+		FPS:                  59.94,
+		BitrateBps:           8_000_000,
+		BytesRead:            1 << 30,
+		DroppedFrames:        3,
+		VideoCodec:           "h264",
+		AudioCodec:           "aac",
+		AudioChannels:        2,
+		AudioSampleRate:      48000,
+		AudioLayout:          "stereo",
+		HardwareDecode:       true,
+		PiPActive:            true,
+		PiPSupported:         true,
+		DynamicRange:         "HDR10",
+		HTTPStatus:           404,
+		VolumeBoostSupported: true,
 		AudioTracks: []appleplayer.TrackInfo{{
 			ID: 1, Name: "国语", Language: "zh", Codec: "aac",
 			Channels: 2, SampleRate: 48000, ChannelLayout: "stereo", Selected: true,
@@ -340,27 +384,28 @@ func TestPlayerBackendAppleSnapshotConversion(t *testing.T) {
 		}},
 	}
 	want := player.BackendSnapshot{
-		State:             "playing",
-		ActiveEngine:      player.EngineAVPlayer,
-		PositionSec:       12.5,
-		DurationSec:       3600,
-		BufferingProgress: 87.5,
-		Width:             1920,
-		Height:            1080,
-		FPS:               59.94,
-		BitrateBps:        8_000_000,
-		BytesRead:         1 << 30,
-		DroppedFrames:     3,
-		VideoCodec:        "h264",
-		AudioCodec:        "aac",
-		AudioChannels:     2,
-		AudioSampleRate:   48000,
-		AudioLayout:       "stereo",
-		HardwareDecode:    true,
-		PiPActive:         true,
-		PiPSupported:      true,
-		DynamicRange:      "HDR10",
-		HTTPStatus:        404,
+		State:                "playing",
+		ActiveEngine:         player.EngineAVPlayer,
+		PositionSec:          12.5,
+		DurationSec:          3600,
+		BufferingProgress:    87.5,
+		Width:                1920,
+		Height:               1080,
+		FPS:                  59.94,
+		BitrateBps:           8_000_000,
+		BytesRead:            1 << 30,
+		DroppedFrames:        3,
+		VideoCodec:           "h264",
+		AudioCodec:           "aac",
+		AudioChannels:        2,
+		AudioSampleRate:      48000,
+		AudioLayout:          "stereo",
+		HardwareDecode:       true,
+		PiPActive:            true,
+		PiPSupported:         true,
+		DynamicRange:         "HDR10",
+		HTTPStatus:           404,
+		VolumeBoostSupported: true,
 		AudioTracks: []player.BackendTrack{{
 			ID: 1, Name: "国语", Language: "zh", Codec: "aac",
 			Channels: 2, SampleRate: 48000, ChannelLayout: "stereo", Selected: true,

@@ -40,6 +40,21 @@ type OpenRequest struct {
 	Volume                float64
 	Muted                 bool
 	Rate                  float64
+
+	// Session-local picture controls (flat primitives for the native bridge).
+	VideoRotateDeg  int
+	VideoFlipH      bool
+	VideoFlipV      bool
+	VideoZoom       float64
+	VideoBrightness int
+	VideoContrast   int
+	VideoSaturation int
+
+	// LoopFile loops the current item; ABLoopA/ABLoopB arm an A-B loop
+	// (negative A or B <= A means unset).
+	LoopFile bool
+	ABLoopA  float64
+	ABLoopB  float64
 }
 
 // TrackInfo describes one live audio or embedded subtitle track exposed by the
@@ -81,6 +96,9 @@ type PlayerSnapshot struct {
 	SubtitleTracks    []TrackInfo
 	DynamicRange      string // "SDR", "HDR10", "HLG", "Dolby Vision", or "" when unknown
 	HTTPStatus        int    // last HTTP status seen opening the stream, 0 when unknown
+	// VolumeBoostSupported reports whether the active engine can amplify past
+	// 100% (KSPlayer and progressive AVPlayer can; AVPlayer HLS cannot).
+	VolumeBoostSupported bool
 }
 
 // Player is a macOS NSView-backed dual-engine video player (KSPlayer + AVPlayer).
@@ -104,6 +122,10 @@ type Player interface {
 	SelectSubtitleTrack(trackID int)
 	SetQualityEnhance(enabled bool)
 	SetFrameInterp(enabled bool)
+	SetVideoTransform(rotateDeg int, flipH bool, flipV bool, zoom float64)
+	SetVideoColor(brightness int, contrast int, saturation int)
+	SetLoopFile(enabled bool)
+	SetABLoop(aSec float64, bSec float64)
 	TogglePictureInPicture() error
 	ShowAirPlayPicker(win *mygo.Window, rect ui.Rect)
 	SetChromeHidden(hidden bool)

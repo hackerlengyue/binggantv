@@ -41,6 +41,11 @@ type fakeAppleEngine struct {
 	updateCalls int
 	listeners   map[uint64]func(appleplayer.PlayerSnapshot)
 	nextSubID   uint64
+
+	videoTransform appleplayer.OpenRequest
+	videoColorArgs [3]int
+	loopFileCalls  []bool
+	abLoopCalls    [][2]float64
 }
 
 var _ appleplayer.Player = (*fakeAppleEngine)(nil)
@@ -76,6 +81,33 @@ func (f *fakeAppleEngine) SelectAudioTrack(int)    {}
 func (f *fakeAppleEngine) SelectSubtitleTrack(int) {}
 func (f *fakeAppleEngine) SetQualityEnhance(bool)  {}
 func (f *fakeAppleEngine) SetFrameInterp(bool)     {}
+
+func (f *fakeAppleEngine) SetVideoTransform(rotateDeg int, flipH bool, flipV bool, zoom float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.videoTransform.VideoRotateDeg = rotateDeg
+	f.videoTransform.VideoFlipH = flipH
+	f.videoTransform.VideoFlipV = flipV
+	f.videoTransform.VideoZoom = zoom
+}
+
+func (f *fakeAppleEngine) SetVideoColor(brightness int, contrast int, saturation int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.videoColorArgs = [3]int{brightness, contrast, saturation}
+}
+
+func (f *fakeAppleEngine) SetLoopFile(enabled bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loopFileCalls = append(f.loopFileCalls, enabled)
+}
+
+func (f *fakeAppleEngine) SetABLoop(aSec float64, bSec float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.abLoopCalls = append(f.abLoopCalls, [2]float64{aSec, bSec})
+}
 
 func (f *fakeAppleEngine) TogglePictureInPicture() error {
 	f.mu.Lock()
@@ -262,6 +294,35 @@ func TestPlayerBackendDarwinNilSurface(t *testing.T) {
 // TestPlayerBackendDarwinClosedSurfaceLifecycle pins fixes P0-1 and P2-5: after
 // Close, Open reports the fallback sentinel without reaching the engine,
 // OnUpdate registers no native callback, and Close is idempotent.
+// TestPlayerBackendDarwinSessionControlsForward pins the Tier-2 bridge: the
+// surface normalizes transform/color before Swift sees them, forwards loop and
+// A-B loop verbatim, and maps VolumeBoostSupported into the backend snapshot.
+func TestPlayerBackendDarwinSessionControlsForward(t *testing.T) {
+	eng := &fakeAppleEngine{snapshot: appleplayer.PlayerSnapshot{VolumeBoostSupported: true}}
+	s := &appleNativeSurface{engine: eng}
+	s.SetVideoTransform(player.VideoTransform{RotateDeg: -90, FlipH: true, Zoom: 9})
+	s.SetVideoColor(player.VideoColor{Brightness: 300, Contrast: -300, Saturation: 5})
+	s.SetLoopFile(true)
+	s.SetABLoop(12, 34)
+	s.SetABLoop(12, 10) // B <= A clears
+
+	if eng.videoTransform.VideoRotateDeg != 270 || !eng.videoTransform.VideoFlipH || eng.videoTransform.VideoZoom != 3 {
+		t.Fatalf("forwarded transform = %+v, want 270/flipH/3", eng.videoTransform)
+	}
+	if eng.videoColorArgs != [3]int{100, -100, 5} {
+		t.Fatalf("forwarded color = %v", eng.videoColorArgs)
+	}
+	if len(eng.loopFileCalls) != 1 || !eng.loopFileCalls[0] {
+		t.Fatalf("loop calls = %v", eng.loopFileCalls)
+	}
+	if len(eng.abLoopCalls) != 2 || eng.abLoopCalls[0] != [2]float64{12, 34} || eng.abLoopCalls[1] != [2]float64{12, 10} {
+		t.Fatalf("A-B calls = %v", eng.abLoopCalls)
+	}
+	if !s.Snapshot().VolumeBoostSupported {
+		t.Fatal("VolumeBoostSupported was not mapped from the Swift snapshot")
+	}
+}
+
 func TestPlayerBackendDarwinClosedSurfaceLifecycle(t *testing.T) {
 	eng := &fakeAppleEngine{}
 	s := &appleNativeSurface{engine: eng}

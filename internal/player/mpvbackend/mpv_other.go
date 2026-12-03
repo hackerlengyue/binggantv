@@ -39,6 +39,10 @@ func (*Backend) SelectAudioTrack(int)                            {}
 func (*Backend) SelectSubtitleTrack(int)                         {}
 func (*Backend) SetQualityEnhance(bool)                          {}
 func (*Backend) SetFrameInterp(bool)                             {}
+func (*Backend) SetVideoTransform(player.VideoTransform)         {}
+func (*Backend) SetVideoColor(player.VideoColor)                 {}
+func (*Backend) SetLoopFile(bool)                                {}
+func (*Backend) SetABLoop(float64, float64)                      {}
 func (*Backend) Snapshot() player.BackendSnapshot                { return player.BackendSnapshot{} }
 func (*Backend) OnUpdate(func(player.BackendSnapshot)) io.Closer { return nil }
 func (*Backend) Bitmap() *ui.Bitmap                              { return nil }

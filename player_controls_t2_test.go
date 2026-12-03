@@ -1,0 +1,366 @@
+package main
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"binggantv/internal/model"
+	"binggantv/internal/player"
+)
+
+func zapTestChannel(chno, name string) model.Channel {
+	ch := model.Channel{model.KeyName: name}
+	if chno != "" {
+		ch[model.KeyTvgChno] = chno
+	}
+	return ch
+}
+
+func TestPlayerChannelZapBufferLifecycle(t *testing.T) {
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	var z playerChannelZapBuffer
+	if z.Active() || z.Due(base) {
+		t.Fatal("zero buffer must be idle")
+	}
+	if !z.AppendDigit('0', base) || !z.AppendDigit('2', base) || !z.AppendDigit('3', base) {
+		t.Fatal("AppendDigit rejected ASCII digits")
+	}
+	if z.digits != "023" {
+		t.Fatalf("digits = %q, want 023", z.digits)
+	}
+	if z.AppendDigit('x', base) {
+		t.Fatal("AppendDigit accepted a non-digit")
+	}
+	if z.Due(base.Add(playerChannelZapCommitDelay - time.Millisecond)) {
+		t.Fatal("buffer committed before the delay")
+	}
+	if !z.Due(base.Add(playerChannelZapCommitDelay)) {
+		t.Fatal("buffer did not commit at the delay")
+	}
+	if ratio := z.CountdownRatio(base); ratio < 0.99 || ratio > 1 {
+		t.Fatalf("CountdownRatio at the first digit = %v, want ~1", ratio)
+	}
+	if ratio := z.CountdownRatio(base.Add(playerChannelZapCommitDelay / 2)); math.Abs(ratio-0.5) > 0.01 {
+		t.Fatalf("CountdownRatio halfway = %v, want ~0.5", ratio)
+	}
+	if !z.Backspace() || z.digits != "02" {
+		t.Fatalf("Backspace left %q, want 02", z.digits)
+	}
+	if !z.Backspace() || z.digits != "0" {
+		t.Fatalf("Backspace left %q, want 0", z.digits)
+	}
+	if z.Backspace() || z.Active() {
+		t.Fatal("Backspace did not empty the buffer")
+	}
+	if z.Backspace() {
+		t.Fatal("Backspace on an empty buffer reported content")
+	}
+
+	for _, d := range []byte("1234567") {
+		z.AppendDigit(d, base)
+	}
+	if z.digits != "34567" {
+		t.Fatalf("buffer = %q, want the newest 5 digits 34567", z.digits)
+	}
+	z.Reset()
+	if z.Active() || !z.updatedAt.IsZero() {
+		t.Fatal("Reset left state behind")
+	}
+}
+
+func TestResolveChannelZapIndex(t *testing.T) {
+	playlist := []model.Channel{
+		zapTestChannel("", "index-one"),
+		zapTestChannel("05", "five"),
+		zapTestChannel("0", "zero"),
+		zapTestChannel("123456", "too-big"),
+	}
+	tests := []struct {
+		digits string
+		want   int
+		ok     bool
+	}{
+		{"05", 1, true}, // leading zero in tvg-chno
+		{"5", 1, true},  // leading zero in the typed digits
+		{"0", 2, true},  // exact chno 0 beats the 1-based index
+		{"1", 0, true},  // fallback to playlist position 1
+		{"3", 2, true},  // fallback position 3
+		{"4", 3, true},  // fallback position 4 is the too-big chno entry
+		{"9", 0, false}, // out of range, no chno match
+		{"0123456", 3, true},
+		{"", 0, false},
+		{"x", 0, false},
+	}
+	for _, tc := range tests {
+		idx, ok := resolveChannelZapIndex(playlist, tc.digits)
+		if ok != tc.ok || (ok && idx != tc.want) {
+			t.Fatalf("resolveChannelZapIndex(%q) = (%d, %v), want (%d, %v)", tc.digits, idx, ok, tc.want, tc.ok)
+		}
+	}
+	if _, name, ok := resolveChannelZapTarget(playlist, "05"); !ok || name != "five" {
+		t.Fatalf("resolveChannelZapTarget(05) = %q, %v", name, ok)
+	}
+	if _, ok := resolveChannelZapIndex(nil, "1"); ok {
+		t.Fatal("empty playlist matched")
+	}
+}
+
+func TestPlayerWheelChannelAccumulator(t *testing.T) {
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	var a playerWheelChannelAccumulator
+	if dir := a.Apply(base, -20); dir != 0 {
+		t.Fatalf("half-threshold travel stepped %d", dir)
+	}
+	if dir := a.Apply(base.Add(10*time.Millisecond), -21); dir != -1 {
+		t.Fatalf("threshold travel stepped %d, want -1", dir)
+	}
+	// Immediate inertia is held by the cooldown even after another threshold.
+	if dir := a.Apply(base.Add(20*time.Millisecond), -80); dir != 0 {
+		t.Fatalf("cooldown let an inertial step through: %d", dir)
+	}
+	if dir := a.Apply(base.Add(playerWheelChannelCooldown+20*time.Millisecond), 0); dir != 0 {
+		// A zero delta never steps; the banked travel remains.
+		t.Log("zero delta is a no-op")
+	}
+	if dir := a.Apply(base.Add(playerWheelChannelCooldown+30*time.Millisecond), -40); dir != -1 {
+		t.Fatalf("post-cooldown travel stepped %d, want -1", dir)
+	}
+	// Downward travel steps the opposite direction.
+	a.Reset()
+	if dir := a.Apply(base.Add(2*time.Second), 40); dir != 1 {
+		t.Fatalf("downward travel stepped %d, want 1", dir)
+	}
+	// A direction reversal inside one gesture starts over; the cooldown still
+	// holds the first step of the new direction.
+	if dir := a.Apply(base.Add(2*time.Second+10*time.Millisecond), -40); dir != 0 {
+		t.Fatalf("reversal ignored the cooldown: %d", dir)
+	}
+	if dir := a.Apply(base.Add(2*time.Second+playerWheelChannelCooldown+20*time.Millisecond), -40); dir != -1 {
+		t.Fatalf("reversal after the cooldown stepped %d, want -1", dir)
+	}
+	if playerWheelChannelDirection(0) != 0 || playerWheelChannelDirection(-1) != -1 || playerWheelChannelDirection(1) != 1 {
+		t.Fatal("playerWheelChannelDirection mapping is wrong")
+	}
+}
+
+func TestBoostedWheelVolumeSoftDetent(t *testing.T) {
+	base := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	var a playerWheelVolumeAccumulator
+
+	// A fresh gesture can raise the volume normally.
+	vol, _, changed := a.ApplyBoosted(base, 0.10, false, -40, 2)
+	if !changed || math.Abs(vol-0.15) > 1e-9 {
+		t.Fatalf("fresh gesture volume = %v (changed %v), want 0.15", vol, changed)
+	}
+
+	// Mid-gesture, the first event that reaches 100% stops there.
+	vol, _, changed = a.ApplyBoosted(base.Add(20*time.Millisecond), 0.99, false, -8, 2)
+	if !changed || math.Abs(vol-1.0) > 1e-9 {
+		t.Fatalf("volume at 100%% = %v, want 1.0", vol)
+	}
+	// Continuing the same gesture does not cross until 80 DIPs of extra travel.
+	crossed := false
+	for i := 0; i < 9; i++ {
+		vol, _, _ = a.ApplyBoosted(base.Add(30*time.Millisecond+time.Duration(i)*10*time.Millisecond), vol, false, -8, 2)
+		if vol > 1+1e-9 {
+			crossed = true
+			break
+		}
+	}
+	if crossed {
+		t.Fatal("boost range was entered before 80 DIPs of extra travel")
+	}
+	vol, _, changed = a.ApplyBoosted(base.Add(10*time.Second), 1.0, false, -8, 2)
+	if !changed || vol <= 1+1e-9 {
+		t.Fatalf("a fresh gesture did not cross 100%%: vol=%v changed=%v", vol, changed)
+	}
+
+	// The boost ceiling still clamps at 200%.
+	vol, _, _ = a.ApplyBoosted(base.Add(20*time.Second), 1.99, false, -40, 2)
+	if math.Abs(vol-2.0) > 1e-9 {
+		t.Fatalf("boost ceiling = %v, want 2.0", vol)
+	}
+	// Without the preference the ceiling stays at 100%.
+	vol, _, _ = a.ApplyBoosted(base.Add(30*time.Second), 0.99, false, -40, 1)
+	if math.Abs(vol-1.0) > 1e-9 {
+		t.Fatalf("unboosted ceiling = %v, want 1.0", vol)
+	}
+	// Scrolling down leaves the boost range immediately.
+	vol, _, _ = a.ApplyBoosted(base.Add(40*time.Second), 1.50, false, 40, 2)
+	if math.Abs(vol-1.45) > 1e-9 {
+		t.Fatalf("scroll down from boost = %v, want 1.45", vol)
+	}
+}
+
+func TestPlayerVolumeOSDLabelShowsBoost(t *testing.T) {
+	tr := func(s string) string { return s }
+	if got := playerVolumeOSDLabel(tr, 1.45, false); got != "音量 145%" {
+		t.Fatalf("boost label = %q", got)
+	}
+	if got := playerVolumeOSDLabel(tr, 0.5, false); got != "音量 50%" {
+		t.Fatalf("normal label = %q", got)
+	}
+	if got := playerVolumeOSDLabel(tr, 1.5, true); got != "静音" {
+		t.Fatalf("muted label = %q", got)
+	}
+}
+
+func TestDLNAVolumeIsStrictlyPercent(t *testing.T) {
+	tests := []struct {
+		in   float64
+		want int
+	}{
+		{0, 0},
+		{0.5, 50},
+		{1, 100},
+		{1.45, 100},
+		{2, 100},
+		{-1, 0},
+		{math.NaN(), 0},
+		{math.Inf(1), 0},
+	}
+	for _, tc := range tests {
+		if got := dlnaVolumePercent(tc.in); got != tc.want {
+			t.Fatalf("dlnaVolumePercent(%v) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestClampPlayerVolumePreference(t *testing.T) {
+	tests := []struct {
+		in    float64
+		boost bool
+		want  float64
+	}{
+		{0.5, false, 0.5},
+		{1.5, false, 1},
+		{1.5, true, 1.5},
+		{2.5, true, 2},
+		{-1, true, 0},
+		{math.NaN(), true, 1},
+	}
+	for _, tc := range tests {
+		if got := clampPlayerVolume(tc.in, tc.boost); got != tc.want {
+			t.Fatalf("clampPlayerVolume(%v, %v) = %v, want %v", tc.in, tc.boost, got, tc.want)
+		}
+	}
+}
+
+func TestPlayerLoopModeHelpers(t *testing.T) {
+	for _, mode := range []string{"off", "single", "list"} {
+		if got := playerLoopMode(mode); got != mode {
+			t.Fatalf("playerLoopMode(%q) = %q", mode, got)
+		}
+	}
+	if got := playerLoopMode("bogus"); got != "off" {
+		t.Fatalf("playerLoopMode(bogus) = %q, want off", got)
+	}
+	if !playerLoopFileEnabled("single", true, false) {
+		t.Fatal("single finite media should loop the file")
+	}
+	for _, tc := range []struct {
+		mode     string
+		finite   bool
+		lookback bool
+	}{
+		{"single", false, false}, // live
+		{"single", true, true},   // catch-up
+		{"list", true, false},    // list loop is Go-driven
+		{"off", true, false},
+	} {
+		if playerLoopFileEnabled(tc.mode, tc.finite, tc.lookback) {
+			t.Fatalf("playerLoopFileEnabled(%q, %v, %v) armed the engine file loop", tc.mode, tc.finite, tc.lookback)
+		}
+	}
+}
+
+func TestPlayerABLoopHelpers(t *testing.T) {
+	if !playerABLoopArmed(12, 45) {
+		t.Fatal("valid range not armed")
+	}
+	for _, pair := range [][2]float64{{-1, 10}, {10, 10}, {10, 5}, {math.NaN(), 10}, {0, math.Inf(1)}} {
+		if playerABLoopArmed(pair[0], pair[1]) {
+			t.Fatalf("playerABLoopArmed(%v, %v) armed an invalid range", pair[0], pair[1])
+		}
+	}
+	if got := playerABLoopRange(72, 105); got != "01:12 – 01:45" {
+		t.Fatalf("playerABLoopRange = %q", got)
+	}
+	if got := playerABLoopRange(-1, 10); got != "" {
+		t.Fatalf("unarmed range rendered %q", got)
+	}
+}
+
+func TestKeyboardVolumeStepSoftStop(t *testing.T) {
+	// Without a boost ceiling the key stops at 100%.
+	if got, stop := keyboardVolumeStep(0.99, 1, false); got != 1 || stop {
+		t.Fatalf("no-boost step = (%v, %v), want (1, false)", got, stop)
+	}
+	// Crossing 100% needs a second discrete press.
+	if got, stop := keyboardVolumeStep(0.98, 2, false); got != 1 || !stop {
+		t.Fatalf("crossing step = (%v, %v), want (1, true)", got, stop)
+	}
+	if got, stop := keyboardVolumeStep(1, 2, true); math.Abs(got-1.05) > 1e-9 || stop {
+		t.Fatalf("armed crossing = (%v, %v), want (1.05, false)", got, stop)
+	}
+	// The ceiling still holds at 200%.
+	if got, _ := keyboardVolumeStep(1.98, 2, false); math.Abs(got-2) > 1e-9 {
+		t.Fatalf("ceiling step = %v, want 2", got)
+	}
+}
+
+func TestPersistedPlaybackVolumeRespectsBoostPreference(t *testing.T) {
+	high := 1.75
+	withoutBoost := persistedSettingsDTO{PlaybackVolume: &high}
+	if got := withoutBoost.toSettings().playbackVolume; got != 1 {
+		t.Fatalf("restored volume without boost = %v, want 1.0", got)
+	}
+	withBoost := persistedSettingsDTO{PlaybackVolume: &high, AllowVolumeBoost: true}
+	if got := withBoost.toSettings().playbackVolume; got != high {
+		t.Fatalf("restored volume with boost = %v, want %v", got, high)
+	}
+	// Export keeps the real value so a device that opted in can restore it;
+	// the loading device clamps when it did not.
+	s := defaultUISettings()
+	s.playbackVolume = high
+	s.allowVolumeBoost = true
+	dto := s.toDTO(220, false)
+	if dto.PlaybackVolume == nil || *dto.PlaybackVolume != high {
+		t.Fatalf("exported volume = %v, want %v", dto.PlaybackVolume, high)
+	}
+	if dto.MouseWheelMode != "volume" || dto.LoopMode != "off" {
+		t.Fatalf("exported player-mode defaults = %q/%q", dto.MouseWheelMode, dto.LoopMode)
+	}
+}
+
+func TestSessionVideoControlsReset(t *testing.T) {
+	a := &app{}
+	a.player.videoTransform = player.VideoTransform{RotateDeg: 90, FlipH: true, Zoom: 2}
+	a.player.videoColor = player.VideoColor{Brightness: 20, Saturation: -30}
+	ex := a.playerExtra()
+	ex.abLoopA, ex.abLoopB = 10, 20
+	ex.channelZap.AppendDigit('7', time.Now())
+	ex.videoAdjustOpen = true
+	a.resetPlayerSessionVideoControls()
+	if a.player.videoTransform != neutralPlayerVideoTransform() {
+		t.Fatalf("transform = %+v, want neutral", a.player.videoTransform)
+	}
+	if !a.player.videoColor.IsNeutral() {
+		t.Fatalf("color = %+v, want neutral", a.player.videoColor)
+	}
+	if ex.abLoopA != -1 || ex.abLoopB != -1 {
+		t.Fatalf("A-B loop = (%v, %v), want cleared", ex.abLoopA, ex.abLoopB)
+	}
+	if ex.channelZap.Active() || ex.videoAdjustOpen {
+		t.Fatal("session UI state was not reset")
+	}
+	a.applyPlayerVideoTransform(player.VideoTransform{RotateDeg: -90, Zoom: 1.5})
+	if a.player.videoTransform.RotateDeg != 270 || a.player.videoTransform.Zoom != 1.5 {
+		t.Fatalf("applied transform = %+v, want 270/1.5", a.player.videoTransform)
+	}
+	a.applyPlayerVideoColor(player.VideoColor{Contrast: 500})
+	if a.player.videoColor.Contrast != 100 {
+		t.Fatalf("applied color = %+v, want contrast clamped", a.player.videoColor)
+	}
+}

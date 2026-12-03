@@ -458,8 +458,32 @@ public final class AudioFrame: PlaybackFrame {
         return pcmBuffer
     }
 
-    public func toCMSampleBuffer() -> CMSampleBuffer? {
-        guard let dataByteSize = sampleByteCount else { return nil }
+    /// applySoftwareGain scales this frame's Float32 PCM in place. The frame is
+    /// owned by the audio output that requested it, so mutating it before
+    /// `toCMSampleBuffer` is safe. Other sample formats are left untouched
+    /// rather than misread.
+    func applySoftwareGain(_ gain: Float) {
+        guard gain > 1.0001, commonFormat == .pcmFormatFloat32, let byteCount = sampleByteCount else { return }
+        let floatCount = byteCount / MemoryLayout<Float>.size
+        guard floatCount > 0 else { return }
+        for plane in data {
+            guard let plane else { continue }
+            let samples = UnsafeMutableRawPointer(plane).assumingMemoryBound(to: Float.self)
+            for index in 0..<floatCount {
+                samples[index] = AudioFrame.softClip(samples[index] * gain)
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func softClip(_ value: Float) -> Float {
+        let magnitude = abs(value)
+        guard magnitude > 0.95 else { return value }
+        let clipped = 0.95 + 0.05 * tanh((magnitude - 0.95) / 0.05)
+        return value < 0 ? -clipped : clipped
+    }
+
+    public func toCMSampleBuffer() -> CMSampleBuffer? {        guard let dataByteSize = sampleByteCount else { return nil }
         var outBlockListBuffer: CMBlockBuffer?
         CMBlockBufferCreateEmpty(allocator: kCFAllocatorDefault, capacity: UInt32(data.count), flags: 0, blockBufferOut: &outBlockListBuffer)
         guard let outBlockListBuffer else {

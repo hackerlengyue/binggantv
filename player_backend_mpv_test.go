@@ -31,6 +31,10 @@ func TestMPVNativeSurfaceNilAndZeroSafety(t *testing.T) {
 			s.SelectSubtitleTrack(2)
 			s.SetQualityEnhance(true)
 			s.SetFrameInterp(true)
+			s.SetVideoTransform(player.VideoTransform{RotateDeg: 90, FlipH: true, Zoom: 1.5})
+			s.SetVideoColor(player.VideoColor{Brightness: 10, Contrast: -10, Saturation: 5})
+			s.SetLoopFile(true)
+			s.SetABLoop(10, 20)
 			s.Render(nil, "k", 0)
 			if snap := s.Snapshot(); snap.State != "" {
 				t.Fatalf("Snapshot().State = %q, want empty", snap.State)

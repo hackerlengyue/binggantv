@@ -33,6 +33,10 @@ import UIKit
     func selectSubtitleTrack(trackID: Int)
     func setQualityEnhance(enabled: Bool)
     func setFrameInterp(enabled: Bool)
+    func setVideoTransform(rotateDeg: Int, flipH: Bool, flipV: Bool, zoom: Double)
+    func setVideoColor(brightness: Int, contrast: Int, saturation: Int)
+    func setLoopFile(enabled: Bool)
+    func setABLoop(aSec: Double, bSec: Double)
     func togglePictureInPicture() throws
     func showAirPlayPicker(win: NativeWindow, rect: CGRect)
     func setChromeHidden(hidden: Bool)
@@ -66,8 +70,18 @@ public struct OpenRequest: Sendable, Hashable {
     public var volume: Double
     public var muted: Bool
     public var rate: Double
+    public var videoRotateDeg: Int
+    public var videoFlipH: Bool
+    public var videoFlipV: Bool
+    public var videoZoom: Double
+    public var videoBrightness: Int
+    public var videoContrast: Int
+    public var videoSaturation: Int
+    public var loopFile: Bool
+    public var abLoopA: Double
+    public var abLoopB: Double
 
-    public init(url: String, engine: String, userAgent: String, referer: String, headers: [String: String] = [:], preferredDPI: String, timeoutSec: Int, forceAVSync: Bool, hardwareDecode: Bool, secondOpen: Bool, miniBufferSec: Double, autoDeinterlace: Bool, deinterlaceDoubleRate: Bool, rtspOverTCP: Bool, audioDelayMs: Int, qualityEnhance: Bool, frameInterp: Bool, aspectMode: Int, autoPlay: Bool, volume: Double, muted: Bool, rate: Double) {
+    public init(url: String, engine: String, userAgent: String, referer: String, headers: [String: String] = [:], preferredDPI: String, timeoutSec: Int, forceAVSync: Bool, hardwareDecode: Bool, secondOpen: Bool, miniBufferSec: Double, autoDeinterlace: Bool, deinterlaceDoubleRate: Bool, rtspOverTCP: Bool, audioDelayMs: Int, qualityEnhance: Bool, frameInterp: Bool, aspectMode: Int, autoPlay: Bool, volume: Double, muted: Bool, rate: Double, videoRotateDeg: Int, videoFlipH: Bool, videoFlipV: Bool, videoZoom: Double, videoBrightness: Int, videoContrast: Int, videoSaturation: Int, loopFile: Bool, abLoopA: Double, abLoopB: Double) {
         self.url = url
         self.engine = engine
         self.userAgent = userAgent
@@ -90,6 +104,16 @@ public struct OpenRequest: Sendable, Hashable {
         self.volume = volume
         self.muted = muted
         self.rate = rate
+        self.videoRotateDeg = videoRotateDeg
+        self.videoFlipH = videoFlipH
+        self.videoFlipV = videoFlipV
+        self.videoZoom = videoZoom
+        self.videoBrightness = videoBrightness
+        self.videoContrast = videoContrast
+        self.videoSaturation = videoSaturation
+        self.loopFile = loopFile
+        self.abLoopA = abLoopA
+        self.abLoopB = abLoopB
     }
 }
 
@@ -148,8 +172,10 @@ public struct PlayerSnapshot: Sendable, Hashable {
     public var dynamicRange: String
     /// last HTTP status seen opening the stream, 0 when unknown
     public var httpStatus: Int
+    /// true for KSPlayer and progressive AVPlayer; false for AVPlayer HLS
+    public var volumeBoostSupported: Bool
 
-    public init(state: String, activeEngine: String, error: String, positionSec: Double, durationSec: Double, bufferingProgress: Double, width: Int, height: Int, fps: Double, bitrateBps: Int64, bytesRead: Int64, droppedFrames: Int, videoCodec: String, audioCodec: String, audioChannels: Int, audioSampleRate: Int, audioLayout: String, hardwareDecode: Bool, piPActive: Bool, piPSupported: Bool, audioTracks: [TrackInfo] = [], subtitleTracks: [TrackInfo] = [], dynamicRange: String, httpStatus: Int) {
+    public init(state: String, activeEngine: String, error: String, positionSec: Double, durationSec: Double, bufferingProgress: Double, width: Int, height: Int, fps: Double, bitrateBps: Int64, bytesRead: Int64, droppedFrames: Int, videoCodec: String, audioCodec: String, audioChannels: Int, audioSampleRate: Int, audioLayout: String, hardwareDecode: Bool, piPActive: Bool, piPSupported: Bool, audioTracks: [TrackInfo] = [], subtitleTracks: [TrackInfo] = [], dynamicRange: String, httpStatus: Int, volumeBoostSupported: Bool) {
         self.state = state
         self.activeEngine = activeEngine
         self.error = error
@@ -174,6 +200,7 @@ public struct PlayerSnapshot: Sendable, Hashable {
         self.subtitleTracks = subtitleTracks
         self.dynamicRange = dynamicRange
         self.httpStatus = httpStatus
+        self.volumeBoostSupported = volumeBoostSupported
     }
 }
 
@@ -333,6 +360,52 @@ public func _mygo_Player_SetFrameInterp(_ obj: UInt64, _ args: UnsafeRawPointer?
     }
 }
 
+@_cdecl("mygo_appleplayer_Player_SetVideoTransform")
+public func _mygo_Player_SetVideoTransform(_ obj: UInt64, _ args: UnsafeRawPointer?, _ n: Int, _ call: UInt64) -> UnsafeMutableRawPointer? {
+    _mygoRunMain { _ in
+        let _o: any Player = _mygoObject(obj)
+        var _a = _MygoReader(args, n)
+        let _p0 = Int(truncatingIfNeeded: try _a.i64())
+        let _p1 = try _a.bool()
+        let _p2 = try _a.bool()
+        let _p3 = try _a.double()
+        _o.setVideoTransform(rotateDeg: _p0, flipH: _p1, flipV: _p2, zoom: _p3)
+    }
+}
+
+@_cdecl("mygo_appleplayer_Player_SetVideoColor")
+public func _mygo_Player_SetVideoColor(_ obj: UInt64, _ args: UnsafeRawPointer?, _ n: Int, _ call: UInt64) -> UnsafeMutableRawPointer? {
+    _mygoRunMain { _ in
+        let _o: any Player = _mygoObject(obj)
+        var _a = _MygoReader(args, n)
+        let _p0 = Int(truncatingIfNeeded: try _a.i64())
+        let _p1 = Int(truncatingIfNeeded: try _a.i64())
+        let _p2 = Int(truncatingIfNeeded: try _a.i64())
+        _o.setVideoColor(brightness: _p0, contrast: _p1, saturation: _p2)
+    }
+}
+
+@_cdecl("mygo_appleplayer_Player_SetLoopFile")
+public func _mygo_Player_SetLoopFile(_ obj: UInt64, _ args: UnsafeRawPointer?, _ n: Int, _ call: UInt64) -> UnsafeMutableRawPointer? {
+    _mygoRunMain { _ in
+        let _o: any Player = _mygoObject(obj)
+        var _a = _MygoReader(args, n)
+        let _p0 = try _a.bool()
+        _o.setLoopFile(enabled: _p0)
+    }
+}
+
+@_cdecl("mygo_appleplayer_Player_SetABLoop")
+public func _mygo_Player_SetABLoop(_ obj: UInt64, _ args: UnsafeRawPointer?, _ n: Int, _ call: UInt64) -> UnsafeMutableRawPointer? {
+    _mygoRunMain { _ in
+        let _o: any Player = _mygoObject(obj)
+        var _a = _MygoReader(args, n)
+        let _p0 = try _a.double()
+        let _p1 = try _a.double()
+        _o.setABLoop(aSec: _p0, bSec: _p1)
+    }
+}
+
 @_cdecl("mygo_appleplayer_Player_TogglePictureInPicture")
 public func _mygo_Player_TogglePictureInPicture(_ obj: UInt64, _ args: UnsafeRawPointer?, _ n: Int, _ call: UInt64) -> UnsafeMutableRawPointer? {
     _mygoRunMain { _ in
@@ -449,7 +522,17 @@ func _mygoRead_OpenRequest(_ r: inout _MygoReader) throws -> OpenRequest {
         autoPlay: try r.bool(),
         volume: try r.double(),
         muted: try r.bool(),
-        rate: try r.double()
+        rate: try r.double(),
+        videoRotateDeg: Int(truncatingIfNeeded: try r.i64()),
+        videoFlipH: try r.bool(),
+        videoFlipV: try r.bool(),
+        videoZoom: try r.double(),
+        videoBrightness: Int(truncatingIfNeeded: try r.i64()),
+        videoContrast: Int(truncatingIfNeeded: try r.i64()),
+        videoSaturation: Int(truncatingIfNeeded: try r.i64()),
+        loopFile: try r.bool(),
+        abLoopA: try r.double(),
+        abLoopB: try r.double()
     )
 }
 
@@ -476,6 +559,16 @@ func _mygoWrite_OpenRequest(_ w: inout _MygoWriter, _ v: OpenRequest) {
     w.double(v.volume)
     w.bool(v.muted)
     w.double(v.rate)
+    w.i64(Int64(truncatingIfNeeded: v.videoRotateDeg))
+    w.bool(v.videoFlipH)
+    w.bool(v.videoFlipV)
+    w.double(v.videoZoom)
+    w.i64(Int64(truncatingIfNeeded: v.videoBrightness))
+    w.i64(Int64(truncatingIfNeeded: v.videoContrast))
+    w.i64(Int64(truncatingIfNeeded: v.videoSaturation))
+    w.bool(v.loopFile)
+    w.double(v.abLoopA)
+    w.double(v.abLoopB)
 }
 
 func _mygoRead_PlayerSnapshot(_ r: inout _MygoReader) throws -> PlayerSnapshot {
@@ -503,7 +596,8 @@ func _mygoRead_PlayerSnapshot(_ r: inout _MygoReader) throws -> PlayerSnapshot {
         audioTracks: try _mygoRead_slice_TrackInfo(&r),
         subtitleTracks: try _mygoRead_slice_TrackInfo(&r),
         dynamicRange: try r.string(),
-        httpStatus: Int(truncatingIfNeeded: try r.i64())
+        httpStatus: Int(truncatingIfNeeded: try r.i64()),
+        volumeBoostSupported: try r.bool()
     )
 }
 
@@ -532,6 +626,7 @@ func _mygoWrite_PlayerSnapshot(_ w: inout _MygoWriter, _ v: PlayerSnapshot) {
     _mygoWrite_slice_TrackInfo(&w, v.subtitleTracks)
     w.string(v.dynamicRange)
     w.i64(Int64(truncatingIfNeeded: v.httpStatus))
+    w.bool(v.volumeBoostSupported)
 }
 
 func _mygoRead_TrackInfo(_ r: inout _MygoReader) throws -> TrackInfo {

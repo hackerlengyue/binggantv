@@ -24,6 +24,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"binggantv/internal/epg"
+	"binggantv/internal/model"
+	"binggantv/internal/player"
 )
 
 // playerPolishFrameInterval is the repaint cadence requested while a fade is
@@ -449,7 +452,9 @@ func playerVolumeOSDLabel(tr func(string) string, volume float64, muted bool) st
 	if muted || volume <= 0 {
 		return tr("静音")
 	}
-	pct := int(math.Round(polishClamp01(volume) * 100))
+	// Show the real output level up to the 200% boost ceiling instead of
+	// clamping every boosted level to a misleading "100%".
+	pct := int(math.Round(math.Min(playerVolumeBoostMax, math.Max(0, volume)) * 100))
 	return fmt.Sprintf("%s %d%%", tr("音量"), pct)
 }
 
@@ -540,6 +545,9 @@ const (
 type playerWheelVolumeAccumulator struct {
 	accumDIPs float64
 	lastAt    time.Time
+	// boostDetentDIPs is the extra upward travel accumulated at the 100%
+	// soft detent within one gesture.
+	boostDetentDIPs float64
 }
 
 // Reset discards any buffered sub-step scroll delta.
@@ -547,8 +555,7 @@ func (a *playerWheelVolumeAccumulator) Reset() {
 	if a == nil {
 		return
 	}
-	a.accumDIPs = 0
-	a.lastAt = time.Time{}
+	*a = playerWheelVolumeAccumulator{}
 }
 
 // Apply folds deltaY into the current scroll gesture and returns the updated
@@ -718,6 +725,527 @@ func renderSeekHoverTooltip(c *ui.Context, xCenter float32, label string) {
 				ui.Text(c, label).FontSize(11).FontWeight(600).Font("monospace").
 					TextColor(ui.Hex("#FFFFFF")).SingleLine()
 			})
+		})
+	})
+}
+
+// ---------------------------------------------------------------------------
+// APTV Tier-2 player controls: numeric channel zap, wheel modes, 200% volume
+// boost, A-B loop and session-local picture controls.
+// ---------------------------------------------------------------------------
+
+const (
+	// playerChannelZapMaxDigits bounds the numeric buffer so a resting hand
+	// cannot grow it without limit.
+	playerChannelZapMaxDigits = 5
+	// playerChannelZapCommitDelay is how long the buffer waits for another digit
+	// before resolving and switching.
+	playerChannelZapCommitDelay = 1500 * time.Millisecond
+
+	// playerWheelChannelThresholdDIPs and playerWheelChannelCooldown keep a
+	// trackpad's inertial scroll from skipping ten channels at once.
+	playerWheelChannelThresholdDIPs = 40
+	playerWheelChannelCooldown      = 220 * time.Millisecond
+
+	// playerWheelBoostDetentDIPs is the extra upward travel a mid-gesture
+	// scroll needs before it may cross 100% into the boost range.
+	playerWheelBoostDetentDIPs = 80
+	// playerVolumeBoostMax is the hard ceiling of the 200% boost.
+	playerVolumeBoostMax = 2.0
+)
+
+// playerChannelZapBuffer accumulates the digits typed over the picture. The
+// zero value is idle; the maximum is playerChannelZapMaxDigits ("99999").
+type playerChannelZapBuffer struct {
+	digits    string
+	updatedAt time.Time
+}
+
+// Active reports whether digits are buffered.
+func (z *playerChannelZapBuffer) Active() bool {
+	return z != nil && z.digits != ""
+}
+
+// AppendDigit adds one ASCII digit. A full buffer drops the oldest digit so
+// the newest keypress is still visible (like a set-top box channel display).
+func (z *playerChannelZapBuffer) AppendDigit(d byte, now time.Time) bool {
+	if z == nil || d < '0' || d > '9' {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	z.digits += string(d)
+	if len(z.digits) > playerChannelZapMaxDigits {
+		z.digits = z.digits[len(z.digits)-playerChannelZapMaxDigits:]
+	}
+	z.updatedAt = now
+	return true
+}
+
+// Backspace removes the last digit and reports whether any remain.
+func (z *playerChannelZapBuffer) Backspace() bool {
+	if z == nil || z.digits == "" {
+		return false
+	}
+	z.digits = z.digits[:len(z.digits)-1]
+	return z.digits != ""
+}
+
+// Reset clears the buffer.
+func (z *playerChannelZapBuffer) Reset() {
+	if z == nil {
+		return
+	}
+	z.digits = ""
+	z.updatedAt = time.Time{}
+}
+
+// Due reports whether the commit delay has elapsed since the last digit.
+func (z *playerChannelZapBuffer) Due(now time.Time) bool {
+	if z == nil || z.digits == "" {
+		return false
+	}
+	return !now.Before(z.updatedAt.Add(playerChannelZapCommitDelay))
+}
+
+// Remaining is the countdown until Due, clamped to [0, commit delay].
+func (z *playerChannelZapBuffer) Remaining(now time.Time) time.Duration {
+	if z == nil || z.digits == "" {
+		return 0
+	}
+	remaining := z.updatedAt.Add(playerChannelZapCommitDelay).Sub(now)
+	return max(0, min(playerChannelZapCommitDelay, remaining))
+}
+
+// CountdownRatio is the remaining time as a 1→0 fraction for the OSD bar.
+func (z *playerChannelZapBuffer) CountdownRatio(now time.Time) float64 {
+	if z == nil || z.digits == "" || playerChannelZapCommitDelay <= 0 {
+		return 0
+	}
+	return polishClamp01(float64(z.Remaining(now)) / float64(playerChannelZapCommitDelay))
+}
+
+// parseChannelNumber turns a channel number ("05", " 12 ") into its integer
+// value. Leading zeros are insignificant, so "05" matches tvg-chno="5".
+func parseChannelNumber(raw string) (int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	for _, r := range trimmed {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// resolveChannelZapIndex resolves typed digits against the playlist. Order:
+// exact integer match against tvg-chno, then the 1-based playlist position.
+// The returned index is 0-based; ok is false when neither matches.
+func resolveChannelZapIndex(playlist []model.Channel, digits string) (idx int, ok bool) {
+	num, valid := parseChannelNumber(digits)
+	if !valid || len(playlist) == 0 {
+		return 0, false
+	}
+	for i, ch := range playlist {
+		if ch == nil {
+			continue
+		}
+		if chno, chnoOK := parseChannelNumber(ch[model.KeyTvgChno]); chnoOK && chno == num {
+			return i, true
+		}
+	}
+	if num >= 1 && num <= len(playlist) {
+		return num - 1, true
+	}
+	return 0, false
+}
+
+// resolveChannelZapTarget is resolveChannelZapIndex plus the matched channel's
+// display name for the OSD preview.
+func resolveChannelZapTarget(playlist []model.Channel, digits string) (idx int, name string, ok bool) {
+	idx, ok = resolveChannelZapIndex(playlist, digits)
+	if !ok {
+		return 0, "", false
+	}
+	return idx, playlist[idx].Name(), true
+}
+
+// playerWheelChannelAccumulator turns wheel travel into channel steps with a
+// fixed threshold and a cooldown, so inertial scrolling cannot skip channels.
+type playerWheelChannelAccumulator struct {
+	accumDIPs  float64
+	lastAt     time.Time
+	lastStepAt time.Time
+}
+
+// Reset discards any buffered travel.
+func (a *playerWheelChannelAccumulator) Reset() {
+	if a == nil {
+		return
+	}
+	*a = playerWheelChannelAccumulator{}
+}
+
+// Apply folds one wheel event into the accumulator. It returns -1 for the
+// previous channel, +1 for the next channel and 0 when no step is due.
+func (a *playerWheelChannelAccumulator) Apply(now time.Time, deltaY float32) int {
+	if a == nil || deltaY == 0 || math.IsNaN(float64(deltaY)) || math.IsInf(float64(deltaY), 0) {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if !a.lastAt.IsZero() && now.Sub(a.lastAt) > playerWheelVolumeGestureGap {
+		a.accumDIPs = 0
+	}
+	if a.accumDIPs != 0 && (a.accumDIPs > 0) != (deltaY > 0) {
+		a.accumDIPs = 0
+	}
+	a.lastAt = now
+	a.accumDIPs += float64(deltaY)
+	if math.Abs(a.accumDIPs) < playerWheelChannelThresholdDIPs {
+		return 0
+	}
+	if !a.lastStepAt.IsZero() && now.Sub(a.lastStepAt) < playerWheelChannelCooldown {
+		// Cooldown: hold the travel, but never let inertia bank more than one
+		// further step.
+		a.accumDIPs = math.Max(-playerWheelChannelThresholdDIPs, math.Min(playerWheelChannelThresholdDIPs, a.accumDIPs))
+		return 0
+	}
+	dir := 1
+	if a.accumDIPs < 0 {
+		dir = -1
+	}
+	a.accumDIPs -= float64(dir) * playerWheelChannelThresholdDIPs
+	a.lastStepAt = now
+	return dir
+}
+
+// ApplyBoosted folds a wheel event into the volume accumulator with a boost
+// ceiling. It behaves like Apply but keeps a soft detent at 100%: a continuous
+// gesture that reaches 1.0 must travel playerWheelBoostDetentDIPs further
+// before it may enter the 100%-200% range. A fresh gesture (a gap longer than
+// playerWheelVolumeGestureGap) may cross immediately, which keeps an explicit
+// second scroll from feeling stuck.
+func (a *playerWheelVolumeAccumulator) ApplyBoosted(now time.Time, currentVol float64, muted bool, deltaY float32, maxVol float64) (newVol float64, newMuted bool, changed bool) {
+	maxVol = math.Min(playerVolumeBoostMax, math.Max(1, maxVol))
+	// Clamp to the boost ceiling, not polishClamp01's 100%, so a level already
+	// in the 100%-200% range stays there while the user keeps scrolling.
+	newVol = math.Min(maxVol, math.Max(0, currentVol))
+	if math.IsNaN(newVol) {
+		newVol = 0
+	}
+	newMuted = muted
+	if a == nil || deltaY == 0 || math.IsNaN(float64(deltaY)) || math.IsInf(float64(deltaY), 0) {
+		return newVol, newMuted, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	// Whether this event starts a new gesture. The detent is per gesture, so a
+	// deliberate second scroll can reach the boost range without extra travel.
+	freshGesture := a.lastAt.IsZero() || now.Sub(a.lastAt) > playerWheelVolumeGestureGap
+	if freshGesture {
+		a.accumDIPs = 0
+		a.boostDetentDIPs = 0
+	}
+	if a.accumDIPs != 0 && (a.accumDIPs > 0) != (deltaY > 0) {
+		a.accumDIPs = 0
+	}
+	a.lastAt = now
+	a.accumDIPs += float64(deltaY)
+
+	steps := math.Trunc(-a.accumDIPs / playerWheelVolumePercentDIPs)
+	if steps == 0 {
+		return newVol, newMuted, false
+	}
+	a.accumDIPs += steps * playerWheelVolumePercentDIPs
+
+	if steps < 0 {
+		newVol = math.Round(math.Max(0, math.Min(maxVol, newVol+steps*0.01))*100) / 100
+		a.boostDetentDIPs = 0
+	} else {
+		for range int(steps) {
+			if newVol >= maxVol-1e-9 {
+				break
+			}
+			next := math.Round((newVol+0.01)*100) / 100
+			if next > 1.0+1e-9 && newVol <= 1.0+1e-9 {
+				// Crossing 100% from the top of the normal range is the detent.
+				// Once the level is already in the boost range, further steps
+				// apply freely up to the ceiling.
+				if !freshGesture && a.boostDetentDIPs < playerWheelBoostDetentDIPs {
+					a.boostDetentDIPs += playerWheelVolumePercentDIPs
+					continue
+				}
+				a.boostDetentDIPs = 0
+				freshGesture = false
+			}
+			newVol = math.Min(maxVol, next)
+		}
+	}
+	if newMuted && steps > 0 && newVol > 0 {
+		newMuted = false
+	}
+	if math.Abs(newVol-currentVol) <= 1e-9 && newMuted == muted {
+		return newVol, newMuted, false
+	}
+	return newVol, newMuted, true
+}
+
+// playerWheelChannelDirection maps one accumulator step to switchPlayerChannel's
+// delta: wheel up (negative DY) goes to the previous channel, wheel down to the
+// next one. switchPlayerChannel applies the user's reversal preference itself.
+func playerWheelChannelDirection(step int) int {
+	switch {
+	case step < 0:
+		return -1
+	case step > 0:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// playerLoopMode normalizes the persisted loop mode ("off"/"single"/"list").
+func playerLoopMode(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "single", "list":
+		return strings.TrimSpace(mode)
+	default:
+		return "off"
+	}
+}
+
+// playerLoopFileEnabled reports whether the engine should loop the current
+// file: only single-item mode on finite, non-catch-up media. Live streams and
+// catch-up queues keep their own end-of-stream handling.
+func playerLoopFileEnabled(mode string, finite, lookback bool) bool {
+	return playerLoopMode(mode) == "single" && finite && !lookback
+}
+
+// playerABLoopArmed reports whether (a, b) describes a usable range.
+func playerABLoopArmed(aSec, bSec float64) bool {
+	return aSec >= 0 && bSec > aSec && !math.IsNaN(aSec) && !math.IsNaN(bSec) &&
+		!math.IsInf(aSec, 0) && !math.IsInf(bSec, 0)
+}
+
+// playerABLoopRange formats an armed A-B range as "01:12 – 01:45". The caller
+// supplies the localized separator dash through tr when needed; the default
+// en dash is language-neutral.
+func playerABLoopRange(aSec, bSec float64) string {
+	if !playerABLoopArmed(aSec, bSec) {
+		return ""
+	}
+	toDuration := func(sec float64) time.Duration {
+		return time.Duration(math.Round(sec * float64(time.Second)))
+	}
+	return formatMediaDuration(toDuration(aSec)) + " – " + formatMediaDuration(toDuration(bSec))
+}
+
+// clampPlayerVolume normalizes the persisted playback volume. Without the
+// volume-boost preference the value is clamped to 100%; with it, to 200%.
+func clampPlayerVolume(v float64, allowBoost bool) float64 {
+	maxVol := 1.0
+	if allowBoost {
+		maxVol = playerVolumeBoostMax
+	}
+	return sanitizeFloat64(v, defaultPlaybackVolume, 0, maxVol)
+}
+
+// dlnaVolumePercent maps the player's linear volume to UPnP's strictly
+// 0..100 rendering volume, regardless of the local boost setting.
+func dlnaVolumePercent(v float64) int {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	return min(100, int(math.Round(math.Min(1, v)*100)))
+}
+
+// neutralPlayerVideoTransform is the identity transform a fresh session uses.
+func neutralPlayerVideoTransform() player.VideoTransform {
+	return player.NormalizeVideoTransform(player.VideoTransform{})
+}
+
+// playerZoomPresets are the gear menu's fixed zoom choices.
+var playerZoomPresets = []float64{0.5, 0.75, 1.0, 1.25, 1.5, 2.0}
+
+// keyboardVolumeStep applies one "=" press. It never crosses 100% on the same
+// press that reaches it: the first press lands on full volume, and the next
+// discrete press enters the 100%-200% boost range.
+func keyboardVolumeStep(current, ceiling float64, unityStop bool) (next float64, nextUnityStop bool) {
+	ceiling = math.Min(playerVolumeBoostMax, math.Max(1, ceiling))
+	next = math.Min(ceiling, current+0.05)
+	switch {
+	case next > 1 && current < 1-1e-9 && ceiling > 1:
+		return 1, true
+	case current >= 1-1e-9 && current <= 1+1e-9 && next > 1 && ceiling > 1:
+		if !unityStop {
+			return 1, true
+		}
+		return next, false
+	default:
+		return next, false
+	}
+}
+
+// nextPlayerZoomPreset cycles a zoom factor through playerZoomPresets; a value
+// between presets snaps to the next larger one.
+func nextPlayerZoomPreset(zoom float64) float64 {
+	zoom = player.NormalizeVideoTransform(player.VideoTransform{Zoom: zoom}).Zoom
+	for _, preset := range playerZoomPresets {
+		if preset > zoom+1e-9 {
+			return preset
+		}
+	}
+	return playerZoomPresets[0]
+}
+
+// renderPlayerChannelZapOSD paints the numeric channel-entry pill: the typed
+// digits, the resolved channel preview (or "无对应频道") and a countdown bar.
+// A failed commit lingers for a moment after the buffer was cleared so the
+// viewer sees why nothing switched.
+func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr func(string) string) {
+	ex := a.playerExtra()
+	now := c.Now()
+	digits := ex.channelZap.digits
+	errorText := ""
+	if digits == "" {
+		if ex.channelZapError == "" || now.After(ex.channelZapErrorUntil) {
+			ex.channelZapError = ""
+			return
+		}
+		errorText = tr(ex.channelZapError)
+		c.After(min(200*time.Millisecond, ex.channelZapErrorUntil.Sub(now)))
+	} else {
+		c.After(min(playerPolishFrameInterval, ex.channelZap.Remaining(now)))
+	}
+	preview := errorText
+	matched := false
+	if digits != "" {
+		if _, name, ok := resolveChannelZapTarget(a.player.playlist, digits); ok {
+			preview = name
+			matched = true
+		} else {
+			preview = tr("无对应频道")
+		}
+	}
+	glassFill := ui.RGBA(18, 22, 28, 0.78)
+	if errorText != "" || (!matched && digits != "") {
+		glassFill = ui.RGBA(42, 16, 22, 0.82)
+	}
+	ui.Box(c).Absolute().Top(topOffset + 10).Left(0).Right(0).Center().PassThrough().
+		Children(func() {
+			ui.Box(c.Key("pw-channel-zap")).Radius(16).Clip().Material(glass.Blur{Radius: 16}).Children(func() {
+				ui.Row(c).Padding(8, 14).Radius(16).Gap(12).AlignItems(ui.Center).
+					Background(glassFill).Border(1, ui.RGBA(255, 255, 255, 0.16)).
+					Role(ui.RoleStatus).Children(func() {
+					shownDigits := digits
+					if shownDigits == "" {
+						shownDigits = "—"
+					}
+					ui.Text(c, shownDigits).FontSize(22).FontWeight(700).Font("monospace").
+						TextColor(ui.Hex("#FFFFFF")).Shrink(0).SingleLine()
+					ui.Column(c).Gap(4).MaxWidth(200).Children(func() {
+						ui.Text(c, preview).FontSize(11.5).FontWeight(500).
+							TextColor(func() ui.Color {
+								if errorText != "" || !matched {
+									return ui.Hex("#FCA5A5")
+								}
+								return ui.RGBA(255, 255, 255, 0.78)
+							}()).SingleLine().Shrink(1).MinWidth(0)
+						if digits != "" {
+							renderPlayerPolishMeter(c, 96, 3, ex.channelZap.CountdownRatio(now), aptvBoostAmber)
+						}
+					})
+				})
+			})
+		})
+}
+
+// renderPlayerVideoAdjustCard paints the compact floating 画面与色彩调节 card
+// above the bottom-right dock. Zoom, brightness, contrast and saturation are
+// live (they reach the native engine on every drag frame); the rotate/flip
+// toggles mirror the gear menu.
+func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset float32, tr func(string) string) {
+	ex := a.playerExtra()
+	ui.Box(c.Key("pw-video-adjust")).Absolute().Bottom(54).Right(dockSideInset).Width(292).
+		KeepFocus().Children(func() {
+		ui.Box(c).Radius(18).Clip().Material(glass.Blur{Radius: 20}).Children(func() {
+			ui.Column(c).Padding(12, 14).Radius(18).Gap(8).
+				Background(ui.RGBA(18, 22, 28, 0.86)).Border(1, ui.RGBA(255, 255, 255, 0.16)).
+				Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						ui.Text(c, tr("画面与色彩调节")).FontSize(12.5).FontWeight(600).
+							TextColor(ui.Hex("#FFFFFF")).Grow(1).SingleLine()
+						closeBtn := aptvGlassIcon(c.Key("pw-adjust-close"), lucide.X(), tr("关闭"), "", tr("关闭"), false)
+						if closeBtn.Clicked() {
+							ex.videoAdjustOpen = false
+						}
+					})
+					transform := player.NormalizeVideoTransform(a.player.videoTransform)
+					zoom := transform.Zoom
+					zoomSlider := aptvGlassSlider(c.Key("pw-adjust-zoom"), &zoom, 0.5, 3.0, tr("缩放"), "")
+					if zoomSlider.Changed() {
+						transform.Zoom = zoom
+						a.applyPlayerVideoTransform(transform)
+					}
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						ui.Text(c, tr("缩放")).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
+						ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(transform.Zoom*100)))).FontSize(10.5).
+							Font("monospace").TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
+					})
+					color := player.ClampVideoColor(a.player.videoColor)
+					applyColorSlider := func(key, label string, value *int) {
+						v := float64(*value)
+						sl := aptvGlassSlider(c.Key(key), &v, -100, 100, tr(label), "")
+						if sl.Changed() {
+							color = player.ClampVideoColor(a.player.videoColor)
+							*value = max(-100, min(100, int(math.Round(v))))
+							switch key {
+							case "pw-adjust-brightness":
+								color.Brightness = *value
+							case "pw-adjust-contrast":
+								color.Contrast = *value
+							case "pw-adjust-saturation":
+								color.Saturation = *value
+							}
+							a.applyPlayerVideoColor(color)
+						}
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+							ui.Text(c, tr(label)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
+							ui.Text(c, fmt.Sprintf("%+d", *value)).FontSize(10.5).Font("monospace").
+								TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
+						})
+					}
+					applyColorSlider("pw-adjust-brightness", "亮度", &a.player.videoColor.Brightness)
+					applyColorSlider("pw-adjust-contrast", "对比度", &a.player.videoColor.Contrast)
+					applyColorSlider("pw-adjust-saturation", "饱和度", &a.player.videoColor.Saturation)
+					ui.Row(c).FillWidth().Gap(6).Children(func() {
+						if playerCinemaActionPill(c, tr("旋转 90°"), transform.RotateDeg != 0) {
+							transform.RotateDeg = (transform.RotateDeg + 90) % 360
+							a.applyPlayerVideoTransform(transform)
+						}
+						if playerCinemaActionPill(c, tr("水平翻转"), transform.FlipH) {
+							transform.FlipH = !transform.FlipH
+							a.applyPlayerVideoTransform(transform)
+						}
+						if playerCinemaActionPill(c, tr("垂直翻转"), transform.FlipV) {
+							transform.FlipV = !transform.FlipV
+							a.applyPlayerVideoTransform(transform)
+						}
+					})
+					if playerCinemaActionPill(c, tr("重置全部"), false) {
+						a.resetPlayerPictureAdjustments()
+					}
+				})
 		})
 	})
 }

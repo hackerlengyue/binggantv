@@ -198,6 +198,52 @@ func (_x *_Player) SetFrameInterp(enabled bool) {
 	_ = _err
 }
 
+func (_x *_Player) SetVideoTransform(rotateDeg int, flipH bool, flipV bool, zoom float64) {
+	_e := _native.NewEncoder()
+	_e.Int(int64(rotateDeg))
+	_e.Bool(flipH)
+	_e.Bool(flipV)
+	_e.Float(float64(zoom))
+	_d, _err := _x.NativeObject().Call("Player_SetVideoTransform", _native.MainThread, _e)
+	if _err == nil {
+		_err = _d.Close()
+	}
+	_ = _err
+}
+
+func (_x *_Player) SetVideoColor(brightness int, contrast int, saturation int) {
+	_e := _native.NewEncoder()
+	_e.Int(int64(brightness))
+	_e.Int(int64(contrast))
+	_e.Int(int64(saturation))
+	_d, _err := _x.NativeObject().Call("Player_SetVideoColor", _native.MainThread, _e)
+	if _err == nil {
+		_err = _d.Close()
+	}
+	_ = _err
+}
+
+func (_x *_Player) SetLoopFile(enabled bool) {
+	_e := _native.NewEncoder()
+	_e.Bool(enabled)
+	_d, _err := _x.NativeObject().Call("Player_SetLoopFile", _native.MainThread, _e)
+	if _err == nil {
+		_err = _d.Close()
+	}
+	_ = _err
+}
+
+func (_x *_Player) SetABLoop(aSec float64, bSec float64) {
+	_e := _native.NewEncoder()
+	_e.Float(float64(aSec))
+	_e.Float(float64(bSec))
+	_d, _err := _x.NativeObject().Call("Player_SetABLoop", _native.MainThread, _e)
+	if _err == nil {
+		_err = _d.Close()
+	}
+	_ = _err
+}
+
 func (_x *_Player) TogglePictureInPicture() error {
 	_d, _err := _x.NativeObject().Call("Player_TogglePictureInPicture", _native.MainThread, nil)
 	if _err == nil {
@@ -278,6 +324,16 @@ func _enc_OpenRequest(_e *_native.Encoder, _v OpenRequest) {
 	_e.Float(float64(_v.Volume))
 	_e.Bool(_v.Muted)
 	_e.Float(float64(_v.Rate))
+	_e.Int(int64(_v.VideoRotateDeg))
+	_e.Bool(_v.VideoFlipH)
+	_e.Bool(_v.VideoFlipV)
+	_e.Float(float64(_v.VideoZoom))
+	_e.Int(int64(_v.VideoBrightness))
+	_e.Int(int64(_v.VideoContrast))
+	_e.Int(int64(_v.VideoSaturation))
+	_e.Bool(_v.LoopFile)
+	_e.Float(float64(_v.ABLoopA))
+	_e.Float(float64(_v.ABLoopB))
 }
 
 func _dec_OpenRequest(_d *_native.Decoder) OpenRequest {
@@ -304,6 +360,16 @@ func _dec_OpenRequest(_d *_native.Decoder) OpenRequest {
 		Volume:                float64(_d.Float()),
 		Muted:                 _d.Bool(),
 		Rate:                  float64(_d.Float()),
+		VideoRotateDeg:        int(_d.Int()),
+		VideoFlipH:            _d.Bool(),
+		VideoFlipV:            _d.Bool(),
+		VideoZoom:             float64(_d.Float()),
+		VideoBrightness:       int(_d.Int()),
+		VideoContrast:         int(_d.Int()),
+		VideoSaturation:       int(_d.Int()),
+		LoopFile:              _d.Bool(),
+		ABLoopA:               float64(_d.Float()),
+		ABLoopB:               float64(_d.Float()),
 	}
 }
 
@@ -332,34 +398,36 @@ func _enc_PlayerSnapshot(_e *_native.Encoder, _v PlayerSnapshot) {
 	_enc_slice_TrackInfo(_e, _v.SubtitleTracks)
 	_e.String(_v.DynamicRange)
 	_e.Int(int64(_v.HTTPStatus))
+	_e.Bool(_v.VolumeBoostSupported)
 }
 
 func _dec_PlayerSnapshot(_d *_native.Decoder) PlayerSnapshot {
 	return PlayerSnapshot{
-		State:             _d.String(),
-		ActiveEngine:      _d.String(),
-		Error:             _d.String(),
-		PositionSec:       float64(_d.Float()),
-		DurationSec:       float64(_d.Float()),
-		BufferingProgress: float64(_d.Float()),
-		Width:             int(_d.Int()),
-		Height:            int(_d.Int()),
-		FPS:               float64(_d.Float()),
-		BitrateBps:        int64(_d.Int()),
-		BytesRead:         int64(_d.Int()),
-		DroppedFrames:     int(_d.Int()),
-		VideoCodec:        _d.String(),
-		AudioCodec:        _d.String(),
-		AudioChannels:     int(_d.Int()),
-		AudioSampleRate:   int(_d.Int()),
-		AudioLayout:       _d.String(),
-		HardwareDecode:    _d.Bool(),
-		PiPActive:         _d.Bool(),
-		PiPSupported:      _d.Bool(),
-		AudioTracks:       _dec_slice_TrackInfo(_d),
-		SubtitleTracks:    _dec_slice_TrackInfo(_d),
-		DynamicRange:      _d.String(),
-		HTTPStatus:        int(_d.Int()),
+		State:                _d.String(),
+		ActiveEngine:         _d.String(),
+		Error:                _d.String(),
+		PositionSec:          float64(_d.Float()),
+		DurationSec:          float64(_d.Float()),
+		BufferingProgress:    float64(_d.Float()),
+		Width:                int(_d.Int()),
+		Height:               int(_d.Int()),
+		FPS:                  float64(_d.Float()),
+		BitrateBps:           int64(_d.Int()),
+		BytesRead:            int64(_d.Int()),
+		DroppedFrames:        int(_d.Int()),
+		VideoCodec:           _d.String(),
+		AudioCodec:           _d.String(),
+		AudioChannels:        int(_d.Int()),
+		AudioSampleRate:      int(_d.Int()),
+		AudioLayout:          _d.String(),
+		HardwareDecode:       _d.Bool(),
+		PiPActive:            _d.Bool(),
+		PiPSupported:         _d.Bool(),
+		AudioTracks:          _dec_slice_TrackInfo(_d),
+		SubtitleTracks:       _dec_slice_TrackInfo(_d),
+		DynamicRange:         _d.String(),
+		HTTPStatus:           int(_d.Int()),
+		VolumeBoostSupported: _d.Bool(),
 	}
 }
 

@@ -27,9 +27,10 @@ const (
 	// Volume is clamped into [0, 1]; NaN (which has no ordering and would make
 	// the request depend on engine comparison details) resolves to the app's
 	// full-volume default. Zero stays zero: a deliberately silent start is valid.
-	nativeVolumeMin     = 0.0
-	nativeVolumeMax     = 1.0
-	nativeVolumeDefault = 1.0
+	nativeVolumeMin      = 0.0
+	nativeVolumeMax      = 1.0
+	nativeVolumeBoostMax = 2.0
+	nativeVolumeDefault  = 1.0
 
 	// Rate is clamped into [0.25, 4.0]. A non-positive or NaN rate means "not
 	// chosen" and resolves to normal speed.
@@ -97,6 +98,18 @@ type NativeOpenConfig struct {
 	Volume         float64
 	Muted          bool
 	Rate           float64
+
+	// AllowVolumeBoost raises the volume ceiling from 1.0 to 2.0. The engine
+	// still decides whether it can amplify (BackendSnapshot.VolumeBoostSupported).
+	AllowVolumeBoost bool
+	// VideoTransform/VideoColor are the session-local picture controls.
+	VideoTransform VideoTransform
+	VideoColor     VideoColor
+	// LoopFile asks the engine to loop the current file; A-B loop is armed by
+	// ABLoopA/ABLoopB (negative A or B <= A clears it).
+	LoopFile bool
+	ABLoopA  float64
+	ABLoopB  float64
 }
 
 // PlanNativeOpenRequest turns the app's playback settings into the single
@@ -121,6 +134,10 @@ func PlanNativeOpenRequest(cfg NativeOpenConfig) BackendOpenRequest {
 	if _, hopByHop := nominated["referer"]; hopByHop {
 		referer = ""
 	}
+	volumeMax := nativeVolumeMax
+	if cfg.AllowVolumeBoost {
+		volumeMax = nativeVolumeBoostMax
+	}
 	return BackendOpenRequest{
 		URL:                   cfg.PlayURL,
 		Engine:                nativeEngineForAudioDelay(nativeOpenEngine(cfg.DefaultPlayer, cfg.BackendKind), audioDelayMs),
@@ -141,10 +158,24 @@ func PlanNativeOpenRequest(cfg NativeOpenConfig) BackendOpenRequest {
 		FrameInterp:           cfg.FrameInterp,
 		AspectMode:            cfg.AspectMode,
 		AutoPlay:              cfg.AutoPlay,
-		Volume:                nativeClampValue(cfg.Volume, nativeVolumeMin, nativeVolumeMax, nativeVolumeDefault),
+		Volume:                nativeClampValue(cfg.Volume, nativeVolumeMin, volumeMax, nativeVolumeDefault),
 		Muted:                 cfg.Muted,
 		Rate:                  nativeRateValue(cfg.Rate),
+		VideoTransform:        NormalizeVideoTransform(cfg.VideoTransform),
+		VideoColor:            ClampVideoColor(cfg.VideoColor),
+		LoopFile:              cfg.LoopFile,
+		ABLoopA:               abLoopValue(cfg.ABLoopA),
+		ABLoopB:               abLoopValue(cfg.ABLoopB),
 	}
+}
+
+// abLoopValue normalizes one A-B loop endpoint to a non-negative finite number
+// of seconds, or -1 for "unset". The backend clears the loop when B <= A.
+func abLoopValue(sec float64) float64 {
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
+		return -1
+	}
+	return sec
 }
 
 // nativeOpenEngine resolves the engine token for one open: a libmpv surface is

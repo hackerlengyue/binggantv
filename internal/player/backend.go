@@ -14,6 +14,61 @@ const (
 	EngineMPV      = "mpv"      // Unified in-process libmpv (Linux / Windows)
 )
 
+// VideoTransform is the session-local picture geometry a native engine applies
+// in-process: a quarter-turn rotation, horizontal/vertical flips and a free
+// zoom. It never reaches the source stream, so it is not part of a channel or
+// the settings store.
+type VideoTransform struct {
+	RotateDeg int // 0, 90, 180, 270 (normalized via ((d%360)+360)%360, snapped to 90° steps)
+	FlipH     bool
+	FlipV     bool
+	Zoom      float64 // 0.50..3.00 (0 or NaN treated as 1.0)
+}
+
+// NormalizeVideoTransform returns t with its rotation snapped to a 90° step
+// and its zoom clamped into [0.50, 3.00]. A zero, negative, NaN or infinite
+// zoom means "no zoom" (1.0), matching the neutral value a fresh session uses.
+func NormalizeVideoTransform(t VideoTransform) VideoTransform {
+	normalized := ((t.RotateDeg % 360) + 360) % 360
+	// Snap to the nearest quarter turn: 44° -> 0, 45° -> 90, 300° -> 270.
+	t.RotateDeg = ((normalized + 45) / 90) % 4 * 90
+	zoom := t.Zoom
+	if math.IsNaN(zoom) || math.IsInf(zoom, 0) || zoom <= 0 {
+		zoom = 1
+	}
+	t.Zoom = math.Min(3, math.Max(0.5, zoom))
+	return t
+}
+
+// IsNeutral reports whether the transform leaves the picture untouched.
+func (t VideoTransform) IsNeutral() bool {
+	n := NormalizeVideoTransform(t)
+	return n.RotateDeg == 0 && !n.FlipH && !n.FlipV && n.Zoom == 1
+}
+
+// VideoColor is the session-local color equalizer a native engine applies to
+// the decoded picture. Every component is -100..+100 with 0 as neutral.
+type VideoColor struct {
+	Brightness int // -100..+100 (0 = neutral)
+	Contrast   int // -100..+100 (0 = neutral)
+	Saturation int // -100..+100 (0 = neutral)
+}
+
+// ClampVideoColor bounds every component to [-100, +100].
+func ClampVideoColor(c VideoColor) VideoColor {
+	return VideoColor{
+		Brightness: min(100, max(-100, c.Brightness)),
+		Contrast:   min(100, max(-100, c.Contrast)),
+		Saturation: min(100, max(-100, c.Saturation)),
+	}
+}
+
+// IsNeutral reports whether the color equalizer leaves the picture untouched.
+func (c VideoColor) IsNeutral() bool {
+	c = ClampVideoColor(c)
+	return c.Brightness == 0 && c.Contrast == 0 && c.Saturation == 0
+}
+
 // BackendOpenRequest configures one stream load on an in-process native backend
 // (macOS KSPlayer/AVPlayer or Linux/Windows libmpv).
 type BackendOpenRequest struct {
@@ -41,6 +96,19 @@ type BackendOpenRequest struct {
 	Volume                float64
 	Muted                 bool
 	Rate                  float64
+
+	// Session-local picture controls. VideoTransform and VideoColor are reset
+	// to neutral on every channel switch, so they describe one playback session
+	// rather than a persisted preference.
+	VideoTransform VideoTransform
+	VideoColor     VideoColor
+	// LoopFile asks the native engine to loop the current file (single-item
+	// loop). Playlist loop ("list") and the relay fallback are driven by Go.
+	LoopFile bool
+	// ABLoopA/ABLoopB arm an A-B loop in seconds. ABLoopA < 0 or
+	// ABLoopB <= ABLoopA means "no A-B loop".
+	ABLoopA float64
+	ABLoopB float64
 }
 
 // BackendTrack describes one live audio or embedded subtitle track reported by
@@ -88,8 +156,11 @@ type BackendSnapshot struct {
 	HardwareDecode bool
 	PiPActive      bool
 	PiPSupported   bool
-	AudioTracks    []BackendTrack
-	SubtitleTracks []BackendTrack
+	// VolumeBoostSupported reports whether the active engine can amplify the
+	// output beyond 100% (libmpv and KSPlayer can; AVPlayer HLS cannot).
+	VolumeBoostSupported bool
+	AudioTracks          []BackendTrack
+	SubtitleTracks       []BackendTrack
 }
 
 // ToStreamMetrics converts live backend telemetry into the StreamMetrics shape
@@ -195,6 +266,15 @@ type PlaybackBackend interface {
 	SelectSubtitleTrack(trackID int)
 	SetQualityEnhance(enabled bool)
 	SetFrameInterp(enabled bool)
+	// SetVideoTransform applies rotation, flips and zoom live. The backend
+	// normalizes the value again, so callers may pass raw user input.
+	SetVideoTransform(t VideoTransform)
+	// SetVideoColor applies the brightness/contrast/saturation equalizer live.
+	SetVideoColor(c VideoColor)
+	// SetLoopFile enables or disables single-item looping on the engine.
+	SetLoopFile(enabled bool)
+	// SetABLoop arms an A-B loop. A negative aSec or bSec <= aSec clears it.
+	SetABLoop(aSec, bSec float64)
 	Snapshot() BackendSnapshot
 	OnUpdate(fn func(BackendSnapshot)) io.Closer
 }
