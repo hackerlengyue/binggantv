@@ -1827,6 +1827,13 @@ func (a *app) renderDestructiveConfirm(c *ui.Context, key string, open *bool, ti
 // longer contains that entry.
 func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 	ch := rec.Channel
+	// VOD movies and Series episodes never live in cfg.Channels, and their
+	// provider ids are independent from Live channel ids. Looking the snapshot up
+	// in the playlist would match an unrelated Live entry (e.g. Stalker itv.id=1
+	// vs video.id=1), so keep the recorded channel instead.
+	if len(ch) > 0 && (ch.IsMediaVOD() || strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "") {
+		return ch
+	}
 	cfgID := strings.TrimSpace(rec.ConfigID)
 	if cfgID == "" || len(ch) == 0 {
 		return ch

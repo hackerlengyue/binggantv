@@ -5497,6 +5497,9 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.clearConfigsBatchDelete()
 	a.guideModalOpen = false
 	a.channelMenuOpenKey = ""
+	// A deep link switches the browsing context: a Series picker left open would
+	// keep showing the previous config's show and block the new context.
+	a.resetSeriesModal()
 	a.batchSelectMode = false
 	a.clearBatchSelection()
 	extra := a.pagesExtra()

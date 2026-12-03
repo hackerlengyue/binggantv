@@ -8899,31 +8899,37 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 				a.openSplitWindow()
 			}
 			if cfg != nil {
+				// VOD/Series grids never apply the Live view style, batch selection
+				// or preview capture, so those live-only actions must not mutate live
+				// state or start preview probes while a VOD/Series tab is showing.
+				liveToolbar := !a.isVODOrSeriesMode(cfg)
 				m.Separator()
-				styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
-				if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
-					a.settings.listStyle = "宫格"
-					a.saveUIState()
-				}
-				if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
-					a.settings.listStyle = "单列表"
-					a.saveUIState()
-				}
-				if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
-					a.settings.listStyle = "简洁"
-					a.saveUIState()
-				}
-				m.Separator()
-				if m.Item(tr("刷新无预览频道")).Chosen() {
-					a.refreshMissingPreviewsForActive()
-				}
-				if a.previewPaused {
-					if m.Item(tr("恢复获取预览图")).Chosen() {
-						a.resumeFetchingPreviews()
+				if liveToolbar {
+					styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
+					if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
+						a.settings.listStyle = "宫格"
+						a.saveUIState()
 					}
-				} else {
-					if m.Item(tr("停止获取预览图")).Chosen() {
-						a.stopFetchingPreviews()
+					if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
+						a.settings.listStyle = "单列表"
+						a.saveUIState()
+					}
+					if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
+						a.settings.listStyle = "简洁"
+						a.saveUIState()
+					}
+					m.Separator()
+					if m.Item(tr("刷新无预览频道")).Chosen() {
+						a.refreshMissingPreviewsForActive()
+					}
+					if a.previewPaused {
+						if m.Item(tr("恢复获取预览图")).Chosen() {
+							a.resumeFetchingPreviews()
+						}
+					} else {
+						if m.Item(tr("停止获取预览图")).Chosen() {
+							a.stopFetchingPreviews()
+						}
 					}
 				}
 				if isConfigWritable(cfg) {
@@ -8938,14 +8944,16 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 						a.openAddChannelModalTab(cfg.ID, 2)
 					}
 				}
-				m.Separator()
-				batchLbl := tr("批量选择频道")
-				if a.batchSelectMode {
-					batchLbl = tr("退出批量选择")
-				}
-				if m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !a.batchSelectMode).Chosen() {
-					a.batchSelectMode = !a.batchSelectMode
-					a.clearBatchSelection()
+				if liveToolbar {
+					m.Separator()
+					batchLbl := tr("批量选择频道")
+					if a.batchSelectMode {
+						batchLbl = tr("退出批量选择")
+					}
+					if m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !a.batchSelectMode).Chosen() {
+						a.batchSelectMode = !a.batchSelectMode
+						a.clearBatchSelection()
+					}
 				}
 			}
 		})

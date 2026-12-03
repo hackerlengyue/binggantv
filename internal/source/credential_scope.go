@@ -227,20 +227,23 @@ func redactRawURLForError(raw string) string {
 
 func redactStreamPath(path string) string {
 	segments := strings.Split(path, "/")
-	changed := false
+	// The terminal provider route is the LAST route marker that still has the
+	// user/password pair after it. A panel path can itself contain a segment
+	// named movie/series/live (e.g. /movie/xtream/live/<user>/<pass>/1.ts), so
+	// masking the first marker would leave the real credentials in clear text.
+	routeIdx := -1
 	for i := 1; i+2 < len(segments); i++ {
 		segment, _ := url.PathUnescape(segments[i])
 		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") ||
 			strings.EqualFold(segment, "movie") || strings.EqualFold(segment, "series") {
-			segments[i+1], segments[i+2] = "REDACTED", "REDACTED"
-			changed = true
-			i += 2
+			routeIdx = i
 		}
 	}
-	if changed {
-		return strings.Join(segments, "/")
+	if routeIdx < 0 {
+		return path
 	}
-	return path
+	segments[routeIdx+1], segments[routeIdx+2] = "REDACTED", "REDACTED"
+	return strings.Join(segments, "/")
 }
 
 func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {

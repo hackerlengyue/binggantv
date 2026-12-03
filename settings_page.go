@@ -3231,6 +3231,9 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 	a.configsBatchDeleteTargets = nil
 	a.clearBatchDeleteConfirm(extra)
 	extra.catDeleteConfirmName = ""
+	// The restored snapshot may have replaced configs/accounts while the Series
+	// picker was open; its captured cfgID/SeriesItem belong to the old snapshot.
+	a.resetSeriesModal()
 
 	proxy, proxyExists := a.userProxyByID(a.proxyEditID)
 	before, editing := proxyEditorOriginals.Load(a)

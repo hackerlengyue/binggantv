@@ -318,3 +318,143 @@ func TestXtreamVODAndSeriesBoundsAndCredentialRedaction(t *testing.T) {
 		t.Fatalf("error leaked credentials: %v", err)
 	}
 }
+
+func TestXtreamVODSeriesEntryIDNamespaceAndPanelScopedMediaID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "":
+			fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+		case "get_vod_categories", "get_series_categories":
+			_, _ = w.Write([]byte(`[]`))
+		case "get_vod_streams":
+			_, _ = w.Write([]byte(`[{"stream_id":10,"name":"Dune","container_extension":"mkv"}]`))
+		case "get_series":
+			_, _ = w.Write([]byte(`[{"series_id":"500","name":"Dark"}]`))
+		case "get_series_info":
+			_, _ = w.Write([]byte(`{"info":{"name":"Dark"},"episodes":{"1":[{"id":"101","episode_num":1,"container_extension":"mp4"}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	makeCfg := func(id, path, user, pass string) *model.Config {
+		return &model.Config{
+			ID:        id,
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: srv.URL + path,
+			Username:  user,
+			Password:  pass,
+		}
+	}
+	type mediaIDs struct {
+		vodEntry, vodMedia, epEntry, epMedia string
+	}
+	fetchIDs := func(cfg *model.Config) mediaIDs {
+		t.Helper()
+		vod, err := FetchXtreamVOD(context.Background(), srv.Client(), cfg)
+		if err != nil {
+			t.Fatalf("FetchXtreamVOD(%s): %v", cfg.ID, err)
+		}
+		if len(vod.Items) != 1 {
+			t.Fatalf("FetchXtreamVOD(%s) returned %d items, want 1", cfg.ID, len(vod.Items))
+		}
+		info, err := FetchXtreamSeriesInfo(context.Background(), srv.Client(), cfg, "500")
+		if err != nil {
+			t.Fatalf("FetchXtreamSeriesInfo(%s): %v", cfg.ID, err)
+		}
+		if len(info.Seasons) != 1 || len(info.Seasons[0].Episodes) != 1 {
+			t.Fatalf("FetchXtreamSeriesInfo(%s) returned unexpected seasons: %+v", cfg.ID, info.Seasons)
+		}
+		return mediaIDs{
+			vodEntry: vod.Items[0].EntryID(),
+			vodMedia: vod.Items[0].MediaID(),
+			epEntry:  info.Seasons[0].Episodes[0].Channel.EntryID(),
+			epMedia:  info.Seasons[0].Episodes[0].Channel.MediaID(),
+		}
+	}
+
+	panelA := fetchIDs(makeCfg("a", "/panelA", "alice", "secret-one"))
+	if panelA.vodEntry != "xvod:10" {
+		t.Fatalf("VOD EntryID = %q, want xvod:10 (must not share Live sid namespace)", panelA.vodEntry)
+	}
+	if !strings.HasPrefix(panelA.epEntry, "xep:") {
+		t.Fatalf("episode EntryID = %q, want xep: prefix", panelA.epEntry)
+	}
+	if !strings.Contains(panelA.vodMedia, "/panelA") || !strings.HasPrefix(panelA.vodMedia, "xtream-vod:") {
+		t.Fatalf("VOD MediaID %q must carry the normalized panel base path", panelA.vodMedia)
+	}
+	if strings.Contains(panelA.vodMedia, "alice") || strings.Contains(panelA.vodMedia, "secret-one") {
+		t.Fatalf("VOD MediaID %q leaked the account name or password", panelA.vodMedia)
+	}
+
+	// A different panel path on the same host, and a different account on the
+	// same panel, must not share playback identities.
+	panelB := fetchIDs(makeCfg("b", "/panelB", "alice", "secret-one"))
+	userB := fetchIDs(makeCfg("c", "/panelA", "bob", "secret-one"))
+	if panelA.vodMedia == panelB.vodMedia || panelA.vodMedia == userB.vodMedia {
+		t.Fatalf("MediaID collides across panels/accounts: A=%q B=%q userB=%q", panelA.vodMedia, panelB.vodMedia, userB.vodMedia)
+	}
+	if panelA.epMedia == panelB.epMedia || panelA.epMedia == userB.epMedia {
+		t.Fatalf("episode MediaID collides across panels/accounts: A=%q B=%q userB=%q", panelA.epMedia, panelB.epMedia, userB.epMedia)
+	}
+
+	// A password rotation for the same account must preserve resume checkpoints.
+	rotated := fetchIDs(makeCfg("d", "/panelA", "alice", "secret-two"))
+	if rotated.vodMedia != panelA.vodMedia || rotated.epMedia != panelA.epMedia {
+		t.Fatalf("password rotation changed MediaID: before=%q/%q after=%q/%q", panelA.vodMedia, panelA.epMedia, rotated.vodMedia, rotated.epMedia)
+	}
+}
+
+func TestXtreamCatalogRootsAcceptStrictEmptyObject(t *testing.T) {
+	xc := &XtreamClient{Username: "u", Password: "p"}
+	base := "https://panel.example.com"
+	logoBase := base + "/player_api.php"
+
+	for _, body := range []string{`{}`, ` {} `, `[]`, ` `} {
+		items, usedCats, err := xc.decodeVODStreams(strings.NewReader(body), base, base, logoBase, nil, 10, 1<<20, "panel.example.com")
+		if err != nil {
+			t.Fatalf("decodeVODStreams(%q) = %v, want empty catalog", body, err)
+		}
+		if len(items) != 0 || len(usedCats) != 0 {
+			t.Fatalf("decodeVODStreams(%q) returned items=%d cats=%d, want empty", body, len(items), len(usedCats))
+		}
+		series, seriesCats, err := xc.decodeSeriesCatalog(strings.NewReader(body), logoBase, nil, 10, 1<<20)
+		if err != nil {
+			t.Fatalf("decodeSeriesCatalog(%q) = %v, want empty catalog", body, err)
+		}
+		if len(series) != 0 || len(seriesCats) != 0 {
+			t.Fatalf("decodeSeriesCatalog(%q) returned items=%d cats=%d, want empty", body, len(series), len(seriesCats))
+		}
+	}
+
+	for _, body := range []string{`{"error":"boom"}`, `{"js":"Authorization failed."}`, `{}{}`, `{} trailing`, `{"data":[]`} {
+		if _, _, err := xc.decodeVODStreams(strings.NewReader(body), base, base, logoBase, nil, 10, 1<<20, "panel.example.com"); err == nil {
+			t.Fatalf("decodeVODStreams(%q) accepted a nonempty/malformed object", body)
+		}
+		if _, _, err := xc.decodeSeriesCatalog(strings.NewReader(body), logoBase, nil, 10, 1<<20); err == nil {
+			t.Fatalf("decodeSeriesCatalog(%q) accepted a nonempty/malformed object", body)
+		}
+	}
+}
+
+func TestCredentialRedactionUsesTerminalProviderRoute(t *testing.T) {
+	cases := []struct{ raw, want string }{
+		{"https://panel.example.com/movie/xtream/live/secretUser/secretPass/123.ts", "/movie/xtream/live/REDACTED/REDACTED/123.ts"},
+		{"https://panel.example.com/series/remote/series/secretUser/secretPass/9.mkv", "/series/REDACTED/REDACTED/9.mkv"},
+		{"https://panel.example.com/movie/secretUser/secretPass/123.mp4", "/movie/REDACTED/REDACTED/123.mp4"},
+		{"https://panel.example.com/panel/live/secretUser/secretPass/7.ts", "/live/REDACTED/REDACTED/7.ts"},
+	}
+	for _, tc := range cases {
+		err := ScrubURLError(&url.Error{Op: "Get", URL: tc.raw, Err: errors.New("boom")})
+		msg := err.Error()
+		if strings.Contains(msg, "secretUser") || strings.Contains(msg, "secretPass") {
+			t.Fatalf("ScrubURLError leaked credentials for %q: %v", tc.raw, msg)
+		}
+		if !strings.Contains(msg, tc.want) {
+			t.Fatalf("ScrubURLError(%q) = %v, want route %q redacted", tc.raw, msg, tc.want)
+		}
+	}
+}

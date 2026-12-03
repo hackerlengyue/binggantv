@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
@@ -244,6 +246,30 @@ func decodeXtreamCategoryList(raw []byte, stage string) (map[string]string, []st
 	return catMap, catOrder, nil
 }
 
+// consumeEmptyCatalogObject consumes a strictly empty `{}` catalog root and
+// reports whether it did. A nonempty object is left for the caller to reject
+// (it is an error/status payload, not a catalog), and a truncated object or
+// trailing data returns an error.
+func consumeEmptyCatalogObject(dec *stdjson.Decoder) (consumed bool, err error) {
+	if dec.More() {
+		return false, nil
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if delim, ok := endTok.(stdjson.Delim); !ok || delim != '}' {
+		return false, errors.New("missing closing brace")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return false, errors.New("trailing data")
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func orderUsedCategories(catOrder []string, usedCats map[string]struct{}, fallbackOrder []string) []string {
 	finalCats := make([]string, 0, len(usedCats))
 	added := make(map[string]struct{}, len(usedCats))
@@ -296,6 +322,14 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	if err != nil {
 		return nil, err
 	}
+	// VOD stream ids live in a table independent from Live channels; without a
+	// distinct namespace the "sid:<id>" seed would collide with a Live channel
+	// and Recently Played would resolve the movie to that channel.
+	for _, ch := range items {
+		if sid := strings.TrimSpace(ch[model.KeyStreamID]); sid != "" {
+			ch.EnsureEntryID("xvod:" + sid)
+		}
+	}
 	model.AssignPlaylistEntryIDs(items)
 
 	fallbackGroups := make([]string, 0, len(items))
@@ -343,6 +377,22 @@ func (x *XtreamClient) decodeVODStreams(
 		return nil, nil, classifyErr(err, "Xtream 点播接口返回无效 JSON")
 	}
 	if delim, ok := tok.(stdjson.Delim); !ok || delim != '[' {
+		// Some panels answer an empty catalog with `{}` instead of `[]`.
+		if delim, isObj := tok.(stdjson.Delim); isObj && delim == '{' {
+			consumed, objErr := consumeEmptyCatalogObject(dec)
+			if objErr != nil {
+				return nil, nil, classifyErr(objErr, "Xtream 点播列表 JSON 不完整或格式无效")
+			}
+			if consumed {
+				if lr.exceeded {
+					return nil, nil, newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播列表体积超过上限", errPlaylistTooLarge)
+				}
+				if lr.err != nil {
+					return nil, nil, newXtreamError(model.ErrKindNetwork, "vod", classifyXtreamTransportError(lr.err), "", lr.err)
+				}
+				return nil, map[string]struct{}{}, nil
+			}
+		}
 		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
 	}
 
@@ -352,7 +402,7 @@ func (x *XtreamClient) decodeVODStreams(
 	var parsedBytes int64
 	var rawElem stdjson.RawMessage
 	moviePrefix := streamBase + "/movie/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
-	portalOrigin := CanonicalOrigin(base)
+	mediaScope := xtreamPanelMediaScope(base, x.Username)
 
 	for dec.More() {
 		entryCount++
@@ -410,8 +460,8 @@ func (x *XtreamClient) decodeVODStreams(
 		ch[model.KeyXtreamServer] = base
 		if streamID != "" {
 			ch[model.KeyStreamID] = streamID
-			if portalOrigin != "" {
-				ch[model.KeyMediaID] = "xtream-vod:" + portalOrigin + ":" + streamID
+			if mediaScope != "" {
+				ch[model.KeyMediaID] = "xtream-vod:" + mediaScope + ":" + streamID
 			}
 		}
 		if poster != "" {
@@ -534,6 +584,22 @@ func (x *XtreamClient) decodeSeriesCatalog(
 		return nil, nil, classifyErr(err, "Xtream 剧集接口返回无效 JSON")
 	}
 	if delim, ok := tok.(stdjson.Delim); !ok || delim != '[' {
+		// Some panels answer an empty catalog with `{}` instead of `[]`.
+		if delim, isObj := tok.(stdjson.Delim); isObj && delim == '{' {
+			consumed, objErr := consumeEmptyCatalogObject(dec)
+			if objErr != nil {
+				return nil, nil, classifyErr(objErr, "Xtream 剧集列表 JSON 不完整或格式无效")
+			}
+			if consumed {
+				if lr.exceeded {
+					return nil, nil, newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集列表体积超过上限", errPlaylistTooLarge)
+				}
+				if lr.err != nil {
+					return nil, nil, newXtreamError(model.ErrKindNetwork, "series", classifyXtreamTransportError(lr.err), "", lr.err)
+				}
+				return nil, map[string]struct{}{}, nil
+			}
+		}
 		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
 	}
 
@@ -681,7 +747,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 	}
 
 	seriesPrefix := streamBase + "/series/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
-	portalOrigin := CanonicalOrigin(base)
+	mediaScope := xtreamPanelMediaScope(base, x.Username)
 	seasonsMap := make(map[int][]SeriesEpisode)
 
 	appendEpisode := func(defaultSeason int, epNode ojson.Result) {
@@ -741,8 +807,8 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		ch[model.KeyXtreamServer] = base
 		if epID != "" {
 			ch[model.KeyStreamID] = epID
-			if portalOrigin != "" {
-				ch[model.KeyMediaID] = "xtream-series:" + portalOrigin + ":" + epID
+			if mediaScope != "" {
+				ch[model.KeyMediaID] = "xtream-series:" + mediaScope + ":" + epID
 			}
 		}
 		if durSecs > 0 {
@@ -829,6 +895,29 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		Series:  series,
 		Seasons: seasons,
 	}, nil
+}
+
+// xtreamPanelMediaScope builds a playback identity scope for one Xtream panel
+// account: the canonical origin, the normalized panel base path, and a hash of
+// the username. Media IDs built from it never collide across two panels hosted
+// on different paths of the same origin or across accounts, while a password
+// rotation (same username) keeps the same resume checkpoints. The username is
+// hashed so the identity never carries the account name in clear text.
+func xtreamPanelMediaScope(base, username string) string {
+	origin := CanonicalOrigin(base)
+	if origin == "" {
+		return ""
+	}
+	path := ""
+	if u, err := url.Parse(strings.TrimSpace(base)); err == nil && u != nil {
+		path = strings.TrimRight(u.EscapedPath(), "/")
+	}
+	scope := origin + path
+	if user := strings.TrimSpace(username); user != "" {
+		sum := sha256.Sum256([]byte(user))
+		scope += "#" + hex.EncodeToString(sum[:6])
+	}
+	return scope
 }
 
 func firstNonEmptyXtream(values ...string) string {

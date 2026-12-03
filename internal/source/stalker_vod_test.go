@@ -112,6 +112,11 @@ func TestStalkerFetchVODAndCreateLink(t *testing.T) {
 	if m0.MediaDuration() != 169*time.Minute {
 		t.Fatalf("m0 MediaDuration = %v, want 169m", m0.MediaDuration())
 	}
+	// VOD ids are namespaced away from the Live "sid:<id>" seed so a portal that
+	// auto-increments itv.id and video.id from the same sequence cannot alias.
+	if m0.EntryID() != "svod:10" || res.Items[1].EntryID() != "svod:11" {
+		t.Fatalf("unexpected Stalker VOD EntryIDs: %q / %q", m0.EntryID(), res.Items[1].EntryID())
+	}
 
 	sc, err := NewStalkerClientForConfig(srv.Client(), cfg)
 	if err != nil {
@@ -318,5 +323,106 @@ func TestStalkerVODPaginationBoundsAndAuthRetry(t *testing.T) {
 	link, err := sc.CreateLinkForMedia(context.Background(), "/media/m1.mpg", "vod", "")
 	if err != nil || !strings.HasSuffix(link, "/vod/ok.mp4") || createAttempts.Load() != 2 {
 		t.Fatalf("expected auth retry on CreateLinkForMedia, link=%q attempts=%d err=%v", link, createAttempts.Load(), err)
+	}
+}
+
+func TestStalkerRawPageByteAccountingAndSharedMediaBudget(t *testing.T) {
+	body := `{"js":{"total_items":1,"max_page_items":1,"data":[{"id":"1","name":"Alpha"}]}}`
+	page, err := decodeStalkerRawPage(strings.NewReader(body), 10, 1<<20)
+	if err != nil {
+		t.Fatalf("decodeStalkerRawPage: %v", err)
+	}
+	if page.entries != 1 || page.totalItems != 1 || page.maxPageItems != 1 {
+		t.Fatalf("unexpected page stats: %+v", page)
+	}
+	if page.bytes != int64(len(body)) {
+		t.Fatalf("page.bytes = %d, want %d (byte budget must reflect consumed body)", page.bytes, len(body))
+	}
+
+	const pageBody = `{"js":{"total_items":99,"max_page_items":1,"data":[{"id":"1","name":"Alpha"}]}}`
+	var pageCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "get_ordered_list":
+			pageCalls.Add(1)
+			_, _ = w.Write([]byte(pageBody))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := &StalkerClient{
+		PortalURL:     srv.URL,
+		MAC:           "00:1A:79:00:00:01",
+		Client:        srv.Client(),
+		maxMediaPages: 5,
+	}
+	// A budget sized to exactly one page must stop pagination after it, even
+	// though the portal keeps reporting total_items=99.
+	budget := &stalkerMediaBudget{entriesLeft: 100, bytesLeft: int64(len(pageBody))}
+	raw, err := sc.fetchPaginatedMediaRaw(context.Background(), "?type=vod&action=get_ordered_list", 5, budget)
+	if err != nil {
+		t.Fatalf("fetchPaginatedMediaRaw page 1: %v", err)
+	}
+	if len(raw) != 1 || pageCalls.Load() != 1 {
+		t.Fatalf("byte budget did not bound pagination: items=%d requests=%d", len(raw), pageCalls.Load())
+	}
+	// The same budget is cumulative across related requests (e.g. nested season
+	// queries): an exhausted budget must issue no further request.
+	rawAgain, err := sc.fetchPaginatedMediaRaw(context.Background(), "?type=vod&action=get_ordered_list", 5, budget)
+	if err != nil {
+		t.Fatalf("fetchPaginatedMediaRaw second call: %v", err)
+	}
+	if len(rawAgain) != 0 || pageCalls.Load() != 1 {
+		t.Fatalf("shared budget was reset between requests: items=%d requests=%d", len(rawAgain), pageCalls.Load())
+	}
+}
+
+func TestStalkerSeriesFallbackAuthErrorRenegotiatesSession(t *testing.T) {
+	var handshakes, seriesCalls, vodCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "handshake":
+			n := handshakes.Add(1)
+			fmt.Fprintf(w, `{"js":{"token":"tok-%d"}}`, n)
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "create_link":
+			switch r.URL.Query().Get("type") {
+			case "series":
+				seriesCalls.Add(1)
+				_, _ = w.Write([]byte(`{"js":{"cmd":""}}`))
+			case "vod":
+				if vodCalls.Add(1) == 1 {
+					_, _ = w.Write([]byte(`"Authorization failed."`))
+					return
+				}
+				fmt.Fprintf(w, `{"js":{"cmd":"http://%s/play/e2.mp4"}}`, r.Host)
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := &StalkerClient{PortalURL: srv.URL, MAC: "00:1A:79:00:00:01", Client: srv.Client()}
+	link, err := sc.CreateLinkForMedia(context.Background(), "/media/s1.mpg", "series", "2")
+	if err != nil {
+		t.Fatalf("CreateLinkForMedia should renegotiate on fallback auth error, got %v", err)
+	}
+	if !strings.HasSuffix(link, "/play/e2.mp4") {
+		t.Fatalf("resolved link = %q, want /play/e2.mp4", link)
+	}
+	if handshakes.Load() != 2 || seriesCalls.Load() != 2 || vodCalls.Load() != 2 {
+		t.Fatalf("expected one renegotiation retry, got handshakes=%d series=%d vod=%d", handshakes.Load(), seriesCalls.Load(), vodCalls.Load())
 	}
 }

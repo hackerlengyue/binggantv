@@ -2691,6 +2691,11 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 		return player.StreamOptions{}, errSplitLocalOrigin
 	}
 	ua, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
+	// resolveChannelHeaders scopes against ch.URL(), but a fusion tile (or a
+	// switched route) may hand the engine a different final playURL. Scope once
+	// more against the URL the tile will actually fetch so a cross-origin Xtream
+	// target never receives portal credentials or the portal Referer.
+	ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, playURL, ref, hdrs)
 	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	if proxyErr != nil {
 		return player.StreamOptions{}, proxyErr

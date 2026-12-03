@@ -8660,9 +8660,6 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	if isFusion && fusionVideoURL != "" {
 		t.rawURL = fusionVideoURL
 	}
-	if t.rawURL == "" {
-		return t, errors.New(a.trPlayer("下一频道没有可用的播放地址"))
-	}
 	// The next entry owns its config: mixed-source playlists must not resolve
 	// headers, proxy or relay options through the currently playing channel.
 	// An explicitly stored empty ID marks a standalone entry (such as a recent
@@ -8673,9 +8670,17 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		cfgID = strings.TrimSpace(a.player.playlistConfigIDs[idx])
 	}
 	cfg := a.findConfigByID(cfgID)
+	// Resolve the Stalker route before rejecting an empty URL: a command-only
+	// VOD/Series episode carries no listed URL and mints its playable link at
+	// SetNext time, so the blank URL check below must exempt it.
+	stalkerCmd, portal, mac, endpoint, token := a.stalkerParamsForChannel(cfg, ch)
+	needStalkerResolve := stalkerCmd != "" && portal != "" && mac != ""
+	if t.rawURL == "" && !needStalkerResolve {
+		return t, errors.New(a.trPlayer("下一频道没有可用的播放地址"))
+	}
 	t.title = ch.Name()
 	channelUA, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
-	if stalkerCmd, _, _, _, _ := a.stalkerParamsForChannel(cfg, ch); stalkerCmd == "" {
+	if stalkerCmd == "" {
 		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, t.rawURL, ref, hdrs)
 	}
 	relayUA, hasCustomCastUA := a.dlnaCastUserAgentOverride(channelUA)
@@ -8701,7 +8706,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	// APTV Ch. 9: a Stalker entry's playlist URL is a command, not a stream.
 	// Resolve it through CreateLink before SetNext so the renderer receives the
 	// same minted link (and header scoping) a live cast of that channel would.
-	if stalkerCmd, portal, mac, endpoint, token := a.stalkerParamsForChannel(cfg, ch); stalkerCmd != "" && portal != "" && mac != "" {
+	if needStalkerResolve {
 		if endpoint != "" && source.CanonicalOrigin(endpoint) != source.CanonicalOrigin(portal) {
 			endpoint, token = "", ""
 		}

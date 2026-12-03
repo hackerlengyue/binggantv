@@ -1173,3 +1173,52 @@ func TestSplitNativeIdleTilePlayMutesMainPlayer(t *testing.T) {
 		t.Fatal("the played tile must be audible")
 	}
 }
+
+func TestSplitSlotStreamOptionsScopesHeadersToFinalPlayURL(t *testing.T) {
+	a := newTestAppWithStore(t)
+	cfg := &model.Config{
+		ID:        "cfg-split-scope",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "https://portal.example.com:8443",
+		Username:  "u",
+		Password:  "p",
+		Headers: map[string]string{
+			"Authorization": "Bearer portal-secret",
+			"Cookie":        "sid=portal-cookie",
+			"X-API-Key":     "portal-key",
+			"Referer":       "https://portal.example.com:8443/",
+		},
+	}
+	cfg.NormalizeDefaults()
+
+	fusion := model.Channel{
+		model.KeyName:         "Fusion VOD",
+		model.KeyURL:          "https://portal.example.com:8443/live/u/p/1.m3u8",
+		model.KeyFusionVideo:  "https://cdn.thirdparty.example/video.mp4",
+		model.KeyFusionAudio:  "https://cdn.thirdparty.example/audio.m4a",
+		model.KeyMediaMode:    "vod",
+		model.KeyXtreamServer: cfg.RemoteURL,
+	}
+	opts, err := a.splitSlotStreamOptionsForRoute(cfg, fusion, fusion.URL(), nil)
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptionsForRoute: %v", err)
+	}
+	if opts.URL != fusion[model.KeyFusionVideo] {
+		t.Fatalf("split tile URL = %q, want the cross-origin fusion video", opts.URL)
+	}
+	if opts.Referer != "" || opts.Headers["Authorization"] != "" || opts.Headers["Cookie"] != "" || opts.Headers["X-API-Key"] != "" {
+		t.Fatalf("split tile leaked portal credentials to the final cross-origin playURL: ref=%q headers=%v", opts.Referer, opts.Headers)
+	}
+
+	// Control: a same-origin fusion target keeps the portal credentials.
+	sameOrigin := fusion.Clone()
+	sameOrigin[model.KeyFusionVideo] = "https://portal.example.com:8443/video.mp4"
+	sameOrigin[model.KeyFusionAudio] = "https://portal.example.com:8443/audio.m4a"
+	sameOpts, err := a.splitSlotStreamOptionsForRoute(cfg, sameOrigin, sameOrigin.URL(), nil)
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptionsForRoute(same origin): %v", err)
+	}
+	if sameOpts.Referer == "" || sameOpts.Headers["Authorization"] != "Bearer portal-secret" {
+		t.Fatalf("same-origin split tile lost portal headers: ref=%q headers=%v", sameOpts.Referer, sameOpts.Headers)
+	}
+}

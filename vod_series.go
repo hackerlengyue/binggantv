@@ -159,6 +159,18 @@ func (a *app) vodSeriesModalOpen() bool {
 	return a.vodSeries().modalOpen
 }
 
+// resetSeriesModal closes the season/episode picker and drops the series it was
+// bound to. Context switches (config change, deep link, backup restore, main
+// window close) call this so a late in-flight detail response can never
+// repopulate a modal that belongs to the previous context.
+func (a *app) resetSeriesModal() {
+	st := a.vodSeries()
+	st.modalOpen = false
+	st.modalCfgID = ""
+	st.modalSeries = source.SeriesItem{}
+	st.modalSeasonIdx = 0
+}
+
 func (a *app) resetVODSeriesOnConfigSwitch() {
 	st := a.vodSeries()
 	st.cancelAllRequests()
@@ -184,10 +196,7 @@ func (a *app) resetVODSeriesOnConfigSwitch() {
 	st.lastTab = homeModeLive
 	st.vodSelectedID = ""
 	st.seriesSelected = ""
-	st.modalOpen = false
-	st.modalCfgID = ""
-	st.modalSeries = source.SeriesItem{}
-	st.modalSeasonIdx = 0
+	a.resetSeriesModal()
 }
 
 func (a *app) shutdownVODSeries() {
@@ -337,26 +346,6 @@ func (a *app) vodSeriesBusy(cfg *model.Config) bool {
 	}
 }
 
-func cloneConfigForMediaFetch(cfg *model.Config) *model.Config {
-	if cfg == nil {
-		return nil
-	}
-	cp := *cfg
-	if len(cfg.Headers) > 0 {
-		cp.Headers = make(map[string]string, len(cfg.Headers))
-		for k, v := range cfg.Headers {
-			cp.Headers[k] = v
-		}
-	}
-	if len(cfg.MetaData) > 0 {
-		cp.MetaData = make(map[string]string, len(cfg.MetaData))
-		for k, v := range cfg.MetaData {
-			cp.MetaData[k] = v
-		}
-	}
-	return &cp
-}
-
 func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	if !a.configSupportsVODSeries(cfg) || a.isShuttingDown() {
 		return
@@ -376,7 +365,10 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	entry.loading = true
 	entry.err = ""
 
-	cfgSnap := cloneConfigForMediaFetch(cfg)
+	// Apply the same effective headers as live subscription refresh: global UA /
+	// custom headers, expanded dynamic UA expressions, and the config's
+	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
+	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cfgID := cfgSnap.ID
 	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
@@ -440,7 +432,10 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	entry.loading = true
 	entry.err = ""
 
-	cfgSnap := cloneConfigForMediaFetch(cfg)
+	// Apply the same effective headers as live subscription refresh: global UA /
+	// custom headers, expanded dynamic UA expressions, and the config's
+	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
+	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cfgID := cfgSnap.ID
 	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
@@ -521,7 +516,10 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	entry.loading = true
 	entry.err = ""
 
-	cfgSnap := cloneConfigForMediaFetch(cfg)
+	// Apply the same effective headers as live subscription refresh: global UA /
+	// custom headers, expanded dynamic UA expressions, and the config's
+	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
+	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cacheKey := seriesInfoCacheKey(cfgSnap.ID, item.SeriesID)
 	itemSnap := item
 	st := a.vodSeries()
