@@ -226,6 +226,15 @@ type uiSettings struct {
 	showBlankConfigTip        bool
 	addConfigAdvancedExpanded bool
 	themeColor                string
+
+	// WebDAV 云同步 (APTV Tier-1 parity): credentials for the remote backup location.
+	// These are device-local UI state: they are persisted under
+	// store.WebDAVLocalSettingKey (see saveWebDAVLocalSettings) and deliberately never
+	// enter ui_state_v1 or a backup payload, which is plaintext JSON.
+	webdavEndpointURL string
+	webdavUsername    string
+	webdavPassword    string
+	webdavRemotePath  string
 }
 
 type persistedSettingsDTO struct {
@@ -828,6 +837,9 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
 		themeColor:                strings.TrimSpace(d.ThemeColor),
 	}
+	if s.webdavRemotePath == "" {
+		s.webdavRemotePath = store.DefaultWebDAVRemotePath
+	}
 	migrateLegacyDefaultEPGURLs(&s)
 	return s
 }
@@ -974,6 +986,12 @@ func defaultUISettings() uiSettings {
 		showBlankConfigTip:        true,
 		addConfigAdvancedExpanded: false,
 		themeColor:                "",
+
+		// WebDAV 云同步 defaults.
+		webdavEndpointURL: "",
+		webdavUsername:    "",
+		webdavPassword:    "",
+		webdavRemotePath:  store.DefaultWebDAVRemotePath,
 	}
 }
 
@@ -1420,14 +1438,27 @@ type app struct {
 	appCancel          context.CancelFunc
 
 	backupBusy               bool
+	webdavTestBusy           bool // Settings "测试连接" probe; upload/download reuse backupBusy
 	backupReplaceConfirmOpen bool
-	proxyTestGen             map[string]uint64
-	proxyTesting             map[string]bool
-	subTestGen               uint64
-	asrDeleteConfirmOpen     bool
-	asrDeleteConfirmSpec     subtitle.ASRModelSpec
-	asrDeleteConfirmName     string
-	autoRefreshLastErrAt     map[string]time.Time
+	// WebDAV sync configuration is device-local: it is persisted under
+	// store.WebDAVLocalSettingKey by a dedicated debounce, never inside ui_state_v1 or a
+	// backup payload. webdavLocalMu guards only the timer/generation, never SQLite I/O.
+	webdavLocalMu      sync.Mutex
+	webdavLocalTimer   *time.Timer
+	webdavLocalGen     uint64
+	webdavLocalWriteMu sync.Mutex
+	// settingsOpsCtx scopes in-flight Settings probes and WebDAV sync work to the Settings
+	// window lifecycle, so closing Settings cancels a pull before it can commit a restore.
+	settingsOpsCtxMu     sync.Mutex
+	settingsOpsCtx       context.Context
+	settingsOpsCancel    context.CancelFunc
+	proxyTestGen         map[string]uint64
+	proxyTesting         map[string]bool
+	subTestGen           uint64
+	asrDeleteConfirmOpen bool
+	asrDeleteConfirmSpec subtitle.ASRModelSpec
+	asrDeleteConfirmName string
+	autoRefreshLastErrAt map[string]time.Time
 
 	// Main window navigation: "home" / "favorites" / "configs" / "search"
 	activeTab              string
@@ -2713,6 +2744,8 @@ func (a *app) shutdown() {
 	a.waitShutdownTasks(shutdownTimeout)
 
 	a.memGuard = nil
+	// Commit the last WebDAV edit before closing admission to tracked writes.
+	a.flushWebDAVLocalPersist()
 	// Wait for in-flight tracked store writes (such as backup import) before flushing
 	// any pending sidebar width so the import outcome resolves the restore guard first.
 	storeWriteWait := a.shutdownStoreWriteTimeout
@@ -3385,6 +3418,9 @@ func (a *app) loadPersistedStateFromStore() {
 		}
 	}
 	a.loadChannelPreferenceMaps()
+	// The WebDAV connection is device-local and lives outside the DTO applied above, so a
+	// restore reloads it after the restored preferences rather than from them.
+	a.loadWebDAVLocalSettings()
 }
 
 // loadChannelPreferenceMaps restores the per-channel ASR model and audio track
@@ -3575,6 +3611,172 @@ func (a *app) persistChannelPreferenceMap(key string, value any) {
 // toPersistedSettings snapshots the live settings for JSON persistence.
 func (a *app) toPersistedSettings() persistedSettingsDTO {
 	return a.settings.toDTO(a.sidebarWidth, a.collapsed)
+}
+
+// webdavLocalSettings is the device-local WebDAV sync configuration. It lives under
+// store.WebDAVLocalSettingKey, outside ui_state_v1 and outside every backup payload, so
+// exporting a backup never writes the remote credential in plaintext and restoring one never
+// erases this device's connection.
+type webdavLocalSettings struct {
+	EndpointURL string `json:"endpointURL,omitempty"`
+	Username    string `json:"username,omitempty"`
+	Password    string `json:"password,omitempty"`
+	RemotePath  string `json:"remotePath,omitempty"`
+}
+
+// webdavLocalSnapshot copies the live fields for persistence. The remote path is
+// normalized so the stored value is exactly what the request builder will use.
+func (a *app) webdavLocalSnapshot() webdavLocalSettings {
+	remote := strings.TrimSpace(a.settings.webdavRemotePath)
+	if normalized, err := store.NormalizeWebDAVRemotePath(remote); err == nil {
+		remote = normalized
+	}
+	return webdavLocalSettings{
+		EndpointURL: strings.TrimSpace(a.settings.webdavEndpointURL),
+		Username:    a.settings.webdavUsername,
+		Password:    a.settings.webdavPassword,
+		RemotePath:  remote,
+	}
+}
+
+func (a *app) applyWebDAVLocalSettings(local webdavLocalSettings) {
+	a.settings.webdavEndpointURL = strings.TrimSpace(local.EndpointURL)
+	a.settings.webdavUsername = local.Username
+	a.settings.webdavPassword = local.Password
+	if remote := strings.TrimSpace(local.RemotePath); remote != "" {
+		a.settings.webdavRemotePath = remote
+	} else {
+		a.settings.webdavRemotePath = store.DefaultWebDAVRemotePath
+	}
+}
+
+// loadWebDAVLocalSettings restores the device-local WebDAV configuration. When the
+// dedicated key is absent, a store written by the first WebDAV build still carries the
+// fields inside ui_state_v1; migrate them once so upgrading does not lose the connection.
+func (a *app) loadWebDAVLocalSettings() {
+	if a.store == nil {
+		return
+	}
+	if raw, ok, err := a.store.GetSetting(store.WebDAVLocalSettingKey); err == nil && ok && strings.TrimSpace(raw) != "" {
+		var local webdavLocalSettings
+		if err := json.Unmarshal([]byte(raw), &local); err == nil {
+			a.applyWebDAVLocalSettings(local)
+			return
+		}
+	}
+	raw, ok, err := a.store.GetSetting(kvKeyUIState)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var legacy struct {
+		EndpointURL string `json:"webdavEndpointURL"`
+		Username    string `json:"webdavUsername"`
+		Password    string `json:"webdavPassword"`
+		RemotePath  string `json:"webdavRemotePath"`
+	}
+	if json.Unmarshal([]byte(raw), &legacy) != nil {
+		return
+	}
+	if legacy.EndpointURL == "" && legacy.Username == "" && legacy.Password == "" && legacy.RemotePath == "" {
+		return
+	}
+	local := webdavLocalSettings{
+		EndpointURL: strings.TrimSpace(legacy.EndpointURL),
+		Username:    legacy.Username,
+		Password:    legacy.Password,
+		RemotePath:  strings.TrimSpace(legacy.RemotePath),
+	}
+	a.applyWebDAVLocalSettings(local)
+	a.flushWebDAVLocalPersist()
+}
+
+func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uint64) {
+	a.webdavLocalWriteMu.Lock()
+	defer a.webdavLocalWriteMu.Unlock()
+
+	// A flush may have committed a newer snapshot while this callback waited.
+	a.webdavLocalMu.Lock()
+	if a.webdavLocalGen != gen {
+		a.webdavLocalMu.Unlock()
+		return
+	}
+	a.webdavLocalTimer = nil
+	a.webdavLocalMu.Unlock()
+
+	if !a.beginStoreWrite() {
+		return
+	}
+	defer a.endStoreWrite()
+
+	data, err := json.Marshal(local)
+	if err != nil {
+		return
+	}
+	if err := a.store.SaveDeviceLocalSetting(store.WebDAVLocalSettingKey, string(data)); err != nil && !a.isShuttingDown() {
+		log.Printf("kankan: 保存 WebDAV 同步设置失败: %v", err)
+	}
+}
+
+// scheduleWebDAVLocalPersist debounces WebDAV field edits exactly like the other Settings
+// text inputs, without routing them through ui_state_v1. The snapshot is taken on the UI
+// thread; the timer only performs the SQLite write.
+func (a *app) scheduleWebDAVLocalPersist() {
+	if a.store == nil {
+		return
+	}
+	local := a.webdavLocalSnapshot()
+	a.webdavLocalMu.Lock()
+	if a.webdavLocalTimer != nil {
+		a.webdavLocalTimer.Stop()
+	}
+	a.webdavLocalGen++
+	gen := a.webdavLocalGen
+	a.webdavLocalTimer = time.AfterFunc(uiStatePersistDebounce, func() {
+		a.saveWebDAVLocalSettingsSnapshot(local, gen)
+	})
+	a.webdavLocalMu.Unlock()
+}
+
+// flushWebDAVLocalPersist writes the latest WebDAV configuration immediately.
+// Settings close, sync actions and shutdown use it to commit pending edits.
+func (a *app) flushWebDAVLocalPersist() {
+	if a.store == nil {
+		return
+	}
+	local := a.webdavLocalSnapshot()
+	a.webdavLocalMu.Lock()
+	if a.webdavLocalTimer != nil {
+		a.webdavLocalTimer.Stop()
+		a.webdavLocalTimer = nil
+	}
+	a.webdavLocalGen++
+	gen := a.webdavLocalGen
+	a.webdavLocalMu.Unlock()
+	a.saveWebDAVLocalSettingsSnapshot(local, gen)
+}
+
+// settingsOperationsContext returns the lifecycle context shared by Settings probes and
+// WebDAV sync requests. Closing the Settings window cancels it; a later open gets a fresh
+// child of the app context.
+func (a *app) settingsOperationsContext() context.Context {
+	a.settingsOpsCtxMu.Lock()
+	defer a.settingsOpsCtxMu.Unlock()
+	if a.settingsOpsCtx == nil {
+		a.settingsOpsCtx, a.settingsOpsCancel = context.WithCancel(a.baseContext())
+	}
+	return a.settingsOpsCtx
+}
+
+// cancelSettingsOperations cancels every in-flight Settings probe or WebDAV request and
+// clears the context so the next Settings session starts with a fresh one.
+func (a *app) cancelSettingsOperations() {
+	a.settingsOpsCtxMu.Lock()
+	cancel := a.settingsOpsCancel
+	a.settingsOpsCtx, a.settingsOpsCancel = nil, nil
+	a.settingsOpsCtxMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // markShuttingDown claims shutdown and seals ordinary settings persistence.

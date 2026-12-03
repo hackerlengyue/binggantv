@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -2553,5 +2554,494 @@ func TestDeleteUserProxyReloadsOnlyHydratedConfigs(t *testing.T) {
 	}
 	if a.findConfigByID(lazyCfg.ID).ProxyID != "" {
 		t.Fatalf("lazy config ProxyID = %q, want empty", a.findConfigByID(lazyCfg.ID).ProxyID)
+	}
+}
+
+func TestSettingsWebDAVCardRenders(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	tt := ui.NewTester(a.renderAPTVSettingsWebDAV, 820, 560)
+	for _, label := range []string{
+		"WebDAV 云同步",
+		"服务器地址",
+		"用户名",
+		"密码",
+		"远程文件名",
+		"云同步操作",
+		"测试连接",
+		"上传备份",
+		"拉取并合并",
+	} {
+		if !tt.HasText(label) {
+			t.Fatalf("WebDAV settings card is missing %q; texts: %v", label, tt.Texts())
+		}
+	}
+}
+
+func TestSettingsWebDAVTestConnectionClick(t *testing.T) {
+	var methods []string
+	const multistatus = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method)
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, multistatus)
+	}))
+	defer ts.Close()
+
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settings.webdavEndpointURL = ts.URL + "/dav/"
+	a.httpClient = ts.Client()
+	jobs := make(chan func(), 4)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+
+	tt := ui.NewTester(a.renderAPTVSettingsWebDAV, 820, 560)
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatalf("click 测试连接: %v, texts: %v", err, tt.Texts())
+	}
+	select {
+	case fn := <-jobs:
+		fn()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the WebDAV test-connection completion")
+	}
+	if a.webdavTestBusy {
+		t.Fatal("test-connection busy state was not cleared")
+	}
+	if len(methods) != 1 || methods[0] != "PROPFIND" {
+		t.Fatalf("connection probe methods = %v, want [PROPFIND]", methods)
+	}
+	if len(a.pendingToasts) != 1 || a.pendingToasts[0].Title != "WebDAV 连接成功" {
+		t.Fatalf("toasts = %+v, want the WebDAV success notice", a.pendingToasts)
+	}
+}
+
+func TestSettingsWebDAVInvalidConfigToastIsLocalized(t *testing.T) {
+	a := newApp()
+	a.settings.language = "English"
+	jobs := make(chan func(), 2)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+
+	a.testWebDAVConnectionAsync()
+	select {
+	case fn := <-jobs:
+		fn()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the invalid-config completion")
+	}
+	if a.webdavTestBusy {
+		t.Fatal("test-connection busy state was not cleared")
+	}
+	if len(a.pendingToasts) != 1 {
+		t.Fatalf("toasts = %+v, want one localized failure notice", a.pendingToasts)
+	}
+	got := a.pendingToasts[0].Title
+	if !strings.Contains(got, "WebDAV connection failed:") ||
+		!strings.Contains(got, "Invalid WebDAV settings") {
+		t.Fatalf("failure toast = %q, want the localized invalid-settings message", got)
+	}
+}
+
+func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
+	var mu sync.Mutex
+	var remote []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			data, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			remote = data
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			data := append([]byte(nil), remote...)
+			mu.Unlock()
+			_, _ = w.Write(data)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.language = "简体中文"
+	a.settings.webdavEndpointURL = ts.URL + "/dav/"
+	a.settings.webdavUsername = "alice"
+	a.settings.webdavPassword = "webdav-roundtrip-secret"
+	a.httpClient = ts.Client()
+	jobs := make(chan func(), 8)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+	runJob := func() {
+		t.Helper()
+		select {
+		case fn := <-jobs:
+			fn()
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the WebDAV sync completion")
+		}
+	}
+	if err := a.saveAndActivateConfig(&model.Config{ID: "cloud-a", Title: "Cloud A", Type: model.ConfigTypeBlank}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	a.uploadWebDAVBackupAsync()
+	runJob()
+	if a.backupBusy {
+		t.Fatal("upload busy state was not cleared")
+	}
+	if len(a.pendingToasts) != 1 || a.pendingToasts[0].Title != "已上传备份到 WebDAV 服务器" {
+		t.Fatalf("toasts = %+v, want the upload success notice", a.pendingToasts)
+	}
+	mu.Lock()
+	uploaded := append([]byte(nil), remote...)
+	mu.Unlock()
+	if !strings.Contains(string(uploaded), "cloud-a") {
+		t.Fatalf("uploaded payload does not contain the exported config: %s", uploaded)
+	}
+
+	// A config created after the upload must survive the merge pull.
+	if err := a.saveAndActivateConfig(&model.Config{ID: "local-b", Title: "Local B", Type: model.ConfigTypeBlank}, true); err != nil {
+		t.Fatal(err)
+	}
+	savedEndpoint := a.settings.webdavEndpointURL
+	savedUser := a.settings.webdavUsername
+	savedPass := a.settings.webdavPassword
+	savedRemote := a.settings.webdavRemotePath
+	a.pullWebDAVMergeAsync()
+	runJob()
+	if a.backupBusy {
+		t.Fatal("pull busy state was not cleared")
+	}
+	for _, id := range []string{"cloud-a", "local-b"} {
+		if a.findConfigByID(id) == nil {
+			t.Fatalf("config %q missing after merge pull; configs=%v", id, a.configs)
+		}
+	}
+	if got, err := st.GetConfig("local-b"); err != nil || got == nil {
+		t.Fatalf("merge pull removed the local-only config: %+v, err=%v", got, err)
+	}
+	// The pulled backup was exported without WebDAV fields; applying it must not erase the
+	// device-local connection the user is currently using.
+	if a.settings.webdavEndpointURL != savedEndpoint ||
+		a.settings.webdavUsername != savedUser ||
+		a.settings.webdavPassword != savedPass ||
+		a.settings.webdavRemotePath != savedRemote {
+		t.Fatalf("merge pull changed the device-local WebDAV settings: %+v", a.settings)
+	}
+}
+
+func TestSettingsWebDAVSettingsStayDeviceLocal(t *testing.T) {
+	const secret = "settings-webdav-secret"
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.webdavEndpointURL = "https://dav.example.test/dav/"
+	a.settings.webdavUsername = "alice"
+	a.settings.webdavPassword = secret
+	// A leading slash is normalized at persistence time, not rejected.
+	a.settings.webdavRemotePath = "/nested/backup.json"
+
+	dtoJSON, err := json.Marshal(a.toPersistedSettings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(dtoJSON), "webdav") || strings.Contains(string(dtoJSON), secret) {
+		t.Fatalf("ui_state DTO still carries WebDAV fields: %s", dtoJSON)
+	}
+
+	a.flushWebDAVLocalPersist()
+	local, ok, err := st.GetSetting(store.WebDAVLocalSettingKey)
+	if err != nil || !ok {
+		t.Fatalf("device-local WebDAV row missing: present=%t err=%v", ok, err)
+	}
+	if !strings.Contains(local, secret) || !strings.Contains(local, `"remotePath":"nested/backup.json"`) {
+		t.Fatalf("device-local WebDAV row = %s", local)
+	}
+	if strings.Contains(local, "/nested/") {
+		t.Fatalf("device-local remote path was not normalized: %s", local)
+	}
+
+	raw, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{secret, "webdavEndpointURL", "webdavPassword", store.WebDAVLocalSettingKey} {
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("backup export leaked %q: %s", leak, raw)
+		}
+	}
+
+	// A second device has its own WebDAV connection. Importing this backup (replace mode
+	// clears kv_settings) must neither erase nor overwrite it, and the reloaded app must
+	// use the device-local value rather than anything from the backup.
+	const otherDevice = `{"endpointURL":"https://other.example.test/dav/","username":"bob","Password":"device-pass","remotePath":"b.json"}`
+	dst := openMemoryStore(t)
+	if err := dst.SaveDeviceLocalSetting(store.WebDAVLocalSettingKey, otherDevice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ImportBackup(raw, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup rejected a backup without WebDAV fields: %v", err)
+	}
+	after, ok, err := dst.GetSetting(store.WebDAVLocalSettingKey)
+	if err != nil || !ok || after != otherDevice {
+		t.Fatalf("restore changed the device-local WebDAV connection: %q present=%t err=%v", after, ok, err)
+	}
+	reloaded := newAppWithStore(dst)
+	if reloaded.settings.webdavEndpointURL != "https://other.example.test/dav/" ||
+		reloaded.settings.webdavUsername != "bob" ||
+		reloaded.settings.webdavPassword != "device-pass" {
+		t.Fatalf("reloaded WebDAV settings = %+v", reloaded.settings)
+	}
+}
+
+func readWebDAVLocalSettings(t *testing.T, st *store.Store) webdavLocalSettings {
+	t.Helper()
+	raw, ok, err := st.GetSetting(store.WebDAVLocalSettingKey)
+	if err != nil || !ok {
+		t.Fatalf("read WebDAV settings: present=%t, err=%v", ok, err)
+	}
+	var local webdavLocalSettings
+	if err := json.Unmarshal([]byte(raw), &local); err != nil {
+		t.Fatalf("decode WebDAV settings: %v", err)
+	}
+	return local
+}
+
+func clickWebDAVSettingsInput(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	rowLabel, ok := tt.Find(label)
+	if !ok {
+		t.Fatalf("WebDAV settings row %q is missing", label)
+	}
+	// The field is in the trailing column of this row in the 1000 DIPs window.
+	tt.ClickAt(860, rowLabel.Y+rowLabel.H/2)
+}
+
+func TestSettingsWebDAVRemotePathKeepsTypedSlash(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.language = "简体中文"
+	a.settings.webdavRemotePath = ""
+	t.Cleanup(a.flushWebDAVLocalPersist)
+	tt := ui.NewTester(a.settingsWindowView, 1000, 1400)
+	clickWebDAVSettingsInput(t, tt, "远程文件名")
+	tt.Type("folder")
+	tt.Type("/")
+	tt.Frame()
+	if got := a.settings.webdavRemotePath; got != "folder/" {
+		t.Fatalf("live remote path = %q, want folder/", got)
+	}
+	if got := a.webdavLocalSnapshot().RemotePath; got != "folder" {
+		t.Fatalf("snapshotted remote path = %q, want folder", got)
+	}
+	a.flushWebDAVLocalPersist()
+	if got := readWebDAVLocalSettings(t, st).RemotePath; got != "folder" {
+		t.Fatalf("stored remote path = %q, want folder", got)
+	}
+	tt.Type("sub")
+	tt.Type("/")
+	tt.Type("backup.json")
+	const nested = "folder/sub/backup.json"
+	if got := a.settings.webdavRemotePath; got != nested {
+		t.Fatalf("live remote path = %q, want %q", got, nested)
+	}
+	a.flushWebDAVLocalPersist()
+	if got := readWebDAVLocalSettings(t, st).RemotePath; got != nested {
+		t.Fatalf("stored remote path = %q, want %q", got, nested)
+	}
+}
+
+func TestSettingsWebDAVShutdownFlushesPendingEdit(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "settings.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := newApp()
+	a.store = st
+	a.settings.webdavUsername = "before-quit"
+	a.scheduleWebDAVLocalPersist()
+	a.webdavLocalMu.Lock()
+	// Keep the edit pending through teardown, regardless of test machine speed.
+	timer := a.webdavLocalTimer
+	timer.Reset(time.Hour)
+	a.webdavLocalMu.Unlock()
+	t.Cleanup(func() { timer.Stop() })
+
+	if err := runDesktopLifecycle(st, nil, func() {
+		a.shutdown()
+		a.webdavLocalMu.Lock()
+		pending := a.webdavLocalTimer != nil
+		a.webdavLocalMu.Unlock()
+		if timer.Stop() || pending {
+			t.Error("shutdown left the WebDAV debounce timer armed")
+		}
+		// The store is still open here, but shutdown has sealed its write tracker.
+		a.settings.webdavUsername = "after-drain"
+		a.flushWebDAVLocalPersist()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if got := readWebDAVLocalSettings(t, reopened).Username; got != "before-quit" {
+		t.Fatalf("WebDAV username after reopening = %q, want before-quit", got)
+	}
+}
+
+func TestSettingsWebDAVDelayedWriteCannotOverwriteFlush(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.webdavUsername = "old-user"
+	a.settings.webdavPassword = "old-secret"
+	oldSnapshot := a.webdavLocalSnapshot()
+	a.scheduleWebDAVLocalPersist()
+	a.webdavLocalMu.Lock()
+	oldGen := a.webdavLocalGen
+	a.webdavLocalTimer.Stop()
+	a.webdavLocalMu.Unlock()
+
+	// Hold the callback with its captured snapshot until the newer flush commits.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		close(started)
+		<-release
+		a.saveWebDAVLocalSettingsSnapshot(oldSnapshot, oldGen)
+	}()
+	<-started
+	a.settings.webdavUsername = "new-user"
+	a.settings.webdavPassword = "new-secret"
+	a.flushWebDAVLocalPersist()
+	close(release)
+	<-done
+
+	if got := readWebDAVLocalSettings(t, st); got.Username != "new-user" || got.Password != "new-secret" {
+		t.Fatal("the delayed WebDAV write replaced the flushed credentials")
+	}
+}
+
+func TestSettingsWebDAVEditsLeaveUIStateRevisionUnchanged(t *testing.T) {
+	for _, mode := range []string{"synchronous", "debounced"} {
+		t.Run(mode, func(t *testing.T) {
+			st := openMemoryStore(t)
+			a := newAppWithStore(st)
+			a.settings.language = "简体中文"
+			if mode == "debounced" {
+				a.setWindowHooks(windowHooks{dispatch: func(fn func()) { fn() }})
+			}
+			if err := a.persistUIState(); err != nil {
+				t.Fatal(err)
+			}
+			before := st.SettingsVersion()
+			t.Cleanup(func() {
+				a.flushWebDAVLocalPersist()
+				_ = a.flushUIStatePersist(true)
+			})
+			tt := ui.NewTester(a.settingsWindowView, 1000, 1400)
+			for _, edit := range []struct{ label, value string }{
+				{"服务器地址", "https://dav.example.test/"},
+				{"用户名", "alice"},
+				{"密码", "local-secret"},
+			} {
+				clickWebDAVSettingsInput(t, tt, edit.label)
+				tt.Type(edit.value)
+			}
+			a.flushWebDAVLocalPersist()
+			if err := a.flushUIStatePersist(false); err != nil {
+				t.Fatal(err)
+			}
+			if got := readWebDAVLocalSettings(t, st); got.EndpointURL != "https://dav.example.test/" ||
+				got.Username != "alice" || got.Password != "local-secret" {
+				t.Fatal("WebDAV edits did not reach device-local storage")
+			}
+			if got := st.SettingsVersion(); got != before {
+				t.Fatalf("UI state revision after WebDAV edits = %d, want %d", got, before)
+			}
+		})
+	}
+}
+
+func TestSettingsWebDAVPullCancelsBeforeStoreWrite(t *testing.T) {
+	src := openMemoryStore(t)
+	if err := src.SaveConfig(&model.Config{ID: "remote-only", Title: "Remote", Type: model.ConfigTypeBlank}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := openMemoryStore(t)
+	a := newAppWithStore(dst)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	accepted, _, importErr := a.runTrackedBackupImportBytes(ctx, dst, raw, store.BackupRestoreMerge)
+	if !accepted {
+		t.Fatal("import was not admitted to the tracked store-write window")
+	}
+	if !errors.Is(importErr, context.Canceled) {
+		t.Fatalf("import error = %v, want context.Canceled", importErr)
+	}
+	if got, err := dst.GetConfig("remote-only"); err == nil && got != nil {
+		t.Fatal("a cancelled WebDAV pull still wrote the remote config to the store")
+	}
+}
+
+func TestSettingsOperationsContextLifecycle(t *testing.T) {
+	a := newApp()
+	first := a.settingsOperationsContext()
+	if first.Err() != nil {
+		t.Fatal("fresh settings context is already cancelled")
+	}
+	a.cancelSettingsOperations()
+	if first.Err() == nil {
+		t.Fatal("closing Settings did not cancel the in-flight operations context")
+	}
+	second := a.settingsOperationsContext()
+	if second.Err() != nil {
+		t.Fatal("reopening Settings reused a cancelled context")
+	}
+	if first == second {
+		t.Fatal("reopened Settings reused the cancelled context instance")
+	}
+}
+
+func TestSettingsWebDAVHTTPStatusErrorIsLocalized(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+	err := store.TestWebDAVConnection(context.Background(), ts.Client(), store.WebDAVConfig{
+		EndpointURL: ts.URL + "/dav/",
+		RemotePath:  store.DefaultWebDAVRemotePath,
+	})
+	if err == nil {
+		t.Fatal("expected an HTTP 503 error")
+	}
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{"English", "HTTP 503"},
+		{"简体中文", "HTTP 503"},
+	} {
+		got := webDAVErrorText(tc.lang, err)
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("%s WebDAV 503 text = %q, want it to mention %q", tc.lang, got, tc.want)
+		}
+		if strings.Contains(strings.ToLower(got), "invalid data") || strings.Contains(got, "备份文件") {
+			t.Fatalf("%s WebDAV 503 text = %q, mistranslated as a backup data error", tc.lang, got)
+		}
+	}
+	if got := localWebDAVExportErrorText("English", errors.New("disk full")); strings.Contains(got, "disk full") || !strings.Contains(got, "local backup") {
+		t.Fatalf("English local export text = %q", got)
 	}
 }

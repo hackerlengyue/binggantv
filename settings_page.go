@@ -2531,6 +2531,20 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		}
 	}
 
+	if !resetPerformed &&
+		(prevSettings.webdavEndpointURL != a.settings.webdavEndpointURL ||
+			prevSettings.webdavUsername != a.settings.webdavUsername ||
+			prevSettings.webdavPassword != a.settings.webdavPassword ||
+			prevSettings.webdavRemotePath != a.settings.webdavRemotePath) {
+		a.scheduleWebDAVLocalPersist()
+		// Exclude device-local edits from the UI settings diff. The snapshots
+		// normalize the remote path while the input retains the user's draft.
+		prevSettings.webdavEndpointURL = a.settings.webdavEndpointURL
+		prevSettings.webdavUsername = a.settings.webdavUsername
+		prevSettings.webdavPassword = a.settings.webdavPassword
+		prevSettings.webdavRemotePath = a.settings.webdavRemotePath
+	}
+
 	if !resetPerformed && (a.settings != prevSettings || a.collapsed != prevCollapsed || a.sidebarWidth != prevSideW) {
 		inputSettings := a.settings
 		// A guarded toggle turned on is a request, not a change: the stored value goes back
@@ -3312,6 +3326,9 @@ func (a *app) performResetSettings() {
 	prevRecentlyMax := a.settings.recentlyMax
 	prevAppearance := a.settings.appearance
 	a.settings = defaultUISettings()
+	// The device-local WebDAV connection is preserved by ResetSettings (it is not part of
+	// the preference payload), so reload it instead of leaving the in-memory fields blank.
+	a.loadWebDAVLocalSettings()
 	a.resetSettingsEPGURLDrafts()
 	if a.settings.appearance != prevAppearance {
 		a.applyNativeAppearance()
@@ -4133,6 +4150,240 @@ func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store
 	}()
 }
 
+// webdavConfigSnapshot copies the live WebDAV settings for a worker goroutine. Settings
+// fields are UI-thread state, so the worker must receive a snapshot captured on the UI
+// thread before it starts. The remote path is normalized here as well, matching what the
+// Settings field displays and what the device-local store persists.
+func (a *app) webdavConfigSnapshot() store.WebDAVConfig {
+	remote := strings.TrimSpace(a.settings.webdavRemotePath)
+	if normalized, err := store.NormalizeWebDAVRemotePath(remote); err == nil {
+		remote = normalized
+	}
+	return store.WebDAVConfig{
+		EndpointURL: strings.TrimSpace(a.settings.webdavEndpointURL),
+		Username:    a.settings.webdavUsername,
+		Password:    a.settings.webdavPassword,
+		RemotePath:  remote,
+	}
+}
+
+// webDAVErrorText maps the store's WebDAV sentinels to localized feedback. HTTP status
+// failures keep their status and never fall through to the backup importer's category
+// mapping, which used to relabel a 4xx/5xx as "backup file contains invalid data".
+func webDAVErrorText(lang string, err error) string {
+	if err == nil {
+		return ""
+	}
+	tr := func(s string) string { return i18n.T(lang, s) }
+	switch {
+	case errors.Is(err, store.ErrWebDAVInvalidConfig):
+		return tr("WebDAV 设置无效，请检查服务器地址、用户名和远程文件名")
+	case errors.Is(err, store.ErrWebDAVUnauthorized):
+		return tr("WebDAV 认证失败，请检查用户名和密码")
+	case errors.Is(err, store.ErrWebDAVForbidden):
+		return tr("WebDAV 服务器拒绝访问")
+	case errors.Is(err, store.ErrWebDAVEndpointNotFound):
+		return tr("WebDAV 服务器上不存在该文件夹")
+	case errors.Is(err, store.ErrWebDAVNotFound):
+		return tr("WebDAV 服务器上不存在该备份文件")
+	case errors.Is(err, store.ErrWebDAVNotWebDAV):
+		return tr("服务器不是有效的 WebDAV 服务")
+	case errors.Is(err, store.ErrWebDAVUnsafeRedirect):
+		return tr("WebDAV 服务器返回了不安全的跳转")
+	case errors.Is(err, store.ErrWebDAVRequestFailed):
+		var statusErr *store.WebDAVStatusError
+		if errors.As(err, &statusErr) && statusErr.Status > 0 {
+			return fmt.Sprintf(tr("服务器返回 HTTP %d"), statusErr.Status)
+		}
+		return tr("WebDAV 请求失败")
+	case errors.Is(err, store.ErrWebDAVTooLarge), errors.Is(err, store.ErrBackupTooLarge):
+		return tr("WebDAV 备份文件超过大小上限")
+	case errors.Is(err, store.ErrWebDAVNetwork):
+		return tr("无法连接 WebDAV 服务器，请检查服务器地址与网络连接")
+	default:
+		return tr("WebDAV 请求失败：") + backupImportErrorText(lang, err)
+	}
+}
+
+// webDAVLocalExportError marks a failure to serialize the local backup (or flush the
+// pending settings snapshot) before upload, so the Settings notice distinguishes it from
+// a WebDAV transport failure.
+type webDAVLocalExportError struct{ err error }
+
+func (e *webDAVLocalExportError) Error() string { return e.err.Error() }
+func (e *webDAVLocalExportError) Unwrap() error { return e.err }
+
+// localWebDAVExportErrorText localizes a local export failure. Detailed validator text is
+// only useful in the source language; other locales get the category message.
+func localWebDAVExportErrorText(lang string, err error) string {
+	if i18n.ResolveLanguage(lang) == i18n.LangZhHans {
+		return i18n.T(lang, "导出本地备份失败：") + err.Error()
+	}
+	return i18n.T(lang, "导出本地备份失败")
+}
+
+func (a *app) testWebDAVConnectionAsync() {
+	lang := a.settings.language
+	tr := func(s string) string { return i18n.T(lang, s) }
+	if a.webdavTestBusy || a.backupBusy {
+		return
+	}
+	a.flushWebDAVLocalPersist()
+	cfg := a.webdavConfigSnapshot()
+	client, err := a.effectiveHTTPClient()
+	if err != nil {
+		a.setNotice(tr("WebDAV 连接失败：")+err.Error(), true)
+		return
+	}
+	a.webdavTestBusy = true
+	ctx := a.settingsOperationsContext()
+	go func() {
+		err := store.TestWebDAVConnection(ctx, client, cfg)
+		a.dispatchTo(winScopeMain|winScopeSettings, func() {
+			a.webdavTestBusy = false
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					// Settings closed while the probe was in flight.
+					return
+				}
+				a.setNotice(tr("WebDAV 连接失败：")+webDAVErrorText(lang, err), true)
+				return
+			}
+			a.setNotice(tr("WebDAV 连接成功"), false)
+		})
+	}()
+}
+
+func (a *app) uploadWebDAVBackupAsync() {
+	lang := a.settings.language
+	tr := func(s string) string { return i18n.T(lang, s) }
+	if a.backupBusy || a.webdavTestBusy {
+		return
+	}
+	st := a.store
+	if st == nil {
+		a.setNotice(tr("WebDAV 上传失败：")+tr("数据存储未初始化"), true)
+		return
+	}
+	a.flushWebDAVLocalPersist()
+	cfg := a.webdavConfigSnapshot()
+	client, err := a.effectiveHTTPClient()
+	if err != nil {
+		a.setNotice(tr("WebDAV 上传失败：")+err.Error(), true)
+		return
+	}
+	a.backupBusy = true
+	ctx := a.settingsOperationsContext()
+	go func() {
+		accepted, uploadErr := a.runTrackedWebDAVUpload(ctx, st, client, cfg)
+		if !accepted {
+			a.dispatchTo(winScopeMain|winScopeSettings, func() { a.backupBusy = false })
+			return
+		}
+		a.dispatchTo(winScopeMain|winScopeSettings, func() {
+			a.backupBusy = false
+			if uploadErr != nil {
+				var localErr *webDAVLocalExportError
+				if errors.As(uploadErr, &localErr) {
+					a.setNotice(tr("WebDAV 上传失败：")+localWebDAVExportErrorText(lang, localErr.err), true)
+					return
+				}
+				if errors.Is(uploadErr, context.Canceled) {
+					return
+				}
+				a.setNotice(tr("WebDAV 上传失败：")+webDAVErrorText(lang, uploadErr), true)
+				return
+			}
+			a.setNotice(tr("已上传备份到 WebDAV 服务器"), false)
+		})
+	}()
+}
+
+func (a *app) pullWebDAVMergeAsync() {
+	lang := a.settings.language
+	tr := func(s string) string { return i18n.T(lang, s) }
+	if a.backupBusy || a.webdavTestBusy {
+		return
+	}
+	st := a.store
+	if st == nil {
+		a.setNotice(tr("WebDAV 拉取失败：")+tr("数据存储未初始化"), true)
+		return
+	}
+	// Persist the connection the user just typed before the restore reloads device-local
+	// state; otherwise a pull started within the debounce window would reload stale values.
+	a.flushWebDAVLocalPersist()
+	cfg := a.webdavConfigSnapshot()
+	client, err := a.effectiveHTTPClient()
+	if err != nil {
+		a.setNotice(tr("WebDAV 拉取失败：")+err.Error(), true)
+		return
+	}
+	a.backupBusy = true
+	ctx := a.settingsOperationsContext()
+	go func() {
+		raw, downloadErr := store.DownloadWebDAVBackup(ctx, client, cfg)
+		if downloadErr != nil {
+			a.dispatchTo(winScopeMain|winScopeSettings, func() {
+				a.backupBusy = false
+				if errors.Is(downloadErr, context.Canceled) {
+					return
+				}
+				a.setNotice(tr("WebDAV 拉取失败：")+webDAVErrorText(lang, downloadErr), true)
+			})
+			return
+		}
+		// Settings may have closed while the download ran: the import must not admit a
+		// store write for a window the user already dismissed.
+		if err := ctx.Err(); err != nil {
+			a.dispatchTo(winScopeMain|winScopeSettings, func() { a.backupBusy = false })
+			return
+		}
+		accepted, summary, importErr := a.runTrackedBackupImportBytes(ctx, st, raw, store.BackupRestoreMerge)
+		if !accepted {
+			a.dispatchTo(winScopeMain|winScopeSettings, func() { a.backupBusy = false })
+			return
+		}
+		if importErr != nil {
+			a.dispatchTo(winScopeMain|winScopeSettings, func() {
+				a.backupBusy = false
+				if errors.Is(importErr, context.Canceled) {
+					return
+				}
+				a.setNotice(tr("恢复备份失败：")+backupImportErrorText(lang, importErr), true)
+			})
+			return
+		}
+		a.dispatchTo(winScopeMain|winScopeSettings, func() {
+			defer a.resumeUIStatePersist(true)
+			a.backupBusy = false
+			a.applyRestoredBackupState(store.BackupRestoreMerge, summary)
+		})
+	}()
+}
+
+// runTrackedWebDAVUpload exports under the tracked store-write window so shutdown cannot
+// close the store mid-export, and flushes pending UI state first so the uploaded snapshot
+// contains the settings the user just typed. Local persistence/export failures are wrapped
+// in webDAVLocalExportError so the caller does not report them as WebDAV transport errors.
+func (a *app) runTrackedWebDAVUpload(ctx context.Context, st *store.Store, client *http.Client, cfg store.WebDAVConfig) (accepted bool, err error) {
+	if !a.beginStoreWrite() {
+		return false, nil
+	}
+	defer a.endStoreWrite()
+	if a.testBeforeStoreWrite != nil {
+		a.testBeforeStoreWrite()
+	}
+	if err := a.flushUIStatePersist(false); err != nil {
+		return true, &webDAVLocalExportError{err: err}
+	}
+	data, err := st.ExportBackup()
+	if err != nil {
+		return true, &webDAVLocalExportError{err: err}
+	}
+	return true, store.UploadWebDAVBackup(ctx, client, cfg, data)
+}
+
 func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted bool, writeErr error) {
 	if !a.beginStoreWrite() {
 		return false, nil
@@ -4178,6 +4429,37 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 		a.resumeUIStatePersist(false)
 		return true, store.BackupRestoreSummary{}, rErr, nil
 	}
+	sum, iErr := a.commitTrackedBackupImport(st, raw, mode)
+	return true, sum, nil, iErr
+}
+
+// runTrackedBackupImportBytes is the WebDAV counterpart of runTrackedBackupImport: the
+// payload is already in memory, so the same tracked store-write window, restore-pending
+// guard and persistence suspension apply without a temp file. ctx is checked after the
+// store-write admission so a Settings window closed during the download cannot commit a
+// restore the user no longer sees.
+func (a *app) runTrackedBackupImportBytes(ctx context.Context, st *store.Store, raw []byte, mode store.BackupRestoreMode) (accepted bool, summary store.BackupRestoreSummary, importErr error) {
+	if !a.beginStoreWrite() {
+		return false, store.BackupRestoreSummary{}, nil
+	}
+	defer a.endStoreWrite()
+	if a.testBeforeStoreWrite != nil {
+		a.testBeforeStoreWrite()
+	}
+	a.suspendUIStatePersist()
+	if err := ctx.Err(); err != nil {
+		a.resumeUIStatePersist(false)
+		return true, store.BackupRestoreSummary{}, err
+	}
+	sum, iErr := a.commitTrackedBackupImport(st, raw, mode)
+	return true, sum, iErr
+}
+
+// commitTrackedBackupImport performs the validated restore and the commit→reload gap
+// bookkeeping shared by local-file and WebDAV imports. The caller must hold one
+// beginStoreWrite admission and have called suspendUIStatePersist. On failure the
+// persistence guard is released here; on success the caller owns resumeUIStatePersist(true).
+func (a *app) commitTrackedBackupImport(st *store.Store, raw []byte, mode store.BackupRestoreMode) (store.BackupRestoreSummary, error) {
 	// The import runs on a worker goroutine, so the UI thread keeps running
 	// with the pre-restore in-memory maps until applyRestoredBackupState. Mark
 	// the gap before the commit so a UI-thread audio-track write or refresh
@@ -4194,14 +4476,14 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 	if iErr != nil {
 		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
-		return true, sum, nil, iErr
+		return sum, iErr
 	}
 	a.snapshotRestoredCheckpoints(st)
 	// The backup is now committed: drop any stale pre-restore drag snapshot immediately
 	// while keeping uiPersistSuspend active until the caller finishes applyRestoredBackupState
 	// and calls resumeUIStatePersist(true).
 	a.cancelSidebarWidthPersist()
-	return true, sum, nil, nil
+	return sum, nil
 }
 
 func readBackupFile(path string) ([]byte, error) {
@@ -4394,6 +4676,70 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 					Size:    theme.Small,
 				}).TextColor(tk.Error).Disabled(a.store == nil || a.backupBusy).Clicked() {
 					a.backupReplaceConfirmOpen = true
+				}
+			})
+		})
+	})
+
+	a.renderAPTVSettingsWebDAV(c)
+}
+
+// renderAPTVSettingsWebDAV draws the APTV-style WebDAV cloud-sync card beside the local
+// backup card. Every action runs off the UI thread; upload/download share backupBusy with
+// local backup so the store is exported/imported by one operation at a time.
+func (a *app) renderAPTVSettingsWebDAV(c *ui.Context) {
+	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
+	busy := a.backupBusy || a.webdavTestBusy
+	fieldWidth := float32(320)
+
+	lobeSettingsGroup(c.Key("fs-webdav"), tr("WebDAV 云同步"), func() {
+		lobeSettingsRow(c, tr("服务器地址"), tr("通过 WebDAV 服务器在多台设备间同步配置、收藏与偏好设置"), false, func() {
+			ui.Column(c).Width(fieldWidth).Children(func() {
+				lobeInput(c.Key("set-webdav-endpoint"), &a.settings.webdavEndpointURL,
+					"https://dav.jianguoyun.com/dav/CookieTV/", busy, false)
+			})
+		})
+		lobeSettingsRow(c, tr("用户名"), "", true, func() {
+			ui.Column(c).Width(fieldWidth).Children(func() {
+				lobeInput(c.Key("set-webdav-user"), &a.settings.webdavUsername, "", busy, false)
+			})
+		})
+		lobeSettingsRow(c, tr("密码"), "", true, func() {
+			ui.Column(c).Width(fieldWidth).Children(func() {
+				lobePasswordInput(c.Key("set-webdav-password"), &a.settings.webdavPassword, "", busy, false)
+			})
+		})
+		lobeSettingsRow(c, tr("远程文件名"), tr("留空使用 binggantv-backup.json"), true, func() {
+			ui.Column(c).Width(fieldWidth).Children(func() {
+				lobeInput(c.Key("set-webdav-remote"), &a.settings.webdavRemotePath,
+					store.DefaultWebDAVRemotePath, busy, false)
+			})
+		})
+		layout.Divider(c, layout.DividerProps{})
+		ui.Row(c.Key("set-webdav-actions")).FillWidth().Wrap().Padding(11, 14).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(180).Gap(2).Children(func() {
+				ui.Text(c, tr("云同步操作")).FontSize(13.5).FontWeight(500).TextColor(tk.Text).SingleLine()
+				ui.Text(c, tr("先测试连接，再上传备份或拉取合并")).FontSize(11.5).TextColor(tk.TextDescription)
+			})
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Shrink(0).Children(func() {
+				if action.Button(c.Key("set-webdav-test"), tr("测试连接"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Disabled(busy).Clicked() {
+					a.testWebDAVConnectionAsync()
+				}
+				if action.Button(c.Key("set-webdav-upload"), tr("上传备份"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Disabled(a.store == nil || busy).Clicked() {
+					a.uploadWebDAVBackupAsync()
+				}
+				if action.Button(c.Key("set-webdav-pull"), tr("拉取并合并"), action.ButtonProps{
+					Variant: action.Primary,
+					Size:    theme.Small,
+				}).Disabled(a.store == nil || busy).Clicked() {
+					a.pullWebDAVMergeAsync()
 				}
 			})
 		})
