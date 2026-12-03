@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -420,6 +421,24 @@ type windowManager struct {
 	scopeInvalidateObserver func(windowScope)
 
 	playerMiniWindowOverride playerMiniWindow // headless tests
+
+	// System tray state & injectable headless test hooks (tray.go).
+	quitting           atomic.Bool
+	trayMu             sync.Mutex
+	tray               trayAdapter
+	trayClickOff       func()
+	trayMenuSnap       trayMenuSnapshot
+	traySnapSet        bool
+	trayMainHidden     atomic.Bool
+	trayFactory        trayFactory
+	trayOSFn           func() string
+	trayReadyFn        func() bool
+	trayQuitFn         func()
+	trayMainVisibleFn  func() bool
+	trayHideMainFn     func()
+	trayRestoreMainFn  func()
+	trayShowPlayerFn   func()
+	trayOpenSettingsFn func()
 }
 
 func (m *windowManager) isDispatchClosed() bool {
@@ -861,6 +880,7 @@ func (m *windowManager) refreshLocalizedChrome() {
 			return
 		}
 		rebuildMenuBar(m)
+		m.refreshTrayMenu(true)
 		m.retitleOpenWindows()
 		m.invalidateAllWindows()
 	})
@@ -2696,10 +2716,12 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 	if m.mainWin != nil {
 		win := m.mainWin
 		m.mu.Unlock()
+		m.trayMainHidden.Store(false)
 		win.Restore()
 		win.Show()
 		m.repaintDirtyWindow(win)
 		win.Focus()
+		m.refreshTrayMenu(false)
 		return win
 	}
 	m.mainWinGen++
@@ -2740,14 +2762,26 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 	m.mu.Lock()
 	m.mainWin = win
 	m.mu.Unlock()
+	m.trayMainHidden.Store(false)
 	m.trackWindowVisibility(win)
+	win.OnShow(func() {
+		m.trayMainHidden.Store(false)
+		m.refreshTrayMenu(false)
+	})
+	win.OnHide(func() {
+		m.trayMainHidden.Store(true)
+		m.refreshTrayMenu(false)
+	})
 
 	if m.sidebarItem != nil {
 		m.sidebarItem.SetEnabled(true)
 		m.sidebarItem.SetChecked(!m.app.collapsed)
 	}
 
-	win.OnClose(func(*mygo.CloseEvent) {
+	win.OnClose(func(e *mygo.CloseEvent) {
+		if m.handleMainWindowCloseEvent(win, e) {
+			return
+		}
 		m.handleMainWindowClose()
 	})
 
@@ -2761,6 +2795,7 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		}
 		m.mu.Unlock()
 		if closedMain {
+			m.trayMainHidden.Store(false)
 			// Close main-window-owned modals and LAN upload server cleanly, while preserving
 			// app-lifetime hooks so open Settings / Quick Play / Player / Scan / ConfigForm windows keep working.
 			m.mu.Lock()
@@ -2771,8 +2806,10 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 			if m.sidebarItem != nil {
 				m.sidebarItem.SetEnabled(false)
 			}
+			m.refreshTrayMenu(false)
 		}
 	})
+	m.refreshTrayMenu(false)
 	return win
 }
 

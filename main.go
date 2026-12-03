@@ -225,6 +225,10 @@ type uiSettings struct {
 	showBlankConfigTip        bool
 	addConfigAdvancedExpanded bool
 	themeColor                string
+
+	// 系统托盘 (Tier-2 Batch 2B)
+	showTrayIcon   bool
+	minimizeToTray bool
 }
 
 type persistedSettingsDTO struct {
@@ -347,6 +351,8 @@ type persistedSettingsDTO struct {
 	ShowBlankConfigTip        *bool    `json:"showBlankConfigTip,omitempty"`
 	AddConfigAdvancedExpanded bool     `json:"addConfigAdvancedExpanded,omitempty"`
 	ThemeColor                string   `json:"themeColor,omitempty"`
+	ShowTrayIcon              *bool    `json:"showTrayIcon,omitempty"`
+	MinimizeToTray            bool     `json:"minimizeToTray,omitempty"`
 	SidebarWidth              float32  `json:"sidebarWidth"`
 	SidebarCollapsed          bool     `json:"sidebarCollapsed"`
 }
@@ -531,6 +537,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 	subOrigOutlineWidth := sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
 	playbackVolume := sanitizeFloat64(s.playbackVolume, def.playbackVolume, 0, 1)
 	showBlankConfigTip := s.showBlankConfigTip
+	showTrayIcon := s.showTrayIcon
 	return persistedSettingsDTO{
 		Appearance:                s.appearance,
 		DefaultTab:                s.defaultTab,
@@ -651,6 +658,8 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		ShowBlankConfigTip:        &showBlankConfigTip,
 		AddConfigAdvancedExpanded: s.addConfigAdvancedExpanded,
 		ThemeColor:                strings.TrimSpace(s.themeColor),
+		ShowTrayIcon:              &showTrayIcon,
+		MinimizeToTray:            s.minimizeToTray,
 		SidebarWidth:              sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth),
 		SidebarCollapsed:          collapsed,
 	}
@@ -687,6 +696,10 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 	showBlankConfigTip := def.showBlankConfigTip
 	if d.ShowBlankConfigTip != nil {
 		showBlankConfigTip = *d.ShowBlankConfigTip
+	}
+	showTrayIcon := def.showTrayIcon
+	if d.ShowTrayIcon != nil {
+		showTrayIcon = *d.ShowTrayIcon
 	}
 	subColor := sanitizeSettingsHexColor(d.SubTextColor, def.subTextColor)
 	subBg := def.subBgOpacity
@@ -826,6 +839,8 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		showBlankConfigTip:        showBlankConfigTip,
 		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
 		themeColor:                strings.TrimSpace(d.ThemeColor),
+		showTrayIcon:              showTrayIcon,
+		minimizeToTray:            d.MinimizeToTray,
 	}
 	migrateLegacyDefaultEPGURLs(&s)
 	return s
@@ -973,6 +988,8 @@ func defaultUISettings() uiSettings {
 		showBlankConfigTip:        true,
 		addConfigAdvancedExpanded: false,
 		themeColor:                "",
+		showTrayIcon:              defaultShowTrayIcon(),
+		minimizeToTray:            false,
 	}
 }
 
@@ -1375,6 +1392,16 @@ type app struct {
 	settingsCategoryID string
 	settingsSubSheet   string // "" / "tabbar" / "asr" / "substyle" / "translator" / "proxy"
 	resetConfirmOpen   bool
+
+	// Custom shortcut registry & Settings → 快捷键 UI state (shortcuts.go).
+	shortcuts                *shortcutRegistry
+	shortcutsEpoch           uint64
+	shortcutsLoaded          bool
+	shortcutRecordingID      string
+	shortcutConflict         *ShortcutConflictError
+	shortcutConflictActionID string
+	shortcutError            string
+	shortcutCaptureHandle    ui.Handle
 
 	dispatchMu               sync.RWMutex
 	dispatchFn               func(func())
@@ -2377,6 +2404,7 @@ func (a *app) shutdown() {
 	}
 	a.activeChannelLoad = nil
 	a.startupAutoPlayWaiting = false
+	a.destroyAppTray()
 
 	// Snapshot active servers and subsystems before cancellation so shutdown
 	// tracks and awaits them with a bounded deadline instead of detaching
@@ -3132,6 +3160,7 @@ func (a *app) loadPersistedStateFromStore() {
 		}
 	}
 	a.loadChannelPreferenceMaps()
+	a.loadShortcutsFromStore()
 }
 
 // loadChannelPreferenceMaps restores the per-channel ASR model and audio track
@@ -8399,10 +8428,16 @@ func (a *app) view(c *ui.Context) {
 		}
 		a.toggleSidebarCollapsed()
 	}
-	c.OnShortcut(ui.Cmd, ui.KeyBackslash, toggleSidebar)
-	c.OnShortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
-	c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettingsWindow)
-	c.OnShortcut(ui.Cmd, ui.KeyL, a.openQuickPlayWindow)
+	a.bindMainShortcut(c, "main.toggle_sidebar", toggleSidebar)
+	// Preserve Cmd+Alt+S as a secondary sidebar toggle alias when not assigned elsewhere.
+	if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
+		altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+		if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+			c.OnShortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
+		}
+	}
+	a.bindMainShortcut(c, "main.open_settings", a.openSettingsWindow)
+	a.bindMainShortcut(c, "main.open_quick_play", a.openQuickPlayWindow)
 
 	pop := homeGroupPopover(c)
 	// The category popover and page modals take priority over page commands.
@@ -8414,19 +8449,19 @@ func (a *app) view(c *ui.Context) {
 			fn()
 		}
 	}
-	c.OnShortcut(ui.Cmd, ui.KeyF, guardShortcut(func() {
+	a.bindMainShortcut(c, "main.focus_search", guardShortcut(func() {
 		if c.Resolve(a.toolbarSearchHandle).Valid() {
 			a.toolbarSearchHandle.Focus(c)
 		}
 	}))
-	for i, key := range []ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4} {
+	for i, actionID := range []string{"main.tab_1", "main.tab_2", "main.tab_3", "main.tab_4"} {
 		idx := i
-		c.OnShortcut(ui.Cmd, key, guardShortcut(func() { a.switchPrimaryTab(idx) }))
+		a.bindMainShortcut(c, actionID, guardShortcut(func() { a.switchPrimaryTab(idx) }))
 	}
-	c.OnShortcut(ui.Cmd, ui.KeyR, guardShortcut(a.refreshCurrentContext))
-	c.OnShortcut(ui.Cmd, ui.KeyN, guardShortcut(func() { a.openAddConfigModal(0) }))
-	c.OnShortcut(ui.Cmd, ui.KeyB, guardShortcut(a.openBrowserWindow))
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyM, guardShortcut(a.openSplitWindow))
+	a.bindMainShortcut(c, "main.refresh", guardShortcut(a.refreshCurrentContext))
+	a.bindMainShortcut(c, "main.add_config", guardShortcut(func() { a.openAddConfigModal(0) }))
+	a.bindMainShortcut(c, "main.open_browser", guardShortcut(a.openBrowserWindow))
+	a.bindMainShortcut(c, "main.open_split", guardShortcut(a.openSplitWindow))
 
 	a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
 	bar := c.TitleBar()
@@ -9936,9 +9971,15 @@ func runMain() error {
 	mygo.App.OnOpenURL(launchCoord.onOpenURL)
 	mygo.App.OnOpenFile(launchCoord.onOpenFile)
 	mygo.App.OnWindowAllClosed(func() {
-		if runtime.GOOS != "darwin" {
+		if runtime.GOOS != "darwin" && !wm.shouldKeepRunningInTray() {
 			mygo.App.Quit()
 		}
+	})
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		wm.quitting.Store(true)
+	})
+	mygo.App.OnQuitCanceled(func() {
+		wm.quitting.Store(false)
 	})
 	mygo.App.OnActivate(launchCoord.onActivate)
 	// macOS reports foreground transitions separately from Dock reactivation.
@@ -9967,6 +10008,8 @@ func runMain() error {
 	})
 	// Release native resources before MyGo exits its backend, including on session end.
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		wm.quitting.Store(true)
+		wm.destroyTray()
 		// A pending 300ms debounced sidebar/settings edit must reach SQLite before the
 		// dispatcher closes and the OS session can be cut short, because OnQuit may not
 		// get to run on a fast macOS/Windows logout. This is idempotent: cleanupDesktop

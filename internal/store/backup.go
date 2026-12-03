@@ -2947,12 +2947,15 @@ const (
 	localVideoSettingKey   = "local_video_history_v1"
 	channelASRSettingKey   = "channel_asr_models_v1"
 	channelAudioSettingKey = "channel_audio_tracks_v1"
+	shortcutsSettingKey    = "shortcuts_v1"
+	maxBackupShortcuts     = 128
 )
 
 func isBackupSettingKey(key string) bool {
 	switch key {
 	case uiStateSettingKey, quickPlaySettingKey, localVideoSettingKey,
-		channelASRSettingKey, channelAudioSettingKey, "theme", "player.engine", "epg.autoUpdate":
+		channelASRSettingKey, channelAudioSettingKey, shortcutsSettingKey,
+		"theme", "player.engine", "epg.autoUpdate":
 		return true
 	default:
 		return false
@@ -3007,6 +3010,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		subLLMEnableCtx subBilingualSwap subFloating playOnLaunch enableSubPunctuation subMainBold
 		subOrigBold videoQualityEnhancement videoFrameInterpolation forceAVSync subDeepLCustom
 		subMTranCustom showBlankConfigTip addConfigAdvancedExpanded sidebarCollapsed
+		showTrayIcon minimizeToTray
 	`),
 	backupNumber: strings.Fields(`
 		playTimeout miniBufferTime recentlyMax refreshInterval previewConcurrency previewTimeout
@@ -3437,6 +3441,8 @@ func validateBackupSetting(key, raw string) error {
 		return validateBackupSettingHistory(raw, backupLocalVideoFields, key, 50)
 	case channelASRSettingKey, channelAudioSettingKey:
 		return validateBackupChannelPrefs(raw, key)
+	case shortcutsSettingKey:
+		return validateBackupShortcutsSetting(raw)
 	default:
 		return errors.New("备份包含不支持的设置键")
 	}
@@ -3615,6 +3621,194 @@ func validateBackupChannelPrefs(raw, key string) error {
 	}
 	if !finishBackupJSON(dec) {
 		return fmt.Errorf("备份设置 %s 包含无效的频道偏好", key)
+	}
+	return nil
+}
+
+type backupShortcutActionMeta struct {
+	scope      string
+	defaultKey string
+}
+
+// backupShortcutActions mirrors defaultShortcutCatalog in package main so
+// backup restore validates action IDs, reserved-key rules, and intra-scope
+// uniqueness strictly without importing the UI package.
+var backupShortcutActions = map[string]backupShortcutActionMeta{
+	"main.toggle_sidebar":        {scope: "main", defaultKey: `cmd+\`},
+	"main.open_settings":         {scope: "main", defaultKey: "cmd+,"},
+	"main.open_quick_play":       {scope: "main", defaultKey: "cmd+l"},
+	"main.focus_search":          {scope: "main", defaultKey: "cmd+f"},
+	"main.tab_1":                 {scope: "main", defaultKey: "cmd+1"},
+	"main.tab_2":                 {scope: "main", defaultKey: "cmd+2"},
+	"main.tab_3":                 {scope: "main", defaultKey: "cmd+3"},
+	"main.tab_4":                 {scope: "main", defaultKey: "cmd+4"},
+	"main.refresh":               {scope: "main", defaultKey: "cmd+r"},
+	"main.add_config":            {scope: "main", defaultKey: "cmd+n"},
+	"main.open_browser":          {scope: "main", defaultKey: "cmd+b"},
+	"main.open_split":            {scope: "main", defaultKey: "cmd+shift+m"},
+	"player.play_pause":          {scope: "player", defaultKey: "space"},
+	"player.prev_channel":        {scope: "player", defaultKey: "up"},
+	"player.next_channel":        {scope: "player", defaultKey: "down"},
+	"player.seek_backward":       {scope: "player", defaultKey: "left"},
+	"player.seek_forward":        {scope: "player", defaultKey: "right"},
+	"player.toggle_mute":         {scope: "player", defaultKey: "m"},
+	"player.toggle_hud":          {scope: "player", defaultKey: "h"},
+	"player.toggle_fullscreen":   {scope: "player", defaultKey: "f"},
+	"player.volume_up":           {scope: "player", defaultKey: "="},
+	"player.volume_down":         {scope: "player", defaultKey: "-"},
+	"player.toggle_info":         {scope: "player", defaultKey: "i"},
+	"player.toggle_epg":          {scope: "player", defaultKey: "e"},
+	"player.toggle_channel_list": {scope: "player", defaultKey: "c"},
+	"player.toggle_pip":          {scope: "player", defaultKey: "p"},
+	"player.toggle_pin":          {scope: "player", defaultKey: "t"},
+	"player.reconnect":           {scope: "player", defaultKey: "r"},
+}
+
+var backupShortcutKeyTokens = map[string]bool{
+	"a": true, "b": true, "c": true, "d": true, "e": true, "f": true,
+	"g": true, "h": true, "i": true, "j": true, "k": true, "l": true,
+	"m": true, "n": true, "o": true, "p": true, "q": true, "r": true,
+	"s": true, "t": true, "u": true, "v": true, "w": true, "x": true,
+	"y": true, "z": true,
+	"0": true, "1": true, "2": true, "3": true, "4": true,
+	"5": true, "6": true, "7": true, "8": true, "9": true,
+	"f1": true, "f2": true, "f3": true, "f4": true, "f5": true, "f6": true,
+	"f7": true, "f8": true, "f9": true, "f10": true, "f11": true, "f12": true,
+	"space": true, "up": true, "down": true, "left": true, "right": true,
+	"home": true, "end": true, "pageup": true, "pagedown": true,
+	"insert": true, "delete": true, "enter": true, "escape": true,
+	"tab": true, "backspace": true,
+	"-": true, "=": true, ",": true, ".": true, "/": true, ";": true,
+	"'": true, "[": true, "]": true, `\`: true, "`": true,
+}
+
+// ValidateBackupShortcutsSetting validates the "shortcuts_v1" backup setting
+// payload against the action allowlist, canonical binding syntax, reserved key
+// guards, entry limit, control characters, and intra-scope uniqueness.
+func ValidateBackupShortcutsSetting(raw string) error {
+	return validateBackupShortcutsSetting(raw)
+}
+
+func validateBackupShortcutsSetting(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	switch trimmed {
+	case "", "null":
+		return nil
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(raw))
+	if dec.PeekKind() != jsontext.KindBeginObject {
+		return fmt.Errorf("备份设置 %s 必须是 JSON 对象", shortcutsSettingKey)
+	}
+	_, _ = dec.ReadToken()
+	overrides := make(map[string]string)
+	count := 0
+	for dec.PeekKind() != jsontext.KindEndObject {
+		count++
+		if count > maxBackupShortcuts {
+			return fmt.Errorf("备份设置 %s 记录数量超过上限", shortcutsSettingKey)
+		}
+		nameTok, err := dec.ReadToken()
+		if err != nil {
+			return fmt.Errorf("备份设置 %s 包含无效的快捷键动作", shortcutsSettingKey)
+		}
+		actionID := nameTok.String()
+		if hasControlChars(actionID) {
+			return fmt.Errorf("备份设置 %s 包含控制字符", shortcutsSettingKey)
+		}
+		meta, known := backupShortcutActions[actionID]
+		if !known {
+			return fmt.Errorf("备份设置 %s 包含未知的快捷键动作", shortcutsSettingKey)
+		}
+		if _, dupKey := overrides[actionID]; dupKey {
+			return fmt.Errorf("备份设置 %s 包含重复的快捷键动作", shortcutsSettingKey)
+		}
+		valTok, err := dec.ReadToken()
+		if err != nil || valTok.Kind() != jsontext.KindString {
+			return fmt.Errorf("备份设置 %s 的值必须是字符串", shortcutsSettingKey)
+		}
+		binding := valTok.String()
+		if len(binding) > 64 || hasControlChars(binding) {
+			return fmt.Errorf("备份设置 %s 包含无效的快捷键绑定", shortcutsSettingKey)
+		}
+		if err := validateCanonicalBackupShortcut(meta.scope, binding); err != nil {
+			return err
+		}
+		overrides[actionID] = binding
+	}
+	if !finishBackupJSON(dec) {
+		return fmt.Errorf("备份设置 %s 不是有效的 JSON 对象", shortcutsSettingKey)
+	}
+	// Check intra-scope duplicates across the resolved effective binding table
+	// (defaults overlaid with overrides).
+	seenByScope := map[string]map[string]string{
+		"main":   make(map[string]string),
+		"player": make(map[string]string),
+	}
+	for actionID, meta := range backupShortcutActions {
+		eff := meta.defaultKey
+		if ov, ok := overrides[actionID]; ok {
+			eff = ov
+		}
+		if eff == "" {
+			continue
+		}
+		if _, dup := seenByScope[meta.scope][eff]; dup {
+			return fmt.Errorf("备份设置 %s 在同一作用域内存在重复的快捷键绑定", shortcutsSettingKey)
+		}
+		seenByScope[meta.scope][eff] = actionID
+	}
+	return nil
+}
+
+func validateCanonicalBackupShortcut(scope, binding string) error {
+	if binding == "" {
+		return nil
+	}
+	if strings.ContainsAny(binding, " \t\r\n") {
+		return fmt.Errorf("备份设置 %s 包含无效的快捷键绑定", shortcutsSettingKey)
+	}
+	parts := strings.Split(binding, "+")
+	if len(parts) == 0 || len(parts) > 5 {
+		return fmt.Errorf("备份设置 %s 包含无效的快捷键绑定", shortcutsSettingKey)
+	}
+	keyTok := parts[len(parts)-1]
+	if !backupShortcutKeyTokens[keyTok] {
+		return fmt.Errorf("备份设置 %s 包含无效的快捷键按键", shortcutsSettingKey)
+	}
+	lastRank := 0
+	mods := parts[:len(parts)-1]
+	for _, mod := range mods {
+		var rank int
+		switch mod {
+		case "cmd":
+			rank = 1
+		case "ctrl":
+			rank = 2
+		case "alt":
+			rank = 3
+		case "shift":
+			rank = 4
+		default:
+			return fmt.Errorf("备份设置 %s 包含无效的快捷键修饰键", shortcutsSettingKey)
+		}
+		if rank <= lastRank {
+			return fmt.Errorf("备份设置 %s 的修饰键顺序不规范", shortcutsSettingKey)
+		}
+		lastRank = rank
+	}
+	// Reserved key hijack protection.
+	switch keyTok {
+	case "escape", "enter", "tab", "backspace":
+		return fmt.Errorf("备份设置 %s 不允许覆盖系统保留快捷键", shortcutsSettingKey)
+	}
+	if len(mods) == 1 && (mods[0] == "cmd" || mods[0] == "ctrl") {
+		switch keyTok {
+		case "q", "w", "c", "v", "x", "a", "z":
+			return fmt.Errorf("备份设置 %s 不允许覆盖系统保留快捷键", shortcutsSettingKey)
+		}
+	}
+	if scope == "player" && len(mods) == 0 && len(keyTok) == 1 && keyTok[0] >= '0' && keyTok[0] <= '9' {
+		return fmt.Errorf("备份设置 %s 不允许占用播放器数字切台键", shortcutsSettingKey)
 	}
 	return nil
 }

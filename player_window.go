@@ -8854,6 +8854,9 @@ func (a *app) applyPlayerAudio(volumeChanged, muteChanged bool) {
 	if muteChanged && !a.player.muted {
 		a.notifyMainPlayerUnmuted()
 	}
+	if muteChanged {
+		a.notifyTrayStateChanged()
+	}
 	if surf := a.activeNativeSurface(); surf != nil {
 		if volumeChanged {
 			surf.SetVolume(a.player.volume)
@@ -10773,7 +10776,10 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			c.OnShortcut(mods, key, fn)
 		}
 	}
-	onPlayerShortcut(0, ui.KeySpace, func() {
+	onPlayerAction := func(actionID string, fn func()) {
+		a.bindPlayerShortcut(c, menuWasOpen, actionID, fn)
+	}
+	onPlayerAction("player.play_pause", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -10783,58 +10789,73 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		a.togglePlayerPlayPause()
 	})
-	// Leave Up and Down available to drawer scrolling and focused controls.
-	if adjustingSubtitle() || (!a.player.drawerOpen && !blockPlayerHotkeys()) {
-		verticalArrow := func(dir int) {
+	// Floating subtitle position nudge and FusionSync audio calibration always
+	// own physical arrow keys regardless of custom channel/seek bindings.
+	if adjustingSubtitle() {
+		nudgeSub := func(dx, dy float64) {
 			if c.ShortcutRepeated() {
 				return
 			}
 			a.notePlayerInteraction()
-			if adjustingSubtitle() {
-				a.nudgeFloatingSubtitleCenter(0, float64(dir)*0.03)
-			} else if !a.player.drawerOpen && !blockPlayerHotkeys() {
-				a.switchPlayerChannel(dir, true)
-			}
+			a.nudgeFloatingSubtitleCenter(dx, dy)
 		}
-		onPlayerShortcut(0, ui.KeyUp, func() { verticalArrow(-1) })
-		onPlayerShortcut(0, ui.KeyDown, func() { verticalArrow(1) })
-	}
-	onPlayerShortcut(0, ui.KeyLeft, func() {
-		a.notePlayerInteraction()
+		onPlayerShortcut(0, ui.KeyUp, func() { nudgeSub(0, -0.03) })
+		onPlayerShortcut(0, ui.KeyDown, func() { nudgeSub(0, 0.03) })
+		onPlayerShortcut(0, ui.KeyLeft, func() {
+			a.notePlayerInteraction()
+			a.nudgeFloatingSubtitleCenter(-0.03, 0)
+		})
+		onPlayerShortcut(0, ui.KeyRight, func() {
+			a.notePlayerInteraction()
+			a.nudgeFloatingSubtitleCenter(0.03, 0)
+		})
+	} else {
+		// Leave Up and Down available to drawer scrolling and focused controls.
+		if !a.player.drawerOpen && !blockPlayerHotkeys() {
+			switchChannelDir := func(dir int) {
+				if c.ShortcutRepeated() {
+					return
+				}
+				a.notePlayerInteraction()
+				if !a.player.drawerOpen && !blockPlayerHotkeys() {
+					a.switchPlayerChannel(dir, true)
+				}
+			}
+			onPlayerAction("player.prev_channel", func() { switchChannelDir(-1) })
+			onPlayerAction("player.next_channel", func() { switchChannelDir(1) })
+		}
 		if ex.fusionCalOpen {
 			// APTV Ch. 7.4: ← advances the audio (右画面快), → delays it.
-			a.fusionCalibrationStep(-1, c.Now(), c.ShortcutRepeated())
-			return
+			onPlayerShortcut(0, ui.KeyLeft, func() {
+				a.notePlayerInteraction()
+				a.fusionCalibrationStep(-1, c.Now(), c.ShortcutRepeated())
+			})
+			onPlayerShortcut(0, ui.KeyRight, func() {
+				a.notePlayerInteraction()
+				a.fusionCalibrationStep(1, c.Now(), c.ShortcutRepeated())
+			})
+		} else {
+			onPlayerAction("player.seek_backward", func() {
+				a.notePlayerInteraction()
+				if blockPlayerHotkeys() {
+					return
+				}
+				if d := a.effectivePlayerDuration(); d > 0 && a.activePlayerAttached() {
+					a.seekPlayerTo(max(0, a.currentPlayerPosition()-10*time.Second), d)
+				}
+			})
+			onPlayerAction("player.seek_forward", func() {
+				a.notePlayerInteraction()
+				if blockPlayerHotkeys() {
+					return
+				}
+				if d := a.effectivePlayerDuration(); d > 0 && a.activePlayerAttached() {
+					a.seekPlayerTo(min(d, a.currentPlayerPosition()+10*time.Second), d)
+				}
+			})
 		}
-		if adjustingSubtitle() {
-			a.nudgeFloatingSubtitleCenter(-0.03, 0)
-			return
-		}
-		if blockPlayerHotkeys() {
-			return
-		}
-		if d := a.effectivePlayerDuration(); d > 0 && a.activePlayerAttached() {
-			a.seekPlayerTo(max(0, a.currentPlayerPosition()-10*time.Second), d)
-		}
-	})
-	onPlayerShortcut(0, ui.KeyRight, func() {
-		a.notePlayerInteraction()
-		if ex.fusionCalOpen {
-			a.fusionCalibrationStep(1, c.Now(), c.ShortcutRepeated())
-			return
-		}
-		if adjustingSubtitle() {
-			a.nudgeFloatingSubtitleCenter(0.03, 0)
-			return
-		}
-		if blockPlayerHotkeys() {
-			return
-		}
-		if d := a.effectivePlayerDuration(); d > 0 && a.activePlayerAttached() {
-			a.seekPlayerTo(min(d, a.currentPlayerPosition()+10*time.Second), d)
-		}
-	})
-	onPlayerShortcut(0, ui.KeyM, func() {
+	}
+	onPlayerAction("player.toggle_mute", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -10847,7 +10868,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		a.applyPlayerAudio(false, true)
 		ex.gestureOSD.ShowMute(c.Now(), a.player.muted, tr)
 	})
-	onPlayerShortcut(0, ui.KeyH, func() {
+	onPlayerAction("player.toggle_hud", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -10872,10 +10893,13 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		a.togglePlayerFullScreen()
 	}
-	onPlayerShortcut(0, ui.KeyF, toggleFullScreenShortcut)
+	onPlayerAction("player.toggle_fullscreen", toggleFullScreenShortcut)
 	// A standalone player view has no native View menu to own F11.
-	if window == nil || !window.menuHandlesF11 {
-		onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
+	if (window == nil || !window.menuHandlesF11) && !a.shortcutReg().BindingFor("player.toggle_fullscreen").IsEmpty() {
+		f11 := ShortcutBinding{Key: ui.KeyF11}
+		if a.shortcutReg().BindingFor("player.toggle_fullscreen") != f11 && a.isShortcutBindingFreeInScope(ScopePlayer, f11) {
+			onPlayerShortcut(0, ui.KeyF11, toggleFullScreenShortcut)
+		}
 	}
 	plusHandler := func() {
 		if c.ShortcutRepeated() {
@@ -10894,11 +10918,16 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		a.applyPlayerAudio(true, unmuted)
 		ex.gestureOSD.ShowVolume(c.Now(), a.player.volume, a.player.muted, tr)
 	}
-	onPlayerShortcut(0, ui.KeyEqual, plusHandler)
-	// Shift+= is "+" on most layouts; register it explicitly so the volume-up
-	// shortcut works with the shifted key too.
-	onPlayerShortcut(ui.Shift, ui.KeyEqual, plusHandler)
-	onPlayerShortcut(0, ui.KeyMinus, func() {
+	onPlayerAction("player.volume_up", plusHandler)
+	// Shift+= is "+" on most layouts; register it explicitly when volume_up is
+	// bound to bare "=" so the shifted key keeps working too.
+	if b := a.shortcutReg().BindingFor("player.volume_up"); b == (ShortcutBinding{Key: ui.KeyEqual}) {
+		shiftEq := ShortcutBinding{Mods: ui.Shift, Key: ui.KeyEqual}
+		if a.isShortcutBindingFreeInScope(ScopePlayer, shiftEq) {
+			onPlayerShortcut(ui.Shift, ui.KeyEqual, plusHandler)
+		}
+	}
+	onPlayerAction("player.volume_down", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -10960,7 +10989,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 	shortcutBlocked := func() bool {
 		return blockPlayerHotkeys() || adjustingSubtitle() || ex.fusionCalOpen
 	}
-	onPlayerShortcut(0, ui.KeyI, func() {
+	onPlayerAction("player.toggle_info", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -10979,7 +11008,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.player.drawerOpen = true
 		}
 	})
-	onPlayerShortcut(0, ui.KeyE, func() {
+	onPlayerAction("player.toggle_epg", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -10998,7 +11027,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.player.drawerOpen = true
 		}
 	})
-	onPlayerShortcut(0, ui.KeyC, func() {
+	onPlayerAction("player.toggle_channel_list", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -11013,7 +11042,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.player.drawerOpen = true
 		}
 	})
-	onPlayerShortcut(0, ui.KeyP, func() {
+	onPlayerAction("player.toggle_pip", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -11023,7 +11052,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		a.togglePlayerPiP()
 	})
-	onPlayerShortcut(0, ui.KeyT, func() {
+	onPlayerAction("player.toggle_pin", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
@@ -11036,7 +11065,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			window.setPinned(a.player.pinned)
 		}
 	})
-	onPlayerShortcut(0, ui.KeyR, func() {
+	onPlayerAction("player.reconnect", func() {
 		if c.ShortcutRepeated() {
 			return
 		}
