@@ -23,6 +23,9 @@ const (
 	maxBrowserHistoryTitleRunes = 256
 )
 
+// ErrBrowserHistoryIDRequired indicates a delete request without an entry ID.
+var ErrBrowserHistoryIDRequired = errors.New("历史记录 ID 不能为空")
+
 var (
 	errHistoryURLMalformed = errors.New("网页地址无效：格式错误")
 	errHistoryURLTooLong   = errors.New("历史记录网址过长")
@@ -380,7 +383,7 @@ func (s *Store) DeleteBrowserHistory(id string) error {
 	}
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return errors.New("历史记录 ID 不能为空")
+		return ErrBrowserHistoryIDRequired
 	}
 	_, err := s.db.Exec(`DELETE FROM browser_history WHERE id = ?`, id)
 	return err

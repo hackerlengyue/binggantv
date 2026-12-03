@@ -143,7 +143,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 		}
 		if err == nil && st != nil && a.beginStoreWrite() {
 			// Persist device-local timestamp outside the UI thread; ignored on error.
-			_ = st.SetSetting(lastUpdateCheckSettingKey, strconv.FormatInt(time.Now().UTC().Unix(), 10))
+			_ = st.SaveDeviceLocalSetting(lastUpdateCheckSettingKey, strconv.FormatInt(time.Now().UTC().Unix(), 10))
 			a.endStoreWrite()
 		}
 		a.dispatchTo(winScopeSettings, func() {

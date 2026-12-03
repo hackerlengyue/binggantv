@@ -2268,6 +2268,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 		}
 	}
 	opts, optsErr := a.splitSlotStreamOptionsForRoute(cfg, ch, rawURL, slot)
+	applySplitLowMemoryStreamOptions(s, &opts)
 	if optsErr != nil {
 		if slot.dlnaReplayGuard != nil {
 			slot.dlnaReplayGuard.stop()
@@ -2581,6 +2582,18 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 // need the reduced decoder budget. Six and nine tiles land on the low-memory plan.
 func splitLowMemoryProfile(s *splitWindowState) bool {
 	return s != nil && splitLayoutSlotCount(s.layoutMode) >= 6
+}
+
+func applySplitLowMemoryStreamOptions(s *splitWindowState, opts *player.StreamOptions) {
+	if !splitLowMemoryProfile(s) {
+		return
+	}
+	opts.QualityEnhance = false
+	opts.FrameInterp = false
+	if opts.PreferredDPI == player.DPIMain {
+		opts.PreferredDPI = player.DPILow
+	}
+	opts.MiniBufferTimeSec = min(opts.MiniBufferTimeSec, 3)
 }
 
 // splitNativeOpenConfig builds one tile's native open request. It is shared by
@@ -3332,6 +3345,8 @@ func (a *app) splitSlotSystemWouldRepeatFFmpeg(slot *splitSlot) bool {
 	}
 	ch := slot.routeChannel()
 	opts, err := a.splitSlotStreamOptionsForRoute(a.findConfigByID(slot.configID), ch, rawURL, slot)
+	s, _ := a.lookupSplitState()
+	applySplitLowMemoryStreamOptions(s, &opts)
 	if err != nil {
 		return true
 	}
@@ -4409,6 +4424,10 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 		if slot.cancel != nil {
 			slot.cancel()
 			slot.cancel = nil
+		}
+		if slot.dlnaReplayGuard != nil {
+			slot.dlnaReplayGuard.stop()
+			slot.dlnaReplayGuard = nil
 		}
 		s.slots[i] = splitSlot{}
 	}

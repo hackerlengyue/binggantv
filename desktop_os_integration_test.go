@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"image"
 	"image/png"
 	"math"
@@ -772,5 +773,21 @@ func TestNonPlayOpenURLClaimsLaunchWithoutSupersedingMedia(t *testing.T) {
 	c.onOpenURL("binggantv://blank?title=Guide")
 	if !a.launchIntentHandled.Load() || a.playbackIntentGen.Load() != 3 || len(c.pending) != 1 {
 		t.Fatalf("launch handled=%v playback generation=%d queued=%d", a.launchIntentHandled.Load(), a.playbackIntentGen.Load(), len(c.pending))
+	}
+}
+
+func TestDesktopAppVersionMatchesManifest(t *testing.T) {
+	raw, err := os.ReadFile("mygo.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if desktopAppVersion != manifest.Version {
+		t.Fatalf("desktop version %q differs from manifest %q", desktopAppVersion, manifest.Version)
 	}
 }

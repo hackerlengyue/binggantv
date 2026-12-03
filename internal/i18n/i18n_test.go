@@ -10191,7 +10191,7 @@ func TestPlayerUXBatchATranslationsAllLocales(t *testing.T) {
 		}
 	}
 	// Arabic templates with signed/numeric placeholders must isolate LTR runs.
-	for _, k := range []string{"字幕偏移 (%s)", "字幕偏移 %s", "重置 (0s)", "定时关闭 %s", "共 %d 条线路", "有 %d 条线路未能加入测速队列"} {
+	for _, k := range []string{"字幕偏移 (%s)", "字幕偏移 %s", "重置 (0s)", "共 %d 条线路", "有 %d 条线路未能加入测速队列"} {
 		got := T(string(LangAr), k)
 		if !strings.ContainsRune(got, bidiLRI) || !strings.ContainsRune(got, bidiPDI) {
 			t.Errorf("lang ar: key %q = %q missing LTR bidi isolate controls", k, got)
@@ -10323,6 +10323,62 @@ func TestScreenshotArabicTechnicalLabelsAreIsolated(t *testing.T) {
 		got, ok := dictLookup(LangAr, tc.key)
 		if !ok || !strings.Contains(got, "\u2066"+tc.token+"\u2069") {
 			t.Errorf("Arabic text for %q does not isolate %q: %q", tc.key, tc.token, got)
+		}
+	}
+}
+
+func TestIntegrationCopyAndArabicIsolateBoundaries(t *testing.T) {
+	for key, want := range map[string]string{
+		"搜索节目":           "Search Programs",
+		"搜索节目...":        "Search programs...",
+		"找到 %d / %d 档节目": "Found %d / %d programs",
+		"未找到包含「%s」的节目":   "No programs matching \"%s\"",
+		"当前节目结束后":        "When current program ends",
+	} {
+		if got := TForLang(LangEn, key); got != want {
+			t.Errorf("English %q = %q, want %q", key, got, want)
+		}
+	}
+	for key, tokens := range map[string][]string{
+		"WebDAV 云同步":           {"WebDAV"},
+		"服务器返回 HTTP %d":        {"HTTP %d"},
+		"EPG 时区偏移 (tvg-shift)": {"EPG", "tvg-shift"},
+		"分组名称过长（最大 %d 字节）":     {"%d"},
+		"共 %d 部":               {"%d"},
+		"第 %d 季":               {"%d"},
+		"第 %d 集":               {"%d"},
+	} {
+		got := TForLang(LangAr, key)
+		for _, token := range tokens {
+			if !strings.Contains(got, "\u2066"+token+"\u2069") {
+				t.Errorf("Arabic %q = %q, missing isolated %q", key, got, token)
+			}
+		}
+	}
+	for _, key := range []string{"当前配置暂无点播内容", "当前配置暂无剧集内容"} {
+		if got := TForLang(LangAr, key); !strings.HasSuffix(got, "هذا التكوين") {
+			t.Errorf("Arabic empty state = %q", got)
+		}
+	}
+	template := TForLang(LangAr, "定时关闭 %s")
+	for _, payload := range []string{TForLang(LangAr, "15 分钟"), "\u206615:00\u2069"} {
+		if got := fmt.Sprintf(template, payload); got != "مؤقّت النوم: \u2068"+payload+"\u2069" {
+			t.Errorf("Arabic OSD = %q", got)
+		}
+	}
+	for _, opt := range SupportedLanguages() {
+		if opt.Code == LangZhHans {
+			continue
+		}
+		for _, key := range []string{
+			"代理配置无效", "播放列表为空", "认证失败，请检查账号、密码或 MAC 地址",
+			"账号已过期", "账号已被禁用", "直播源设置无效", "无法加载内容",
+			"收藏已被其他操作修改或恢复，请重新打开编辑", "历史记录 ID 不能为空",
+		} {
+			got := TForLang(opt.Code, key)
+			if strings.TrimSpace(got) == "" || (got == key && opt.Code != LangZhHant && opt.Code != LangZhHK) {
+				t.Errorf("no %s translation for %q", opt.Code, key)
+			}
 		}
 	}
 }

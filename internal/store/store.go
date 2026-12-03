@@ -24,6 +24,7 @@ import (
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/driver"
 
+	"binggantv/internal/browser"
 	"binggantv/internal/model"
 	"binggantv/internal/source"
 )
@@ -3479,12 +3480,7 @@ func migrateSearchHistory(db sqlExecer) (bool, error) {
 
 // SetSearchHistory writes local history without advancing the UI settings revision.
 func (s *Store) SetSearchHistory(raw string) error {
-	_, err := s.db.Exec(`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-		searchHistorySettingKey, raw)
-	if err == nil {
-		s.tightenSidecarPermissions()
-	}
-	return err
+	return s.SaveDeviceLocalSetting(searchHistorySettingKey, raw)
 }
 
 // GetSetting reads a key from the isolated kv_settings table.
@@ -3767,11 +3763,20 @@ func (s *Store) DeleteSetting(key string) error {
 	return s.finishSensitiveWrite(nil)
 }
 
-// ResetSettings clears only kv_settings without touching configs or favorites. Internal
-// bookkeeping keys and the device-local WebDAV sync configuration are preserved so
-// resetting user settings can never let a stale CAS write match a revision issued earlier,
-// lose the persistent settings revision, re-trigger completed startup migrations, or erase
-// credentials that are not part of the app's preference payload.
+// clearPortableSettings preserves the bookkeeping and device-local rows across
+// both a settings reset and a backup Replace.
+func clearPortableSettings(tx *sql.Tx) error {
+	_, err := tx.Exec(`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		configRevSeqKey, headerKeyMigrationVersionKey, uiStateRevKey,
+		checkpointIdentityMigrationKey, blockedLegacyProgressOwnersKey,
+		WebDAVLocalSettingKey, searchHistorySettingKey, browser.UASettingKey,
+		browser.HistoryPausedSettingKey, SplitPresetsSettingKey, lastUpdateCheckSettingKey,
+	)
+	return err
+}
+
+// ResetSettings clears portable settings while preserving device-local state
+// and the bookkeeping used by config, settings and playback migrations.
 func (s *Store) ResetSettings() error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
@@ -3780,10 +3785,10 @@ func (s *Store) ResetSettings() error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(
-		`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?, ?)`,
-		configRevSeqKey, headerKeyMigrationVersionKey, uiStateRevKey, checkpointIdentityMigrationKey, blockedLegacyProgressOwnersKey, WebDAVLocalSettingKey,
-	); err != nil {
+	if _, err := migrateSearchHistory(tx); err != nil {
+		return err
+	}
+	if err := clearPortableSettings(tx); err != nil {
 		return err
 	}
 	next, err := bumpUIStateRevisionTx(tx)

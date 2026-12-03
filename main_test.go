@@ -357,7 +357,7 @@ func TestRoundMainToolbarMenuWithoutChannels(t *testing.T) {
 func newPreviewRefreshTestApp(t *testing.T, channels ...model.Channel) (*app, *model.Config) {
 	t.Helper()
 	cfg := &model.Config{ID: "preview-refresh", Channels: channels}
-	a := &app{activeConfigID: cfg.ID, configs: []*model.Config{cfg}, previewPaused: true}
+	a := &app{activeTab: "home", activeConfigID: cfg.ID, configs: []*model.Config{cfg}, previewPaused: true}
 	a.settings.language = "简体中文"
 	a.settings.showPreview = true
 	a.previewMgr = preview.NewManager("", "", 1, time.Second)
@@ -560,6 +560,15 @@ func TestRefreshAllHomePreviewsRejectsObsoleteDispatch(t *testing.T) {
 	}))
 	defer server.Close()
 	for name, change := range map[string]func(*app, *model.Config){
+		"tab departure": func(a *app, _ *model.Config) { a.activeTab = "configs" },
+		"VOD": func(a *app, cfg *model.Config) {
+			cfg.Type = model.ConfigTypeXtream
+			a.vodSeries().activeTab = homeModeVOD
+		},
+		"Series": func(a *app, cfg *model.Config) {
+			cfg.Type = model.ConfigTypeStalker
+			a.vodSeries().activeTab = homeModeSeries
+		},
 		"config":          func(a *app, _ *model.Config) { a.activeConfigID = "" },
 		"revision":        func(a *app, cfg *model.Config) { a.bumpConfigRev(cfg.ID) },
 		"store epoch":     func(a *app, _ *model.Config) { a.storeEpoch.Add(1) },
@@ -772,6 +781,7 @@ func TestManualPreviewRefreshIgnoresOlderCompletion(t *testing.T) {
 
 func TestRefreshFavoritesPreviews(t *testing.T) {
 	a, cfg := newPreviewRefreshTestApp(t)
+	a.activeTab = "favorites"
 	// Unknown transport makes the manager record the capture deterministically
 	// without launching FFmpeg or contacting a network endpoint.
 	ch := model.Channel{model.KeyName: "News", model.KeyURL: "preview-fixture://cached"}
@@ -837,6 +847,7 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 
 func TestFavoritesPreviewRefreshMenu(t *testing.T) {
 	a, _ := newPreviewRefreshTestApp(t)
+	a.activeTab = "favorites"
 	tester := ui.NewTester(a.renderFavoritesToolbar, fallbackWindowWidth, 100)
 	if err := tester.Click("更多操作"); err != nil {
 		t.Fatal(err)
@@ -3726,5 +3737,36 @@ func TestStoreRestorePendingGuardsBrowserAndAsyncWrites(t *testing.T) {
 	}
 	if rows, err := st.ListConfigSummaries(); err != nil || len(rows) != 0 {
 		t.Fatalf("new config persisted during storeRestorePending: %v %v", rows, err)
+	}
+}
+
+func TestFavoritesPreviewRefreshRejectsObsoleteGroupAndTab(t *testing.T) {
+	for name, change := range map[string]func(*app){
+		"group": func(a *app) { a.favGroupFilter = "Other" },
+		"tab":   func(a *app) { a.activeTab = "home" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := newPreviewRefreshTestApp(t)
+			a.activeTab = "favorites"
+			a.favGroupFilter = "News"
+			ch := model.Channel{model.KeyName: "News", model.KeyURL: "preview-fixture://news", model.KeyGroupTitle: "News"}
+			ch[model.KeyEntryID] = ch.RecomputeKey()
+			a.favorites = []model.Favorite{{Key: ch.Key(), Channel: ch}}
+			key := a.channelProbeCacheKeyCached(nil, ch, itemSelectionID(ch, true))
+			img := seedPreviewRefreshTest(t, a, key)
+			jobs := make(chan func(), 4)
+			a.dispatchFn = func(fn func()) { jobs <- fn }
+			a.refreshAllPreviewsForFavorites()
+			completion := takeUICompletion(t, jobs)
+			change(a)
+			completion()
+			if len(a.pagesExtra().manualPreviewKeys) != 0 || len(a.pendingToasts) != 0 {
+				t.Fatal("obsolete Favorites refresh armed captures or published a toast")
+			}
+			if got, ok := a.previewMgr.GetMemoryThumbnail(key); !ok || got != img ||
+				a.previewMgr.IsMemoryThumbnailStale(key, time.Hour) {
+				t.Fatal("obsolete Favorites refresh changed the cached cover")
+			}
+		})
 	}
 }

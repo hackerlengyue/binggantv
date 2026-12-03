@@ -306,11 +306,11 @@ func (a *app) canCapturePlayerScreenshot() bool {
 	if a == nil || a.player.channel == nil {
 		return false
 	}
-	if a.player.loadErr != "" && !a.activePlayerAttached() {
-		return false
-	}
 	if a.activePlayerAttached() {
 		return true
+	}
+	if a.player.loadErr != "" || a.playerExtra().playbackRecoveryDeferred {
+		return false
 	}
 	if a.player.isLocalFile && strings.TrimSpace(a.player.localPath) != "" {
 		return true

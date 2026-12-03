@@ -458,16 +458,16 @@ func (x *XtreamClient) decodeVODStreams(
 			ch[model.KeyTvgLogo] = poster
 		}
 		if rating != "" {
-			ch[model.KeyVODRating] = rating
+			ch[model.KeyVODRating] = model.LimitVODMetadata(rating)
 		}
 		if year != "" {
 			ch[model.KeyVODYear] = year
 		}
 		if added != "" {
-			ch[model.KeyVODAdded] = added
+			ch[model.KeyVODAdded] = model.LimitVODMetadata(added)
 		}
 		if plot != "" {
-			ch[model.KeyVODPlot] = plot
+			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
 		}
 		ch.EnsureKey()
 		parsedBytes += approxChannelBytes(ch)
@@ -640,11 +640,11 @@ func (x *XtreamClient) decodeSeriesCatalog(
 			SeriesID:     seriesID,
 			Name:         name,
 			Cover:        resolvePortalLogoURL(logoBase, xtreamText(item.Get("cover"))),
-			Plot:         xtreamText(item.Get("plot")),
+			Plot:         model.LimitVODMetadata(xtreamText(item.Get("plot"))),
 			Cast:         xtreamText(item.Get("cast")),
 			Genre:        xtreamText(item.Get("genre")),
 			ReleaseDate:  firstNonEmptyXtream(xtreamText(item.Get("releaseDate")), xtreamText(item.Get("release_date")), xtreamText(item.Get("year"))),
-			Rating:       firstNonEmptyXtream(xtreamText(item.Get("rating")), xtreamText(item.Get("rating_5based"))),
+			Rating:       model.LimitVODMetadata(firstNonEmptyXtream(xtreamText(item.Get("rating")), xtreamText(item.Get("rating_5based")))),
 			CategoryName: group,
 		}
 		parsedBytes += approxSeriesItemBytes(si)
@@ -710,11 +710,11 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		SeriesID:    seriesID,
 		Name:        xtreamText(info.Get("name")),
 		Cover:       resolvePortalLogoURL(logoBase, xtreamText(info.Get("cover"))),
-		Plot:        xtreamText(info.Get("plot")),
+		Plot:        model.LimitVODMetadata(xtreamText(info.Get("plot"))),
 		Cast:        xtreamText(info.Get("cast")),
 		Genre:       xtreamText(info.Get("genre")),
 		ReleaseDate: firstNonEmptyXtream(xtreamText(info.Get("releaseDate")), xtreamText(info.Get("release_date")), xtreamText(info.Get("year"))),
-		Rating:      firstNonEmptyXtream(xtreamText(info.Get("rating")), xtreamText(info.Get("rating_5based"))),
+		Rating:      model.LimitVODMetadata(firstNonEmptyXtream(xtreamText(info.Get("rating")), xtreamText(info.Get("rating_5based")))),
 	}
 
 	type seasonMeta struct {
@@ -806,7 +806,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 			ch[model.KeyTvgLogo] = cover
 		}
 		if plot != "" {
-			ch[model.KeyVODPlot] = plot
+			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
 		}
 		ch.EnsureKey()
 		ch.EnsureEntryID(fmt.Sprintf("xep:%s:s%d:e%d:%s", seriesID, seasonNum, epNum, epID))
@@ -817,7 +817,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 			EpisodeNum: epNum,
 			Title:      title,
 			Duration:   duration,
-			Plot:       plot,
+			Plot:       model.LimitVODMetadata(plot),
 			Cover:      cover,
 			Channel:    ch,
 		})

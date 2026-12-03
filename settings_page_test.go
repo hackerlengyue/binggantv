@@ -20,9 +20,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/dlna"
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 	"binggantv/internal/store"
@@ -2686,6 +2688,15 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	legacy := model.Channel{model.KeyName: "Legacy movie", model.KeyURL: "https://example.test/movie.mp4",
+		model.KeyMediaMode: "vod", model.KeyVODPlot: strings.Repeat("界", 24<<10)}
+	if _, err := st.ToggleFavorite(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordRecentlyPlayed("", legacy, 10); err != nil {
+		t.Fatal(err)
+	}
+
 	a.uploadWebDAVBackupAsync()
 	runJob()
 	if a.backupBusy {
@@ -2808,14 +2819,15 @@ func readWebDAVLocalSettings(t *testing.T, st *store.Store) webdavLocalSettings 
 	return local
 }
 
-func clickWebDAVSettingsInput(t *testing.T, tt *ui.Tester, label string) {
+func focusWebDAVSettingsInput(t *testing.T, tt *ui.Tester, label string) {
 	t.Helper()
-	rowLabel, ok := tt.Find(label)
-	if !ok {
-		t.Fatalf("WebDAV settings row %q is missing", label)
+	for attempts := 0; attempts < 96 && !tt.Focused(label); attempts++ {
+		tt.Key(0, ui.KeyTab)
 	}
-	// The field is in the trailing column of this row in the 1000 DIPs window.
-	tt.ClickAt(860, rowLabel.Y+rowLabel.H/2)
+	if !tt.Focused(label) {
+		r, _ := tt.Find(label)
+		t.Fatalf("WebDAV input %q did not receive focus, bounds=%+v", label, r)
+	}
 }
 
 func TestSettingsWebDAVRemotePathKeepsTypedSlash(t *testing.T) {
@@ -2825,7 +2837,7 @@ func TestSettingsWebDAVRemotePathKeepsTypedSlash(t *testing.T) {
 	a.settings.webdavRemotePath = ""
 	t.Cleanup(a.flushWebDAVLocalPersist)
 	tt := ui.NewTester(a.settingsWindowView, 1000, 1400)
-	clickWebDAVSettingsInput(t, tt, "远程文件名")
+	focusWebDAVSettingsInput(t, tt, "远程文件名")
 	tt.Type("folder")
 	tt.Type("/")
 	tt.Frame()
@@ -2952,7 +2964,7 @@ func TestSettingsWebDAVEditsLeaveUIStateRevisionUnchanged(t *testing.T) {
 				{"用户名", "alice"},
 				{"密码", "local-secret"},
 			} {
-				clickWebDAVSettingsInput(t, tt, edit.label)
+				focusWebDAVSettingsInput(t, tt, edit.label)
 				tt.Type(edit.value)
 			}
 			a.flushWebDAVLocalPersist()
@@ -3043,5 +3055,102 @@ func TestSettingsWebDAVHTTPStatusErrorIsLocalized(t *testing.T) {
 	}
 	if got := localWebDAVExportErrorText("English", errors.New("disk full")); strings.Contains(got, "disk full") || !strings.Contains(got, "local backup") {
 		t.Fatalf("English local export text = %q", got)
+	}
+}
+
+func TestWebDAVFieldsFitAndRemainEditableAtSettingsMinimum(t *testing.T) {
+	for _, lang := range []string{"de", "ar"} {
+		t.Run(lang, func(t *testing.T) {
+			a := newApp()
+			a.settings.language = lang
+			tt := ui.NewTester(func(c *ui.Context) {
+				lobeApplyLangDirection(c, lang)
+				ui.Row(c).Fill().Children(func() {
+					ui.Box(c).Width(180).Shrink(0)
+					ui.Column(c).Grow(1).MinWidth(0).Children(func() { a.renderAPTVSettingsWebDAV(c) })
+				})
+			}, 700, 620)
+			for _, field := range []struct {
+				label string
+				bound *string
+				value string
+			}{
+				{"服务器地址", &a.settings.webdavEndpointURL, "https://example.test/dav/"},
+				{"用户名", &a.settings.webdavUsername, "viewer"},
+				{"密码", &a.settings.webdavPassword, "fixture-password"},
+				{"远程文件名", &a.settings.webdavRemotePath, "sample.json"},
+			} {
+				label := i18n.T(lang, field.label)
+				r, ok := tt.Find(label)
+				if !ok || r.X < 0 || r.W <= 0 || r.X+r.W > 700 {
+					t.Fatalf("%s is outside the Settings pane: %+v", label, r)
+				}
+				// The password visibility toggle is also a tab stop.
+				for attempts := 0; attempts < 3 && !tt.Focused(label); attempts++ {
+					tt.Key(0, ui.KeyTab)
+				}
+				if !tt.Focused(label) {
+					t.Fatalf("input %q did not receive focus", label)
+				}
+				tt.Key(ui.Cmd, ui.KeyA)
+				tt.Type(field.value)
+				if *field.bound != field.value {
+					t.Fatalf("%s could not be edited through the keyboard: value=%q", label, *field.bound)
+				}
+			}
+		})
+	}
+}
+
+func TestWebDAVActionsLocalizeInvalidProxy(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "ar"
+	a.settings.useCustomProxy = true
+	a.settings.customProxyAddr = "invalid proxy address"
+	for i, action := range []func(){a.testWebDAVConnectionAsync, a.uploadWebDAVBackupAsync, a.pullWebDAVMergeAsync} {
+		action()
+		if len(a.pendingToasts) != i+1 {
+			t.Fatalf("action %d did not publish exactly one error", i)
+		}
+		got := a.pendingToasts[i].Title
+		if !strings.HasSuffix(got, i18n.T("ar", "代理配置无效")) || strings.Contains(got, "invalid proxy address") {
+			t.Fatalf("action %d toast = %q", i, got)
+		}
+	}
+}
+
+func TestBackupPickerIgnoresCompletionAfterSettingsClose(t *testing.T) {
+	a := newTestAppWithStore(t)
+	path := filepath.Join(t.TempDir(), "fixture.json")
+	if err := a.exportBackupToPath(path); err != nil {
+		t.Fatal(err)
+	}
+	old := backupOpenDialog
+	t.Cleanup(func() { backupOpenDialog = old })
+	win := new(mygo.Window)
+	jobs := make(chan func(), 4)
+	a.setWindowHooks(windowHooks{
+		settingsWin:    func() *mygo.Window { return win },
+		dispatchScoped: func(_ windowScope, fn func()) { jobs <- fn },
+	})
+	backupOpenDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
+		if opts.Parent == nil {
+			return nil, errors.New("missing parent")
+		}
+		return []string{path}, nil
+	}
+	a.pickBackupForRestoreAsync(store.BackupRestoreReplace)
+	takeUICompletion(t, jobs)()
+	if !a.backupScopeOpen || a.backupBusy {
+		t.Fatal("current Settings picker did not open the restore scope")
+	}
+	a.backupScopeOpen = false
+	a.pickBackupForRestoreAsync(store.BackupRestoreReplace)
+	complete := takeUICompletion(t, jobs)
+	a.cancelSettingsOperations()
+	win = nil
+	complete()
+	if a.backupBusy || a.backupScopeOpen || len(a.pendingToasts) != 0 {
+		t.Fatal("stale Settings picker completion changed the UI")
 	}
 }

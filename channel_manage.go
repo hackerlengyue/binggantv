@@ -4385,7 +4385,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 		}
 		prep, err := store.PrepareConfigSaveNormalized(cp)
 		if err != nil {
-			a.setNotice(a.locText(channelOrderErrorPrefix)+err.Error(), true)
+			a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
 			return false
 		}
 		newRev, err := a.store.SavePreparedConfigCAS(prep, cur.Rev)
@@ -4399,7 +4399,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return true
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
-			a.setNotice(a.locText(channelOrderErrorPrefix)+err.Error(), true)
+			a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
 			return false
 		}
 		fresh, getErr := a.store.GetConfig(cur.ID)
@@ -4416,7 +4416,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			return false
 		}
 	}
-	a.setNotice(a.locText(channelOrderErrorPrefix)+store.ErrConfigConflict.Error(), true)
+	a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, store.ErrConfigConflict), true)
 	return false
 }
 
@@ -5141,11 +5141,12 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 				return
 			}
 			if cfgSnap == nil {
-				if normalizedChannelQuery(a.favSearchQuery) != query {
+				if a.activeTab != "favorites" || a.favGroupFilter != favGroup || normalizedChannelQuery(a.favSearchQuery) != query {
 					return
 				}
 			} else {
-				if a.activeConfigID != cfgSnap.ID || cfg.NoPreview || a.pagesExtra().homeFilterMask != homeFilterMask ||
+				if a.activeTab != "home" || a.isVODOrSeriesMode(cfg) ||
+					a.activeConfigID != cfgSnap.ID || cfg.NoPreview || a.pagesExtra().homeFilterMask != homeFilterMask ||
 					a.selectedFilter != filter || normalizedChannelQuery(a.searchQuery) != query {
 					return
 				}
@@ -5336,7 +5337,7 @@ func (a *app) commitCategoryOrderCAS(cfg *model.Config, compute func(cats []stri
 		a.bumpConfigRev(cfg.ID)
 		reloaded = true
 	}
-	a.setNotice(a.locText(errorPrefix)+store.ErrConfigConflict.Error(), true)
+	a.setNotice(a.locText(errorPrefix)+channelStoreErrorText(a.settings.language, store.ErrConfigConflict), true)
 	a.invalidateOtherWindows()
 }
 
@@ -5420,7 +5421,7 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 				return
 			}
 			if err != nil {
-				a.setNotice(a.locText(notice.errorPrefix)+a.locText(err.Error()), true)
+				a.setNotice(a.locText(notice.errorPrefix)+channelStoreErrorText(a.settings.language, err), true)
 				return
 			}
 			cur := a.findConfigByID(id)
@@ -5590,6 +5591,22 @@ var categoryMutationMessagesByLanguage = map[i18n.Lang]categoryMutationMessages{
 	i18n.LangTh:     {"ชื่อหมวดหมู่ต้องไม่มีเครื่องหมายจุลภาค อัฒภาค อัญประกาศ หรือการขึ้นบรรทัดใหม่", "ไม่สามารถเปลี่ยนชื่อหรือลบหมวดหมู่ที่มีมาให้ได้", "ไม่พบหมวดหมู่", "ไม่พบ \"%s\""},
 	i18n.LangTr:     {"Kategori adlarında virgül, noktalı virgül, tırnak işareti veya satır sonu kullanılamaz.", "Yerleşik kategoriler yeniden adlandırılamaz veya silinemez.", "Kategori bulunamadı.", "“%s” bulunamadı"},
 	i18n.LangVi:     {"Tên danh mục không được chứa dấu phẩy, dấu chấm phẩy, dấu ngoặc kép hoặc dấu xuống dòng.", "Không thể đổi tên hoặc xóa danh mục tích hợp sẵn.", "Không tìm thấy danh mục.", "Không tìm thấy “%s”"},
+}
+
+func channelStoreErrorText(lang string, err error) string {
+	tr := i18n.Translator(lang)
+	switch {
+	case errors.Is(err, store.ErrConfigConflict):
+		return tr("目标配置在保存期间已变更或被删除，请重试")
+	case errors.Is(err, store.ErrFavoriteConflict):
+		return tr("收藏已被其他操作修改或恢复，请重新打开编辑")
+	case errors.Is(err, store.ErrFavoriteNotFound):
+		return tr("目标收藏频道不存在或已被取消收藏")
+	case err.Error() == "目标配置不存在":
+		return tr("目标配置不存在")
+	default:
+		return tr(err.Error())
+	}
 }
 
 // categoryMutationErrorText renders the Category Manager's inline error line.
@@ -6476,7 +6493,7 @@ func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
 			if errors.Is(err, store.ErrFavoriteConflict) || errors.Is(err, store.ErrFavoriteNotFound) {
 				_ = a.reloadFavoritesFromStore()
 			}
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			a.setNotice(a.locText(errorPrefix)+channelStoreErrorText(a.settings.language, err), true)
 			return err
 		}
 		hasPersisted = true
@@ -6496,7 +6513,7 @@ func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
 			if cur.Seq != a.favGroupModalSnap.Seq ||
 				(!a.favGroupModalSnap.CreatedAt.IsZero() && cur.CreatedAt.Unix() != a.favGroupModalSnap.CreatedAt.Unix()) ||
 				!maps.Equal(cur.Channel, a.favGroupModalSnap.Channel) {
-				a.setNotice(a.locText(errorPrefix)+store.ErrFavoriteConflict.Error(), true)
+				a.setNotice(a.locText(errorPrefix)+channelStoreErrorText(a.settings.language, store.ErrFavoriteConflict), true)
 				return store.ErrFavoriteConflict
 			}
 		}
@@ -6547,7 +6564,7 @@ func (a *app) renderFavoriteGroupModal(c *ui.Context) {
 			case errors.Is(err, errStoreRestorePending):
 				a.favGroupModalErr = a.locText("正在导入...")
 			default:
-				a.favGroupModalErr = err.Error()
+				a.favGroupModalErr = channelStoreErrorText(a.settings.language, err)
 			}
 			return
 		}
@@ -6794,6 +6811,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	if a.isShuttingDown() {
 		return
 	}
+	a.closeShareLinkModal()
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
 		// The parser can reject the target before returning a play action.
@@ -6847,6 +6865,9 @@ func (a *app) handleDeepLink(rawURL string) {
 			model.KeyHTTPHeader:    headerBlock,
 			// Global headers can carry credentials for unrelated services.
 			model.KeySkipGlobalHeaders: "1",
+		}
+		if dl.UserAgentLiteral && ua != "" {
+			ch[model.KeyHTTPUserAgentLiteral] = "1"
 		}
 		ch.EnsureKey()
 		a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)

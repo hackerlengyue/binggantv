@@ -3540,6 +3540,12 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, sel stor
 		a.dangerConfirmKind = ""
 		a.resetConfirmOpen = false
 	}
+	if replaceConfigs {
+		extra.resetHomeSortAndFilters()
+	}
+	if replaceFavorites {
+		a.favGroupFilter = ""
+	}
 	if replaceConfigs || replaceFavorites {
 		a.resetPrimaryTabSelection()
 		a.resetGridSelectionCaches()
@@ -3759,17 +3765,6 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 			a.bumpConfigRev(cfg.ID)
 		}
 	}
-	if sel.BrowserBookmarks {
-		if v, ok := browserStates.Load(a); ok {
-			if st, ok := v.(*browserWindowState); ok && st != nil {
-				// A bookmark mutation from the previous store epoch no longer completes.
-				st.mu.Lock()
-				st.bookmarkWriting = false
-				st.mu.Unlock()
-				a.refreshBrowserBookmarks(st)
-			}
-		}
-	}
 	if sel.Settings {
 		// A restored backup can replace the UI language: rebuild the localized OS
 		// chrome at once instead of leaving the menu bar and titles in the old one.
@@ -3809,6 +3804,18 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 		a.finalizeRestoredCheckpoints()
 	}
 	a.storeRestorePending.Store(false)
+	if v, ok := browserStates.Load(a); ok {
+		if st, ok := v.(*browserWindowState); ok && st != nil {
+			a.ensureBrowserPrefs(st)
+			if sel.BrowserBookmarks {
+				// A bookmark mutation from the previous store epoch no longer completes.
+				st.mu.Lock()
+				st.bookmarkWriting = false
+				st.mu.Unlock()
+				a.refreshBrowserBookmarks(st)
+			}
+		}
+	}
 	a.reconcileRestoredModalState(mode, sel, prevActiveConfigID)
 	if sel.Settings {
 		if a.uaSession != nil {
@@ -4022,13 +4029,30 @@ func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
 		a.setNotice(tr("恢复备份失败：数据存储未初始化"), true)
 		return
 	}
-	a.backupBusy = true
 	win := a.settingsWindow()
+	if a.isShuttingDown() || win == nil {
+		return
+	}
+	ctx := a.settingsOperationsContext()
+	a.backupBusy = true
 	title := tr("选择备份文件（合并导入）")
 	if mode == store.BackupRestoreReplace {
 		title = tr("选择备份文件（覆盖还原）")
 	}
 	filterName := tr("JSON 备份文件")
+	complete := func(path string, counts store.BackupRestoreSummary, notice string) {
+		a.dispatchTo(winScopeSettings, func() {
+			a.backupBusy = false
+			if a.isShuttingDown() || ctx.Err() != nil || a.settingsWindow() != win {
+				return
+			}
+			if notice != "" {
+				a.setNotice(notice, true)
+			} else if path != "" {
+				a.openBackupRestoreScope(path, mode, counts)
+			}
+		})
+	}
 	go func() {
 		paths, err := backupOpenDialog(mygo.OpenDialogOptions{
 			Parent: win,
@@ -4037,38 +4061,30 @@ func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
 				{Name: filterName, Extensions: []string{"json"}},
 			},
 		})
+		if ctx.Err() != nil {
+			complete("", store.BackupRestoreSummary{}, "")
+			return
+		}
 		if err != nil {
-			a.dispatchTo(winScopeSettings, func() {
-				a.backupBusy = false
-				a.setNotice(tr("打开文件对话框失败：")+err.Error(), true)
-			})
+			complete("", store.BackupRestoreSummary{}, tr("打开文件对话框失败：")+err.Error())
 			return
 		}
 		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
-			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
+			complete("", store.BackupRestoreSummary{}, "")
 			return
 		}
 		inPath := strings.TrimSpace(paths[0])
-		raw, readErr := readBackupFile(inPath)
-		if readErr != nil {
-			a.dispatchTo(winScopeSettings, func() {
-				a.backupBusy = false
-				a.setNotice(tr("读取备份文件失败：")+backupImportErrorText(lang, readErr), true)
-			})
+		raw, err := readBackupFile(inPath)
+		if err != nil {
+			complete("", store.BackupRestoreSummary{}, tr("读取备份文件失败：")+backupImportErrorText(lang, err))
 			return
 		}
-		counts, inspectErr := store.InspectBackupSummary(raw)
-		if inspectErr != nil {
-			a.dispatchTo(winScopeSettings, func() {
-				a.backupBusy = false
-				a.setNotice(tr("恢复备份失败：")+backupImportErrorText(lang, inspectErr), true)
-			})
+		counts, err := store.InspectBackupSummary(raw)
+		if err != nil {
+			complete("", store.BackupRestoreSummary{}, tr("恢复备份失败：")+backupImportErrorText(lang, err))
 			return
 		}
-		a.dispatchTo(winScopeSettings, func() {
-			a.backupBusy = false
-			a.openBackupRestoreScope(inPath, mode, counts)
-		})
+		complete(inPath, counts, "")
 	}()
 }
 
@@ -4456,7 +4472,7 @@ func (a *app) testWebDAVConnectionAsync() {
 	cfg := a.webdavConfigSnapshot()
 	client, err := a.effectiveHTTPClient()
 	if err != nil {
-		a.setNotice(tr("WebDAV 连接失败：")+err.Error(), true)
+		a.setNotice(tr("WebDAV 连接失败：")+tr("代理配置无效"), true)
 		return
 	}
 	a.webdavTestBusy = true
@@ -4493,7 +4509,7 @@ func (a *app) uploadWebDAVBackupAsync() {
 	cfg := a.webdavConfigSnapshot()
 	client, err := a.effectiveHTTPClient()
 	if err != nil {
-		a.setNotice(tr("WebDAV 上传失败：")+err.Error(), true)
+		a.setNotice(tr("WebDAV 上传失败：")+tr("代理配置无效"), true)
 		return
 	}
 	a.backupBusy = true
@@ -4540,7 +4556,7 @@ func (a *app) pullWebDAVMergeAsync() {
 	cfg := a.webdavConfigSnapshot()
 	client, err := a.effectiveHTTPClient()
 	if err != nil {
-		a.setNotice(tr("WebDAV 拉取失败：")+err.Error(), true)
+		a.setNotice(tr("WebDAV 拉取失败：")+tr("代理配置无效"), true)
 		return
 	}
 	a.backupBusy = true
@@ -4929,30 +4945,31 @@ func (a *app) renderAPTVSettingsWebDAV(c *ui.Context) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	busy := a.backupBusy || a.webdavTestBusy
-	fieldWidth := float32(320)
-
 	lobeSettingsGroup(c.Key("fs-webdav"), tr("WebDAV 云同步"), func() {
-		lobeSettingsRow(c, tr("服务器地址"), tr("通过 WebDAV 服务器在多台设备间同步配置、收藏与偏好设置"), false, func() {
-			ui.Column(c).Width(fieldWidth).Children(func() {
+		ui.Column(c).FillWidth().Padding(11, 14).Gap(10).Children(func() {
+			ui.Text(c, tr("通过 WebDAV 服务器在多台设备间同步配置、收藏与偏好设置")).
+				FontSize(12).TextColor(tk.TextDescription)
+			endpoint := tr("服务器地址")
+			ui.Field(c, endpoint, func() {
 				lobeInput(c.Key("set-webdav-endpoint"), &a.settings.webdavEndpointURL,
-					"https://dav.jianguoyun.com/dav/CookieTV/", busy, false)
-			})
-		})
-		lobeSettingsRow(c, tr("用户名"), "", true, func() {
-			ui.Column(c).Width(fieldWidth).Children(func() {
-				lobeInput(c.Key("set-webdav-user"), &a.settings.webdavUsername, "", busy, false)
-			})
-		})
-		lobeSettingsRow(c, tr("密码"), "", true, func() {
-			ui.Column(c).Width(fieldWidth).Children(func() {
-				lobePasswordInput(c.Key("set-webdav-password"), &a.settings.webdavPassword, "", busy, false)
-			})
-		})
-		lobeSettingsRow(c, tr("远程文件名"), tr("留空使用 binggantv-backup.json"), true, func() {
-			ui.Column(c).Width(fieldWidth).Children(func() {
+					"https://example.com/dav/", busy, false).Label(endpoint).FillWidth()
+			}).FillWidth()
+			username := tr("用户名")
+			ui.Field(c, username, func() {
+				lobeInput(c.Key("set-webdav-user"), &a.settings.webdavUsername, "", busy, false).
+					Label(username).FillWidth()
+			}).FillWidth()
+			password := tr("密码")
+			ui.Field(c, password, func() {
+				lobePasswordInput(c.Key("set-webdav-password"), &a.settings.webdavPassword, "", busy, false).
+					Label(password).FillWidth()
+			}).FillWidth()
+			remote := tr("远程文件名")
+			ui.Field(c, remote, func() {
 				lobeInput(c.Key("set-webdav-remote"), &a.settings.webdavRemotePath,
-					store.DefaultWebDAVRemotePath, busy, false)
-			})
+					store.DefaultWebDAVRemotePath, busy, false).Label(remote).FillWidth()
+			}).FillWidth()
+			ui.Text(c, tr("留空使用 binggantv-backup.json")).FontSize(12).TextColor(tk.TextDescription)
 		})
 		layout.Divider(c, layout.DividerProps{})
 		ui.Row(c.Key("set-webdav-actions")).FillWidth().Wrap().Padding(11, 14).AlignItems(ui.Center).Gap(10).Children(func() {

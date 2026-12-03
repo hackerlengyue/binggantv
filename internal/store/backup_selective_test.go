@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"binggantv/internal/browser"
 	"binggantv/internal/model"
 )
 
@@ -498,4 +499,138 @@ func readInternalKV(t *testing.T, st *Store, key string) string {
 	t.Helper()
 	v, _, _ := st.GetSetting(key)
 	return v
+}
+
+var testDeviceLocalValues = map[string]string{
+	browser.UASettingKey:            "local-agent",
+	browser.HistoryPausedSettingKey: "1",
+	searchHistorySettingKey:         `["local-search"]`,
+	SplitPresetsSettingKey:          `{"version":1,"presets":[]}`,
+	lastUpdateCheckSettingKey:       "1733212345",
+}
+
+func writeTestDeviceLocalSettings(t *testing.T, st *Store) {
+	t.Helper()
+	for key, value := range testDeviceLocalValues {
+		var err error
+		if key == searchHistorySettingKey {
+			err = st.SetSearchHistory(value)
+		} else {
+			err = st.SaveDeviceLocalSetting(key, value)
+		}
+		if err != nil {
+			t.Fatalf("write %s: %v", key, err)
+		}
+	}
+}
+
+func TestDeviceLocalSettingsDoNotAdvanceCAS(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rev := st.SettingsVersion()
+	writeTestDeviceLocalSettings(t, st)
+	if next, err := st.SaveUIStateIfCurrent(rev, `{"appearance":"深色"}`); err != nil || next != rev+1 {
+		t.Fatalf("CAS after local writes returned revision %d and %v", next, err)
+	}
+}
+
+func TestResetAndSelectedReplacePreserveDeviceLocalSettings(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	writeTestDeviceLocalSettings(t, st)
+	if err := st.SetSetting("theme", "dark"); err != nil {
+		t.Fatal(err)
+	}
+	settingsOnly := BackupSelection{Settings: true}
+	var selected []byte
+	for _, sel := range []BackupSelection{AllBackupSections(), settingsOnly} {
+		raw, err := st.ExportBackupSelected(sel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out BackupPayload
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(out.Settings, map[string]string{"theme": "dark"}) {
+			t.Fatalf("unexpected settings in export: %v", out.Settings)
+		}
+		selected = raw
+	}
+	assertLocalValues := func() {
+		t.Helper()
+		for key, want := range testDeviceLocalValues {
+			if got, ok, err := st.GetSetting(key); err != nil || !ok || got != want {
+				t.Errorf("%s: got %q, present=%t, err=%v; want %q", key, got, ok, err, want)
+			}
+		}
+	}
+	if err := st.ResetSettings(); err != nil {
+		t.Fatal(err)
+	}
+	assertLocalValues()
+	if _, ok, err := st.GetSetting("theme"); err != nil || ok {
+		t.Fatalf("reset didn't clear portable theme: present=%t, err=%v", ok, err)
+	}
+	if _, err := st.ImportBackupSelected(selected, BackupRestoreReplace, settingsOnly); err != nil {
+		t.Fatal(err)
+	}
+	assertLocalValues()
+}
+
+func TestBackupImportDiscardsLegacySearchHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode BackupRestoreMode
+		sel  BackupSelection
+	}{
+		{"merge", BackupRestoreMerge, AllBackupSections()},
+		{"replace", BackupRestoreReplace, AllBackupSections()},
+		{"settings replace", BackupRestoreReplace, BackupSelection{Settings: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if err := st.SetSetting(uiStateSettingKey, `{"searchHistory":"[\"local history\"]"}`); err != nil {
+				t.Fatal(err)
+			}
+			in := BackupPayload{Version: 1, ExportedAt: time.Now(), Settings: map[string]string{
+				uiStateSettingKey: `{"appearance":"深色","searchHistory":"[\"incoming history\"]"}`,
+			}}
+			raw, err := json.Marshal(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.ImportBackupSelected(raw, tc.mode, tc.sel); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := st.SearchHistory(); err != nil || got != `["local history"]` {
+				t.Fatalf("local history = %q, %v", got, err)
+			}
+			if got, _, err := st.GetSetting(uiStateSettingKey); err != nil || got != `{"appearance":"深色"}` {
+				t.Fatalf("portable state = %q, %v", got, err)
+			}
+			exported, err := st.ExportBackup()
+			if err != nil || strings.Contains(string(exported), "history") {
+				t.Fatalf("history in export or export failed: %s, %v", exported, err)
+			}
+			in.Settings[uiStateSettingKey] = `{"searchHistory":"[]","unknownPreference":true}`
+			raw, err = json.Marshal(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.ImportBackupSelected(raw, tc.mode, tc.sel); err == nil || !strings.Contains(err.Error(), "包含不支持的字段") {
+				t.Fatalf("unknown field validation returned %v", err)
+			}
+		})
+	}
 }

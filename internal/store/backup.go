@@ -26,7 +26,6 @@ import (
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 
-	"binggantv/internal/browser"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
@@ -341,10 +340,9 @@ func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err erro
 				delete(settings, key)
 			}
 		}
-		// A store written by the first WebDAV build still carries the sync credentials inside
-		// ui_state_v1. Strip them before the payload is serialized so an exported backup never
-		// contains the plaintext remote credential.
-		scrubLegacyWebDAVUIState(settings)
+		// Older stores carried device-local history and WebDAV credentials in ui_state_v1.
+		// Strip both before exporting the portable preferences.
+		scrubLegacyDeviceLocalUIState(settings)
 		normProxies := proxies
 		if !sel.UserProxies {
 			// Load named proxies strictly to strip cached named-proxy credentials
@@ -568,8 +566,10 @@ type exportChannelContext struct {
 }
 
 func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportChannelContext, depth int) error {
-	if err := b.charge(channelSnapshotBytes(ch)); err != nil {
-		return err
+	for key, value := range ch {
+		if model.IsBoundedVODMetadata(key) {
+			ch[key] = model.LimitVODMetadata(value)
+		}
 	}
 	// readBackupRoute enforces the nested field limits. The serialized route list
 	// itself has a separate, larger limit checked by walkBackupRoutes.
@@ -602,9 +602,12 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 	if err := normalizeBackupChannelLogo(ch, ctx.allowLocal); err != nil {
 		return err
 	}
-	return walkBackupRoutes(ch, depth, func(route model.Channel, depth int) error {
+	if err := walkBackupRoutes(ch, depth, true, func(route model.Channel, depth int) error {
 		return b.prepareExportChannel(route, ctx, depth)
-	})
+	}); err != nil {
+		return err
+	}
+	return b.charge(channelSnapshotBytes(ch))
 }
 
 // readBackupSettingValueTx reads one kv_settings value inside the caller's transaction.
@@ -749,21 +752,7 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 			}
 		}
 		if sel.Settings {
-			// Clear all user-facing settings while preserving internal bookkeeping keys
-			// governed by other tables and device-local keys excluded from backups.
-			if _, err := tx.Exec(
-				`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				configRevSeqKey,
-				headerKeyMigrationVersionKey,
-				uiStateRevKey,
-				checkpointIdentityMigrationKey,
-				blockedLegacyProgressOwnersKey,
-				searchHistorySettingKey,
-				WebDAVLocalSettingKey,
-				browser.UASettingKey,
-				browser.HistoryPausedSettingKey,
-				lastUpdateCheckSettingKey,
-			); err != nil {
+			if err := clearPortableSettings(tx); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("clear kv_settings: %w", err)
 			}
 		}
@@ -3191,6 +3180,9 @@ const (
 	// credentials.
 	WebDAVLocalSettingKey = "webdav_sync_local_v1"
 
+	// SplitPresetsSettingKey holds device-local multiview layouts.
+	SplitPresetsSettingKey = "split_presets_v1"
+
 	// lastUpdateCheckSettingKey stores the device-local timestamp of the last
 	// automatic update check. Excluded from backups and preserved across Replace.
 	lastUpdateCheckSettingKey = "last_update_check_v1"
@@ -3497,10 +3489,10 @@ var legacyWebDAVUIStateFields = []string{
 	"webdavEndpointURL", "webdavUsername", "webdavPassword", "webdavRemotePath",
 }
 
-// scrubLegacyWebDAVUIState removes the device-local WebDAV fields from a raw ui_state_v1
-// value. A value that does not decode is left untouched for the regular schema validator
-// to describe.
-func scrubLegacyWebDAVUIState(settings map[string]string) {
+// scrubLegacyDeviceLocalUIState removes device-local WebDAV preferences and
+// search history from ui_state_v1. Leave malformed values for the schema
+// validator to diagnose.
+func scrubLegacyDeviceLocalUIState(settings map[string]string) {
 	raw := settings[uiStateSettingKey]
 	if strings.TrimSpace(raw) == "" {
 		return
@@ -3509,7 +3501,8 @@ func scrubLegacyWebDAVUIState(settings map[string]string) {
 	if err := jsonv2.Unmarshal([]byte(raw), &fields); err != nil {
 		return
 	}
-	changed := false
+	_, changed := fields["searchHistory"]
+	delete(fields, "searchHistory")
 	for _, name := range legacyWebDAVUIStateFields {
 		if _, ok := fields[name]; ok {
 			delete(fields, name)
@@ -3526,8 +3519,7 @@ func scrubLegacyWebDAVUIState(settings map[string]string) {
 	settings[uiStateSettingKey] = string(data)
 }
 
-// normalizeExportedBackupUIState strips legacy device-local history and
-// normalizes EPG URL paths before strict v2 validation.
+// normalizeExportedBackupUIState normalizes EPG URL paths before strict v2 validation.
 func normalizeExportedBackupUIState(settings map[string]string) error {
 	raw := settings[uiStateSettingKey]
 	if strings.TrimSpace(raw) == "" {
@@ -3538,8 +3530,7 @@ func normalizeExportedBackupUIState(settings map[string]string) error {
 		// Leave schema diagnostics (including duplicate-name errors) to the validator.
 		return nil
 	}
-	_, changed := fields["searchHistory"]
-	delete(fields, "searchHistory")
+	changed := false
 	for _, field := range []string{"epgDefaultURL", "epgBackupURL1", "epgBackupURL2", "epgBackupURL3"} {
 		value, ok := fields[field]
 		if !ok {
@@ -3993,7 +3984,7 @@ func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]st
 	// The WebDAV sync configuration is device-local. A backup can never carry it and can
 	// never overwrite the local value, whatever keys an old or hand-edited payload holds.
 	delete(settings, WebDAVLocalSettingKey)
-	scrubLegacyWebDAVUIState(settings)
+	scrubLegacyDeviceLocalUIState(settings)
 	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
 		return nil, nil, err
 	}
@@ -4650,12 +4641,12 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 			return err
 		}
 	}
-	return walkBackupRoutes(ch, depth, func(route model.Channel, depth int) error {
+	return walkBackupRoutes(ch, depth, false, func(route model.Channel, depth int) error {
 		return validateBackupChannel(route, allowLocal, budget, depth)
 	})
 }
 
-func walkBackupRoutes(ch model.Channel, depth int, visit func(model.Channel, int) error) error {
+func walkBackupRoutes(ch model.Channel, depth int, exporting bool, visit func(model.Channel, int) error) error {
 	raw := ch[model.KeySubChannels]
 	if len(raw) > maxBackupSubRoutesBytes {
 		return errors.New("备份备用线路长度超过上限")
@@ -4680,15 +4671,20 @@ func walkBackupRoutes(ch model.Channel, depth int, visit func(model.Channel, int
 			return errors.New("备份备用线路数量超过上限")
 		}
 		start := dec.InputOffset()
-		route, err := readBackupRoute(dec)
+		route, err := readBackupRoute(dec, exporting)
 		if err != nil {
 			return err
 		}
 		logo, subs := route[model.KeyTvgLogo], route[model.KeySubChannels]
+		var beforeBytes int
+		if exporting {
+			beforeBytes = channelSnapshotBytes(route)
+		}
 		if err := visit(route, depth+1); err != nil {
 			return err
 		}
-		if logo != route[model.KeyTvgLogo] || subs != route[model.KeySubChannels] {
+		if logo != route[model.KeyTvgLogo] || subs != route[model.KeySubChannels] ||
+			(exporting && beforeBytes != channelSnapshotBytes(route)) {
 			// Preserve untouched routes and the comma/whitespace preceding this object.
 			start += int64(strings.IndexByte(routes[start:], '{'))
 			updated.WriteString(routes[copied:start])
@@ -4939,7 +4935,7 @@ func validateBackupChannelProxy(key, raw string) error {
 	return nil
 }
 
-func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
+func readBackupRoute(dec *jsontext.Decoder, exporting bool) (model.Channel, error) {
 	if dec.PeekKind() != jsontext.KindBeginObject {
 		return nil, errors.New("备份备用线路必须是 JSON 对象")
 	}
@@ -4966,7 +4962,7 @@ func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
 		if key == model.KeySubChannels {
 			limit = maxBackupSubRoutesBytes
 		}
-		if len(value) > limit {
+		if len(value) > limit && !(exporting && model.IsBoundedVODMetadata(key)) {
 			return nil, errors.New("备份备用线路字段值过长")
 		}
 		route[key] = value

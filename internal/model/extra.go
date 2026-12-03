@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -151,17 +152,18 @@ type FusionCalibration struct {
 
 // ConfigDeepLink holds parsed aptv:// URL scheme parameters (APTV Ch. 4.10).
 type ConfigDeepLink struct {
-	Action    string // "add", "play", "xtream", "stalker", "remote", "blank"
-	Type      ConfigType
-	Title     string
-	URL       string
-	Username  string
-	Password  string
-	MAC       string
-	EPGURL    string
-	UserAgent string
-	Referer   string
-	Headers   string
+	Action           string // "add", "play", "xtream", "stalker", "remote", "blank"
+	Type             ConfigType
+	Title            string
+	URL              string
+	Username         string
+	Password         string
+	MAC              string
+	EPGURL           string
+	UserAgent        string
+	UserAgentLiteral bool
+	Referer          string
+	Headers          string
 
 	// Optional add-config prefill flags carried by the link (APTV Ch. 4.10).
 	Proxy           string // HTTP/SOCKS5 proxy URL for this config
@@ -259,6 +261,7 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	switch {
 	case action == "play" || typeParam == "play":
 		dl.Action = "play"
+		dl.UserAgentLiteral = parseDeepLinkBool(q.Get("ua_literal"))
 		if dl.URL == "" {
 			return nil, errors.New("深链缺少播放地址 url")
 		}
@@ -625,6 +628,9 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 	if strings.TrimSpace(ch[KeyStalkerCmd]) != "" ||
 		strings.TrimSpace(ch[KeyStalkerPortal]) != "" ||
 		strings.TrimSpace(ch[KeyStalkerEndpt]) != "" ||
+		strings.TrimSpace(ch[KeyStalkerMediaType]) != "" ||
+		strings.TrimSpace(ch[KeyStalkerMAC]) != "" ||
+		strings.TrimSpace(ch[KeyStalkerSeries]) != "" ||
 		shareTruthy(ch[KeyIsFusion]) {
 		return "", ErrDeepLinkUnsupportedChannel
 	}
@@ -649,6 +655,9 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 		return "", err
 	}
 	setShareHeaderFields(q, ua, referer, headers)
+	if ch[KeyHTTPUserAgentLiteral] == "1" {
+		q.Set("ua_literal", "1")
+	}
 	proxy := strings.TrimSpace(ch[KeyHTTPProxy])
 	if proxy == "" {
 		proxy = strings.TrimSpace(ch[KeySOCKS5Proxy])
@@ -661,8 +670,8 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 
 // shareEndpointURL validates and normalizes a URL that will travel inside a
 // share link. When allowStream is true any supported live-stream scheme is
-// accepted; otherwise the URL must be http(s). Userinfo is removed unless
-// includeSecrets is true.
+// accepted; otherwise the URL must be http(s). Embedded credentials are removed
+// unless includeSecrets is true.
 func shareEndpointURL(raw string, allowStream, includeSecrets bool) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -694,9 +703,114 @@ func shareEndpointURL(raw string, allowStream, includeSecrets bool) (string, err
 		return "", ErrDeepLinkLocalMedia
 	}
 	if !includeSecrets {
-		u.User = nil
+		redactShareURL(u)
 	}
 	return u.String(), nil
+}
+
+// ShareURLHasEmbeddedSecrets reports whether a URL contains credentials that
+// a share link omits by default.
+func ShareURLHasEmbeddedSecrets(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && u.Hostname() != "" && redactShareURL(u)
+}
+
+func redactShareURL(u *url.URL) bool {
+	changed := u.User != nil
+	u.User = nil
+	path := u.EscapedPath()
+	if masked := RedactXtreamStreamPath(path); masked != path {
+		u.Path, _ = url.PathUnescape(masked)
+		u.RawPath = masked
+		changed = true
+	}
+	if u.RawQuery == "" {
+		return changed
+	}
+
+	// Keep raw encoding and order for noncredential parameters.
+	params := strings.Split(u.RawQuery, "&")
+	kept := slices.DeleteFunc(params, shareQueryParamHasSecret)
+	if len(kept) != len(params) {
+		u.RawQuery = strings.Join(kept, "&")
+		u.ForceQuery = false
+		changed = true
+	}
+	return changed
+}
+
+func shareQueryParamHasSecret(param string) bool {
+	// Some providers treat a bare semicolon as a query delimiter.
+	for field := range strings.SplitSeq(param, ";") {
+		key, _, _ := strings.Cut(field, "=")
+		key, err := url.QueryUnescape(key)
+		if err != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "username", "user", "password", "pass", "token", "access_token", "key", "api_key", "auth":
+			return true
+		}
+	}
+	return false
+}
+
+// RedactXtreamStreamPath masks the username and password in an escaped
+// Xtream media path, keeping the path prefix, media ID and playback window.
+func RedactXtreamStreamPath(path string) string {
+	segments := strings.Split(path, "/")
+	end := len(segments)
+	for end > 0 && segments[end-1] == "" {
+		end--
+	}
+
+	// Locate markers by suffix length because panel paths and credentials
+	// can themselves contain segments named after the routes.
+	stream, shift := end-4, end-6
+	streamRoute := false
+	if stream >= 1 {
+		marker, _ := url.PathUnescape(segments[stream])
+		switch strings.ToLower(marker) {
+		case "live", "movie", "series":
+			streamRoute = true
+		}
+	}
+	if shift >= 1 {
+		marker, _ := url.PathUnescape(segments[shift])
+		if strings.EqualFold(marker, "timeshift") {
+			// When both markers are present, check the timeshift window before
+			// treating a panel prefix as a second credential-bearing route.
+			duration, durErr := strconv.ParseUint(segments[shift+3], 10, 64)
+			start, _ := url.PathUnescape(segments[shift+4])
+			_, timeErr := time.Parse("2006-01-02:15-04", start)
+			_, unixErr := strconv.ParseUint(start, 10, 64)
+			if !streamRoute || (durErr == nil && duration > 0 && (timeErr == nil || unixErr == nil)) {
+				segments[shift+1], segments[shift+2] = "REDACTED", "REDACTED"
+				if !streamRoute {
+					return strings.Join(segments, "/")
+				}
+			}
+		}
+	}
+	if streamRoute {
+		segments[stream+1], segments[stream+2] = "REDACTED", "REDACTED"
+		return strings.Join(segments, "/")
+	}
+	// Older provider URLs may carry additional path segments after the credentials.
+	changed := false
+	for i := 1; i+2 < end; i++ {
+		segment, _ := url.PathUnescape(segments[i])
+		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") ||
+			strings.EqualFold(segment, "movie") || strings.EqualFold(segment, "series") {
+			segments[i+1], segments[i+2] = "REDACTED", "REDACTED"
+			changed = true
+			i += 2
+		}
+	}
+	if changed {
+		return strings.Join(segments, "/")
+	}
+	return path
 }
 
 func shareProxyURL(raw string, includeSecrets bool) string {
@@ -714,7 +828,7 @@ func shareProxyURL(raw string, includeSecrets bool) string {
 		return ""
 	}
 	if !includeSecrets {
-		u.User = nil
+		redactShareURL(u)
 	}
 	return u.String()
 }
@@ -928,4 +1042,28 @@ func finalizeShareDeepLink(out string, want ConfigType) (string, error) {
 		return "", ErrDeepLinkShareInvalid
 	}
 	return out, nil
+}
+
+// LimitVODMetadata bounds descriptive provider text shared by ingestion and
+// backup export, cutting only at a UTF-8 rune boundary.
+func LimitVODMetadata(value string) string {
+	const maxBytes = 8 << 10
+	if len(value) <= maxBytes {
+		return value
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
+
+// IsBoundedVODMetadata reports the descriptive channel fields safe to truncate.
+func IsBoundedVODMetadata(key string) bool {
+	switch key {
+	case KeyVODPlot, KeyVODRating, KeyVODAdded:
+		return true
+	default:
+		return false
+	}
 }

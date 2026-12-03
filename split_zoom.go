@@ -87,6 +87,7 @@ func (a *app) pauseSplitBackgroundSlots(s *splitWindowState, idx int) {
 		if slot.nativeSurf != nil {
 			slot.nativeSurf.Pause()
 		}
+		slot.liveProgress = splitLiveProgress{}
 		slot.zoomPaused = true
 	}
 	a.syncDesktopDisplayAwake()
@@ -106,6 +107,7 @@ func (a *app) resumeSplitZoomPausedSlots(s *splitWindowState) {
 			continue
 		}
 		slot.zoomPaused = false
+		slot.liveProgress = splitLiveProgress{}
 		resumed = true
 		if slot.channel == nil || slot.powerPaused {
 			continue

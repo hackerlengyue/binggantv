@@ -2,7 +2,6 @@ package main
 
 import (
 	"maps"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -122,11 +121,11 @@ func (a *app) configShareSecretCapable(cfg *model.Config) bool {
 	}
 	switch cfg.Type {
 	case model.ConfigTypeRemote:
-		if shareURLHasUserinfo(cfg.RemoteURL) || shareURLHasUserinfo(cfg.EPGURL) {
+		if model.ShareURLHasEmbeddedSecrets(cfg.RemoteURL) || model.ShareURLHasEmbeddedSecrets(cfg.EPGURL) {
 			return true
 		}
 		for _, epg := range cfg.URLTvgs {
-			if shareURLHasUserinfo(epg) {
+			if model.ShareURLHasEmbeddedSecrets(epg) {
 				return true
 			}
 		}
@@ -136,11 +135,11 @@ func (a *app) configShareSecretCapable(cfg *model.Config) bool {
 			}
 		}
 	case model.ConfigTypeXtream:
-		if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" || shareURLHasUserinfo(cfg.RemoteURL) {
+		if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" || model.ShareURLHasEmbeddedSecrets(cfg.RemoteURL) {
 			return true
 		}
 	case model.ConfigTypeStalker:
-		if strings.TrimSpace(cfg.Password) != "" || shareURLHasUserinfo(cfg.RemoteURL) {
+		if strings.TrimSpace(cfg.Password) != "" || model.ShareURLHasEmbeddedSecrets(cfg.RemoteURL) {
 			return true
 		}
 	}
@@ -156,11 +155,11 @@ func (a *app) channelShareSecretCapable(ch model.Channel) bool {
 	if len(ch) == 0 {
 		return false
 	}
-	if shareURLHasUserinfo(ch.URL()) {
+	if model.ShareURLHasEmbeddedSecrets(ch.URL()) {
 		return true
 	}
 	for _, raw := range []string{ch[model.KeyHTTPProxy], ch[model.KeySOCKS5Proxy]} {
-		if shareURLHasUserinfo(raw) {
+		if model.ShareURLHasEmbeddedSecrets(raw) {
 			return true
 		}
 	}
@@ -176,15 +175,6 @@ func (a *app) channelShareSecretCapable(ch model.Channel) bool {
 		}
 	}
 	return false
-}
-
-func shareURLHasUserinfo(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return false
-	}
-	u, err := url.Parse(raw)
-	return err == nil && u.User != nil
 }
 
 // renderShareLinkModal shows the generated aptv:// link, a credential opt-in

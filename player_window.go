@@ -13005,9 +13005,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 					})
 
 					if rem, ok := a.playerSleepTimerRemaining(now); ok {
-						pillLabel, sleepTip := a.playerSleepTimerPillLabels(rem)
+						label, countdown, sleepTip := a.playerSleepTimerPillLabels(rem)
 						sleepPill := ui.ButtonBase(c.Key("pw-sleep-pill")).Height(24).Radius(12).Padding(0, 8).Gap(5).
-							AlignItems(ui.Center).Shrink(0).KeepFocus().Cursor(ui.CursorPointer).
+							Direction(localeDir).AlignItems(ui.Center).Shrink(0).KeepFocus().Cursor(ui.CursorPointer).
 							Background(aptvCinemaGlassFill).Border(1, aptvCinemaGlassBorder).
 							Label(sleepTip).Tooltip(sleepTip)
 						if sleepPill.Hovered() || sleepPill.Pressed() {
@@ -13020,7 +13020,11 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 						})
 						sleepPill.Children(func() {
 							ui.Icon(c, lucide.Moon()).FontSize(11.5).TextColor(ui.Hex("#FBBF24")).Shrink(0)
-							ui.Text(c, pillLabel).FontSize(11).FontWeight(600).Font("monospace").
+							if label != "" {
+								ui.Text(c, label).FontSize(11).FontWeight(600).
+									TextColor(ui.RGBA(255, 255, 255, 0.92)).SingleLine()
+							}
+							ui.Text(c, countdown).FontSize(11).FontWeight(600).Font("monospace").
 								TextColor(ui.RGBA(255, 255, 255, 0.92)).SingleLine()
 						})
 					}
@@ -13291,7 +13295,8 @@ func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
-		if c.ShortcutRepeated() || (scrollKey == "pw-epg-win-scroll" && a.playerExtra().isEPGSearchFocused(c)) {
+		if c.ShortcutRepeated() || (scrollKey == "pw-epg-win-scroll" &&
+			a.playerExtra().epgSearchQuery != "" && a.playerExtra().isEPGSearchFocused(c)) {
 			return
 		}
 		if closeWindow != nil {
@@ -15301,14 +15306,13 @@ func (a *app) playerSleepTimerCountdown(remaining time.Duration) string {
 	return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), formatPlayerSleepCountdown(remaining))
 }
 
-func (a *app) playerSleepTimerPillLabels(remaining time.Duration) (label, tooltip string) {
+func (a *app) playerSleepTimerPillLabels(remaining time.Duration) (label, countdown, tooltip string) {
 	tr := i18n.Translator(a.settings.language)
-	countdown := a.playerSleepTimerCountdown(remaining)
-	label = tr("定时") + " " + countdown
-	if a.player.miniMode {
-		label = countdown
+	countdown = a.playerSleepTimerCountdown(remaining)
+	if !a.player.miniMode {
+		label = tr("定时")
 	}
-	return label, tr("定时关闭") + " · " + countdown
+	return label, countdown, tr("定时关闭") + " · " + countdown
 }
 
 func (a *app) playerSleepTimerActive() bool {
@@ -15441,6 +15445,9 @@ func (a *app) checkPlayerSleepTimer(now time.Time) bool {
 		return false
 	}
 	a.clearPlayerSleepTimer()
+	if a.player.dlnaStatus.State == dlna.CastPreparing || a.player.dlnaStatus.State == dlna.CastCasting {
+		a.stopDLNACastAsync()
+	}
 	a.saveActivePlaybackProgress()
 	a.player.playing = false
 	if a.isCurrentDLNAReceivedMedia() {
@@ -15491,7 +15498,7 @@ func (a *app) buildPlayerSleepTimerMenuItems(m *ui.Menu, now time.Time) {
 		a.notePlayerInteraction()
 		if a.setPlayerSleepTimerAtProgramEnd(now) {
 			if rem, ok := a.playerSleepTimerRemaining(now); ok {
-				ex.gestureOSD.ShowSleepTimer(now, fmt.Sprintf(tr("定时关闭 %s"), formatPlayerSleepCountdown(rem)))
+				ex.gestureOSD.ShowSleepTimer(now, fmt.Sprintf(tr("定时关闭 %s"), a.playerSleepTimerCountdown(rem)))
 			}
 		}
 	}

@@ -27,9 +27,8 @@ import (
 // A preset stores channel references only — never a raw URL, credentials, headers, cookies or
 // proxy secrets — and resolves the live channel on load.
 const (
-	splitPresetsSettingKey = "split_presets_v1"
-	maxSplitPresets        = 24
-	maxSplitPresetNameLen  = 64
+	maxSplitPresets       = 24
+	maxSplitPresetNameLen = 64
 )
 
 var errSplitPresetLimitReached = errors.New("split preset limit reached")
@@ -116,7 +115,7 @@ func (a *app) loadSplitPresetsFromStore() []splitPreset {
 	if a.store == nil {
 		return nil
 	}
-	raw, ok, err := a.store.GetSetting(splitPresetsSettingKey)
+	raw, ok, err := a.store.GetSetting(store.SplitPresetsSettingKey)
 	if err != nil || !ok || strings.TrimSpace(raw) == "" {
 		return nil
 	}
@@ -180,7 +179,7 @@ func (a *app) persistSplitPresets(s *splitWindowState) error {
 	if a.storeRestorePending.Load() || a.storeEpoch.Load() != s.presetsEpoch {
 		return errors.New("正在导入...")
 	}
-	return a.store.SetSetting(splitPresetsSettingKey, string(data))
+	return a.store.SaveDeviceLocalSetting(store.SplitPresetsSettingKey, string(data))
 }
 
 // splitPresetLocalTarget reports whether a slot target is a local file or bare path. Presets only
@@ -219,7 +218,7 @@ func (a *app) splitPresetRefForSlot(slot *splitSlot, idx int) (splitPresetSlotRe
 	if slot == nil || slot.channel == nil || slot.trustedLocalFile {
 		return splitPresetSlotRef{}, false
 	}
-	ch := slot.routeChannel()
+	ch := *slot.channel
 	if splitPresetLocalTarget(splitSlotRawURL(slot)) {
 		return splitPresetSlotRef{}, false
 	}
@@ -227,26 +226,21 @@ func (a *app) splitPresetRefForSlot(slot *splitSlot, idx int) (splitPresetSlotRe
 		Slot:        idx,
 		EntryID:     ch.EntryID(),
 		ChannelKey:  ch.Key(),
-		DisplayName: slot.title,
+		DisplayName: ch.Name(),
 		Route:       slot.activeRoute,
 	}
-	if ref.DisplayName == "" {
-		ref.DisplayName = ch.Name()
-	}
 	if slot.configID != "" {
-		cfg := a.findConfigByID(slot.configID)
-		if cfg == nil || cfg.Archive {
-			return splitPresetSlotRef{}, false
+		ref.ConfigID = slot.configID
+		if _, _, ok := a.resolveSplitPresetSlot(ref); ok {
+			return ref, true
 		}
-		ref.ConfigID = cfg.ID
-		return ref, true
 	}
 	fav := a.splitFavoriteForChannel(ch)
 	if fav == nil {
 		return splitPresetSlotRef{}, false
 	}
 	ref.ConfigID = ""
-	if ref.EntryID == "" {
+	if ref.EntryID == "" || ref.EntryID != fav.Channel.EntryID() {
 		ref.EntryID = fav.Key
 	}
 	return ref, true

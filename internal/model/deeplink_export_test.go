@@ -351,3 +351,52 @@ func TestIsSensitiveShareHeaderAndEPGUserinfo(t *testing.T) {
 		t.Fatalf("EPG userinfo not kept with includeSecrets: %q", got)
 	}
 }
+
+func TestShareLinksRedactEmbeddedURLSecrets(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"live", "/live/panel/live/%61lice/p%2Fword/42.ts", "/live/panel/live/REDACTED/REDACTED/42.ts"},
+		{"movie", "/panel/%6dovie/alice/p%2Fword/42.mp4", "/panel/%6dovie/REDACTED/REDACTED/42.mp4"},
+		{"series", "/panel/series/alice/p%2Fword/42.mkv", "/panel/series/REDACTED/REDACTED/42.mkv"},
+		{"timeshift", "/panel/timeshift/alice/p%2Fword/120/2026-12-04:04-00/42.ts", "/panel/timeshift/REDACTED/REDACTED/120/2026-12-04:04-00/42.ts"},
+		{"legacy suffix", "/series/alice/p%2Fword/extra/path/42.mkv", "/series/REDACTED/REDACTED/extra/path/42.mkv"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const params = "?keep=a%20b&Username=alice&PASS=abc&%74oken=fixture-token&auth=abc&key=abc&password=abc"
+			endpoint := "https://example.test" + tc.input + params
+			if !ShareURLHasEmbeddedSecrets(endpoint) {
+				t.Fatal("embedded credentials were not recognized")
+			}
+			for _, include := range []bool{false, true} {
+				raw, err := FormatChannelPlayDeepLink(Channel{KeyURL: endpoint, KeyHTTPUserAgent: "Fixture [A-Z]", KeyHTTPUserAgentLiteral: "1"}, include)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := "https://example.test" + tc.want + "?keep=a%20b"
+				if include {
+					want = endpoint
+				}
+				dl := mustParseShare(t, raw)
+				if dl.URL != want || !dl.UserAgentLiteral || dl.UserAgent != "Fixture [A-Z]" {
+					t.Fatalf("include=%v got %+v, want URL %q and literal UA", include, dl, want)
+				}
+			}
+		})
+	}
+	const remote = "https://example.test/list.m3u?token=fixture-token&profile=public"
+	raw, err := FormatConfigDeepLink(&Config{Type: ConfigTypeRemote, RemoteURL: remote}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mustParseShare(t, raw).URL; got != "https://example.test/list.m3u?profile=public" || ShareURLHasEmbeddedSecrets(got) {
+		t.Fatalf("remote share URL = %q", got)
+	}
+}
+
+func TestSharePlayLinkRejectsStalkerMediaSnapshots(t *testing.T) {
+	for _, key := range []string{KeyStalkerMediaType, KeyStalkerMAC, KeyStalkerSeries} {
+		ch := Channel{KeyURL: "https://example.test/live.m3u8", key: "fixture"}
+		if _, err := FormatChannelPlayDeepLink(ch, true); !errors.Is(err, ErrDeepLinkUnsupportedChannel) {
+			t.Errorf("%s: got %v, want unsupported channel", key, err)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package i18n
 // APTV Tier-1 channel/category organization, recently played item removal, and favorites grouping strings.
 func init() {
 	mergeInto(dictEn, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "This favorite was changed or restored elsewhere. Reopen it to edit",
 		"置顶":        "Pin to Top",
 		"置顶分类":      "Pin Category to Top",
 		"保存分类排序失败：": "Failed to save category order: ",
@@ -25,6 +26,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "Group name is too long (max %d bytes)",
 	})
 	mergeInto(dictZhHant, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "收藏已被其他操作修改或還原，請重新開啟編輯",
 		"置顶":        "置頂",
 		"置顶分类":      "置頂分類",
 		"保存分类排序失败：": "儲存分類排序失敗：",
@@ -47,6 +49,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "分組名稱過長（最大 %d 位元組）",
 	})
 	mergeInto(dictJa, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "お気に入りが別の操作で変更または復元されました。編集画面を開き直してください",
 		"置顶":        "先頭に固定",
 		"置顶分类":      "カテゴリを先頭に固定",
 		"保存分类排序失败：": "カテゴリの並び順の保存に失敗しました：",
@@ -69,6 +72,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "グループ名が長すぎます（最大 %d バイト）",
 	})
 	mergeInto(dictDe, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "Dieser Favorit wurde anderweitig geändert oder wiederhergestellt. Zum Bearbeiten erneut öffnen",
 		"置顶":        "Nach oben anheften",
 		"置顶分类":      "Kategorie nach oben anheften",
 		"保存分类排序失败：": "Reihenfolge der Kategorien konnte nicht gespeichert werden: ",
@@ -91,6 +95,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "Gruppenname ist zu lang (max. %d Bytes)",
 	})
 	mergeInto(dictEs, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "Otra operación cambió o restauró este favorito. Vuelve a abrirlo para editarlo",
 		"置顶":        "Fijar al principio",
 		"置顶分类":      "Fijar categoría al principio",
 		"保存分类排序失败：": "Error al guardar el orden de categorías: ",
@@ -113,6 +118,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "El nombre del grupo es demasiado largo (máximo %d bytes)",
 	})
 	mergeInto(dictPt, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "Este favorito foi alterado ou restaurado por outra operação. Reabra-o para editar",
 		"置顶":        "Fixar no topo",
 		"置顶分类":      "Fixar categoria no topo",
 		"保存分类排序失败：": "Falha ao salvar a ordem das categorias: ",
@@ -135,6 +141,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "O nome do grupo é muito longo (máx. %d bytes)",
 	})
 	mergeInto(dictRu, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "Избранное изменено или восстановлено другой операцией. Откройте его заново для редактирования",
 		"置顶":        "Закрепить сверху",
 		"置顶分类":      "Закрепить категорию сверху",
 		"保存分类排序失败：": "Не удалось сохранить порядок категорий: ",
@@ -157,6 +164,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "Название группы слишком длинное (макс. %d байт)",
 	})
 	mergeInto(dictAr, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "عُدّل هذا العنصر المفضّل أو استُعيد بعملية أخرى. أعد فتحه لتحريره",
 		"置顶":        "تثبيت في الأعلى",
 		"置顶分类":      "تثبيت الفئة في الأعلى",
 		"保存分类排序失败：": "فشل حفظ ترتيب الفئات: ",
@@ -176,9 +184,10 @@ func init() {
 		"已有分组":             "المجموعات الحالية",
 		"更新收藏分组失败：":        "فشل تحديث مجموعة المفضلة: ",
 		"已更新收藏分组":          "تم تحديث مجموعة المفضلة",
-		"分组名称过长（最大 %d 字节）": "اسم المجموعة طويل جدًا (الحد الأقصى %d بايت)",
+		"分组名称过长（最大 %d 字节）": "اسم المجموعة طويل جدًا (الحد الأقصى \u2066%d\u2069 بايت)",
 	})
 	mergeInto(dictTh, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "รายการโปรดนี้ถูกแก้ไขหรือกู้คืนโดยการทำงานอื่น เปิดใหม่เพื่อแก้ไข",
 		"置顶":        "ปักหมุดไว้บนสุด",
 		"置顶分类":      "ปักหมุดหมวดหมู่ไว้บนสุด",
 		"保存分类排序失败：": "บันทึกลำดับหมวดหมู่ไม่สำเร็จ: ",
@@ -201,6 +210,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "ชื่อกลุ่มยาวเกินไป (สูงสุด %d ไบต์)",
 	})
 	mergeInto(dictTr, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "Bu favori başka bir işlemle değiştirildi veya geri yüklendi. Düzenlemek için yeniden açın",
 		"置顶":        "En Üste Sabitle",
 		"置顶分类":      "Kategoriyi En Üste Sabitle",
 		"保存分类排序失败：": "Kategori sırası kaydedilemedi: ",
@@ -223,6 +233,7 @@ func init() {
 		"分组名称过长（最大 %d 字节）": "Grup adı çok uzun (en fazla %d bayt)",
 	})
 	mergeInto(dictVi, map[string]string{
+		"收藏已被其他操作修改或恢复，请重新打开编辑": "Mục yêu thích này đã được sửa hoặc khôi phục bởi thao tác khác. Hãy mở lại để chỉnh sửa",
 		"置顶":        "Ghim lên đầu",
 		"置顶分类":      "Ghim danh mục lên đầu",
 		"保存分类排序失败：": "Không thể lưu thứ tự danh mục: ",

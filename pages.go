@@ -3612,18 +3612,18 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 				if idx > 0 && channelMoveTarget(cfg, chIdx, -1) >= 0 {
 					if sub.Item(a.locText("置顶")).Chosen() {
 						if err := a.pinChannelToTopInConfig(cfg.ID, entryID); err != nil {
-							a.setNotice(a.locText(channelOrderErrorPrefix)+err.Error(), true)
+							a.setNotice(a.locText(channelOrderErrorPrefix)+channelStoreErrorText(a.settings.language, err), true)
 						}
 					}
 				}
 				if sub.Item(a.locText("上移")).Disabled(channelMoveTarget(cfg, chIdx, -1) < 0).Chosen() {
 					if err := a.moveChannelOrderInConfig(cfg.ID, entryID, -1); err != nil {
-						a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)
+						a.setNotice(a.locText("调整频道顺序失败：")+channelStoreErrorText(a.settings.language, err), true)
 					}
 				}
 				if sub.Item(a.locText("下移")).Disabled(channelMoveTarget(cfg, chIdx, 1) < 0).Chosen() {
 					if err := a.moveChannelOrderInConfig(cfg.ID, entryID, 1); err != nil {
-						a.setNotice(a.locText("调整频道顺序失败：")+err.Error(), true)
+						a.setNotice(a.locText("调整频道顺序失败：")+channelStoreErrorText(a.settings.language, err), true)
 					}
 				}
 			})
@@ -3634,7 +3634,7 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 		if m.Item(a.locText("删除")).Chosen() {
 			a.channelMenuOpenKey = ""
 			if err := a.deleteChannelFromConfig(cfgID, ch.EntryID()); err != nil {
-				a.setNotice(a.locText("删除频道失败：")+err.Error(), true)
+				a.setNotice(a.locText("删除频道失败：")+channelStoreErrorText(a.settings.language, err), true)
 			}
 		}
 	}

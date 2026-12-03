@@ -450,6 +450,8 @@ func TestUpdaterRetryAfterErrorAndStartupThrottle(t *testing.T) {
 	jobs := make(chan func(), 4)
 	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
 
+	rev := a.store.SettingsVersion()
+
 	// First check returns ErrNoStableRelease (localized in English) and clears cooldown.
 	a.startUpdateCheck()
 	waitForUpdateCheck(t, a, jobs)
@@ -468,6 +470,9 @@ func TestUpdaterRetryAfterErrorAndStartupThrottle(t *testing.T) {
 		t.Fatalf("retry result unexpected: err=%q res=%+v", a.updateCheckErr, a.updateCheckResult)
 	}
 
+	if got := a.store.SettingsVersion(); got != rev {
+		t.Fatalf("update checks advanced the UI settings revision: %d -> %d", rev, got)
+	}
 	// last_update_check_v1 must have been persisted and NOT exported in user backups.
 	tsRaw, ok, err := a.store.GetSetting(lastUpdateCheckSettingKey)
 	if err != nil || !ok || strings.TrimSpace(tsRaw) == "" {
@@ -490,4 +495,84 @@ func TestUpdaterRetryAfterErrorAndStartupThrottle(t *testing.T) {
 		t.Fatal("startup check did not run after 24h elapsed")
 	}
 	waitForUpdateCheck(t, a, jobs)
+}
+
+func TestShareDeepLinkXtreamRoutesRequireOptIn(t *testing.T) {
+	a := newTestAppWithStore(t)
+	for _, route := range []string{"live", "movie", "series"} {
+		t.Run(route, func(t *testing.T) {
+			endpoint := "https://example.test/panel/" + route + "/viewer/path-secret/42.ts?token=query-secret"
+			ch := model.Channel{model.KeyName: route, model.KeyURL: endpoint,
+				model.KeyHTTPUserAgent: "fixture [A-Z]", model.KeyHTTPUserAgentLiteral: "1"}
+			a.openShareChannelDeepLink(ch)
+			if !a.shareLinkOpen || !a.shareLinkSecretCapable || a.shareIncludeSecrets {
+				t.Fatal("share modal did not expose an unchecked credential opt-in")
+			}
+			dl, err := model.ParseDeepLink(a.shareLinkURL)
+			if err != nil || strings.Contains(dl.URL, "secret") || !dl.UserAgentLiteral {
+				t.Fatalf("default link = %+v, %v", dl, err)
+			}
+			a.shareIncludeSecrets = true
+			a.regenerateShareLink()
+			dl, err = model.ParseDeepLink(a.shareLinkURL)
+			if err != nil || dl.URL != endpoint {
+				t.Fatalf("opt-in link = %+v, %v", dl, err)
+			}
+			a.disableVideoOpen = true
+			a.handleDeepLink(a.shareLinkURL)
+			if a.shareLinkOpen || a.shareIncludeSecrets || a.shareLinkURL != "" {
+				t.Fatal("incoming playback link kept the opted-in share modal open")
+			}
+			if a.player.channel[model.KeyHTTPUserAgentLiteral] != "1" {
+				t.Fatal("playback deep link lost literal UA")
+			}
+		})
+	}
+	cfg := &model.Config{Type: model.ConfigTypeRemote, RemoteURL: "https://example.test/list?token=fixture-token"}
+	if !a.configShareSecretCapable(cfg) {
+		t.Fatal("remote query credential did not enable the opt-in")
+	}
+}
+
+func TestConfigSwitchAndSelectedRestoreResetOnlyAffectedFilters(t *testing.T) {
+	a := newTestAppWithStore(t)
+	cfg := &model.Config{ID: "filters", Title: "Live", Type: model.ConfigTypeBlank, Selected: true}
+	if err := a.store.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.ToggleFavorite(model.Channel{
+		model.KeyName: "News", model.KeyGroupTitle: "News", model.KeyURL: "https://example.test/news.m3u8",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.SelectConfig(cfg.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.reloadFromStore()
+	ex := a.pagesExtra()
+	seed := func() {
+		ex.homeSortMode, ex.homeFilterMask = homeSortName, homeFilterReachable
+		a.favGroupFilter = "News"
+	}
+	a.setActiveConfigID("prior")
+	seed()
+	a.adoptActiveConfig(cfg.ID)
+	if ex.hasHomeSortOrFilter() || a.favGroupFilter != "News" {
+		t.Fatal("config switch did not reset just Home sort and filters")
+	}
+	path := filepath.Join(t.TempDir(), "filters.json")
+	if err := a.exportBackupToPath(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, sel := range []store.BackupSelection{{Settings: true}, {Configs: true}, {Favorites: true}, {Configs: true, Favorites: true}} {
+		seed()
+		if err := a.importBackupFromPathWithSelection(path, store.BackupRestoreReplace, sel); err != nil {
+			t.Fatal(err)
+		}
+		if a.activeConfigID != cfg.ID || ex.hasHomeSortOrFilter() == sel.Configs ||
+			(a.favGroupFilter == "") != sel.Favorites {
+			t.Fatalf("selection %+v restored config %q, home filter %t, favorite group %q",
+				sel, a.activeConfigID, ex.hasHomeSortOrFilter(), a.favGroupFilter)
+		}
+	}
 }

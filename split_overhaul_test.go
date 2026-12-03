@@ -13,6 +13,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
+	"binggantv/internal/store"
 )
 
 func TestSplitLayoutModeCatalog(t *testing.T) {
@@ -202,6 +203,8 @@ func TestSplitZoomPausesBackgroundAndRestores(t *testing.T) {
 	s.slots[0] = splitSlot{channel: &ch0, startID: 1, nativeSurf: f0, nativeSnap: player.BackendSnapshot{State: "playing"}}
 	s.slots[1] = splitSlot{channel: &ch1, startID: 2, nativeSurf: f1, nativeSnap: player.BackendSnapshot{State: "playing"}}
 	s.activeSlot = 1
+	stale := splitLiveProgress{positionSec: 1, lastProgressAt: time.Now().Add(-time.Minute)}
+	s.slots[1].liveProgress = stale
 
 	if !a.enterSplitZoom(s, 0) {
 		t.Fatal("enterSplitZoom refused a populated visible tile")
@@ -216,6 +219,10 @@ func TestSplitZoomPausesBackgroundAndRestores(t *testing.T) {
 		t.Fatal("background sibling surface was not paused")
 	}
 
+	if s.slots[1].liveProgress != (splitLiveProgress{}) {
+		t.Fatal("pause retained stale live progress")
+	}
+
 	// A zoom-paused tile must never look stalled to the runtime health poll.
 	oldStart := s.slots[1].startID
 	s.slots[1].nativeSnap = player.BackendSnapshot{State: "playing", PositionSec: 0}
@@ -224,11 +231,15 @@ func TestSplitZoomPausesBackgroundAndRestores(t *testing.T) {
 		t.Fatal("health poll acted on a deliberately zoom-paused tile")
 	}
 
+	s.slots[1].liveProgress = stale
 	if !a.exitSplitZoom(s) {
 		t.Fatal("exitSplitZoom reported no active zoom")
 	}
 	if s.zoomedSlot != -1 || s.slots[1].zoomPaused {
 		t.Fatalf("after exit zoom = %d sibling zoomPaused = %t", s.zoomedSlot, s.slots[1].zoomPaused)
+	}
+	if s.slots[1].liveProgress != (splitLiveProgress{}) {
+		t.Fatal("resume retained stale live progress")
 	}
 	if !f1.playing {
 		t.Fatal("background sibling did not resume")
@@ -360,9 +371,13 @@ func TestSplitPresetSaveStoresOnlyReferences(t *testing.T) {
 	s.slots[3] = splitPresetTestSlot(local, "", "本地频道", true)
 	s.activeSlot = 1
 
+	rev := a.store.SettingsVersion()
 	preset, skipped, err := a.saveSplitPresetCurrent(s, "  我的预设  ")
 	if err != nil {
 		t.Fatalf("saveSplitPresetCurrent: %v", err)
+	}
+	if got := a.store.SettingsVersion(); got != rev {
+		t.Fatalf("split presets advanced the UI settings revision: %d -> %d", rev, got)
 	}
 	if preset.Name != "我的预设" || preset.LayoutMode != splitLayoutGrid || preset.ActiveSlot != 1 {
 		t.Fatalf("saved preset = %+v", preset)
@@ -376,7 +391,7 @@ func TestSplitPresetSaveStoresOnlyReferences(t *testing.T) {
 	if preset.Slots[1].ConfigID != "" || preset.Slots[1].ChannelKey != favCh.Key() {
 		t.Fatalf("favorite ref = %+v", preset.Slots[1])
 	}
-	raw, ok, err := a.store.GetSetting(splitPresetsSettingKey)
+	raw, ok, err := a.store.GetSetting(store.SplitPresetsSettingKey)
 	if err != nil || !ok {
 		t.Fatalf("preset setting missing: ok=%t err=%v", ok, err)
 	}
@@ -504,7 +519,7 @@ func TestSplitPresetsReloadOnStoreEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.store.SetSetting(splitPresetsSettingKey, string(data)); err != nil {
+	if err := a.store.SetSetting(store.SplitPresetsSettingKey, string(data)); err != nil {
 		t.Fatal(err)
 	}
 	a.storeEpoch.Add(1)
@@ -767,7 +782,7 @@ func TestSplitPresetPersistenceRefusesStaleEpoch(t *testing.T) {
 	if err := a.persistSplitPresets(s); err == nil {
 		t.Fatal("persist accepted a cache from before a store epoch change")
 	}
-	if _, ok, err := a.store.GetSetting(splitPresetsSettingKey); ok || err != nil {
+	if _, ok, err := a.store.GetSetting(store.SplitPresetsSettingKey); ok || err != nil {
 		t.Fatalf("store read = present:%t err:%v after stale write", ok, err)
 	}
 }
@@ -930,5 +945,85 @@ func TestSplitZoomShortcutsIgnoreInvalidActiveSlot(t *testing.T) {
 		if s.zoomedSlot != -1 {
 			t.Fatalf("invalid active slot %d triggered zoom", active)
 		}
+	}
+}
+
+func TestSplitDenseGridPlaybackAndFallbackAvoidEnhancementRelay(t *testing.T) {
+	for _, mode := range []string{splitLayoutGrid, splitLayout3x2, splitLayout3x3} {
+		t.Run(mode, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			a.settings.defaultPlayer = "系统播放器"
+			a.player.frameInterp = true
+			a.player.qualityEnhance = true
+			s := a.splitState()
+			s.layoutMode = mode
+			fake := newFakeNativePlayerSurface("test-native")
+			installSplitNativeConstructor(t, func() (nativePlayerSurface, error) { return fake, nil })
+			ch := model.Channel{model.KeyName: "Live", model.KeyURL: "https://example.test/live.m3u8"}
+			s.slots[0] = splitPresetTestSlot(ch, "", "Live", false)
+			dense := mode != splitLayoutGrid
+			if repeats := a.splitSlotSystemWouldRepeatFFmpeg(&s.slots[0]); repeats == dense {
+				t.Fatalf("System fallback repeats FFmpeg = %v for %s", repeats, mode)
+			}
+			if !dense {
+				return
+			}
+			if failure := a.prepareSplitSlotPlayback(s, 0); failure != "" {
+				t.Fatal(failure)
+			}
+			if s.slots[0].nativeSurf != fake {
+				t.Fatal("dense tile did not use the native player")
+			}
+			req := splitNativeFakeOpen(fake)
+			if !req.LowMemoryProfile || req.QualityEnhance || req.FrameInterp {
+				t.Fatalf("dense tile opened with %+v", req)
+			}
+		})
+	}
+}
+
+func TestSplitShrinkStopsRemovedDLNAReplayGuard(t *testing.T) {
+	a := splitNativeTestApp(t)
+	s := a.splitState()
+	s.layoutMode = splitLayout3x3
+	stops := 0
+	guard := &dlnaGuardProxy{stopFn: func() { stops++ }}
+	s.slots[6].dlnaReplayGuard = guard
+	a.setSplitLayoutMode(splitLayout3x2)
+	if guard.live() || stops != 1 || s.slots[6].dlnaReplayGuard != nil {
+		t.Fatalf("shrink left replay guard live=%t after %d stops", guard.live(), stops)
+	}
+}
+
+func TestSplitPresetReferencesBaseChannelAndFavoritedMedia(t *testing.T) {
+	a, cfg, base, favorite := splitPresetTestApp(t)
+	route := model.Channel{model.KeyName: "Alternate", model.KeyURL: "https://example.test/alternate"}
+	route.EnsureEntryID("alternate")
+	slot := splitPresetTestSlot(base, cfg.ID, route.Name(), false)
+	slot.routes = append(slot.routes, route)
+	slot.activeRoute = 1
+	slot.streamURL = route.URL()
+	ref, ok := a.splitPresetRefForSlot(&slot, 0)
+	if !ok || ref.ConfigID != cfg.ID || ref.EntryID != base.EntryID() || ref.ChannelKey != base.Key() ||
+		ref.DisplayName != base.Name() || ref.Route != 1 {
+		t.Fatalf("alternate-route ref = %+v, ok=%t", ref, ok)
+	}
+	for _, media := range []string{"vod", "series"} {
+		t.Run(media, func(t *testing.T) {
+			ch := favorite.Clone()
+			ch[model.KeyMediaMode] = "vod"
+			ch[model.KeyStalkerMediaType] = media
+			slot := splitPresetTestSlot(ch, cfg.ID, ch.Name(), false)
+			a.favorites = []model.Favorite{{Key: favorite.Key(), Channel: ch}}
+			ref, ok := a.splitPresetRefForSlot(&slot, 0)
+			got, configID, resolved := a.resolveSplitPresetSlot(ref)
+			if !ok || ref.ConfigID != "" || !resolved || configID != "" || got.Name() != ch.Name() {
+				t.Fatalf("favorite media ref = %+v, ok=%t, resolved=%t", ref, ok, resolved)
+			}
+			a.favorites = nil
+			if _, ok := a.splitPresetRefForSlot(&slot, 0); ok {
+				t.Fatal("unfavorited media became a preset reference")
+			}
+		})
 	}
 }

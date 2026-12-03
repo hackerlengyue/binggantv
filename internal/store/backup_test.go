@@ -2069,3 +2069,66 @@ func TestExportScrubsLegacyWebDAVFieldsFromLocalUIState(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupExportsLegacyOversizedVODMetadata(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	long := "x" + strings.Repeat("界", 24<<10)
+	want := long[:(8<<10)-1]
+	route := model.Channel{model.KeyURL: "https://example.test/alternate.mp4", model.KeyVODPlot: long}
+	routes, err := json.Marshal([]model.Channel{route})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := model.Channel{model.KeyName: "Legacy movie", model.KeyURL: "https://example.test/movie.mp4",
+		model.KeyMediaMode: "vod", model.KeyVODPlot: long, model.KeyVODRating: long,
+		model.KeyVODAdded: long, model.KeySubChannels: string(routes)}
+	if _, err := src.ToggleFavorite(ch); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.RecordRecentlyPlayed("", ch, 10); err != nil {
+		t.Fatal(err)
+	}
+	check := func(st *Store, expected string) {
+		t.Helper()
+		favs, err := st.ListFavorites()
+		if err != nil || len(favs) != 1 {
+			t.Fatalf("favorites: %d, %v", len(favs), err)
+		}
+		recents, err := st.ListRecentlyPlayed(10)
+		if err != nil || len(recents) != 1 {
+			t.Fatalf("recents: %d, %v", len(recents), err)
+		}
+		for _, ch := range []model.Channel{favs[0].Channel, recents[0].Channel} {
+			for _, key := range []string{model.KeyVODPlot, model.KeyVODRating, model.KeyVODAdded} {
+				if got := ch[key]; got != expected {
+					t.Errorf("%s: got %d bytes, want %d", key, len(got), len(expected))
+				}
+			}
+			var routes []model.Channel
+			if err := json.Unmarshal([]byte(ch[model.KeySubChannels]), &routes); err != nil || len(routes) != 1 ||
+				routes[0][model.KeyVODPlot] != expected {
+				t.Errorf("alternate route was not preserved with expected metadata: %v", err)
+			}
+		}
+	}
+	for _, sel := range []BackupSelection{AllBackupSections(), {Favorites: true, RecentlyPlayed: true}} {
+		raw, err := src.ExportBackupSelected(sel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+			t.Fatal(err)
+		}
+		check(dst, want)
+	}
+	check(src, long)
+}

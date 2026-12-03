@@ -36,19 +36,19 @@ func TestStalkerFetchVODAndCreateLink(t *testing.T) {
 			}
 			switch q.Get("p") {
 			case "1":
-				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[
+				_, _ = w.Write([]byte(strings.ReplaceAll(`{"js":{"total_items":2,"max_page_items":1,"data":[
 					{
 						"id":"10",
 						"name":"Interstellar",
 						"cmd":"/media/file_10.mpg",
 						"category_id":"1",
 						"screenshot_uri":"/posters/interstellar.jpg",
-						"description":"Space odyssey",
+						"description":"LONG-METADATA",
 						"year":"2014",
-						"rating_imdb":"8.7",
+						"rating_imdb":"LONG-METADATA","added":"LONG-METADATA",
 						"time":"169"
 					}
-				]}}`))
+				]}}`, "LONG-METADATA", longVODMetadataFixture())))
 			case "2":
 				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[
 					{
@@ -100,13 +100,14 @@ func TestStalkerFetchVODAndCreateLink(t *testing.T) {
 	}
 
 	m0 := res.Items[0]
+	assertLimitedVODMetadata(t, m0, model.KeyVODPlot, model.KeyVODRating, model.KeyVODAdded)
 	if !m0.IsMediaVOD() || m0[model.KeyStalkerMediaType] != "vod" || m0[model.KeyStalkerCmd] != "/media/file_10.mpg" {
 		t.Fatalf("unexpected m0 Stalker VOD fields: %+v", m0)
 	}
 	if m0[model.KeyStalkerPortal] != cfg.RemoteURL || m0[model.KeyStalkerMAC] != "00:1A:79:11:22:33" {
 		t.Fatalf("missing portal/MAC on m0: %+v", m0)
 	}
-	if m0.TvgLogo() != srv.URL+"/posters/interstellar.jpg" || m0[model.KeyVODRating] != "8.7" || m0[model.KeyVODYear] != "2014" {
+	if m0.TvgLogo() != srv.URL+"/posters/interstellar.jpg" || m0[model.KeyVODYear] != "2014" {
 		t.Fatalf("unexpected m0 artwork/meta: logo=%q rating=%q year=%q", m0.TvgLogo(), m0[model.KeyVODRating], m0[model.KeyVODYear])
 	}
 	if m0.MediaDuration() != 169*time.Minute {
@@ -186,10 +187,10 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 					{"id":"s1","name":"Season 1","is_season":true,"season_number":1}
 				]}}`))
 			case movieID == "88" && seasonID == "s1":
-				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":[
+				_, _ = w.Write([]byte(strings.ReplaceAll(`{"js":{"total_items":2,"max_page_items":14,"data":[
 					{"id":"ep2","name":"Episode Two","cmd":"/media/n_ep2.mpg","series_number":2},
-					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","series_number":1}
-				]}}`))
+					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","description":"LONG-METADATA","series_number":1}
+				]}}`, "LONG-METADATA", longVODMetadataFixture())))
 			default:
 				_, _ = w.Write([]byte(`{"js":{"total_items":0,"data":[]}}`))
 			}
@@ -261,6 +262,8 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 	if len(infoA2.Seasons) != 1 || len(infoA2.Seasons[0].Episodes) != 2 || infoA2.Seasons[0].Episodes[0].EpisodeNum != 1 {
 		t.Fatalf("unexpected Pattern A2 series info: %+v", infoA2)
 	}
+
+	assertLimitedVODMetadata(t, infoA2.Seasons[0].Episodes[0].Channel, model.KeyVODPlot)
 
 	// Test CreateLinkForMedia with type=series & series=<ep>, plus type=vod fallback.
 	sc, _ := NewStalkerClientForConfig(srv.Client(), cfg)

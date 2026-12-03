@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 	"binggantv/internal/source"
@@ -453,7 +455,7 @@ func TestVODSeriesStaleGenerationAndConfigSwitchCancellation(t *testing.T) {
 	if a.vodSeries().activeTab != homeModeLive {
 		t.Fatalf("expected mode reset to Live after config switch, got %d", a.vodSeries().activeTab)
 	}
-	if entry := a.vodCacheEntryFor(cfg1); entry.loading || entry.err != "" {
+	if entry := a.vodCacheEntryFor(cfg1); entry.loading || entry.err != nil {
 		t.Fatalf("stale canceled VOD fetch must be discarded, got loading=%v err=%q", entry.loading, entry.err)
 	}
 }
@@ -557,6 +559,30 @@ func TestVODSeriesToolbarFilterIntegration(t *testing.T) {
 	if !strings.Contains(vodStats.opts[1].label, "Action") {
 		t.Fatalf("expected Action in VOD toolbar filter opts: %+v", vodStats.opts)
 	}
+	series := a.seriesCacheEntryFor(cfg)
+	series.loaded = true
+	tt := ui.NewTester(func(c *ui.Context) { a.contentPane(c, ui.TitleBar{}, 42, false) }, 1000, 680)
+	count := fmt.Sprintf(a.locText("共%d个频道"), cfg.ChannelCount)
+	for _, mode := range []int{homeModeLive, homeModeVOD, homeModeSeries, homeModeLive} {
+		a.vodSeries().activeTab = mode
+		a.vodSeries().lastTab = mode
+		tt.Frame()
+		if _, hasCount := tt.Find(count); hasCount != (mode == homeModeLive) {
+			t.Errorf("mode %d: live channel count visible=%t", mode, hasCount)
+		}
+		if err := tt.Click(a.locText("更多操作")); err != nil {
+			t.Fatal(err)
+		}
+		menu := tt.Menu()
+		if len(menu) == 0 || menu[len(menu)-1] == "-" {
+			t.Fatalf("mode %d: menu ended without an action: %v", mode, menu)
+		}
+		if slices.Contains(menu, a.locText("宫格")) != (mode == homeModeLive) {
+			t.Fatalf("mode %d: unexpected Live actions in %v", mode, menu)
+		}
+		tt.Key(0, ui.KeyEscape)
+	}
+
 }
 
 func TestResolveRecentChannelNeverHijacksVODOrSeriesEntry(t *testing.T) {
@@ -1077,5 +1103,46 @@ func TestHomeToolbarHidesLiveOnlyActionsInVODSeriesMode(t *testing.T) {
 	}
 	if a.batchSelectMode {
 		t.Fatal("VOD/Series mode must not leave batch selection active")
+	}
+}
+
+func TestVODAndStoreErrorsUseLocaleAtRender(t *testing.T) {
+	wrap := func(err error) error { return fmt.Errorf("private detail: %w", err) }
+	for _, tc := range []struct {
+		format func(string, error) string
+		err    error
+		en, ar string
+	}{
+		{vodSeriesErrorText, &model.SourceError{Kind: model.ErrKindNetwork}, "Could not connect", "تعذّر الاتصال"},
+		{vodSeriesErrorText, &source.XtreamError{SourceError: &model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: 503}}, "HTTP 503", "\u2066HTTP 503\u2069"},
+		{vodSeriesErrorText, errVODProxySetup, "Invalid proxy configuration", "تكوين الوكيل غير صالح"},
+		{vodSeriesErrorText, errors.New("sqlite unavailable"), "Could not load content", "تعذّر تحميل المحتوى"},
+		{channelStoreErrorText, store.ErrConfigConflict, "Target config changed", "التكوين المستهدف"},
+		{channelStoreErrorText, store.ErrFavoriteConflict, "This favorite was changed", "عُدّل هذا العنصر"},
+		{channelStoreErrorText, store.ErrFavoriteNotFound, "The target favorite", "المفضلة"},
+		{browserHistoryErrorText, store.ErrBrowserHistoryIDRequired, "History entry ID", "السجل"},
+		{browserHistoryErrorText, errors.New("sqlite unavailable"), "Local storage is unavailable", "التخزين المحلي"},
+	} {
+		for lang, want := range map[string]string{"en": tc.en, "ar": tc.ar} {
+			if got := tc.format(lang, wrap(tc.err)); !strings.Contains(got, want) || strings.Contains(got, "private detail") {
+				t.Errorf("%s %v: got %q, want %q", lang, tc.err, got, want)
+			}
+		}
+	}
+
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "catalog-error", Type: model.ConfigTypeXtream}
+	entry := a.vodCacheEntryFor(cfg)
+	entry.err = wrap(&model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: 503})
+	a.settings.language = "en"
+	tt := ui.NewTester(func(c *ui.Context) { a.renderVODCatalogPage(c, cfg) }, 720, 460)
+	if !tt.HasText("HTTP 503") {
+		t.Fatal("English catalog error did not render")
+	}
+	a.settings.language = "ar"
+	tt.Frame()
+	if !tt.HasText(i18n.T("ar", "加载点播列表失败：")) || !tt.HasText("\u2066HTTP 503\u2069") {
+		t.Fatalf("cached catalog error did not retranslate: %v", tt.Texts())
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -20,6 +21,37 @@ import (
 	"binggantv/internal/source"
 )
 
+var errVODProxySetup = errors.New("代理配置无效")
+
+func vodSeriesErrorText(lang string, err error) string {
+	tr := i18n.Translator(lang)
+	if errors.Is(err, errVODProxySetup) {
+		return tr("代理配置无效")
+	}
+	var sourceErr *model.SourceError
+	if errors.As(err, &sourceErr) && sourceErr != nil {
+		switch sourceErr.Kind {
+		case model.ErrKindNetwork:
+			return tr("无法连接到服务器")
+		case model.ErrKindHTTPStatus:
+			return fmt.Sprintf(tr("服务器返回 HTTP %d"), sourceErr.StatusCode)
+		case model.ErrKindInvalidContent:
+			return tr("服务器返回了无效的 HTTP 响应")
+		case model.ErrKindZeroChannels:
+			return tr("播放列表为空")
+		case model.ErrKindAuth:
+			return tr("认证失败，请检查账号、密码或 MAC 地址")
+		case model.ErrKindExpired:
+			return tr("账号已过期")
+		case model.ErrKindDisabled:
+			return tr("账号已被禁用")
+		case model.ErrKindValidation:
+			return tr("直播源设置无效")
+		}
+	}
+	return tr("无法加载内容")
+}
+
 const (
 	homeModeLive   = 0
 	homeModeVOD    = 1
@@ -30,7 +62,7 @@ type vodCatalogCacheEntry struct {
 	configRev uint64
 	loaded    bool
 	loading   bool
-	err       string
+	err       error
 	items     []model.Channel
 	cats      []string
 	gen       uint64
@@ -40,7 +72,7 @@ type seriesCatalogCacheEntry struct {
 	configRev uint64
 	loaded    bool
 	loading   bool
-	err       string
+	err       error
 	items     []source.SeriesItem
 	cats      []string
 	gen       uint64
@@ -50,7 +82,7 @@ type seriesInfoCacheEntry struct {
 	configRev uint64
 	loaded    bool
 	loading   bool
-	err       string
+	err       error
 	info      *source.SeriesInfoResult
 	gen       uint64
 }
@@ -225,7 +257,7 @@ func (a *app) vodCacheEntryFor(cfg *model.Config) *vodCatalogCacheEntry {
 		entry.configRev = rev
 		entry.loaded = false
 		entry.loading = false
-		entry.err = ""
+		entry.err = nil
 		entry.items = nil
 		entry.cats = nil
 	}
@@ -250,7 +282,7 @@ func (a *app) seriesCacheEntryFor(cfg *model.Config) *seriesCatalogCacheEntry {
 		entry.configRev = rev
 		entry.loaded = false
 		entry.loading = false
-		entry.err = ""
+		entry.err = nil
 		entry.items = nil
 		entry.cats = nil
 	}
@@ -280,7 +312,7 @@ func (a *app) seriesInfoCacheEntryFor(cfg *model.Config, seriesID string) *serie
 		entry.configRev = rev
 		entry.loaded = false
 		entry.loading = false
-		entry.err = ""
+		entry.err = nil
 		entry.info = nil
 	}
 	return entry
@@ -357,13 +389,13 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	client, err := a.httpClientForConfig(cfg)
 	if err != nil {
 		entry.loading = false
-		entry.err = err.Error()
+		entry.err = errVODProxySetup
 		return
 	}
 	entry.gen++
 	gen := entry.gen
 	entry.loading = true
-	entry.err = ""
+	entry.err = nil
 
 	// Apply the same effective headers as live subscription refresh: global UA /
 	// custom headers, expanded dynamic UA expressions, and the config's
@@ -397,11 +429,11 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 			}
 			cur.loading = false
 			if fetchErr != nil {
-				cur.err = fetchErr.Error()
+				cur.err = fetchErr
 				return
 			}
 			cur.loaded = true
-			cur.err = ""
+			cur.err = nil
 			if res != nil {
 				cur.items = res.Items
 				cur.cats = res.Categories
@@ -424,13 +456,13 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	client, err := a.httpClientForConfig(cfg)
 	if err != nil {
 		entry.loading = false
-		entry.err = err.Error()
+		entry.err = errVODProxySetup
 		return
 	}
 	entry.gen++
 	gen := entry.gen
 	entry.loading = true
-	entry.err = ""
+	entry.err = nil
 
 	// Apply the same effective headers as live subscription refresh: global UA /
 	// custom headers, expanded dynamic UA expressions, and the config's
@@ -464,11 +496,11 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 			}
 			cur.loading = false
 			if fetchErr != nil {
-				cur.err = fetchErr.Error()
+				cur.err = fetchErr
 				return
 			}
 			cur.loaded = true
-			cur.err = ""
+			cur.err = nil
 			if res != nil {
 				cur.items = res.Items
 				cur.cats = res.Categories
@@ -508,13 +540,13 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	client, err := a.httpClientForConfig(cfg)
 	if err != nil {
 		entry.loading = false
-		entry.err = err.Error()
+		entry.err = errVODProxySetup
 		return
 	}
 	entry.gen++
 	gen := entry.gen
 	entry.loading = true
-	entry.err = ""
+	entry.err = nil
 
 	// Apply the same effective headers as live subscription refresh: global UA /
 	// custom headers, expanded dynamic UA expressions, and the config's
@@ -548,11 +580,11 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 			}
 			cur.loading = false
 			if fetchErr != nil {
-				cur.err = fetchErr.Error()
+				cur.err = fetchErr
 				return
 			}
 			cur.loaded = true
-			cur.err = ""
+			cur.err = nil
 			if res != nil {
 				// Preserve catalog metadata when series_info omits summary fields.
 				if res.Series.Name == "" {
@@ -831,9 +863,9 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 		})
 		return
 	}
-	if entry.err != "" && !entry.loaded {
+	if entry.err != nil && !entry.loaded {
 		a.renderEmptyCentered(c, func() {
-			ui.Text(c, tr("加载点播列表失败：")+entry.err).FontSize(13.5).TextColor(tk.Error)
+			ui.Text(c, tr("加载点播列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13.5).TextColor(tk.Error)
 			if action.Button(c.Key("vod-retry-btn"), tr("重试"), action.ButtonProps{
 				Variant: action.Primary,
 				Size:    theme.Small,
@@ -982,9 +1014,9 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 		})
 		return
 	}
-	if entry.err != "" && !entry.loaded {
+	if entry.err != nil && !entry.loaded {
 		a.renderEmptyCentered(c, func() {
-			ui.Text(c, tr("加载剧集列表失败：")+entry.err).FontSize(13.5).TextColor(tk.Error)
+			ui.Text(c, tr("加载剧集列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13.5).TextColor(tk.Error)
 			if action.Button(c.Key("series-retry-btn"), tr("重试"), action.ButtonProps{
 				Variant: action.Primary,
 				Size:    theme.Small,
@@ -1194,9 +1226,9 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 				})
 				return
 			}
-			if entry.err != "" && !entry.loaded {
+			if entry.err != nil && !entry.loaded {
 				ui.Column(c).FillWidth().Padding(24, 0).Center().Gap(10).Children(func() {
-					ui.Text(c, tr("加载分集列表失败：")+entry.err).FontSize(13).TextColor(tk.Error)
+					ui.Text(c, tr("加载分集列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13).TextColor(tk.Error)
 					if action.Button(c.Key("series-info-retry"), tr("重试"), action.ButtonProps{
 						Variant: action.Primary,
 						Size:    theme.Small,

@@ -31,17 +31,17 @@ func TestXtreamFetchVODAndMetadata(t *testing.T) {
 				{"category_id":"10","category_name":"Action"}
 			]`))
 		case "get_vod_streams":
-			_, _ = w.Write([]byte(`[
+			_, _ = w.Write([]byte(strings.ReplaceAll(`[
 				{
 					"stream_id": 101,
 					"name": "Blade Runner",
 					"category_id": "20",
 					"stream_icon": "posters/blade.jpg",
 					"container_extension": "MKV",
-					"rating": "8.1",
+					"rating": "LONG-METADATA",
 					"year": "1982",
-					"added": "1700000000",
-					"plot": "Replicants in Los Angeles"
+					"added": "LONG-METADATA",
+					"plot": "LONG-METADATA"
 				},
 				{
 					"stream_id": "102",
@@ -60,7 +60,7 @@ func TestXtreamFetchVODAndMetadata(t *testing.T) {
 					"stream_icon": "file:///etc/passwd",
 					"container_extension": "../etc/passwd"
 				}
-			]`))
+			]`, "LONG-METADATA", longVODMetadataFixture())))
 		default:
 			http.NotFound(w, r)
 		}
@@ -87,6 +87,7 @@ func TestXtreamFetchVODAndMetadata(t *testing.T) {
 	}
 
 	m0 := res.Items[0]
+	assertLimitedVODMetadata(t, m0, model.KeyVODPlot, model.KeyVODRating, model.KeyVODAdded)
 	wantURL0 := srv.URL + "/panel/movie/alice/s3cr3t%21/101.mkv"
 	if m0.URL() != wantURL0 {
 		t.Fatalf("m0.URL() = %q, want %q", m0.URL(), wantURL0)
@@ -94,7 +95,7 @@ func TestXtreamFetchVODAndMetadata(t *testing.T) {
 	if !m0.IsMediaVOD() {
 		t.Fatalf("m0.IsMediaVOD() = false, want true")
 	}
-	if m0.Group() != "Sci-Fi" || m0[model.KeyVODRating] != "8.1" || m0[model.KeyVODYear] != "1982" || m0[model.KeyStreamID] != "101" || m0[model.KeyVODContainerExt] != "mkv" {
+	if m0.Group() != "Sci-Fi" || m0[model.KeyVODYear] != "1982" || m0[model.KeyStreamID] != "101" || m0[model.KeyVODContainerExt] != "mkv" {
 		t.Fatalf("m0 metadata mismatch: %+v", m0)
 	}
 	if wantLogo0 := srv.URL + "/panel/posters/blade.jpg"; m0.TvgLogo() != wantLogo0 {
@@ -191,7 +192,7 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 		case "get_series_info":
 			switch q.Get("series_id") {
 			case "500":
-				_, _ = w.Write([]byte(`{
+				_, _ = w.Write([]byte(strings.ReplaceAll(`{
 					"seasons": [
 						{"season_number": 2, "name": "Season 2", "cover": "covers/dark-s2.jpg"},
 						{"season_number": 1, "name": "Season 1", "cover": "covers/dark-s1.jpg"}
@@ -199,14 +200,14 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 					"info": {"name": "Dark", "cover": "covers/dark.jpg", "plot": "Time travel mystery", "rating": "8.7"},
 					"episodes": {
 						"2": [
-							{"id": "202", "episode_num": 2, "title": "Dark Matter", "container_extension": "mkv", "info": {"duration": "00:54:00", "plot": "S2E2 plot"}}
+							{"id": "202", "episode_num": 2, "title": "Dark Matter", "container_extension": "mkv", "info": {"duration": "00:54:00", "plot": "LONG-METADATA"}}
 						],
 						"1": [
 							{"id": "102", "episode_num": 2, "title": "Lies", "container_extension": "mp4", "info": {"duration_secs": 2700}},
 							{"id": "101", "episode_num": 1, "title": "Secrets", "container_extension": "bad/ext", "info": {"duration": "00:51:10", "movie_image": "covers/e1.jpg"}}
 						]
 					}
-				}`))
+				}`, "LONG-METADATA", longVODMetadataFixture())))
 			case "501":
 				// Array-of-arrays episodes shape supported by some panels.
 				_, _ = w.Write([]byte(`{
@@ -252,6 +253,7 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 	if len(info.Seasons) != 2 || info.Seasons[0].SeasonNumber != 1 || info.Seasons[1].SeasonNumber != 2 {
 		t.Fatalf("expected sorted seasons [1, 2], got %+v", info.Seasons)
 	}
+	assertLimitedVODMetadata(t, info.Seasons[1].Episodes[0].Channel, model.KeyVODPlot)
 	s1 := info.Seasons[0]
 	if len(s1.Episodes) != 2 || s1.Episodes[0].EpisodeNum != 1 || s1.Episodes[1].EpisodeNum != 2 {
 		t.Fatalf("expected sorted S1 episodes [1, 2], got %+v", s1.Episodes)
@@ -468,6 +470,23 @@ func TestCredentialRedactionUsesTerminalProviderRoute(t *testing.T) {
 		}
 		if got := err.(*url.Error).URL; got != "https://panel.example.com"+tc.want {
 			t.Fatalf("ScrubURLError(%q) = %v, want route %q redacted", tc.raw, msg, tc.want)
+		}
+	}
+}
+
+const vodMetadataFixtureBytes = 8 << 10
+
+func longVODMetadataFixture() string {
+	return "x" + strings.Repeat("界", vodMetadataFixtureBytes/3+1)
+}
+
+func assertLimitedVODMetadata(t *testing.T, ch model.Channel, keys ...string) {
+	t.Helper()
+	// The next three-byte rune crosses 8192, so the cutoff leaves one unused byte.
+	want := longVODMetadataFixture()[:vodMetadataFixtureBytes-1]
+	for _, key := range keys {
+		if got := ch[key]; got != want {
+			t.Errorf("%s: got %d bytes, want exactly %d bytes of the original UTF-8 text", key, len(got), len(want))
 		}
 	}
 }

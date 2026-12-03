@@ -631,16 +631,16 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 			ch[model.KeyTvgLogo] = poster
 		}
 		if plot != "" {
-			ch[model.KeyVODPlot] = plot
+			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
 		}
 		if year != "" {
 			ch[model.KeyVODYear] = year
 		}
 		if rating != "" {
-			ch[model.KeyVODRating] = rating
+			ch[model.KeyVODRating] = model.LimitVODMetadata(rating)
 		}
 		if added != "" {
-			ch[model.KeyVODAdded] = added
+			ch[model.KeyVODAdded] = model.LimitVODMetadata(added)
 		}
 		if durationMin > 0 {
 			ch[model.KeyMediaDurationSec] = strconv.FormatInt(durationMin*60, 10)
@@ -718,11 +718,11 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 			SeriesID:      id,
 			Name:          name,
 			Cover:         cover,
-			Plot:          xtreamText(item.Get("description")),
+			Plot:          model.LimitVODMetadata(xtreamText(item.Get("description"))),
 			Cast:          xtreamText(item.Get("actors")),
 			Genre:         firstNonEmptyXtream(xtreamText(item.Get("genres_str")), group),
 			ReleaseDate:   extractVODYear(xtreamText(item.Get("year")), xtreamText(item.Get("added"))),
-			Rating:        firstNonEmptyXtream(xtreamText(item.Get("rating_imdb")), xtreamText(item.Get("rating_kinopoisk")), xtreamText(item.Get("rating"))),
+			Rating:        model.LimitVODMetadata(firstNonEmptyXtream(xtreamText(item.Get("rating_imdb")), xtreamText(item.Get("rating_kinopoisk")), xtreamText(item.Get("rating")))),
 			CategoryName:  group,
 			StalkerPortal: portalURL,
 			StalkerMAC:    mac,
@@ -824,7 +824,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 			ch[model.KeyTvgLogo] = cover
 		}
 		if plot != "" {
-			ch[model.KeyVODPlot] = plot
+			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
 		}
 		var durText string
 		if durationMin > 0 {
@@ -839,7 +839,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 			EpisodeNum: epNum,
 			Title:      title,
 			Duration:   durText,
-			Plot:       plot,
+			Plot:       model.LimitVODMetadata(plot),
 			Cover:      cover,
 			Channel:    ch,
 		}

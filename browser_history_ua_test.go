@@ -9,12 +9,14 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/browser"
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/store"
 )
 
 func TestBrowserUASwitcherGlobalPerTabAndPersistence(t *testing.T) {
 	db := openMemoryStore(t)
+	rev := db.SettingsVersion()
 	a := newAppWithStore(db)
 	st := a.browserState()
 	tab1 := a.browserEnsureTab(st)
@@ -74,6 +76,10 @@ func TestBrowserUASwitcherGlobalPerTabAndPersistence(t *testing.T) {
 	a.ensureBrowserPrefs(st2)
 	if st2.uaPreset != browser.UAPresetCustom || st2.uaCustom != "KanKanBrowser/2.0 [0-9]" {
 		t.Fatalf("reloaded UA prefs = (%q, %q)", st2.uaPreset, st2.uaCustom)
+	}
+
+	if got := db.SettingsVersion(); got != rev {
+		t.Fatalf("browser UA advanced the UI settings revision: %d -> %d", rev, got)
 	}
 
 	// Pure Darwin default UA helper appends suffix once without double-appending.
@@ -613,4 +619,91 @@ func TestBrowserPrefsPersistenceFailureIsVisible(t *testing.T) {
 	if !st.historyPaused || !st.statusErr {
 		t.Fatalf("failed pause save: paused=%t, error=%t", st.historyPaused, st.statusErr)
 	}
+}
+
+func TestBrowserPrefsReloadWithoutPaintAfterSettingsRestore(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	t.Cleanup(a.closeBrowserRuntime)
+	st := a.browserState()
+	a.ensureBrowserPrefs(st)
+	if !st.prefsLoaded || st.historyPaused {
+		t.Fatal("expected loaded, unpaused initial browser prefs")
+	}
+	rev := db.SettingsVersion()
+	a.browserSetHistoryPaused(st, true)
+	if paused, ok, err := db.GetSetting(browser.HistoryPausedSettingKey); err != nil || !ok || paused != "1" {
+		t.Fatalf("could not persist browser pause: %q, %v", paused, err)
+	}
+	if got := db.SettingsVersion(); got != rev {
+		t.Fatalf("browser pause advanced the UI settings revision: %d -> %d", rev, got)
+	}
+	st.mu.Lock()
+	st.historyPaused = false
+	st.mu.Unlock()
+	sel := store.BackupSelection{Settings: true}
+	raw, err := db.ExportBackupSelected(sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	a.storeRestorePending.Store(true)
+	summary, err := a.restoreBackupWithSelection(db, raw, store.BackupRestoreReplace, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.applyRestoredBackupStateWithSelection(store.BackupRestoreReplace, sel, summary)
+	drainDispatchUntil(t, jobs, 3*time.Second, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.browserPrefsReadyLocked(a.storeEpoch.Load())
+	})
+	st.mu.Lock()
+	paused := st.historyPaused
+	st.mu.Unlock()
+	if !paused {
+		t.Fatal("browser did not load the device-local pause preference")
+	}
+	a.recordBrowserHistoryVisit(st, "https://example.test/post-restore", "Ignored")
+	if rows, err := db.ListBrowserHistory(10); err != nil || len(rows) > 0 {
+		t.Fatalf("paused browser wrote a visit after restore: %v, %v", rows, err)
+	}
+}
+
+func TestBrowserShortcutTooltipsAndArabicHistoryBidi(t *testing.T) {
+	for _, tc := range []struct{ os, history, ua string }{
+		{"darwin", "⌘Y", "⇧⌘U"}, {"windows", "Ctrl+Y", "Ctrl+Shift+U"}, {"linux", "Ctrl+Y", "Ctrl+Shift+U"},
+	} {
+		if got := browserShortcutTooltip("en", tc.os, "History", "Y", false); got != "History ("+tc.history+")" {
+			t.Errorf("%s history tooltip = %q", tc.os, got)
+		}
+		if got := browserShortcutTooltip("ar", tc.os, "السجل", "Y", false); got != "السجل (\u2066"+tc.history+"\u2069)" {
+			t.Errorf("%s Arabic history tooltip = %q", tc.os, got)
+		}
+		if got := browserShortcutTooltip("ar", tc.os, "وكيل المستخدم", "U", true); got != "وكيل المستخدم (\u2066"+tc.ua+"\u2069)" {
+			t.Errorf("%s Arabic UA tooltip = %q", tc.os, got)
+		}
+	}
+	a := newApp()
+	a.settings.language = "ar"
+	tr := i18n.Translator("ar")
+	item := browserHistoryListItem{
+		entry:     model.BrowserHistoryEntry{ID: "history", Title: "Test"},
+		timeLabel: "01-02", displayURL: "https://example.test/q?a=1&b=2",
+	}
+	tt := ui.NewTester(func(c *ui.Context) { a.renderBrowserHistoryRow(c, a.browserState(), item, lobeTokens(c), tr) }, 580, 120)
+	for _, value := range []string{item.timeLabel, item.displayURL} {
+		if _, ok := tt.Find("\u2066" + value + "\u2069"); !ok {
+			t.Errorf("history value %q missing LRI/PDI: %v", value, tt.Texts())
+		}
+	}
+	const ua = "Mozilla/5.0 (X11; Linux)"
+	if got := browserDisplayUA("ar", ua); got != "\u2066"+ua+"\u2069" {
+		t.Errorf("UA display = %q", got)
+	}
+	if got := browserDisplayUA("ar", ""); got != tr("跟随系统默认") {
+		t.Errorf("UA fallback = %q", got)
+	}
+	a.closeBrowserRuntime()
 }

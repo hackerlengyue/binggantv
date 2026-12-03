@@ -1809,3 +1809,64 @@ func TestPlayerPolishSubtitleOffsetAndSleepTimerOSD(t *testing.T) {
 		}
 	}
 }
+
+func TestPlayerSleepTimerStopsDLNACast(t *testing.T) {
+	for _, preparing := range []bool{true, false} {
+		name := "active"
+		if preparing {
+			name = "preparing"
+		}
+		t.Run(name, func(t *testing.T) {
+			var stops atomic.Int32
+			tv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPACTION"), `"`), "#")
+				body := ""
+				switch action {
+				case "Stop":
+					stops.Add(1)
+				case "GetTransportInfo":
+					body = "<CurrentTransportState>PLAYING</CurrentTransportState>"
+				}
+				_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:`+action+`Response xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">`+body+`</u:`+action+`Response></s:Body></s:Envelope>`)
+			}))
+			defer tv.Close()
+			a := newApp()
+			ctrl := dlna.NewController(dlna.NewClient(tv.Client()))
+			defer ctrl.Close()
+			a.dlnaCtrl = ctrl
+			jobs := make(chan func(), 8)
+			a.dispatchFn = func(fn func()) { jobs <- fn }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			a.player.dlnaCastCancel = cancel
+			releases := 0
+			if preparing {
+				a.player.dlnaStatus.State = dlna.CastPreparing
+			} else {
+				dev := dlna.Device{ID: "uuid:sleep-timer", AVTransportURL: tv.URL}
+				relay := func(context.Context, string, map[string]string) (string, func(), error) {
+					return "http://192.168.1.50:18080/lan/stream.ts", func() {}, nil
+				}
+				if err := ctrl.Cast(ctx, dev, "Live", "http://example.test/live.ts", nil, true, relay); err != nil {
+					t.Fatal(err)
+				}
+				a.player.dlnaStatus = ctrl.Status()
+				a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
+				a.castSleepRelease = func() { releases++ }
+			}
+			now := time.Now()
+			a.playerExtra().sleepTimerDeadline = now
+			if !a.checkPlayerSleepTimer(now) || a.player.dlnaStatus.State != dlna.CastStopping || ctx.Err() == nil {
+				t.Fatalf("expiry did not begin cast stop: state=%v context=%v", a.player.dlnaStatus.State, ctx.Err())
+			}
+			drainDispatchUntil(t, jobs, 3*time.Second, func() bool { return a.player.dlnaStatus.State == dlna.CastIdle })
+			var want int32
+			if !preparing {
+				want = 1
+			}
+			if got := stops.Load(); got != want || releases != int(want) || a.castSleepRelease != nil {
+				t.Fatalf("cast stops=%d releases=%d, want %d each", got, releases, want)
+			}
+		})
+	}
+}

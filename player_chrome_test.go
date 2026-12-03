@@ -457,7 +457,7 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 		t.Fatal("sleep timer should be active after setPlayerSleepTimer")
 	}
 	tt.Frame()
-	if !tt.HasText("定时 15:00") {
+	if !tt.HasText("定时") || !tt.HasText("15:00") {
 		t.Fatalf("top bar missing sleep countdown pill; texts=%v", tt.Texts())
 	}
 
@@ -474,6 +474,14 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 		t.Fatalf("canvas menu missing 定时关闭 submenu: %+v", tt.Menu())
 	}
 	tt.Key(0, ui.KeyEscape)
+
+	a.player.playing = false
+	a.player.nativeSnap.State = "paused"
+	if !a.canCapturePlayerScreenshot() {
+		t.Fatal("attached paused playback should still allow screenshots")
+	}
+	a.player.playing = true
+	a.player.nativeSnap.State = "playing"
 
 	// Before expiry, checkPlayerSleepTimer does not fire.
 	if a.checkPlayerSleepTimer(base.Add(14*time.Minute + 59*time.Second)) {
@@ -507,6 +515,14 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 	}
 	if !a.playerExtra().playbackRecoveryDeferred {
 		t.Fatal("playbackRecoveryDeferred should be armed so Play resumes cleanly")
+	}
+
+	if a.canCapturePlayerScreenshot() {
+		t.Fatal("expired playback still permits screenshot fallback")
+	}
+	tt.Key(0, ui.KeyS)
+	if a.playerExtra().screenshotBusy {
+		t.Fatal("screenshot shortcut started a capture after expiry")
 	}
 
 	// EPG program-end mode arms against active programme's Stop time and fails cleanly when none exists.
@@ -812,13 +828,13 @@ func TestPlayerArabicOffsetAndSleepLabels(t *testing.T) {
 	a.settings.language = "ar"
 	a.player.subOffsetMs = 500
 	const token = "\u206615:00\u2069"
-	label, tooltip := a.playerSleepTimerPillLabels(15 * time.Minute)
-	if !strings.HasSuffix(label, token) || !strings.HasSuffix(tooltip, token) {
-		t.Fatalf("Arabic sleep pill and tooltip = (%q, %q), want isolated countdown", label, tooltip)
+	label, countdown, tooltip := a.playerSleepTimerPillLabels(15 * time.Minute)
+	if label != i18n.T("ar", "定时") || countdown != token || !strings.HasSuffix(tooltip, token) {
+		t.Fatalf("Arabic sleep pill = (%q, %q, %q)", label, countdown, tooltip)
 	}
 	a.player.miniMode = true
-	if mini, _ := a.playerSleepTimerPillLabels(15 * time.Minute); mini != token {
-		t.Fatalf("Arabic mini sleep pill = %q, want %q", mini, token)
+	if label, countdown, _ := a.playerSleepTimerPillLabels(15 * time.Minute); label != "" || countdown != token {
+		t.Fatalf("Arabic mini sleep pill = (%q, %q)", label, countdown)
 	}
 	tr := i18n.Translator(a.settings.language)
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -1007,5 +1023,30 @@ func TestPlayerRoutesSpeedTestReportsQueueOverflow(t *testing.T) {
 	want := fmt.Sprintf("有 %d 条线路未能加入测速队列", overflow)
 	if notices := a.scopedNotices; len(notices) != 1 || notices[0].scope != winScopePlayer || notices[0].toast.Title != want {
 		t.Fatalf("queue saturation notice = %+v, want %q in the player", notices, want)
+	}
+}
+
+func TestPlayerEPGCompanionEscapeClearsThenCloses(t *testing.T) {
+	a := newTestAppWithStore(t)
+	closed := 0
+	ex := a.playerExtra()
+	tt := ui.NewTester(func(c *ui.Context) { a.playerEPGWindowView(c, func() { closed++ }) }, 550, 620)
+	now := tt.Now()
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
+		{Title: "News", Start: now.Add(-time.Minute), Stop: now.Add(time.Hour)},
+	}}
+	ex.epgSearchQuery = "News"
+	tt.Frame()
+	if err := tt.Click(a.trPlayer("搜索节目")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.KeyRepeat(0, ui.KeyEscape)
+	if ex.epgSearchQuery != "" || closed != 0 {
+		t.Fatalf("after first Escape and repeat: search=%q closes=%d", ex.epgSearchQuery, closed)
+	}
+	tt.Key(0, ui.KeyEscape)
+	if closed != 1 {
+		t.Fatalf("second physical Escape closed %d times", closed)
 	}
 }

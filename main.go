@@ -5372,6 +5372,7 @@ func (a *app) refreshFavoritesAsync() {
 func (a *app) setActiveConfigID(id string) {
 	if a.activeConfigID != id {
 		a.activeConfigID = id
+		a.pagesExtra().resetHomeSortAndFilters()
 		a.clearManualPreviewKeys()
 	}
 }
@@ -9510,7 +9511,9 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 				}
 				ui.Column(c).Grow(1).Shrink(1).MinWidth(minTitleWidth).Gap(1).Children(func() {
 					ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					if !a.isVODOrSeriesMode(cfg) {
+						ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					}
 				})
 				a.renderBusyIndicator(c)
 				a.renderHomeToolbar(c, cfg, pop)
@@ -9717,8 +9720,8 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 				// or preview capture, so those live-only actions must not mutate live
 				// state or start preview probes while a VOD/Series tab is showing.
 				liveToolbar := !a.isVODOrSeriesMode(cfg)
-				m.Separator()
 				if liveToolbar {
+					m.Separator()
 					styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
 					if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
 						a.settings.listStyle = "宫格"

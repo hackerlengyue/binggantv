@@ -4414,7 +4414,7 @@ func (a *app) persistBrowserSetting(st *browserWindowState, epoch uint64, key, v
 		return
 	}
 	a.queueBrowserStore(epoch, func() func() {
-		err := db.SetSetting(key, val)
+		err := db.SaveDeviceLocalSetting(key, val)
 		if err == nil {
 			return nil
 		}
@@ -4693,7 +4693,7 @@ func (a *app) refreshBrowserHistory(st *browserWindowState) {
 			st.historyLoading = false
 			if err != nil {
 				st.historyLoaded = false
-				st.historyErr = tr("读取历史记录失败：") + err.Error()
+				st.historyErr = tr("读取历史记录失败：") + browserHistoryErrorText(a.settings.language, err)
 				return
 			}
 			st.history = list
@@ -4818,6 +4818,13 @@ func (a *app) browserSetHistoryPaused(st *browserWindowState, paused bool) {
 	a.persistBrowserSetting(st, epoch, browser.HistoryPausedSettingKey, val)
 }
 
+func browserHistoryErrorText(lang string, err error) string {
+	if errors.Is(err, store.ErrBrowserHistoryIDRequired) {
+		return i18n.T(lang, "历史记录 ID 不能为空")
+	}
+	return i18n.T(lang, "本地存储不可用")
+}
+
 func (a *app) browserDeleteHistoryEntry(st *browserWindowState, id string) {
 	a.mutateBrowserHistory(st, "删除历史记录失败：", "", func(db *store.Store) error {
 		return db.DeleteBrowserHistory(id)
@@ -4856,7 +4863,7 @@ func (a *app) mutateBrowserHistory(st *browserWindowState, failure, success stri
 				return
 			}
 			if err != nil {
-				st.setStatus(a.locText(failure)+err.Error(), true)
+				st.setStatus(a.locText(failure)+browserHistoryErrorText(a.settings.language, err), true)
 			} else if success != "" {
 				st.setStatus(a.locText(success), false)
 			}
@@ -6881,10 +6888,11 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 			st.mu.Lock()
 			historyPaused := st.historyPaused
 			st.mu.Unlock()
-			historyTooltip := tr("历史记录 (Cmd+Y)")
+			historyTooltip := tr("历史记录")
 			if historyPaused {
 				historyTooltip = tr("已暂停记录浏览历史")
 			}
+			historyTooltip = browserShortcutTooltip(a.settings.language, runtime.GOOS, historyTooltip, "Y", false)
 			feedback.Badge(c, feedback.BadgeProps{
 				Dot:   historyPaused,
 				Color: tk.Warning,
@@ -6939,6 +6947,27 @@ func browserPopover(c *ui.Context, key string, anchor ui.Element, open *bool, tk
 	})
 }
 
+func browserShortcutTooltip(lang, goos, label, key string, shift bool) string {
+	chord := "Ctrl+" + key
+	if shift {
+		chord = "Ctrl+Shift+" + key
+	}
+	if goos == "darwin" {
+		chord = "⌘" + key
+		if shift {
+			chord = "⇧" + chord
+		}
+	}
+	return label + " (" + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(lang), chord) + ")"
+}
+
+func browserDisplayUA(lang, ua string) string {
+	if ua == "" {
+		return i18n.T(lang, "跟随系统默认")
+	}
+	return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(lang), ua)
+}
+
 // renderBrowserUASwitcher draws the toolbar User-Agent preset button and popover.
 func (a *app) renderBrowserUASwitcher(c *ui.Context, st *browserWindowState, tab *browserTab, tk *theme.Tokens, tr func(string) string) {
 	st.mu.Lock()
@@ -6965,10 +6994,11 @@ func (a *app) renderBrowserUASwitcher(c *ui.Context, st *browserWindowState, tab
 		uaIcon = lucide.Monitor()
 	}
 
-	uaTooltip := tr("切换 User-Agent (Cmd+Shift+U)")
+	uaTooltip := tr("切换 User-Agent")
 	if effPreset != browser.UAPresetDefault {
 		uaTooltip = tr(spec.LabelKey)
 	}
+	uaTooltip = browserShortcutTooltip(a.settings.language, runtime.GOOS, uaTooltip, "U", true)
 
 	var anchor ui.Element
 	if effPreset == browser.UAPresetDefault && !isTabOverride {
@@ -7122,10 +7152,8 @@ func (a *app) renderBrowserUASwitcher(c *ui.Context, st *browserWindowState, tab
 				if previewUA == "" && runtime.GOOS == "darwin" {
 					previewUA = darwinDefault
 				}
-				if previewUA == "" {
-					previewUA = tr("跟随系统默认")
-				}
 			}
+			previewUA = browserDisplayUA(a.settings.language, previewUA)
 			ui.Column(c).FillWidth().Gap(2).Padding(6, 8).Radius(tk.BorderRadiusSM).
 				Background(tk.FillQuaternary).Children(func() {
 				ui.Text(c, tr("当前生效 UA")).FontSize(10.5).FontWeight(500).TextColor(tk.TextTertiary).SingleLine()
@@ -7755,12 +7783,14 @@ func (a *app) renderBrowserHistoryDrawer(c *ui.Context, st *browserWindowState, 
 
 func (a *app) renderBrowserHistoryRow(c *ui.Context, st *browserWindowState, item browserHistoryListItem, tk *theme.Tokens, tr func(string) string) {
 	entry := item.entry
+	lang := i18n.ResolveLanguage(a.settings.language)
+	displayURL := i18n.IsolateDisplayLTR(lang, item.displayURL)
 	title := strings.TrimSpace(entry.Title)
 	if title == "" {
-		title = entry.Host
-	}
-	if title == "" {
-		title = item.displayURL
+		title = displayURL
+		if entry.Host != "" {
+			title = i18n.IsolateDisplayLTR(lang, entry.Host)
+		}
 	}
 	ui.Row(c.Key("bw-hist-row-" + entry.ID)).FillWidth().AlignItems(ui.Center).Gap(2).Children(func() {
 		open := ui.ButtonBase(c.Key("bw-hist-"+entry.ID)).Row().Basis(0).Grow(1).Shrink(1).MinWidth(0).
@@ -7777,10 +7807,10 @@ func (a *app) renderBrowserHistoryRow(c *ui.Context, st *browserWindowState, ite
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Grow(1).SingleLine()
 					if item.timeLabel != "" {
-						ui.Text(c, item.timeLabel).FontSize(10.5).TextColor(tk.TextTertiary).SingleLine().Shrink(0)
+						ui.Text(c, i18n.IsolateDisplayLTR(lang, item.timeLabel)).FontSize(10.5).TextColor(tk.TextTertiary).SingleLine().Shrink(0)
 					}
 				})
-				ui.Text(c, item.displayURL).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
+				ui.Text(c, displayURL).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
 			})
 		})
 		if open.Clicked() {
