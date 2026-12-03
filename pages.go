@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"fmt"
 	"image"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
+	"binggantv/internal/player"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
 )
@@ -79,9 +82,8 @@ func (a *app) clearOrphanedBatchModals(extra *pagesExtraState) {
 		cfg := a.findConfigByID(a.activeConfigID)
 		channelsVisible = cfg != nil && !cfg.Archive
 	}
-	if a.batchMoveModalOpen && !channelsVisible {
-		a.batchMoveModalOpen = false
-		a.batchMoveGroup = ""
+	if a.batchMoveModalOpen && (!channelsVisible || extra.batchMoveCfgID != a.activeConfigID) {
+		a.closeBatchMoveDialog()
 	}
 	if !extra.batchDeleteConfirmOpen {
 		return
@@ -95,6 +97,45 @@ func (a *app) clearOrphanedBatchModals(extra *pagesExtraState) {
 	if !channelsVisible || extra.batchDeleteCfgID != a.activeConfigID {
 		a.clearBatchDeleteConfirm(extra)
 	}
+}
+
+func (a *app) openBatchMoveDialog(cfgID string, items []model.Channel) {
+	extra := a.pagesExtra()
+	selected := a.materializeSelectedIDs(items, false)
+	extra.batchMoveIDs = make(map[string]bool, len(selected))
+	for _, id := range selected {
+		extra.batchMoveIDs[id] = true
+	}
+	extra.batchMoveCfgID = cfgID
+	extra.batchMoveError = ""
+	a.batchMoveGroup = ""
+	a.batchMoveModalOpen = true
+}
+
+func (a *app) closeBatchMoveDialog() {
+	extra := a.pagesExtra()
+	extra.batchMoveIDs = nil
+	extra.batchMoveCfgID = ""
+	extra.batchMoveError = ""
+	a.batchMoveModalOpen = false
+	a.batchMoveGroup = ""
+}
+
+func (a *app) confirmBatchMoveDialog() {
+	extra := a.pagesExtra()
+	if !a.batchMoveModalOpen || extra.batchMoveCfgID != a.activeConfigID {
+		return
+	}
+	if len(extra.batchMoveIDs) == 0 {
+		extra.batchMoveError = a.locText("未选择频道")
+		return
+	}
+	if err := a.batchMoveChannelsGroup(extra.batchMoveCfgID, extra.batchMoveIDs, a.batchMoveGroup); err != nil {
+		extra.batchMoveError = categoryMutationErrorText(a.settings.language, err)
+		a.setNotice(extra.batchMoveError, true)
+		return
+	}
+	a.closeBatchMoveDialog()
 }
 
 // clearBatchDeleteConfirm forgets the pending batch-delete confirmation and the selection it was
@@ -112,6 +153,8 @@ func (a *app) clearBatchDeleteConfirm(extra *pagesExtraState) {
 // independent state without touching the app struct in main.go.
 type pagesExtraState struct {
 	// Pending destructive confirmation on the Channels or Favorites page.
+	batchMoveCfgID         string
+	batchMoveIDs           map[string]bool
 	batchDeleteConfirmOpen bool
 	batchDeleteFav         bool
 	batchDeleteCfgID       string
@@ -146,9 +189,12 @@ type pagesExtraState struct {
 	probeKeys   map[pagesProbeKey]string
 
 	homeProjKey     pagesHomeProjectionKey
+	homeProjUntil   time.Time
 	homeScrollScope pagesHomeScrollScope
 	homeProj        pagesChannelProjection
 	homeProjOK      bool
+	homeSortMode    string
+	homeFilterMask  uint8
 
 	favProjKey pagesFavProjectionKey
 	favProj    pagesChannelProjection
@@ -165,7 +211,8 @@ type pagesExtraState struct {
 	// searchScope narrows the aggregated search to the applied config ("current") or
 	// searches every config ("" / "all"). It is read by globalSearchProjection, so the
 	// cached projection is rebuilt when the scope changes.
-	searchScope string
+	searchScope        string
+	searchHistoryItems []string
 
 	// searchHydrateMu guards the two maps below, which background SQLite readers touch on
 	// their own goroutines while the UI thread reads them every frame.
@@ -318,7 +365,7 @@ type pagesMarqueeCard struct {
 // a deterministic checker without touching the network.
 type pagesIPv6Checker interface {
 	HasIPv6(ctx context.Context, rawURL string) bool
-	CachedHasIPv6(rawURL string) (bool, bool)
+	CachedHasIPv6Until(rawURL string) (bool, bool, time.Time)
 }
 
 // pagesNewIPv6Checker builds the per-app detector; a package variable so a test may
@@ -330,7 +377,31 @@ const (
 	// value, so the historical behavior) searches every config.
 	pagesSearchScopeCurrent = "current"
 	pagesSearchScopeAll     = "all"
+
+	homeSortDefault = ""
+	homeSortName    = "name"
+	homeSortLatency = "latency"
+	homeSortGroup   = "group"
 )
+
+const (
+	homeFilterReachable uint8 = 1 << iota
+	homeFilterIPv6
+	homeFilterCatchup
+	homeFilterHD
+)
+
+func (e *pagesExtraState) hasHomeSortOrFilter() bool {
+	return e != nil && (e.homeSortMode != homeSortDefault || e.homeFilterMask != 0)
+}
+
+func (e *pagesExtraState) resetHomeSortAndFilters() {
+	if e == nil {
+		return
+	}
+	e.homeSortMode = homeSortDefault
+	e.homeFilterMask = 0
+}
 
 // pagesProbeKey identifies one memoized channelProbeCacheKey result: the channel entry, the
 // config generation it was resolved against, and the frame's network settings fingerprint.
@@ -363,19 +434,27 @@ func (p *pagesChannelProjection) indexOf(id string) int {
 }
 
 type pagesHomeProjectionKey struct {
-	config   *model.Config
-	cfgRev   int64
-	memRev   uint64
-	filter   string
-	query    string
-	channels int
-	banned   int
+	config     *model.Config
+	cfgRev     int64
+	memRev     uint64
+	filter     string
+	query      string
+	channels   int
+	banned     int
+	sortMode   string
+	filterMask uint8
+	probeRev   uint64
+	ipv6Rev    uint64
+	netSig     string
+	canProbe   bool
 }
 
 type pagesHomeScrollScope struct {
-	configID string
-	filter   string
-	query    string
+	configID   string
+	filter     string
+	query      string
+	sortMode   string
+	filterMask uint8
 }
 
 type pagesFavProjectionKey struct {
@@ -625,7 +704,7 @@ func (e *pagesExtraState) beginIPv6Probe(url string) bool {
 	if e.ipv6InFlight == nil {
 		e.ipv6InFlight = make(map[string]bool)
 	}
-	if len(e.ipv6InFlight) >= 512 {
+	if len(e.ipv6InFlight) >= 16 {
 		return false
 	}
 	e.ipv6InFlight[url] = true
@@ -637,6 +716,13 @@ func (e *pagesExtraState) finishIPv6Probe(url string) {
 	e.ipv6Mu.Lock()
 	defer e.ipv6Mu.Unlock()
 	delete(e.ipv6InFlight, url)
+	e.ipv6ProbedRev++
+}
+
+func (e *pagesExtraState) currentIPv6ProbedRev() uint64 {
+	e.ipv6Mu.Lock()
+	defer e.ipv6Mu.Unlock()
+	return e.ipv6ProbedRev
 }
 
 // searchHydrateBackoff is how long a config whose channel hydration failed is left alone
@@ -975,31 +1061,71 @@ func (a *app) materializeSelectedIDs(items []model.Channel, isFavList bool) []st
 	return out
 }
 
-// homeChannelsProjection returns the Channels page's filtered list, rebuilt only when the
-// config generation, the category filter or the search text changes.
+// homeChannelsProjection returns the Channels page's filtered and sorted list, rebuilt only when
+// the config generation, category filter, search text, sort mode, quick filters, or relevant probe
+// caches change.
 func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection {
 	extra := a.pagesExtra()
 	query := strings.ToLower(strings.TrimSpace(a.searchQuery))
-	key := pagesHomeProjectionKey{
-		config:   cfg,
-		cfgRev:   cfg.Rev,
-		memRev:   a.configRevs[cfg.ID],
-		filter:   a.selectedFilter,
-		query:    query,
-		channels: len(cfg.Channels),
-		banned:   len(cfg.BanCategoryList),
+	sortMode := extra.homeSortMode
+	filterMask := extra.homeFilterMask
+	probeMask := filterMask & (homeFilterReachable | homeFilterHD | homeFilterIPv6)
+	if sortMode == homeSortLatency {
+		probeMask |= homeFilterReachable
 	}
-	if extra.homeProjOK && extra.homeProjKey == key {
+	canProbe := probeMask != 0 && a.isLiveUI() && !a.previewPaused && !a.isActivePlaybackBlockingBackgroundPreview()
+	now := time.Now()
+	var probeRev, ipv6Rev uint64
+	var netSig string
+	if probeMask&(homeFilterReachable|homeFilterHD) != 0 {
+		netSig = extra.probeNetSig
+		if netSig == "" {
+			netSig = a.pagesProbeNetSignature()
+			extra.probeNetSig = netSig
+		}
+		probeRev = a.previewMgr.ProbeRev()
+	}
+	if filterMask&homeFilterIPv6 != 0 {
+		ipv6Rev = extra.currentIPv6ProbedRev()
+	}
+	key := pagesHomeProjectionKey{
+		config:     cfg,
+		cfgRev:     cfg.Rev,
+		memRev:     a.configRevs[cfg.ID],
+		filter:     a.selectedFilter,
+		query:      query,
+		channels:   len(cfg.Channels),
+		banned:     len(cfg.BanCategoryList),
+		sortMode:   sortMode,
+		filterMask: filterMask,
+		probeRev:   probeRev,
+		ipv6Rev:    ipv6Rev,
+		netSig:     netSig,
+		canProbe:   canProbe,
+	}
+	if extra.homeProjOK && extra.homeProjKey == key && (extra.homeProjUntil.IsZero() || now.Before(extra.homeProjUntil)) {
 		return &extra.homeProj
 	}
 	items := cfg.Channels
-	if key.filter != "" || key.query != "" || key.banned != 0 {
+	cloned := false
+	extra.homeProjUntil = time.Time{}
+	trackDeadline := func(deadline time.Time) {
+		if !deadline.IsZero() && (extra.homeProjUntil.IsZero() || deadline.Before(extra.homeProjUntil)) {
+			extra.homeProjUntil = deadline
+		}
+	}
+	// Keep admissions per build below the managers' queue bounds. Probe
+	// completions and the retry deadline let later candidates take their turn.
+	const probeBudget = 8
+	latencyBudget, resolutionBudget := probeBudget, probeBudget
+	if key.filter != "" || key.query != "" || key.banned != 0 || filterMask != 0 || probeMask != 0 {
 		banned := groupSet(cfg.BanCategoryList)
 		var lowered []pagesLoweredChannel
 		if query != "" {
 			lowered = a.loweredChannelsForConfig(cfg)
 		}
 		items = make([]model.Channel, 0, len(cfg.Channels))
+		cloned = true
 		for i, ch := range cfg.Channels {
 			group := ch.Group()
 			if banned[group] || (key.filter != "" && group != key.filter) {
@@ -1008,13 +1134,218 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 			if query != "" && !lowered[i].matches(query) {
 				continue
 			}
+			// Apply static filters first. A missing capability for one probe
+			// must never prevent this channel's other probes from being scheduled.
+			if filterMask&homeFilterCatchup != 0 {
+				cfgCatchup, cfgSource := catchupConfigDefaults(cfg, ch)
+				if !player.SupportsCatchup(ch, cfgCatchup, cfgSource) {
+					continue
+				}
+			}
+			var probeKey string
+			var missing uint8
+			if a.previewMgr != nil && probeMask&(homeFilterReachable|homeFilterHD) != 0 {
+				probeKey = a.channelProbeCacheKeyCached(cfg, ch, ch.EntryID())
+			}
+			reachable, hd, ipv6 := false, false, false
+			if probeMask&homeFilterReachable != 0 && probeKey != "" {
+				if entry, ok := a.previewMgr.GetLatency(probeKey); ok {
+					trackDeadline(entry.ExpiresAt())
+					reachable = entry.Reachable && entry.DelayMs > 0
+				} else {
+					missing |= homeFilterReachable
+				}
+			}
+			if probeMask&homeFilterHD != 0 {
+				var known bool
+				hd, known = a.channelHDKeyed(ch, probeKey)
+				if !known && probeKey != "" && !cfg.NoPreview {
+					missing |= homeFilterHD
+				}
+			}
+			if probeMask&homeFilterIPv6 != 0 {
+				var known bool
+				var deadline time.Time
+				ipv6, known, deadline = a.channelIPv6(ch, canProbe)
+				trackDeadline(deadline)
+				if !known {
+					missing |= homeFilterIPv6
+				}
+			}
+			if canProbe && missing != 0 {
+				trackDeadline(now.Add(time.Second))
+				var request uint8
+				if missing&(homeFilterReachable|homeFilterHD) != 0 {
+					thumbBusy, latencyBusy := a.previewMgr.IsPendingOrCooling(probeKey)
+					if missing&homeFilterReachable != 0 && !latencyBusy && latencyBudget > 0 {
+						request |= homeFilterReachable
+						latencyBudget--
+					}
+					if missing&homeFilterHD != 0 && !thumbBusy && resolutionBudget > 0 {
+						request |= homeFilterHD
+						resolutionBudget--
+					}
+				}
+				if request != 0 {
+					a.requestChannelProbeKeyed(cfg, ch, probeKey, false, false, false, false, request)
+				}
+			}
+			if filterMask&homeFilterReachable != 0 && !reachable ||
+				filterMask&homeFilterHD != 0 && !hd ||
+				filterMask&homeFilterIPv6 != 0 && !ipv6 {
+				continue
+			}
 			items = append(items, ch)
 		}
+	}
+	if sortMode != homeSortDefault && len(items) > 1 {
+		if !cloned {
+			items = slices.Clone(items)
+		}
+		a.sortHomeProjectionItems(cfg, items, sortMode)
 	}
 	extra.projRev++
 	proj := buildChannelProjection(items, extra.projRev, false)
 	extra.homeProjKey, extra.homeProj, extra.homeProjOK = key, proj, true
 	return &extra.homeProj
+}
+
+func (a *app) channelLatencySortKey(probeKey string) (tier int, delayMs int) {
+	if a.previewMgr == nil || probeKey == "" {
+		return 1, 0
+	}
+	entry, ok := a.previewMgr.GetLatency(probeKey)
+	if !ok {
+		return 1, 0
+	}
+	if entry.Reachable && entry.DelayMs > 0 {
+		return 0, entry.DelayMs
+	}
+	return 2, 0
+}
+
+func (a *app) channelHDKeyed(ch model.Channel, probeKey string) (hd, known bool) {
+	if ch == nil {
+		return false, false
+	}
+	if a.previewMgr != nil && probeKey != "" {
+		if meta, ok := a.previewMgr.GetStreamMeta(probeKey); ok && meta.Height > 0 {
+			return meta.Height >= 720, true
+		}
+		if label, ok := a.previewMgr.GetResolution(probeKey); ok && strings.TrimSpace(label) != "" {
+			return isResolutionLabelHD(label), true
+		}
+	}
+	if dpi := strings.TrimSpace(ch["dpi"]); dpi != "" {
+		return isResolutionLabelHD(dpi), true
+	}
+	if hStr := strings.TrimSpace(ch["height"]); hStr != "" {
+		if h, err := strconv.Atoi(hStr); err == nil && h > 0 {
+			return h >= 720, true
+		}
+	}
+	return false, false
+}
+
+func isResolutionLabelHD(label string) bool {
+	s := strings.ToUpper(strings.TrimSpace(label))
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "4K", "8K", "2K", "UHD", "FHD", "QHD", "HD":
+		return true
+	case "SD", "LD":
+		return false
+	}
+	if _, rhs, ok := strings.Cut(s, "X"); ok {
+		if h, err := strconv.Atoi(strings.TrimSpace(rhs)); err == nil && h > 0 {
+			return h >= 720
+		}
+	}
+	if _, rhs, ok := strings.Cut(s, "×"); ok {
+		if h, err := strconv.Atoi(strings.TrimSpace(rhs)); err == nil && h > 0 {
+			return h >= 720
+		}
+	}
+	// Match "<height>P", "<height>I", "<height>P60", etc.
+	digits := 0
+	for digits < len(s) && s[digits] >= '0' && s[digits] <= '9' {
+		digits++
+	}
+	if digits > 0 && digits < len(s) && (s[digits] == 'P' || s[digits] == 'I') {
+		if h, err := strconv.Atoi(s[:digits]); err == nil && h > 0 {
+			return h >= 720
+		}
+	}
+	return false
+}
+
+func (a *app) sortHomeProjectionItems(cfg *model.Config, items []model.Channel, sortMode string) {
+	switch sortMode {
+	case homeSortName:
+		type nameSortEntry struct {
+			ch   model.Channel
+			name string
+		}
+		entries := make([]nameSortEntry, len(items))
+		for i, ch := range items {
+			entries[i] = nameSortEntry{ch: ch, name: strings.ToLower(ch.Name())}
+		}
+		slices.SortStableFunc(entries, func(x, y nameSortEntry) int {
+			return cmp.Compare(x.name, y.name)
+		})
+		for i, e := range entries {
+			items[i] = e.ch
+		}
+	case homeSortGroup:
+		type groupSortEntry struct {
+			ch    model.Channel
+			group string
+			name  string
+		}
+		entries := make([]groupSortEntry, len(items))
+		for i, ch := range items {
+			entries[i] = groupSortEntry{
+				ch:    ch,
+				group: strings.ToLower(ch.Group()),
+				name:  strings.ToLower(ch.Name()),
+			}
+		}
+		slices.SortStableFunc(entries, func(x, y groupSortEntry) int {
+			if c := cmp.Compare(x.group, y.group); c != 0 {
+				return c
+			}
+			return cmp.Compare(x.name, y.name)
+		})
+		for i, e := range entries {
+			items[i] = e.ch
+		}
+	case homeSortLatency:
+		type latencySortEntry struct {
+			ch      model.Channel
+			tier    int
+			delayMs int
+		}
+		entries := make([]latencySortEntry, len(items))
+		for i, ch := range items {
+			probeKey := a.channelProbeCacheKeyCached(cfg, ch, ch.EntryID())
+			tier, ms := a.channelLatencySortKey(probeKey)
+			entries[i] = latencySortEntry{ch: ch, tier: tier, delayMs: ms}
+		}
+		slices.SortStableFunc(entries, func(x, y latencySortEntry) int {
+			if c := cmp.Compare(x.tier, y.tier); c != 0 {
+				return c
+			}
+			if x.tier == 0 {
+				return cmp.Compare(x.delayMs, y.delayMs)
+			}
+			return 0
+		})
+		for i, e := range entries {
+			items[i] = e.ch
+		}
+	}
 }
 
 // favoritesChannelsProjection returns the Favorites page's filtered list, rebuilt only when the
@@ -1100,7 +1431,6 @@ func (a *app) searchScopeConfigs() (string, []*model.Config) {
 		if cfg := a.findConfigByID(a.activeConfigID); cfg != nil {
 			return cfg.ID, []*model.Config{cfg}
 		}
-		return a.activeConfigID, nil
 	}
 	return "", a.configs
 }
@@ -1648,33 +1978,36 @@ func (a *app) ipv6Detector() pagesIPv6Checker {
 // on a miss, schedules one deduplicated AAAA lookup whose completion repaints the main window,
 // so a render pass never waits on DNS.
 func (a *app) channelShowsIPv6Badge(ch model.Channel) bool {
-	if a == nil || !a.settings.showIPv6Icon || ch == nil {
+	if a == nil || !a.settings.showIPv6Icon {
 		return false
 	}
+	has, _, _ := a.channelIPv6(ch, true)
+	return has
+}
+
+func (a *app) channelIPv6(ch model.Channel, probe bool) (has, known bool, deadline time.Time) {
 	if ch.IsIPv6() {
-		return true
+		return true, true, time.Time{}
 	}
-	rawURL := strings.TrimSpace(ch.URL())
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-		return false
+	u, err := url.Parse(strings.TrimSpace(ch.URL()))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false, true, time.Time{}
 	}
+	rawURL := u.String()
 	det := a.ipv6Detector()
-	if has, known := det.CachedHasIPv6(rawURL); known {
-		return has
+	if has, known, deadline = det.CachedHasIPv6Until(rawURL); known || !probe || !a.hasDispatcher() {
+		return
 	}
-	if a.hasDispatcher() {
-		extra := a.pagesExtra()
-		if extra.beginIPv6Probe(rawURL) {
-			go func() {
-				has := det.HasIPv6(a.baseContext(), rawURL)
-				extra.finishIPv6Probe(rawURL)
-				if has {
-					a.dispatchTo(winScopeMain, func() {})
-				}
-			}()
-		}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	extra := a.pagesExtra()
+	if extra.beginIPv6Probe(host) {
+		go func() {
+			det.HasIPv6(a.baseContext(), rawURL)
+			extra.finishIPv6Probe(host)
+			a.dispatchTo(winScopeMain, func() {})
+		}()
 	}
-	return false
+	return
 }
 
 func (a *app) renderResolutionBadge(c *ui.Context, cfg *model.Config, ch model.Channel, solid bool) {
@@ -2288,7 +2621,13 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		a.selectedFilter = ""
 	}
 	q := strings.ToLower(strings.TrimSpace(a.searchQuery))
-	a.resetHomeGridScroll(pagesHomeScrollScope{configID: cfg.ID, filter: a.selectedFilter, query: q})
+	a.resetHomeGridScroll(pagesHomeScrollScope{
+		configID:   cfg.ID,
+		filter:     a.selectedFilter,
+		query:      q,
+		sortMode:   extra.homeSortMode,
+		filterMask: extra.homeFilterMask,
+	})
 
 	if a.hasDispatcher() && a.store != nil && !a.channelsLoaded[cfg.ID] {
 		a.renderEmptyCentered(c, func() {
@@ -2324,6 +2663,9 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	}
 
 	homeProj := a.homeChannelsProjection(cfg)
+	if !extra.homeProjUntil.IsZero() {
+		c.After(time.Until(extra.homeProjUntil))
+	}
 	items := homeProj.items
 
 	// A pending 删除选中 waits here for its explicit confirmation, so one stray click never
@@ -2429,9 +2771,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 					Variant: action.Default,
 					Size:    theme.Small,
 				}, selectedCount == 0).Clicked() {
-					a.batchMoveGroup = ""
-					extra.batchMoveError = ""
-					a.batchMoveModalOpen = true
+					a.openBatchMoveDialog(cfg.ID, items)
 				}
 				if lobeButton(c.Key("batch-delete"), a.locText("删除选中"), action.ButtonProps{
 					Variant: action.Default,
@@ -2463,46 +2803,23 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		batchMoveW = min(batchMoveW, max(float32(320), winW-48))
 	}
 	lobeModalKeyed(c, "modal-batch-move", &a.batchMoveModalOpen, func() {
-		// 移动分组... opens the modal for a listed selection, which a refresh can empty before
-		// 移动 is pressed. Surface an inline error instead of silently doing nothing.
-		moveSelected := func() {
-			selectedIDs := a.materializeSelectedIDs(items, false)
-			if len(selectedIDs) == 0 {
-				extra.batchMoveError = a.locText("未选择频道")
-				return
-			}
-			// The listed selection only, the channels 删除选中 acts on.
-			ids := make(map[string]bool, len(selectedIDs))
-			for _, id := range selectedIDs {
-				ids[id] = true
-			}
-			if err := a.batchMoveChannelsGroup(cfg.ID, ids, a.batchMoveGroup); err != nil {
-				msg := categoryMutationErrorText(a.settings.language, err)
-				extra.batchMoveError = msg
-				a.setNotice(msg, true)
-			} else {
-				extra.batchMoveError = ""
-				a.batchMoveModalOpen = false
-			}
-		}
 		ui.Column(c).Width(batchMoveW).Gap(12).Children(func() {
 			lobeModalHeader(c, a.locText("批量移动分组"), false, "batch-move-cancel", a.locText("取消"), func() {
-				extra.batchMoveError = ""
-				a.batchMoveModalOpen = false
+				a.closeBatchMoveDialog()
 			})
 			ui.Field(c.Key("f-batch-move-grp"), a.locText("目标分组名称"), func() {
 				in := lobeInput(c.Key("batch-move-input"), &a.batchMoveGroup, a.locText("例如：央视频道"), false, extra.batchMoveError != "")
 				clearOnChange(in, &extra.batchMoveError)
 				in.AutoFocus()
 				if in.Submitted() {
-					moveSelected()
+					a.confirmBatchMoveDialog()
 				}
 			}).Error(extra.batchMoveError)
 			ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
 				if lobeButton(c.Key("batch-move-ok"), a.locText("移动"), action.ButtonProps{
 					Variant: action.Primary,
-				}, selectedCount == 0).Clicked() {
-					moveSelected()
+				}, len(extra.batchMoveIDs) == 0).Clicked() {
+					a.confirmBatchMoveDialog()
 				}
 			})
 		})
@@ -2517,18 +2834,31 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		msg := a.locText("暂无匹配频道")
 		if len(cfg.Channels) == 0 {
 			msg = a.locText("当前配置暂无频道")
+		} else if extra.homeFilterMask != 0 {
+			msg = a.locText("暂无符合筛选条件的频道")
 		} else if a.selectedFilter != "" && q == "" {
 			msg = a.locText("当前分类暂无频道")
 		}
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, msg).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
-			if len(cfg.Channels) > 0 && (a.selectedFilter != "" || strings.TrimSpace(a.searchQuery) != "") {
+			if len(cfg.Channels) > 0 && (a.selectedFilter != "" || q != "") {
 				if action.Button(c.Key("empty-reset-filter"), a.locText("重置"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Margin(4, 0, 0, 0).Clicked() {
 					a.selectedFilter = ""
 					a.searchQuery = ""
+				}
+			}
+			if len(cfg.Channels) > 0 && extra.homeFilterMask != 0 {
+				if extra.homeFilterMask&(homeFilterReachable|homeFilterHD|homeFilterIPv6) != 0 {
+					ui.Text(c, a.locText("部分频道可能尚未完成测速或预览探测")).FontSize(12).TextColor(tk.TextDescription)
+				}
+				if action.Button(c.Key("empty-clear-home-filters"), a.locText("清除筛选"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Margin(4, 0, 0, 0).Clicked() {
+					extra.homeFilterMask = 0
 				}
 			}
 			if len(cfg.Channels) == 0 && isConfigWritable(cfg) {
@@ -2558,7 +2888,12 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	}
 
 	a.renderChannelsWithMarquee(c, cfg.ID, homeProj, "home", &a.homeGridState, &a.homeListGridState, &a.homeSimpleGridState, &a.homeSelectedID, false,
-		isConfigWritable(cfg) && strings.TrimSpace(a.searchQuery) == "" && a.selectedFilter == "")
+		a.canReorderHomeChannels(cfg))
+}
+
+func (a *app) canReorderHomeChannels(cfg *model.Config) bool {
+	return a.activeTab != "search" && isConfigWritable(cfg) && strings.TrimSpace(a.searchQuery) == "" &&
+		a.selectedFilter == "" && !a.pagesExtra().hasHomeSortOrFilter()
 }
 
 func (a *app) resetHomeGridScroll(scope pagesHomeScrollScope) {
@@ -3138,8 +3473,7 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 				a.moveFavoriteOrder(favKey, 1)
 			}
 		})
-	} else if a.activeTab != "search" && isConfigWritable(cfg) &&
-		strings.TrimSpace(a.searchQuery) == "" && a.selectedFilter == "" {
+	} else if a.canReorderHomeChannels(cfg) {
 		if entryID := strings.TrimSpace(ch[model.KeyEntryID]); entryID != "" {
 			chIdx := slices.IndexFunc(cfg.Channels, func(x model.Channel) bool { return x.EntryID() == entryID })
 			m.Submenu(a.locText("调整顺序"), func(sub *ui.Menu) {
@@ -4475,6 +4809,9 @@ func (a *app) renderSearchPage(c *ui.Context) {
 			ui.Icon(c, lucide.Search()).FontSize(34).TextColor(tk.TextQuaternary)
 			ui.Text(c, tr("请输入您想要搜索的频道名称")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)
 			ui.Text(c, tr("不区分大小写")).FontSize(12.5).TextColor(tk.TextDescription)
+			if history := a.globalSearchHistory(); len(history) > 0 {
+				a.renderSearchHistoryPills(c, tk, tr, history)
+			}
 		})
 		return
 	}
@@ -4616,6 +4953,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 									})
 								})
 								if playBtn.Clicked() || playBtn.Shortcut(0, ui.KeyEnter) || playBtn.Shortcut(0, ui.KeySpace) {
+									a.recordGlobalSearchHistory(a.globalSearchQuery)
 									a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
 								}
 								titleBtn := ui.ButtonBase(c.Key("sr-title-"+rowKey)).
@@ -4631,6 +4969,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 									}
 								})
 								if titleBtn.Clicked() || titleBtn.Shortcut(0, ui.KeyEnter) || titleBtn.Shortcut(0, ui.KeySpace) {
+									a.recordGlobalSearchHistory(a.globalSearchQuery)
 									a.openChannelInPlayerFromConfig(cfg.ID, ch, hits, i)
 								}
 							})
@@ -4687,5 +5026,61 @@ func (a *app) renderSearchHydratingHint(c *ui.Context, tk *theme.Tokens, count i
 		ui.Icon(c, lucide.RefreshCw()).FontSize(12).TextColor(tk.TextQuaternary).Shrink(0)
 		ui.Text(c, a.locText("加载中...")).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
 		ui.Text(c, fmt.Sprintf("(%d)", count)).FontSize(11.5).TextColor(tk.TextQuaternary).SingleLine()
+	})
+}
+
+func (a *app) renderSearchHistoryPills(c *ui.Context, tk *theme.Tokens, tr func(string) string, history []string) {
+	ui.Column(c.Key("search-history-section")).Width(480).MaxWidth(480).Margin(14, 0, 0, 0).Gap(10).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+				ui.Icon(c, lucide.Clock()).FontSize(12).TextColor(tk.TextTertiary).Shrink(0)
+				ui.Text(c, tr("最近搜索")).FontSize(12).FontWeight(500).TextColor(tk.TextSecondary).SingleLine()
+			})
+			ui.Spacer(c)
+			if action.Button(c.Key("search-history-clear"), tr("清空历史"), action.ButtonProps{
+				Variant: action.Text,
+				Size:    theme.Small,
+			}).Clicked() {
+				a.clearGlobalSearchHistory()
+			}
+		})
+		ui.Row(c).FillWidth().Wrap().Gap(8).AlignItems(ui.Center).Children(func() {
+			for i, term := range history {
+				term := term
+				idxStr := strconv.Itoa(i)
+				chip := ui.Row(c.Key("search-hist-chip-"+idxStr)).AlignItems(ui.Center).Gap(2).
+					Padding(3, 6, 3, 10).Radius(999).Background(tk.FillTertiary).Border(1, tk.BorderSecondary)
+				chip.ContextMenu(func(m *ui.Menu) {
+					if m.Item(tr("移除此记录")).Chosen() {
+						a.removeGlobalSearchHistory(term)
+					}
+					if m.Item(tr("清空历史")).Chosen() {
+						a.clearGlobalSearchHistory()
+					}
+				})
+				chip.Children(func() {
+					pickBtn := ui.ButtonBase(c.Key("search-hist-pick-"+idxStr)).Padding(1, 2).Radius(4).
+						Cursor(ui.CursorPointer).Label(term).MaxWidth(180).Clip()
+					pickBtn.Children(func() {
+						ui.Text(c, term).FontSize(12).FontWeight(500).TextColor(tk.TextHeading).SingleLine()
+					})
+					if pickBtn.Clicked() {
+						a.globalSearchQuery = term
+						a.recordGlobalSearchHistory(term)
+					}
+					delBtn := ui.ButtonBase(c.Key("search-hist-del-"+idxStr)).Size(18, 18).Radius(9).Center().Shrink(0).
+						Cursor(ui.CursorPointer).Label(tr("移除此记录") + " " + term).Tooltip(tr("移除此记录"))
+					if delBtn.Hovered() {
+						delBtn.Background(tk.FillSecondary)
+					}
+					delBtn.Children(func() {
+						ui.Icon(c, lucide.X()).FontSize(11).TextColor(tk.TextTertiary)
+					})
+					if delBtn.Clicked() {
+						a.removeGlobalSearchHistory(term)
+					}
+				})
+			}
+		})
 	})
 }

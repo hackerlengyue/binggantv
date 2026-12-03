@@ -2982,7 +2982,7 @@ func (a *app) requestChannelPreviewAndLatency(cfg *model.Config, ch model.Channe
 // thumbnail capture) for views that display latency badges without thumbnails (such as 简洁 Compact
 // view) or manual refresh when preview thumbnails are disabled in Settings.
 func (a *app) requestChannelLatencyOnlyKeyed(cfg *model.Config, ch model.Channel, key string, force bool) {
-	a.requestChannelProbeKeyed(cfg, ch, key, false, false, false, force)
+	a.requestChannelProbeKeyed(cfg, ch, key, false, false, false, force, 0)
 }
 
 // requestChannelPreviewAndLatencyKeyed is requestChannelPreviewAndLatency with the caller's probe
@@ -2991,7 +2991,7 @@ func (a *app) requestChannelLatencyOnlyKeyed(cfg *model.Config, ch model.Channel
 // already known (or whose capture is already queued or cooling down) costs no hashing, no
 // settings scan and no UI-thread disk read (Perf #7).
 func (a *app) requestChannelPreviewAndLatencyKeyed(cfg *model.Config, ch model.Channel, key string, forcePreview, showToast bool) {
-	a.requestChannelProbeKeyed(cfg, ch, key, true, forcePreview, showToast, forcePreview)
+	a.requestChannelProbeKeyed(cfg, ch, key, true, forcePreview, showToast, forcePreview, 0)
 }
 
 var (
@@ -3096,16 +3096,17 @@ func (a *app) applyManualPreviewInvalidation(target manualPreviewTarget, mgr *pr
 	return true
 }
 
-func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key string, allowPreview, forcePreview, showToast, forceLatency bool) {
+func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key string, allowPreview, forcePreview, showToast, forceLatency bool, capabilityMask uint8) {
 	if a.previewMgr == nil || ch.URL() == "" {
 		return
 	}
 	if key == "" {
 		key = a.channelProbeCacheKey(cfg, ch)
 	}
-	needThumb := allowPreview && (a.settings.showPreview || forcePreview) && (cfg == nil || !cfg.NoPreview)
+	needThumb := (allowPreview && (a.settings.showPreview || forcePreview) || capabilityMask&homeFilterHD != 0) &&
+		(cfg == nil || !cfg.NoPreview)
 	needRefresh := false
-	manualRefresh := needThumb && a.hasManualPreviewKey(cfg, key)
+	manualRefresh := allowPreview && needThumb && a.hasManualPreviewKey(cfg, key)
 	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
 	if manualRefresh && !forcePreview {
 		// Bypass the old cached frame. Keep the intent through a rejected or
@@ -3124,7 +3125,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 			// disk mirror (taking diskMu) and then to os.Stat when the key is not resident,
 			// all on the UI render thread. This branch has just seen the key in memory, but
 			// an LRU eviction between the two locks would send it down that path every frame.
-			if !thumbBusy && cfg != nil && cfg.AutoRefreshPreview && !a.previewPaused &&
+			if allowPreview && !thumbBusy && cfg != nil && cfg.AutoRefreshPreview && !a.previewPaused &&
 				a.previewMgr.IsMemoryThumbnailStale(key, autoRefreshPreviewMaxAge) {
 				needRefresh = true
 			}
@@ -3134,7 +3135,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 			needThumb = false
 		}
 	}
-	needLatency := a.settings.showDelay && (cfg == nil || !cfg.HideDelay)
+	needLatency := capabilityMask&homeFilterReachable != 0 || (capabilityMask == 0 && a.settings.showDelay && (cfg == nil || !cfg.HideDelay))
 	if needLatency && !forceLatency && latBusy {
 		needLatency = false
 	}
@@ -3169,6 +3170,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 				RTSPOverTCP:        a.settings.rtspOverTCP,
 				NoPreview:          cfg != nil && cfg.NoPreview,
 				Force:              forcePreview,
+				SkipWhenQueueFull:  capabilityMask != 0,
 			}, func(res preview.ThumbnailResult) {
 				a.dispatchTo(winScopeMain, func() {
 					if a.thumbBitmapGen != bmGen {
@@ -3687,6 +3689,9 @@ func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
 	}
 	if !isConfigWritable(cfg) {
 		return errors.New(channelOrderReadOnly)
+	}
+	if !a.canReorderHomeChannels(cfg) {
+		return nil
 	}
 	move := func(cp *model.Config) error {
 		if !isConfigWritable(cp) {
@@ -4932,14 +4937,20 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 	cfgSnap := shallowCloneConfig(cfg)
 	var favorites []model.Favorite
 	var filter, query string
+	var homeFilterMask uint8
 	if cfg == nil {
 		favorites = slices.Clone(a.favorites)
 		query = normalizedChannelQuery(a.favSearchQuery)
 	} else {
 		filter = a.selectedFilter
 		query = normalizedChannelQuery(a.searchQuery)
+		homeFilterMask = a.pagesExtra().homeFilterMask
+		if homeFilterMask != 0 {
+			// Reuse the Home list's capability results as they exist at click
+			// time. The worker can then scan the same immutable channel list.
+			cfgSnap.Channels = a.homeChannelsProjection(cfg).items
+		}
 	}
-	netSig := a.pagesProbeNetSignature()
 	bitmapGen := a.thumbBitmapGen
 	probeApp := a.snapshotProbeApp()
 	mgr := probeApp.previewMgr
@@ -5009,7 +5020,7 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 			if ctx.Err() != nil || a.previewPaused || !a.settings.showPreview ||
 				(mode != previewRefreshMissing && a.settings.listStyle == "简洁") ||
 				(mode == previewRefreshSelected && a.batchSelectionRev != selectionRev) ||
-				a.thumbBitmapGen != bitmapGen || a.pagesProbeNetSignature() != netSig {
+				a.thumbBitmapGen != bitmapGen {
 				return
 			}
 			if cfgSnap == nil {
@@ -5017,7 +5028,7 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 					return
 				}
 			} else {
-				if a.activeConfigID != cfgSnap.ID || cfg.NoPreview ||
+				if a.activeConfigID != cfgSnap.ID || cfg.NoPreview || a.pagesExtra().homeFilterMask != homeFilterMask ||
 					a.selectedFilter != filter || normalizedChannelQuery(a.searchQuery) != query {
 					return
 				}

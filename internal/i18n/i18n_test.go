@@ -10212,3 +10212,65 @@ func TestIsolateDisplayLTR(t *testing.T) {
 		t.Errorf("empty value = %q", got)
 	}
 }
+
+func TestChannelSortSearchEPGTranslationsAndArabicBidi(t *testing.T) {
+	keys := []string{
+		"排序与筛选",
+		"默认排序",
+		"按名称排序",
+		"延迟优先",
+		"按分组排序",
+		"仅看可用",
+		"仅看 IPv6",
+		"仅看支持回看",
+		"仅看高清/4K",
+		"重置筛选与排序",
+		"暂无符合筛选条件的频道",
+		"部分频道可能尚未完成测速或预览探测",
+		"清除筛选",
+		"全部配置",
+		"在当前配置中搜索频道",
+		"搜索范围",
+		"切换搜索范围",
+		"最近搜索",
+		"清空历史",
+		"移除此记录",
+		"EPG 时区偏移 (tvg-shift)",
+		"EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）",
+		"搜索节目",
+		"搜索节目...",
+		"找到 %d / %d 档节目",
+		"未找到包含「%s」的节目",
+		"清除搜索",
+	}
+	for _, opt := range SupportedLanguages() {
+		for _, key := range keys {
+			got := TForLang(opt.Code, key)
+			if got == "" {
+				t.Errorf("empty translation for lang=%s key=%q", opt.Code, key)
+			}
+			if opt.Code == LangZhHant || opt.Code == LangZhHK {
+				if _, ok := dictZhHant[key]; !ok {
+					t.Errorf("missing dictZhHant entry for key=%q", key)
+				}
+				continue
+			}
+			if opt.Code != LangZhHans && got == key {
+				t.Errorf("untranslated fallback for lang=%s key=%q", opt.Code, key)
+			}
+		}
+	}
+	for _, bidiKey := range []string{
+		"找到 %d / %d 档节目",
+		"未找到包含「%s」的节目",
+		"EPG 时区偏移 (tvg-shift)",
+		"EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）",
+		"仅看 IPv6",
+		"仅看高清/4K",
+	} {
+		got := TForLang(LangAr, bidiKey)
+		if !strings.ContainsRune(got, bidiLRI) || !strings.ContainsRune(got, bidiPDI) {
+			t.Errorf("Arabic translation for %q missing LRI/PDI bidi isolation: %q", bidiKey, got)
+		}
+	}
+}

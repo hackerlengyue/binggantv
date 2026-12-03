@@ -1814,3 +1814,37 @@ func TestBackupExportOmitsAppManagedCustomLogo(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupV2ExcludesLegacyAndLocalSearchHistory(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const history = `["local query"]`
+	if err := st.SetSetting(uiStateSettingKey, `{"searchHistory":"[\"local query\"]"}`); err != nil {
+		t.Fatal(err)
+	}
+	data, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, excluded := range []string{"searchHistory", searchHistorySettingKey, "local query"} {
+		if strings.Contains(string(data), excluded) {
+			t.Fatalf("v2 export contains %q", excluded)
+		}
+	}
+	if _, err := st.ImportBackup(data, BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.SearchHistory(); err != nil || got != history {
+		t.Fatalf("replace lost local history: %q, %v", got, err)
+	}
+	version := st.SettingsVersion()
+	if err := st.SetSearchHistory(""); err != nil {
+		t.Fatal(err)
+	}
+	if st.SettingsVersion() != version {
+		t.Fatal("a device-local history write changed the UI-state revision")
+	}
+}

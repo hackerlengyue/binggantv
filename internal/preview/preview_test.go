@@ -290,3 +290,18 @@ func TestPreviewCacheDirectoryIsPrivate(t *testing.T) {
 		t.Fatalf("cache directory mode = %o, want owner-only access", perm)
 	}
 }
+
+func TestLatencyRevisionChangesWhenResultsAreRemoved(t *testing.T) {
+	m := NewManager("", "", 0, time.Second)
+	m.SetLatency("fresh", LatencyEntry{Reachable: true, DelayMs: 10})
+	rev := m.ProbeRev()
+	m.InvalidateLatencies([]string{"fresh"})
+	if _, ok := m.GetLatency("fresh"); ok || m.ProbeRev() <= rev {
+		t.Fatal("explicit invalidation did not remove the result and update the revision")
+	}
+	m.SetLatency("expired", LatencyEntry{ProbedAt: time.Now().Add(-2 * latencyCacheTTL)})
+	rev = m.ProbeRev()
+	if _, ok := m.GetLatency("expired"); ok || m.ProbeRev() <= rev {
+		t.Fatal("TTL eviction did not remove the result and update the revision")
+	}
+}

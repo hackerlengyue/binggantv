@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 	_ "time/tzdata"
+	"unicode"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
@@ -976,6 +977,151 @@ func defaultUISettings() uiSettings {
 	}
 }
 
+const (
+	maxGlobalSearchHistory           = 10
+	maxGlobalSearchHistoryQueryRunes = 120
+	maxGlobalSearchHistoryQueryBytes = 480
+)
+
+func sanitizeSearchHistoryQuery(raw string) string {
+	var b strings.Builder
+	b.Grow(min(len(raw), maxGlobalSearchHistoryQueryBytes))
+	runes := 0
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		if runes >= maxGlobalSearchHistoryQueryRunes {
+			break
+		}
+		if b.Len()+len(string(r)) > maxGlobalSearchHistoryQueryBytes {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func normalizeSearchHistorySlice(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(raw), maxGlobalSearchHistory))
+	seen := make(map[string]bool, min(len(raw), maxGlobalSearchHistory))
+	for _, item := range raw {
+		q := sanitizeSearchHistoryQuery(item)
+		if q == "" {
+			continue
+		}
+		key := strings.ToLower(q)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, q)
+		if len(out) >= maxGlobalSearchHistory {
+			break
+		}
+	}
+	return out
+}
+
+func parseSearchHistory(encoded string) []string {
+	if strings.TrimSpace(encoded) == "" {
+		return nil
+	}
+	var raw []string
+	if err := json.Unmarshal([]byte(encoded), &raw); err != nil {
+		return nil
+	}
+	return normalizeSearchHistorySlice(raw)
+}
+
+func encodeSearchHistory(items []string) string {
+	clean := normalizeSearchHistorySlice(items)
+	if len(clean) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(clean)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func recordSearchHistory(items []string, query string) []string {
+	q := sanitizeSearchHistoryQuery(query)
+	if q == "" {
+		return normalizeSearchHistorySlice(items)
+	}
+	qKey := strings.ToLower(q)
+	out := make([]string, 0, min(len(items)+1, maxGlobalSearchHistory))
+	out = append(out, q)
+	seen := map[string]bool{qKey: true}
+	for _, item := range items {
+		clean := sanitizeSearchHistoryQuery(item)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+		if len(out) >= maxGlobalSearchHistory {
+			break
+		}
+	}
+	return out
+}
+
+func removeSearchHistoryItem(items []string, query string) []string {
+	target := strings.ToLower(sanitizeSearchHistoryQuery(query))
+	if target == "" || len(items) == 0 {
+		return normalizeSearchHistorySlice(items)
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		clean := sanitizeSearchHistoryQuery(item)
+		if clean == "" || strings.ToLower(clean) == target {
+			continue
+		}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func (a *app) globalSearchHistory() []string {
+	return a.pagesExtra().searchHistoryItems
+}
+
+func (a *app) recordGlobalSearchHistory(query string) {
+	a.setGlobalSearchHistory(recordSearchHistory(a.globalSearchHistory(), query))
+}
+
+func (a *app) removeGlobalSearchHistory(query string) {
+	a.setGlobalSearchHistory(removeSearchHistoryItem(a.globalSearchHistory(), query))
+}
+
+func (a *app) clearGlobalSearchHistory() {
+	a.setGlobalSearchHistory(nil)
+}
+
+func (a *app) setGlobalSearchHistory(items []string) {
+	extra := a.pagesExtra()
+	if slices.Equal(extra.searchHistoryItems, items) {
+		return
+	}
+	extra.searchHistoryItems = items
+	if a.store != nil {
+		if err := a.store.SetSearchHistory(encodeSearchHistory(items)); err != nil {
+			log.Printf("kankan: 保存搜索历史失败: %v", err)
+		}
+	}
+}
+
 type quickPlayRecord struct {
 	ID           string    `json:"id"`
 	Name         string    `json:"name"`
@@ -1724,6 +1870,7 @@ type app struct {
 	editChGroup          string
 	editChTvgID          string
 	editChTvgName        string
+	editChTvgShift       string
 	editChLogo           string
 	editChLogoRev        uint64
 	editChUA             string
@@ -3092,8 +3239,7 @@ func (a *app) resetPrimaryTabSelection() {
 func (a *app) resetChannelBatchViewState() {
 	a.batchSelectMode = false
 	a.clearBatchSelection()
-	a.batchMoveModalOpen = false
-	a.batchMoveGroup = ""
+	a.closeBatchMoveDialog()
 	a.channelMenuOpenKey = ""
 }
 
@@ -3164,6 +3310,9 @@ func (a *app) syncSubtitleRuntimeFromSettings() {
 func (a *app) loadPersistedStateFromStore() {
 	if a.store == nil {
 		return
+	}
+	if raw, err := a.store.SearchHistory(); err == nil {
+		a.pagesExtra().searchHistoryItems = parseSearchHistory(raw)
 	}
 	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil {
 		a.recordCommittedUIState(raw, ok)
@@ -6413,6 +6562,31 @@ func (a *app) withMergedRequestHeaders(cfg *model.Config, includeConfigHeaders b
 	return cp
 }
 
+func reconcileRefreshedChannelEPG(previous, refreshed []model.Channel) {
+	model.ReconcileRefreshedEntryIDs(previous, refreshed)
+	overrides := map[string]model.Channel{}
+	for _, ch := range previous {
+		if ch[model.KeyManualTvgID] == "1" || ch[model.KeyManualTvgShift] == "1" {
+			overrides[ch.EntryID()] = ch
+		}
+	}
+	for _, ch := range refreshed {
+		override := overrides[ch.EntryID()]
+		if override == nil {
+			continue
+		}
+		ch[model.KeyEPGProviderSeed] = ch.EntryIdentitySeed()
+		if override[model.KeyManualTvgID] == "1" {
+			ch[model.KeyManualTvgID] = "1"
+			copyChannelEPGField(ch, override, model.KeyTvgID)
+		}
+		if override[model.KeyManualTvgShift] == "1" {
+			ch[model.KeyManualTvgShift] = "1"
+			copyChannelEPGField(ch, override, model.KeyTvgShift)
+		}
+	}
+}
+
 // applyRefreshResult merges ONLY provider-owned refresh fields onto the live config if it still exists,
 // has not been modified since the refresh began, and (for merge configs) none of its upstream deps changed.
 func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[string]depRevState, refreshed *model.Config, refreshErr error) (applied bool, err error) {
@@ -6473,7 +6647,7 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 	for i, ch := range refreshed.Channels {
 		nextChannels[i] = ch.Clone()
 	}
-	model.ReconcileRefreshedEntryIDs(cur.Channels, nextChannels)
+	reconcileRefreshedChannelEPG(cur.Channels, nextChannels)
 
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
@@ -6533,7 +6707,7 @@ func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refres
 	}
 
 	nextChannels := refreshed.Channels
-	model.ReconcileRefreshedEntryIDs(base.Channels, nextChannels)
+	reconcileRefreshedChannelEPG(base.Channels, nextChannels)
 
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
@@ -9090,12 +9264,48 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 				a.renderConfigsToolbar(c)
 
 			case "search":
+				tr := i18n.Translator(a.settings.language)
+				extra := a.pagesExtra()
+				hasActiveCfg := a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil
+				scopeIsCurrent := hasActiveCfg && extra.searchScope == pagesSearchScopeCurrent
+				sub := tr("在您添加的所有配置中搜索频道")
+				if scopeIsCurrent {
+					sub = tr("在当前配置中搜索频道")
+				}
 				ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
-					ui.Text(c, i18n.T(a.settings.language, "聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, i18n.T(a.settings.language, "在您添加的所有配置中搜索频道")).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					ui.Text(c, tr("聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+					ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
 				a.renderBusyIndicator(c)
-				a.renderToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, i18n.T(a.settings.language, "搜索"), i18n.T(a.settings.language, "聚合搜索输入"), 210)
+				if hasActiveCfg {
+					scopeLabel := tr("全部配置")
+					if scopeIsCurrent {
+						scopeLabel = tr("当前配置")
+					}
+					scopeBtn := action.StyleButton(c, ui.ButtonBase(c.Key("global-search-scope")), "", action.ButtonProps{
+						Variant: action.Filled,
+						Size:    theme.Small,
+					}).PaddingX(9).Gap(5).Shrink(0).Label(tr("搜索范围")).Tooltip(tr("切换搜索范围"))
+					if scopeIsCurrent {
+						scopeBtn.Border(1, tk.Border)
+					}
+					scopeBtn.Children(func() {
+						ui.Text(c, scopeLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().Shrink(0)
+						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
+					})
+					scopeBtn.Menu(func(m *ui.Menu) {
+						if m.Item(tr("全部配置")).Checked(!scopeIsCurrent).Chosen() {
+							extra.searchScope = pagesSearchScopeAll
+						}
+						if m.Item(tr("当前配置")).Checked(scopeIsCurrent).Chosen() {
+							extra.searchScope = pagesSearchScopeCurrent
+						}
+					})
+				}
+				searchInput := a.renderToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, tr("搜索"), tr("聚合搜索输入"), 210)
+				if searchInput.Submitted() {
+					a.recordGlobalSearchHistory(a.globalSearchQuery)
+				}
 				if a.globalSearchFocusNext {
 					// Entering 聚合搜索 puts the caret in the box so typing starts at once (P1-5).
 					a.toolbarSearchHandle.Focus(c)
@@ -9147,7 +9357,7 @@ func (a *app) renderToolbarButton(c *ui.Context, key, label, tooltip, hotkey str
 	return a.renderToolbarToggleButton(c, key, label, tooltip, hotkey, icon, false, disabled)
 }
 
-func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, label string, width float32) {
+func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, label string, width float32) ui.Element {
 	shortKey := ""
 	minWidth := float32(92)
 	if width >= 150 && !a.isNarrowContentBar(c) && !a.pageModalOpen() && !homeGroupPopover(c).open {
@@ -9165,6 +9375,7 @@ func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, lab
 			a.contentHeaderHandle.Focus(c)
 		}
 	})
+	return input
 }
 
 // renderToolbarToggleButton is the pressed-state variant used by batch selection.
@@ -9208,6 +9419,10 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 				a.previewPaused = false
 				a.refreshConfigAsync(cfg)
 			}
+		}
+
+		if cfg != nil {
+			a.renderHomeSortFilterMenu(c)
 		}
 
 		moreBtn := action.ActionIcon(c.Key("home-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
@@ -9275,6 +9490,51 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 		}
 		a.renderToolbarSearch(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), searchWidth)
 	}
+}
+
+func (a *app) renderHomeSortFilterMenu(c *ui.Context) {
+	extra := a.pagesExtra()
+	tr := i18n.Translator(a.settings.language)
+	btn := action.ActionIcon(c.Key("home-sort-filter-menu"), lucide.SlidersHorizontal(), action.ActionIconProps{
+		Variant:   action.ActionIconBorderless,
+		BlockSize: 28,
+		GlyphSize: 15,
+		Active:    extra.hasHomeSortOrFilter(),
+		Title:     tr("排序与筛选"),
+	})
+	btn.Menu(func(m *ui.Menu) {
+		if m.Item(tr("默认排序")).Checked(extra.homeSortMode == homeSortDefault).Chosen() {
+			extra.homeSortMode = homeSortDefault
+		}
+		if m.Item(tr("按名称排序")).Checked(extra.homeSortMode == homeSortName).Chosen() {
+			extra.homeSortMode = homeSortName
+		}
+		if m.Item(tr("延迟优先")).Checked(extra.homeSortMode == homeSortLatency).Chosen() {
+			extra.homeSortMode = homeSortLatency
+		}
+		if m.Item(tr("按分组排序")).Checked(extra.homeSortMode == homeSortGroup).Chosen() {
+			extra.homeSortMode = homeSortGroup
+		}
+		m.Separator()
+		if m.Item(tr("仅看可用")).Checked(extra.homeFilterMask&homeFilterReachable != 0).Chosen() {
+			extra.homeFilterMask ^= homeFilterReachable
+		}
+		if m.Item(tr("仅看 IPv6")).Checked(extra.homeFilterMask&homeFilterIPv6 != 0).Chosen() {
+			extra.homeFilterMask ^= homeFilterIPv6
+		}
+		if m.Item(tr("仅看支持回看")).Checked(extra.homeFilterMask&homeFilterCatchup != 0).Chosen() {
+			extra.homeFilterMask ^= homeFilterCatchup
+		}
+		if m.Item(tr("仅看高清/4K")).Checked(extra.homeFilterMask&homeFilterHD != 0).Chosen() {
+			extra.homeFilterMask ^= homeFilterHD
+		}
+		if extra.hasHomeSortOrFilter() {
+			m.Separator()
+			if m.Item(tr("重置筛选与排序")).Chosen() {
+				extra.resetHomeSortAndFilters()
+			}
+		}
+	})
 }
 
 func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState, narrow bool) {

@@ -267,7 +267,7 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
 		return nil, err
 	}
-	if err := normalizeBackupEPGURLs(settings); err != nil {
+	if err := normalizeExportedBackupUIState(settings); err != nil {
 		return nil, err
 	}
 	calibrations, err := listFusionCalibrationsQuery(tx)
@@ -575,12 +575,17 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 		return BackupRestoreSummary{}, errors.New("settings revision exhausted")
 	}
 
+	if _, err := migrateSearchHistory(tx); err != nil {
+		return BackupRestoreSummary{}, fmt.Errorf("preserve local search history: %w", err)
+	}
 	if mode == BackupRestoreReplace {
+		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k <> ?`, searchHistorySettingKey); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("clear kv_settings: %w", err)
+		}
 		for _, table := range []string{
 			"configs",
 			"favorites",
 			"user_proxies",
-			"kv_settings",
 			"fusion_calibration",
 			"recently_play",
 			"playback_progress",
@@ -3231,11 +3236,9 @@ func escapedDotSegment(segment string) int {
 	return 0
 }
 
-// normalizeBackupEPGURLs cleans RFC 3986 dot segments in previously saved ui_state_v1 EPG
-// URLs during backup export so a settings-approved URL with ".." in its path does not block
-// export while invalid schemes, backslashes, or raw/decoded control characters are still
-// refused by the export preflight validator.
-func normalizeBackupEPGURLs(settings map[string]string) error {
+// normalizeExportedBackupUIState strips legacy device-local history and
+// normalizes EPG URL paths before strict v2 validation.
+func normalizeExportedBackupUIState(settings map[string]string) error {
 	raw := settings[uiStateSettingKey]
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -3245,7 +3248,8 @@ func normalizeBackupEPGURLs(settings map[string]string) error {
 		// Leave schema diagnostics (including duplicate-name errors) to the validator.
 		return nil
 	}
-	changed := false
+	_, changed := fields["searchHistory"]
+	delete(fields, "searchHistory")
 	for _, field := range []string{"epgDefaultURL", "epgBackupURL1", "epgBackupURL2", "epgBackupURL3"} {
 		value, ok := fields[field]
 		if !ok {

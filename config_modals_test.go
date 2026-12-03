@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +92,7 @@ func editChannelSnapshotFor(cfg *model.Config, ch model.Channel) channelEditSnap
 		origTvgID:   ch[model.KeyTvgID],
 		origLogo:    ch[model.KeyTvgLogo],
 		origSnap:    ch.Clone(),
+		newTvgShift: ch[model.KeyTvgShift],
 		isFusion:    fusion,
 		fusionVideo: fusionVideo,
 		fusionAudio: ch[model.KeyFusionAudio],
@@ -1505,4 +1510,291 @@ func TestLANUploadCommitPublishesWhileRestoreIsPending(t *testing.T) {
 	if a.findConfigByID(cfg.ID) == nil || a.lanConfirmBusy || len(a.lanPendingQueue) != 0 {
 		t.Fatal("the already committed upload did not finish publishing")
 	}
+}
+
+func TestEditChannelTVGShiftValidationAndPersistence(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", true},
+		{"  ", true},
+		{"0", true},
+		{"+0", true},
+		{"-0", true},
+		{"+8", true},
+		{"-1", true},
+		{"0.5", true},
+		{"-0.5", true},
+		{"+24", true},
+		{"-24", true},
+		{"+01:30", true},
+		{"-02:15", true},
+		{"24:00", true},
+		{"+25", true},
+		{"-25", true},
+		{"24:01", true},
+		{"+168:00", true},
+		{"-168", true},
+		{"168:01", false},
+		{"-168.5", false},
+		{"307445734561825861:00", false},
+		{"12:60", false},
+		{"abc", false},
+		{"NaN", false},
+		{"Inf", false},
+		{"++1", false},
+		{"1_0", false},
+		{"+", false},
+		{"-", false},
+	} {
+		if got := validateTVGShiftInput(tc.raw); got != tc.want {
+			t.Errorf("validateTVGShiftInput(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+
+	ch := model.Channel{
+		model.KeyEntryID:    "ch-epg-shift",
+		model.KeyName:       "CCTV-1",
+		model.KeyGroupTitle: "央视",
+		model.KeyURL:        "http://example.test/cctv1.m3u8",
+		model.KeyTvgShift:   "+2",
+	}
+	ch.EnsureKey()
+	cfg := &model.Config{
+		ID:       "cfg-tvg-shift",
+		Title:    "Shift Config",
+		Type:     model.ConfigTypeLocal,
+		Channels: []model.Channel{ch},
+	}
+	cfg.NormalizeDefaults()
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+
+	// Opening the editor loads KeyTvgShift cleanly.
+	a.openEditChannelModal(cfg.ID, cfg.Channels[0], false)
+	if a.editChTvgShift != "+2" {
+		t.Fatalf("editChTvgShift = %q, want +2", a.editChTvgShift)
+	}
+
+	// Render modal and confirm the EPG 时区偏移 (tvg-shift) field is present.
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	if _, ok := tt.Find("EPG 时区偏移 (tvg-shift)"); !ok {
+		t.Fatalf("missing EPG 时区偏移 (tvg-shift) field in modal; texts=%q", tt.Texts())
+	}
+
+	// Invalid offset is rejected and keeps modal open.
+	a.editChTvgShift = "307445734561825861:00"
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatalf("expected invalid tvg-shift to fail validation; open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+
+	// Valid offset persists through sync save.
+	a.editChTvgShift = "-1.5"
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("saveEditedChannel failed: open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	saved := mustStoredConfig(t, st, cfg.ID).Channels[0]
+	if got := saved[model.KeyTvgShift]; got != "-1.5" {
+		t.Fatalf("saved KeyTvgShift = %q, want -1.5", got)
+	}
+
+	// Async worker path preserves/updates KeyTvgShift via 3-way merge.
+	w := editChannelSnapshotFor(mustStoredConfig(t, st, cfg.ID), saved)
+	w.newTvgShift = "+0.5"
+	next, _, err := runChannelEditWrite(st, w, channelEditForm{name: saved.Name(), rawURL: saved.URL(), group: saved.Group()})
+	if err != nil || next == nil {
+		t.Fatalf("runChannelEditWrite failed: next=%v err=%v", next, err)
+	}
+	if got := next.Channels[0][model.KeyTvgShift]; got != "+0.5" {
+		t.Fatalf("async saved KeyTvgShift = %q, want +0.5", got)
+	}
+	*a.findConfigByID(cfg.ID) = *next
+	a.bumpConfigRev(cfg.ID)
+
+	// Clearing tvg-shift deletes the attribute from the channel.
+	a.openEditChannelModal(cfg.ID, next.Channels[0], false)
+	a.editChTvgShift = "  "
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("clear tvg-shift failed: open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	cleared := mustStoredConfig(t, st, cfg.ID).Channels[0]
+	if _, exists := cleared[model.KeyTvgShift]; exists {
+		t.Fatalf("expected cleared KeyTvgShift to be removed, got %q", cleared[model.KeyTvgShift])
+	}
+
+	// Favorite edit path also persists KeyTvgShift.
+	favCh := cleared.Clone()
+	favKey := favCh.RecomputeKey()
+	favCh[model.KeyEntryID] = favKey
+	fav := model.Favorite{Key: favKey, Channel: favCh}
+	if err := st.UpsertFavorite(fav); err != nil {
+		t.Fatalf("UpsertFavorite: %v", err)
+	}
+	_ = a.reloadFavoritesFromStore()
+	a.openEditChannelModal("", a.favorites[0].Channel, true)
+	a.editChTvgShift = "+8"
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("favorite tvg-shift save failed: open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	if got := a.favorites[0].Channel[model.KeyTvgShift]; got != "+8" {
+		t.Fatalf("favorite KeyTvgShift = %q, want +8", got)
+	}
+}
+
+func TestEditedRemoteEPGBindingSurvivesRefreshAndBackup(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	provider := model.Channel{
+		model.KeyName: "Provider", model.KeyURL: "https://example.test/live",
+		model.KeyTvgID: "provider-id", model.KeyTvgShift: "+1",
+	}
+	other := model.Channel{
+		model.KeyName: "Provider", model.KeyURL: "https://example.test/live",
+		model.KeyTvgID: "other-id", model.KeyTvgShift: "+2",
+	}
+	cfg := &model.Config{
+		ID: "epg-remote", Type: model.ConfigTypeRemote, RemoteURL: "https://example.test/list.m3u",
+		Channels: []model.Channel{provider.Clone(), other.Clone()},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	cfg = a.findConfigByID(cfg.ID)
+	entryID := cfg.Channels[0].EntryID()
+	a.openEditChannelModal(cfg.ID, cfg.Channels[0], false)
+	a.editChName, a.editChTvgID, a.editChTvgShift = "Renamed", "manual-id", "-5"
+	a.saveEditedChannel()
+	if a.editChModalOpen {
+		t.Fatalf("edit failed: %q", a.editChError)
+	}
+	makeRefreshed := func() *model.Config {
+		result := &model.Config{Channels: []model.Channel{other.Clone(), provider.Clone()}}
+		result.Channels[0][model.KeyTvgShift] = "+4"
+		result.Channels[1][model.KeyTvgShift] = "+7"
+		return result
+	}
+	check := func(channels []model.Channel, wantID, wantShift string) {
+		t.Helper()
+		if len(channels) != 2 {
+			t.Fatalf("expected two refreshed channels, got %d", len(channels))
+		}
+		if ch := channels[0]; ch[model.KeyTvgID] != "other-id" || ch[model.KeyTvgShift] != "+4" {
+			t.Fatalf("provider-owned values were overridden on a different channel: %v", ch)
+		}
+		ch := channels[1]
+		if ch.EntryID() != entryID || ch[model.KeyTvgID] != wantID || ch[model.KeyTvgShift] != wantShift {
+			t.Fatalf("edit lost after refresh: %v", ch)
+		}
+	}
+	if applied, err := a.applyRefreshResult(cfg.ID, a.configRevs[cfg.ID], nil, makeRefreshed(), nil); !applied || err != nil {
+		t.Fatalf("apply refresh: applied=%v, error=%v", applied, err)
+	}
+	check(mustStoredConfig(t, st, cfg.ID).Channels, "manual-id", "-5")
+
+	// Clear both overrides through the asynchronous worker's CAS path.
+	base := mustStoredConfig(t, st, cfg.ID)
+	w := editChannelSnapshotFor(base, base.Channels[1])
+	w.newTvgID, w.newTvgShift = "", ""
+	next, _, err := runChannelEditWrite(st, w, channelEditForm{
+		name: base.Channels[1].Name(), rawURL: base.Channels[1].URL(), group: base.Channels[1].Group(),
+	})
+	if next == nil || err != nil {
+		t.Fatalf("write cleared overrides: %v", err)
+	}
+	data, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("export edited channels in v2 backup: %v", err)
+	}
+	restored := openMemoryStore(t)
+	if _, err := restored.ImportBackup(data, store.BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	base = mustStoredConfig(t, restored, cfg.ID)
+	prep, err := a.prepareRefreshedConfig(restored, a.storeEpoch.Load(), base, makeRefreshed(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restored.SavePreparedConfigCAS(prep, base.Rev); err != nil {
+		t.Fatal(err)
+	}
+	check(mustStoredConfig(t, restored, cfg.ID).Channels, "", "")
+}
+
+func TestChannelEditPreservesImportedShiftAndUpdatesPlayingEPG(t *testing.T) {
+	start := time.Now().Add(-26 * time.Hour).Truncate(time.Second)
+	stop := start.Add(2 * time.Hour)
+	guide := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const dateFormat = "20060102150405 -0700"
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<tv><channel id="new-id"><display-name>New guide</display-name></channel>
+			<programme channel="new-id" start="%s" stop="%s"><title>Updated guide</title></programme></tv>`,
+			start.Format(dateFormat), stop.Format(dateFormat))
+	}))
+	defer guide.Close()
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	cfg := &model.Config{ID: "playing-epg", Type: model.ConfigTypeLocal, EPGURL: guide.URL + "/guide.xml", Channels: []model.Channel{{
+		model.KeyName: "News", model.KeyURL: "https://example.test/live",
+		model.KeyTvgID: "old-id", model.KeyTvgName: "Old name", model.KeyTvgShift: "+999",
+	}}}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	cfg = a.findConfigByID(cfg.ID)
+	a.player.configID = cfg.ID
+	a.player.sessionActive = true
+	a.player.channel = cfg.Channels[0].Clone()
+	a.player.playlist = cfg.Channels
+	a.settings.enableEPG = false
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.player.epgCancel = cancel
+
+	a.openEditChannelModal(cfg.ID, cfg.Channels[0], false)
+	a.editChName = "Renamed news"
+	a.saveEditedChannel()
+	if a.editChModalOpen || cfg.Channels[0][model.KeyTvgShift] != "+999" {
+		t.Fatalf("name-only edit rejected or changed the imported shift: %q", a.editChError)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("unrelated edit canceled the guide lookup")
+	}
+
+	a.settings.enableEPG = true
+	updates := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { updates <- fn }
+	a.openEditChannelModal(cfg.ID, cfg.Channels[0], false)
+	a.editChTvgID, a.editChTvgName, a.editChTvgShift = "new-id", "", "+25"
+	a.saveEditedChannel()
+	if a.editChModalOpen || ctx.Err() != context.Canceled {
+		t.Fatalf("EPG edit did not cancel the old lookup: form=%q, context=%v", a.editChError, ctx.Err())
+	}
+	for _, ch := range []model.Channel{a.activeRouteChannel(), a.player.playlist[0]} {
+		if ch[model.KeyTvgID] != "new-id" || ch[model.KeyTvgName] != "" || ch[model.KeyTvgShift] != "+25" {
+			t.Fatalf("playback snapshot still has stale guide metadata: %v", ch)
+		}
+	}
+	drainDispatchUntil(t, updates, 5*time.Second, func() bool { return !a.player.epgLoading })
+	res := a.player.epgResult
+	if res == nil || len(res.Programs) != 1 || res.Programs[0].Title != "Updated guide" ||
+		!res.Programs[0].Start.Equal(start.Add(25*time.Hour)) {
+		t.Fatalf("live reload did not use the new EPG binding and shift: %+v", res)
+	}
+
 }

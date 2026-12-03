@@ -473,6 +473,25 @@ func TestRefreshAllHomePreviewsLargePlaylist(t *testing.T) {
 	assertPreviewRefreshNotice(t, a, "已开始刷新全部 10001 个频道预览图...")
 }
 
+func TestRefreshAllHomePreviewsRespectsQuickFilters(t *testing.T) {
+	hd := model.Channel{model.KeyName: "HD", model.KeyURL: "https://example.test/hd", "dpi": "1080p"}
+	sd := model.Channel{model.KeyName: "SD", model.KeyURL: "https://example.test/sd", "dpi": "480p"}
+	a, cfg := newPreviewRefreshTestApp(t, hd, sd)
+	a.pagesExtra().homeFilterMask = homeFilterHD
+	hdKey, sdKey := a.channelProbeCacheKey(cfg, hd), a.channelProbeCacheKey(cfg, sd)
+	seedPreviewRefreshTest(t, a, hdKey)
+	seedPreviewRefreshTest(t, a, sdKey)
+
+	a.refreshAllPreviewsForActive()
+
+	if !a.hasManualPreviewKey(cfg, hdKey) || a.hasManualPreviewKey(cfg, sdKey) {
+		t.Fatalf("HD filter armed unexpected covers: %v", a.pagesExtra().manualPreviewKeys)
+	}
+	if a.previewMgr.IsMemoryThumbnailStale(sdKey, time.Hour) {
+		t.Fatal("refresh invalidated a cover outside the Home filter")
+	}
+}
+
 func TestRefreshAllHomePreviewsInvalidatesVisibleLatencies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

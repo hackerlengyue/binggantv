@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"iter"
 	"maps"
-	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -411,7 +410,7 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		}
 		var shiftedAcrossZero bool
 		if err == nil {
-			offset, _ := parseTVGShift(ch[model.KeyTvgShift])
+			offset, _ := ParseTVGShift(ch[model.KeyTvgShift])
 			if day.explicit {
 				programs = programmesOnDayShifted(programs, day.date, offset)
 				if len(programs) == 0 {
@@ -746,7 +745,7 @@ func (m *Manager) lookupCachedDIYP(ctx context.Context, ch model.Channel, spec S
 	if len(candidates) == 0 {
 		return nil, false
 	}
-	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
+	shift, _ := ParseTVGShift(ch[model.KeyTvgShift])
 	requestedDay := civilDayStart(now, now.Location())
 	if day.explicit {
 		requestedDay = day.date
@@ -837,7 +836,7 @@ func (m *Manager) lookupDIYPWithPreload(ctx context.Context, client *http.Client
 	if len(candidates) == 0 {
 		return nil, errMissingDIYPChannelName
 	}
-	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
+	shift, _ := ParseTVGShift(ch[model.KeyTvgShift])
 	requestedDay := civilDayStart(now, now.Location())
 	if day.explicit {
 		requestedDay = day.date
@@ -1190,7 +1189,7 @@ func programmesOnDayShifted(programs []Programme, day time.Time, offset time.Dur
 // hours ("+1", "-2", "+0.5"). It never mutates the input: a shifted copy is
 // returned for a valid nonzero offset and the original slice otherwise.
 func ApplyTVGShift(programs []Programme, tvgShift string) []Programme {
-	offset, ok := parseTVGShift(tvgShift)
+	offset, ok := ParseTVGShift(tvgShift)
 	if !ok || offset == 0 || len(programs) == 0 {
 		return programs
 	}
@@ -1215,9 +1214,9 @@ func shiftProgrammes(programs []Programme, offset time.Duration) (hasZeroStart b
 	return hasZeroStart
 }
 
-// parseTVGShift parses APTV's tvg-shift value: signed decimal hours ("+1",
+// ParseTVGShift parses APTV's tvg-shift value: signed decimal hours ("+1",
 // "-2", "+0.5") or signed HH:MM ("+01:30").
-func parseTVGShift(raw string) (time.Duration, bool) {
+func ParseTVGShift(raw string) (time.Duration, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0, false
@@ -1229,19 +1228,22 @@ func parseTVGShift(raw string) (time.Duration, bool) {
 	case '-':
 		sign, s = -1, s[1:]
 	}
-	if s == "" {
+	if s == "" || strings.ContainsAny(s, "+-_") {
 		return 0, false
 	}
 	if hoursPart, minutesPart, hasColon := strings.Cut(s, ":"); hasColon {
 		hours, errH := strconv.Atoi(hoursPart)
 		minutes, errM := strconv.Atoi(minutesPart)
-		if errH != nil || errM != nil || hours < 0 || minutes < 0 || minutes >= 60 || hours > 24*7 {
+		if errH != nil || errM != nil || hours < 0 || minutes < 0 || minutes >= 60 || hours > 24*7 || (hours == 24*7 && minutes != 0) {
 			return 0, false
 		}
 		return time.Duration(sign * (float64(hours)*float64(time.Hour) + float64(minutes)*float64(time.Minute))), true
 	}
+	if strings.Trim(s, "0123456789.") != "" {
+		return 0, false
+	}
 	hours, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(hours) || math.IsInf(hours, 0) || hours < 0 || hours > 24*7 {
+	if err != nil || hours > 24*7 {
 		return 0, false
 	}
 	return time.Duration(sign * hours * float64(time.Hour)), true
